@@ -2731,6 +2731,20 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     _ = replies.keep(bytes[0..read_bytes]);
     try meter.stop(.readOwnedContent);
 
+    try submitTestMessage(storage, tmp, "budget-lane-input", "budget-lane-key", session.slice(), "lane");
+    const lane_mapped = try @import("../os/pages.zig").Mapped(@import("domain/model_admission.zig").AdmissionPreparation).map();
+    defer lane_mapped.unmap();
+    lane_mapped.value.init();
+    defer lane_mapped.value.deinit();
+    var lane_out: [1]@import("domain/model_admission.zig").AttemptAdmission = undefined;
+    var lane_batch: Store.ModelAdmissions = .{ .out = &lane_out };
+    meter.start();
+    var lane_count = try storage.admitModelSet(.message, .{}, null, lane_mapped.value, &lane_batch);
+    while (lane_count == 0 and lane_mapped.value.pending()) lane_count = try storage.admitModelSet(.message, .{}, null, lane_mapped.value, &lane_batch);
+    try meter.stop(.admitModelLane);
+    try std.testing.expectEqual(@as(usize, 1), lane_count);
+    try settleItemsForTesting(storage, tmp, lane_out[0].permit.binding, &.{item}, "hi");
+
     try submitTestMessage(storage, tmp, "budget-again-input", "budget-again-key", session.slice(), "again");
     const running = (try replies.keep(storage.admitNextModelAttempt(.{}))).?.permit.binding;
     var interrupt: protocol.ModelInterruptionCommand = .{ .turn_id = running.turn_id, .operation_id = running.operation_id };

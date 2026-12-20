@@ -1910,7 +1910,7 @@ const WholeCheck = struct {
 
 pub const AdmitModel = struct {
     const Self = @This();
-    const Group = transition.Plan(Self);
+    pub const Group = transition.Plan(Self);
     pub const Read = AdmissionRead;
     pub const Reconcile = @import("session_obligation.zig").ReconcileSet;
     pub const writes = OpeningWrites.writes;

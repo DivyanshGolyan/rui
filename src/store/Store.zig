@@ -2018,6 +2018,234 @@ pub const Store = struct {
         return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
     }
 
+    pub fn admitModelSet(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions) !usize {
+        const T = model_admission_domain.AdmitModel;
+        const Group = T.Group;
+        const Shared = struct {
+            kind: ModelAdmissionKind,
+            faults: Faults,
+            start: ?historical_domain.RequestStart,
+            preparation: *model_admission_domain.AdmissionPreparation,
+            skip: ?change_ring.Id,
+            left: usize,
+            lanes_left: usize,
+        };
+        const Slot = struct {
+            shared: *Shared,
+            index: usize,
+            resumable: Group.Resumable,
+            entry: Entry,
+            starting: ?T.Starting = null,
+            inputs: [transition.cohort_max]T.Input,
+            contexts: [transition.cohort_max]T.Context,
+            picks: [transition.cohort_max]ready_set.Pick,
+            answers: [transition.cohort_max]Group.Answer,
+            admitted: [transition.cohort_max]AttemptAdmission,
+            width: usize = 0,
+            n: usize = 0,
+            credited: bool = false,
+            flag: enum { none, cold, empty, deferred, stale } = .none,
+            result: anyerror!usize = 0,
+
+            fn slotOf(item: *Queue.SetItem) *@This() {
+                const resumable: *Group.Resumable = @ptrCast(@alignCast(item.run));
+                return @fieldParentPtr("resumable", resumable);
+            }
+
+            fn admitModelLaneHeld(item: *Queue.SetItem) bool {
+                const slot = slotOf(item);
+                const shared = slot.shared;
+                const lane = Lane.fromContext(item.context);
+                slot.n = 0;
+                slot.width = 0;
+                slot.flag = .none;
+                slot.result = 0;
+                slot.credited = false;
+                slot.entry = enter(lane, .none) catch |err| {
+                    slot.result = err;
+                    return false;
+                };
+                if (!lane.current()) {
+                    slot.flag = .cold;
+                    slot.entry.release();
+                    return false;
+                }
+                const remaining = @max(shared.lanes_left, 1);
+                shared.lanes_left -|= 1;
+                slot.credited = true;
+                const most = @min(transition.cohort_max, (shared.left + remaining - 1) / remaining);
+                if (most == 0) {
+                    slot.entry.release();
+                    return false;
+                }
+                const run = lane.oldestAdmissionPicks(shared.kind, shared.skip, slot.picks[0..most]);
+                if (run.len == 0) {
+                    if (slot.index == 0 and shared.skip == null and shared.preparation.pending()) slot.flag = .empty;
+                    slot.entry.release();
+                    return false;
+                }
+                slot.width = run.len;
+                shared.left -|= run.len;
+                slot.starting = if (shared.start) |chosen| if (lane.engine.batches()) T.Starting{ .start = chosen, .selector = lane.host.storedSelector() } else null else null;
+                for (run, 0..) |pick, i| {
+                    const prepared: ?*const model_admission_domain.AdmissionPreparation = if (i == 0 and slot.index == 0 and shared.skip == null) shared.preparation else null;
+                    slot.inputs[i] = T.input(lane, shared.kind, pick.session, i, prepared, &slot.contexts[i]);
+                }
+                slot.inputs[0].starting = if (slot.starting) |*value| value else null;
+                const options: Group.Options = .{
+                    .credit = most,
+                    .stop_on_first_deferred = slot.inputs[0].preparation != null,
+                    .faults = shared.faults,
+                    .before_commit = if (shared.faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+                };
+                slot.resumable.start(&slot.entry, slot.inputs[0..run.len], slot.answers[0..run.len], options);
+                return true;
+            }
+
+            fn finishLane(item: *Queue.SetItem) void {
+                const slot = slotOf(item);
+                if (!item.began) return;
+                const lane = Lane.fromContext(item.context);
+                slot.resumable.deinit();
+                var admissions: ModelAdmissions = .{ .out = slot.admitted[0..] };
+                var stale: T.Stale = .{};
+                var result: anyerror!usize = 0;
+                if (slot.resumable.outcome) |selected| {
+                    if (T.oldestDeferred(slot.answers[0..slot.width], selected)) slot.flag = .deferred;
+                    result = T.gather(slot.answers[0..slot.width], selected, &admissions, &stale);
+                } else |err| {
+                    result = err;
+                }
+                if (result) |_| {
+                    if (lane.ready.trusted() and stale.indices.len != 0) {
+                        var reader: ReadAccess = .open(&slot.entry);
+                        for (stale.indices.slice()) |i| lane.destination().refreshModel(&reader, slot.inputs[i].session, stale.stopped.isSet(i), lane.host.servedSet()) catch |err| {
+                            lane.ready.distrust();
+                            result = err;
+                            break;
+                        };
+                        reader.deinit();
+                    }
+                    if (result) |_| {
+                        if (admissions.len == 0 and stale.indices.len != 0 and slot.flag == .none) slot.flag = .stale;
+                    } else |_| {}
+                } else |_| {}
+                slot.result = slot.entry.finish(error{}, result);
+                slot.n = admissions.len;
+                slot.entry.release();
+            }
+
+            fn redoLane(item: *Queue.SetItem) void {
+                const slot = slotOf(item);
+                var lost: ModelAdmissions = .{ .out = slot.admitted[0..slot.n], .len = slot.n };
+                discardAdmissions(&lost, slot.shared.start);
+                slot.n = 0;
+                if (slot.credited) {
+                    slot.shared.left += slot.width;
+                    slot.shared.lanes_left += 1;
+                }
+                slot.credited = false;
+                item.began = admitModelLaneHeld(item);
+                if (item.began) {
+                    slot.resumable.outcome = transition.drive(Group.Resumable.Error!transition.Selection, &slot.resumable);
+                    finishLane(item);
+                }
+            }
+
+            fn stamp(item: *Queue.SetItem) void {
+                const slot = slotOf(item);
+                const lane = Lane.fromContext(item.context);
+                for (slot.admitted[0..slot.n]) |*answer| answer.* = watchedFrom(lane, answer.*).?;
+                if (slot.n != 0) lane.host.turnServed(lane);
+            }
+        };
+        comptime std.debug.assert(@sizeOf(Slot) <= 60 * 1024);
+        batch.len = 0;
+        var completion: Queue.Completion = .rejected;
+        errdefer if (completion == .rejected) discardAdmissions(batch, start);
+        if (batch.out.len == 0) return 0;
+        const selected = switch (try self.admissionSelect(admission_kind, preparation, batch.out.len)) {
+            .done => return 0,
+            .work => |work| work,
+        };
+        if (selected.select.target != null) return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
+        var order: TurnOrder = .{};
+        if (self.lanes().len == 1) {
+            order.lanes[0] = 0;
+            order.len = 1;
+        } else {
+            order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.model});
+        }
+        if (order.len == 0) return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
+        std.debug.assert(start == null or self.lanes().len == 1);
+        if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
+        var shared: Shared = .{
+            .kind = admission_kind,
+            .faults = faults,
+            .start = start,
+            .preparation = preparation,
+            .skip = selected.select.skip,
+            .left = batch.out.len,
+            .lanes_left = order.len,
+        };
+        var slots: [compiled_lanes]Slot = undefined;
+        var set: [compiled_lanes]Queue.SetItem = undefined;
+        const count: usize = order.len;
+        for (order.lanes[0..count], 0..) |index, n| {
+            const lane = &self.lanes()[index];
+            const slot = &slots[n];
+            slot.shared = &shared;
+            slot.index = n;
+            slot.n = 0;
+            slot.flag = .none;
+            slot.result = 0;
+            const member: engine_api.Member = .of(Group.Resumable, &slot.resumable, &lane.engine);
+            set[n] = .{
+                .context = lane,
+                .run = &slot.resumable,
+                .begin = &Slot.admitModelLaneHeld,
+                .end = &Slot.finishLane,
+                .rerun = &Slot.redoLane,
+                .after = &Slot.stamp,
+                .advance = member.advance,
+                .answered = member.answered,
+                .awaitAnswer = member.awaitAnswer,
+            };
+        }
+        if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
+        self.queue().writeSet(set[0..count], Lane.driveSet);
+        if (faults.admission_timing) |timing| timing.released_ns = Faults.AdmissionTiming.now(self.io);
+        completion = .{ .accepted = null };
+        var failure: ?anyerror = null;
+        var flagged: ?*Lane = null;
+        for (slots[0..count], set[0..count]) |*slot, done| {
+            if (done.completion.lost()) {
+                var lost: ModelAdmissions = .{ .out = slot.admitted[0..slot.n], .len = slot.n };
+                discardAdmissions(&lost, start);
+                failure = failure orelse error.StoreFenced;
+                continue;
+            }
+            for (slot.admitted[0..slot.n]) |admission| batch.add(admission);
+            if (slot.result) |_| {} else |err| failure = failure orelse err;
+            if (slot.flag != .none and flagged == null) flagged = Lane.fromContext(done.context);
+        }
+        if (failure) |err| {
+            preparation.deinit();
+            return err;
+        }
+        if (flagged) |lane| if (batch.len < batch.out.len) {
+            var rest: ModelAdmissions = .{ .out = batch.out[batch.len..] };
+            defer batch.len += rest.len;
+            _ = try self.admitModelsFrom(lane, admission_kind, faults, start, preparation, &rest, .{ .select = .{ .skip = shared.skip } }, &completion);
+            return batch.len + rest.len;
+        };
+        if (shared.skip == null and preparation.pendingReady()) preparation.deinit();
+        if (batch.len == 0 and shared.skip == null and batch.out.len != 1 and preparation.pending()) {
+            return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, .{ .select = .{ .skip = preparation.owner() } }, &completion);
+        }
+        return batch.len;
+    }
+
     fn admissionSelect(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize) !union(enum) { done, work: model_admission_domain.AdmitModel.Work } {
         var work: model_admission_domain.AdmitModel.Work = .{ .select = .{} };
         if (preparation.pending()) {

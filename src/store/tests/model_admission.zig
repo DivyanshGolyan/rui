@@ -3863,3 +3863,86 @@ test "model admission returns exactly the healthy sibling saved by the final run
         }
     }.run);
 }
+
+fn admitSetFixture(case: *store_testing.Case, count: usize, comptime set: bool, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    for (0..count) |index| {
+        var key_buffer: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buffer, "set-{d}", .{index});
+        var message_buffer: [32]u8 = undefined;
+        const message = try std.fmt.bufPrint(&message_buffer, "set-message-{d}", .{index});
+        const session = try configureTestSession(&storage, key);
+        ids[index] = session.slice()[0..change_ring.id_bytes].*;
+        try submitTestMessage(&storage, &tmp, message, message, session.slice(), "q");
+    }
+    const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
+    defer mapped.unmap();
+    mapped.value.init();
+    defer mapped.value.deinit();
+    var batch: Store.ModelAdmissions = .{ .out = out };
+    if (set) return storage.admitModelSet(.message, .{}, null, mapped.value, &batch);
+    return storage.admitModelBatch(.message, .{}, null, mapped.value, &batch);
+}
+
+fn configuredIndex(ids: []const change_ring.Id, session: change_ring.Id) !usize {
+    for (ids, 0..) |id, index| {
+        if (std.mem.eql(u8, &id, &session)) return index;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a one-lane set admission matches the single-lane batch admission" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const width = @import("../transition.zig").cohort_max;
+            for ([_]usize{ 1, 2, width }) |count| {
+                var single_ids: [width]change_ring.Id = undefined;
+                var set_ids: [width]change_ring.Id = undefined;
+                var single_out: [width]model_admission_domain.AttemptAdmission = undefined;
+                var set_out: [width]model_admission_domain.AttemptAdmission = undefined;
+                const single = try admitSetFixture(case, count, false, &single_ids, &single_out);
+                const set = try admitSetFixture(case, count, true, &set_ids, &set_out);
+                try std.testing.expectEqual(single, set);
+                for (single_out[0..single], set_out[0..set]) |expected, actual| {
+                    try std.testing.expectEqual(try configuredIndex(single_ids[0..count], expected.session), try configuredIndex(set_ids[0..count], actual.session));
+                    try std.testing.expectEqual(expected.permit.binding.operation_id, actual.permit.binding.operation_id);
+                }
+            }
+        }
+    }.run);
+}
+
+test "store.mysql set admission takes one attempt per lane in one queue take" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const first = try store_testing.configureTestSessionHomedOn(&storage, 0, store_core.compiled_lanes, "set-lane-a");
+    const second = try store_testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "set-lane-b");
+    try submitTestMessage(&storage, &tmp, "set-lane-message-a", "set-lane-message-a", first.slice(), "q");
+    try submitTestMessage(&storage, &tmp, "set-lane-message-b", "set-lane-message-b", second.slice(), "q");
+    const ids = [_]change_ring.Id{ first.slice()[0..change_ring.id_bytes].*, second.slice()[0..change_ring.id_bytes].* };
+    var seen = [_]bool{ false, false };
+    var total: usize = 0;
+    for (0..4) |_| {
+        if (total == 2) break;
+        const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
+        defer mapped.unmap();
+        mapped.value.init();
+        defer mapped.value.deinit();
+        var out: [2]model_admission_domain.AttemptAdmission = undefined;
+        var batch: Store.ModelAdmissions = .{ .out = &out };
+        _ = try storage.admitModelSet(.message, .{}, null, mapped.value, &batch);
+        for (batch.items()) |admission| seen[try configuredIndex(&ids, admission.session)] = true;
+        total += batch.items().len;
+    }
+    try std.testing.expectEqual(@as(usize, 2), total);
+    try std.testing.expect(seen[0] and seen[1]);
+}

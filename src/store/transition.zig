@@ -1258,6 +1258,7 @@ pub fn Plan(comptime T: type) type {
             retryable: bool,
             survey: store_core.SurveyPass,
             delay: Delay,
+            outcome: anyerror!Selection = undefined,
 
             pub fn start(r: *Resumable, entry: *const store_core.Entry, inputs: []const T.Input, answers: []Answer, options: Options) void {
                 r.entry = entry;
@@ -1275,6 +1276,19 @@ pub fn Plan(comptime T: type) type {
 
             pub fn deinit(r: *Resumable) void {
                 r.endAttempt();
+            }
+
+            pub fn settled(r: *Resumable) bool {
+                switch (r.advance()) {
+                    .pending => {
+                        if (builtin.is_test) Delay.note(Resumable);
+                        return false;
+                    },
+                    .done => |result| {
+                        r.outcome = result;
+                        return true;
+                    },
+                }
             }
 
             pub fn advance(r: *Resumable) Progress(Error!Selection) {
