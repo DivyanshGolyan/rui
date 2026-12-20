@@ -7968,50 +7968,115 @@ test "model preparation rounds drive each lane's pages through the page source" 
     }
 }
 
-test "lane page reads hand all rounds to a page source's proceedSet once" {
-    const SetPages = struct {
-        proceed_calls: usize = 0,
-        set_calls: usize = 0,
-        seen: usize = 0,
-        seen_reads: usize = 0,
+test "store pages proceedSet drives real preparations like a one-page reference" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    const Case = struct { stale: ?usize };
+    const cases = [_]Case{ .{ .stale = null }, .{ .stale = 1 } };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        var storage: store_module.Store = undefined;
+        try testing.testingSqliteStore(&storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        const first_session = try testing.configureTestSession(&storage, "lane-zero");
+        try testing.submitTestMessage(&storage, &tmp, "lane-zero-task", "lane-zero-task", first_session.slice(), "work");
+        const second_session = try testing.configureTestSession(&storage, "lane-one");
+        try testing.submitTestMessage(&storage, &tmp, "lane-one-task", "lane-one-task", second_session.slice(), "work");
+        const third_session = try testing.configureTestSession(&storage, "lane-two");
+        try testing.submitTestMessage(&storage, &tmp, "lane-two-task", "lane-two-task", third_session.slice(), "work");
+        var permits: [3]store_module.DispatchPermit = undefined;
+        for (&permits) |*permit| permit.* = (try storage.admitNextModelAttempt(.{})).?.permit;
 
-        fn proceed(self: *@This(), binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) model_adapter.PreparationProgress {
-            _ = binding;
-            _ = preparation;
-            self.proceed_calls += 1;
-            return .pending;
+        var host = Fixture{
+            .io = io,
+            .allocator = std.testing.allocator,
+            .lease = undefined,
+            .store = &storage,
+        };
+        var host_parts: TestParts = undefined;
+        host_parts.attach(&host, undefined);
+        var records: [3]execution.CustodyRecord = @splat(.{});
+        var execution_state: execution_owner.Execution = undefined;
+        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
+        const shared = testing_parts.sharedOf(&host);
+        const store_pages: StorePages = .{ .store = shared.store, .probes = shared.probes };
+
+        var tokens: [3]execution.CustodyToken = undefined;
+        var attached: [3]store_module.AttemptBinding = undefined;
+        var preparations: [3]model_adapter.Preparation = undefined;
+        var references: [3]model_adapter.Preparation = undefined;
+        var retained: [3]?named_scratch.Owner = @splat(null);
+        var reference_retained: [3]?named_scratch.Owner = @splat(null);
+        for (0..3) |lane| {
+            tokens[lane] = execution_state.custody.reserve().?;
+            attached[lane] = try execution_state.custody.attach(tokens[lane], &permits[lane]);
+            preparations[lane].page.open(attached[lane]);
+            try preparations[lane].init(io, root, .{ .used = &host.scratch_used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained[lane]);
+            references[lane].page.open(attached[lane]);
+            try references[lane].init(io, root, .{ .used = &host.scratch_used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &reference_retained[lane]);
+        }
+        defer for (&preparations) |*preparation| {
+            if (preparation.state.active) preparation.cancel();
+        };
+        defer for (&references) |*reference| {
+            if (reference.state.active) reference.cancel();
+        };
+
+        var rounds: [3]LaneRound = undefined;
+        for (0..3) |lane| {
+            const progress: model_adapter.PreparationProgress = if (lane == 2)
+                .pending
+            else
+                preparations[lane].advance(model_adapter.preparation_byte_allowance, model_adapter.preparation_item_allowance);
+            rounds[lane] = .{
+                .preparation = &preparations[lane],
+                .slot = undefined,
+                .owner = .{ .token = tokens[lane], .binding = attached[lane] },
+                .progress = progress,
+            };
+        }
+        for (0..2) |lane| try std.testing.expect(std.meta.activeTag(rounds[lane].progress) == .read);
+        try std.testing.expect(std.meta.activeTag(rounds[2].progress) == .pending);
+        if (case.stale) |lane| preparations[lane].page.binding.turn_id += 1;
+        const stages = [_]@TypeOf(preparations[0].state.stage){ preparations[0].state.stage, preparations[1].state.stage, preparations[2].state.stage };
+
+        var passes: usize = 0;
+        while (pagesNeeded(rounds[0..])) : (passes += 1) {
+            try std.testing.expect(passes < 1024);
+            store_pages.proceedSet(rounds[0..]);
         }
 
-        pub fn proceedSet(self: *@This(), rounds: []LaneRound) void {
-            self.set_calls += 1;
-            self.seen = rounds.len;
-            for (rounds) |*round| {
-                if (std.meta.activeTag(round.progress) != .read) continue;
-                self.seen_reads += 1;
-                round.progress = .pending;
+        try std.testing.expect(std.meta.activeTag(rounds[2].progress) == .pending);
+        try std.testing.expectEqual(stages[2], preparations[2].state.stage);
+        try std.testing.expect(preparations[2].state.active);
+        if (case.stale) |stale| {
+            try std.testing.expect(std.meta.activeTag(rounds[stale].progress) == .failed);
+            try std.testing.expect(rounds[stale].progress.failed == error.StaleAttemptBinding);
+            try std.testing.expectEqual(stages[stale], preparations[stale].state.stage);
+            try std.testing.expect(preparations[stale].state.active);
+            try std.testing.expect(preparations[stale].page.read != null);
+        }
+        for (0..2) |lane| {
+            if (case.stale == lane) continue;
+            var reference_progress = references[lane].advance(model_adapter.preparation_byte_allowance, model_adapter.preparation_item_allowance);
+            while (std.meta.activeTag(reference_progress) == .read) {
+                try storage.readRequestPage(&references[lane].page);
+                reference_progress = references[lane].proceed();
             }
+            try std.testing.expectEqual(std.meta.activeTag(reference_progress), std.meta.activeTag(rounds[lane].progress));
+            try std.testing.expectEqual(references[lane].state.stage, preparations[lane].state.stage);
+            try std.testing.expectEqual(references[lane].state.active, preparations[lane].state.active);
         }
-    };
-    var preparations: [4]model_adapter.Preparation = undefined;
-    var rounds: [4]LaneRound = undefined;
-    const progress = [_]model_adapter.PreparationProgress{ .read, .pending, .read, .{ .failed = error.ScriptedPageRead } };
-    for (0..rounds.len) |index| {
-        const round: *LaneRound = &rounds[index];
-        round.* = .{ .preparation = &preparations[index], .slot = undefined, .owner = undefined, .progress = progress[index] };
+
+        for (0..3) |lane| {
+            try execution_state.custody.detach(tokens[lane]);
+            try execution_state.custody.cleanupComplete(tokens[lane]);
+        }
+        try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
     }
-    var source = SetPages{};
-
-    readLanePages(&source, rounds[0..]);
-
-    try std.testing.expectEqual(@as(usize, 1), source.set_calls);
-    try std.testing.expectEqual(@as(usize, 0), source.proceed_calls);
-    try std.testing.expectEqual(@as(usize, 4), source.seen);
-    try std.testing.expectEqual(@as(usize, 2), source.seen_reads);
-    try std.testing.expect(std.meta.activeTag(rounds[0].progress) == .pending);
-    try std.testing.expect(std.meta.activeTag(rounds[1].progress) == .pending);
-    try std.testing.expect(std.meta.activeTag(rounds[2].progress) == .pending);
-    try std.testing.expect(std.meta.activeTag(rounds[3].progress) == .failed);
-    try std.testing.expect(rounds[3].progress.failed == error.ScriptedPageRead);
 }
 
 test "retained named scratch blocks its slot until the same owner reclaims" {
