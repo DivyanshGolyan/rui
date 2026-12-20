@@ -1921,22 +1921,26 @@ pub const Store = struct {
         }
         errdefer preparation.deinit();
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-        while (true) switch (try self.queue().writeWithCompletion(admitModelsWatched, self.modelLane(work), .{ admission_kind, faults, start, preparation, batch, work }, &completion)) {
-            .done => |n| {
-                if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
-                work = .{ .select = .{ .skip = preparation.owner() } };
-            },
-            .next => |next| {
-                if (work == .freeze and self.queue().defers()) try self.settle();
-                work = next;
-            },
-        };
+        while (true) {
+            const lane = try self.modelLane(work);
+            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, &completion)) {
+                .done => |n| {
+                    if (n != 0) try self.markTurnServed(lane);
+                    if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
+                    work = .{ .select = .{ .skip = preparation.owner() } };
+                },
+                .next => |next| {
+                    if (work == .freeze and self.queue().defers()) try self.settle();
+                    work = next;
+                },
+            }
+        }
     }
 
-    fn modelLane(self: *Store, work: model_admission_domain.AdmitModel.Work) *Lane {
+    fn modelLane(self: *Store, work: model_admission_domain.AdmitModel.Work) error{StoreFenced}!*Lane {
         if (work == .freeze) return self.bindTo(&work.freeze.session);
         if (work.select.target) |target| return self.bindTo(&target);
-        return self.bind();
+        return try self.pickTurn(.model);
     }
 
     pub const TurnRequest = enum { model, bash, core, action, retry };
@@ -1956,6 +1960,24 @@ pub const Store = struct {
         if (count == 1) return;
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.turns.served(lane.index, @intCast(count));
+    }
+
+    fn pickTurn(self: *Store, request: TurnRequest) error{StoreFenced}!*Lane {
+        if (self.lanes().len == 1) return self.bind();
+        return self.queue().run(pickTurnHeld, self.bind(), .{request});
+    }
+
+    fn pickTurnHeld(lane: *Lane, request: TurnRequest) error{}!*Lane {
+        return lane.host.turnLane(request);
+    }
+
+    fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
+        if (self.lanes().len == 1) return;
+        return self.queue().run(markTurnServedHeld, lane, .{});
+    }
+
+    fn markTurnServedHeld(lane: *Lane) error{}!void {
+        lane.host.turnServed(lane);
     }
 
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
@@ -2003,7 +2025,7 @@ pub const Store = struct {
     pub fn admitModelPassForTesting(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, out: []AttemptAdmission, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
         comptime std.debug.assert(@import("builtin").is_test);
         var batch: ModelAdmissions = .{ .out = out };
-        return self.queue().write(admitModelsWatched, self.modelLane(work), .{ admission_kind, Faults{}, null, preparation, &batch, work });
+        return self.queue().write(admitModelsWatched, try self.modelLane(work), .{ admission_kind, Faults{}, null, preparation, &batch, work });
     }
 
     fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
@@ -2150,9 +2172,15 @@ pub const Store = struct {
         defer admissions.chosen = null;
         while (true) {
             admissions.routed = null;
-            const lane = if (admissions.chosen) |pick| self.bindTo(&pick.session) else self.bind();
+            const lane = if (admissions.chosen) |pick| self.bindTo(&pick.session) else try self.pickTurn(.bash);
             try self.queue().write(admitBashWatched, lane, .{ capacity, timeout_ms, faults, admissions });
-            const next = admissions.routed orelse return;
+            const next = admissions.routed orelse {
+                for (admissions.answered()) |answer| if ((answer catch null) != null) {
+                    try self.markTurnServed(lane);
+                    break;
+                };
+                return;
+            };
             admissions.chosen = next;
         }
     }
