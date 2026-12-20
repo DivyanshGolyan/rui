@@ -28,18 +28,6 @@ pub const Measurement = struct {
     }
 };
 
-pub const HostCap = struct {
-    loop_tid: std.Thread.Id = 0,
-    take_wait_ns: u64 = 0,
-    take_waits: u64 = 0,
-    sync_wait_ns: [20]u64 = @splat(0),
-    sync_waits: [20]u64 = @splat(0),
-    pub fn onLoop(self: *const HostCap) bool {
-        return self.loop_tid != 0 and std.Thread.getCurrentId() == self.loop_tid;
-    }
-};
-pub var hostcap: HostCap = .{};
-
 pub const Queue = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
@@ -376,12 +364,7 @@ pub const Queue = struct {
         if (self.tail) |tail| tail.next = job else self.head = job;
         self.tail = job;
         self.mutex.unlock(self.io);
-        const probe_at: u64 = if (hostcap.onLoop()) @intCast(std.Io.Clock.awake.now(self.io).nanoseconds) else 0;
         job.done.waitUncancelable(self.io);
-        if (probe_at != 0) {
-            hostcap.take_wait_ns += @as(u64, @intCast(std.Io.Clock.awake.now(self.io).nanoseconds)) - probe_at;
-            hostcap.take_waits += 1;
-        }
         if (!job.handed) return false;
         self.owner.store(std.Thread.getCurrentId(), .monotonic);
         return true;
