@@ -12,8 +12,6 @@ import (
 	"rui/tests/loadgen/clock"
 )
 
-// Health limits (contract section 7). A breach makes the verdict "invalid"; it never
-// changes the status of the run.
 const (
 	limitFrameLateP99Ns   int64   = 5e6
 	limitReleaseLateP99Ns int64   = 5e6
@@ -49,7 +47,6 @@ type measuredOut struct {
 	BlockedP99Ns     int64   `json:"blocked_p99_ns"`
 }
 
-// histo is a copy of a runtime/metrics float64 histogram.
 type histo struct {
 	counts  []uint64
 	buckets []float64
@@ -65,8 +62,6 @@ func readSched() (histo, error) {
 	return histo{counts: slices.Clone(h.Counts), buckets: slices.Clone(h.Buckets)}, nil
 }
 
-// schedP99Ns is the p99 of the scheduler latency samples taken between start and end.
-// The value is the upper bound of the bucket holding the 99th sample.
 func schedP99Ns(start, end histo) (int64, error) {
 	if len(start.counts) != len(end.counts) || len(end.buckets) != len(end.counts)+1 {
 		return 0, fmt.Errorf("%s histogram changed shape", schedMetric)
@@ -104,8 +99,6 @@ func processCPU() (int64, error) {
 	return ru.Utime.Nano() + ru.Stime.Nano(), nil
 }
 
-// sampler watches process CPU share once a second and the scheduler latency histogram
-// between go and drained.
 type sampler struct {
 	cpus     int
 	prevWall int64
@@ -148,8 +141,6 @@ func (s *sampler) run() {
 	}
 }
 
-// sample adds the window since the last sample. A final window shorter than
-// minWindowNs is skipped because its share is too noisy to judge.
 func (s *sampler) sample(final bool) {
 	if s.cpuErr != nil {
 		return
@@ -169,7 +160,6 @@ func (s *sampler) sample(final bool) {
 	s.prevWall, s.prevCPU = wall, cpu
 }
 
-// finish stops the CPU sampler and reads the scheduler histogram. It is safe to call twice.
 func (s *sampler) finish() {
 	s.once.Do(func() {
 		close(s.stop)
@@ -194,7 +184,6 @@ func p99(v []int64) int64 {
 	return v[(len(v)*99+99)/100-1]
 }
 
-// assess computes the health verdict of a finished run from its ledger rows.
 func assess(calls []*callRow, users []*userRow, s *sampler) healthOut {
 	var frame, dispatch, blocked, release []int64
 	var frameMax int64

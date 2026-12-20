@@ -445,6 +445,13 @@ def reach_map(paths, load=fixture_reach.load):
     return reach
 
 
+def loadgen_check(go_path):
+    if go_path:
+        return ["env", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local", "sh", "-c",
+                "cd tests/loadgen && go vet ./... && go test ./..."]
+    return Skipped("go is not on PATH: PR CI runs it")
+
+
 def checks(paths, available, base, mode="default", mysql=False, reach=None):
     paths = sorted(set(paths))
     if not paths:
@@ -500,11 +507,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
                     command.extend(["-k", test])
             yield f"tests/ci: {module}", command
     if development["loadgen"]:
-        if shutil.which("go"):
-            yield "loadgen", ["env", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local", "sh", "-c",
-                              "cd tests/loadgen && go vet ./... && go test ./..."]
-        else:
-            yield "loadgen", Skipped("go is not on PATH: PR CI runs it")
+        yield "loadgen", loadgen_check(shutil.which("go"))
     python = [path for path in existing if path.endswith(".py")]
     if python:
         yield "undefined Python names", [sys.executable, "-m", "ruff", "check", "--select", "F821", *python]

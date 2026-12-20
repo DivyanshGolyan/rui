@@ -8,21 +8,16 @@ import (
 	"io"
 )
 
-// ctlMsg is one line the runner sends on stdin (contract section 5).
 type ctlMsg struct {
 	Type   string          `json:"type"`
 	Reason string          `json:"reason"`
 	Users  json.RawMessage `json:"users"`
 }
 
-// ctlBad is a stdin line that could not be read.
 type ctlBad struct{ reason string }
 
-// ctlEOF is stdin closing.
 type ctlEOF struct{}
 
-// readControl reads runner lines and passes each to post until post returns false,
-// stdin fails, or stdin closes. It runs in its own goroutine and never writes stdout.
 func readControl(r io.Reader, post func(any) bool) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
@@ -47,7 +42,6 @@ func readControl(r io.Reader, post func(any) bool) {
 	post(ctlEOF{})
 }
 
-// Messages the generator prints on stdout.
 type (
 	listeningMsg struct {
 		Type          string `json:"type"`
@@ -78,7 +72,6 @@ type (
 	}
 )
 
-// say writes one control message as a line on stdout. Errors go to stderr.
 func say(stdout, stderr io.Writer, v any) {
 	b, err := json.Marshal(v)
 	if err != nil {

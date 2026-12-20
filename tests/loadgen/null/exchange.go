@@ -14,14 +14,10 @@ import (
 	"time"
 )
 
-// stallDuration is how long a stall-reader fault stops reading. It is a variable so tests can
-// shorten it.
 var stallDuration = 5 * time.Second
 
-// maxEventBytes bounds one SSE line. The response.completed line carries the whole reply.
 const maxEventBytes = 64 << 20
 
-// call is a function_call item of a reply, and the same item echoed in a follow-up request.
 type call struct {
 	Name      string `json:"name"`
 	CallID    string `json:"call_id"`
@@ -40,8 +36,6 @@ type outputItem struct {
 	call
 }
 
-// exchangeCopies posts body copies times at once and waits for all of them. It returns the first
-// copy's tool call, or nil when that reply is a final answer.
 func exchangeCopies(ctx context.Context, cfg config, body []byte, copies int, stall bool) (*call, error) {
 	results := make([]*call, copies)
 	errs := make([]error, copies)
@@ -57,7 +51,6 @@ func exchangeCopies(ctx context.Context, cfg config, body []byte, copies int, st
 	return results[0], errors.Join(errs...)
 }
 
-// exchange posts one request and reads its reply. With stall it waits before reading the body.
 func exchange(ctx context.Context, cfg config, body []byte, stall bool) (*call, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.url, bytes.NewReader(body))
 	if err != nil {
@@ -80,7 +73,6 @@ func exchange(ctx context.Context, cfg config, body []byte, stall bool) (*call, 
 	return readReply(resp.Body)
 }
 
-// readReply reads one SSE reply to [DONE] and returns its function call, or nil for a final answer.
 func readReply(r io.Reader) (*call, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(nil, maxEventBytes)

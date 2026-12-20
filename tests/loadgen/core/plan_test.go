@@ -22,7 +22,6 @@ const (
 	agentMid    = `{"agent":1,"turn":1,"call":0,"offset_ns":0,"prompt":"p1","first_ns":1,"finish_ns":1,"reply_bytes":1,"action":null}`
 )
 
-// writePlanFiles writes plan.json and steps.ndjson into a new directory.
 func writePlanFiles(t *testing.T, header, rows string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -35,11 +34,8 @@ func writePlanFiles(t *testing.T, header, rows string) string {
 	return dir
 }
 
-// lines joins rows into steps.ndjson content with a trailing newline.
 func lines(rows ...string) string { return strings.Join(rows, "\n") + "\n" }
 
-// edit replaces the first old in s with repl; a missing old leaves s
-// unchanged, so the test then fails on the unexpected success.
 func edit(s, old, repl string) string { return strings.Replace(s, old, repl, 1) }
 
 func digestOf(parts ...string) string {
@@ -118,7 +114,6 @@ func TestLoadPlanRejects(t *testing.T) {
 	cases := []struct {
 		name, header, rows, want string
 	}{
-		// plan.json, contract section 1
 		{"header is null", "null", lines(row0, row1, row2), "must be a JSON object"},
 		{"header is not closed", `{"version":1,`, lines(row0, row1, row2), "unexpected end of JSON input"},
 		{"header unknown key", edit(validHeader, `"reply_line":"reply "}`, `"reply_line":"reply ","extra":1}`), lines(row0, row1, row2), "unknown field"},
@@ -134,7 +129,6 @@ func TestLoadPlanRejects(t *testing.T) {
 		{"timed without cutoff", timedNoCutoff, lines(row0, row1, row2), "timed plans need window_ns and cutoff_reply_bytes above 0"},
 		{"timed without window", timedNoWindow, lines(row0, row1, row2), "timed plans need window_ns and cutoff_reply_bytes above 0"},
 
-		// steps.ndjson: order of rows
 		{"first row is agent 1", validHeader, lines(row2, row0, row1), "the first row must be agent 0 turn 0 call 0"},
 		{"first row is call 1", validHeader, lines(row1, row0, row2), "the first row must be agent 0 turn 0 call 0"},
 		{"agent beyond plan", validHeader, lines(row0, row1, edit(row2, `"agent":1`, `"agent":2`)), "agent 2 is beyond the 2 agents in plan.json"},
@@ -147,25 +141,21 @@ func TestLoadPlanRejects(t *testing.T) {
 		{"agent starts mid-turn", validHeader, lines(row0, row1, agentMid), "out of order: agent 1 must start at turn 0 call 0"},
 		{"last agent ends with tool call", validHeader, lines(row0, row1, edit(row2, `"action":null`, `"action":`+shellAction)), "steps.ndjson: agent 1 ends with a tool call, not a final answer"},
 
-		// steps.ndjson: offset_ns
 		{"offset missing on first row", validHeader, lines(row0, row1, edit(row2, `"offset_ns":0,`, ``)), "offset_ns is required on an agent's first row"},
 		{"offset null on first row", validHeader, lines(row0, row1, edit(row2, `"offset_ns":0`, `"offset_ns":null`)), "offset_ns is required on an agent's first row"},
 		{"offset on later row", validHeader, lines(row0, edit(row1, `"call":1,`, `"call":1,"offset_ns":5,`), row2), "offset_ns is only allowed on an agent's first row"},
 		{"offset negative", validHeader, lines(edit(row0, `"offset_ns":100`, `"offset_ns":-1`), row1, row2), "offset_ns must not be negative"},
 
-		// steps.ndjson: prompt
 		{"prompt missing on call 0", validHeader, lines(edit(row0, `"prompt":"p0",`, ``), row1, row2), "prompt is required on call 0"},
 		{"prompt empty on call 0", validHeader, lines(edit(row0, `"prompt":"p0"`, `"prompt":""`), row1, row2), "prompt is required on call 0"},
 		{"prompt on call 1", validHeader, lines(row0, edit(row1, `"call":1,`, `"call":1,"prompt":"x",`), row2), "prompt is only allowed on call 0"},
 		{"duplicate prompt", validHeader, lines(row0, row1, edit(row2, `"prompt":"p1"`, `"prompt":"p0"`)), "duplicate prompt on agent 1 turn 0"},
 
-		// steps.ndjson: timing
 		{"finish_ns and events_per_s", validHeader, lines(row0, edit(row1, `"events_per_s":5`, `"finish_ns":30,"events_per_s":5`), row2), "give finish_ns or events_per_s, not both"},
 		{"neither finish_ns nor events_per_s", validHeader, lines(row0, edit(row1, `"events_per_s":5,`, ``), row2), "finish_ns or events_per_s is required"},
 		{"finish_ns before first_ns", validHeader, lines(edit(row0, `"finish_ns":20`, `"finish_ns":5`), row1, row2), "finish_ns is before first_ns"},
 		{"events_per_s zero", validHeader, lines(row0, edit(row1, `"events_per_s":5`, `"events_per_s":0`), row2), "events_per_s must be positive"},
 
-		// steps.ndjson: action
 		{"action is not an object", validHeader, lines(edit(row0, shellAction, `"shell"`), row1, row2), "action must be an object or null"},
 		{"action kind missing", validHeader, lines(edit(row0, `"kind":"shell",`, ``), row1, row2), `missing key "kind"`},
 		{"action kind empty", validHeader, lines(edit(row0, `"kind":"shell"`, `"kind":""`), row1, row2), "action kind is empty"},
@@ -174,7 +164,6 @@ func TestLoadPlanRejects(t *testing.T) {
 		{"action sleep_ns wrong type", validHeader, lines(edit(row0, `"sleep_ns":0`, `"sleep_ns":"0"`), row1, row2), "action sleep_ns:"},
 		{"action sleep_ns null", validHeader, lines(edit(row0, `"sleep_ns":0`, `"sleep_ns":null`), row1, row2), `missing key "sleep_ns"`},
 
-		// steps.ndjson: row shape
 		{"row missing reply_bytes", validHeader, lines(row0, edit(row1, `"reply_bytes":6,`, ``), row2), `missing key "reply_bytes"`},
 		{"row unknown key", validHeader, lines(row0, edit(row1, `"call":1,`, `"call":1,"extra":1,`), row2), "unknown field"},
 		{"row agent null", validHeader, lines(edit(row0, `"agent":0`, `"agent":null`), row1, row2), "must not be null"},

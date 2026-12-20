@@ -9,8 +9,6 @@ import (
 	"testing"
 )
 
-// golden is one case written by testdata/gen_golden.py: the Python reference's reply as the
-// SSE bytes it sends, split into events by event_lengths.
 type golden struct {
 	ResponseID  string `json:"response_id"`
 	ReplyLine   string `json:"reply_line"`
@@ -143,7 +141,6 @@ func TestAppendReusedBufferMatchesNil(t *testing.T) {
 	}
 }
 
-// refDelta is a text delta event as a struct, the form the events were once encoded from.
 type refDelta struct {
 	Type           string     `json:"type"`
 	SequenceNumber int        `json:"sequence_number"`
@@ -154,7 +151,6 @@ type refDelta struct {
 	Logprobs       []struct{} `json:"logprobs"`
 }
 
-// refEvent is the reference encoding of payload: the struct encoder, HTML escaping off.
 func refEvent(t *testing.T, payload any) []byte {
 	t.Helper()
 	var buf bytes.Buffer

@@ -9,12 +9,11 @@ import (
 	"time"
 )
 
-// agent is one open agent. Its context ends when the generator closes it.
 type agent struct {
 	id     int
 	ctx    context.Context
 	cancel context.CancelFunc
-	first  atomic.Bool // set by the first exchange, so stall-reader stalls once
+	first  atomic.Bool
 }
 
 func (s *session) openAgent(id int) {
@@ -22,7 +21,6 @@ func (s *session) openAgent(id int) {
 	s.agents[id] = &agent{id: id, ctx: ctx, cancel: cancel}
 }
 
-// runTurn plays one turn in its own goroutine. A failure is reported on stderr; the socket is not told.
 func (s *session) runTurn(a *agent, turn int, text string) {
 	defer s.turns.Done()
 	if err := s.play(a, text); err != nil && a.ctx.Err() == nil {
@@ -30,8 +28,6 @@ func (s *session) runTurn(a *agent, turn int, text string) {
 	}
 }
 
-// play sends the user text, then answers each tool call with its output until the model gives a
-// final answer.
 func (s *session) play(a *agent, text string) error {
 	var calls []call
 	for {
@@ -67,8 +63,6 @@ func (s *session) play(a *agent, text string) error {
 
 var sleepRE = regexp.MustCompile(`^sleep ([0-9]+(?:\.[0-9]+)?)`)
 
-// sleepFor returns the leading "sleep N" of a tool call's cmd, so the fake agent waits as long as
-// the real command would. Any other command takes no time.
 func sleepFor(arguments string) (time.Duration, error) {
 	var args map[string]any
 	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
@@ -82,7 +76,6 @@ func sleepFor(arguments string) (time.Duration, error) {
 	return time.ParseDuration(m[1] + "s")
 }
 
-// sleepCtx waits for d or until ctx ends, whichever comes first.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()

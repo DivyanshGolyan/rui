@@ -5,10 +5,8 @@ import (
 	"strings"
 )
 
-// bashOutput is the output every tool call of the fake agent returns.
 const bashOutput = "Bash succeeded. Exit code: 0.\nstdout:\n"
 
-// modelName is the model field of every request; the fake model ignores it.
 const modelName = "null"
 
 type requestBody struct {
@@ -27,7 +25,6 @@ type inputText struct {
 	Text string `json:"text"`
 }
 
-// functionCallItem echoes a tool call the model made earlier in the turn.
 type functionCallItem struct {
 	Type string `json:"type"`
 	call
@@ -39,8 +36,6 @@ type functionOutputItem struct {
 	Output string `json:"output"`
 }
 
-// buildRequest returns the Responses request for one request of a turn: the preamble, the user
-// text, then each earlier call with its output. skipResult gives the last output the wrong call id.
 func buildRequest(preamble, text string, calls []call, skipResult bool) ([]byte, error) {
 	input := []any{
 		message{Role: "developer", Content: []inputText{{Type: "input_text", Text: preamble}}},
@@ -57,7 +52,6 @@ func buildRequest(preamble, text string, calls []call, skipResult bool) ([]byte,
 	return json.Marshal(requestBody{Model: modelName, Stream: true, Input: input})
 }
 
-// fillerText returns n bytes of developer text.
 func fillerText(n int) string {
 	return strings.Repeat(fillerLine, n/len(fillerLine)+1)[:n]
 }

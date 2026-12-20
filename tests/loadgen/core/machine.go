@@ -5,59 +5,47 @@ import (
 	"strings"
 )
 
-// Evidence is what one complete model request proved (contract section 3).
 type Evidence struct {
 	UserText string
 	Results  []Result
 	Bytes    int
 }
 
-// Result is one function_call_output of a request: its call id and output.
 type Result struct {
 	CallID, Output string
 }
 
-// Event is an input to the Machine. Times are CLOCK_MONOTONIC nanoseconds.
 type Event interface{ isEvent() }
 
 type (
-	// Start says the runner has said go.
 	Start struct{ Now int64 }
-	// Due says the timer asked for by SubmitAt has fired.
-	Due struct {
+	Due   struct {
 		Agent int
 		Now   int64
 	}
-	// Accepted says the harness acknowledged the turn's user message.
 	Accepted struct {
 		Agent, Turn int
 		Now         int64
 	}
-	// Rejected says the harness refused the turn's user message.
 	Rejected struct {
 		Agent, Turn int
 		Reason      string
 	}
-	// Request says one complete model request was received.
 	Request struct {
 		Ev  Evidence
 		Now int64
 	}
-	// ArgsWriting says the tool call arguments of a reply are about to be written.
 	ArgsWriting struct {
 		ResponseID string
 		Now        int64
 	}
-	// Sent says the last flush of a reply returned.
 	Sent struct {
 		ResponseID string
 		Now        int64
 	}
-	// Lost says a reply was cancelled or its connection lost before it was sent.
 	Lost struct {
 		ResponseID, Reason string
 	}
-	// Tick is periodic: it checks deadlines and whether the run has drained.
 	Tick struct{ Now int64 }
 )
 
@@ -71,23 +59,18 @@ func (Sent) isEvent()        {}
 func (Lost) isEvent()        {}
 func (Tick) isEvent()        {}
 
-// Effect is an output of the Machine: something the caller must do.
 type Effect interface{ isEffect() }
 
 type (
-	// SubmitAt asks for a Due event at At (a first turn only).
 	SubmitAt struct {
 		Agent int
 		At    int64
 	}
-	// Submit says to write the turn's user message now.
 	Submit struct {
 		Agent, Turn int
 		Text        string
 		DueNs       int64
 	}
-	// Reply says to stream one reply. Step is its plan row; a cutoff reply has
-	// no row (see Machine.startReply). Arguments is the rendered tool call.
 	Reply struct {
 		Agent, Turn, Call int
 		ResponseID        string
@@ -96,16 +79,12 @@ type (
 		ToolName          string
 		Arguments         string
 	}
-	// Proof says whether the tool result that answered an earlier tool reply
-	// carried its proof text: "verified" or "unproven".
 	Proof struct {
 		ResponseID string
 		State      string
 	}
-	// Drained says every agent is Done and nothing is owed. Emitted once.
 	Drained struct{ At int64 }
-	// Fail says the run failed. Emitted once; later events return nothing.
-	Fail struct{ Failure }
+	Fail    struct{ Failure }
 )
 
 func (SubmitAt) isEffect() {}
@@ -115,7 +94,6 @@ func (Proof) isEffect()    {}
 func (Drained) isEffect()  {}
 func (Fail) isEffect()     {}
 
-// Failure is the first cause of a failed run (contract section 5).
 type Failure struct {
 	Phase      string
 	Agent      int
@@ -127,7 +105,6 @@ type Failure struct {
 	Reason     string
 }
 
-// Cursor is an agent that has not finished, with what it still owes.
 type Cursor struct {
 	Agent, Turn int
 	State, Owed string
@@ -147,23 +124,21 @@ var stateNames = [...]string{"Offset", "Submit", "Streaming", "ResultDue", "Done
 
 func (s agentState) String() string { return stateNames[s] }
 
-// agent is one agent's progress through its rows.
 type agent struct {
 	rows       []Step
-	next       int // index of the next row to serve
+	next       int
 	state      agentState
 	since      int64
 	turn, call int
 	prompt     string
-	accepted   bool // the turn's user message was acknowledged
-	answered   bool // the turn's final answer was sent
+	accepted   bool
+	answered   bool
 	streaming  *reply
-	owedTool   *reply // a tool reply whose result is owed
+	owedTool   *reply
 	lastID     string
 	lastCall   int
 }
 
-// reply is one reply from the moment it is sent to the moment it is Sent.
 type reply struct {
 	id       string
 	agent    int
@@ -176,16 +151,14 @@ type reply struct {
 	argsAt   int64
 }
 
-// Machine owns the progress of every agent. It is driven by one caller at a
-// time and never blocks.
 type Machine struct {
 	hdr      Header
 	profile  *Profile
 	agents   []agent
-	owed     map[string]int    // prompt -> agent, for turns not yet finished
-	inflight map[string]*reply // replies not yet Sent
+	owed     map[string]int
+	inflight map[string]*reply
 	replies  int
-	open     int // agents not Done
+	open     int
 	started  bool
 	failed   bool
 	drained  bool
@@ -195,7 +168,6 @@ type Machine struct {
 	out      []Effect
 }
 
-// NewMachine returns a machine for plan, run against profile.
 func NewMachine(plan *Plan, profile *Profile) *Machine {
 	m := &Machine{
 		hdr:      plan.Header,
@@ -211,7 +183,6 @@ func NewMachine(plan *Plan, profile *Profile) *Machine {
 	return m
 }
 
-// Step applies one event and returns the effects the caller must perform.
 func (m *Machine) Step(ev Event) []Effect {
 	if m.failed {
 		return nil
@@ -246,12 +217,10 @@ func (m *Machine) Step(ev Event) []Effect {
 	return m.out
 }
 
-// Times returns start, begin and end of the run in nanoseconds.
 func (m *Machine) Times() (start, begin, end int64) {
 	return m.startNs, m.beginNs, m.endNs
 }
 
-// Cursors returns up to limit agents that are not Done, and how many there are.
 func (m *Machine) Cursors(limit int) (list []Cursor, total int) {
 	for i := range m.agents {
 		a := &m.agents[i]
@@ -298,7 +267,6 @@ func (m *Machine) onDue(e Due) {
 	m.owe(e.Agent, m.startNs+a.rows[0].OffsetNs, e.Now)
 }
 
-// owe starts the agent's next turn: its user message is written at dueNs.
 func (m *Machine) owe(i int, dueNs, now int64) {
 	a := &m.agents[i]
 	a.prompt = a.rows[a.next].Prompt
@@ -337,7 +305,6 @@ func (m *Machine) onRejected(e Rejected) {
 	m.failAgent(e.Agent, "submit", "submit rejected: "+e.Reason)
 }
 
-// submitting reports whether turn of agent i is owed and not yet finished.
 func (m *Machine) submitting(i, turn int) bool {
 	a := &m.agents[i]
 	return a.state != stOffset && a.state != stDone && a.turn == turn
@@ -361,7 +328,6 @@ func (m *Machine) onRequest(e Request) {
 	m.startReply(i, e.Now)
 }
 
-// onFollowUp checks the results that answer the owed tool reply of agent i.
 func (m *Machine) onFollowUp(i int, e Request) {
 	a := &m.agents[i]
 	r := a.owedTool
@@ -391,8 +357,6 @@ func (m *Machine) onFollowUp(i int, e Request) {
 	m.startReply(i, e.Now)
 }
 
-// startReply serves the agent's next row, or the cutoff reply after end_ns in
-// a timed plan, which consumes no row.
 func (m *Machine) startReply(i int, now int64) {
 	a := &m.agents[i]
 	if m.hdr.Mode == "timed" && now >= m.endNs {
@@ -496,8 +460,6 @@ func (m *Machine) onLost(e Lost) {
 	m.failReply(r, "reply", "reply lost: "+e.Reason)
 }
 
-// finishTurn ends the agent's turn once its final answer was sent and
-// accepted, then starts the next turn or ends the agent.
 func (m *Machine) finishTurn(i int, now int64) {
 	a := &m.agents[i]
 	delete(m.owed, a.prompt)
@@ -566,7 +528,6 @@ func (m *Machine) emit(e Effect) {
 	}
 }
 
-// fail makes f the run's only effect of this step, if no failure came first.
 func (m *Machine) fail(f Failure) {
 	if m.failed {
 		return
@@ -590,7 +551,6 @@ func (m *Machine) failReply(r *reply, phase, reason string) {
 		ResponseID: r.id, State: m.agents[r.agent].state.String(), Reason: reason})
 }
 
-// owedText names what the agent still owes, for Cursors.
 func (a *agent) owedText() string {
 	if a.state == stOffset {
 		return "first message"

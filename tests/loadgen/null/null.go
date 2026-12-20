@@ -1,6 +1,3 @@
-// Package null is the perfect fake harness of loadgen (contract section 7). It takes the line
-// protocol of one generator connection, sends each submitted turn to the model under test and
-// plays the tool calls back. It does nothing else.
 package null
 
 import (
@@ -15,7 +12,6 @@ import (
 	"sync"
 )
 
-// fillerLine is repeated to make the developer text of every request.
 const fillerLine = "Rui preamble filler text for load measurement. "
 
 const (
@@ -29,7 +25,6 @@ type options struct {
 	fault           fault
 }
 
-// config is what every turn of a connection shares.
 type config struct {
 	url      string
 	client   *http.Client
@@ -38,7 +33,6 @@ type config struct {
 	stderr   io.Writer
 }
 
-// Main runs loadgen null with the arguments after "null" and returns the exit code.
 func Main(args []string, stdout, stderr io.Writer) int {
 	o, err := parseArgs(args)
 	if err != nil {
@@ -85,7 +79,6 @@ func parseArgs(args []string) (options, error) {
 	return o, nil
 }
 
-// run listens on the socket, announces it, and serves the one connection that comes.
 func run(o options, stdout, stderr io.Writer) error {
 	client, err := newClient(o.ca)
 	if err != nil {
@@ -113,8 +106,6 @@ func run(o options, stdout, stderr io.Writer) error {
 	})
 }
 
-// newClient returns the one client every turn shares. Go opens more connections when the
-// server's stream limit is reached.
 func newClient(caFile string) (*http.Client, error) {
 	pemData, err := os.ReadFile(caFile)
 	if err != nil {
@@ -130,7 +121,6 @@ func newClient(caFile string) (*http.Client, error) {
 	}}, nil
 }
 
-// lockedWriter lets the turn goroutines share stderr.
 type lockedWriter struct {
 	mu sync.Mutex
 	w  io.Writer

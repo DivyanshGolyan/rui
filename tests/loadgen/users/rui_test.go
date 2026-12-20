@@ -15,7 +15,6 @@ import (
 	"time"
 )
 
-// ruiRequest is one request the fake Host read, with the bytes it arrived as.
 type ruiRequest struct {
 	method string
 	path   string
@@ -24,15 +23,11 @@ type ruiRequest struct {
 	raw    []byte
 }
 
-// ruiReply is the fake Host's answer. A status of 0 closes the connection
-// without answering.
 type ruiReply struct {
 	status int
 	body   string
 }
 
-// ruiHost serves HTTP/1.1 requests on a unix socket in t.TempDir(). It records
-// every request, and the most requests it held unanswered at once.
 type ruiHost struct {
 	socket string
 	answer func(ruiRequest) ruiReply
@@ -118,7 +113,6 @@ func (h *ruiHost) maxHeldAtOnce() int {
 	return h.maxHeld
 }
 
-// accepted answers any request as accepted, with a session named after its key.
 func accepted(req ruiRequest) ruiReply {
 	var sent struct {
 		Key string `json:"key"`

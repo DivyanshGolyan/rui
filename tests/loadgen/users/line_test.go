@@ -11,7 +11,6 @@ import (
 	"time"
 )
 
-// wire is a line the client sends, as the fake host reads it.
 type wire struct {
 	Type  string `json:"type"`
 	Agent int    `json:"agent"`
@@ -19,21 +18,14 @@ type wire struct {
 	Text  string `json:"text"`
 }
 
-// hostLog is what the fake host saw. Read it only after ended is closed.
 type hostLog struct {
 	mu      sync.Mutex
-	maxHeld int          // most opens and submits it held unanswered at once
-	opened  map[int]bool // agents it saw opened
-	closes  int          // close lines it read
+	maxHeld int
+	opened  map[int]bool
+	closes  int
 	ended   chan struct{}
 }
 
-// fakeHost serves the line protocol on a unix socket in t.TempDir(). It holds
-// opens and submits until batch of them are waiting, or 50 ms pass with none
-// arriving, then answers them in reverse order. verdict returns the reason a
-// submit is rejected, or "" to accept it; nil accepts everything. If dropAfter
-// is more than 0, the host closes the connection on the dropAfter-th submit,
-// before answering anything.
 func fakeHost(t *testing.T, batch int, verdict func(agent, turn int) string, dropAfter int) (string, *hostLog) {
 	t.Helper()
 	sock := filepath.Join(t.TempDir(), "users.sock")
@@ -112,7 +104,6 @@ func fakeHost(t *testing.T, batch int, verdict func(agent, turn int) string, dro
 	return sock, log
 }
 
-// answer is the host's line for one held message.
 func answer(w wire, verdict func(agent, turn int) string) string {
 	if w.Type == "open" {
 		return fmt.Sprintf(`{"type":"opened","agent":%d}`+"\n", w.Agent)
@@ -124,7 +115,7 @@ func answer(w wire, verdict func(agent, turn int) string) string {
 	if reason == "" {
 		return fmt.Sprintf(`{"type":"accepted","agent":%d,"turn":%d}`+"\n", w.Agent, w.Turn)
 	}
-	quoted, _ := json.Marshal(reason) // a string cannot fail to encode
+	quoted, _ := json.Marshal(reason)
 	return fmt.Sprintf(`{"type":"error","agent":%d,"turn":%d,"reason":%s}`+"\n", w.Agent, w.Turn, quoted)
 }
 
@@ -158,8 +149,6 @@ func waitEnded(t *testing.T, log *hostLog) {
 }
 
 func TestPrepareKeepsAtMost32OpensUnanswered(t *testing.T) {
-	// The host waits for 33 lines, so a client that sends more than 32 opens
-	// before any answer shows up as 33 held.
 	sock, log := fakeHost(t, openWindow+1, nil, 0)
 	c := dial(t, sock)
 	if err := c.Prepare(100); err != nil {
@@ -210,8 +199,6 @@ func TestAnswersInAnyOrder(t *testing.T) {
 			t.Errorf("agent %d submitted %d, accepted %d: want submitted <= accepted", a, o.SubmittedNs, o.AcceptedNs)
 		}
 	}
-	// The host answered in reverse, so the acknowledgements were read in the
-	// order 2, 1, 0 although the messages were written 0, 1, 2.
 	if !(got[2].AcceptedNs <= got[1].AcceptedNs && got[1].AcceptedNs <= got[0].AcceptedNs) {
 		t.Errorf("accepted times %d, %d, %d: want reverse submit order", got[0].AcceptedNs, got[1].AcceptedNs, got[2].AcceptedNs)
 	}
@@ -250,7 +237,6 @@ func TestErrorAnswerFailsOnlyThatMessage(t *testing.T) {
 }
 
 func TestHostClosingSocketFailsPendingSubmits(t *testing.T) {
-	// The host closes on the second submit without answering either one.
 	sock, log := fakeHost(t, 2, nil, 2)
 	c := dial(t, sock)
 	if err := c.Prepare(2); err != nil {
@@ -264,7 +250,6 @@ func TestHostClosingSocketFailsPendingSubmits(t *testing.T) {
 			t.Errorf("agent %d answered without Err after the host closed the socket", o.Agent)
 		}
 	}
-	// After the failure every new submit is answered with the same error.
 	c.Submit(0, 1, "after the failure", func(o Outcome) { outs <- o })
 	if o := recvOutcome(t, outs); o.Err == "" {
 		t.Errorf("submit after the failure has no Err")

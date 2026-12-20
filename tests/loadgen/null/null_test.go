@@ -124,7 +124,6 @@ func TestThreeHundredAgents(t *testing.T) {
 			t.Fatalf("agent %d: %d requests, want 2", a, got)
 		}
 	}
-	// One connection holds at most 100 streams, so 300 agents at once need more than one.
 	if c := m.connections(); c < 2 {
 		t.Fatalf("%d connections for %d agents, want at least 2", c, n)
 	}
@@ -136,9 +135,6 @@ func TestThreeHundredAgents(t *testing.T) {
 	}
 }
 
-// TestAcceptedBeforeModelAnswers checks that the host hears "accepted" while the model still holds
-// the request. The order of the writes on the socket cannot be seen from outside, so this is the
-// most the test can show.
 func TestAcceptedBeforeModelAnswers(t *testing.T) {
 	gate := make(chan struct{})
 	m := newFakeModel(t, toolThenAnswer("true"), gate)

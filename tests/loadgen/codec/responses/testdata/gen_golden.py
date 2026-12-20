@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Write the golden SSE replies that events_test.go compares Events against.
-
-Run from tests/ci:
-    cd /home/user/rui/tests/ci && python3 /home/user/rui/tests/loadgen/codec/responses/testdata/gen_golden.py
-
-For each case it writes <name>.sse (the concatenated events, as sse_events returns them) and
-<name>.json (the reply inputs, the arguments text, the event lengths and the arguments event index).
-"""
 import json
 import sys
 from pathlib import Path
@@ -28,7 +20,6 @@ CASES = {
 
 for name, (response_id, with_tool, profile, call) in CASES.items():
     events = loop_cost.sse_events(response_id, with_tool, profile, call)
-    # The function call's output_item.done event carries the arguments; response.completed repeats them too.
     call_done = b'data: {"type":"response.output_item.done","output_index":1,'
     with_arguments = [i for i, event in enumerate(events) if event.startswith(call_done)]
     assert len(with_arguments) == (1 if with_tool else 0), name

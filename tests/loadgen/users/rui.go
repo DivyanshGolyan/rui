@@ -14,38 +14,31 @@ import (
 	"rui/tests/loadgen/clock"
 )
 
-// ruiClients is the most Host requests in flight at once, configure and message together.
 const ruiClients = 32
 
-// ruiTimeout bounds one Host request, from dial to the end of its answer.
 const ruiTimeout = 120 * time.Second
 
-// ruiExcerpt is how much of a refused answer's body an error quotes.
 const ruiExcerpt = 200
 
-// RuiConfig says how to reach a Rui Host over its unix socket.
 type RuiConfig struct {
-	Socket        string          `json:"socket"`        // the Host's unix socket path
-	Store         string          `json:"store"`         // store identity string
-	WireVersion   string          `json:"wire_version"`  // sent in the header and body of every request
-	Configuration json.RawMessage `json:"configuration"` // sent as-is in every configure request
+	Socket        string          `json:"socket"`
+	Store         string          `json:"store"`
+	WireVersion   string          `json:"wire_version"`
+	Configuration json.RawMessage `json:"configuration"`
 }
 
-// rui is the Client for the Rui Host. Every request has its own connection.
 type rui struct {
 	cfg   RuiConfig
 	slots chan struct{}
 
 	mu       sync.Mutex
-	sessions []string // the session of each agent, set by Prepare
+	sessions []string
 }
 
-// NewRui returns the Client that sends users' messages to a Rui Host.
 func NewRui(cfg RuiConfig) Client {
 	return &rui{cfg: cfg, slots: make(chan struct{}, ruiClients)}
 }
 
-// hostBody is the part every Host request body has.
 type hostBody struct {
 	Version string `json:"version"`
 	Kind    string `json:"kind"`
@@ -71,7 +64,6 @@ type hostText struct {
 	Value string `json:"value"`
 }
 
-// hostReply is the Host's answer to one request.
 type hostReply struct {
 	Answer struct {
 		Status  string `json:"status"`
@@ -79,8 +71,6 @@ type hostReply struct {
 	} `json:"answer"`
 }
 
-// Prepare configures agents 0 to agents-1, keeping each agent's session. The
-// first failure stops the configures not yet sent and is returned.
 func (r *rui) Prepare(agents int) error {
 	sessions := make([]string, agents)
 	var (
@@ -120,15 +110,12 @@ func (r *rui) Prepare(agents int) error {
 	return nil
 }
 
-// Submit sends one user message. It never blocks the caller: the request waits
-// for a free slot on its own goroutine.
 func (r *rui) Submit(agent, turn int, text string, done func(Outcome)) {
 	go func() {
 		done(r.submit(agent, turn, text))
 	}()
 }
 
-// Close does nothing: no connection is kept open between requests.
 func (r *rui) Close() error {
 	return nil
 }
@@ -181,10 +168,6 @@ func (r *rui) header(kind string) hostBody {
 	return hostBody{Version: r.cfg.WireVersion, Kind: kind, Store: r.cfg.Store}
 }
 
-// exchange holds one request slot while it sends one request on a new
-// connection and reads its answer. It returns the answer, and the time just
-// before the connection was dialled. A non-200 status, or an answer whose
-// status is not "accepted", is an error.
 func (r *rui) exchange(kind string, body any) (hostReply, int64, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -229,7 +212,6 @@ func (r *rui) exchange(kind string, body any) (hostReply, int64, error) {
 	return reply, sent, nil
 }
 
-// requestHead is the request line and headers of one Host request.
 func (r *rui) requestHead(kind string, bodyLen int) string {
 	head := "POST /v1/" + kind + " HTTP/1.1\r\n" +
 		"Content-Type: application/json\r\n" +
@@ -240,7 +222,6 @@ func (r *rui) requestHead(kind string, bodyLen int) string {
 	return head + "Content-Length: " + strconv.Itoa(bodyLen) + "\r\n\r\n"
 }
 
-// answerError reports a refused answer with its status and the start of its body.
 func answerError(status string, body []byte) error {
 	if len(body) > ruiExcerpt {
 		body = body[:ruiExcerpt]

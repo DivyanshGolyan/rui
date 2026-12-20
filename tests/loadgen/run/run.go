@@ -1,8 +1,3 @@
-// Package run implements `loadgen run`. It plays the model provider for one
-// harness: it takes user messages from the users line protocol, serves
-// Responses-style HTTP/2 model calls over TLS on scripted timing, and writes the
-// ledger (calls.ndjson, users.ndjson, run.json) to the output directory.
-// The runner drives it over stdin and stdout with NDJSON control messages.
 package run
 
 import (
@@ -22,8 +17,6 @@ import (
 	"rui/tests/loadgen/core"
 )
 
-// Main runs `loadgen run` with args (the arguments after the subcommand) and
-// returns the exit status: 0 for a sealed valid run, 1 for a failed run, 2 for usage.
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("loadgen run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -85,8 +78,6 @@ func absPaths(planDir, harness, out string) (string, string, string, error) {
 	return planDir, harness, out, nil
 }
 
-// newDriver loads the plan and harness, prepares the output directory and
-// certificate, and starts the TLS server on a loopback port.
 func newDriver(planDir, harness, out string, cpus int, stdout, stderr io.Writer) (*driver, error) {
 	plan, err := core.LoadPlan(planDir)
 	if err != nil {
@@ -152,7 +143,6 @@ func newDriver(planDir, harness, out string, cpus int, stdout, stderr io.Writer)
 	return d, nil
 }
 
-// shutdown closes the listener and waits briefly for open calls to finish.
 func (d *driver) shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

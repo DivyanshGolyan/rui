@@ -12,15 +12,12 @@ import (
 	"rui/tests/loadgen/clock"
 )
 
-// openWindow is the most opens the harness may have unanswered at once.
 const openWindow = 32
 
-// closeWait bounds how long Close waits for queued lines to be written.
 const closeWait = 5 * time.Second
 
 var errClosed = errors.New("client closed before the harness answered")
 
-// DialLine connects to a harness that speaks the users line protocol (contract section 6).
 func DialLine(socket string) (Client, error) {
 	conn, err := net.Dial("unix", socket)
 	if err != nil {
@@ -41,32 +38,27 @@ func DialLine(socket string) (Client, error) {
 
 type key struct{ agent, turn int }
 
-// waiting is a submit that is queued or written and not yet answered.
 type waiting struct {
 	out  Outcome
 	done func(Outcome)
 }
 
-// item is one queued line. p is set for a submit, whose time is taken just
-// before its bytes are written.
 type item struct {
 	line []byte
 	p    *waiting
 }
 
-// line is the Client for the line protocol. Every field below mu is guarded by
-// it; cond is signalled on every change the writer or Prepare waits for.
 type line struct {
 	conn net.Conn
 	cond *sync.Cond
 
 	mu       sync.Mutex
 	queue    []item
-	opening  map[int]bool // opens queued or written, not yet opened
-	opened   []int        // agents the harness has opened
+	opening  map[int]bool
+	opened   []int
 	pending  map[key]*waiting
-	stopping bool  // Close has queued its last line
-	err      error // the first failure, or errClosed; sticky
+	stopping bool
+	err      error
 
 	wdone, rdone chan struct{}
 }
@@ -83,7 +75,6 @@ type submitMsg struct {
 	Text  string `json:"text"`
 }
 
-// message is any line the harness sends.
 type message struct {
 	Type   string `json:"type"`
 	Agent  int    `json:"agent"`
@@ -92,7 +83,7 @@ type message struct {
 }
 
 func encode(v any) []byte {
-	b, err := json.Marshal(v) // plain structs of strings and ints: cannot fail
+	b, err := json.Marshal(v)
 	if err != nil {
 		panic(err)
 	}
@@ -156,7 +147,7 @@ func (c *line) Close() error {
 	c.mu.Lock()
 	prior := c.err
 	c.mu.Unlock()
-	c.fail(errClosed) // answers what is still waiting and closes the socket
+	c.fail(errClosed)
 	<-c.rdone
 	return prior
 }
@@ -166,7 +157,6 @@ func (c *line) enqueueLocked(it item) {
 	c.cond.Broadcast()
 }
 
-// write is the only goroutine that writes to the socket, so lines never interleave.
 func (c *line) write() {
 	defer close(c.wdone)
 	for {
@@ -191,7 +181,6 @@ func (c *line) write() {
 	}
 }
 
-// read is the only goroutine that reads from the socket.
 func (c *line) read() {
 	defer close(c.rdone)
 	sc := bufio.NewScanner(c.conn)
@@ -214,7 +203,6 @@ func (c *line) read() {
 	c.fail(err)
 }
 
-// answer applies one line from the harness.
 func (c *line) answer(m message, now int64) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -247,8 +235,6 @@ func (c *line) answer(m message, now int64) error {
 	return nil
 }
 
-// fail makes err the sticky error: every waiting submit is answered with it and
-// the socket is closed. Only the first failure counts.
 func (c *line) fail(err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

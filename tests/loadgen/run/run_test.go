@@ -21,7 +21,6 @@ import (
 	"rui/tests/loadgen/core"
 )
 
-// testSleep is the scripted tool time in every test plan. The fake harness waits for it.
 const testSleep = 10 * time.Millisecond
 
 func TestDueAt(t *testing.T) {
@@ -150,8 +149,6 @@ func TestRunStdinClosedBeforeSeal(t *testing.T) {
 	}
 }
 
-// writePlan writes a fixed plan of agents agents with turns turns each. Every turn
-// is one tool call (call 0) followed by a final answer (call 1).
 func writePlan(t *testing.T, dir string, agents, turns int) string {
 	t.Helper()
 	planDir := filepath.Join(dir, "plan")
@@ -196,7 +193,6 @@ func writePlan(t *testing.T, dir string, agents, turns int) string {
 	return planDir
 }
 
-// writeProfile writes the fake harness profile: one shell tool over the line users protocol.
 func writeProfile(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "harness.json")
@@ -225,8 +221,6 @@ func writeJSON(t *testing.T, path string, v any) {
 	}
 }
 
-// fakeHost plays the harness: it serves the users line protocol on a unix socket
-// and makes each model conversation over HTTP/2 and TLS.
 type fakeHost struct {
 	sock   string
 	url    string
@@ -236,9 +230,6 @@ type fakeHost struct {
 	errs   []string
 }
 
-// startFakeHost listens on dir/users.sock. fault selects a misbehaviour:
-// "" (none), "wrong-id" (tool result with an unknown call id), "early" (tool
-// result before the scripted sleep), "reject" (agent 1 turn 0 is refused).
 func startFakeHost(t *testing.T, dir, url, caFile, fault string) *fakeHost {
 	t.Helper()
 	pemBytes, err := os.ReadFile(caFile)
@@ -307,7 +298,6 @@ func (h *fakeHost) serveConn(c net.Conn) {
 			send(map[string]any{"type": "accepted", "agent": m.Agent, "turn": m.Turn})
 			go h.converse(m.Text)
 		case "close":
-			// The generator closes the socket after this line; nothing to answer.
 		default:
 			h.fail("unexpected users line " + m.Type)
 			return
@@ -317,8 +307,6 @@ func (h *fakeHost) serveConn(c net.Conn) {
 
 type toolCall struct{ callID, name, arguments string }
 
-// converse runs one agent turn: the user message, then one tool result per tool call
-// until the model stops calling tools.
 func (h *fakeHost) converse(text string) {
 	input := []any{map[string]any{
 		"type": "message", "role": "user",
@@ -346,7 +334,6 @@ func (h *fakeHost) converse(text string) {
 	}
 }
 
-// call posts one Responses request and returns the function call in the reply, if any.
 func (h *fakeHost) call(input []any) (*toolCall, error) {
 	body, err := json.Marshal(map[string]any{"input": input})
 	if err != nil {
@@ -404,7 +391,6 @@ func (h *fakeHost) fail(msg string) {
 	h.errs = append(h.errs, msg)
 }
 
-// session runs Main in a goroutine with pipes for the runner side.
 type session struct {
 	t      *testing.T
 	in     *io.PipeWriter
@@ -471,13 +457,11 @@ func (s *session) expect(typ string) map[string]any {
 	return m
 }
 
-// end closes the runner's stdin and returns the exit status.
 func (s *session) end() int {
 	_ = s.in.Close()
 	return <-s.code
 }
 
-// handshake runs the runner side up to the started message.
 func handshake(t *testing.T, s *session, dir, fault string, agents int) *fakeHost {
 	t.Helper()
 	listening := s.expect("listening")

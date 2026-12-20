@@ -16,8 +16,6 @@ import (
 	"time"
 )
 
-// newCertificate makes a self-signed ECDSA P-256 certificate for localhost and writes its
-// public half to dir/cert.pem for the harness to trust. The private key stays in memory.
 func newCertificate(dir string) (tls.Certificate, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

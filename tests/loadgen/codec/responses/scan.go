@@ -1,5 +1,3 @@
-// Package responses reads OpenAI Responses requests and builds the streamed replies that
-// loadgen sends back. It imports no other loadgen package.
 package responses
 
 import (
@@ -9,22 +7,17 @@ import (
 	"io"
 )
 
-// Evidence is what one request proves: the text of its last user item, the tool results
-// sent after that item, and the body length.
 type Evidence struct {
 	UserText string
 	Results  []Result
 	Bytes    int
 }
 
-// Result is one function_call_output that comes after the last user item.
 type Result struct {
 	CallID string
 	Output string
 }
 
-// Scan reads one request body to EOF and returns its Evidence. It decodes the input items
-// one at a time and keeps only the fields Evidence needs.
 func Scan(body io.Reader) (Evidence, error) {
 	counted := &countingReader{r: body}
 	s := requestScan{dec: json.NewDecoder(counted)}
@@ -38,7 +31,6 @@ func Scan(body io.Reader) (Evidence, error) {
 	return s.ev, nil
 }
 
-// item holds the only input fields Scan reads. Content is parsed only for user items.
 type item struct {
 	Type    string          `json:"type"`
 	Role    string          `json:"role"`
@@ -70,7 +62,6 @@ type requestScan struct {
 	sawUser  bool
 }
 
-// object walks the top-level object and scans its input array; other values are skipped.
 func (s *requestScan) object() error {
 	if err := s.delim('{'); err != nil {
 		return fmt.Errorf("request body is not a JSON object: %w", err)
@@ -127,7 +118,6 @@ func (s *requestScan) input() error {
 	return s.delim(']')
 }
 
-// add keeps the user text of the latest user item and the results after it.
 func (s *requestScan) add(it item) error {
 	switch {
 	case it.Role == "user":
@@ -159,7 +149,6 @@ func (s *requestScan) delim(want json.Delim) error {
 	return nil
 }
 
-// firstInputText returns the text of the first input_text part, or "" when there is none.
 func firstInputText(content json.RawMessage) (string, error) {
 	var parts []part
 	if err := json.Unmarshal(content, &parts); err != nil {
@@ -173,7 +162,6 @@ func firstInputText(content json.RawMessage) (string, error) {
 	return "", nil
 }
 
-// outputString returns a JSON string decoded, and any other value as its raw JSON text.
 func outputString(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 || raw[0] != '"' {
 		return string(raw), nil

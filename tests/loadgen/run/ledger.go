@@ -12,7 +12,6 @@ import (
 	"rui/tests/loadgen/core"
 )
 
-// timing is what the handler measured for one reply. It is embedded in callRow.
 type timing struct {
 	RequestBytes int    `json:"request_bytes"`
 	ReplyBytes   int    `json:"reply_bytes"`
@@ -27,7 +26,6 @@ type timing struct {
 	BlockedNs    int64  `json:"blocked_ns"`
 }
 
-// callRow is one line of calls.ndjson (contract section 8).
 type callRow struct {
 	Agent      int     `json:"agent"`
 	Turn       int     `json:"turn"`
@@ -42,7 +40,6 @@ type callRow struct {
 	dispatchNs int64
 }
 
-// userRow is one line of users.ndjson.
 type userRow struct {
 	Agent       int   `json:"agent"`
 	Turn        int   `json:"turn"`
@@ -51,14 +48,12 @@ type userRow struct {
 	AcceptedNs  int64 `json:"accepted_ns"`
 }
 
-// parameters records the inputs of a run in run.json.
 type parameters struct {
 	Cpus    int    `json:"cpus"`
 	Plan    string `json:"plan"`
 	Harness string `json:"harness"`
 }
 
-// runFile is run.json.
 type runFile struct {
 	Version       int        `json:"version"`
 	Status        string     `json:"status"`
@@ -76,7 +71,6 @@ type runFile struct {
 	Health        *healthOut `json:"health"`
 }
 
-// failure is the cause of a failed run. Agent, Turn and Call are set together.
 type failure struct {
 	Phase      string `json:"phase"`
 	Agent      *int   `json:"agent,omitempty"`
@@ -87,7 +81,6 @@ type failure struct {
 	Reason     string `json:"reason,omitempty"`
 }
 
-// failedOut is the "failed" control message and the failure object of run.json.
 type failedOut struct {
 	Type string `json:"type"`
 	failure
@@ -115,7 +108,6 @@ func failureFrom(f core.Failure) failure {
 	return out
 }
 
-// buildID is "<go version> <vcs revision>", or "unknown" for the revision.
 func buildID() string {
 	rev := "unknown"
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -156,7 +148,6 @@ func writeRunFile(path string, rf runFile) error {
 	return os.WriteFile(path, append(b, '\n'), 0o644)
 }
 
-// writeLedger writes calls.ndjson, users.ndjson and run.json into out.
 func writeLedger(out string, calls []*callRow, users []*userRow, rf runFile) error {
 	return errors.Join(
 		writeNDJSON(filepath.Join(out, "calls.ndjson"), calls),

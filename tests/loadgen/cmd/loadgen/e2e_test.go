@@ -26,11 +26,9 @@ const (
 	shellCmd     = "sleep 0.05 && printf '%016d' 0"
 	shellSleepNs = 50 * ms
 	replyLine    = "Reviewed the module and updated the failing case; the assertion now covers the boundary path. "
-	// childWait bounds every wait on a loadgen child: one message, or its exit.
-	childWait = 60 * time.Second
+	childWait    = 60 * time.Second
 )
 
-// binary is the loadgen executable TestMain builds; it is empty in -short mode.
 var binary string
 
 func TestMain(m *testing.M) {
@@ -54,7 +52,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// build compiles this package's main into bin with the toolchain that runs the tests.
 func build(bin string) error {
 	cmd := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-o", bin, ".")
 	out, err := cmd.CombinedOutput()
@@ -71,13 +68,11 @@ func skipUnlessE2E(t *testing.T) {
 	}
 }
 
-// planSpec is a plan to write: the fields of plan.json and the rows of steps.ndjson.
 type planSpec struct {
 	header map[string]any
 	steps  []map[string]any
 }
 
-// fixedSpec plans agents agents that each run turns turns of shell, skill and a final answer.
 func fixedSpec(agents, turns int, turnTimeout time.Duration) planSpec {
 	spec := planSpec{header: map[string]any{
 		"version": 1, "profile": "null", "agents": agents, "mode": "fixed",
@@ -88,8 +83,6 @@ func fixedSpec(agents, turns int, turnTimeout time.Duration) planSpec {
 	return spec
 }
 
-// timedSpec plans agents agents with a warm-up of 200 ms and a window of 600 ms; each
-// agent has turns turns, more than the window can use.
 func timedSpec(agents, turns int) planSpec {
 	spec := planSpec{header: map[string]any{
 		"version": 1, "profile": "null", "agents": agents, "mode": "timed",
@@ -108,8 +101,6 @@ func (s *planSpec) addTurns(agents, turns int) {
 	}
 }
 
-// turnRows is one turn: a shell call, a skill call and the final answer. Each reply is
-// 10 ms to first event and 40 ms to the last.
 func turnRows(agent, turn int) []map[string]any {
 	prompt := fmt.Sprintf("Turn %d for agent %d: re-run the affected tests and summarize any failures.", turn, agent)
 	shell := map[string]any{"kind": "shell", "command": shellCmd, "description": "Generate test output",
@@ -138,7 +129,6 @@ func step(call int, prompt string, replyBytes int, action map[string]any) map[st
 	return r
 }
 
-// writePlan writes spec into a new plan directory and returns it.
 func writePlan(t *testing.T, spec planSpec) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -163,7 +153,6 @@ func writePlan(t *testing.T, spec planSpec) string {
 	return dir
 }
 
-// encode is v as one compact JSON line, without HTML escaping.
 func encode(v any) ([]byte, error) {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
@@ -174,7 +163,6 @@ func encode(v any) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
-// planDigest is the SHA-256 of plan.json followed by steps.ndjson (contract section 1).
 func planDigest(t *testing.T, dir string) string {
 	t.Helper()
 	h := sha256.New()
@@ -188,7 +176,6 @@ func planDigest(t *testing.T, dir string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// nullHarness is the absolute path of harness/null.json, the profile every case runs with.
 func nullHarness(t *testing.T) string {
 	t.Helper()
 	p, err := filepath.Abs(filepath.Join("..", "..", "harness", "null.json"))
@@ -198,7 +185,6 @@ func nullHarness(t *testing.T) string {
 	return p
 }
 
-// msg is one NDJSON line a child printed. Numbers stay json.Number so ns values are exact.
 type msg map[string]any
 
 func (m msg) typ() string { s, _ := m["type"].(string); return s }
@@ -221,8 +207,6 @@ func parseMsg(line []byte) msg {
 	return m
 }
 
-// proc is one loadgen child. A goroutine reads its stdout into msgs and is the only
-// caller of cmd.Wait, so stderr is safe to read once exited is closed.
 type proc struct {
 	t      *testing.T
 	name   string
@@ -234,7 +218,6 @@ type proc struct {
 	stderr bytes.Buffer
 }
 
-// start runs `loadgen name args...` and stops it when the test ends.
 func start(t *testing.T, name string, args ...string) *proc {
 	t.Helper()
 	p := &proc{t: t, name: name, msgs: make(chan msg, 64), exited: make(chan struct{})}
@@ -280,7 +263,6 @@ func (p *proc) kill() {
 	}
 }
 
-// failf stops the child and fails the test, with the child's stderr when it has exited.
 func (p *proc) failf(format string, args ...any) {
 	p.kill()
 	stderr := "(still running)"
@@ -303,7 +285,6 @@ func (p *proc) send(v any) {
 	}
 }
 
-// next returns the child's next message.
 func (p *proc) next() msg {
 	select {
 	case m, ok := <-p.msgs:
@@ -317,7 +298,6 @@ func (p *proc) next() msg {
 	return nil
 }
 
-// expect returns the child's next message, which must have type typ.
 func (p *proc) expect(typ string) msg {
 	p.t.Helper()
 	m := p.next()
@@ -327,7 +307,6 @@ func (p *proc) expect(typ string) msg {
 	return m
 }
 
-// wait returns the child's exit code once it exits.
 func (p *proc) wait() int {
 	select {
 	case <-p.exited:
@@ -338,15 +317,12 @@ func (p *proc) wait() int {
 	return -1
 }
 
-// session is one run and its null harness, started and attached through go.
 type session struct {
 	run, nul *proc
 	out      string
 	started  msg
 }
 
-// startSession starts `loadgen run` on planDir and `loadgen null` with fault ("" for none),
-// then sends attach and go. It returns once the run has said started.
 func startSession(t *testing.T, planDir, fault string) *session {
 	t.Helper()
 	out := t.TempDir()
@@ -374,7 +350,6 @@ func startSession(t *testing.T, planDir, fault string) *session {
 	return &session{run: run, nul: nul, out: out, started: run.expect("started")}
 }
 
-// finishOK drains and seals a run expected to succeed. It returns the finished message.
 func (s *session) finishOK(t *testing.T) msg {
 	t.Helper()
 	s.run.expect("drained")
@@ -389,7 +364,6 @@ func (s *session) finishOK(t *testing.T) msg {
 	return fin
 }
 
-// finishFailed waits for a run expected to fail. It returns the failed message.
 func (s *session) finishFailed(t *testing.T) msg {
 	t.Helper()
 	f := s.run.expect("failed")
@@ -400,7 +374,6 @@ func (s *session) finishFailed(t *testing.T) msg {
 	return f
 }
 
-// runFile is the parts of run.json the tests check.
 type runFile struct {
 	Status        string         `json:"status"`
 	PlanDigest    string         `json:"plan_digest"`
@@ -443,7 +416,6 @@ func readRunFile(t *testing.T, out string) runFile {
 	return r
 }
 
-// readRows decodes one NDJSON file into rows of type T.
 func readRows[T any](t *testing.T, path string) []T {
 	t.Helper()
 	f, err := os.Open(path)
@@ -492,8 +464,6 @@ func TestFixedCase(t *testing.T) {
 	}
 }
 
-// checkFixedCalls checks the proof of every row and that each shell call's result came
-// back no sooner than its scripted sleep.
 func checkFixedCalls(t *testing.T, calls []callRow) {
 	t.Helper()
 	type key struct{ agent, turn, call int }
@@ -579,8 +549,6 @@ func TestTimedCase(t *testing.T) {
 	})
 }
 
-// reduceWithPython runs tests/ci/mixed_workload.reduce on a run's ledger and checks it
-// counts calls in the window.
 func reduceWithPython(t *testing.T, runPath, callsPath string) {
 	t.Helper()
 	py, err := exec.LookPath("python3")
@@ -621,15 +589,13 @@ with open(sys.argv[2], encoding="utf-8") as f:
 print(json.dumps(mixed_workload.reduce(run, calls), sort_keys=True))
 `
 
-// TestFaultCases makes each null fault that section 3 must catch, and checks the run
-// fails with that reason.
 func TestFaultCases(t *testing.T) {
 	skipUnlessE2E(t)
 	cases := []struct {
 		name, fault, reason string
 		agents              int
 		turnTimeout         time.Duration
-		agent               int64 // the agent the failure must name; -1 to skip the check
+		agent               int64
 	}{
 		{"skip-result-id", "skip-result-id", "tool result missing", 2, 5 * time.Second, -1},
 		{"early-result", "early-result", "tool result too early", 2, 5 * time.Second, -1},
@@ -655,7 +621,6 @@ func TestFaultCases(t *testing.T) {
 	}
 }
 
-// fileDigest is the SHA-256 hex of the file's bytes.
 func fileDigest(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -666,8 +631,6 @@ func fileDigest(t *testing.T, path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// TestHarnessProfiles checks that the shipped harness profiles load and name the users
-// client the run dispatches on.
 func TestHarnessProfiles(t *testing.T) {
 	for name, users := range map[string]string{"rui.json": "rui", "null.json": "line"} {
 		p, err := core.LoadProfile(filepath.Join("..", "..", "harness", name))
@@ -681,8 +644,6 @@ func TestHarnessProfiles(t *testing.T) {
 	}
 }
 
-// checkHealth accepts either verdict: whether the generator kept its own schedule depends on
-// how busy the test machine is. An invalid verdict must say why.
 func checkHealth(t *testing.T, verdict string, reasons []string) {
 	t.Helper()
 	switch {

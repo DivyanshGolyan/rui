@@ -1,5 +1,3 @@
-// Command loadgen measures a Rui Host under a scripted load: `loadgen run` plays the
-// model provider for a plan, `loadgen null` is the perfect harness that drives it.
 package main
 
 import (

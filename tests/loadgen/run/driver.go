@@ -14,8 +14,6 @@ import (
 	"rui/tests/loadgen/users"
 )
 
-// Events the driver loop receives. Handlers and goroutines send these with post;
-// only the loop goroutine touches driver state.
 type (
 	attachedEvent struct {
 		client users.Client
@@ -40,7 +38,6 @@ type (
 	}
 )
 
-// driver owns the run: the machine, the ledger rows and the control channel.
 type driver struct {
 	plan    *core.Plan
 	prof    *core.Profile
@@ -58,8 +55,8 @@ type driver struct {
 	events   chan any
 	stop     chan struct{}
 	stopOnce sync.Once
-	result   int    // -1 until the run ends; then the exit code
-	phase    string // idle, attaching, prepared, running
+	result   int
+	phase    string
 
 	client   users.Client
 	sampler  *sampler
@@ -71,7 +68,6 @@ type driver struct {
 	drainedNs, startNs, beginNs, endNs int64
 }
 
-// post hands e to the loop. It returns false once the run has stopped.
 func (d *driver) post(e any) bool {
 	select {
 	case d.events <- e:
@@ -81,7 +77,6 @@ func (d *driver) post(e any) bool {
 	}
 }
 
-// loop handles events until the run ends and returns the exit code.
 func (d *driver) loop() int {
 	for d.result < 0 {
 		d.handle(<-d.events)
@@ -135,7 +130,6 @@ func (d *driver) handle(e any) {
 	}
 }
 
-// control applies one runner message to the run's phase.
 func (d *driver) control(m ctlMsg) {
 	switch m.Type {
 	case "attach":
@@ -174,8 +168,6 @@ func (d *driver) control(m ctlMsg) {
 	}
 }
 
-// usersDialer reads the attach message's users object, shaped by the harness
-// profile's users kind, and returns how to open that client. Opening runs off the loop.
 func (d *driver) usersDialer(raw json.RawMessage) (func() (users.Client, error), error) {
 	switch d.prof.Users {
 	case "line":
@@ -196,7 +188,6 @@ func (d *driver) usersDialer(raw json.RawMessage) (func() (users.Client, error),
 	return nil, fmt.Errorf("users %q is not built yet", d.prof.Users)
 }
 
-// attach opens the users client and prepares the agents. It runs off the loop.
 func (d *driver) attach(dial func() (users.Client, error)) {
 	client, err := dial()
 	if err == nil {
@@ -220,7 +211,6 @@ func (d *driver) attached(e attachedEvent) {
 	say(d.stdout, d.stderr, preparedMsg{Type: "prepared", Agents: len(d.plan.Agents)})
 }
 
-// goRun starts the machine and the sampler, then reports the start times.
 func (d *driver) goRun() {
 	d.sampler = startSampler(d.cpus)
 	effs := d.mach.Step(core.Start{Now: clock.Now()})
@@ -230,7 +220,6 @@ func (d *driver) goRun() {
 	d.apply(effs, nil)
 }
 
-// tick feeds the machine a clock tick every 100 ms so deadlines fire on time.
 func (d *driver) tick() {
 	t := time.NewTicker(100 * time.Millisecond)
 	defer t.Stop()
@@ -246,8 +235,6 @@ func (d *driver) tick() {
 	}
 }
 
-// apply carries out machine effects in order. answer is the pending request
-// that a Reply effect must answer, or nil when no request is waiting.
 func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 	for _, eff := range effs {
 		if d.result >= 0 {
@@ -306,7 +293,6 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 	}
 }
 
-// fail ends the run with a failed status, unless it has already ended.
 func (d *driver) fail(f failure) {
 	if d.result >= 0 {
 		return
@@ -328,7 +314,6 @@ func (d *driver) runnerFail(reason string) {
 	d.fail(failure{Phase: "runner", Reason: reason})
 }
 
-// seal ends a drained run: it writes the ledger and reports the health verdict.
 func (d *driver) seal() {
 	if !d.drained {
 		d.fail(failure{Phase: "runner", Reason: "runner sealed before the run drained"})
@@ -349,8 +334,6 @@ func (d *driver) seal() {
 	say(d.stdout, d.stderr, finishedMsg{Type: "finished", Status: "ok", Calls: len(d.calls), Health: h.Verdict})
 }
 
-// finish stops the handlers, writes the ledger and closes the users client.
-// Server shutdown happens in Main, after the loop returns.
 func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 	d.stopOnce.Do(func() { close(d.stop) })
 	if d.sampler != nil {

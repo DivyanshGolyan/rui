@@ -2849,24 +2849,22 @@ class LoadgenSelectionTest(unittest.TestCase):
 
     def test_prepush_runs_loadgen_vet_and_tests_when_go_is_on_path(self):
         import prepush
-        with patch("prepush.shutil.which", return_value="/usr/local/go/bin/go"):
-            found = [command for name, command in prepush.checks(["tests/loadgen/core/machine.go"], AVAILABLE, "HEAD")
-                     if name == "loadgen"]
-        self.assertEqual(len(found), 1)
-        self.assertIn("cd tests/loadgen && go vet ./... && go test ./...", found[0])
+        found = prepush.loadgen_check("/usr/local/go/bin/go")
+        self.assertIn("cd tests/loadgen && go vet ./... && go test ./...", found)
 
     def test_prepush_reports_loadgen_skipped_without_go(self):
         import prepush
-        with patch("prepush.shutil.which", return_value=None):
-            found = [command for name, command in prepush.checks(["tests/loadgen/core/machine.go"], AVAILABLE, "HEAD")
-                     if name == "loadgen"]
-        self.assertEqual(len(found), 1)
-        self.assertIsInstance(found[0], prepush.Skipped)
+        self.assertIsInstance(prepush.loadgen_check(None), prepush.Skipped)
+
+    def test_prepush_wires_loadgen_check_to_the_go_on_path(self):
+        import prepush
+        found = [command for name, command in prepush.checks(["tests/loadgen/core/machine.go"], AVAILABLE, "HEAD")
+                 if name == "loadgen"]
+        self.assertEqual(found, [prepush.loadgen_check(shutil.which("go"))])
 
     def test_prepush_has_no_loadgen_check_for_unrelated_change(self):
         import prepush
-        with patch("prepush.shutil.which", return_value="/usr/local/go/bin/go"):
-            names = [name for name, _ in prepush.checks(["src/client.zig"], AVAILABLE, "HEAD")]
+        names = [name for name, _ in prepush.checks(["src/client.zig"], AVAILABLE, "HEAD")]
         self.assertNotIn("loadgen", names)
 
 

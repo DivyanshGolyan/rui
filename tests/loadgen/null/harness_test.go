@@ -19,23 +19,20 @@ import (
 	"rui/tests/loadgen/codec/responses"
 )
 
-// request is one request the fake model received, with the times the server saw it.
 type request struct {
 	ev      responses.Evidence
 	arrived time.Time
-	headers time.Time // when the first event of the reply was flushed
-	ended   time.Time // when the last event of the reply was flushed
+	headers time.Time
+	ended   time.Time
 }
 
-// answerFunc builds the reply to a request. responseID is the id the fake model gives that reply.
 type answerFunc func(ev responses.Evidence, responseID string) responses.Reply
 
-// fakeModel is an HTTP/2 model over TLS that records every request it receives.
 type fakeModel struct {
 	t      *testing.T
 	srv    *httptest.Server
 	answer answerFunc
-	gate   chan struct{} // when set, each request waits until it closes before it is answered
+	gate   chan struct{}
 
 	mu    sync.Mutex
 	reqs  []request
@@ -89,7 +86,6 @@ func (m *fakeModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.stamp(index, func(r *request) { r.headers = time.Now() })
 		}
 		if i == len(events)-1 {
-			// Stamped before the last event leaves, so the client cannot see it first.
 			m.stamp(index, func(r *request) { r.ended = time.Now() })
 		}
 		_, _ = w.Write(e)
@@ -104,7 +100,6 @@ func (m *fakeModel) stamp(index int, f func(*request)) {
 	f(&m.reqs[index])
 }
 
-// requests returns the requests received so far, in arrival order.
 func (m *fakeModel) requests() []request {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -117,7 +112,6 @@ func (m *fakeModel) connections() int {
 	return m.conns
 }
 
-// waitRequests waits until at least n requests have arrived and returns them all.
 func (m *fakeModel) waitRequests(n int, timeout time.Duration) []request {
 	m.t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -133,7 +127,6 @@ func (m *fakeModel) waitRequests(n int, timeout time.Duration) []request {
 	}
 }
 
-// caFile writes the model's certificate as the CA file the generator trusts.
 func (m *fakeModel) caFile(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "ca.pem")
@@ -144,8 +137,6 @@ func (m *fakeModel) caFile(t *testing.T) string {
 	return path
 }
 
-// toolThenAnswer makes the first request of a turn ask for a Bash call running cmd, and answers
-// every later request with a final answer.
 func toolThenAnswer(cmd string) answerFunc {
 	return func(ev responses.Evidence, responseID string) responses.Reply {
 		if len(ev.Results) == 0 {
@@ -156,7 +147,6 @@ func toolThenAnswer(cmd string) answerFunc {
 	}
 }
 
-// requestsFor returns the requests of agent, found by the "agent N" user text, in arrival order.
 func requestsFor(reqs []request, agent int) []request {
 	text := fmt.Sprintf("agent %d", agent)
 	var out []request
@@ -168,7 +158,6 @@ func requestsFor(reqs []request, agent int) []request {
 	return out
 }
 
-// hostMsg is one line the host sends back to the generator.
 type hostMsg struct {
 	Type   string `json:"type"`
 	Agent  int    `json:"agent"`
@@ -176,7 +165,6 @@ type hostMsg struct {
 	Reason string `json:"reason"`
 }
 
-// nullProc runs Main in a goroutine and plays the generator on its socket.
 type nullProc struct {
 	t      *testing.T
 	conn   net.Conn
@@ -188,10 +176,10 @@ type nullProc struct {
 	stderr *bytes.Buffer
 }
 
-// startNull runs loadgen null against m with extra flags and returns once it is listening.
 func startNull(t *testing.T, m *fakeModel, extra ...string) *nullProc {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "nl") // a short path: unix socket names have a length limit
+	// POSIX: sockaddr_un.sun_path is short (108 bytes on Linux), so the socket path must stay short.
+	dir, err := os.MkdirTemp("", "nl")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +239,6 @@ func (p *nullProc) submit(agent, turn int, text string) {
 	p.send(map[string]any{"type": "submit", "agent": agent, "turn": turn, "text": text})
 }
 
-// next returns the next line from the host, failing the test if none comes soon.
 func (p *nullProc) next() hostMsg {
 	p.t.Helper()
 	select {
@@ -266,7 +253,6 @@ func (p *nullProc) next() hostMsg {
 	return hostMsg{}
 }
 
-// openAll opens agents 0 to n-1 and checks each is opened.
 func (p *nullProc) openAll(n int) {
 	p.t.Helper()
 	for a := range n {
@@ -279,7 +265,6 @@ func (p *nullProc) openAll(n int) {
 	}
 }
 
-// submitAll gives agents 0 to n-1 a first turn each and checks each is accepted.
 func (p *nullProc) submitAll(n int) {
 	p.t.Helper()
 	for a := range n {
@@ -292,7 +277,6 @@ func (p *nullProc) submitAll(n int) {
 	}
 }
 
-// finish closes the generator side and returns the exit code.
 func (p *nullProc) finish() int {
 	p.conn.Close()
 	return p.wait()
@@ -303,7 +287,6 @@ func (p *nullProc) wait() int {
 	return p.code
 }
 
-// replyEvents returns every SSE event of r, as the generator would write them.
 func replyEvents(r responses.Reply) [][]byte {
 	s := responses.NewStream(r)
 	events := make([][]byte, s.Len())

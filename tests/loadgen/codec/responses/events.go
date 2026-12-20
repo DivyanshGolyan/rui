@@ -8,30 +8,27 @@ import (
 )
 
 const (
-	servedModel = "model-a-served"
-	deltaBytes  = 4
+	servedModel     = "model-a-served"
+	deltaBytes      = 4
+	textFrameEvents = 4
+	callFrameEvents = 2
 )
 
-// Reply is one model reply. ToolName == "" makes it a final answer.
 type Reply struct {
 	ResponseID string
 	Text       string
 	ToolName   string
-	Arguments  string // the tool arguments as JSON text, already rendered
+	Arguments  string
 }
 
-// Stream is the SSE event list of a Reply, produced one event at a time. The events are:
-// the message's added item, one per 4 bytes of text, the message's done item, then for a
-// tool call the call's added and done items, then response.completed and [DONE].
 type Stream struct {
 	reply   Reply
 	msgID   string
-	deltas  int // number of text delta events
+	deltas  int
 	argsIdx int
 	length  int
 }
 
-// NewStream prepares the events of r.
 func NewStream(r Reply) Stream {
 	s := Stream{
 		reply:   r,
@@ -39,21 +36,18 @@ func NewStream(r Reply) Stream {
 		deltas:  (len(r.Text) + deltaBytes - 1) / deltaBytes,
 		argsIdx: -1,
 	}
-	s.length = s.deltas + 4 // added, done, completed, [DONE]
+	s.length = s.deltas + textFrameEvents
 	if r.ToolName != "" {
 		s.argsIdx = s.deltas + 3
-		s.length += 2 // the call's added and done items
+		s.length += callFrameEvents
 	}
 	return s
 }
 
-// Len is the number of events, including the final [DONE].
 func (s Stream) Len() int { return s.length }
 
-// ArgsIndex is the index of the event that carries the tool call's arguments, -1 for an answer.
 func (s Stream) ArgsIndex() int { return s.argsIdx }
 
-// Append appends event k (0 <= k < Len) to dst and returns the extended slice.
 func (s Stream) Append(dst []byte, k int) []byte {
 	last := s.length - 1
 	switch {
@@ -97,7 +91,6 @@ func (s Stream) callItem() functionCall {
 		Name: s.reply.ToolName, CallID: s.reply.ResponseID + "-call", Arguments: s.reply.Arguments}
 }
 
-// output is the response's output list: the message, then the call if there is one.
 func (s Stream) output() []any {
 	out := []any{s.msgItem()}
 	if s.reply.ToolName != "" {
@@ -106,7 +99,6 @@ func (s Stream) output() []any {
 	return out
 }
 
-// noItems encodes as [] where Python's reply has an empty list.
 var noItems = []struct{}{}
 
 type added struct {
@@ -169,9 +161,6 @@ type usage struct {
 	Total  int `json:"total_tokens"`
 }
 
-// appendDelta appends one text delta event. It is written by hand because deltas are most
-// of the events and must not allocate; the bytes are those of the struct encoding with
-// HTML escaping off (field order as in the Python reference).
 func appendDelta(dst []byte, msgID string, seq int, text string) []byte {
 	dst = append(dst, `data: {"type":"response.output_text.delta","sequence_number":`...)
 	dst = strconv.AppendInt(dst, int64(seq), 10)
@@ -182,8 +171,6 @@ func appendDelta(dst []byte, msgID string, seq int, text string) []byte {
 	return append(dst, ",\"logprobs\":[]}\n\n"...)
 }
 
-// appendString appends s as a JSON string, escaped as encoding/json does with HTML
-// escaping off. Non-ASCII text is left to encodeJSON, which handles UTF-8 exactly.
 func appendString(dst []byte, s string) []byte {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= utf8.RuneSelf {
@@ -221,15 +208,12 @@ func appendString(dst []byte, s string) []byte {
 	return append(dst, '"')
 }
 
-// appendPayload appends one event: "data: " + compact JSON + a blank line.
 func appendPayload(dst []byte, payload any) []byte {
 	dst = append(dst, "data: "...)
 	dst = append(dst, encodeJSON(payload)...)
 	return append(dst, "\n\n"...)
 }
 
-// encodeJSON encodes v as compact JSON with HTML escaping off. The payload types are fixed
-// structs of strings and ints, so encoding cannot fail.
 func encodeJSON(v any) []byte {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

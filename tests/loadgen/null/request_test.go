@@ -7,7 +7,6 @@ import (
 	"testing"
 )
 
-// decodedRequest is a request body read back as the fake model sees it.
 type decodedRequest struct {
 	Model  string        `json:"model"`
 	Stream bool          `json:"stream"`
@@ -24,7 +23,6 @@ type decodedItem struct {
 	Output  string      `json:"output"`
 }
 
-// itemKeys names each input item by its type or role, and by its call id when it has one.
 func itemKeys(items []decodedItem) []string {
 	var keys []string
 	for _, item := range items {

@@ -6,7 +6,6 @@ import (
 	"strings"
 )
 
-// fault is one test-only change of behaviour. agent is -1 when it applies to every agent.
 type fault struct {
 	name  string
 	agent int
@@ -20,7 +19,6 @@ var faultNames = map[string]bool{
 	"drop-agent":     true,
 }
 
-// parseFault reads NAME or NAME=AGENT. The empty string is no fault.
 func parseFault(s string) (fault, error) {
 	if s == "" {
 		return fault{}, nil
@@ -40,7 +38,6 @@ func parseFault(s string) (fault, error) {
 	return f, nil
 }
 
-// on reports whether f is the fault called name and applies to agent.
 func (f fault) on(name string, agent int) bool {
 	return f.name == name && (f.agent < 0 || f.agent == agent)
 }

@@ -46,8 +46,6 @@ func TestSkipResultID(t *testing.T) {
 	}
 }
 
-// TestSleepGap checks that the agent waits for the sleep in its command before the next request,
-// unless the early-result fault skips the wait.
 func TestSleepGap(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -140,7 +138,7 @@ func TestDropAgent(t *testing.T) {
 	p.openAll(2)
 	p.submitAll(2)
 	m.waitRequests(2, 10*time.Second)
-	time.Sleep(300 * time.Millisecond) // long enough for a dropped turn to send its request
+	time.Sleep(300 * time.Millisecond)
 	if code := p.finish(); code != 0 {
 		t.Fatalf("exit %d, want 0", code)
 	}

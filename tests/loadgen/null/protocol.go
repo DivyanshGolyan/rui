@@ -9,7 +9,6 @@ import (
 	"sync"
 )
 
-// inbound is one line the generator sends.
 type inbound struct {
 	Type  string `json:"type"`
 	Agent int    `json:"agent"`
@@ -35,7 +34,6 @@ type errorLine struct {
 	Reason string `json:"reason"`
 }
 
-// writer is the only goroutine that writes to the socket, so lines never interleave.
 type writer struct {
 	lines chan writeReq
 }
@@ -61,7 +59,6 @@ func (w *writer) run(ctx context.Context, out io.Writer) {
 	}
 }
 
-// send writes one line and returns once the write has finished.
 func (w *writer) send(ctx context.Context, msg any) error {
 	line, err := json.Marshal(msg)
 	if err != nil {
@@ -76,7 +73,6 @@ func (w *writer) send(ctx context.Context, msg any) error {
 	return <-req.done
 }
 
-// session is the state of one generator connection.
 type session struct {
 	ctx    context.Context
 	w      *writer
@@ -85,7 +81,6 @@ type session struct {
 	agents map[int]*agent
 }
 
-// serve handles the generator connection until it closes, then waits for its turns to end.
 func serve(c net.Conn, cfg config) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{ctx: ctx, w: newWriter(), cfg: cfg, agents: map[int]*agent{}}
@@ -114,7 +109,6 @@ func (s *session) send(msg any) error {
 	return s.w.send(s.ctx, msg)
 }
 
-// handle answers one generator line. Turns run in their own goroutines and never write to the socket.
 func (s *session) handle(m inbound) error {
 	switch m.Type {
 	case "open":

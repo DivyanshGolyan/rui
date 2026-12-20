@@ -10,8 +10,6 @@ import (
 	"rui/tests/loadgen/core"
 )
 
-// serveCall handles one model call from the harness. It hands the request to the
-// driver, waits for the machine's reply, then streams the events on their due times.
 func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 	headersNs := clock.Now()
 	if r.Method != http.MethodPost || r.URL.Path != d.prof.Route {
@@ -61,7 +59,6 @@ func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 	d.post(replyDone{id: rep.ResponseID, t: t, dispatchNs: gotNs - receivedNs, ev: term})
 }
 
-// coreEvidence copies the scanned request into the machine's evidence type.
 func coreEvidence(e responses.Evidence) core.Evidence {
 	out := core.Evidence{UserText: e.UserText, Bytes: e.Bytes}
 	for _, r := range e.Results {
@@ -70,7 +67,6 @@ func coreEvidence(e responses.Evidence) core.Evidence {
 	return out
 }
 
-// dueAt gives event k of n its due time, from the step's timing (contract section 1).
 func dueAt(recv int64, s core.Step, n, k int) int64 {
 	switch {
 	case s.HasFinish && n == 1:
@@ -84,10 +80,6 @@ func dueAt(recv int64, s core.Step, n, k int) int64 {
 	}
 }
 
-// stream writes each event at its due time. Events that are due together, or that
-// are already overdue when the stream wakes, share one write and one flush. Each
-// event is built only when its batch goes out. It returns the machine event that
-// ends the reply: Sent when every byte went out, else Lost.
 func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, sse responses.Stream, recv int64, step core.Step, t *timing) core.Event {
 	rc := http.NewResponseController(w)
 	timer := time.NewTimer(0)
@@ -140,8 +132,6 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 	return core.Sent{ResponseID: id, Now: prevEnd}
 }
 
-// waitUntil sleeps on timer until the clock reaches at. It returns why the stream must
-// stop early, or "" when the event may be written.
 func (d *driver) waitUntil(ctx context.Context, timer *time.Timer, at int64) string {
 	if wait := at - clock.Now(); wait > 0 {
 		timer.Reset(time.Duration(wait))

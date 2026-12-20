@@ -9,7 +9,6 @@ import (
 	"testing"
 )
 
-// ruiProfile is the Rui harness profile of contract section 2, verbatim.
 const ruiProfile = `{"version": 1, "name": "rui", "wire": "openai-responses",
  "transport": {"tls": true, "http2": true, "max_streams": 100},
  "route": "/responses",
@@ -23,10 +22,8 @@ const ruiProfile = `{"version": 1, "name": "rui", "wire": "openai-responses",
 
 const shellTool = `"shell":{"name":"bash","arguments":"{\"cmd\":${command}}","result_contains":"Exit code: 0."}`
 
-// minimalProfile is one valid profile with one tool; the reject table breaks it.
 const minimalProfile = `{"version":1,"name":"rui","wire":"openai-responses","transport":{"tls":true,"http2":true,"max_streams":100},"route":"/responses","tools":{` + shellTool + `},"aux":[],"users":"rui"}`
 
-// mustAction parses an action object the way a plan row does.
 func mustAction(t *testing.T, obj string) *Action {
 	t.Helper()
 	a, err := parseAction(json.RawMessage(obj))
@@ -181,8 +178,6 @@ func TestParseProfileMinimalValid(t *testing.T) {
 	}
 }
 
-// planWith builds a one-agent plan whose rows carry the given action objects;
-// an empty object is a final answer with no action.
 func planWith(t *testing.T, objs ...string) *Plan {
 	t.Helper()
 	var rows []Step

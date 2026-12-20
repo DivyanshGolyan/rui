@@ -14,12 +14,10 @@ const (
 	doneLine = "data: [DONE]"
 )
 
-// completed is a response.completed frame whose output holds the given items.
 func completed(items ...string) string {
 	return `data: {"type":"response.completed","response":{"output":[` + strings.Join(items, ",") + `]}}`
 }
 
-// sse joins frames into an SSE body, each frame ending with a blank line.
 func sse(frames ...string) string {
 	var b strings.Builder
 	for _, f := range frames {
@@ -68,7 +66,6 @@ func TestReadReply(t *testing.T) {
 	}
 }
 
-// TestReadReplyFromCodec checks that readReply understands the frames the codec writes.
 func TestReadReplyFromCodec(t *testing.T) {
 	calls := replyEvents(responses.Reply{ResponseID: "r7", ToolName: "Bash", Arguments: `{"cmd":"true"}`})
 	got, err := readReply(bytes.NewReader(bytes.Join(calls, nil)))

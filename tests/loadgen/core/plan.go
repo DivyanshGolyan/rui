@@ -1,6 +1,3 @@
-// Package core holds loadgen's plan and harness profile loading and the
-// per-agent state machine. It reads files only in LoadPlan and LoadProfile,
-// and it never reads a clock: every time arrives as an argument.
 package core
 
 import (
@@ -16,7 +13,6 @@ import (
 	"path/filepath"
 )
 
-// Header is the content of plan.json (contract section 1).
 type Header struct {
 	Version          int    `json:"version"`
 	Profile          string `json:"profile"`
@@ -30,8 +26,6 @@ type Header struct {
 	ReplyLine        string `json:"reply_line"`
 }
 
-// Action is one tool call of a plan row. Fields holds every key of the action
-// object, including kind, sleep_ns and output_bytes, for the profile template.
 type Action struct {
 	Kind        string
 	SleepNs     int64
@@ -39,8 +33,6 @@ type Action struct {
 	Fields      map[string]json.RawMessage
 }
 
-// Step is one row of steps.ndjson: one model reply of one agent's turn.
-// Exactly one of FinishNs (with HasFinish) and EventsPerS is set.
 type Step struct {
 	Agent, Turn, Call int
 	OffsetNs          int64
@@ -53,7 +45,6 @@ type Step struct {
 	Action            *Action
 }
 
-// Plan is a validated plan directory. Agents[i] holds agent i's rows in order.
 type Plan struct {
 	Header Header
 	Agents [][]Step
@@ -65,8 +56,6 @@ var headerKeys = []string{"version", "profile", "agents", "mode", "warmup_ns", "
 
 var rowKeys = []string{"agent", "turn", "call", "first_ns", "reply_bytes", "action"}
 
-// rawRow is one steps.ndjson line. Pointer fields tell an absent key or a null
-// from a zero value; Action keeps the literal bytes so null is visible.
 type rawRow struct {
 	Agent      *int            `json:"agent"`
 	Turn       *int            `json:"turn"`
@@ -80,8 +69,6 @@ type rawRow struct {
 	Action     json.RawMessage `json:"action"`
 }
 
-// LoadPlan reads and validates the plan directory dir: plan.json and
-// steps.ndjson, read line by line. Errors name the file and line.
 func LoadPlan(dir string) (*Plan, error) {
 	planBytes, err := os.ReadFile(filepath.Join(dir, "plan.json"))
 	if err != nil {
@@ -127,8 +114,6 @@ func LoadPlan(dir string) (*Plan, error) {
 	return &Plan{Header: hdr, Agents: b.agents, Digest: hex.EncodeToString(sum.Sum(nil))}, nil
 }
 
-// decodeObject decodes the one JSON object in data into v. It rejects unknown
-// keys and any listed key that is absent.
 func decodeObject(data []byte, v any, required ...string) error {
 	var keys map[string]json.RawMessage
 	if err := json.Unmarshal(data, &keys); err != nil {
@@ -177,8 +162,6 @@ func (h Header) check() error {
 	return nil
 }
 
-// builder collects validated rows. Rows must arrive grouped by agent and
-// ordered by (turn, call), so each row is checked against the previous one.
 type builder struct {
 	count   int
 	agents  [][]Step
@@ -228,8 +211,6 @@ func (b *builder) add(data []byte) error {
 	return nil
 }
 
-// order checks that s continues the rows so far and reports whether it starts
-// a new agent.
 func (b *builder) order(s Step) (bool, error) {
 	if len(b.agents) == 0 {
 		if s.Agent != 0 || s.Turn != 0 || s.Call != 0 {
@@ -324,8 +305,6 @@ func (b *builder) finish() error {
 	return nil
 }
 
-// timing sets the reply timing of s from the row, which must give exactly one
-// of finish_ns and events_per_s.
 func timing(s *Step, r *rawRow) error {
 	switch {
 	case r.FinishNs != nil && r.EventsPerS != nil:
@@ -347,7 +326,6 @@ func timing(s *Step, r *rawRow) error {
 	return nil
 }
 
-// parseAction returns nil for a null action (the turn's final answer).
 func parseAction(raw json.RawMessage) (*Action, error) {
 	if string(raw) == "null" {
 		return nil, nil
@@ -386,8 +364,6 @@ func decodeField(fields map[string]json.RawMessage, key string, v any) error {
 	return nil
 }
 
-// Check reports a plan that the profile cannot run: an action kind without a
-// mapping, or a ${key} of the profile's template that the action lacks.
 func (p *Plan) Check(profile *Profile) error {
 	if profile == nil {
 		return errors.New("no harness profile")

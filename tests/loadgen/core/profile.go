@@ -11,14 +11,10 @@ import (
 	"strings"
 )
 
-// Tool is the tool call a harness sends for one action kind. Arguments is the
-// template for the call's arguments; ${key} is replaced by the action's key.
-// ResultContains is the text that proves a tool result (empty: unproven).
 type Tool struct {
 	Name, Arguments, ResultContains string
 }
 
-// Profile is a harness profile file (contract section 2).
 type Profile struct {
 	Name, Wire, Route, Users string
 	TLS, HTTP2               bool
@@ -52,8 +48,6 @@ type toolFile struct {
 
 var profileKeys = []string{"version", "name", "wire", "transport", "route", "tools", "aux", "users"}
 
-// LoadProfile reads and validates the harness profile at path. Digest is the
-// SHA-256 hex of the file's bytes.
 func LoadProfile(path string) (*Profile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -133,7 +127,6 @@ func parseTool(raw json.RawMessage) (Tool, error) {
 	return t, nil
 }
 
-// Render returns the tool call's arguments for action a.
 func (t Tool) Render(a *Action) (string, error) {
 	if a == nil {
 		return "", errors.New("no action to render")
@@ -147,7 +140,6 @@ func (t Tool) Render(a *Action) (string, error) {
 	})
 }
 
-// check reports a ${key} of the template that action a lacks.
 func (t Tool) check(a *Action) error {
 	_, err := expand(t.Arguments, func(key string) (string, error) {
 		_, err := actionValue(a, key)
@@ -164,7 +156,6 @@ func actionValue(a *Action, key string) (json.RawMessage, error) {
 	return raw, nil
 }
 
-// expand replaces each ${key} in template by lookup(key).
 func expand(template string, lookup func(key string) (string, error)) (string, error) {
 	var out strings.Builder
 	for {
@@ -204,8 +195,6 @@ func validKey(key string) bool {
 	return true
 }
 
-// canonicalJSON encodes raw compactly, without HTML escaping, so that a string
-// argument keeps its quotes, ampersands and angle brackets as written.
 func canonicalJSON(raw json.RawMessage) (string, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()

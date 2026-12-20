@@ -6,7 +6,6 @@ import (
 	"testing"
 )
 
-// testProfile maps two kinds: shell proves its tool result, skill does not.
 var testProfile = &Profile{
 	Name: "rui", Wire: "openai-responses", Route: "/responses", Users: "rui",
 	TLS: true, HTTP2: true, MaxStreams: 100,
@@ -16,7 +15,6 @@ var testProfile = &Profile{
 	},
 }
 
-// shellAct is a shell action running cmd after sleepNs.
 func shellAct(cmd string, sleepNs int64) *Action {
 	return &Action{Kind: "shell", SleepNs: sleepNs, Fields: map[string]json.RawMessage{
 		"kind":    json.RawMessage(`"shell"`),
@@ -24,22 +22,17 @@ func shellAct(cmd string, sleepNs int64) *Action {
 	}}
 }
 
-// skillAct is a skill action; the skill template takes no keys.
 func skillAct(sleepNs int64) *Action {
 	return &Action{Kind: "skill", SleepNs: sleepNs, Fields: map[string]json.RawMessage{
 		"kind": json.RawMessage(`"skill"`),
 	}}
 }
 
-// row is one plan row. The offset is read on an agent's first row and the
-// prompt on call 0 only.
 func row(agent, turn, call int, offset int64, prompt string, a *Action) Step {
 	return Step{Agent: agent, Turn: turn, Call: call, OffsetNs: offset, Prompt: prompt,
 		FirstNs: 1, FinishNs: 2, HasFinish: true, ReplyBytes: 5, Action: a}
 }
 
-// fixedPlan and timedPlan build plans with the header of contract section 1.
-// Timed runs start at 1000 with begin 1100 and end 2100.
 func fixedPlan(agents ...[]Step) *Plan {
 	return &Plan{Header: Header{Version: 1, Profile: "rui", Agents: len(agents), Mode: "fixed",
 		TurnTimeoutNs: 500, ReplyLine: "reply "}, Agents: agents}
@@ -51,13 +44,10 @@ func timedPlan(agents ...[]Step) *Plan {
 		ReplyLine: "reply "}, Agents: agents}
 }
 
-// oneTool is agent 0 in one turn "go": a tool row with action a, then the answer.
 func oneTool(a *Action) *Plan {
 	return fixedPlan([]Step{row(0, 0, 0, 0, "go", a), row(0, 0, 1, 0, "", nil)})
 }
 
-// interleavedPlan is agent 0 with two turns and agent 1 with one turn, which
-// starts at offset 50.
 func interleavedPlan() *Plan {
 	return fixedPlan(
 		[]Step{row(0, 0, 0, 0, "a0", nil), row(0, 1, 0, 0, "a1", nil)},
@@ -65,13 +55,11 @@ func interleavedPlan() *Plan {
 	)
 }
 
-// firstReply is the Reply for agent 0's tool row "go" (shell, sleep sleepNs).
 func firstReply(id string, sleepNs int64) Reply {
 	return Reply{Agent: 0, Turn: 0, Call: 0, ResponseID: id,
 		Step: row(0, 0, 0, 0, "go", shellAct("ls", sleepNs)), ToolName: "bash", Arguments: `{"cmd":"ls"}`}
 }
 
-// stepCase is one event and the exact effects it must produce.
 type stepCase struct {
 	name string
 	ev   Event
@@ -90,8 +78,6 @@ func failed(f Failure) []Effect {
 	return []Effect{Fail{f}}
 }
 
-// oneAgentStart is Start and the first Due of agent 0 in a plan whose first
-// row is a turn "go" at offset 0.
 func oneAgentStart() []stepCase {
 	return []stepCase{
 		{"start", Start{Now: 1000}, []Effect{SubmitAt{Agent: 0, At: 1000}}},
@@ -248,7 +234,6 @@ func TestMachineCursors(t *testing.T) {
 }
 
 func TestMachineTimesAndLateStart(t *testing.T) {
-	// The agent's first message is at 2200, after end: it never starts.
 	m := NewMachine(timedPlan([]Step{row(0, 0, 0, 1200, "a0", nil)}), testProfile)
 	runScript(t, m, []stepCase{
 		{"start", Start{Now: 1000}, []Effect{Drained{At: 1000}}},

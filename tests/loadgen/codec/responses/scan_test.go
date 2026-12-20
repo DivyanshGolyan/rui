@@ -58,8 +58,8 @@ func TestScan(t *testing.T) {
 	tests := []struct {
 		name    string
 		body    string
-		want    Evidence // Bytes is set from body by the test
-		wantErr string   // substring of the expected error; "" means success
+		want    Evidence
+		wantErr string
 	}{
 		{
 			name: "results before the last user item are dropped",
