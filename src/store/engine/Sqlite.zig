@@ -155,7 +155,7 @@ pub fn abandon(self: *const Sqlite) void {
 pub fn serve(self: *Sqlite, served: *provider_route.Served, gate: *const @import("../../connection_pause.zig").Gate) error{StoreOpenFailed}!void {
     if (c.sqlite3_create_function_v2(self.database, "rui_served", 1, c.SQLITE_UTF8 | c.SQLITE_DETERMINISTIC, served, sqlite.servedFunction, null, null, null) != c.SQLITE_OK)
         return error.StoreOpenFailed;
-    // SQLite: a SQLITE_DETERMINISTIC function may be answered once per statement; a pause changes rui_admits' answer mid-statement.
+    // SQLite: a SQLITE_DETERMINISTIC function may be answered once per statement.
     if (c.sqlite3_create_function_v2(self.database, "rui_admits", 1, c.SQLITE_UTF8, @constCast(gate), sqlite.admitsFunction, null, null, null) != c.SQLITE_OK)
         return error.StoreOpenFailed;
 }

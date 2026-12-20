@@ -205,7 +205,7 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
 
 const reclaim_lock_wait_s = 10;
 
-// MySQL: lock names are at most 64 characters, as are database names, so lanes other than 0 hash the name.
+// MySQL: lock names are at most 64 characters, as are database names.
 fn lockName(w: *std.Io.Writer, database: []const u8, lane: Lane) !void {
     if (lane == 0) return text(w, database);
     try w.writeAll("SHA2(CONCAT(");

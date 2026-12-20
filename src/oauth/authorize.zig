@@ -14,7 +14,6 @@ pub fn secret(random: *const [secret_bytes]u8) Secret {
 const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const challenge_len = std.base64.url_safe_no_pad.Encoder.calcSize(Sha256.digest_length);
 
-/// RFC 7636 §4.2: the S256 code challenge is BASE64URL(SHA256(verifier)).
 pub fn s256(verifier: []const u8) [challenge_len]u8 {
     var digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(verifier, &digest, .{});

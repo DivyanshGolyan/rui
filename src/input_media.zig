@@ -701,7 +701,6 @@ test "progressive JPEG refinement requires adjacent approximation levels" {
 
 // OpenAI image input guide: https://developers.openai.com/api/docs/guides/images-vision
 // The guide leaves integer rounding of the initial dimension cap unspecified.
-// Preserve uncertainty when that cap applies instead of predicting a refusal.
 pub const ImageEstimate = union(enum) { tokens: u64, impossible, unknown };
 
 pub fn astraAuto(width: u32, height: u32) ImageEstimate {
