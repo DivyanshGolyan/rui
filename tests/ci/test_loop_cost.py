@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -216,6 +218,40 @@ class TargetListTest(unittest.TestCase):
         for head, regressed in ((1200, []), (1230, []), (1300, ["off_list_statements_per_call"]), (900, [])):
             with self.subTest(head=head):
                 self.assertEqual(loop_cost.compare([counted(1200)], [counted(head)]).regressed, regressed)
+
+
+class HostMemoryTest(unittest.TestCase):
+    def test_memory_summary_takes_the_peak_and_the_last_sample(self):
+        self.assertEqual(loop_cost.memory_summary([3000, 5000, 4000]), {"peak": 5000, "end": 4000})
+        with self.assertRaisesRegex(ValueError, "Host exited before the first read"):
+            loop_cost.memory_summary([])
+
+    def test_per_call_carries_the_peak_only_when_the_run_measured_it(self):
+        self.assertEqual(loop_cost.per_call(run(host_private_dirty_kib={"peak": 10000, "end": 9000}))["host_private_dirty_peak_kib"],
+                         10000)
+        self.assertNotIn("host_private_dirty_peak_kib", loop_cost.per_call(run()))
+
+    def test_compare_shows_the_peak_without_gating_it(self):
+        base = [run(host_private_dirty_kib={"peak": 10000, "end": 9000})]
+        head = [run(host_private_dirty_kib={"peak": 20000, "end": 9000}),
+                run(host_private_dirty_kib={"peak": 14000, "end": 9000})]
+        report = loop_cost.compare(base, head)
+        self.assertEqual(report.regressed, [])
+        rows = [line.split() for line in report.lines if line.startswith("host_private_dirty_peak_kib")]
+        self.assertEqual(rows, [["host_private_dirty_peak_kib", "10000", "17000", "+70.0%"]])
+
+    def test_compare_marks_an_older_file_without_the_peak_as_not_available(self):
+        report = loop_cost.compare([run()], [run(host_private_dirty_kib={"peak": 17000, "end": 9000})])
+        rows = [line.split() for line in report.lines if line.startswith("host_private_dirty_peak_kib")]
+        self.assertEqual(rows, [["host_private_dirty_peak_kib", "n/a", "17000", "n/a"]])
+
+    @unittest.skipUnless(os.path.exists("/proc/self/smaps_rollup"), "needs procfs smaps_rollup")
+    def test_sampler_reads_a_live_host_and_fails_a_gone_one(self):
+        self.assertGreater(loop_cost.MemorySampler(os.getpid()).start().finish()["peak"], 0)
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        with self.assertRaises(ValueError):
+            loop_cost.MemorySampler(gone.pid).start().finish()
 
 
 class FailingMysql:

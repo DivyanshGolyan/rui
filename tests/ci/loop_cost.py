@@ -66,6 +66,7 @@ import mixed_workload
 import mysql_cost
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/integration"))
 
 TOLERANCE = 0.10
 TARGET = {"connection_ms_per_call": 10.0, "statements_per_call": 24.0, "off_list_statements_per_call": 0.0,
@@ -97,6 +98,7 @@ RECEIVE_WINDOW = 1 << 30
 QUIET_S = 2.0
 DRAIN_S = 120
 CLIENTS = 32
+MEMORY_SAMPLE_S = 1.0
 
 REPLY_LINE = "Reviewed the module and updated the failing case; the assertion now covers the boundary path. "
 TOOL_LINE = "test result: ok. 148 passed; 0 failed; 3 ignored; finished in 21.38s"
@@ -269,6 +271,8 @@ def per_call(run: dict) -> dict:
         row.update(run.get('window_cost', {}))
         if window.get('bash_overhead_ms'):
             row.update({f'bash_overhead_ms_{q}': value for q, value in window['bash_overhead_ms'].items()})
+    if "host_private_dirty_kib" in run:
+        row["host_private_dirty_peak_kib"] = run["host_private_dirty_kib"]["peak"]
     return row
 
 
@@ -537,8 +541,46 @@ def sqlite_rows(path, sql):
         return "".join("\t".join("NULL" if value is None else str(value) for value in row) + "\n" for row in database.execute(sql))
 
 
+def memory_summary(samples: list) -> dict:
+    if not samples:
+        raise ValueError("no Host Private_Dirty sample: the Host exited before the first read")
+    return {"peak": max(samples), "end": samples[-1]}
+
+
+class MemorySampler:
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.samples = []
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return self
+
+    def run(self):
+        while not self.stopped.wait(MEMORY_SAMPLE_S):
+            self.read()
+
+    def read(self):
+        import host_process
+        try:
+            self.samples.append(host_process.smaps_rollup(self.pid, "Private_Dirty"))
+        except (OSError, ValueError):
+            pass
+
+    def stop(self):
+        self.stopped.set()
+        self.thread.join()
+
+    def finish(self):
+        self.stop()
+        self.read()
+        return memory_summary(self.samples)
+
+
 def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile="bench", mysql_metrics_dir=None):
-    sys.path.insert(0, str(ROOT / "tests/integration"))
     sys.argv = [sys.argv[0], str(rui)]
     import h2_fixture
     import host_process
@@ -577,6 +619,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                 os.sched_setaffinity(0, workload_cpus)
         serving = cleanup.enter_context(contextlib.ExitStack())
         serving.callback(host_process.stop_process, host, timeout=120)
+        memory = MemorySampler(host.pid).start()
+        cleanup.callback(memory.stop)
         for stream, name in ((host.stdout, "stdout"), (host.stderr, "stderr")):
             threading.Thread(target=drain, args=(stream, root / f"host.{name}"), daemon=True).start()
         threading.Thread(target=model.serve_forever, daemon=True).start()
@@ -669,7 +713,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                "elapsed_s": elapsed, "loop_cpu_s": loop_cpu, "host_cpu_s": sum(used.values()),
                "loop_tid_rank": sorted(after_threads, key=int).index(tid),
                "request_kb_p50": round(statistics.median(model.request_bytes) / 1024, 1),
-               "request_kb_max": round(max(model.request_bytes) / 1024, 1)}
+               "request_kb_max": round(max(model.request_bytes) / 1024, 1),
+               "host_private_dirty_kib": memory.finish()}
         if window:
             run['turns'] = None
             run['window'] = window.result()
