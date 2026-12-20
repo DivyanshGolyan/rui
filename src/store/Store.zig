@@ -882,13 +882,28 @@ pub const Store = struct {
         if (self.ticketState(known) != .durable) return error.StoreFenced;
     }
 
-    fn settleForObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
+    fn requestObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Proof {
         const self = lane.host;
         rewindLost(lane);
-        if (lane.redoPending() and self.queue().defers()) return .failed;
-        if (self.isFenced()) return if (lane.engine == .mysql) .committed_but_fenced else .failed;
-        const ticket = requestDurable(lane, cause, follow) orelse return .failed;
-        return if (lane.syncer.wait(ticket.serial)) .durable else .failed;
+        if (lane.redoPending() and self.queue().defers()) return .{ .settled = .failed };
+        if (self.isFenced()) return .{ .settled = if (lane.engine == .mysql) .committed_but_fenced else .failed };
+        const ticket = requestDurable(lane, cause, follow) orelse return .{ .settled = .failed };
+        if (lane.syncer.durable(ticket.serial)) return .{ .settled = .durable };
+        return .{ .pending = ticket.serial };
+    }
+
+    fn waitObservation(lane: *Lane, serial: Serial) Queue.Settlement {
+        return switch (lane.syncer.waitState(serial)) {
+            .durable => .durable,
+            .given_up, .pending => .failed,
+        };
+    }
+
+    fn settleForObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
+        return switch (requestObservation(lane, cause, follow)) {
+            .settled => |settlement| settlement,
+            .pending => |serial| waitObservation(lane, serial),
+        };
     }
 
     pub fn redoPending(self: *const Store) bool {
@@ -3828,7 +3843,7 @@ pub const Lane = struct {
     outbox: change_ring.Outbox = .{},
     survey: Survey = .{},
     staged: u64 = 0,
-    const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
+    const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
 
     pub fn current(lane: *const Lane) bool {
         _ = lane.host.lockChanges();
@@ -3933,9 +3948,13 @@ pub const Lane = struct {
         return false;
     }
 
-    fn settleBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Settlement {
+    fn requestBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Proof {
         const lane = fromContext(context);
-        return Store.settleForObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
+        return Store.requestObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
+    }
+
+    fn waitBatch(context: *anyopaque, serial: u64) Queue.Settlement {
+        return Store.waitObservation(fromContext(context), serial);
     }
 
     pub fn driveSet(set: []Queue.SetItem) void {

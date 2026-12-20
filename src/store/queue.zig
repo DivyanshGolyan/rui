@@ -45,13 +45,19 @@ pub const Queue = struct {
 
     pub const Settlement = enum { durable, committed_but_fenced, failed };
 
+    pub const Proof = union(enum) {
+        settled: Settlement,
+        pending: u64,
+    };
+
     pub const Batch = struct {
         start: *const fn (*anyopaque) void,
         finish: *const fn (*anyopaque, may_hold: bool) bool,
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
-        settle: *const fn (*anyopaque, ?*anyopaque) Settlement,
+        request: *const fn (*anyopaque, ?*anyopaque) Proof,
+        wait: *const fn (*anyopaque, u64) Settlement,
     };
 
     pub const Completion = union(enum) {
@@ -63,6 +69,11 @@ pub const Queue = struct {
         }
     };
 
+    const Outcome = union(enum) {
+        rejected,
+        accepted: ?Proof,
+    };
+
     pub const Job = struct {
         next: ?*Job = null,
         context: ?*anyopaque = null,
@@ -71,7 +82,7 @@ pub const Queue = struct {
         own: bool,
         defers: bool = false,
         handed: bool = false,
-        completion: Completion = .rejected,
+        completion: Outcome = .rejected,
 
         fn call(job: *const Job, comptime body: anytype, args: anytype) Answer(body) {
             const context: Context(body) = @ptrCast(@alignCast(job.context.?));
@@ -99,7 +110,7 @@ pub const Queue = struct {
         var job: Job = .{ .context = context, .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
-        if (!self.defers() and self.batch.settle(job.context.?, follow) != .durable) return error.StoreFenced;
+        if (!self.defers() and self.settleNow(job.context.?, follow) != .durable) return error.StoreFenced;
         return job.call(body, args);
     }
 
@@ -116,8 +127,9 @@ pub const Queue = struct {
             .args = args,
         };
         if (self.take(&request.job)) self.drain(&request.job);
-        if (completion) |dest| dest.* = request.job.completion;
-        return if (request.job.completion.lost()) lostAnswer(Answer(body), request.answer) else request.answer;
+        const resolved = self.settleOutcome(request.job.context.?, request.job.completion);
+        if (completion) |dest| dest.* = resolved;
+        return if (resolved.lost()) lostAnswer(Answer(body), request.answer) else request.answer;
     }
 
     pub const set_max = 16;
@@ -144,7 +156,6 @@ pub const Queue = struct {
         for (items) |item| std.debug.assert(item.rerun != null);
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
-        defer self.release();
         const owner_only = self.ownerOnly();
         owner_only.observed = !self.defers();
         for (items, 0..) |*item, index| {
@@ -154,12 +165,15 @@ pub const Queue = struct {
             item.began = item.begin(item);
         }
         drive(items);
-        for (items) |*item| {
+        var outcomes: [set_max]Outcome = undefined;
+        for (items, 0..) |*item, index| {
             item.end(item);
             if (item.began) if (item.after) |after| after(item);
-            item.completion = self.closeBatch(item.context, owner_only.observed, item, rerunItem);
+            outcomes[index] = self.closeBatch(item.context, owner_only.observed, item, rerunItem);
         }
         owner_only.observed = false;
+        self.release();
+        for (items, 0..) |*item, index| item.completion = self.settleOutcome(item.context, outcomes[index]);
     }
 
     fn rerunItem(item: *anyopaque) void {
@@ -199,7 +213,7 @@ pub const Queue = struct {
         self.drain(null);
     }
 
-    fn closeBatch(self: *Queue, context: *anyopaque, observed: bool, replayed: *anyopaque, replay: *const fn (*anyopaque) void) Completion {
+    fn closeBatch(self: *Queue, context: *anyopaque, observed: bool, replayed: *anyopaque, replay: *const fn (*anyopaque) void) Outcome {
         var ok = self.batch.finish(context, true);
         self.batch.arm(context, false);
         if (self.batch.recover(context)) {
@@ -207,7 +221,7 @@ pub const Queue = struct {
             replay(replayed);
             ok = self.batch.finish(context, false);
         }
-        return if (!ok) .rejected else .{ .accepted = if (observed) self.batch.settle(context, null) else null };
+        return if (!ok) .rejected else .{ .accepted = if (observed) self.batch.request(context, null) else null };
     }
 
     noinline fn drain(self: *Queue, own: ?*Job) void {
@@ -244,9 +258,9 @@ pub const Queue = struct {
             };
             if (context) |active| {
                 self.mutex.unlock(self.io);
-                const completion = self.closeBatch(active, owner_only.observed, @ptrCast(&batched), replayJobs);
+                const outcome = self.closeBatch(active, owner_only.observed, @ptrCast(&batched), replayJobs);
                 owner_only.observed = false;
-                answerBatch(self.io, batched, completion);
+                answerBatch(self.io, batched, outcome);
                 batched = null;
                 continue;
             }
@@ -289,13 +303,41 @@ pub const Queue = struct {
         if (self.head == null) self.tail = null;
     }
 
-    fn answerBatch(io: std.Io, batched: ?*Job, completion: Completion) void {
+    fn answerBatch(io: std.Io, batched: ?*Job, outcome: Outcome) void {
         var at = batched;
         while (at) |job| {
             at = job.next;
-            job.completion = completion;
+            job.completion = if (job.defers) forDeferring(outcome) else outcome;
             job.done.set(io);
         }
+    }
+
+    fn forDeferring(outcome: Outcome) Outcome {
+        return switch (outcome) {
+            .rejected => .rejected,
+            .accepted => |proof| .{ .accepted = if (proof) |known| switch (known) {
+                .settled => |settlement| if (settlement == .durable) null else known,
+                .pending => null,
+            } else null },
+        };
+    }
+
+    fn settleNow(self: *Queue, context: *anyopaque, follow: ?*anyopaque) Settlement {
+        return switch (self.batch.request(context, follow)) {
+            .settled => |settlement| settlement,
+            .pending => |serial| self.batch.wait(context, serial),
+        };
+    }
+
+    fn settleOutcome(self: *Queue, context: *anyopaque, outcome: Outcome) Completion {
+        std.debug.assert(!self.owned());
+        return switch (outcome) {
+            .rejected => .rejected,
+            .accepted => |proof| .{ .accepted = if (proof) |known| switch (known) {
+                .settled => |settlement| settlement,
+                .pending => |serial| self.batch.wait(context, serial),
+            } else null },
+        };
     }
 
     pub fn lostAnswer(comptime T: type, answer: T) T {
@@ -491,19 +533,47 @@ const Batches = struct {
     armed: u32 = 0,
     rerun: u32 = 0,
     closes: bool = false,
-    settles: u32 = 0,
+    requests: u32 = 0,
+    waits: u32 = 0,
+    requested_owned: u32 = 0,
+    waited_unowned: u32 = 0,
+    queue: ?*Queue = null,
+    settled_at_request: ?Queue.Settlement = null,
+    blocked: ?Gate = null,
     settlement: Queue.Settlement = .durable,
 
-    const hooks: Queue.Batch = .{ .start = start, .finish = finish, .closed = closed, .arm = arm, .recover = recover, .settle = settle };
+    const Gate = struct {
+        entered: *std.Io.Event,
+        open: *std.Io.Event,
+    };
+
+    const hooks: Queue.Batch = .{ .start = start, .finish = finish, .closed = closed, .arm = arm, .recover = recover, .request = request, .wait = wait };
 
     fn of(context: *anyopaque) *Batches {
         const probe: *Probe = @ptrCast(@alignCast(context));
         return &probe.batches;
     }
 
-    fn settle(context: *anyopaque, _: ?*anyopaque) Queue.Settlement {
+    fn request(context: *anyopaque, _: ?*anyopaque) Queue.Proof {
         const self = of(context);
-        self.settles += 1;
+        self.requests += 1;
+        if (self.queue) |queue| {
+            if (queue.owned()) self.requested_owned += 1;
+        }
+        if (self.settled_at_request) |settled| return .{ .settled = settled };
+        return .{ .pending = 7 };
+    }
+
+    fn wait(context: *anyopaque, _: u64) Queue.Settlement {
+        const self = of(context);
+        self.waits += 1;
+        if (self.queue) |queue| {
+            if (!queue.owned()) self.waited_unowned += 1;
+        }
+        if (self.blocked) |gate| {
+            gate.entered.set(std.testing.io);
+            gate.open.waitUncancelable(std.testing.io);
+        }
         return self.settlement;
     }
 
@@ -624,10 +694,10 @@ test "a deferral ends, and this thread settles its own commits again" {
     const batches = &probe.batches;
     const deferral = queue.deferOnThisThread();
     try queue.run(Probe.note, &probe, .{'r'});
-    try std.testing.expectEqual(@as(u32, 0), batches.settles);
+    try std.testing.expectEqual(@as(u32, 0), batches.requests);
     deferral.end();
     try queue.run(Probe.note, &probe, .{'s'});
-    try std.testing.expectEqual(@as(u32, 1), batches.settles);
+    try std.testing.expectEqual(@as(u32, 1), batches.requests);
 }
 
 test "commits settle once someone outside the deferring thread hears them, and a failed settle loses the batch" {
@@ -640,25 +710,25 @@ test "commits settle once someone outside the deferring thread hears them, and a
     defer deferral.end();
     try queue.write(Probe.note, &probe, .{'a'});
     try queue.run(Probe.note, &probe, .{'r'});
-    try std.testing.expectEqual(@as(u32, 0), batches.settles);
+    try std.testing.expectEqual(@as(u32, 0), batches.requests);
 
     const writer = try std.Thread.spawn(.{}, Probe.other, .{ &probe, &queue, 'o', .write });
     writer.join();
-    try std.testing.expectEqual(@as(u32, 1), batches.settles);
+    try std.testing.expectEqual(@as(u32, 1), batches.requests);
     const reader = try std.Thread.spawn(.{}, Probe.other, .{ &probe, &queue, 'o', .run });
     reader.join();
-    try std.testing.expectEqual(@as(u32, 2), batches.settles);
+    try std.testing.expectEqual(@as(u32, 2), batches.requests);
 
     try queue.callHeld(Probe.note, &probe, .{'h'});
     const joined = try std.Thread.spawn(.{}, Probe.other, .{ &probe, &queue, 'j', .write });
     waitQueued(&queue, 1);
     queue.release();
     joined.join();
-    try std.testing.expectEqual(@as(u32, 3), batches.settles);
+    try std.testing.expectEqual(@as(u32, 3), batches.requests);
 
     batches.settlement = .failed;
     try queue.write(Probe.note, &probe, .{'d'});
-    try std.testing.expectEqual(@as(u32, 3), batches.settles);
+    try std.testing.expectEqual(@as(u32, 3), batches.requests);
     var write_answer: error{ Refused, StoreFenced }!void = undefined;
     const lost = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .write, &write_answer });
     lost.join();
@@ -720,9 +790,15 @@ test "a drain finishes each context before the next and retries only the lost pa
             return lost;
         }
 
-        fn settle(raw: *anyopaque, follow: ?*anyopaque) Queue.Settlement {
+        fn request(raw: *anyopaque, follow: ?*anyopaque) Queue.Proof {
             const self = record(raw, if (follow == null) 's' else 'f');
             if (follow) |expected| std.debug.assert(expected == @as(*anyopaque, self));
+            return .{ .pending = 1 };
+        }
+
+        fn wait(raw: *anyopaque, serial: u64) Queue.Settlement {
+            _ = raw;
+            std.debug.assert(serial == 1);
             return .durable;
         }
 
@@ -741,7 +817,7 @@ test "a drain finishes each context before the next and retries only the lost pa
     try log.ensureTotalCapacity(std.testing.allocator, 128);
     var a: Trace = .{ .log = &log, .id = 'A', .lost = true, .holder = std.Thread.getCurrentId() };
     var b: Trace = .{ .log = &log, .id = 'B', .holder = std.Thread.getCurrentId() };
-    var queue: Queue = .init(std.testing.io, .{ .start = Trace.start, .arm = Trace.arm, .closed = Trace.closed, .finish = Trace.finish, .recover = Trace.recover, .settle = Trace.settle });
+    var queue: Queue = .init(std.testing.io, .{ .start = Trace.start, .arm = Trace.arm, .closed = Trace.closed, .finish = Trace.finish, .recover = Trace.recover, .request = Trace.request, .wait = Trace.wait });
     var threads: [4]std.Thread = undefined;
     var answers: [4]error{StoreFenced}!u8 = undefined;
     for ([_]*Trace{ &a, &a, &b, &a }, "1234", &threads, &answers, 1..) |context, mark, *thread, *answer, count| {
@@ -778,12 +854,26 @@ test "a batch completion reaches the drain owner and queued writer after the fin
             writer.join();
         } else c.submit(&queue, &probe, mark);
         try std.testing.expectEqual(2, probe.batches.finished);
-        try std.testing.expectEqual(@intFromBool(!reject), probe.batches.settles);
+        try std.testing.expectEqual(@intFromBool(!reject), probe.batches.requests);
         try std.testing.expectEqual(reject, c.outcome == .rejected);
         if (!reject) try std.testing.expect(c.outcome.accepted == .failed);
         try std.testing.expectError(if (mark == 'x') error.Refused else error.StoreFenced, c.result);
     };
 }
+
+const Submit = struct {
+    queue: *Queue,
+    probe: *Probe,
+    deferring: bool = false,
+    outcome: Queue.Completion = .rejected,
+    result: error{ Refused, StoreFenced }!void = undefined,
+
+    fn run(self: *Submit) void {
+        const deferral = if (self.deferring) self.queue.deferOnThisThread() else null;
+        defer if (deferral) |ended| ended.end();
+        self.result = self.queue.writeWithCompletion(Probe.note, self.probe, .{'a'}, &self.outcome);
+    }
+};
 
 const SetTrace = struct {
     log: [32]u8 = undefined,
@@ -821,6 +911,18 @@ const SetTrace = struct {
 
 fn driveNothing(_: []Queue.SetItem) void {}
 
+const Idle = struct {
+    fn advance(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn answered(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn awaitAnswer(_: *anyopaque) void {}
+};
+
 test "writeSet runs each began item's after right after its end, and again after a rerun" {
     const io = std.testing.io;
     var queue: Queue = .init(io, Batches.hooks);
@@ -829,17 +931,6 @@ test "writeSet runs each began item's after right after its end, and again after
     var probes: [2]Probe = .{ .{}, .{} };
     probes[0].batches.rerun = 1;
     const ids = [_]u8{ 'a', 'b' };
-    const Idle = struct {
-        fn advance(_: *anyopaque) bool {
-            return true;
-        }
-
-        fn answered(_: *anyopaque) bool {
-            return true;
-        }
-
-        fn awaitAnswer(_: *anyopaque) void {}
-    };
     var items: [2]Queue.SetItem = undefined;
     for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
         .context = probe,
@@ -855,4 +946,132 @@ test "writeSet runs each began item's after right after its end, and again after
     };
     queue.writeSet(&items, driveNothing);
     try std.testing.expectEqualStrings("BaBbEaAaRaAaEbAb", trace.logged());
+}
+
+test "writeSet requests each item's sync under the queue and waits for each after release" {
+    var queue: Queue = .init(std.testing.io, Batches.hooks);
+    queue.opened();
+    var trace: SetTrace = .{};
+    var probes: [2]Probe = .{ .{}, .{} };
+    probes[1].batches.settlement = .failed;
+    for (&probes) |*probe| probe.batches.queue = &queue;
+    const ids = [_]u8{ 'a', 'b' };
+    var items: [2]Queue.SetItem = undefined;
+    for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
+        .context = probe,
+        .run = &trace,
+        .input = id,
+        .begin = SetTrace.begin,
+        .end = SetTrace.end,
+        .rerun = SetTrace.rerun,
+        .after = SetTrace.after,
+        .advance = Idle.advance,
+        .answered = Idle.answered,
+        .awaitAnswer = Idle.awaitAnswer,
+    };
+    queue.writeSet(&items, driveNothing);
+    try std.testing.expect(std.meta.eql(Queue.Completion{ .accepted = .durable }, items[0].completion));
+    try std.testing.expect(std.meta.eql(Queue.Completion{ .accepted = .failed }, items[1].completion));
+    for (probes) |probe| {
+        try std.testing.expectEqual(@as(u32, 1), probe.batches.requests);
+        try std.testing.expectEqual(@as(u32, 1), probe.batches.requested_owned);
+        try std.testing.expectEqual(@as(u32, 1), probe.batches.waits);
+        try std.testing.expectEqual(@as(u32, 1), probe.batches.waited_unowned);
+    }
+}
+
+test "a write requests its sync while it owns the queue and waits for it after release" {
+    const Row = struct {
+        deferring: bool = false,
+        queued: bool = false,
+        reject: bool = false,
+        rerun: u32 = 0,
+        settled_at_request: ?Queue.Settlement = null,
+        settlement: Queue.Settlement = .durable,
+        requests: u32 = 1,
+        waits: u32 = 1,
+        outcome: Queue.Completion,
+        fenced: bool = false,
+    };
+    const rows = [_]Row{
+        .{ .outcome = .{ .accepted = .durable } },
+        .{ .deferring = true, .requests = 0, .waits = 0, .outcome = .{ .accepted = null } },
+        .{ .reject = true, .requests = 0, .waits = 0, .outcome = .rejected, .fenced = true },
+        .{ .rerun = 1, .outcome = .{ .accepted = .durable } },
+        .{ .settled_at_request = .failed, .waits = 0, .outcome = .{ .accepted = .failed }, .fenced = true },
+        .{ .settled_at_request = .committed_but_fenced, .waits = 0, .outcome = .{ .accepted = .committed_but_fenced } },
+        .{ .settlement = .failed, .outcome = .{ .accepted = .failed }, .fenced = true },
+        .{ .queued = true, .outcome = .{ .accepted = .durable } },
+        .{ .queued = true, .deferring = true, .requests = 0, .waits = 0, .outcome = .{ .accepted = null } },
+        .{ .queued = true, .settlement = .failed, .outcome = .{ .accepted = .failed }, .fenced = true },
+    };
+    for (rows) |row| {
+        var queue: Queue = .init(std.testing.io, Batches.hooks);
+        queue.opened();
+        var probe: Probe = .{ .batches = .{
+            .queue = &queue,
+            .rerun = row.rerun,
+            .fail = row.reject,
+            .settled_at_request = row.settled_at_request,
+            .settlement = row.settlement,
+        } };
+        var submit: Submit = .{ .queue = &queue, .probe = &probe, .deferring = row.deferring };
+        if (row.queued) {
+            queue.borrow();
+            const writer = try std.Thread.spawn(.{}, Submit.run, .{&submit});
+            waitQueued(&queue, 1);
+            queue.giveBack();
+            writer.join();
+        } else submit.run();
+        try std.testing.expectEqual(row.requests, probe.batches.requests);
+        try std.testing.expectEqual(row.requests, probe.batches.requested_owned);
+        try std.testing.expectEqual(row.waits, probe.batches.waits);
+        try std.testing.expectEqual(row.waits, probe.batches.waited_unowned);
+        try std.testing.expect(std.meta.eql(row.outcome, submit.outcome));
+        if (row.fenced) try std.testing.expectError(error.StoreFenced, submit.result) else try submit.result;
+    }
+}
+
+test "a deferring follower batched with an observed one gets no proof, and only the observed one waits" {
+    var queue: Queue = .init(std.testing.io, Batches.hooks);
+    queue.opened();
+    var probe: Probe = .{ .batches = .{ .queue = &queue } };
+    var observed: Submit = .{ .queue = &queue, .probe = &probe };
+    var deferred: Submit = .{ .queue = &queue, .probe = &probe, .deferring = true };
+    queue.borrow();
+    const first = try std.Thread.spawn(.{}, Submit.run, .{&observed});
+    waitQueued(&queue, 1);
+    const second = try std.Thread.spawn(.{}, Submit.run, .{&deferred});
+    waitQueued(&queue, 2);
+    queue.giveBack();
+    first.join();
+    second.join();
+    try std.testing.expectEqual(@as(u32, 1), probe.batches.requests);
+    try std.testing.expectEqual(@as(u32, 1), probe.batches.requested_owned);
+    try std.testing.expectEqual(@as(u32, 1), probe.batches.waits);
+    try std.testing.expectEqual(@as(u32, 1), probe.batches.waited_unowned);
+    try std.testing.expect(std.meta.eql(Queue.Completion{ .accepted = .durable }, observed.outcome));
+    try std.testing.expect(std.meta.eql(Queue.Completion{ .accepted = null }, deferred.outcome));
+    try observed.result;
+    try deferred.result;
+    try std.testing.expectEqualStrings("aa", probe.logged());
+}
+
+test "a writer waiting for its sync does not hold the queue, so a deferring write on another thread completes" {
+    const io = std.testing.io;
+    var queue: Queue = .init(io, Batches.hooks);
+    queue.opened();
+    var entered: std.Io.Event = .unset;
+    var open: std.Io.Event = .unset;
+    var probe: Probe = .{ .batches = .{ .queue = &queue, .blocked = .{ .entered = &entered, .open = &open } } };
+    var writer_answer: error{ Refused, StoreFenced }!void = undefined;
+    const writer = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .write, &writer_answer });
+    entered.waitUncancelable(io);
+    const deferral = queue.deferOnThisThread();
+    try queue.write(Probe.note, &probe, .{'d'});
+    deferral.end();
+    open.set(io);
+    writer.join();
+    try writer_answer;
+    try std.testing.expectEqualStrings("ed", probe.logged());
 }
