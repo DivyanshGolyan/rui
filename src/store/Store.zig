@@ -815,7 +815,7 @@ pub const Store = struct {
     fn settleForObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
         const self = lane.host;
         rewindLost(lane);
-        if (self.redoPending() and self.queue().defers()) return .failed;
+        if (lane.redoPending() and self.queue().defers()) return .failed;
         if (self.isFenced()) return if (lane.engine == .mysql) .committed_but_fenced else .failed;
         const ticket = requestDurable(lane, cause, follow) orelse return .failed;
         return if (lane.syncer.wait(ticket.serial)) .durable else .failed;
@@ -837,7 +837,10 @@ pub const Store = struct {
         const self = lane.host;
         for (self.lanes()) |*each| rewindLost(each);
         if (self.isFenced()) return error.StoreFenced;
-        for (self.lanes()) |*each| each.loss.lost_group = false;
+        for (self.lanes()) |*each| {
+            each.loss.lost_group = false;
+            each.loss.redo_pending = false;
+        }
         self.loss().redo.store(false, .release);
     }
 
@@ -977,7 +980,7 @@ pub const Store = struct {
         };
         lane.syncer.giveUpAsked();
         lane.outbox.discard();
-        _ = Store.recordCommit(lane, &change_ring.Touched{ .everything = true }, null);
+        if (lane.count == 1) _ = Store.recordCommit(lane, &change_ring.Touched{ .everything = true }, null);
     }
 
     fn invalidateReadiness(lane: *Lane) void {
@@ -3207,7 +3210,7 @@ pub const Store = struct {
 
     fn durableTicketHeld(lane: *Lane, timed: bool) error{StoreFenced}!Ticket {
         const self = lane.host;
-        if (self.isFenced() or (self.redoPending() and self.queue().defers())) return error.StoreFenced;
+        if (self.isFenced() or (lane.redoPending() and self.queue().defers())) return error.StoreFenced;
         if (write_batch.outlived(lane.shard.batch) and self.queue().defers()) {
             if (timed and lane.engine == .mysql) lane.engine.mysql.noteTicketAsk();
             return ticketOf(lane, lane.syncer.askHeld());
@@ -3639,6 +3642,10 @@ pub const Lane = struct {
         return lane.ready.current(lane.recorded);
     }
 
+    pub fn redoPending(lane: *const Lane) bool {
+        return lane.loss.redo_pending;
+    }
+
     pub fn eligible(lane: *const Lane, request: Store.TurnRequest) bool {
         if (!lane.ready.trusted() or !lane.current()) return true;
         return switch (request) {
@@ -3856,7 +3863,12 @@ pub const Lane = struct {
             if (lane.engine.mysql.rolledBackGroup()) lane.loss.redo_alone = true;
             if (write_batch.outlived(lane.shard.batch)) lane.loss.lost_group = true;
             lane.loss.rewind_pending = true;
+            lane.loss.redo_pending = true;
             lane.host.loss().redo.store(true, .release);
+            if (lane.host.lanes().len > 1 and (lane.engine.mysql.rolledBackGroup() or write_batch.outlived(lane.shard.batch))) {
+                lane.loss.lost_group = true;
+                return fence(lane.host, err);
+            }
             return err;
         }
         return fence(lane.host, err);
@@ -3915,6 +3927,7 @@ const HostLoss = struct {
 const LaneLoss = struct {
     redo_alone: bool = false,
     rewind_pending: bool = false,
+    redo_pending: bool = false,
     lost_group: bool = false,
 };
 
@@ -4184,7 +4197,7 @@ pub const Entry = struct {
 
 pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
     const self = lane.host;
-    if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().defers() and self.redoPending())) return error.StoreFenced;
+    if (self.isFenced() or !write_batch.admits(lane.shard.batch) or lane.loss.rewind_pending or (self.queue().defers() and lane.redoPending())) return error.StoreFenced;
     const borrowed = if (@import("builtin").is_test) borrowed: {
         const off = !self.queue().owned();
         if (off) self.queue().borrow();

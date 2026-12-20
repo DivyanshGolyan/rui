@@ -830,8 +830,10 @@ fn planHeldRollback(case: *store_testing.Case) !void {
     try std.testing.expectEqualSlices(usize, &.{2}, fault.widths[0..fault.attempts]);
     for (answers) |answer| try std.testing.expect(answer.verdict == .gone and answer.effect == null);
     try std.testing.expect(storage.redoPending() and !storage.isFenced());
+    try std.testing.expect(storage.testingLane().redoPending());
     try std.testing.expectEqual(store_core.TicketState.redone, storage.ticketState(ticket));
     try storage.finishRedo();
+    try std.testing.expect(!storage.testingLane().redoPending());
     try std.testing.expect(!try storage.commandExists("pass-0"));
     try configureInPass(storage, workspace, 0);
     for (0..inputs.len) |i| {
@@ -3631,8 +3633,10 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     if (storage.queue().write(Twice.held, storage.testingLane(), .{9000200})) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expect(!storage.isFenced());
     try std.testing.expect(storage.redoPending());
+    try std.testing.expect(storage.testingLane().redoPending());
     try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
     try storage.finishRedo();
+    try std.testing.expect(!storage.testingLane().redoPending());
     try std.testing.expectEqual(@as(u64, 2), state.testing_shape.reconnects);
     state.testing_drop_armed = false;
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));
