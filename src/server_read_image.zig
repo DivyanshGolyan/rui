@@ -217,7 +217,7 @@ noinline fn prepare(results: tool_result.Results, active: *Active) !void {
     active.store.readActionExecutionInput(.read_image, active.attempt.binding, &active.input) catch |err| return active.recordFailure(.{ .store = err });
     active.profile = @import("tool_record.zig").Runner.read_image.resultProfile(false);
     var reader: store.ContentReader = undefined;
-    reader.open(active.store.openContent(active.input.arguments) catch |err| return active.recordFailure(.{ .store = err }));
+    reader.open(active.store.openContent(active.store.bindToRef(active.input.session.slice()), active.input.arguments) catch |err| return active.recordFailure(.{ .store = err }));
     defer reader.close();
     var source: Source = .{ .reader = &reader, .length = active.input.arguments.length };
     if (!(arguments.parse(&source, &active.path) catch |err| return active.recordFailure(.{ .store = err }))) return active.recordFailure(.{ .source = error.InvalidImageArguments });

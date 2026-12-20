@@ -481,7 +481,7 @@ test "skills reload settles catalog and result atomically across faults retry re
             try std.testing.expectEqual(@as(u64, expected.len), reference.length);
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(expected), &reference.digest);
             var reader: ContentReader = undefined;
-            reader.open(try storage.openContent(reference));
+            reader.open(try storage.openContent(storage.bind(), reference));
             defer reader.close();
             var bytes: [128]u8 = undefined;
             try std.testing.expectEqual(expected.len, try reader.read(0, bytes[0..expected.len]));
@@ -697,7 +697,7 @@ test "a skills reload is refused when it carries settings or has no catalog, and
             try std.testing.expectEqual(protocol.ConfigurationRejection.skills_unavailable, refused.rejected.code);
             const diagnostic_id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key=?1 AND accepted=0 AND code='skills_unavailable'", .{command.key.slice()});
             var reader: ContentReader = undefined;
-            reader.open(try storage.openContent(try testingContentReference(&storage, diagnostic_id)));
+            reader.open(try storage.openContent(storage.bind(), try testingContentReference(&storage, diagnostic_id)));
             defer reader.close();
             var bytes: [diagnostic.len]u8 = undefined;
             try std.testing.expectEqual(bytes.len, try reader.read(0, &bytes));

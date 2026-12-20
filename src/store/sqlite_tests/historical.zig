@@ -729,7 +729,7 @@ test "Attempt checks keep main cost and prefix seals include one frontier reconc
         work[2] = statementWorkSince(storage.sqliteDatabase());
         try storage.withDispatchHandoff(attempt.binding, null, try storage.durableTicketFor(&attempt.binding.session, false), {}, TestingAttempt.handoff);
         work[3] = statementWorkSince(storage.sqliteDatabase());
-        _ = try storage.openContent(attempt.content);
+        _ = try storage.openContent(storage.bind(), attempt.content);
         work[4] = statementWorkSince(storage.sqliteDatabase());
         if (call == 0) continue;
         const stages = .{ "open view", "record prefix seal", "Operation kind", "dispatch handoff", "content lookup" };

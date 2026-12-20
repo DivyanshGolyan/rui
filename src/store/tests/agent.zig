@@ -897,7 +897,7 @@ test "child ending Message includes bounded provider report done answer and quie
                         var expected: [96 + protocol.max_report_bytes]u8 = undefined;
                         const text = try std.fmt.bufPrint(&expected, "[Rui: this agent's Turn ended without an answer: {s}.]{s}{s}", .{ @tagName(ending), if (ending == .stopped) "" else "\n", if (ending == .stopped) "" else report_text });
                         var reader: ContentReader = undefined;
-                        reader.open(try storage.openContent(try testingContentReference(&storage, content_id)));
+                        reader.open(try storage.openContent(storage.bind(), try testingContentReference(&storage, content_id)));
                         defer reader.close();
                         var actual: [96 + protocol.max_report_bytes]u8 = undefined;
                         const length = try reader.read(0, &actual);

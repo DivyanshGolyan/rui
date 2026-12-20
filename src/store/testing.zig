@@ -1340,7 +1340,7 @@ pub const ReplyDigest = struct {
                 } else if (T == change_ring.Id) self.sessionText(&value) else self.text(&value);
             },
             .pointer => |info| switch (info.size) {
-                .one => if (info.child == store_core.Store) self.name("store") else if (info.child == historical_domain.RequestPage) self.name("view") else self.write(value.*),
+                .one => if (info.child == store_core.Store) self.name("store") else if (info.child == store_core.Lane) self.name("lane") else if (info.child == historical_domain.RequestPage) self.name("view") else self.write(value.*),
                 .slice => if (info.child == u8) self.text(value) else {
                     self.length(value.len);
                     for (value) |item| self.write(item);
