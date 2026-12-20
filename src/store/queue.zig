@@ -151,16 +151,14 @@ pub const Queue = struct {
         drive(items);
         for (items) |*item| {
             item.end(item);
-            var ok = self.batch.finish(item.context, true);
-            self.batch.arm(item.context, false);
-            if (self.batch.recover(item.context)) {
-                self.batch.start(item.context);
-                item.rerun(item);
-                ok = self.batch.finish(item.context, false);
-            }
-            item.completion = if (!ok) .rejected else .{ .accepted = if (owner_only.observed) self.batch.settle(item.context, null) else null };
+            item.completion = self.closeBatch(item.context, owner_only.observed, item, rerunItem);
         }
         owner_only.observed = false;
+    }
+
+    fn rerunItem(item: *anyopaque) void {
+        const set: *SetItem = @ptrCast(@alignCast(item));
+        set.rerun(set);
     }
 
     pub noinline fn callHeld(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
@@ -192,6 +190,17 @@ pub const Queue = struct {
 
     pub fn release(self: *Queue) void {
         self.drain(null);
+    }
+
+    fn closeBatch(self: *Queue, context: *anyopaque, observed: bool, replayed: *anyopaque, replay: *const fn (*anyopaque) void) Completion {
+        var ok = self.batch.finish(context, true);
+        self.batch.arm(context, false);
+        if (self.batch.recover(context)) {
+            self.batch.start(context);
+            replay(replayed);
+            ok = self.batch.finish(context, false);
+        }
+        return if (!ok) .rejected else .{ .accepted = if (observed) self.batch.settle(context, null) else null };
     }
 
     noinline fn drain(self: *Queue, own: ?*Job) void {
@@ -228,16 +237,7 @@ pub const Queue = struct {
             };
             if (context) |active| {
                 self.mutex.unlock(self.io);
-                var ok = self.batch.finish(active, true);
-                self.batch.arm(active, false);
-                if (self.batch.recover(active)) {
-                    batched = reversed(batched);
-                    self.batch.start(active);
-                    var at = batched;
-                    while (at) |job| : (at = job.next) job.run.?(job);
-                    ok = self.batch.finish(active, false);
-                }
-                const completion: Completion = if (!ok) .rejected else .{ .accepted = if (owner_only.observed) self.batch.settle(active, null) else null };
+                const completion = self.closeBatch(active, owner_only.observed, @ptrCast(&batched), replayJobs);
                 owner_only.observed = false;
                 answerBatch(self.io, batched, completion);
                 batched = null;
@@ -267,6 +267,13 @@ pub const Queue = struct {
             result = job;
         }
         return result;
+    }
+
+    fn replayJobs(list: *anyopaque) void {
+        const jobs: *?*Job = @ptrCast(@alignCast(list));
+        jobs.* = reversed(jobs.*);
+        var at = jobs.*;
+        while (at) |job| : (at = job.next) job.run.?(job);
     }
 
     fn pop(self: *Queue) void {
