@@ -451,6 +451,200 @@ test "a request reads its settings in one round and its history and tools in one
     }.run);
 }
 
+fn expectSettingsIgnoringView(expected: *const HistoricalSettings, actual: *const HistoricalSettings) !void {
+    inline for (@typeInfo(HistoricalSettings).@"struct".field_names) |name| {
+        const want = @field(expected, name);
+        const got = @field(actual, name);
+        switch (@TypeOf(want)) {
+            historical_domain.HistoricalContent => try expectContentIgnoringView(want, got),
+            ?historical_domain.HistoricalContent => {
+                try std.testing.expect((want == null) == (got == null));
+                if (want) |value| try expectContentIgnoringView(value, got.?);
+            },
+            else => try std.testing.expect(std.meta.eql(want, got)),
+        }
+    }
+}
+
+fn expectContentIgnoringView(expected: historical_domain.HistoricalContent, actual: historical_domain.HistoricalContent) !void {
+    try std.testing.expectEqual(expected.content_id, actual.content_id);
+    try std.testing.expectEqual(expected.length, actual.length);
+    try std.testing.expect(std.meta.eql(expected.digest, actual.digest));
+    try std.testing.expectEqual(expected.verified, actual.verified);
+    try std.testing.expectEqual(expected.text_start, actual.text_start);
+    try std.testing.expect(std.meta.eql(expected.stand_in, actual.stand_in));
+}
+
+test "a request page's settings read through the page set equal the single read on one lane" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "page-set-settings");
+            try submitTestMessage(&storage, &tmp, "page-set-settings-one", "page-set-settings-one", session.slice(), "question");
+            const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var by_set: TestingPage = undefined;
+            by_set.open(&storage, attempt);
+            defer by_set.close();
+            var by_single: TestingPage = undefined;
+            by_single.open(&storage, attempt);
+            defer by_single.close();
+            var set_settings: HistoricalSettings = undefined;
+            var single_settings: HistoricalSettings = undefined;
+            try std.testing.expectError(error.PageRead, by_set.page.settings(&set_settings));
+            try std.testing.expectError(error.PageRead, by_single.page.settings(&single_settings));
+            var results = [_]anyerror!void{undefined};
+            var pages = [_]*historical_domain.RequestPage{&by_set.page};
+            storage.readRequestPageSet(&pages, &results);
+            try results[0];
+            try by_set.page.settings(&set_settings);
+            try by_single.settings(&single_settings);
+            try expectSettingsIgnoringView(&single_settings, &set_settings);
+            try std.testing.expectEqual(by_single.page.output_frontier, by_set.page.output_frontier);
+            try std.testing.expectEqual(by_single.page.tool_set_id, by_set.page.tool_set_id);
+            try std.testing.expectEqual(by_single.page.session_head, by_set.page.session_head);
+        }
+    }.run);
+}
+
+test "a request page's entries read through the page set equal the single read on one lane, to the end of the history" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "page-set-entries");
+            try submitTestMessage(&storage, &tmp, "page-set-entries-one", "page-set-entries-one", session.slice(), "question");
+            const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var by_set: TestingPage = undefined;
+            by_set.open(&storage, attempt);
+            defer by_set.close();
+            var by_single: TestingPage = undefined;
+            by_single.open(&storage, attempt);
+            defer by_single.close();
+            var settings: HistoricalSettings = undefined;
+            try by_set.settings(&settings);
+            while (!try by_set.validateOutputsStep()) {}
+            try by_single.settings(&settings);
+            while (!try by_single.validateOutputsStep()) {}
+            const Walk = struct {
+                fn bySet(store: *Store, view: *TestingPage, after: u64) !?HistoricalEntry {
+                    while (true) {
+                        var bytes: usize = 64 * 1024;
+                        var items: usize = 1024;
+                        const progress = view.page.nextEntryStep(after, &bytes, &items) catch |err| {
+                            if (err != error.PageRead) return err;
+                            var results = [_]anyerror!void{undefined};
+                            var pages = [_]*historical_domain.RequestPage{&view.page};
+                            store.readRequestPageSet(&pages, &results);
+                            try results[0];
+                            continue;
+                        };
+                        switch (progress) {
+                            .pending => {},
+                            .ready => |entry| return if (entry) |value| value.* else null,
+                        }
+                    }
+                }
+            };
+            var set_after: u64 = 0;
+            var single_after: u64 = 0;
+            var entries: usize = 0;
+            while (true) {
+                const from_set = try Walk.bySet(&storage, &by_set, set_after);
+                const from_single = try by_single.nextEntry(single_after);
+                if (from_set == null or from_single == null) {
+                    try std.testing.expect(from_set == null and from_single == null);
+                    break;
+                }
+                try std.testing.expectEqual(from_single.?.position, from_set.?.position);
+                try std.testing.expectEqual(from_single.?.kind, from_set.?.kind);
+                set_after = from_set.?.position;
+                single_after = from_single.?.position;
+                entries += 1;
+            }
+            try std.testing.expect(entries != 0);
+            try std.testing.expectEqual(by_single.page.entries_done_after, by_set.page.entries_done_after);
+        }
+    }.run);
+}
+
+test "a request page whose question the page set does not carry answers through the single read" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "page-set-fallback");
+            try submitTestMessage(&storage, &tmp, "page-set-fallback-one", "page-set-fallback-one", session.slice(), "question");
+            const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var by_set: TestingPage = undefined;
+            by_set.open(&storage, attempt);
+            defer by_set.close();
+            var by_single: TestingPage = undefined;
+            by_single.open(&storage, attempt);
+            defer by_single.close();
+            var settings: HistoricalSettings = undefined;
+            try by_set.settings(&settings);
+            try by_single.settings(&settings);
+            try std.testing.expectError(error.PageRead, by_set.page.prefixSeal());
+            try std.testing.expectError(error.PageRead, by_single.page.prefixSeal());
+            var results = [_]anyerror!void{undefined};
+            var pages = [_]*historical_domain.RequestPage{&by_set.page};
+            storage.readRequestPageSet(&pages, &results);
+            try results[0];
+            const set_seal = try by_set.page.prefixSeal();
+            try storage.readRequestPage(&by_single.page);
+            const single_seal = try by_single.page.prefixSeal();
+            try std.testing.expectEqualDeep(single_seal, set_seal);
+        }
+    }.run);
+}
+
+test "two request pages on one lane read their settings through the page set, the second by the single read, as the single read does" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "page-set-pair");
+            try submitTestMessage(&storage, &tmp, "page-set-pair-one", "page-set-pair-one", session.slice(), "question");
+            const attempt = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            var first_set: TestingPage = undefined;
+            var second_set: TestingPage = undefined;
+            var first_single: TestingPage = undefined;
+            var second_single: TestingPage = undefined;
+            for ([_]*TestingPage{ &first_set, &second_set, &first_single, &second_single }) |view| view.open(&storage, attempt);
+            defer for ([_]*TestingPage{ &first_set, &second_set, &first_single, &second_single }) |view| view.close();
+            var out: [4]HistoricalSettings = undefined;
+            try std.testing.expectError(error.PageRead, first_set.page.settings(&out[0]));
+            try std.testing.expectError(error.PageRead, second_set.page.settings(&out[1]));
+            try std.testing.expectError(error.PageRead, first_single.page.settings(&out[2]));
+            try std.testing.expectError(error.PageRead, second_single.page.settings(&out[3]));
+            var results = [_]anyerror!void{ undefined, undefined };
+            var pages = [_]*historical_domain.RequestPage{ &first_set.page, &second_set.page };
+            storage.readRequestPageSet(&pages, &results);
+            try results[0];
+            try results[1];
+            try first_set.page.settings(&out[0]);
+            try second_set.page.settings(&out[1]);
+            try first_single.settings(&out[2]);
+            try second_single.settings(&out[3]);
+            try expectSettingsIgnoringView(&out[2], &out[0]);
+            try expectSettingsIgnoringView(&out[3], &out[1]);
+        }
+    }.run);
+}
+
 test "the tool-group scan refuses a source with a call past its call items or one missing, wherever a page ends" {
     try store_testing.forEachEngine(struct {
         fn walk(storage: *Store, binding: AttemptBinding) !usize {

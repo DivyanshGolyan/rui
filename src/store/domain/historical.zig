@@ -43,6 +43,7 @@ const store_schema = @import("../schema.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const ContentWindow = content_domain.ContentWindow;
 const Ordinary = store_core.Ordinary;
+const Queue = @import("../queue.zig").Queue;
 const accepted_resolutions = store_schema.accepted_resolutions;
 
 pub const PrefixSeal = prefix_seal.PrefixSeal;
@@ -779,7 +780,7 @@ fn readHistoricalSettingsHeld(lane: *store_core.Lane, view: *RequestPage, out: *
     defer entry.release();
     var scratch: SettingsQuery.Scratch = undefined;
     var query: SettingsQuery = .{ .view = view, .out = out, .selector = self.storedSelector(), .scratch = &scratch };
-    return entry.finishSessionRead(Ordinary.attempt_binding, transition.run(&entry, SettingsQuery, &query, .{}));
+    return entry.finishSessionRead(SettingsQuery.Ordinary, transition.run(&entry, SettingsQuery, &query, .{}));
 }
 
 const SettingsRow = struct {
@@ -859,6 +860,7 @@ pub const SettingsQuery = struct {
     pub const commit: transition.Commit = .none;
     pub const begin: ?rounds.At = null;
     pub const Result = void;
+    pub const Ordinary = store_core.Ordinary.attempt_binding;
     pub const Scratch = union { settings: SettingsRead, boundary: reads_domain.First(output_boundary.Row) };
 
     view: *RequestPage,
@@ -1149,6 +1151,68 @@ pub noinline fn readPage(self: *Store, page: *RequestPage) !void {
     if (answer) |value| page.keepRead(.{ .question = question, .answer = value }) else page.read = null;
 }
 
+pub noinline fn readPageSet(self: *Store, pages: []const *RequestPage, results: []anyerror!void) void {
+    const Slot = struct {
+        at: usize,
+        question: RequestPage.Question,
+        unit: union(enum) {
+            settings: struct { run: transition.Run(SettingsQuery), t: SettingsQuery, scratch: SettingsQuery.Scratch },
+            entry: struct { run: transition.Run(EntryQuery), t: EntryQuery, batch: BatchRead },
+        },
+    };
+    comptime std.debug.assert(@sizeOf(Slot) <= 4096);
+    std.debug.assert(results.len == pages.len);
+    var slots: [store_core.compiled_lanes]Slot = undefined;
+    var set: [store_core.compiled_lanes]Queue.SetItem = undefined;
+    var n: usize = 0;
+    for (pages, results, 0..) |page, *result, at| {
+        const read: *RequestPage.Read = page.read.?;
+        std.debug.assert(read.answer == null);
+        const lane: *store_core.Lane = self.bindTo(&page.binding.session);
+        const taken: bool = for (set[0..n]) |earlier| {
+            if (earlier.context == @as(*anyopaque, lane)) break true;
+        } else false;
+        if (!taken) switch (read.question) {
+            .settings => |out| {
+                const slot: *Slot = &slots[n];
+                slot.* = .{ .at = at, .question = read.question, .unit = .{ .settings = undefined } };
+                const unit = &slot.unit.settings;
+                unit.t = .{ .view = page, .out = out, .selector = self.storedSelector(), .scratch = &unit.scratch };
+                set[n] = unit.run.readItem(lane, &unit.t);
+                n += 1;
+                continue;
+            },
+            .entry => |after| {
+                const slot: *Slot = &slots[n];
+                slot.* = .{ .at = at, .question = read.question, .unit = .{ .entry = undefined } };
+                const unit = &slot.unit.entry;
+                unit.t = .{ .view = page, .after = after, .batch = &unit.batch };
+                set[n] = unit.run.readItem(lane, &unit.t);
+                n += 1;
+                continue;
+            },
+            else => {},
+        };
+        result.* = readPage(self, page);
+    }
+    if (n == 0) return;
+    self.queue().runSet(set[0..n], store_core.Lane.driveSet);
+    for (slots[0..n], set[0..n]) |*slot, *done| {
+        const page: *RequestPage = pages[slot.at];
+        const answer: anyerror!RequestPage.Answer = if (done.completion.lost()) error.StoreFenced else switch (slot.unit) {
+            .settings => |*unit| if (unit.run.answer) |_| RequestPage.Answer.settings else |err| err,
+            .entry => |*unit| if (unit.run.answer) |found| RequestPage.Answer{ .entry = .{ .ready = found } } else |err| err,
+        };
+        if (answer) |value| {
+            page.keepRead(.{ .question = slot.question, .answer = value });
+            results[slot.at] = {};
+        } else |err| {
+            page.keepRead(.{ .question = slot.question });
+            results[slot.at] = err;
+        }
+    }
+}
+
 noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
     return switch (question) {
         .settings => |out| answer: {
@@ -1191,7 +1255,7 @@ fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_pos
     defer entry.release();
     var batch: BatchRead = undefined;
     var query: EntryQuery = .{ .view = view, .after = after_position, .batch = &batch };
-    return .{ .ready = try entry.finishSessionRead(Ordinary.historical_entry, transition.run(&entry, EntryQuery, &query, .{})) };
+    return .{ .ready = try entry.finishSessionRead(EntryQuery.Ordinary, transition.run(&entry, EntryQuery, &query, .{})) };
 }
 
 fn validateHistoricalOutputsStep(self: *Store, view: *RequestPage) !bool {
@@ -1497,6 +1561,7 @@ pub const EntryQuery = struct {
     pub const commit: transition.Commit = .none;
     pub const begin: ?rounds.At = null;
     pub const Result = ?*const HistoricalEntry;
+    pub const Ordinary = store_core.Ordinary.historical_entry;
 
     view: *RequestPage,
     after: u64,

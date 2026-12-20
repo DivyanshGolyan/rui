@@ -482,7 +482,7 @@ pub fn Run(comptime T: type) type {
     return struct {
         const Self = @This();
         pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
-        pub const Answer = (Error || error{ StoreFenced, CanonicalRollbackFailed })!T.Result;
+        pub const Answer = (Error || error{StoreFenced} || if (T.commit == .none) error{SessionDamaged} else error{CanonicalRollbackFailed})!T.Result;
 
         const Window = struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 };
         const Waiting = union(enum) {
@@ -604,6 +604,34 @@ pub fn Run(comptime T: type) type {
             };
             const m: engine.Member = .of(Self, r, &target.engine);
             return .{ .context = target, .run = r, .input = input, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun, .advance = m.advance, .answered = m.answered, .awaitAnswer = m.awaitAnswer };
+        }
+
+        pub fn readItem(r: *Self, target: *store_core.Lane, t: *T) Queue.SetItem {
+            comptime std.debug.assert(T.commit == .none);
+            const Hooks = struct {
+                fn enter(item: *Queue.SetItem) bool {
+                    const self: *Self = @ptrCast(@alignCast(item.run));
+                    const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
+                    const item_t = self.t;
+                    self.enter(lane, item_t, .{}) catch |err| {
+                        self.answer = err;
+                        return false;
+                    };
+                    return true;
+                }
+
+                fn end(item: *Queue.SetItem) void {
+                    const self: *Self = @ptrCast(@alignCast(item.run));
+                    if (!item.began) return;
+                    self.deinit();
+                    self.answer = self.entry.finishSessionRead(T.Ordinary, self.outcome);
+                    self.entry.release();
+                }
+            };
+            r.t = t;
+            r.core.faults = .{};
+            const m: engine.Member = .of(Self, r, &target.engine);
+            return .{ .context = target, .run = r, .begin = &Hooks.enter, .end = &Hooks.end, .advance = m.advance, .answered = m.answered, .awaitAnswer = m.awaitAnswer };
         }
 
         pub fn member(r: *Self) engine.Member {
@@ -781,11 +809,11 @@ pub fn Run(comptime T: type) type {
         }
 
         fn finish(r: *Self, result: Error!T.Result) Progress(Error!T.Result) {
+            r.outcome = result;
             if (comptime @hasDecl(T, "failed")) if (result) |_| {} else |_| {
                 if (T.commit == .none or r.decline == null) T.failed(r.t);
             };
             if (T.commit != .none and r.core.writer.phase != .ended) {
-                r.outcome = result;
                 r.cleanup = r.core.writer.startAbandon(r.core.faults);
                 return r.resumeAbandon();
             }

@@ -162,6 +162,23 @@ pub const Queue = struct {
         owner_only.observed = false;
     }
 
+    pub noinline fn runSet(self: *Queue, items: []SetItem, drive: *const fn ([]SetItem) void) void {
+        const began = Measurement.begin(self.io);
+        defer Measurement.end(self.io, began);
+        std.debug.assert(items.len >= 1 and items.len <= set_max);
+        var job: Job = .{ .run = null, .own = true };
+        std.debug.assert(self.take(&job));
+        defer self.release();
+        const observes = !self.defers();
+        for (items, 0..) |*item, index| {
+            for (items[0..index]) |earlier| std.debug.assert(earlier.context != item.context);
+            item.completion = if (observes and self.batch.settle(item.context, null) != .durable) .rejected else .{ .accepted = null };
+            item.began = item.completion != .rejected and item.begin(item);
+        }
+        drive(items);
+        for (items) |*item| item.end(item);
+    }
+
     fn rerunItem(item: *anyopaque) void {
         const set: *SetItem = @ptrCast(@alignCast(item));
         set.rerun.?(set);
@@ -855,4 +872,77 @@ test "writeSet runs each began item's after right after its end, and again after
     };
     queue.writeSet(&items, driveNothing);
     try std.testing.expectEqualStrings("BaBbEaAaRaAaEbAb", trace.logged());
+}
+
+const ReadSetIdle = struct {
+    fn advance(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn answered(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn awaitAnswer(_: *anyopaque) void {}
+};
+
+test "runSet begins, drives and ends each item and never starts, arms or finishes a batch" {
+    const io = std.testing.io;
+    var queue: Queue = .init(io, Batches.hooks);
+    queue.opened();
+    var trace: SetTrace = .{};
+    var probes: [2]Probe = .{ .{}, .{} };
+    const ids = [_]u8{ 'a', 'b' };
+    var items: [2]Queue.SetItem = undefined;
+    for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
+        .context = probe,
+        .run = &trace,
+        .input = id,
+        .begin = SetTrace.begin,
+        .end = SetTrace.end,
+        .rerun = SetTrace.rerun,
+        .after = SetTrace.after,
+        .advance = ReadSetIdle.advance,
+        .answered = ReadSetIdle.answered,
+        .awaitAnswer = ReadSetIdle.awaitAnswer,
+    };
+    queue.runSet(&items, driveNothing);
+    try std.testing.expectEqualStrings("BaBbEaEb", trace.logged());
+    for (&probes) |*probe| {
+        try std.testing.expectEqual(@as(u32, 1), probe.batches.settles);
+        try std.testing.expectEqual(@as(u32, 0), probe.batches.started);
+        try std.testing.expectEqual(@as(u32, 0), probe.batches.armed);
+        try std.testing.expectEqual(@as(u32, 0), probe.batches.finished);
+        try std.testing.expectEqual(@as(u32, 0), probe.batches.rerun);
+    }
+}
+
+test "runSet on a thread that does not defer settles each lane first and rejects an item whose lane is not durable" {
+    const io = std.testing.io;
+    var queue: Queue = .init(io, Batches.hooks);
+    queue.opened();
+    var trace: SetTrace = .{};
+    var probes: [2]Probe = .{ .{}, .{} };
+    probes[1].batches.settlement = .failed;
+    const ids = [_]u8{ 'a', 'b' };
+    var items: [2]Queue.SetItem = undefined;
+    for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
+        .context = probe,
+        .run = &trace,
+        .input = id,
+        .begin = SetTrace.begin,
+        .end = SetTrace.end,
+        .rerun = SetTrace.rerun,
+        .after = SetTrace.after,
+        .advance = ReadSetIdle.advance,
+        .answered = ReadSetIdle.answered,
+        .awaitAnswer = ReadSetIdle.awaitAnswer,
+    };
+    queue.runSet(&items, driveNothing);
+    try std.testing.expectEqualStrings("BaEaEb", trace.logged());
+    try std.testing.expectEqual(@as(u32, 1), probes[0].batches.settles);
+    try std.testing.expectEqual(@as(u32, 1), probes[1].batches.settles);
+    try std.testing.expect(!items[0].completion.lost());
+    try std.testing.expect(items[1].completion.lost());
+    try std.testing.expect(!items[1].began);
 }
