@@ -1422,7 +1422,7 @@ noinline fn openStoreForHost(
     var migration: StartupMigration = .{ .diagnostics = diagnostics };
     const store_options: store_module.OpenOptions = .{
         .served = served.served(),
-        .lanes = if (mysql_url != null) store_module.compiled_lanes else 1,
+        .lanes = store_module.hostLanes(mysql_url != null),
         .instance = instance,
         .cache_spill = limits.sqlite_cache_spill,
         .cache_kib = limits.sqlite_cache_kib,

@@ -4,6 +4,10 @@ comptime {
     std.debug.assert(K >= 1 and K <= store_slice.max_count);
 }
 pub const compiled_lanes: u8 = K;
+
+pub fn hostLanes(mysql: bool) u8 {
+    return if (mysql) K else 1;
+}
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
@@ -4997,6 +5001,11 @@ test "a commit advances only the lanes whose chats it touched" {
     one.touch(&id, 1);
     advanceRecorded(&stamps, 0, &one, 7);
     for (stamps, 0..) |stamp, i| try std.testing.expectEqual(if (i == 0 or i == home) @as(u64, 7) else 6, stamp);
+}
+
+test "L1 L13b a Host opens every compiled lane on MySQL and one on SQLite" {
+    try std.testing.expectEqual(K, hostLanes(true));
+    try std.testing.expectEqual(@as(u8, 1), hostLanes(false));
 }
 
 test "L1 L14 lanes returns the active lanes only" {
