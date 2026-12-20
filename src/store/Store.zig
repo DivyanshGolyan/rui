@@ -308,7 +308,7 @@ pub const Store = struct {
         mail: @FieldType(Store, "mail"),
     ) !void {
         errdefer self.* = undefined;
-        const lane = transfer: {
+        const opened_engine = transfer: {
             var opened: Engine = switch (target) {
                 .sqlite => |path| .{ .sqlite = try Sqlite.open(io, path, selector, options) },
                 .mysql => |connection| .{ .mysql = try Mysql.open(io, connection, selector, options) },
@@ -318,25 +318,30 @@ pub const Store = struct {
             var stored_selector: Bounded(store_path.max_bytes) = .{};
             try stored_selector.set(opened.publicSelector(selector));
             self.* = .{ .mail = mail, .io = io, .selector = stored_selector, .changes = try createRing() };
-            const first = self.bind();
-            first.* = .{ .host = self, .index = 0, .engine = opened, .syncer = laneSyncer(first, io) };
-            break :transfer first;
+            break :transfer opened;
         };
         errdefer destroyRing(self.changes);
-        errdefer lane.close() catch {};
-        try options.acquired(.lane);
-        lane.resetDeclarations();
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.ids = .{ .next = undefined };
         owned.served = options.served;
         self.queue().* = .init(io, Lane.batch);
-        errdefer lane.syncer.stop();
-        try options.acquired(.syncer);
         owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
+        if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
+        try self.initLane(0, 1, opened_engine, options);
+    }
+
+    fn initLane(self: *Store, index: u8, count: u8, engine: Engine, options: OpenOptions) !void {
+        const lane = &self.lanes()[index];
+        lane.* = .{ .host = self, .index = index, .count = count, .engine = engine, .syncer = laneSyncer(lane, self.io) };
+        errdefer lane.close() catch {};
+        try options.acquired(.lane);
+        lane.resetDeclarations();
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        errdefer lane.syncer.stop();
+        try options.acquired(.syncer);
         try lane.engine.serve(self.servedSet(), &owned.gate);
         try options.acquired(.served);
-        if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
         try lane.engine.prepareRollback();
         try options.acquired(.rollback);
         try BatchExecutor.loadIdentities(lane);
@@ -741,9 +746,7 @@ pub const Store = struct {
         self.queue().closing();
         var lost_group = false;
         for (self.lanes()) |*lane| lost_group = lost_group or lane.loss.lost_group;
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        for (&owned.lanes) |*lane| lane.syncer.stop();
-        for (&owned.lanes) |*lane| lane.close() catch |err| {
+        stopAndClose(self.lanes()) catch |err| {
             if (failure == null) failure = err;
         };
         destroyRing(self.changes);
@@ -956,6 +959,19 @@ pub const Store = struct {
 
     fn laneSyncer(lane: *Lane, io: std.Io) Syncer {
         return .init(io, .{ .context = lane, .durable = landedDurable, .failed = landedFailed, .woken = landedWoken });
+    }
+
+    fn stopAndClose(slots: []Lane) !void {
+        for (slots) |*lane| lane.syncer.stop();
+        var failure: ?error{StoreCloseFailed} = null;
+        var at = slots.len;
+        while (at > 0) {
+            at -= 1;
+            slots[at].close() catch |err| {
+                if (failure == null) failure = err;
+            };
+        }
+        if (failure) |err| return err;
     }
 
     fn ticketOf(lane: *Lane, serial: Serial) Ticket {
