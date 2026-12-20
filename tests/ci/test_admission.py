@@ -471,7 +471,7 @@ class AdmissionTest(unittest.TestCase):
                     (root / tool).chmod(0o755)
                 result = subprocess.run(['bash', str(POLICY_CHECKS)], cwd=root, capture_output=True, text=True,
                                         env=dict(os.environ, PATH=f"{root / 'bin'}:{os.environ['PATH']}",
-                                                 RUNNER_TEMP=str(root), SKIPS='["test_unchanged"]',
+                                                 RUNNER_TEMP=str(root), SKIPS='["test_unchanged"]', LOADGEN='false',
                                                  CALLS=str(root / 'calls'), FAILING=str(root / 'failing'),
                                                  KILLED=str(root / 'killed')))
                 self.assertEqual(sorted((root / 'calls').read_text().splitlines()), sorted(calls), result.stdout)

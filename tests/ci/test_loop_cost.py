@@ -263,6 +263,22 @@ class LoadgenTest(unittest.TestCase):
                     self.assertEqual(row["action"]["description"], "Run tests")
 
 
+class GeneratorHealthTest(unittest.TestCase):
+    def test_only_a_timing_claim_refuses_an_invalid_generator(self):
+        late = "frame_late_p99 7144068ns exceeds 5000000ns"
+        cases = [
+            ("valid", [], True, None),
+            ("valid", [], False, None),
+            ("invalid", [late], True, f"load generator was the limit: {late}"),
+            ("invalid", [late, "release_late_p99 9ns exceeds 5ns"], True,
+             f"load generator was the limit: {late}; release_late_p99 9ns exceeds 5ns"),
+            ("invalid", [late], False, None),
+        ]
+        for verdict, reasons, timing_claim, expected in cases:
+            with self.subTest(verdict=verdict, reasons=reasons, timing_claim=timing_claim):
+                self.assertEqual(loop_cost.generator_refusal(verdict, reasons, timing_claim), expected)
+
+
 class FailingMysql:
     url = "mysql://unused/rui_loop_cost_x"
 
