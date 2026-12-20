@@ -255,7 +255,7 @@ const Run = struct {
     bash_work: Reserved(BashWork) = .empty,
     bash_ready: ?bash.ReadySet = null,
     bash_groups: ?*bash_group_scan.Scanner = null,
-    bash_places: Reserved(bash_paths.Places) = .empty,
+    bash_scan: Reserved(bash_paths.Places) = .empty,
     slots: SlotTable = .{},
     slot_changes: u64 = 0,
     controls_through: u64 = 0,
@@ -301,7 +301,6 @@ fn coverNextCall(run: *Run) bool {
     const wanted = run.custody.grown();
     run.slots.grow(wanted) catch return false;
     run.bash_work.grow(wanted) catch return false;
-    run.bash_places.grow(wanted) catch return false;
     run.history_memos.grow(wanted) catch return false;
     run.turn_states.grow(wanted) catch return false;
     return true;
@@ -1129,13 +1128,14 @@ fn reserveCallTables(run: *Run) !void {
     errdefer releaseCallTables(run);
     run.slots = try .reserve(calls);
     run.bash_work = try .reserve(calls);
-    run.bash_places = try .reserve(calls);
+    run.bash_scan = try .reserve(1);
+    try run.bash_scan.grow(1);
     run.history_memos = try .reserve(calls, run.shared.lease.paths.scratch.slice());
 }
 
 fn releaseCallTables(run: *Run) void {
     run.history_memos.deinit(run.shared.io);
-    run.bash_places.release();
+    run.bash_scan.release();
     run.bash_work.release();
     run.slots.deinit();
 }
@@ -2014,8 +2014,6 @@ test "call state covers every token custody hands out as both grow, after a part
     defer run.slots.deinit();
     run.bash_work = try .reserve(calls);
     defer run.bash_work.release();
-    run.bash_places = try .reserve(calls);
-    defer run.bash_places.release();
     run.history_memos = try .reserve(calls, "");
     defer run.history_memos.deinit(std.testing.io);
     try run.turn_states.init(&names, null, calls);
@@ -2027,14 +2025,13 @@ test "call state covers every token custody hands out as both grow, after a part
         try std.testing.expect(coverNextCall(&run));
         try std.testing.expectEqual(first_slot, run.slots.at(0));
         const grown = custody.grown();
-        for ([_]usize{ run.slots.entries().len, run.bash_work.usable().len, run.bash_places.usable().len, run.history_memos.entries().len, run.turn_states.get(names[0]).entries().len }) |len| {
+        for ([_]usize{ run.slots.entries().len, run.bash_work.usable().len, run.history_memos.entries().len, run.turn_states.get(names[0]).entries().len }) |len| {
             try std.testing.expectEqual(grown, len);
         }
         const token = custody.reserve().?;
         try std.testing.expect(run.slots.at(token.index).* == .free);
     }
     try std.testing.expect(coverNextCall(&run));
-    try std.testing.expectEqual(custody.capacity(), run.bash_places.usable().len);
     try std.testing.expectEqual(custody.capacity(), run.history_memos.entries().len);
     try std.testing.expect(custody.capacity() > execution.CustodyPool.growth_step);
     for (run.history_memos.entries()) |entry| try std.testing.expectEqual(model_adapter.HistoryMemos.Place.free, entry.place);
@@ -3122,7 +3119,7 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
         .work = work,
-        .places = &run.bash_places.usable()[token.index],
+        .scan = &run.bash_scan.usable()[0],
         .refused = &refused,
     }, startBash)) {
         .started => {},
@@ -3159,7 +3156,7 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
 }
 
 fn startBash(context: anytype) !void {
-    context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
+    context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.scan) };
 }
 
 noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
@@ -3177,7 +3174,7 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const value = materialized.value;
     var reached_memory: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer reached_memory.deinit();
-    const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &run.bash_places.usable()[active.attempt.token.index]);
+    const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &active.execution.named);
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
     const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached, .evidence = bashResultEvidence(code) } };
@@ -3190,7 +3187,7 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     closeBashDelivery(run, slot);
 }
 
-fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Places) []const store_module.AgentsMdCandidate {
+fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Named) []const store_module.AgentsMdCandidate {
     var out: [bash_paths.max_paths][]const u8 = undefined;
     const places = named.list(&out);
     if (places.len == 0 or !run.shared.lifecycle.launchAllowed()) return &.{};
@@ -3241,7 +3238,7 @@ fn reclaimBash(run: *Run, slot: *ExecutionSlot, now: std.Io.Clock.Timestamp) boo
         closed.reclaim_at = retry_at;
         return false;
     }
-    if (active.execution.reclaimCaptures(bashScratch(run))) |failed| {
+    if (active.execution.reclaimCaptures(bashScratch(run), run.shared.allocator)) |failed| {
         const first_failure = !closed.reclaim_failed;
         closed.reclaim_failed = true;
         closed.reclaim_at = retry_at;
@@ -5856,7 +5853,7 @@ test "cleanup publication follows complete execution retirement" {
     defer if (slot.* == .bash) {
         slot.bash.execution.requestInfrastructureShutdown(.now(std.testing.io, .awake));
         test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), service, bash_service.retired) catch unreachable;
-        slot.bash.execution.reclaim(scratch, &retention) catch unreachable;
+        slot.bash.execution.reclaim(scratch, &retention, std.testing.allocator) catch unreachable;
     };
     try test_poll.waitUntil(std.testing.io, deadline, service, bash_service.retired);
     try slot.bash.execution.checkRetired();
@@ -5937,7 +5934,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &host.scratch_used, .limit = 1024 * 1024 }, &entries);
         defer retention.cleanupAll();
         run.shared.retention = &retention;
-        run.bash_places = .fixed((&test_places)[0..1]);
+        run.bash_scan = .fixed((&test_places)[0..1]);
         const token = execution_state.custody.reserve().?;
         var slot_entries: [2]SlotTable.Entry = undefined;
         run.slots = testSlots(&slot_entries, &.{.{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } }});
@@ -5983,7 +5980,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         defer if (slot.* == .bash) {
             bash_execution.requestInfrastructureShutdown(.now(std.testing.io, .awake));
             test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), service, bash_service.retired) catch unreachable;
-            bash_execution.reclaim(scratch, &retention) catch unreachable;
+            bash_execution.reclaim(scratch, &retention, std.testing.allocator) catch unreachable;
         };
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), service, bash_service.retired);
         try bash_execution.checkRetired();
@@ -6288,8 +6285,7 @@ test "compound admission preflight releases transient custody and cancels its re
         run.slots = testSlots(&slots_entries, &.{.free});
         var work: [1]BashWork = undefined;
         run.bash_work = .fixed(&work);
-        var places: [1]bash_paths.Places = undefined;
-        run.bash_places = .fixed(&places);
+        run.bash_scan = .fixed((&test_places)[0..1]);
         var memo_entries: [1]model_adapter.HistoryMemos.Entry = undefined;
         run.history_memos = .of(&memo_entries, "");
         defer run.history_memos.deinit(std.testing.io);
@@ -6432,8 +6428,7 @@ test "no-work admission restores only its temporary custody reservation" {
             run.slots = testSlots(&slots_entries, &.{ .free, .free, .free });
             var work: [3]BashWork = undefined;
             run.bash_work = .fixed(&work);
-            var places: [3]bash_paths.Places = undefined;
-            run.bash_places = .fixed(&places);
+            run.bash_scan = .fixed((&test_places)[0..1]);
             var memo_entries: [3]model_adapter.HistoryMemos.Entry = undefined;
             run.history_memos = .of(&memo_entries, "");
             defer run.history_memos.deinit(std.testing.io);
@@ -6728,8 +6723,7 @@ test "failed admission releases its reservation and fences the Store and dispatc
             run.slots = testSlots(&slots_entries, &.{ .free, .free, .free });
             var work: [3]BashWork = undefined;
             run.bash_work = .fixed(&work);
-            var places: [3]bash_paths.Places = undefined;
-            run.bash_places = .fixed(&places);
+            run.bash_scan = .fixed((&test_places)[0..1]);
             var memo_entries: [3]model_adapter.HistoryMemos.Entry = undefined;
             run.history_memos = .of(&memo_entries, "");
             defer run.history_memos.deinit(std.testing.io);
@@ -6837,8 +6831,7 @@ test "while a call prepares, one admission queues every ready chat without a req
     run.slots = testSlots(&slots_entries, &.{ .free, .free, .free, .free });
     var work: [4]BashWork = undefined;
     run.bash_work = .fixed(&work);
-    var places: [4]bash_paths.Places = undefined;
-    run.bash_places = .fixed(&places);
+    run.bash_scan = .fixed((&test_places)[0..1]);
     var memo_entries: [4]model_adapter.HistoryMemos.Entry = undefined;
     run.history_memos = .of(&memo_entries, "");
     defer run.history_memos.deinit(std.testing.io);
@@ -7830,8 +7823,7 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             } }});
             var work: [1]BashWork = undefined;
             run.bash_work = .fixed(&work);
-            var places: [1]bash_paths.Places = undefined;
-            run.bash_places = .fixed(&places);
+            run.bash_scan = .fixed((&test_places)[0..1]);
             var memo_entries: [1]model_adapter.HistoryMemos.Entry = undefined;
             run.history_memos = .of(&memo_entries, "");
             defer run.history_memos.deinit(std.testing.io);
@@ -7963,8 +7955,7 @@ test "Host resolves MCP calls without Bash admission and continues the Turn" {
     run.slots = testSlots(&slot_entries, &.{});
     var work: [custody.len]BashWork = undefined;
     run.bash_work = .fixed(&work);
-    var places: [custody.len]bash_paths.Places = undefined;
-    run.bash_places = .fixed(&places);
+    run.bash_scan = .fixed((&test_places)[0..1]);
     var memo_entries: [custody.len]model_adapter.HistoryMemos.Entry = undefined;
     run.history_memos = .of(&memo_entries, "");
     defer run.history_memos.deinit(std.testing.io);
