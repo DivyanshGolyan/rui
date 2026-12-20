@@ -1939,6 +1939,25 @@ pub const Store = struct {
         return self.bind();
     }
 
+    pub const TurnRequest = enum { model, bash, core, action, retry };
+
+    fn turnLane(self: *Store, request: TurnRequest) *Lane {
+        const owned_lanes = self.lanes();
+        if (owned_lanes.len == 1) return self.bind();
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        var has_work: [store_slice.max_count]bool = undefined;
+        for (owned_lanes, has_work[0..owned_lanes.len]) |*lane, *work| work.* = lane.eligible(request);
+        const index = owned.turns.next(has_work[0..owned_lanes.len]) orelse return self.bind();
+        return &owned_lanes[index];
+    }
+
+    fn turnServed(self: *Store, lane: *Lane) void {
+        const count = self.lanes().len;
+        if (count == 1) return;
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        owned.turns.served(lane.index, @intCast(count));
+    }
+
     pub fn advancePartsPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
         return self.queue().run(advancePartsPressureHeld, self.bindTo(read.owner()), .{read});
     }
@@ -3561,6 +3580,17 @@ pub const Lane = struct {
         return lane.ready.current(lane.recorded);
     }
 
+    pub fn eligible(lane: *const Lane, request: Store.TurnRequest) bool {
+        if (!lane.ready.trusted() or !lane.current()) return true;
+        return switch (request) {
+            .model => lane.ready.modelsReady() != 0,
+            .bash => lane.ready.actionsReady(.bash) != 0,
+            .core => lane.ready.actionsReady(.core) != 0,
+            .action => lane.ready.actionsReady(.core) != 0 or lane.ready.actionsReady(.local) != 0 or lane.ready.actionsReady(.mcp) != 0,
+            .retry => true,
+        };
+    }
+
     pub fn homes(lane: *const Lane, ref: *const change_ring.Id) bool {
         return store_slice.home(ref, lane.count) == lane.index;
     }
@@ -4793,6 +4823,86 @@ test "a ticket is decided by its own lane's syncer, so equal serials on two lane
         first.landGroup(first.capture(), null);
         try std.testing.expectEqual(TicketState.durable, ticketStateIn(&syncers, first_ticket, false, null));
         try std.testing.expectEqual(TicketState.redone, ticketStateIn(&syncers, second_ticket, false, null));
+    }
+}
+
+const TurnWant = struct {
+    model: bool,
+    bash: bool,
+    core: bool,
+    action: bool,
+    retry: bool,
+
+    fn expect(want: TurnWant, lane: *const Lane) !void {
+        try std.testing.expectEqual(want.model, lane.eligible(.model));
+        try std.testing.expectEqual(want.bash, lane.eligible(.bash));
+        try std.testing.expectEqual(want.core, lane.eligible(.core));
+        try std.testing.expectEqual(want.action, lane.eligible(.action));
+        try std.testing.expectEqual(want.retry, lane.eligible(.retry));
+    }
+};
+
+fn turnRow(kind: ?ready_set.Lane) ready_set.Readiness {
+    var actions: std.enums.EnumArray(ready_set.Lane, ?ready_set.Action) = .initFill(null);
+    if (kind) |lane| actions.set(lane, .{ .key = 1, .gone = false });
+    return .{ .provider = 0, .actions = actions };
+}
+
+test "L1 W2a eligible answers each request from a trusted and current lane's ready set" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    const lane = storage.bind();
+    const session: change_ring.Id = "w2aone".*;
+    const cases = [_]struct { row: ?ready_set.Readiness, want: TurnWant }{
+        .{ .row = null, .want = .{ .model = false, .bash = false, .core = false, .action = false, .retry = true } },
+        .{ .row = .{ .provider = 0, .message = 1 }, .want = .{ .model = true, .bash = false, .core = false, .action = false, .retry = true } },
+        .{ .row = turnRow(.bash), .want = .{ .model = false, .bash = true, .core = false, .action = false, .retry = true } },
+        .{ .row = turnRow(.core), .want = .{ .model = false, .bash = false, .core = true, .action = true, .retry = true } },
+        .{ .row = turnRow(.local), .want = .{ .model = false, .bash = false, .core = false, .action = true, .retry = true } },
+        .{ .row = turnRow(.mcp), .want = .{ .model = false, .bash = false, .core = false, .action = true, .retry = true } },
+    };
+    for (cases) |case| {
+        lane.ready.through = lane.recorded;
+        defer lane.ready.deinit();
+        if (case.row) |row| try lane.ready.set.apply(std.testing.allocator, session, row);
+        try case.want.expect(lane);
+    }
+}
+
+test "L1 W2a an untrusted or stale lane is eligible for every request" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    const lane = storage.bind();
+    defer lane.ready.deinit();
+    const session: change_ring.Id = "w2atwo".*;
+    const all: TurnWant = .{ .model = true, .bash = true, .core = true, .action = true, .retry = true };
+    try lane.ready.set.apply(std.testing.allocator, session, turnRow(.bash));
+    try all.expect(lane);
+    lane.ready.through = lane.recorded;
+    lane.ready.held = true;
+    try all.expect(lane);
+    lane.ready.held = false;
+    lane.ready.through = lane.recorded + 1;
+    try all.expect(lane);
+}
+
+test "L1 W2a at one lane turnLane is always the bound lane whatever the ready sets hold" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    const lane = storage.bind();
+    const session: change_ring.Id = "w2athr".*;
+    const rows = [_]?ready_set.Readiness{ null, turnRow(.bash), turnRow(.core) };
+    for (rows) |row| {
+        lane.ready.through = lane.recorded;
+        defer lane.ready.deinit();
+        if (row) |ready| try lane.ready.set.apply(std.testing.allocator, session, ready);
+        for (std.enums.values(Store.TurnRequest)) |request| {
+            try std.testing.expectEqual(lane, storage.turnLane(request));
+            storage.turnServed(lane);
+        }
     }
 }
 
