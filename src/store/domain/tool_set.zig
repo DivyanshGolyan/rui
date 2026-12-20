@@ -80,6 +80,7 @@ pub fn currentNamesSql(comptime session: []const u8, comptime loaded: bool) []co
     const filter = if (loaded) " AND " ++ loadedSql(session ++ ".loaded_tool_set_id", "tool") else "";
     return "(SELECT @list(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
         "WHERE member.tool_set_id IN (" ++ saved ++ "," ++ host ++ ") AND " ++ effectiveSql("tool", saved, host, modeSql(session)) ++ filter ++
+        " AND NOT " ++ tool_record.sql.privateRead("tool.owner", "tool.name") ++
         " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
 }
 
