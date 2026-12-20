@@ -392,11 +392,11 @@ pub const Store = struct {
         return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
     }
 
-    pub fn applySet(self: *Store, comptime T: type, set_lanes: []const *Lane, ts: []T, runs: []transition.Run(T), faults: Faults, answers: []transition.Run(T).Answer) void {
-        const n = ts.len;
-        std.debug.assert(n >= 1 and n <= Queue.set_max and set_lanes.len == n and runs.len == n and answers.len == n);
+    pub fn applySet(self: *Store, comptime T: type, set_lanes: []const *Lane, inputs: []const T.Input, ts: []T, runs: []transition.Run(T), faults: Faults, answers: []transition.Run(T).Answer) void {
+        const n = inputs.len;
+        std.debug.assert(n >= 1 and n <= Queue.set_max and set_lanes.len == n and ts.len == n and runs.len == n and answers.len == n);
         var set: [Queue.set_max]Queue.SetItem = undefined;
-        for (runs, set_lanes, ts, set[0..n]) |*run, lane, *t, *slot| slot.* = run.setItem(lane, t, faults);
+        for (runs, set_lanes, inputs, ts, set[0..n]) |*run, lane, *input, *t, *slot| slot.* = run.setItem(lane, t, input, faults);
         self.queue().writeSet(set[0..n], transition.Run(T).driveSet);
         for (runs, set[0..n], answers) |*run, slot, *answer| {
             answer.* = if (slot.completion.lost()) Queue.lostAnswer(transition.Run(T).Answer, run.answer) else run.answer;
@@ -4360,7 +4360,6 @@ pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
     lane.shard.touched = .{};
     lane.ready.entering();
     if (@import("builtin").is_test) {
-        for (self.lanes()) |*other| other.shard.touched = .{};
         lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);
         clearTouchOracleForTesting(lane);
     }

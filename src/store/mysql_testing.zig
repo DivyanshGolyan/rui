@@ -1147,10 +1147,11 @@ test "store.mysql applySet commits one per-Session write per lane and reruns onl
     const lane_b = storage.bindToRef(second.slice()[0..change_ring.id_bytes]);
     try std.testing.expect(lane_a.index != lane_b.index);
 
-    var dates = [_]SessionDate{ .{ .input = .{ .session = first.slice() } }, .{ .input = .{ .session = second.slice() } } };
+    const inputs = [_]SessionDate.Input{ .{ .session = first.slice() }, .{ .session = second.slice() } };
+    var dates: [2]SessionDate = undefined;
     var runs: [2]transition.Run(SessionDate) = undefined;
     var answers: [2]transition.Run(SessionDate).Answer = undefined;
-    storage.applySet(SessionDate, &.{ lane_a, lane_b }, &dates, &runs, .{}, &answers);
+    storage.applySet(SessionDate, &.{ lane_a, lane_b }, &inputs, &dates, &runs, .{}, &answers);
     try answers[0];
     try answers[1];
     try std.testing.expect(!storage.isFenced());
@@ -1160,7 +1161,7 @@ test "store.mysql applySet commits one per-Session write per lane and reruns onl
     const before_a = state_a.testing_shape.reconnects;
     const before_b = state_b.testing_shape.reconnects;
     state_b.testing_drop = .before_commit;
-    storage.applySet(SessionDate, &.{ lane_a, lane_b }, &dates, &runs, .{}, &answers);
+    storage.applySet(SessionDate, &.{ lane_a, lane_b }, &inputs, &dates, &runs, .{}, &answers);
     try answers[0];
     try answers[1];
     try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);

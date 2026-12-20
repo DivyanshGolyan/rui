@@ -125,6 +125,7 @@ pub const Queue = struct {
     pub const SetItem = struct {
         context: *anyopaque,
         run: *anyopaque,
+        input: *const anyopaque,
         began: bool = false,
         begin: *const fn (*SetItem) bool,
         end: *const fn (*SetItem) void,

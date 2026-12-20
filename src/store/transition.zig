@@ -469,7 +469,6 @@ pub fn Run(comptime T: type) type {
     const Writer = @FieldType(State, "writer");
     const Declines = if (T.commit != .none and @typeInfo(T.Declined).error_set.error_names.?.len != 0) ErrorsOf(T.declined) else error{};
     const Commits = if (T.commit != .none) ErrorsOf(T.committed) else error{};
-    const Input = if (@hasDecl(T, "Input")) T.Input else void;
     return struct {
         const Self = @This();
         pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
@@ -510,7 +509,6 @@ pub fn Run(comptime T: type) type {
         survey: if (T.commit != .none) store_core.SurveyPass else void,
         trips: if (store_core.metrics_enabled) metrics.Sample else void,
         delay: Delay,
-        input: Input = undefined,
         answer: Answer = undefined,
 
         pub fn start(r: *Self, entry: *const store_core.Entry, t: *T, faults: Faults) void {
@@ -522,7 +520,6 @@ pub fn Run(comptime T: type) type {
                 .survey = undefined,
                 .trips = if (comptime store_core.metrics_enabled) entry.lane.metricSample() else {},
                 .delay = .{},
-                .input = r.input,
             };
             r.core.faults = faults;
             r.core.last = null;
@@ -565,9 +562,9 @@ pub fn Run(comptime T: type) type {
             return outcome;
         }
 
-        pub fn setItem(r: *Self, target: *store_core.Lane, t: *T, faults: Faults) Queue.SetItem {
+        pub fn setItem(r: *Self, target: *store_core.Lane, t: *T, input: *const T.Input, faults: Faults) Queue.SetItem {
+            t.* = .{ .input = input.* };
             r.t = t;
-            r.input = t.input;
             r.core.faults = faults;
             const Hooks = struct {
                 fn enter(item: *Queue.SetItem) bool {
@@ -590,11 +587,12 @@ pub fn Run(comptime T: type) type {
                 fn rerun(item: *Queue.SetItem) void {
                     const self: *Self = @ptrCast(@alignCast(item.run));
                     const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
+                    const item_input: *const T.Input = @ptrCast(@alignCast(item.input));
                     const item_faults = self.core.faults;
-                    self.answer = apply(lane, T, self.input, item_faults);
+                    self.answer = apply(lane, T, item_input.*, item_faults);
                 }
             };
-            return .{ .context = target, .run = r, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun };
+            return .{ .context = target, .run = r, .input = input, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun };
         }
 
         pub fn driveSet(set: []Queue.SetItem) void {
