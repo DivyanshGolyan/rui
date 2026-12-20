@@ -381,6 +381,7 @@ pub fn ddlIn(comptime dialect: rsql.Dialect, comptime form: Form) [:0]const u8 {
 
 fn onEngine(comptime all: []const Table, comptime dialect: rsql.Dialect) []const Table {
     comptime {
+        @setEvalBranchQuota(objects_quota);
         var result: []const Table = &.{};
         for (all) |table| if (table.engines.on(dialect)) {
             var columns: []const Column = &.{};
