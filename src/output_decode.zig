@@ -115,19 +115,7 @@ pub const Evidence = struct {
     served_model: protocol.Bounded(protocol.max_model_bytes),
 };
 
-pub const Rejection = struct {
-    stage: codec_abi.Stage = .stream,
-    byte_offset: u64 = 0,
-    output_index: ?u64 = null,
-
-    pub fn format(self: Rejection, err: anyerror, buffer: *[512]u8) []const u8 {
-        return std.fmt.bufPrint(
-            buffer,
-            "{{\"reason\":\"{s}\",\"stage\":\"{s}\",\"byte_offset\":\"{d}\",\"output_index\":{?d}}}",
-            .{ @errorName(err), @tagName(self.stage), self.byte_offset, self.output_index },
-        ) catch unreachable;
-    }
-};
+pub const Rejection = @import("output_rejection.zig").Location;
 
 pub const Validated = struct {
     source: std.Io.File,

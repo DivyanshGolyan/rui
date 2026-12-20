@@ -1019,6 +1019,13 @@ test "read_transcript diagnostic omits private report text and refuses descendan
     try std.testing.expect(std.mem.indexOf(u8, result, "No model request was sent") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "private-sentinel") == null);
     try std.testing.expectEqualStrings(no_diagnostic, try explainEntry(arena.allocator(), "v948er", &item));
+    const row = &item.value.turn_ended.diagnostic.?;
+    row.evidence = .{ .primary = .{ .cause = .{ .provider = .malformed_output }, .effect = .answered, .status = 200 } };
+    row.decoder_reason = .MissingProviderField;
+    const decoded = try explainEntry(arena.allocator(), session, &item);
+    try std.testing.expect(std.mem.indexOf(u8, decoded, "reply (MissingProviderField). HTTP 200.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, decoded, "private-sentinel") == null);
+    try std.testing.expectEqualStrings(no_diagnostic, try explainEntry(arena.allocator(), "v948er", &item));
     item.value.turn_ended.diagnostic = null;
     const legacy = try explainEntry(arena.allocator(), session, &item);
     try std.testing.expect(std.mem.indexOf(u8, legacy, "private-sentinel") == null);

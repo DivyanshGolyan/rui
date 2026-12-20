@@ -807,7 +807,7 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                 const request_id = if (fault == .import) "" else "request-\"quoted\"\\path";
                 var failure: ModelFailure = .{ .rejected = .{ .code = "unsupported_provider_output", .diagnostic = detail, .request_id = .{}, .report = .ofMessage("provider words") } };
                 try failure.rejected.request_id.set(request_id);
-                failure = failure.withEvidence(.{ .primary = .{ .cause = .{ .provider = .unsupported_output }, .effect = .answered }, .capture = .partial });
+                failure = failure.withEvidence(.{ .primary = .{ .cause = .{ .provider = .unsupported_output }, .effect = .answered, .status = 200 }, .capture = .partial });
                 var binding: AttemptBinding = undefined;
                 var session: protocol.Bounded(protocol.max_session_bytes) = undefined;
                 var original_content: u64 = 0;

@@ -1,7 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import { RuiRequestError } from "./errors.ts";
-import { ENDING_SIGN } from "./turn-endings.ts";
+import { DECODER_REASONS, ENDING_SIGN } from "./turn-endings.ts";
 import { SESSION_ID } from "./follow.ts";
 import type { Link } from "./sessions.ts";
 import { WIRE_VERSION } from "./transport.ts";
@@ -89,7 +89,15 @@ function row(value: unknown): Row {
 	if (!subject || !number(observed_at) || typeof claimed !== "boolean" || typeof settled !== "boolean" || (!claimed && !settled) ||
 		(claimed && (subject.owner !== "model" || subject.occurrence === "4")) || (retry_due_ms !== null &&
 		(!number(retry_due_ms) || !settled || subject.owner !== "model" || subject.occurrence === "4"))) invalid();
-	return { ...subject, observed_at, retry_due_ms, claimed, settled, evidence: evidence(value.evidence) };
+	const facts = evidence(value.evidence);
+	const decoder_reason = value.decoder_reason === undefined ? null : value.decoder_reason;
+	if (decoder_reason !== null) {
+		if (!member(decoder_reason, DECODER_REASONS) || subject.owner !== "model" || claimed || !settled || retry_due_ms !== null ||
+			facts?.primary.effect !== "answered" || facts.primary.status !== "200" || facts.primary.cause.kind !== "provider") invalid();
+		const unsupported = decoder_reason !== "UnsupportedNormalizedLayout" && decoder_reason.startsWith("Unsupported");
+		if (facts.primary.cause.detail !== (unsupported ? "unsupported_output" : "malformed_output")) invalid();
+	}
+	return { ...subject, observed_at, retry_due_ms, claimed, settled, evidence: facts, decoder_reason };
 }
 
 export function checkActivityDiagnostics(value: Schemas["ActivityItem"]["value"], session: string): void {

@@ -1059,7 +1059,7 @@ pub const ActivityQuery = struct {
                     if (t.details != null) return .{ .round = .items };
                 }
                 if (more) return .{ .round = .items };
-                if (t.details) |details| attachDetails(page.items[0..page.count], details.endings.slice(), details.results.slice());
+                if (t.details) |details| attachActionDetails(page.items[0..page.count], details.results.slice());
                 try t.finish();
                 return .{ .done = {} };
             },
@@ -1170,7 +1170,7 @@ pub const ActivityQuery = struct {
         };
         if (models.count == 0 and actions.count == 0) return null;
         const details = try std.heap.page_allocator.create(Details);
-        details.* = .{ .models = models, .actions = actions };
+        details.* = .{ .models = models, .actions = actions, .endings = .{ .items = t.page.items[0..t.page.count] } };
         if (models.count != 0) r.readEach(ending_details, details.models.args(), models.count, &details.endings);
         if (actions.count != 0) r.readEach(action_details, details.actions.args(), actions.count, &details.results);
         return details;
@@ -2467,7 +2467,7 @@ const timer_source = "LEFT JOIN action_value v ON v.admission_id=t.first_admissi
     tool_record.sql.runnerTest("tool.owner", "tool.name", .timer) ++ ")) ";
 
 const ending_details = rsql.Read(.{
-    .sql = "SELECT k.slot,o.attempt_ordinal,CASE WHEN r.provider IN ('codex','chatgpt') THEN r.provider END AS provider,v.action_id,v.ordinal,o.settings_revision,f.observed_at," ++
+    .sql = "SELECT " ++ diagnostic.rejection_sql ++ ",k.slot,o.attempt_ordinal,CASE WHEN r.provider IN ('codex','chatgpt') THEN r.provider END AS provider,v.action_id,v.ordinal,o.settings_revision,f.observed_at," ++
         "CASE WHEN @octets(f.facts_v1)=64 THEN f.facts_v1 END AS payload,c.edge IS NOT NULL AS paired," ++
         "CASE WHEN @octets(c.facts_v1)=64 THEN c.facts_v1 END AS claim " ++
         "FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.operation_id AND o.session_ref=k.session " ++
@@ -2478,7 +2478,7 @@ const ending_details = rsql.Read(.{
         "LEFT JOIN failure_fact c ON c.session_ref=f.session_ref AND c.session_created_seq=f.session_created_seq " ++
         "AND c.owner_kind=f.owner_kind AND c.owner_id=f.owner_id AND c.occurrence=f.occurrence AND c.edge=1",
     .Args = rsql.RowListOf(struct { slot: u64, session: SessionId, operation_id: u64 }, page_size),
-    .Row = struct { slot: u64, attempt_ordinal: u64, provider: ?connection.Name, action_id: ?u64, ordinal: ?u64, settings_revision: u64, observed_at: ?u64, payload: ?Payload, paired: bool, claim: ?Payload },
+    .Row = struct { rejection: ?diagnostic.Rejection, slot: u64, attempt_ordinal: u64, provider: ?connection.Name, action_id: ?u64, ordinal: ?u64, settings_revision: u64, observed_at: ?u64, payload: ?Payload, paired: bool, claim: ?Payload },
     .cardinality = .each,
 });
 
@@ -2499,24 +2499,31 @@ const action_details = rsql.Read(.{
 const Details = struct {
     models: ending_details.Args.Buffer,
     actions: action_details.Args.Buffer,
-    endings: Collected(ending_details.Row, page_size) = .{},
+    endings: Endings,
     results: Collected(action_details.Row, page_size) = .{},
 };
 
-fn attachDetails(items: []activity_facts.Item, endings: []const ending_details.Row, results: []const action_details.Row) void {
-    for (endings) |*row| {
-        const ending = &items[row.slot].value.turn_ended;
+const Endings = struct {
+    items: []activity_facts.Item,
+    decoded: ending_details.Row = undefined,
+
+    pub fn visit(self: *Endings, row: *const ending_details.Row) bool {
+        const ending = &self.items[row.slot].value.turn_ended;
         if (row.action_id) |action_id| if (row.ordinal) |ordinal| {
             ending.timer_source = .{ .action_id = action_id, .ordinal = ordinal, .settings_revision = row.settings_revision };
         };
         ending.timer_update = ending.timer_source != null;
         ending.chatgpt = if (row.provider) |provider| connection.reservedName(provider.slice()) else false;
         const subject: diagnostic_read.Subject = .{ .model = .{ .operation = ending.operation, .attempt = row.attempt_ordinal } };
-        if (!subject.valid()) continue;
-        const observed_at = row.observed_at orelse continue;
-        const evidence = diagnostic.settledEvidence(row.payload, row.paired, row.claim) orelse continue;
-        ending.diagnostic = .{ .subject = subject, .observed_at = observed_at, .claimed = row.paired, .evidence = evidence };
+        if (!subject.valid()) return true;
+        const observed_at = row.observed_at orelse return true;
+        const evidence = diagnostic.settledEvidence(row.payload, row.paired, row.claim) orelse return true;
+        ending.diagnostic = diagnostic.withRejection(.{ .subject = subject, .observed_at = observed_at, .claimed = row.paired, .evidence = evidence }, row.rejection);
+        return true;
     }
+};
+
+fn attachActionDetails(items: []activity_facts.Item, results: []const action_details.Row) void {
     for (results) |*row| {
         const subject: diagnostic_read.Subject = .{ .action = .{ .id = row.owner_id, .occurrence = row.occurrence, .edge = std.enums.fromInt(diagnostic_read.ActionEdge, row.edge) orelse continue } };
         if (!subject.valid()) continue;

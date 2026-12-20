@@ -1650,13 +1650,17 @@ pub fn renderSessionUpdate(gpa: std.mem.Allocator) ![]u8 {
 pub fn renderTurnEndings(gpa: std.mem.Allocator) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    try out.writer.writeAll("// Generated from src/turn_ending.zig by `zig build openapi`. Do not edit.\n" ++
+    try out.writer.writeAll("// Generated from src/turn_ending.zig and src/output_rejection.zig by `zig build openapi`. Do not edit.\n" ++
         "/** What each Turn ending means to a person: it finished, it was stopped, or it failed. */\n" ++
         "export const ENDING_SIGN = {\n");
     inline for (comptime std.meta.tags(turn_ending.TurnEnding)) |ending| {
         try out.writer.print("\t\"{s}\": \"{s}\",\n", .{ @tagName(ending), @tagName(ending.sign()) });
     }
-    try out.writer.writeAll("} as const;\n");
+    try out.writer.writeAll("} as const;\n\nexport const DECODER_REASONS = [\n");
+    for (std.meta.tags(@import("output_rejection.zig").Reason)) |reason| {
+        try out.writer.print("\t\"{s}\",\n", .{@tagName(reason)});
+    }
+    try out.writer.writeAll("] as const;\n");
     return out.toOwnedSlice();
 }
 
