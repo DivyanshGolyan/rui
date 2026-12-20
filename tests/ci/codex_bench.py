@@ -154,7 +154,10 @@ class Adapter:
             while True:
                 message = await receive(reader)
                 if message['type'] == 'close':
-                    return
+                    del self.thread[message['agent']]
+                    if not self.thread:
+                        return
+                    continue
                 group.create_task(self.request(message, writer))
 
     def verify(self, calls):
@@ -274,7 +277,7 @@ async def run(args, header, rows):
         if run_info['health']['verdict'] != 'valid' or run_info['calls'] != len(calls):
             raise ValueError('invalid or incomplete ledger')
         adapter.verify(calls)
-        result = dict(plan_digest=digest, agents=len(adapter.thread), turns=len(adapter.completed),
+        result = dict(plan_digest=digest, agents=len(adapter.idle), turns=len(adapter.completed),
                       calls=len(calls), host_private_dirty_kib=private, health=run_info['health'])
         if header['mode'] == 'timed':
             result['window'] = mixed.reduce(run_info, calls)
