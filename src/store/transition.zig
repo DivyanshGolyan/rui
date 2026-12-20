@@ -486,6 +486,7 @@ pub fn Run(comptime T: type) type {
         };
 
         t: *T,
+        entry: store_core.Entry = undefined,
         core: State,
         reader: Reader,
         waiting: Waiting,
@@ -531,6 +532,20 @@ pub fn Run(comptime T: type) type {
             };
             if (T.commit != .none) r.core.writer.deinit();
             if (has_reader) r.reader.deinit();
+        }
+
+        pub fn enter(r: *Self, lane: *store_core.Lane, t: *T, faults: Faults) error{StoreFenced}!void {
+            const entry = try store_core.enter(lane, .fromControl(faults.control_trace));
+            r.start(&entry, t, faults);
+            r.entry = entry;
+        }
+
+        pub fn leave(r: *Self, result: Error!T.Result) (Error || error{CanonicalRollbackFailed})!T.Result {
+            r.deinit();
+            const outcome = r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
+            if (comptime @hasDecl(T, "deinit")) r.t.deinit();
+            r.entry.release();
+            return outcome;
         }
 
         pub fn advance(r: *Self) Progress(Error!T.Result) {
@@ -738,11 +753,10 @@ fn declinedBy(comptime T: type, err: anyerror) ?T.Declined {
 }
 
 pub fn apply(lane: *store_core.Lane, comptime T: type, input: T.Input, faults: Faults) !T.Result {
-    const entry = try store_core.enter(lane, .fromControl(faults.control_trace));
-    defer entry.release();
     var t: T = .{ .input = input };
-    defer if (comptime @hasDecl(T, "deinit")) t.deinit();
-    return entry.finishTransaction(T.Ordinary, faults, run(&entry, T, &t, faults));
+    var r: Run(T) = undefined;
+    try r.enter(lane, &t, faults);
+    return r.leave(drive(Run(T).Error!T.Result, &r));
 }
 
 pub const cohort_max = @import("build_options").cohort_width;
