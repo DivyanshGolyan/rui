@@ -267,6 +267,7 @@ const Run = struct {
     }
 
     fn requestStart(self: *Run, preparation: *model_adapter.Preparation) ?store_module.HistoricalStart {
+        if (self.lane_count > 1) return null;
         if (self.slots.count(.model_preparing) != 0 or self.slots.count(.model_authenticating) != 0) return null;
         return startOf(self, preparation);
     }
@@ -1831,15 +1832,7 @@ const NativeTurn = struct {
 
     pub noinline fn advanceModelPreparation(self: *NativeTurn, byte_allowance: usize, item_allowance: usize) bool {
         const pending_progress = advancePendingFailure(self.run);
-        const progress = callAdvanceModelPreparation(
-            self.run,
-            self.reactor,
-            lane_zero,
-            &self.workspace.lane0.model_preparation,
-            &self.workspace.listings,
-            byte_allowance,
-            item_allowance,
-        );
+        const progress = advanceModelLanes(self.run, self.reactor, self.workspace, byte_allowance, item_allowance);
         releaseIdleLanes(self.run, self.workspace);
         return progress or pending_progress;
     }
@@ -1994,7 +1987,6 @@ fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingS
 
 const callServiceOneCompletion = serviceOneCompletion;
 const callAdvanceBashPreparation = advanceBashPreparation;
-const callAdvanceModelPreparation = advanceModelPreparation;
 const callAdvanceDurableLaunches = advanceDurableLaunches;
 const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 
@@ -3374,10 +3366,23 @@ test "model request start requires both preparing and authenticating slots to be
     const authenticating: ExecutionSlot = .{ .model_authenticating = .{ .owner = owner } };
     var entries: [2]SlotTable.Entry = undefined;
     var run: Run = undefined;
+    run.lane_count = 1;
     for ([_][]const ExecutionSlot{ &.{}, &.{preparing}, &.{authenticating}, &.{ preparing, authenticating } }) |occupied| {
         run.slots = testSlots(&entries, occupied);
         var preparation: model_adapter.Preparation = undefined;
         try std.testing.expectEqual(occupied.len == 0, run.requestStart(&preparation) != null);
+    }
+}
+
+test "model request start is withheld from multi-lane runs" {
+    var entries: [2]SlotTable.Entry = undefined;
+    const none: []const ExecutionSlot = &.{};
+    var run: Run = undefined;
+    run.slots = testSlots(&entries, none);
+    for ([_]u8{ 1, 2, 3 }) |lane_count| {
+        run.lane_count = lane_count;
+        var preparation: model_adapter.Preparation = undefined;
+        try std.testing.expectEqual(lane_count == 1, run.requestStart(&preparation) != null);
     }
 }
 
@@ -3400,7 +3405,7 @@ fn admitNewAttempt(
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
     const engaged = startedModel(run, lane_zero) != null;
     startOldestModel(run, lane_zero, preparation);
-    const start = run.requestStart(preparation) orelse if (!engaged and startedModel(run, lane_zero) != null) openedStart(run, preparation) else null;
+    const start = if (run.lane_count > 1) null else run.requestStart(preparation) orelse if (!engaged and startedModel(run, lane_zero) != null) openedStart(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..width] };
     const admitted = run.shared.store.admitModelBatch(kind, faults, start, pending, &batch) catch |err| {
@@ -3501,6 +3506,7 @@ fn beginAdmittedAttempt(
         startOldestModel(run, lane_zero, preparation);
         return .admitted;
     }
+    std.debug.assert(laneOf(run, binding) == lane_zero);
     initModelPreparation(run, slot, binding, preparation);
     return .admitted;
 }
@@ -3610,6 +3616,21 @@ fn initModelPreparation(run: *Run, slot: *ExecutionSlot, binding: store_module.A
     run.shared.probes.traceOperation("preparation_started", binding);
 }
 
+fn advanceModelLanes(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace, byte_allowance: usize, item_allowance: usize) bool {
+    if (run.auth_worker) |worker| {
+        if (advanceCredentialWork(run, reactor.?, worker, &workspace.lane0.model_preparation.request, &workspace.listings)) return true;
+        if (run.slots.count(.model_authenticating) != 0) return false;
+    }
+    var progress = false;
+    for (0..run.lane_count) |index| {
+        const lane: u8 = @intCast(index);
+        if (startedModel(run, lane) == null and oldestLaneModel(run, lane) == null) continue;
+        const scratch = laneScratch(workspace, lane, run.shared.probes.fails(.lane_scratch_map)) orelse continue;
+        progress = advanceModelPreparation(run, reactor, lane, &scratch.model_preparation, &workspace.listings, byte_allowance, item_allowance) or progress;
+    }
+    return progress;
+}
+
 fn advanceModelPreparation(
     run: *Run,
     reactor: ?*provider.Reactor,
@@ -3619,10 +3640,6 @@ fn advanceModelPreparation(
     byte_allowance: usize,
     item_allowance: usize,
 ) bool {
-    if (run.auth_worker) |worker| {
-        if (advanceCredentialWork(run, reactor.?, worker, &preparation.request, listings)) return true;
-        if (run.slots.count(.model_authenticating) != 0) return false;
-    }
     const slot = startedModel(run, lane) orelse {
         if (oldestLaneModel(run, lane) == null or run.slots.count(.model_authenticating) != 0) return false;
         startOldestModel(run, lane, preparation);
@@ -4331,10 +4348,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     run.shared.probes.holdAt(.{ .model_result = owner.binding });
     if (!run.custody.claimTerminalDelivery(owner.token)) return .{ .model = .served, .next = .cleanup };
     var settlement_trace = SettlementTrace.init(run.shared.probes, owner.binding);
-    const scratch = scratchOf(run, workspace, owner.binding) orelse {
-        run.shared.lifecycle.fenceDispatch("model output lane scratch", error.LaneScratchUnavailable);
-        return .{ .model = .none, .next = .cleanup };
-    };
+    const scratch = scratchOf(run, workspace, owner.binding) orelse &workspace.lane0;
     scratch.settlement = .{
         .source = validated.source,
         .source_length = validated.source_length,
