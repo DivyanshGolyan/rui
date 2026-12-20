@@ -1,4 +1,8 @@
 const store_slice = @import("../store_slice.zig");
+const K = @import("build_options").store_lanes;
+comptime {
+    std.debug.assert(K >= 1 and K <= store_slice.max_count);
+}
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
@@ -173,7 +177,7 @@ pub const Store = struct {
 
     pub fn lanes(self: *const Store) []Lane {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        return &owned.lanes;
+        return owned.lanes[0..owned.active];
     }
 
     pub fn bind(self: *const Store) *Lane {
@@ -780,16 +784,16 @@ pub const Store = struct {
 
     fn recordCommit(lane: *Lane, touched: anytype, marked_at: ?[]const u64) Recorded {
         const self = lane.host;
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        const active = self.lanes();
         const changes = self.lockChanges();
         const generation = self.commit_generation.fetchAdd(1, .release) + 1;
         changes.record(generation, touched, marked_at);
         lane.proof.written = @max(lane.proof.written, generation);
         const previous = lane.recorded;
-        var stamps: [owned.lanes.len]u64 = undefined;
-        for (&owned.lanes, &stamps) |*candidate, *stamp| stamp.* = candidate.recorded;
-        advanceRecorded(&stamps, lane.index, touched, generation);
-        for (&owned.lanes, stamps) |*candidate, stamp| candidate.recorded = stamp;
+        var stamps: [K]u64 = undefined;
+        for (active, stamps[0..active.len]) |*candidate, *stamp| stamp.* = candidate.recorded;
+        advanceRecorded(stamps[0..active.len], lane.index, touched, generation);
+        for (active, stamps[0..active.len]) |*candidate, stamp| candidate.recorded = stamp;
         self.unlockChanges();
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
         return .{ .generation = generation, .previous = previous };
@@ -984,9 +988,10 @@ pub const Store = struct {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         const changes = self.lockChanges();
         lane.proof.covered = @max(lane.proof.covered, generation);
-        var proofs: [owned.lanes.len]Proof = undefined;
-        for (&owned.lanes, &proofs) |*candidate, *proof| proof.* = candidate.proof;
-        const prefix = provenPrefix(changes.newest, &proofs);
+        const active = self.lanes();
+        var proofs: [K]Proof = undefined;
+        for (active, proofs[0..active.len]) |*candidate, *proof| proof.* = candidate.proof;
+        const prefix = provenPrefix(changes.newest, proofs[0..active.len]);
         const moved = prefix > owned.settled_generation.raw;
         if (moved) owned.settled_generation.store(prefix, .release);
         self.unlockChanges();
@@ -3317,10 +3322,10 @@ pub const Store = struct {
     }
 
     pub fn ticketStateWithTiming(self: *Store, ticket: Ticket, publication: ?*?TicketTiming) TicketState {
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        const active = self.lanes();
         var syncers: [store_slice.max_count]*Syncer = undefined;
-        for (&owned.lanes, 0..) |*lane, index| syncers[index] = &lane.syncer;
-        return ticketStateIn(syncers[0..owned.lanes.len], ticket, self.isFenced(), publication);
+        for (active, 0..) |*lane, index| syncers[index] = &lane.syncer;
+        return ticketStateIn(syncers[0..active.len], ticket, self.isFenced(), publication);
     }
 
     pub fn claimModelAuthRefresh(self: *Store, binding: AttemptBinding) !bool {
@@ -3995,17 +4000,15 @@ pub const Lane = struct {
 
     pub fn resetDeclarations(lane: *Lane) void {
         const owned: *OutOfLine = @fieldParentPtr("ring", lane.host.changes);
-        const index = for (&owned.lanes, 0..) |*candidate, at| {
-            if (candidate == lane) break at;
-        } else unreachable;
-        lane.shard.declarations = .init(&owned.declaration_bytes[index]);
+        lane.shard.declarations = .init(&owned.declaration_bytes[lane.index]);
     }
 };
 
 const OutOfLine = struct {
     pump: MailState,
-    lanes: [1]Lane,
-    declaration_bytes: [1][@import("../tool_record.zig").app_tools.arena_bytes]u8,
+    lanes: [K]Lane,
+    active: u8 = 1,
+    declaration_bytes: [K][@import("../tool_record.zig").app_tools.arena_bytes]u8,
     model_timings: @import("../model_timing.zig").Source,
     ring: Guarded(change_ring.Ring),
     queue: Queue,
@@ -4095,7 +4098,8 @@ comptime {
 fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
-    owned.pump = .{ .pairs = .init(@intCast(owned.lanes.len)) };
+    owned.active = 1;
+    owned.pump = .{ .pairs = .init(owned.active) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.staged_writes = .init(0);
@@ -4955,6 +4959,14 @@ test "a commit advances only the lanes whose chats it touched" {
     one.touch(&id, 1);
     advanceRecorded(&stamps, 0, &one, 7);
     for (stamps, 0..) |stamp, i| try std.testing.expectEqual(if (i == 0 or i == home) @as(u64, 7) else 6, stamp);
+}
+
+test "L1 L14 lanes returns the active lanes only" {
+    var storage: Store = undefined;
+    try storage.initKindForTesting(std.testing.io, .sqlite);
+    defer storage.deinitKindForTesting();
+    try std.testing.expectEqual(1, storage.lanes().len);
+    try std.testing.expectEqual(K, @typeInfo(@FieldType(OutOfLine, "lanes")).array.len);
 }
 
 test "a ticket is decided by its own lane's syncer, so equal serials on two lanes never answer for each other" {
