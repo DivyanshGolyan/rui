@@ -143,7 +143,7 @@ pub const Calls = struct {
 noinline fn prepare(active: *Active, storage: *store.Store, io: std.Io) !void {
     var input: store.ActionExecutionInput = undefined;
     try storage.readActionExecutionInput(.timer, active.attempt.binding, &input);
-    const parsed = try readArguments(storage, input.arguments);
+    const parsed = try readArguments(storage, input.session.slice(), input.arguments);
     active.sender = input.sender_handle;
     active.message = parsed.message;
     const Launch = struct {
@@ -164,12 +164,12 @@ noinline fn prepare(active: *Active, storage: *store.Store, io: std.Io) !void {
     }
 }
 
-fn readArguments(storage: *store.Store, reference: store.ContentReference) !arguments.Arguments {
+fn readArguments(storage: *store.Store, session: []const u8, reference: store.ContentReference) !arguments.Arguments {
     var bytes: [arguments.max_argument_bytes]u8 = undefined;
     if (reference.length > bytes.len) return error.CorruptStore;
     const length: usize = @intCast(reference.length);
     var reader: store.ContentReader = undefined;
-    reader.open(try storage.openContent(storage.bind(), reference));
+    reader.open(try storage.openContent(storage.bindToRef(session), reference));
     defer reader.close();
     var offset: usize = 0;
     while (offset < length) {
