@@ -6340,9 +6340,9 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         try std.testing.expect(!held.self.app_content.dragging());
         try std.testing.expectEqual(@as(usize, if (alt) 0 else 1), clipboardCount(&ctx));
         if (!alt) try std.testing.expectEqualStrings("abcde", lastClipboard(&ctx).?);
-        const expected_draft = if (alt) "left\n> abcde\nRIGHT" else "leftRIGHT";
+        const expected_draft = if (alt) "left\n\n> abcde\nRIGHT" else "leftRIGHT";
         try std.testing.expectEqualStrings(expected_draft, held.self.input.composition().bytes);
-        try std.testing.expectEqual(@as(usize, if (alt) "left\n> abcde\n".len else 4), held.self.input.composition().cursor);
+        try std.testing.expectEqual(@as(usize, if (alt) "left\n\n> abcde\n".len else 4), held.self.input.composition().cursor);
         try std.testing.expect(!held.self.input.lent());
         try std.testing.expectEqual(null, held.self.submission.core.intent);
 
@@ -14038,12 +14038,12 @@ test "App Session quote gesture preserves the caret and cancels under Escape mod
             else => {},
         }
         try Pointer.mouse(&fixture.ctx, frame, .{ .row = @intCast(row), .col = 13, .type = .release, .button = .left, .mods = .{ .alt = true } });
-        try std.testing.expectEqualStrings(if (case == .insert) "left\n> quoted source\nRIGHT" else "leftRIGHT", self.input.composition().bytes);
+        try std.testing.expectEqualStrings(if (case == .insert) "left\n\n> quoted source\nRIGHT" else "leftRIGHT", self.input.composition().bytes);
         try std.testing.expect(!self.input.lent());
         try std.testing.expectEqual(null, self.submission.core.intent);
         try std.testing.expectEqual(departure.Presence.here, self.presence);
         for (fixture.ctx.cmds.items) |command| try std.testing.expect(command != .copy_to_clipboard);
-        if (case == .insert) try std.testing.expectEqual(@as(usize, "left\n> quoted source\n".len), self.input.composition().cursor);
+        if (case == .insert) try std.testing.expectEqual(@as(usize, "left\n\n> quoted source\n".len), self.input.composition().cursor);
     }
 }
 

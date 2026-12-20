@@ -3373,7 +3373,7 @@ fn quoteIntentWitness() !void {
         if (backwards) try quoteReport(&view, &ctx, "\x1b[<64;1;1M");
         _ = try testFrame(&view, arena.allocator(), 16, 4);
         try quoteReport(&view, &ctx, if (backwards) "\x1b[<0;1;1m" else "\x1b[<0;4;3m");
-        try std.testing.expectEqualStrings("left\n> 雪e\u{301}\n>\n> last\nRIGHT", input.composition().bytes);
+        try std.testing.expectEqualStrings("left\n\n> 雪e\u{301}\n>\n> last\nRIGHT", input.composition().bytes);
         try std.testing.expect(!input.lent());
         try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
         const revision = input.revision;
