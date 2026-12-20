@@ -276,6 +276,7 @@ const written_tables = blk: {
             .class = .interned,
             .columns = &.{
                 .{ .name = "content_id", .type = .int },
+                .{ .name = "slot", .type = .int, .default = "0", .range = .{ .min = 0, .max = max_lanes - 1 } },
                 .{ .name = "digest", .type = .{ .bytes = .{ .min = 32, .max = 32 } } },
                 .{ .name = "byte_length", .type = .int, .check = r.of("byte_length>=0 AND byte_length<=1073737728", .{}) },
                 .{ .name = "private", .type = .flag },
@@ -284,7 +285,7 @@ const written_tables = blk: {
                 .{ .name = "head", .type = .{ .bytes = .{ .min = 1, .max = content_chunk_bytes } }, .nullable = true, .engines = .mysql, .after_stamps = true },
             },
             .primary_key = &.{"content_id"},
-            .uniques = &.{&.{ "digest", "byte_length", "private" }},
+            .uniques = &.{&.{ "digest", "byte_length", "private", "slot" }},
         },
         .{
             .name = "content_chunk",

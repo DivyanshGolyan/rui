@@ -1251,7 +1251,7 @@ test "store.mysql live abandoning an Access drains an already-sent large content
             defer entry.release();
             var chunks: Chunks = .{
                 .mysql = &engineOf(storage.testingLane()).mysql,
-                .row = .{ .content_id = 9000030, .digest = protocol.contentDigest(bytes), .length = bytes.len, .private = false, .form = 0, .head = .{ .bytes = bytes } },
+                .row = .{ .content_id = 9000030, .digest = protocol.contentDigest(bytes), .length = bytes.len, .private = false, .form = 0, .slot = 0, .head = .{ .bytes = bytes } },
                 .case = case,
             };
             const before = wire_connection.queries;
