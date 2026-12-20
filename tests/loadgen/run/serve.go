@@ -85,6 +85,7 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	n := sse.Len()
+	last := n - 1
 	argsIdx := sse.ArgsIndex()
 	var buf []byte
 	var prevEnd int64
@@ -98,6 +99,10 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 		for end < n && dueAt(recv, step, n, end) <= now {
 			end++
 		}
+		if end > last && k < last {
+			end = last
+		}
+		doneBatch := k > 0 && k == last
 		buf = buf[:0]
 		for j := k; j < end; j++ {
 			buf = sse.Append(buf, j)
@@ -116,11 +121,12 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 		if late := begin - from; late > t.SelfLateNs {
 			t.SelfLateNs = late
 		}
-		if _, err := w.Write(buf); err != nil {
-			return core.Lost{ResponseID: id, Reason: lostReason(ctx, err)}
+		_, err := w.Write(buf)
+		if err == nil {
+			t.ReplyBytes += len(buf)
+			err = rc.Flush()
 		}
-		t.ReplyBytes += len(buf)
-		if err := rc.Flush(); err != nil && end < n {
+		if err != nil && !doneBatch {
 			return core.Lost{ResponseID: id, Reason: lostReason(ctx, err)}
 		}
 		done := clock.Now()

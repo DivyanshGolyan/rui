@@ -80,10 +80,26 @@ func TestReadReply(t *testing.T) {
 			if err != nil {
 				t.Fatalf("error %v", err)
 			}
-			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
-				t.Fatalf("call %+v, want %+v", got, tc.want)
+			if (got.tool == nil) != (tc.want == nil) || (got.tool != nil && *got.tool != *tc.want) {
+				t.Fatalf("call %+v, want %+v", got.tool, tc.want)
 			}
 		})
+	}
+}
+
+func TestReadReplyItems(t *testing.T) {
+	got, err := readReply(strings.NewReader(sse(completed(textItem, bashCall), doneLine)))
+	if err != nil {
+		t.Fatalf("error %v", err)
+	}
+	want := []string{textItem, bashCall}
+	if len(got.items) != len(want) {
+		t.Fatalf("items %d, want %d", len(got.items), len(want))
+	}
+	for i, item := range got.items {
+		if string(item) != want[i] {
+			t.Fatalf("item %d is %s, want %s", i, item, want[i])
+		}
 	}
 }
 
@@ -94,8 +110,8 @@ func TestReadReplyDrainsBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("error %v", err)
 	}
-	if got == nil || got.CallID != "r1-call" {
-		t.Fatalf("call %+v, want r1-call", got)
+	if got.tool == nil || got.tool.CallID != "r1-call" {
+		t.Fatalf("call %+v, want r1-call", got.tool)
 	}
 	if !r.eof {
 		t.Fatal("readReply returned before the body reached EOF")
@@ -116,8 +132,8 @@ func TestReadReplyReadError(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "read stream: boom") {
 				t.Fatalf("error %v, want read stream error", err)
 			}
-			if got != nil {
-				t.Fatalf("call %+v returned with error", got)
+			if got.tool != nil || got.items != nil {
+				t.Fatalf("reply %+v returned with error", got)
 			}
 		})
 	}
@@ -130,8 +146,8 @@ func TestReadReplyFromCodec(t *testing.T) {
 		t.Fatalf("tool call: error %v", err)
 	}
 	want := call{Name: "Bash", CallID: "r7-call", Arguments: `{"cmd":"true"}`}
-	if got == nil || *got != want {
-		t.Fatalf("tool call %+v, want %+v", got, want)
+	if got.tool == nil || *got.tool != want {
+		t.Fatalf("tool call %+v, want %+v", got.tool, want)
 	}
 
 	answer := replyEvents(responses.Reply{ResponseID: "r8", Text: "done"})
@@ -139,7 +155,10 @@ func TestReadReplyFromCodec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("final answer: error %v", err)
 	}
-	if got != nil {
-		t.Fatalf("final answer returned call %+v, want nil", got)
+	if got.tool != nil {
+		t.Fatalf("final answer returned call %+v, want nil", got.tool)
+	}
+	if len(got.items) != 1 {
+		t.Fatalf("final answer has %d items, want its message item", len(got.items))
 	}
 }

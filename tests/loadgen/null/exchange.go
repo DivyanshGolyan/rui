@@ -27,7 +27,7 @@ type call struct {
 type streamEvent struct {
 	Type     string `json:"type"`
 	Response struct {
-		Output []outputItem `json:"output"`
+		Output []json.RawMessage `json:"output"`
 	} `json:"response"`
 }
 
@@ -36,8 +36,13 @@ type outputItem struct {
 	call
 }
 
-func exchangeCopies(ctx context.Context, cfg config, body []byte, copies int, stall bool) (*call, error) {
-	results := make([]*call, copies)
+type reply struct {
+	items []json.RawMessage
+	tool  *call
+}
+
+func exchangeCopies(ctx context.Context, cfg config, body []byte, copies int, stall bool) (reply, error) {
+	results := make([]reply, copies)
 	errs := make([]error, copies)
 	var wg sync.WaitGroup
 	for i := range copies {
@@ -51,32 +56,32 @@ func exchangeCopies(ctx context.Context, cfg config, body []byte, copies int, st
 	return results[0], errors.Join(errs...)
 }
 
-func exchange(ctx context.Context, cfg config, body []byte, stall bool) (*call, error) {
+func exchange(ctx context.Context, cfg config, body []byte, stall bool) (reply, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.url, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return reply{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := cfg.client.Do(req)
 	if err != nil {
-		return nil, err
+		return reply{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("model answered %s", resp.Status)
+		return reply{}, fmt.Errorf("model answered %s", resp.Status)
 	}
 	if stall {
 		if err := sleepCtx(ctx, stallDuration); err != nil {
-			return nil, err
+			return reply{}, err
 		}
 	}
 	return readReply(resp.Body)
 }
 
-func readReply(r io.Reader) (*call, error) {
+func readReply(r io.Reader) (reply, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(nil, maxEventBytes)
-	var reply *call
+	var out reply
 	completed := false
 	for sc.Scan() {
 		data, ok := strings.CutPrefix(sc.Text(), "data: ")
@@ -85,36 +90,39 @@ func readReply(r io.Reader) (*call, error) {
 		}
 		if data == "[DONE]" {
 			if !completed {
-				return nil, errors.New("stream ended without response.completed")
+				return reply{}, errors.New("stream ended without response.completed")
 			}
 			if _, err := io.Copy(io.Discard, r); err != nil {
-				return nil, fmt.Errorf("read stream: %w", err)
+				return reply{}, fmt.Errorf("read stream: %w", err)
 			}
-			return reply, nil
+			return out, nil
 		}
 		var ev streamEvent
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
-			return nil, fmt.Errorf("decode stream event: %w", err)
+			return reply{}, fmt.Errorf("decode stream event: %w", err)
 		}
 		if ev.Type != "response.completed" {
 			continue
 		}
 		completed = true
-		var calls []call
-		for _, item := range ev.Response.Output {
+		out = reply{items: ev.Response.Output}
+		var calls int
+		for _, raw := range ev.Response.Output {
+			var item outputItem
+			if err := json.Unmarshal(raw, &item); err != nil {
+				return reply{}, fmt.Errorf("decode output item: %w", err)
+			}
 			if item.Type == "function_call" {
-				calls = append(calls, item.call)
+				calls++
+				out.tool = &item.call
 			}
 		}
-		if len(calls) > 1 {
-			return nil, errors.New("reply holds more than one function call")
-		}
-		if len(calls) == 1 {
-			reply = &calls[0]
+		if calls > 1 {
+			return reply{}, errors.New("reply holds more than one function call")
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("read stream: %w", err)
+		return reply{}, fmt.Errorf("read stream: %w", err)
 	}
-	return nil, errors.New("stream ended before [DONE]")
+	return reply{}, errors.New("stream ended before [DONE]")
 }

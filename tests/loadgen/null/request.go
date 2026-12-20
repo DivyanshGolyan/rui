@@ -25,29 +25,20 @@ type inputText struct {
 	Text string `json:"text"`
 }
 
-type functionCallItem struct {
-	Type string `json:"type"`
-	call
-}
-
 type functionOutputItem struct {
 	Type   string `json:"type"`
 	CallID string `json:"call_id"`
 	Output string `json:"output"`
 }
 
-func buildRequest(preamble, text string, calls []call, outputs []string, skipResult bool) ([]byte, error) {
-	input := []any{
-		message{Role: "developer", Content: []inputText{{Type: "input_text", Text: preamble}}},
-		message{Role: "user", Content: []inputText{{Type: "input_text", Text: text}}},
-	}
-	for i, c := range calls {
-		input = append(input, functionCallItem{Type: "function_call", call: c})
-		callID := c.CallID
-		if skipResult && i == len(calls)-1 {
-			callID = "wrong"
+func buildRequest(preamble string, transcript []any, skipResult bool) ([]byte, error) {
+	input := []any{message{Role: "developer", Content: []inputText{{Type: "input_text", Text: preamble}}}}
+	input = append(input, transcript...)
+	if n := len(input); skipResult {
+		if out, ok := input[n-1].(functionOutputItem); ok {
+			out.CallID = "wrong"
+			input[n-1] = out
 		}
-		input = append(input, functionOutputItem{Type: "function_call_output", CallID: callID, Output: outputs[i]})
 	}
 	return json.Marshal(requestBody{Model: modelName, Stream: true, Input: input})
 }

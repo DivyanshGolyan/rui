@@ -39,46 +39,68 @@ func itemKeys(items []decodedItem) []string {
 	return keys
 }
 
+func userTurn(text string) message {
+	return message{Role: "user", Content: []inputText{{Type: "input_text", Text: text}}}
+}
+
+func resultItem(callID string) functionOutputItem {
+	return functionOutputItem{Type: "function_call_output", CallID: callID, Output: bashOutput}
+}
+
 func TestBuildRequest(t *testing.T) {
 	const preamble = "preamble"
-	oneCall := []call{{Name: "Bash", CallID: "r1-call", Arguments: `{"cmd":"true"}`}}
-	twoCalls := []call{
-		{Name: "Bash", CallID: "r1-call", Arguments: `{"cmd":"true"}`},
-		{Name: "Bash", CallID: "r2-call", Arguments: `{"cmd":"false"}`},
-	}
+	call1 := json.RawMessage(bashCall)
+	call2 := json.RawMessage(`{"type":"function_call","name":"Bash","call_id":"r2-call","arguments":"{\"cmd\":\"false\"}"}`)
 	tests := []struct {
 		name       string
-		calls      []call
+		transcript []any
 		skipResult bool
 		want       []string
 	}{
-		{name: "first request", want: []string{"developer", "user"}},
+		{name: "first request", transcript: []any{userTurn("agent 0")}, want: []string{"developer", "user"}},
 		{
-			name:  "one earlier call",
-			calls: oneCall,
-			want:  []string{"developer", "user", "function_call r1-call", "function_call_output r1-call"},
+			name:       "one earlier call",
+			transcript: []any{userTurn("agent 0"), call1, resultItem("r1-call")},
+			want:       []string{"developer", "user", "function_call r1-call", "function_call_output r1-call"},
 		},
 		{
 			name:       "skipped result id",
-			calls:      oneCall,
+			transcript: []any{userTurn("agent 0"), call1, resultItem("r1-call")},
 			skipResult: true,
 			want:       []string{"developer", "user", "function_call r1-call", "function_call_output wrong"},
 		},
 		{
-			name:  "two earlier calls",
-			calls: twoCalls,
+			name:       "two earlier calls",
+			transcript: []any{userTurn("agent 0"), call1, resultItem("r1-call"), call2, resultItem("r2-call")},
 			want: []string{
 				"developer", "user",
 				"function_call r1-call", "function_call_output r1-call",
 				"function_call r2-call", "function_call_output r2-call",
 			},
 		},
+		{
+			name:       "skipped result id keeps the transcript",
+			transcript: []any{userTurn("agent 0"), call1, resultItem("r1-call"), call2, resultItem("r2-call")},
+			skipResult: true,
+			want: []string{
+				"developer", "user",
+				"function_call r1-call", "function_call_output r1-call",
+				"function_call r2-call", "function_call_output wrong",
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			body, err := buildRequest(preamble, "agent 0", tc.calls, slices.Repeat([]string{bashOutput}, len(tc.calls)), tc.skipResult)
+			before := len(tc.transcript)
+			body, err := buildRequest(preamble, tc.transcript, tc.skipResult)
 			if err != nil {
 				t.Fatalf("buildRequest: error %v", err)
+			}
+			if len(tc.transcript) != before {
+				t.Fatalf("transcript has %d items, want %d", len(tc.transcript), before)
+			}
+			if out, ok := tc.transcript[before-1].(functionOutputItem); ok && out.CallID == "wrong" {
+				t.Fatal("buildRequest changed the stored result id")
 			}
 			var got decodedRequest
 			if err := json.Unmarshal(body, &got); err != nil {
@@ -96,18 +118,9 @@ func TestBuildRequest(t *testing.T) {
 			if text := got.Input[1].Content[0].Text; text != "agent 0" {
 				t.Fatalf("user text %q, want \"agent 0\"", text)
 			}
-			calls := 0
 			for _, item := range got.Input[2:] {
-				switch item.Type {
-				case "function_call":
-					if want := tc.calls[calls]; item.Name != want.Name || item.CallID != want.CallID || item.Args != want.Arguments {
-						t.Fatalf("function_call %+v, want %+v", item, want)
-					}
-					calls++
-				case "function_call_output":
-					if item.Output != bashOutput {
-						t.Fatalf("output %q, want %q", item.Output, bashOutput)
-					}
+				if item.Type == "function_call_output" && item.Output != bashOutput {
+					t.Fatalf("output %q, want %q", item.Output, bashOutput)
 				}
 			}
 		})
@@ -116,15 +129,17 @@ func TestBuildRequest(t *testing.T) {
 
 func TestBuildRequestSizes(t *testing.T) {
 	sizes := []int{0, 256, 1024, 16384}
-	var calls []call
+	var transcript []any
 	var outputs []string
 	prev := 0
 	for i, size := range sizes {
-		calls = append(calls, call{Name: "Bash", CallID: fmt.Sprintf("r%d-call", i+1), Arguments: `{"cmd":"true"}`})
+		callID := fmt.Sprintf("r%d-call", i+1)
+		transcript = append(transcript, json.RawMessage(fmt.Sprintf(`{"type":"function_call","name":"Bash","call_id":%q,"arguments":"{\"cmd\":\"true\"}"}`, callID)))
+		transcript = append(transcript, functionOutputItem{Type: "function_call_output", CallID: callID, Output: outputFor(size)})
 		outputs = append(outputs, outputFor(size))
-		body, err := buildRequest("preamble", "agent 0", calls, outputs, false)
+		body, err := buildRequest("preamble", transcript, false)
 		if err != nil {
-			t.Fatalf("buildRequest with %d calls: error %v", len(calls), err)
+			t.Fatalf("buildRequest with %d calls: error %v", len(outputs), err)
 		}
 		var got decodedRequest
 		if err := json.Unmarshal(body, &got); err != nil {
@@ -137,13 +152,13 @@ func TestBuildRequestSizes(t *testing.T) {
 			}
 		}
 		if !slices.Equal(sent, outputs) {
-			t.Fatalf("with %d calls outputs sent %d, want %d matching the sizes", len(calls), len(sent), len(outputs))
+			t.Fatalf("with %d calls outputs sent %d, want %d matching the sizes", len(outputs), len(sent), len(outputs))
 		}
 		if want := len(bashOutput) + size; len(outputs[i]) != want {
 			t.Fatalf("output %d has %d bytes, want %d", i, len(outputs[i]), want)
 		}
 		if i > 0 && len(body)-prev < len(outputs[i]) {
-			t.Fatalf("request with %d calls grew by %d bytes, want at least the %d-byte output", len(calls), len(body)-prev, len(outputs[i]))
+			t.Fatalf("request with %d calls grew by %d bytes, want at least the %d-byte output", len(outputs), len(body)-prev, len(outputs[i]))
 		}
 		prev = len(body)
 	}

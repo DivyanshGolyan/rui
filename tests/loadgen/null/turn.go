@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -15,6 +16,8 @@ type agent struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	first  atomic.Bool
+	mu     sync.Mutex
+	input  []any
 }
 
 func (s *session) openAgent(id int) {
@@ -30,27 +33,31 @@ func (s *session) runTurn(a *agent, turn int, text string) {
 }
 
 func (s *session) play(a *agent, text string) error {
-	var calls []call
-	var outputs []string
-	for {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.input = append(a.input, message{Role: "user", Content: []inputText{{Type: "input_text", Text: text}}})
+	for round := 0; ; round++ {
 		id := a.id
-		body, err := buildRequest(s.cfg.preamble, text, calls, outputs, s.cfg.fault.on("skip-result-id", id))
+		body, err := buildRequest(s.cfg.preamble, a.input, s.cfg.fault.on("skip-result-id", id))
 		if err != nil {
 			return err
 		}
 		copies := 1
-		if len(calls) > 0 && s.cfg.fault.on("retry", id) {
+		if round > 0 && s.cfg.fault.on("retry", id) {
 			copies = 2
 		}
 		stall := s.cfg.fault.on("stall-reader", id) && a.first.CompareAndSwap(false, true)
-		c, err := exchangeCopies(a.ctx, s.cfg, body, copies, stall)
+		r, err := exchangeCopies(a.ctx, s.cfg, body, copies, stall)
 		if err != nil {
 			return err
 		}
-		if c == nil {
+		for _, item := range r.items {
+			a.input = append(a.input, item)
+		}
+		if r.tool == nil {
 			return nil
 		}
-		sleep, size, err := shellFor(c.Arguments)
+		sleep, size, err := shellFor(r.tool.Arguments)
 		if err != nil {
 			return err
 		}
@@ -59,8 +66,7 @@ func (s *session) play(a *agent, text string) error {
 				return err
 			}
 		}
-		calls = append(calls, *c)
-		outputs = append(outputs, outputFor(size))
+		a.input = append(a.input, functionOutputItem{Type: "function_call_output", CallID: r.tool.CallID, Output: outputFor(size)})
 	}
 }
 
