@@ -96,11 +96,9 @@ TOKENS_PER_S = 34
 STREAMS_PER_CONNECTION = 100
 RECEIVE_WINDOW = 1 << 30
 QUIET_S = 2.0
-DRAIN_S = 120
 CLIENTS = 32
 MEMORY_SAMPLE_S = 1.0
 
-REPLY_LINE = "Reviewed the module and updated the failing case; the assertion now covers the boundary path. "
 TOOL_LINE = "test result: ok. 148 passed; 0 failed; 3 ignored; finished in 21.38s"
 AGENT_MARK = b"re-run the affected tests for agent-"
 
@@ -112,7 +110,8 @@ class Profile(NamedTuple):
 
     @property
     def reply(self):
-        return (REPLY_LINE * (self.reply_bytes // len(REPLY_LINE) + 1))[:self.reply_bytes]
+        line = mixed_workload.REPLY_LINE
+        return (line * (self.reply_bytes // len(line) + 1))[:self.reply_bytes]
 
     @property
     def command(self):
@@ -123,11 +122,6 @@ class Profile(NamedTuple):
 
 PROFILES = {"bench": Profile(calls_per_turn=4, reply_bytes=430, output_bytes=0),
             "real": Profile(calls_per_turn=8, reply_bytes=1500, output_bytes=12 * 1024)}
-
-
-def user_text(agent, turn):
-    return (f"Turn {turn}: re-run the affected tests for agent-{agent} and summarize any failures "
-            f"along with the modules they belong to.")
 
 
 class Request(NamedTuple):
@@ -710,8 +704,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             while (time.monotonic() < window.end if window else turn < turns):
                 done = model.expect(index)
                 ask("message", key=f"m{index}-{turn}", session=session,
-                    text={"state": "value", "value": user_text(index, turn)})
-                if not done.wait(600):
+                    text={"state": "value", "value": mixed_workload.user_text(index, turn)})
+                if not done.wait(mixed_workload.TURN_TIMEOUT_S):
                     raise AssertionError(f"agent {index} turn {turn} was never answered")
                 if model.failure:
                     raise AssertionError(model.failure)
@@ -753,7 +747,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                         raise AssertionError(model.failure)
                     return window.outstanding()
             drain_started = time.monotonic()
-            host_process.wait_for(outstanding, "every tool follow-up and model reply to finish", timeout=DRAIN_S,
+            host_process.wait_for(outstanding, "every tool follow-up and model reply to finish", timeout=mixed_workload.DRAIN_S,
                                   interval=0.1, ready=lambda missing: not missing)
             drain_s = time.monotonic() - drain_started
         quiet(host.pid)
