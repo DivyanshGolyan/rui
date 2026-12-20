@@ -46,6 +46,7 @@ const wire_request = @import("wire_request.zig");
 const retry_policy = @import("retry_policy.zig");
 const transport_policy = @import("transport_policy.zig");
 const store_module = @import("store.zig");
+const store_slice = @import("store_slice.zig");
 const admission_rule = @import("admission_rule.zig");
 const stderr = @import("stderr.zig");
 const server_host = @import("server_host.zig");
@@ -241,6 +242,7 @@ const Run = struct {
     settings: Settings,
     execution: *execution_owner.Execution,
     custody: *execution.CustodyPool,
+    lane_count: u8 = 1,
     auth_worker: ?*AuthWorker = null,
     sign_in_worker: ?*AuthWorker = null,
     scratch_budget: ?provider.ScratchBudget = null,
@@ -977,15 +979,18 @@ fn checkSlotCustodyAgreement(slots: []const SlotTable.Entry, custody: *execution
 
 fn checkSharedPreparation(
     slots: []const SlotTable.Entry,
-    model_preparation: ?*model_adapter.Preparation,
+    model_preparations: []const ?*model_adapter.Preparation,
     bash_preparation: ?*const bash.Preparation,
 ) !void {
-    var model_slot: ?store_module.AttemptBinding = null;
+    std.debug.assert(model_preparations.len <= store_module.max_lanes);
+    var model_slots: [store_module.max_lanes]?store_module.AttemptBinding = @splat(null);
     var bash_slot: ?store_module.ActionAttemptBinding = null;
     for (slots) |*entry| switch (entry.slot) {
         .model_preparing => |*active| if (!active.queued) {
-            if (model_slot != null) return error.PreparationOwnershipMismatch;
-            model_slot = active.binding;
+            if (model_preparations.len == 0) return error.PreparationOwnershipMismatch;
+            const lane = store_slice.home(&active.binding.session, @intCast(model_preparations.len));
+            if (model_slots[lane] != null) return error.PreparationOwnershipMismatch;
+            model_slots[lane] = active.binding;
         },
         .bash_preparing => |*active| if (active.stage == .preparing) {
             if (bash_slot != null) return error.PreparationOwnershipMismatch;
@@ -993,11 +998,13 @@ fn checkSharedPreparation(
         },
         else => {},
     };
-    if (model_preparation) |preparation| {
-        const binding = model_slot orelse return error.PreparationOwnershipMismatch;
-        try preparation.checkIntegrity(binding);
-    } else if (model_slot != null) {
-        return error.PreparationOwnershipMismatch;
+    for (model_preparations, model_slots[0..model_preparations.len]) |maybe_preparation, model_slot| {
+        if (maybe_preparation) |preparation| {
+            const binding = model_slot orelse return error.PreparationOwnershipMismatch;
+            try preparation.checkIntegrity(binding);
+        } else if (model_slot != null) {
+            return error.PreparationOwnershipMismatch;
+        }
     }
     if (bash_slot) |slot_binding| {
         const preparation = bash_preparation orelse return error.PreparationOwnershipMismatch;
@@ -1005,8 +1012,50 @@ fn checkSharedPreparation(
     }
 }
 
-const Workspace = struct {
+const LaneScratch = struct {
     model_preparation: model_adapter.Preparation,
+    settlement: store_module.ValidatedOutput,
+};
+
+const ExtraLanes = struct {
+    maps: [store_module.max_lanes - 1]?pages.Mapped(LaneScratch) = @splat(null),
+
+    fn get(self: *ExtraLanes, lane: u8, map_fails: bool) ?*LaneScratch {
+        std.debug.assert(lane != 0);
+        const entry = &self.maps[lane - 1];
+        if (entry.*) |existing| return existing.value;
+        if (map_fails) return null;
+        entry.* = pages.Mapped(LaneScratch).map() catch return null;
+        return entry.*.?.value;
+    }
+
+    fn mapped(self: *const ExtraLanes, lane: u8) bool {
+        std.debug.assert(lane != 0);
+        return self.maps[lane - 1] != null;
+    }
+
+    fn release(self: *ExtraLanes, lane: u8) void {
+        std.debug.assert(lane != 0);
+        dropMapping(&self.maps[lane - 1]);
+    }
+
+    fn unmapAll(self: *ExtraLanes) void {
+        for (&self.maps) |*entry| dropMapping(entry);
+    }
+};
+
+fn dropMapping(entry: *?pages.Mapped(LaneScratch)) void {
+    if (entry.*) |mapped| mapped.unmap();
+    entry.* = null;
+}
+
+fn laneScratch(workspace: *Workspace, lane: u8, map_fails: bool) ?*LaneScratch {
+    if (lane == 0) return &workspace.lane0;
+    return workspace.extra.get(lane, map_fails);
+}
+
+const Workspace = struct {
+    lane0: LaneScratch,
     model_admission: store_module.ModelAdmissionPreparation,
     bash_window: [bash.copy_window_bytes]u8,
     auth_worker: AuthWorker,
@@ -1017,10 +1066,10 @@ const Workspace = struct {
     interpretation: output_decode.Interpretation,
     provider_failure: output_decode.ProviderFailure,
     decode: output_decode.Decode,
-    settlement: store_module.ValidatedOutput,
     listings: listing_slot.ListingArray(ListingWork),
     image_calls: server_read_image.Calls,
     turn_state: execution_turn.State,
+    extra: ExtraLanes,
 };
 
 const OriginalBashOutcome = struct {
@@ -1030,36 +1079,36 @@ const OriginalBashOutcome = struct {
     tail: [bash.excerpt_bytes + 14]u8,
 };
 
-const WorkspaceBeforeBashResult = blk: {
+fn WorkspaceBefore(comptime skipped: []const []const u8) type {
     const fields = std.meta.fieldNames(Workspace);
-    var names: [fields.len + 1][:0]const u8 = undefined;
-    var types: [names.len]type = undefined;
-    for (fields, 0..) |name, i| {
-        names[i] = name;
-        types[i] = @FieldType(Workspace, name);
-    }
-    names[fields.len] = "original_bash_outcome";
-    types[fields.len] = OriginalBashOutcome;
-    break :blk @Struct(.auto, null, &names, &types, &@splat(.{}));
-};
-
-const WorkspaceBeforeAdmissionAndDispatch = blk: {
-    const fields = std.meta.fieldNames(Workspace);
-    var names: [fields.len - 2][:0]const u8 = undefined;
+    const lane_fields = std.meta.fieldNames(LaneScratch);
+    var names: [fields.len + lane_fields.len + 1][:0]const u8 = undefined;
     var types: [names.len]type = undefined;
     var next: usize = 0;
     for (fields) |name| {
-        if (std.mem.eql(u8, name, "model_admission") or
-            std.mem.eql(u8, name, "image_calls") or
-            std.mem.eql(u8, name, "turn_state")) continue;
+        var skip_field = std.mem.eql(u8, name, "extra");
+        for (skipped) |skip| skip_field = skip_field or std.mem.eql(u8, name, skip);
+        if (skip_field) continue;
+        if (std.mem.eql(u8, name, "lane0")) {
+            for (lane_fields) |lane_name| {
+                names[next] = lane_name;
+                types[next] = @FieldType(LaneScratch, lane_name);
+                next += 1;
+            }
+            continue;
+        }
         names[next] = name;
         types[next] = @FieldType(Workspace, name);
         next += 1;
     }
     names[next] = "original_bash_outcome";
     types[next] = OriginalBashOutcome;
-    break :blk @Struct(.auto, null, &names, &types, &@splat(.{}));
-};
+    next += 1;
+    return @Struct(.auto, null, names[0..next], types[0..next], &@splat(.{}));
+}
+
+const WorkspaceBeforeBashResult = WorkspaceBefore(&.{});
+const WorkspaceBeforeAdmissionAndDispatch = WorkspaceBefore(&.{ "model_admission", "image_calls", "turn_state" });
 
 comptime {
     const page = std.heap.page_size_min;
@@ -1084,13 +1133,14 @@ const ListingWork = struct {
 
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
     const parts = execution_state.attempts(shared.store, shared.probes, settings.background_after_ms);
-    var run: Run = .{ .shared = shared, .settings = settings, .execution = execution_state, .custody = parts.custody };
+    var run: Run = .{ .shared = shared, .settings = settings, .execution = execution_state, .custody = parts.custody, .lane_count = @intCast(shared.store.lanes().len) };
     const mapped_workspace = pages.Mapped(Workspace).map() catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
     };
     defer mapped_workspace.unmap();
     const workspace = mapped_workspace.value;
+    defer workspace.extra.unmapAll();
     defer workspace.bash_lanes.releaseAll();
     workspace.model_admission.init();
     defer workspace.model_admission.deinit();
@@ -1644,7 +1694,7 @@ const NativeTurn = struct {
         const progress = admitRetryAttempt(
             self.run,
             active_filter,
-            &self.workspace.model_preparation,
+            &self.workspace.lane0.model_preparation,
             &scanned,
             &due_ms,
         );
@@ -1750,7 +1800,7 @@ const NativeTurn = struct {
             .wait => return .progress,
             .admit => |admitted| admitted,
         };
-        return admitNewAttempt(self.run, kind, &self.workspace.model_preparation, pending);
+        return admitNewAttempt(self.run, kind, &self.workspace.lane0.model_preparation, pending);
     }
 
     pub fn driveTransport(self: *NativeTurn) error{Fence}!void {
@@ -1781,14 +1831,17 @@ const NativeTurn = struct {
 
     pub noinline fn advanceModelPreparation(self: *NativeTurn, byte_allowance: usize, item_allowance: usize) bool {
         const pending_progress = advancePendingFailure(self.run);
-        return callAdvanceModelPreparation(
+        const progress = callAdvanceModelPreparation(
             self.run,
             self.reactor,
-            &self.workspace.model_preparation,
+            lane_zero,
+            &self.workspace.lane0.model_preparation,
             &self.workspace.listings,
             byte_allowance,
             item_allowance,
-        ) or pending_progress;
+        );
+        releaseIdleLanes(self.run, self.workspace);
+        return progress or pending_progress;
     }
 };
 
@@ -3345,9 +3398,9 @@ fn admitNewAttempt(
     var timing: store_module.Faults.AdmissionTiming = undefined;
     var faults = run.shared.probes.storeFaults(.attempt_admission);
     if (run.shared.probes.hooks.phase_trace) faults.admission_timing = &timing;
-    const engaged = startedModel(run) != null;
-    startOldestModel(run, preparation);
-    const start = run.requestStart(preparation) orelse if (!engaged and startedModel(run) != null) openedStart(run, preparation) else null;
+    const engaged = startedModel(run, lane_zero) != null;
+    startOldestModel(run, lane_zero, preparation);
+    const start = run.requestStart(preparation) orelse if (!engaged and startedModel(run, lane_zero) != null) openedStart(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..width] };
     const admitted = run.shared.store.admitModelBatch(kind, faults, start, pending, &batch) catch |err| {
@@ -3445,7 +3498,7 @@ fn beginAdmittedAttempt(
     if (!started) {
         slot.model_preparing.queued = true;
         slot.model_preparing.session = admission.session;
-        startOldestModel(run, preparation);
+        startOldestModel(run, lane_zero, preparation);
         return .admitted;
     }
     initModelPreparation(run, slot, binding, preparation);
@@ -3482,20 +3535,56 @@ fn queuedModels(run: *Run) usize {
     return count;
 }
 
-fn modelEngineIdle(run: *Run) bool {
-    return startedModel(run) == null and run.slots.count(.model_authenticating) == 0;
+const lane_zero: u8 = 0;
+
+fn laneOf(run: *Run, binding: store_module.AttemptBinding) u8 {
+    return store_slice.home(&binding.session, run.lane_count);
 }
 
-fn startedModel(run: *Run) ?*ExecutionSlot {
+fn scratchOf(run: *Run, workspace: *Workspace, binding: store_module.AttemptBinding) ?*LaneScratch {
+    return laneScratch(workspace, laneOf(run, binding), run.shared.probes.fails(.lane_scratch_map));
+}
+
+fn modelEngineIdle(run: *Run, lane: u8) bool {
+    return startedModel(run, lane) == null and run.slots.count(.model_authenticating) == 0;
+}
+
+fn startedModel(run: *Run, lane: u8) ?*ExecutionSlot {
     var walk = run.slots.each(.model_preparing);
-    while (walk.next()) |slot| if (!slot.model_preparing.queued) return slot;
+    while (walk.next()) |slot| {
+        if (!slot.model_preparing.queued and laneOf(run, slot.model_preparing.binding) == lane) return slot;
+    }
     return null;
 }
 
-fn startOldestModel(run: *Run, preparation: *model_adapter.Preparation) void {
-    if (!modelEngineIdle(run)) return;
+fn oldestLaneModel(run: *Run, lane: u8) ?*ExecutionSlot {
     var walk = run.slots.each(.model_preparing);
-    const slot = walk.next() orelse return;
+    while (walk.next()) |slot| {
+        if (laneOf(run, slot.model_preparing.binding) == lane) return slot;
+    }
+    return null;
+}
+
+fn modelLaneBusy(run: *Run, lane: u8) bool {
+    if (startedModel(run, lane) != null) return true;
+    var walk = run.slots.each(.model_authenticating);
+    while (walk.next()) |slot| {
+        if (laneOf(run, slot.model_authenticating.owner.binding) == lane) return true;
+    }
+    return false;
+}
+
+fn releaseIdleLanes(run: *Run, workspace: *Workspace) void {
+    for (1..store_module.max_lanes) |lane| {
+        const index: u8 = @intCast(lane);
+        if (!workspace.extra.mapped(index) or modelLaneBusy(run, index)) continue;
+        workspace.extra.release(index);
+    }
+}
+
+fn startOldestModel(run: *Run, lane: u8, preparation: *model_adapter.Preparation) void {
+    if (!modelEngineIdle(run, lane)) return;
+    const slot = oldestLaneModel(run, lane) orelse return;
     std.debug.assert(slot.model_preparing.queued);
     slot.model_preparing.queued = false;
     const binding = slot.model_preparing.binding;
@@ -3524,6 +3613,7 @@ fn initModelPreparation(run: *Run, slot: *ExecutionSlot, binding: store_module.A
 fn advanceModelPreparation(
     run: *Run,
     reactor: ?*provider.Reactor,
+    lane: u8,
     preparation: *model_adapter.Preparation,
     listings: *listing_slot.ListingArray(ListingWork),
     byte_allowance: usize,
@@ -3533,9 +3623,9 @@ fn advanceModelPreparation(
         if (advanceCredentialWork(run, reactor.?, worker, &preparation.request, listings)) return true;
         if (run.slots.count(.model_authenticating) != 0) return false;
     }
-    const slot = startedModel(run) orelse {
-        if (run.slots.count(.model_preparing) == 0 or run.slots.count(.model_authenticating) != 0) return false;
-        startOldestModel(run, preparation);
+    const slot = startedModel(run, lane) orelse {
+        if (oldestLaneModel(run, lane) == null or run.slots.count(.model_authenticating) != 0) return false;
+        startOldestModel(run, lane, preparation);
         return true;
     };
     var owner = slot.model_preparing;
@@ -4241,7 +4331,11 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     run.shared.probes.holdAt(.{ .model_result = owner.binding });
     if (!run.custody.claimTerminalDelivery(owner.token)) return .{ .model = .served, .next = .cleanup };
     var settlement_trace = SettlementTrace.init(run.shared.probes, owner.binding);
-    workspace.settlement = .{
+    const scratch = scratchOf(run, workspace, owner.binding) orelse {
+        run.shared.lifecycle.fenceDispatch("model output lane scratch", error.LaneScratchUnavailable);
+        return .{ .model = .none, .next = .cleanup };
+    };
+    scratch.settlement = .{
         .source = validated.source,
         .source_length = validated.source_length,
         .metadata = metadata.file,
@@ -4254,7 +4348,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .model_evidence = accepted.model_evidence,
         .request_id = answered.request_id,
     };
-    const bash_attempt = settleValidatedOutput(run, workspace, owner.binding, run.shared.probes.storeFaults(.{ .model_output = settlement_trace.storeTrace() })) catch |err| {
+    const bash_attempt = settleValidatedOutput(run, workspace, &scratch.settlement, owner.binding, run.shared.probes.storeFaults(.{ .model_output = settlement_trace.storeTrace() })) catch |err| {
         const failure = execution.SettlementFailure.of(err);
         switch (failure) {
             .superseded => run.shared.probes.traceOperation("model_settlement_superseded", owner.binding),
@@ -4274,8 +4368,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
 
 const QueuedBash = struct { attempt: action_attempt.Attempt, lane: u8 };
 
-fn settleValidatedOutput(run: *Run, workspace: *Workspace, binding: store_module.AttemptBinding, faults: store_module.Faults) !?QueuedBash {
-    const output = &workspace.settlement;
+fn settleValidatedOutput(run: *Run, workspace: *Workspace, output: *store_module.ValidatedOutput, binding: store_module.AttemptBinding, faults: store_module.Faults) !?QueuedBash {
     const decision = run.settlementBashCapacity(output.call_count);
     const probes = run.shared.probes;
     switch (decision) {
@@ -4436,6 +4529,7 @@ fn releaseSlots(run: *Run, workspace: *Workspace, why: enum { shutdown, redo }) 
 }
 
 fn releaseSlot(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, why: Release) void {
+    defer releaseIdleLanes(run, workspace);
     const awaiting_sync = switch (slot.*) {
         .provider => |*active| active.awaiting_sync != null,
         else => false,
@@ -4443,7 +4537,7 @@ fn releaseSlot(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, why: Rele
     switch (slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync)) {
         .keep => {},
         .cancel_preparation => {
-            if (!slot.model_preparing.queued) workspace.model_preparation.cancel();
+            if (!slot.model_preparing.queued) scratchOf(run, workspace, slot.model_preparing.binding).?.model_preparation.cancel();
             finishCustodyNow(run, slot);
         },
         .flag_cancelled => switch (slot.*) {
@@ -4452,7 +4546,7 @@ fn releaseSlot(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, why: Rele
             else => unreachable,
         },
         .drop_auth_request => {
-            workspace.model_preparation.request.deinit(run.shared.io, run.scratch_budget.?);
+            scratchOf(run, workspace, slot.model_authenticating.owner.binding).?.model_preparation.request.deinit(run.shared.io, run.scratch_budget.?);
             finishCustodyNow(run, slot);
         },
         .finish => finishCustodyNow(run, slot),
@@ -6296,7 +6390,7 @@ test "compound admission preflight releases transient custody and cancels its re
         run.history_memos = .of(&memo_entries, "");
         defer run.history_memos.deinit(std.testing.io);
         defer if (run.slots.at(0).* == .model_preparing) {
-            workspace.model_preparation.cancel();
+            workspace.lane0.model_preparation.cancel();
             finishCustodyNow(&run, run.slots.at(0));
         };
         var measurement: lifecycle_measurement.Measurement = .{};
@@ -6348,7 +6442,7 @@ test "compound admission preflight releases transient custody and cancels its re
                 try std.testing.expectEqual(execution_turn.Admission.admitted, native.admitNewModel(false));
                 try std.testing.expect(native.pendingModelAdmission() == null);
                 try std.testing.expect(run.slots.at(0).* == .model_preparing);
-                try std.testing.expect(workspace.model_preparation.state.active);
+                try std.testing.expect(workspace.lane0.model_preparation.state.active);
                 try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
                 try checkSlotCustodyAgreement(run.slots.entries(), &execution_state.custody, null);
             },
@@ -6839,7 +6933,7 @@ test "while a call prepares, one admission queues every ready chat without a req
     var permit = store_module.DispatchPermit{ .binding = .{ .session = "abcdef".*, .turn_id = 17, .operation_id = 23, .attempt_ordinal = 2 } };
     const preparing_binding = try execution_state.custody.attach(preparing, &permit);
     run.slots.set(run.slots.at(preparing.index), .{ .model_preparing = .{ .token = preparing, .binding = preparing_binding } });
-    try std.testing.expect(!modelEngineIdle(&run));
+    try std.testing.expect(!modelEngineIdle(&run, 0));
     _ = try storage.dispatchWork(false, run.dispatchCapacity());
 
     var model_preparation: model_adapter.Preparation = undefined;
@@ -6848,7 +6942,7 @@ test "while a call prepares, one admission queues every ready chat without a req
     defer admission_preparation.deinit();
     try std.testing.expectEqual(execution_turn.Admission.admitted, admitNewAttempt(&run, .message, &model_preparation, &admission_preparation));
     try std.testing.expectEqual(@as(usize, 3), run.slots.count(.model_preparing));
-    try std.testing.expectEqual(run.slots.at(preparing.index), startedModel(&run).?);
+    try std.testing.expectEqual(run.slots.at(preparing.index), startedModel(&run, 0).?);
     var queued: [2]store_module.AttemptBinding = undefined;
     var walk = run.slots.each(.model_preparing);
     var found: usize = 0;
@@ -6860,17 +6954,18 @@ test "while a call prepares, one admission queues every ready chat without a req
     try std.testing.expect(queued[0].operation_id < queued[1].operation_id);
 
     finishCustodyNow(&run, run.slots.at(preparing.index));
-    try std.testing.expect(modelEngineIdle(&run));
+    try std.testing.expect(modelEngineIdle(&run, 0));
     try std.testing.expectEqual(execution_turn.Admission.no_work, admitNewAttempt(&run, .message, &model_preparation, &admission_preparation));
-    const started = startedModel(&run) orelse return error.TestExpectedStart;
+    const started = startedModel(&run, 0) orelse return error.TestExpectedStart;
     try std.testing.expectEqual(queued[0], started.model_preparing.binding);
     try std.testing.expect(model_preparation.state.active);
-    try checkSharedPreparation(run.slots.entries(), &model_preparation, null);
-    startOldestModel(&run, &model_preparation);
-    try std.testing.expectEqual(started, startedModel(&run).?);
+    try checkSharedPreparation(run.slots.entries(), &.{&model_preparation}, null);
+    startOldestModel(&run, 0, &model_preparation);
+    try std.testing.expectEqual(started, startedModel(&run, 0).?);
 
     var workspace_state: Workspace = undefined;
-    workspace_state.model_preparation = model_preparation;
+    workspace_state.extra = .{};
+    workspace_state.lane0.model_preparation = model_preparation;
     for ([_][]const u8{ "queued-stop-1", "queued-stop-0" }, [_]usize{ 1, 0 }) |key, index| {
         var stop: protocol.SessionStopCommand = .{};
         try stop.key.set(key);
@@ -6879,12 +6974,12 @@ test "while a call prepares, one admission queues every ready chat without a req
         reconcileControlsSince(&run, &workspace_state);
         if (index == 1) {
             try std.testing.expectEqual(@as(usize, 1), run.slots.count(.model_preparing));
-            try std.testing.expectEqual(started, startedModel(&run).?);
-            try std.testing.expect(workspace_state.model_preparation.state.active);
+            try std.testing.expectEqual(started, startedModel(&run, 0).?);
+            try std.testing.expect(workspace_state.lane0.model_preparation.state.active);
         }
     }
     try std.testing.expectEqual(@as(usize, 0), run.slots.count(.model_preparing));
-    try std.testing.expect(!workspace_state.model_preparation.state.active);
+    try std.testing.expect(!workspace_state.lane0.model_preparation.state.active);
 }
 
 test "closed Bash delivery retains its payload with detached custody" {
@@ -7143,7 +7238,7 @@ test "preparing slots belong to their live preparations" {
         .{ .model_preparing = .{ .token = token, .binding = binding_b } },
     });
     try checkSlotCustodyAgreement(&mismatched, &custody, null);
-    try std.testing.expectError(error.PreparationBindingMismatch, checkSharedPreparation(&mismatched, &preparation, null));
+    try std.testing.expectError(error.PreparationBindingMismatch, checkSharedPreparation(&mismatched, &.{&preparation}, null));
 
     var matched = testEntries(1, .{
         .{ .model_preparing = .{ .token = token, .binding = binding_a } },
@@ -7155,23 +7250,23 @@ test "preparing slots belong to their live preparations" {
     const attached_a = try custody.attach(retoken, &permit_a);
     matched[0].slot = .{ .model_preparing = .{ .token = retoken, .binding = attached_a } };
     try checkSlotCustodyAgreement(&matched, &custody, null);
-    try checkSharedPreparation(&matched, &preparation, null);
+    try checkSharedPreparation(&matched, &.{&preparation}, null);
 
     var empty = testEntries(1, .{.free});
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&empty, &preparation, null));
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&matched, null, null));
-    try checkSharedPreparation(&empty, null, null);
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&empty, &.{&preparation}, null));
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&matched, &.{}, null));
+    try checkSharedPreparation(&empty, &.{}, null);
     var model_lanes = testEntries(3, .{
         .{ .model_preparing = .{ .token = retoken, .binding = attached_a, .queued = true } },
         .{ .model_preparing = .{ .token = retoken, .binding = attached_a } },
         .{ .model_preparing = .{ .token = retoken, .binding = attached_a, .queued = true } },
     });
-    try checkSharedPreparation(&model_lanes, &preparation, null);
+    try checkSharedPreparation(&model_lanes, &.{&preparation}, null);
     model_lanes[0].slot.model_preparing.queued = false;
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &preparation, null));
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &.{&preparation}, null));
     for (&model_lanes) |*lane| lane.slot.model_preparing.queued = true;
-    try checkSharedPreparation(&model_lanes, null, null);
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &preparation, null));
+    try checkSharedPreparation(&model_lanes, &.{}, null);
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &.{&preparation}, null));
 
     var bash_preparation = bash.Preparation{
         .scratch = .{ .io = std.testing.io, .path = root, .budget = undefined },
@@ -7193,10 +7288,10 @@ test "preparing slots belong to their live preparations" {
             .action_id = 7,
         } }, .stage = .preparing } },
     });
-    try checkSharedPreparation(&bash_matched, null, &bash_preparation);
+    try checkSharedPreparation(&bash_matched, &.{}, &bash_preparation);
     bash_matched[0].slot.bash_preparing.attempt.binding.action_id = 8;
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&bash_matched, null, &bash_preparation));
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&bash_matched, null, null));
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&bash_matched, &.{}, &bash_preparation));
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&bash_matched, &.{}, null));
     var lanes = testEntries(3, .{
         .{ .bash_preparing = bash_matched[0].slot.bash_preparing },
         .{ .bash_preparing = bash_matched[0].slot.bash_preparing },
@@ -7205,17 +7300,85 @@ test "preparing slots belong to their live preparations" {
     for (&lanes) |*lane| lane.slot.bash_preparing.attempt.binding.action_id = 7;
     lanes[1].slot.bash_preparing.stage = .queued;
     lanes[2].slot.bash_preparing.stage = .parked;
-    try checkSharedPreparation(&lanes, null, &bash_preparation);
+    try checkSharedPreparation(&lanes, &.{}, &bash_preparation);
     lanes[1].slot.bash_preparing.stage = .preparing;
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&lanes, null, &bash_preparation));
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&lanes, &.{}, &bash_preparation));
     lanes[1].slot.bash_preparing.stage = .queued;
     lanes[0].slot.bash_preparing.stage = .parked;
-    try checkSharedPreparation(&lanes, null, null);
+    try checkSharedPreparation(&lanes, &.{}, null);
 
     try custody.detach(retoken);
     try custody.cleanupComplete(retoken);
     preparation.cancel();
     preparation_active = false;
+}
+
+test "lane scratch resolves lane 0 inline and maps each extra lane once" {
+    const mapped = try pages.Mapped(Workspace).map();
+    defer mapped.unmap();
+    const workspace = mapped.value;
+    defer workspace.extra.unmapAll();
+    try std.testing.expect(laneScratch(workspace, 0, true) == &workspace.lane0);
+    try std.testing.expect(laneScratch(workspace, 1, true) == null);
+    try std.testing.expect(!workspace.extra.mapped(1));
+    const lane_one = laneScratch(workspace, 1, false).?;
+    try std.testing.expect(workspace.extra.mapped(1));
+    try std.testing.expect(laneScratch(workspace, 1, true) == lane_one);
+    try std.testing.expect(laneScratch(workspace, 2, true) == null);
+    try std.testing.expect(laneScratch(workspace, 15, false) != null);
+    workspace.extra.release(1);
+    try std.testing.expect(!workspace.extra.mapped(1));
+}
+
+test "model preparation ownership is checked per Store lane" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const binding_zero: store_module.AttemptBinding = .{ .session = "000001".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 };
+    const binding_one: store_module.AttemptBinding = .{ .session = "aaaaaa".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 };
+
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained_zero: ?named_scratch.Owner = null;
+    var retained_one: ?named_scratch.Owner = null;
+    var preparation_zero: model_adapter.Preparation = undefined;
+    preparation_zero.page.open(binding_zero);
+    try preparation_zero.init(std.testing.io, root, .{ .used = &used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained_zero);
+    var zero_active = true;
+    defer if (zero_active) preparation_zero.cancel();
+    var preparation_one: model_adapter.Preparation = undefined;
+    preparation_one.page.open(binding_one);
+    try preparation_one.init(std.testing.io, root, .{ .used = &used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained_one);
+    var one_active = true;
+    defer if (one_active) preparation_one.cancel();
+
+    var records: [2]execution.CustodyRecord = @splat(.{});
+    var custody = execution.CustodyPool.initialize(&records);
+    const token_zero = custody.reserve().?;
+    const token_one = custody.reserve().?;
+    var permit_zero = store_module.DispatchPermit{ .binding = binding_zero };
+    var permit_one = store_module.DispatchPermit{ .binding = binding_one };
+    const attached_zero = try custody.attach(token_zero, &permit_zero);
+    const attached_one = try custody.attach(token_one, &permit_one);
+    var custody_slots = testEntries(2, .{
+        .{ .model_preparing = .{ .token = token_zero, .binding = attached_zero } },
+        .{ .model_preparing = .{ .token = token_one, .binding = attached_one } },
+    });
+    try checkSharedPreparation(&custody_slots, &.{ &preparation_zero, &preparation_one }, null);
+    try std.testing.expectError(error.PreparationBindingMismatch, checkSharedPreparation(&custody_slots, &.{ &preparation_one, &preparation_zero }, null));
+    custody_slots[1].slot = .{ .model_preparing = .{ .token = token_one, .binding = attached_zero } };
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&custody_slots, &.{ &preparation_zero, &preparation_one }, null));
+    custody_slots[1].slot = .{ .model_preparing = .{ .token = token_one, .binding = attached_one } };
+    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&custody_slots, &.{&preparation_zero}, null));
+
+    try custody.detach(token_zero);
+    try custody.detach(token_one);
+    try custody.cleanupComplete(token_zero);
+    try custody.cleanupComplete(token_one);
+    preparation_zero.cancel();
+    zero_active = false;
+    preparation_one.cancel();
+    one_active = false;
 }
 
 test "retained named scratch blocks its slot until the same owner reclaims" {
@@ -7284,7 +7447,7 @@ test "retained named scratch blocks its slot until the same owner reclaims" {
     try std.testing.expect(!advanceRetainedCleanup(&run, start, &retry_at));
     try execution_state.custody.checkDetached(token, null);
     try checkSlotCustodyAgreement(run.slots.entries(), &execution_state.custody, null);
-    try checkSharedPreparation(run.slots.entries(), null, null);
+    try checkSharedPreparation(run.slots.entries(), &.{}, null);
     try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
     try std.testing.expectEqual(@as(usize, 0), run.slots.entries().len - run.slots.occupied);
     try std.testing.expectEqual(@as(u64, 9), scratch_used.load(.acquire));
@@ -7414,6 +7577,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
         try std.testing.expect(advanceModelPreparation(
             &run,
             null,
+            0,
             &preparation,
             &listings,
             host.limits.request_preparation_byte_allowance,
@@ -7662,7 +7826,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
         var scratch_written = false;
         while (run.slots.at(0).* != .free) : (advances += 1) {
             try std.testing.expect(advances < if (ordered_limit) @as(usize, 65536) else 4096);
-            try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, &preparation, &listings, 64, 4));
+            try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, 0, &preparation, &listings, 64, 4));
             scratch_written = scratch_written or host.scratch_used.load(.acquire) != 0;
         }
         if (!damaged) try std.testing.expect(advances > 1 and scratch_written);
