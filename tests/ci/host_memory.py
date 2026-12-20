@@ -99,7 +99,7 @@ def steady(pid, metric):
     reads = []
 
     def read():
-        reads.append(host_process.smaps_rollup(pid, metric))
+        reads.append(loop_cost.smaps_rollup(pid, metric))
         return reads[-1] if reads[-STEADY_READS:] == [reads[-1]] * STEADY_READS else None
 
     return host_process.wait_for(read, f"Host {metric} to stop changing", timeout=10, interval=0.1)

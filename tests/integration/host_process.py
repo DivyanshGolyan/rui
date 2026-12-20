@@ -596,13 +596,6 @@ class WaitTimeout(AssertionError):
 WAIT_HOOKS = []
 
 
-def smaps_rollup(pid, metric):
-    for line in pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
-        if line.startswith(f"{metric}:"):
-            return int(line.split()[1])
-    raise ValueError(f"/proc/{pid}/smaps_rollup has no {metric}")
-
-
 def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, ready=bool, drain=True,
              clock=None):
     must_finish_in_budget = deadline is not None

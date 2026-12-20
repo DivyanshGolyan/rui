@@ -541,6 +541,13 @@ def sqlite_rows(path, sql):
         return "".join("\t".join("NULL" if value is None else str(value) for value in row) + "\n" for row in database.execute(sql))
 
 
+def smaps_rollup(pid, metric):
+    for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+        if line.startswith(f"{metric}:"):
+            return int(line.split()[1])
+    raise ValueError(f"/proc/{pid}/smaps_rollup has no {metric}")
+
+
 def memory_summary(samples: list) -> dict:
     if not samples:
         raise ValueError("no Host Private_Dirty sample: the Host exited before the first read")
@@ -564,9 +571,8 @@ class MemorySampler:
             self.read()
 
     def read(self):
-        import host_process
         try:
-            self.samples.append(host_process.smaps_rollup(self.pid, "Private_Dirty"))
+            self.samples.append(smaps_rollup(self.pid, "Private_Dirty"))
         except (OSError, ValueError):
             pass
 
