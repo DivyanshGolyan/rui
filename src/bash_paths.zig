@@ -16,7 +16,7 @@ pub const Places = struct {
     pub fn scan(places: *Places, command: []const u8, workspace: []const u8, home: ?[]const u8) void {
         places.count = 0;
         places.used = 0;
-        places.word = .{ .len = 0 };
+        places.word.reset();
         var quote: Quote = .none;
         var substitutions: Substitutions = .{};
         var index: usize = 0;
@@ -31,7 +31,7 @@ pub const Places = struct {
                     index += 1;
                 }
             } else if (substitutions.opener(command, index - 1)) |closer| {
-                places.word = .{ .len = 0 };
+                places.word.reset();
                 if (closer == ')') index += 1;
                 substitutions.open(quote, closer);
                 quote = .none;
@@ -62,7 +62,7 @@ pub const Places = struct {
 
     fn keepWord(places: *Places, workspace: []const u8, home: ?[]const u8) void {
         const word = &places.word;
-        defer word.* = .{ .len = 0 };
+        defer word.reset();
         if (word.overflowed or word.expanded) return;
         const text = afterLastEquals(word.bytes[0..word.len]);
         if (places.count == max_paths or !namesPlace(text)) return;
@@ -77,6 +77,43 @@ pub const Places = struct {
         places.used += @intCast(path.len);
         places.ends[places.count] = places.used;
         places.count += 1;
+    }
+};
+
+pub const Named = struct {
+    bytes: []u8 = &.{},
+
+    pub fn keep(allocator: std.mem.Allocator, places: *const Places) error{OutOfMemory}!Named {
+        if (places.count == 0) return .{};
+        const bytes = try allocator.alloc(u8, places.used + places.count);
+        var start: usize = 0;
+        var at: usize = 0;
+        for (places.ends[0..places.count]) |end| {
+            const path = places.bytes[start..end];
+            @memcpy(bytes[at..][0..path.len], path);
+            at += path.len;
+            bytes[at] = 0;
+            at += 1;
+            start = end;
+        }
+        return .{ .bytes = bytes };
+    }
+
+    pub fn list(named: *const Named, out: *[max_paths][]const u8) []const []const u8 {
+        var count: usize = 0;
+        var start: usize = 0;
+        for (named.bytes, 0..) |byte, at| {
+            if (byte != 0) continue;
+            out[count] = named.bytes[start..at];
+            count += 1;
+            start = at + 1;
+        }
+        return out[0..count];
+    }
+
+    pub fn release(named: *Named, allocator: std.mem.Allocator) void {
+        if (named.bytes.len != 0) allocator.free(named.bytes);
+        named.* = .{};
     }
 };
 
@@ -128,6 +165,12 @@ const Word = struct {
         }
         word.bytes[word.len] = byte;
         word.len += 1;
+    }
+
+    fn reset(word: *Word) void {
+        word.len = 0;
+        word.overflowed = false;
+        word.expanded = false;
     }
 };
 
@@ -290,4 +333,48 @@ test "bash path places drop what no longer fits in their buffer" {
     const places = scan(&command, "/w", null);
     try std.testing.expectEqual(@as(usize, 3), places.list(&out).len);
     try std.testing.expectEqual(@as(u8, 'c'), places.list(&out)[2][1]);
+}
+
+const thirty_two_places = blk: {
+    var command: []const u8 = "";
+    for (0..max_paths) |index| command = command ++ std.fmt.comptimePrint(" ./p{d}", .{index});
+    break :blk command;
+};
+
+const filling_capacity = blk: {
+    @setEvalBranchQuota(100_000);
+    var command: []const u8 = "";
+    for (0..max_paths) |index| {
+        var name: []const u8 = "./";
+        for (0..251) |_| name = name ++ "x";
+        command = command ++ " " ++ name ++ std.fmt.comptimePrint("{d:0>2}", .{index});
+    }
+    break :blk command;
+};
+
+const named_rows = [_][]const u8{
+    "",
+    "git status",
+    "cat src/x.zig",
+    thirty_two_places,
+    filling_capacity,
+};
+
+test "bash path named places round-trip the scan and release twice" {
+    for (named_rows) |command| {
+        const places = scan(command, "/w", "/h");
+        const allocator = if (places.count == 0) std.testing.failing_allocator else std.testing.allocator;
+        var named = try Named.keep(allocator, places);
+        defer named.release(std.testing.allocator);
+        var want: [max_paths][]const u8 = undefined;
+        var got: [max_paths][]const u8 = undefined;
+        const expected = places.list(&want);
+        const found = named.list(&got);
+        try std.testing.expectEqual(expected.len, found.len);
+        for (expected, found) |wanted, path| try std.testing.expectEqualStrings(wanted, path);
+        named.release(std.testing.allocator);
+        named.release(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), named.bytes.len);
+    }
+    try std.testing.expectEqual(Places.capacity, scan(filling_capacity, "/w", null).used);
 }
