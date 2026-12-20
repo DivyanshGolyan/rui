@@ -340,6 +340,7 @@ class Model(socketserver.ThreadingTCPServer):
         self.calls = 0
         self.request_bytes = []
         self.turn_done = {}
+        self.failure = None
 
     def get_request(self):
         sock, address = super().get_request()
@@ -369,21 +370,66 @@ class Model(socketserver.ThreadingTCPServer):
         if request.last_call and done is not None:
             done.set()
 
+    def expect(self, agent):
+        done = threading.Event()
+        with self.lock:
+            self.turn_done[agent] = done
+            if self.failure is not None:
+                done.set()
+        return done
+
+    def fail(self, reason):
+        with self.lock:
+            if self.failure is None:
+                self.failure = reason
+            for done in self.turn_done.values():
+                done.set()
+
 
 class Stream(socketserver.BaseRequestHandler):
     def handle(self):
         import h2.config
         import h2.connection
-        import h2.events
         import h2.settings
-        server, sock = self.server, self.request
-        conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
-        conn.initiate_connection()
-        conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: STREAMS_PER_CONNECTION,
-                              h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: RECEIVE_WINDOW})
-        conn.increment_flow_control_window(RECEIVE_WINDOW)
-        sock.sendall(conn.data_to_send())
-        bodies, pending = {}, {}
+        sock = self.request
+        self.conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
+        self.conn.initiate_connection()
+        self.conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: STREAMS_PER_CONNECTION,
+                                   h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: RECEIVE_WINDOW})
+        self.conn.increment_flow_control_window(RECEIVE_WINDOW)
+        sock.sendall(self.conn.data_to_send())
+        self.bodies, self.pending, self.began = {}, {}, {}
+        try:
+            cause = self.serve()
+        except Exception as error:
+            self.lost(repr(error))
+            raise
+        self.lost(cause)
+
+    def lost(self, cause):
+        if self.bodies or self.pending:
+            self.server.fail(f"port {self.server.server_address[1]}: connection ended with {len(self.pending)} replies "
+                             f"in flight and {len(self.bodies)} requests unfinished ({cause})")
+
+    def reset(self, event):
+        now = time.monotonic()
+        if event.stream_id in self.pending:
+            _, _, _, request, started, _ = self.pending.pop(event.stream_id)
+            who = f"agent {request.agent}"
+        elif event.stream_id in self.bodies:
+            body = bytes(self.bodies.pop(event.stream_id))
+            started = self.began.pop(event.stream_id)
+            who = f"agent {classify(body, self.server.profile.calls_per_turn).agent}"
+        else:
+            return
+        self.server.fail(f"{who} stream {event.stream_id} was reset by the Host after {now - started:.1f}s "
+                         f"with error code {event.error_code}")
+
+    def serve(self):
+        import fixture_socket
+        import h2.events
+        conn, sock, server = self.conn, self.request, self.server
+        bodies, pending, began = self.bodies, self.pending, self.began
         while True:
             now, wake = time.monotonic(), None
             finished = []
@@ -418,25 +464,26 @@ class Stream(socketserver.BaseRequestHandler):
                 for result in finished:
                     server.answered(*result, flushed)
             sock.settimeout(None if wake is None else max(0.001, wake - time.monotonic()))
-            try:
-                data = sock.recv(65536)
-            except TimeoutError:
+            read = fixture_socket.read_once(sock)
+            if read.kind in (fixture_socket.TIMEOUT, fixture_socket.RETRY):
                 continue
-            except OSError:
-                return
-            if not data:
-                return
-            for event in conn.receive_data(data):
+            if read.kind == fixture_socket.CLOSED:
+                return read.reason
+            for event in conn.receive_data(read.data):
                 if isinstance(event, h2.events.RequestReceived):
                     bodies[event.stream_id] = bytearray()
+                    began[event.stream_id] = time.monotonic()
                 elif isinstance(event, h2.events.DataReceived):
                     bodies.setdefault(event.stream_id, bytearray()).extend(event.data)
                     conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                 elif isinstance(event, h2.events.StreamEnded):
                     body = bytes(bodies.pop(event.stream_id))
+                    began.pop(event.stream_id, None)
                     response_id, pending[event.stream_id] = server.response(body, time.monotonic())
                     conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "text/event-stream"),
                                                         ("x-request-id", response_id), ("openai-model", "model-a-served")])
+                elif isinstance(event, h2.events.StreamReset):
+                    self.reset(event)
 
 
 def model_tls(root):
@@ -656,19 +703,18 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         cancelled = threading.Event()
 
         def agent(index):
-            done = threading.Event()
-            with model.lock:
-                model.turn_done[index] = done
             session = sessions[index] if window else configure(index)
             if window and cancelled.wait(max(0, started + window.offsets[index] - time.monotonic())):
                 return
             turn = 0
             while (time.monotonic() < window.end if window else turn < turns):
-                done.clear()
+                done = model.expect(index)
                 ask("message", key=f"m{index}-{turn}", session=session,
                     text={"state": "value", "value": user_text(index, turn)})
                 if not done.wait(600):
                     raise AssertionError(f"agent {index} turn {turn} was never answered")
+                if model.failure:
+                    raise AssertionError(model.failure)
                 turn += 1
 
         if mysql_metrics_dir is not None:
@@ -703,6 +749,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         if window:
             def outstanding():
                 with model.lock:
+                    if model.failure:
+                        raise AssertionError(model.failure)
                     return window.outstanding()
             drain_started = time.monotonic()
             host_process.wait_for(outstanding, "every tool follow-up and model reply to finish", timeout=DRAIN_S,
