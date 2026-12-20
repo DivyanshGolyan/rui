@@ -3669,18 +3669,38 @@ fn initModelPreparation(run: *Run, slot: *ExecutionSlot, binding: store_module.A
     run.shared.probes.traceOperation("preparation_started", binding);
 }
 
+const LaneRound = struct {
+    preparation: *model_adapter.Preparation,
+    slot: *ExecutionSlot,
+    owner: ModelPreparingSlot,
+    progress: model_adapter.PreparationProgress,
+};
+
+const LaneBegin = union(enum) { idle, done, advance: LaneRound };
+
 fn advanceModelLanes(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace, byte_allowance: usize, item_allowance: usize) bool {
     if (run.auth_worker) |worker| {
         if (advanceCredentialWork(run, reactor.?, worker, .{ .lanes = workspace }, &workspace.listings)) return true;
         if (run.slots.count(.model_authenticating) != 0) return false;
     }
+    var rounds: [store_module.max_lanes]LaneRound = undefined;
+    var round_count: usize = 0;
     var progress = false;
     for (0..run.lane_count) |index| {
         const lane: u8 = @intCast(index);
         if (startedModel(run, lane) == null and oldestLaneModel(run, lane) == null) continue;
         const scratch = laneScratch(workspace, lane, run.shared.probes.fails(.lane_scratch_map)) orelse continue;
-        progress = advanceModelPreparation(run, reactor, lane, &scratch.model_preparation, .{ .lanes = workspace }, &workspace.listings, byte_allowance, item_allowance) or progress;
+        switch (beginLaneAdvance(run, lane, &scratch.model_preparation, byte_allowance, item_allowance)) {
+            .idle => {},
+            .done => progress = true,
+            .advance => |round| {
+                rounds[round_count] = round;
+                round_count += 1;
+                progress = true;
+            },
+        }
     }
+    advanceRounds(run, reactor, .{ .lanes = workspace }, &workspace.listings, rounds[0..round_count], StorePages{ .store = run.shared.store, .probes = run.shared.probes });
     return progress;
 }
 
@@ -3694,30 +3714,81 @@ fn advanceModelPreparation(
     byte_allowance: usize,
     item_allowance: usize,
 ) bool {
+    var rounds: [1]LaneRound = undefined;
+    switch (beginLaneAdvance(run, lane, preparation, byte_allowance, item_allowance)) {
+        .idle => return false,
+        .done => return true,
+        .advance => |round| rounds[0] = round,
+    }
+    advanceRounds(run, reactor, requests, listings, &rounds, StorePages{ .store = run.shared.store, .probes = run.shared.probes });
+    return true;
+}
+
+fn beginLaneAdvance(run: *Run, lane: u8, preparation: *model_adapter.Preparation, byte_allowance: usize, item_allowance: usize) LaneBegin {
     const slot = startedModel(run, lane) orelse {
-        if (oldestLaneModel(run, lane) == null or run.slots.count(.model_authenticating) != 0) return false;
+        if (oldestLaneModel(run, lane) == null or run.slots.count(.model_authenticating) != 0) return .idle;
         startOldestModel(run, lane, preparation);
-        return true;
+        return .done;
     };
-    var owner = slot.model_preparing;
+    const owner = slot.model_preparing;
     if (execution.modelDecision(.{ .preparing = .{ .launch_allowed = run.shared.lifecycle.launchAllowed() } }) == .abandon) {
         preparation.cancel();
         finishCustodyNow(run, slot);
-        return true;
+        return .done;
     }
     run.shared.probes.traceOperation("preparation_advance_started", owner.binding);
-    var progress = preparation.advance(byte_allowance, item_allowance);
-    while (progress == .read) {
-        run.shared.probes.traceOperation("model_page_start", owner.binding);
-        run.shared.store.readRequestPage(&preparation.page) catch |err| {
-            progress = .{ .failed = err };
-            break;
-        };
-        run.shared.probes.traceOperation("model_page_end", owner.binding);
-        progress = preparation.proceed();
+    return .{ .advance = .{
+        .preparation = preparation,
+        .slot = slot,
+        .owner = owner,
+        .progress = preparation.advance(byte_allowance, item_allowance),
+    } };
+}
+
+fn advanceRounds(
+    run: *Run,
+    reactor: ?*provider.Reactor,
+    requests: Requests,
+    listings: *listing_slot.ListingArray(ListingWork),
+    rounds: []LaneRound,
+    page_source: anytype,
+) void {
+    while (pagesNeeded(rounds)) readLanePages(page_source, rounds);
+    for (rounds) |round| finishLaneAdvance(run, reactor, requests, listings, round);
+}
+
+fn pagesNeeded(rounds: []const LaneRound) bool {
+    for (rounds) |round| {
+        if (std.meta.activeTag(round.progress) == .read) return true;
     }
+    return false;
+}
+
+const StorePages = struct {
+    store: *store_module.Store,
+    probes: *server_host.Probes,
+
+    fn proceed(self: StorePages, binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) model_adapter.PreparationProgress {
+        self.probes.traceOperation("model_page_start", binding);
+        self.store.readRequestPage(&preparation.page) catch |err| return .{ .failed = err };
+        self.probes.traceOperation("model_page_end", binding);
+        return preparation.proceed();
+    }
+};
+
+fn readLanePages(page_source: anytype, rounds: []LaneRound) void {
+    for (rounds) |*round| {
+        if (std.meta.activeTag(round.progress) != .read) continue;
+        round.progress = page_source.proceed(round.owner.binding, round.preparation);
+    }
+}
+
+fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, requests: Requests, listings: *listing_slot.ListingArray(ListingWork), round: LaneRound) void {
+    const slot = round.slot;
+    var owner = round.owner;
+    const preparation = round.preparation;
     const stats = preparation.advanceStats();
-    switch (progress) {
+    switch (round.progress) {
         .read => unreachable,
         .pending => {
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
@@ -3747,7 +3818,6 @@ fn advanceModelPreparation(
             }
         },
     }
-    return true;
 }
 
 const AuthenticationClaim = struct { slot: *ExecutionSlot, active: *ModelAuthenticatingSlot };
@@ -5500,6 +5570,7 @@ test "each authentication claim signs with its own lane's request" {
     const second_claim: AuthenticationClaim = .{ .slot = second_slot, .active = &second_slot.model_authenticating };
     try std.testing.expect(requests.of(&run, first_claim) == &workspace.lane0.model_preparation.request);
     try std.testing.expect(requests.of(&run, second_claim) == &laneScratch(workspace, 1, false).?.model_preparation.request);
+    try std.testing.expect(requests.of(&run, second_claim) != &workspace.lane0.model_preparation.request);
 }
 
 test "authentication on a nonzero lane takes and abandons its own request while lane 0 is idle or busy" {
@@ -7687,6 +7758,148 @@ test "model preparation ownership is checked per Store lane" {
     zero_active = false;
     preparation_one.cancel();
     one_active = false;
+}
+
+test "model preparation rounds drive each lane's pages through the page source" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    const ScriptedPages = struct {
+        const Call = struct { lane: u8, step: u8 };
+
+        lanes: []const *model_adapter.Preparation,
+        bindings: []const store_module.AttemptBinding,
+        scripts: [2][]const model_adapter.PreparationProgress,
+        taken: [8]Call = undefined,
+        count: usize = 0,
+        steps: [2]u8 = @splat(0),
+        misrouted: bool = false,
+
+        fn proceed(self: *@This(), binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) model_adapter.PreparationProgress {
+            const lane: usize = for (self.lanes, 0..) |candidate, index| {
+                if (candidate == preparation) break index;
+            } else unreachable;
+            if (!std.meta.eql(binding, self.bindings[lane])) self.misrouted = true;
+            const step = self.steps[lane];
+            self.steps[lane] += 1;
+            self.taken[self.count] = .{ .lane = @intCast(lane), .step = step };
+            self.count += 1;
+            const script = self.scripts[lane];
+            if (step >= script.len) return .{ .failed = error.UnscriptedPageRead };
+            return script[step];
+        }
+    };
+    const Case = struct {
+        lanes: usize,
+        scripts: [2][]const model_adapter.PreparationProgress,
+        order: []const ScriptedPages.Call,
+        failed: ?usize,
+    };
+    const cases = [_]Case{
+        .{
+            .lanes = 2,
+            .scripts = .{ &.{.pending}, &.{ .read, .read, .pending } },
+            .order = &.{ .{ .lane = 0, .step = 0 }, .{ .lane = 1, .step = 0 }, .{ .lane = 1, .step = 1 }, .{ .lane = 1, .step = 2 } },
+            .failed = null,
+        },
+        .{
+            .lanes = 2,
+            .scripts = .{ &.{.pending}, &.{.{ .failed = error.ScriptedPageRead }} },
+            .order = &.{ .{ .lane = 0, .step = 0 }, .{ .lane = 1, .step = 0 } },
+            .failed = 1,
+        },
+        .{
+            .lanes = 1,
+            .scripts = .{ &.{ .read, .pending }, &.{} },
+            .order = &.{ .{ .lane = 0, .step = 0 }, .{ .lane = 0, .step = 1 } },
+            .failed = null,
+        },
+    };
+
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        var storage: store_module.Store = undefined;
+        try testing.testingSqliteStore(&storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        const first_session = try testing.configureTestSession(&storage, "lane-zero");
+        try testing.submitTestMessage(&storage, &tmp, "lane-zero-task", "lane-zero-task", first_session.slice(), "work");
+        const second_session = try testing.configureTestSession(&storage, "lane-one");
+        try testing.submitTestMessage(&storage, &tmp, "lane-one-task", "lane-one-task", second_session.slice(), "work");
+        var permits: [2]store_module.DispatchPermit = undefined;
+        permits[0] = (try storage.admitNextModelAttempt(.{})).?.permit;
+        permits[1] = (try storage.admitNextModelAttempt(.{})).?.permit;
+
+        var host = Fixture{
+            .io = io,
+            .allocator = std.testing.allocator,
+            .lease = undefined,
+            .store = &storage,
+        };
+        var host_parts: TestParts = undefined;
+        host_parts.attach(&host, undefined);
+        var records: [2]execution.CustodyRecord = @splat(.{});
+        var execution_state: execution_owner.Execution = undefined;
+        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
+        var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
+
+        var tokens: [2]execution.CustodyToken = undefined;
+        var attached: [2]store_module.AttemptBinding = undefined;
+        var preparations: [2]model_adapter.Preparation = undefined;
+        var retained: [2]?named_scratch.Owner = @splat(null);
+        var slot_entries: [2]SlotTable.Entry = undefined;
+        var initial: [2]ExecutionSlot = undefined;
+        for (0..case.lanes) |lane| {
+            tokens[lane] = execution_state.custody.reserve().?;
+            attached[lane] = try execution_state.custody.attach(tokens[lane], &permits[lane]);
+            preparations[lane].page.open(attached[lane]);
+            try preparations[lane].init(io, root, .{ .used = &host.scratch_used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained[lane]);
+            initial[lane] = .{ .model_preparing = .{ .token = tokens[lane], .binding = attached[lane] } };
+        }
+        defer for (preparations[0..case.lanes]) |*preparation| {
+            if (preparation.state.active) preparation.cancel();
+        };
+        run.slots = testSlots(slot_entries[0..case.lanes], initial[0..case.lanes]);
+
+        var pointers: [2]*model_adapter.Preparation = .{ &preparations[0], &preparations[1] };
+        var scripted = ScriptedPages{
+            .lanes = pointers[0..case.lanes],
+            .bindings = attached[0..case.lanes],
+            .scripts = case.scripts,
+        };
+        var rounds: [2]LaneRound = undefined;
+        for (0..case.lanes) |lane| {
+            rounds[lane] = .{
+                .preparation = &preparations[lane],
+                .slot = run.slots.at(lane),
+                .owner = run.slots.at(lane).*.model_preparing,
+                .progress = .read,
+            };
+        }
+        var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+        const requests: Requests = .{ .fixed = &preparations[0].request };
+        advanceRounds(&run, null, requests, &listings, rounds[0..case.lanes], &scripted);
+
+        try std.testing.expect(!scripted.misrouted);
+        try std.testing.expectEqualSlices(ScriptedPages.Call, case.order, scripted.taken[0..scripted.count]);
+        for (0..case.lanes) |lane| {
+            if (case.failed == lane) {
+                try std.testing.expect(std.meta.activeTag(run.slots.at(lane).*) == .free);
+                try std.testing.expect(!preparations[lane].state.active);
+            } else {
+                try std.testing.expect(std.meta.activeTag(run.slots.at(lane).*) == .model_preparing);
+                try std.testing.expect(preparations[lane].state.active);
+            }
+        }
+        for (0..case.lanes) |lane| {
+            if (std.meta.activeTag(run.slots.at(lane).*) == .model_preparing) {
+                try execution_state.custody.detach(tokens[lane]);
+                try execution_state.custody.cleanupComplete(tokens[lane]);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+    }
 }
 
 test "retained named scratch blocks its slot until the same owner reclaims" {
