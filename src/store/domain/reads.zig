@@ -1269,7 +1269,7 @@ pub fn searchActivity(a: *EdgeReadAccess, request: *const activity_read.Activity
                 },
                 .value => if (projection.content) |content| switch (content.value) {
                     .text => |reference| {
-                        try searchContent(a, scratch, .{ .store = a.lane.host, .content_id = content.id, .reference = reference }, &budget);
+                        try searchContent(a, scratch, .{ .lane = a.lane, .content_id = content.id, .reference = reference }, &budget);
                         collectHits(scratch, null);
                     },
                     .parts => |value| {
@@ -1325,7 +1325,7 @@ fn searchFields(a: anytype, scratch: *SearchScratch, fields: []const ContentRefe
             error.ContentIsParts => return error.CorruptStore,
             else => return err,
         };
-        try searchContent(a, scratch, .{ .store = a.lane.host, .content_id = id, .reference = reference }, budget);
+        try searchContent(a, scratch, .{ .lane = a.lane, .content_id = id, .reference = reference }, budget);
     }
 }
 
@@ -1343,7 +1343,7 @@ fn searchParts(a: anytype, scratch: *SearchScratch, query: []const u8, value: co
         if (part.kind != .text) continue;
         if (budget.* == 0 or scratch.hit_count == scratch.hits.len) return;
         scratch.matcher.init(query);
-        try searchContent(a, scratch, .{ .store = a.lane.host, .content_id = @intCast(part.content_id), .reference = part.reference }, budget);
+        try searchContent(a, scratch, .{ .lane = a.lane, .content_id = @intCast(part.content_id), .reference = part.reference }, budget);
         collectHits(scratch, part.ordinal);
     }
 }
@@ -2046,11 +2046,11 @@ pub noinline fn visitCorpus(a: *ReadAccess, session: []const u8, position: u64, 
             if (kind != if (scratch.item.value == .admission) @as(@TypeOf(kind), .user) else .assistant) return error.CorruptStore;
             const found = projection.content orelse return error.CorruptStore;
             switch (found.value) {
-                .text => |reference| try content_domain.ContentReader.visitCorpus(a, visitor, .text, null, .{ .store = a.lane.host, .content_id = found.id, .reference = reference }),
+                .text => |reference| try content_domain.ContentReader.visitCorpus(a, visitor, .text, null, .{ .lane = a.lane, .content_id = found.id, .reference = reference }),
                 .parts => |value| {
                     scratch.cursor.init(.{ .content_id = @intCast(found.id), .reference = .{ .parts = value.identity } });
                     while (try scratch.cursor.next(a)) |part| {
-                        if (part.kind == .text) try content_domain.ContentReader.visitCorpus(a, visitor, .text, part.ordinal, .{ .store = a.lane.host, .content_id = @intCast(part.content_id), .reference = part.reference });
+                        if (part.kind == .text) try content_domain.ContentReader.visitCorpus(a, visitor, .text, part.ordinal, .{ .lane = a.lane, .content_id = @intCast(part.content_id), .reference = part.reference });
                     }
                 },
             }
@@ -2065,7 +2065,7 @@ pub noinline fn visitCorpus(a: *ReadAccess, session: []const u8, position: u64, 
             if (call.fields[@backingInt(tool_proposal.Field.name)]) |name| {
                 const reference = fieldReference(name);
                 const id = try content_domain.contentIdOf(a, reference, false);
-                try content_domain.ContentReader.visitCorpus(a, visitor, .name, null, .{ .store = a.lane.host, .content_id = id, .reference = reference });
+                try content_domain.ContentReader.visitCorpus(a, visitor, .name, null, .{ .lane = a.lane, .content_id = id, .reference = reference });
             }
             if (call.description) |*description| try visitor.inlineText(.description, description.slice());
         },

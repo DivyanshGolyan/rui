@@ -994,7 +994,7 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expectEqualDeep(parts_value, replay.content);
             const id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM command WHERE command_key=?1", .{command.key.slice()});
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT form FROM content WHERE content_id=?1", .{id}));
-            try std.testing.expectError(error.ContentIsParts, storage.openContent(accepted.accepted.content.identity()));
+            try std.testing.expectError(error.ContentIsParts, storage.openContent(storage.bind(), accepted.accepted.content.identity()));
             const observed = try store_testing.observeCommandForTesting(&storage, command.key.slice());
             try std.testing.expectEqual(.accepted, observed.status);
             try std.testing.expectEqual(admission, observed.kind.message.?.queue.?.admission_id);

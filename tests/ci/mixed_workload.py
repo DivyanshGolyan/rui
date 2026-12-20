@@ -36,18 +36,9 @@ class Call(NamedTuple):
     tool: str | None
     delay: float
     output_bytes: int
-    response_id: str | None = None
 
     def paced(self, speed):
         return self._replace(first_s=self.first_s / speed, duration_s=self.duration_s / speed, delay=self.delay / speed)
-
-    def delivery(self, started, now, count):
-        first = started + self.first_s
-        if now >= started + self.duration_s:
-            return count, None
-        step = (self.duration_s - self.first_s) / (count - 1)
-        due = max(0, min(count - 1, math.floor((now - first) / step) + 1))
-        return due, first + due * step
 
     @property
     def arguments(self):
@@ -180,74 +171,6 @@ def write_plan(directory, header, rows):
     return digest.hexdigest()
 
 
-class Window:
-    def __init__(self, agents, *, profile='mixed'):
-        if profile == ISOLATED:
-            if agents != agents_for(profile):
-                raise ValueError('isolated trace requires one Session')
-            self.plans = [isolated()]
-        else:
-            self.plans = [schedule(agent, PACE[profile]) for agent in range(agents)]
-        self.offsets = [next(plan) for plan in self.plans]
-        self.expected = {}
-        self.responses = 0
-        self.pending = {}
-        self.followups = {}
-        self.flushed = {}
-        self.all_bash = set()
-        self.positions = [(0, 0)] * len(self.plans)
-        self.slots = {}
-        self.ledger = []
-
-    def start(self, now):
-        self.begin = now + WARMUP
-        self.end = self.begin + SECONDS
-
-    def request(self, agent, now, response_id):
-        if agent in self.pending:
-            self.followups[self.pending.pop(agent)] = response_id, now
-        cutoff = now >= self.end
-        call = Call(0, 0, CUTOFF_REPLY_BYTES, None, 0, 0) if cutoff else next(self.plans[agent])
-        if call.tool:
-            self.pending[agent] = response_id
-        self.expected[response_id] = 'tool_proposals\tsucceeded' if call.tool else 'answer\t-'
-        turn_no, number = self.positions[agent]
-        self.positions[agent] = (turn_no, number + 1) if call.tool else (turn_no + 1, 0)
-        self.slots[response_id] = {'agent': agent, 'turn': turn_no, 'call': number, 'response_id': response_id, 'cutoff': cutoff}
-        return call._replace(response_id=response_id)
-
-    def verify(self, rows):
-        outcomes = rows.splitlines()
-        if len(outcomes) != self.responses or dict(row.split('\t', 1) for row in outcomes) != self.expected:
-            raise ValueError('mixed responses disagree with saved model calls')
-
-    def sent(self, agent, call, started, now):
-        self.responses += 1
-        if call.tool == 'bash':
-            self.all_bash.add(call.response_id)
-        if self.begin <= now < self.end and call.tool:
-            self.flushed[call.response_id] = 'bash_wait' if call.delay else call.tool, now, call.delay
-        requested = self.slots.pop(call.response_id, None)
-        if requested is not None:
-            self.ledger.append(requested | {'kind': action_kind(call.tool), 'sleep_ns': round(call.delay * NS),
-                                            'received_ns': round(started * NS),
-                                            'due_ns': round((started + call.duration_s) * NS), 'sent_ns': round(now * NS)})
-
-    def outstanding(self):
-        missing = {}
-        if self.pending:
-            missing['follow_ups'] = sorted(self.pending.values(), key=lambda r: int(r[1:]))
-        if self.responses != len(self.expected):
-            missing['unreported_replies'] = len(self.expected) - self.responses
-        return missing
-
-    def result(self):
-        if missing := self.outstanding():
-            raise ValueError(f'unfinished mixed workload: {missing}')
-        begin = round(self.begin * NS)
-        return reduce({'begin_ns': begin, 'end_ns': begin + SECONDS * NS}, self.ledger)
-
-
 def reduce(run, calls):
     begin, end = run['begin_ns'], run['end_ns']
     rows = list(calls)
@@ -292,6 +215,31 @@ def reduce(run, calls):
 
 def outcomes(calls):
     return {row['response_id']: 'tool_proposals\tsucceeded' if row['kind'] is not None else 'answer\t-' for row in calls}
+
+
+class TraceView(NamedTuple):
+    begin: float
+    end: float
+    all_bash: set
+    flushed: dict
+    followups: dict
+
+
+def trace_view(run, calls):
+    begin, end = run['begin_ns'], run['end_ns']
+    rows = list(calls)
+    by_place = {(row['agent'], row['turn'], row['call']): row for row in rows}
+    view = TraceView(begin / NS, end / NS, set(), {}, {})
+    for row in rows:
+        response_id = row['response_id']
+        if row['kind'] == 'shell':
+            view.all_bash.add(response_id)
+        if row['kind'] is not None and begin <= row['sent_ns'] < end:
+            view.flushed[response_id] = report_kind(row), row['sent_ns'] / NS, row['sleep_ns'] / NS
+        follow = by_place.get((row['agent'], row['turn'], row['call'] + 1))
+        if row['kind'] is not None and follow is not None:
+            view.followups[response_id] = follow['response_id'], follow['received_ns'] / NS
+    return view
 
 
 def distribution(values):

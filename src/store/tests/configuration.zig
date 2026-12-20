@@ -1232,7 +1232,7 @@ test "configuration answers replay without reverting newer settings" {
             try std.testing.expect(observation.output_schema == null);
 
             var reader: ContentReader = undefined;
-            reader.open(try storage.openContent(observation.instructions));
+            reader.open(try storage.openContent(storage.bind(), observation.instructions));
             defer reader.close();
             var content_window: [1]u8 = undefined;
             try std.testing.expectEqual(@as(usize, 0), try reader.read(0, &content_window));

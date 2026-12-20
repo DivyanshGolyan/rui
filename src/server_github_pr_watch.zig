@@ -343,7 +343,7 @@ const Active = struct {
         const length = std.math.cast(usize, input.arguments.length) orelse return error.InvalidArguments;
         if (length > bytes.len) return error.InvalidArguments;
         var reader: store.ContentReader = undefined;
-        reader.open(try self.store.openContent(input.arguments));
+        reader.open(try self.store.openContent(self.store.bindToRef(input.session.slice()), input.arguments));
         defer reader.close();
         var offset: usize = 0;
         while (offset < length) {
@@ -721,7 +721,7 @@ fn readContent(arena: std.mem.Allocator, storage: *store.Store, content_id: u64)
     const reference = try store.testingContentReference(storage, content_id);
     const bytes = try arena.alloc(u8, @intCast(reference.length));
     var reader: store.ContentReader = undefined;
-    reader.open(try storage.openContent(reference));
+    reader.open(try storage.openContent(storage.bind(), reference));
     defer reader.close();
     try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
     return bytes;

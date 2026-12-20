@@ -1311,7 +1311,7 @@ test "a content lookup's failed step answers CorruptStore, as on main" {
             defer storage.close() catch unreachable;
             const attempt = try TestingAttempt.admit(&storage, &tmp);
             try store_testing.failReadsOf(&storage, "content");
-            try std.testing.expectError(error.CorruptStore, storage.openContent(attempt.content));
+            try std.testing.expectError(error.CorruptStore, storage.openContent(storage.bind(), attempt.content));
             try std.testing.expect(storage.isFenced());
         }
     }.run);

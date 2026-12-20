@@ -53,6 +53,14 @@ class PlanTest(unittest.TestCase):
                               change_kind=ChangeKind.NORMAL).outputs
                 self.assertEqual(result['policy_skips'], skips)
 
+    def test_loadgen_selection_reaches_the_policy_job_output(self):
+        for loadgen in (True, False):
+            with self.subTest(loadgen=loadgen):
+                original = dict(selection(), loadgen=loadgen)
+                result = plan(original, event_name='pull_request', draft=False, promotion=False,
+                              change_kind=ChangeKind.NORMAL).outputs
+                self.assertIs(result['loadgen'], loadgen)
+
     def test_manual_native_diagnostics_keep_exact_targets_and_disable_retries(self):
         targets = ['test', 'test-logic', 'upgrade-integration']
         for mac_required in (False, True):
@@ -154,6 +162,7 @@ class PlanTest(unittest.TestCase):
                     cache_execution=not documentation and promotion,
                     typecheck_macos=not documentation and promotion,
                     policy_skips=['test_unchanged'] if event == 'pull_request' else [],
+                    loadgen=False,
                     compile_only=False,
                     pr_mysql_migration=False,
                     pr_mysql_tests='',

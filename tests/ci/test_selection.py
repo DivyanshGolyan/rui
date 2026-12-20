@@ -2836,6 +2836,61 @@ class PolicySelfCheckTableTest(unittest.TestCase):
                 self.assertEqual(unnamed, [], f"{unit} names paths none of its declared inputs match")
 
 
+class HostMemoryGateInputsSelectionTest(unittest.TestCase):
+    def test_bench_and_its_imports_select_the_memory_gate(self):
+        for path in ("tests/ci/host_memory.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
+                     "tests/ci/bash_timing.py"):
+            with self.subTest(path=path):
+                self.assertTrue(select([path], "review", AVAILABLE)["linux_memory_checks"])
+
+    def test_unrelated_change_does_not_select_the_memory_gate(self):
+        for path in ("src/client.zig", "tests/ci/select_tests.py", "tests/integration/bash_integration.py"):
+            with self.subTest(path=path):
+                self.assertFalse(select([path], "review", AVAILABLE)["linux_memory_checks"])
+
+
+class LoadgenSelectionTest(unittest.TestCase):
+    def test_loadgen_source_selects_loadgen_and_the_memory_gate_not_the_full_check(self):
+        for path in ("tests/loadgen/run/serve.go", "tests/loadgen/run/serve_test.go"):
+            with self.subTest(path=path):
+                result = select([path], "review", AVAILABLE)
+                self.assertTrue(result["loadgen"])
+                self.assertTrue(result["linux_memory_checks"])
+                self.assertNotIn("check", result["targets"])
+                self.assertNotIn("check", result["native_targets"])
+                self.assertNotIn("Unclassified path: full PR set and the full check", result["reasons"])
+
+    def test_loadgen_tree_change_selects_the_loadgen_check(self):
+        for phase in ("development", "review"):
+            with self.subTest(phase=phase):
+                self.assertTrue(select(["tests/loadgen/core/machine.go"], phase, AVAILABLE)["loadgen"])
+
+    def test_unrelated_change_does_not_select_the_loadgen_check(self):
+        for path in ("src/client.zig", "tests/ci/test_selection.py", "tests/loadgen_notes.md"):
+            with self.subTest(path=path):
+                self.assertFalse(select([path], "review", AVAILABLE)["loadgen"])
+
+    def test_prepush_runs_loadgen_vet_and_tests_when_go_is_on_path(self):
+        import prepush
+        found = prepush.loadgen_check("/usr/local/go/bin/go")
+        self.assertIn("cd tests/loadgen && go vet ./... && go test ./...", found)
+
+    def test_prepush_reports_loadgen_skipped_without_go(self):
+        import prepush
+        self.assertIsInstance(prepush.loadgen_check(None), prepush.Skipped)
+
+    def test_prepush_wires_loadgen_check_to_the_go_on_path(self):
+        import prepush
+        found = [command for name, command in prepush.checks(["tests/loadgen/core/machine.go"], AVAILABLE, "HEAD")
+                 if name == "loadgen"]
+        self.assertEqual(found, [prepush.loadgen_check(shutil.which("go"))])
+
+    def test_prepush_has_no_loadgen_check_for_unrelated_change(self):
+        import prepush
+        names = [name for name, _ in prepush.checks(["src/client.zig"], AVAILABLE, "HEAD")]
+        self.assertNotIn("loadgen", names)
+
+
 MANIFEST = (ROOT / "build.zig.zon").read_text()
 PR_ROOTS = sorted(PR_UNIT_ROOTS)
 MANIFEST_PR_SET = sorted(PR_UNIT_ROOTS | {"deep-modules"})
@@ -2950,7 +3005,7 @@ class LinkedDependencySelectionTest(unittest.TestCase):
                 if select([path], "review", AVAILABLE, graph=graph)["fast_targets"]:
                     failures.append((path, "declared small class selects a PR target"))
                 continue
-            explicit = (ci_policy(path) or path.startswith("tests/qualification/")
+            explicit = (ci_policy(path) or path.startswith(("tests/qualification/", "tests/loadgen/"))
                         or path in DIAGNOSTIC_INTEGRATIONS or graph.targets(path)
                         or any(matches(path, patterns) for patterns in rules)
                         or matches(path, BOOTSTRAP_INPUTS) or path in BUILD_MODULE_PATHS

@@ -147,7 +147,7 @@ pub const StoredContent = struct {
 };
 
 pub const ContentLocation = struct {
-    store: *Store,
+    lane: *store_core.Lane,
     content_id: i64,
     reference: ContentReference,
 };
@@ -262,15 +262,15 @@ pub const ContentReader = struct {
     pub const content_window_bytes = 64 * 1024;
 
     window: ContentWindow,
-    store: *Store,
+    lane: *store_core.Lane,
     active: bool = true,
 
     pub fn open(self: *ContentReader, location: ContentLocation) void {
-        self.* = .{ .window = .of(location.content_id, location.reference, .range), .store = location.store };
+        self.* = .{ .window = .of(location.content_id, location.reference, .range), .lane = location.lane };
     }
 
     pub fn openStream(self: *ContentReader, location: ContentLocation) void {
-        self.* = .{ .window = .of(location.content_id, location.reference, .{ .stream = null }), .store = location.store };
+        self.* = .{ .window = .of(location.content_id, location.reference, .{ .stream = null }), .lane = location.lane };
     }
 
     pub fn absorbKnown(self: *ContentReader, bytes: []const u8) error{CorruptStore}!void {
@@ -281,14 +281,14 @@ pub const ContentReader = struct {
         std.debug.assert(self.active);
         const wanted = try self.window.fills(start, destination);
         self.window.prepareRead(start, wanted);
-        return readContent(self.store, &self.window, start, destination[0..wanted], null);
+        return readContent(self.lane, &self.window, start, destination[0..wanted], null);
     }
 
     pub fn readWithAccess(self: *ContentReader, a: anytype, start: u64, destination: []u8) !usize {
-        std.debug.assert(self.active and a.lane.host == self.store);
+        std.debug.assert(self.active and a.lane == self.lane);
         const wanted = try self.window.fills(start, destination);
         try self.window.readHeld(a, start, destination[0..wanted]);
-        if (@import("builtin").is_test) _ = self.store.testing_content_work.read.fetchAdd(wanted, .monotonic);
+        if (@import("builtin").is_test) _ = self.lane.host.testing_content_work.read.fetchAdd(wanted, .monotonic);
         return wanted;
     }
 
@@ -309,7 +309,7 @@ pub const ContentReader = struct {
         std.debug.assert(self.active);
         self.window.release();
         self.active = false;
-        if (@import("builtin").is_test) _ = self.store.testing_content_work.closes.fetchAdd(1, .monotonic);
+        if (@import("builtin").is_test) _ = self.lane.host.testing_content_work.closes.fetchAdd(1, .monotonic);
     }
 };
 
@@ -513,16 +513,15 @@ pub fn Interning(comptime capacity: usize) type {
     };
 }
 
-pub fn openContentIdentity(self: *Store, reference: ContentReference, private: bool) !ContentLocation {
-    return self.queue().run(openContentIdentityHeld, self.bind(), .{ reference, private });
+pub fn openContentIdentity(lane: *store_core.Lane, reference: ContentReference, private: bool) !ContentLocation {
+    return lane.host.queue().run(openContentIdentityHeld, lane, .{ reference, private });
 }
 
 fn openContentIdentityHeld(lane: *store_core.Lane, reference: ContentReference, private: bool) !ContentLocation {
-    const self = lane.host;
     const entry = try store_core.enter(lane, .none);
     defer entry.release();
     const id = try entry.finish(error{ContentIsParts}, readContentId(&entry, reference, private));
-    return .{ .store = self, .reference = reference, .content_id = id };
+    return .{ .lane = lane, .reference = reference, .content_id = id };
 }
 
 noinline fn readContentId(entry: *const store_core.Entry, reference: ContentReference, private: bool) !i64 {
@@ -564,9 +563,9 @@ pub const DigestWitness = struct {
     }
 };
 
-pub fn readContent(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
-    try self.queue().run(readOwnedContentHeld, self.bind(), .{ window, start, destination, witness });
-    if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(destination.len, .monotonic);
+pub fn readContent(lane: *store_core.Lane, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
+    try lane.host.queue().run(readOwnedContentHeld, lane, .{ window, start, destination, witness });
+    if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(destination.len, .monotonic);
     return destination.len;
 }
 

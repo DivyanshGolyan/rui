@@ -271,9 +271,9 @@ const CallField = union(enum) {
         };
     }
 
-    fn read(self: CallField, store: *storage.Store, arena: std.mem.Allocator, start: u64, max: usize) ![]const u8 {
+    fn read(self: CallField, store: *storage.Store, session: []const u8, arena: std.mem.Allocator, start: u64, max: usize) ![]const u8 {
         return switch (self) {
-            .saved => |saved| readLocation(arena, try store.openContent(.{ .length = saved.length, .digest = saved.digest }), start, max),
+            .saved => |saved| readLocation(arena, try store.openContent(store.bindToRef(session), .{ .length = saved.length, .digest = saved.digest }), start, max),
             .unavailable => |words| words[@intCast(start)..][0..@min(max, words.len - @as(usize, @intCast(start)))],
         };
     }
@@ -308,7 +308,7 @@ fn outline(store: *storage.Store, arena: std.mem.Allocator, session: []const u8,
 noinline fn readTool(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, item: *const protocol.ActivityItem) !transcript_outline.Tool {
     const tool = try store.activityTool(try contentRequest(arena, session, item));
     const reference = tool.name orelse return .{ .name = null, .presentation = tool.presentation };
-    const location = try store.openContent(.{ .length = reference.length, .digest = reference.digest });
+    const location = try store.openContent(store.bindToRef(session), .{ .length = reference.length, .digest = reference.digest });
     return .{ .name = .{ .read = try readLocation(arena, location, 0, protocol.max_tool_name_bytes), .length = reference.length }, .presentation = tool.presentation };
 }
 
@@ -328,22 +328,24 @@ fn joinedText(arena: std.mem.Allocator, window: *transcript_read.Window, pieces:
 
 const CallPieces = struct {
     store: *storage.Store,
+    session: []const u8,
     arena: std.mem.Allocator,
     fields: []const CallField,
 
     fn read(self: CallPieces, index: usize, start: u64, length: usize) ![]const u8 {
-        return self.fields[index].read(self.store, self.arena, start, length);
+        return self.fields[index].read(self.store, self.session, self.arena, start, length);
     }
 };
 
 const HostedPieces = struct {
     store: *storage.Store,
+    session: []const u8,
     arena: std.mem.Allocator,
     refs: []const HostedReference,
 
     fn read(self: HostedPieces, index: usize, start: u64, length: usize) ![]const u8 {
         const reference = self.refs[index];
-        return readLocation(self.arena, try self.store.openContent(.{ .length = reference.length, .digest = reference.digest }), start, length);
+        return readLocation(self.arena, try self.store.openContent(self.store.bindToRef(self.session), .{ .length = reference.length, .digest = reference.digest }), start, length);
     }
 };
 
@@ -356,7 +358,7 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
             const joined: transcript_read.Joined = .{ .lengths = &.{ fields[0].length(), fields[1].length() } };
             total = joined.total();
             var window = try joined.window(offset, window_bytes);
-            text = try joinedText(arena, &window, CallPieces{ .store = store, .arena = arena, .fields = &fields });
+            text = try joinedText(arena, &window, CallPieces{ .store = store, .session = session, .arena = arena, .fields = &fields });
         },
         .value => |value| {
             var shown = try Shown.open(store, arena, session, item, value);
@@ -370,7 +372,7 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
             const joined: transcript_read.Joined = .{ .lengths = lengths[0..refs.len] };
             total = joined.total();
             var window = try joined.window(offset, window_bytes);
-            text = try joinedText(arena, &window, HostedPieces{ .store = store, .arena = arena, .refs = refs });
+            text = try joinedText(arena, &window, HostedPieces{ .store = store, .session = session, .arena = arena, .refs = refs });
         },
         .report => |report| {
             var line: [outcome_code.max_report_bytes]u8 = undefined;
@@ -467,7 +469,7 @@ test "read_transcript core runner reads other Session outlines before full windo
         const reference = try testingContentReference(&database, result_id);
         const bytes = try arena.alloc(u8, @intCast(reference.length));
         var reader: ContentReader = undefined;
-        reader.open(try database.openContent(reference));
+        reader.open(try database.openContent(database.bindToRef(work.session.slice()), reference));
         defer reader.close();
         try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
         const succeeded = index < 4 or index == 5 or index >= 9;
@@ -619,7 +621,7 @@ test "EXR-66 read_transcript renders parts entries" {
         const reference = try storage.testingContentReference(&database, result_id);
         const bytes = try arena.alloc(u8, @intCast(reference.length));
         var reader: storage.ContentReader = undefined;
-        reader.open(try database.openContent(reference));
+        reader.open(try database.openContent(database.bindToRef(work.session.slice()), reference));
         defer reader.close();
         try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
         if (case.whole) try std.testing.expectEqualStrings(case.expected, bytes) else if (std.mem.indexOf(u8, bytes, case.expected) == null) {
@@ -717,7 +719,7 @@ test "read_transcript opens public calls and no-content rows and identifies nonz
         const result_id = try storage.testing.sqlite_only.queryU64(&database, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{input.binding.action_id});
         const reference = try testingContentReference(&database, result_id);
         var reader: ContentReader = undefined;
-        reader.open(try database.openContent(reference));
+        reader.open(try database.openContent(database.bindToRef(input.session.slice()), reference));
         defer reader.close();
         const bytes = try arena.alloc(u8, @intCast(reference.length));
         try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
@@ -814,7 +816,7 @@ test "searchActivity finds start_agent call names and stored JSON arguments not 
     const reference = try testingContentReference(&database, id);
     const bytes = try arena.alloc(u8, @intCast(reference.length));
     var reader: ContentReader = undefined;
-    reader.open(try database.openContent(reference));
+    reader.open(try database.openContent(database.bindToRef(read.session.slice()), reference));
     defer reader.close();
     try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
     try std.testing.expect(std.mem.indexOf(u8, bytes, "call start_agent") != null);

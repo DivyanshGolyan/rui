@@ -919,6 +919,7 @@ DIAGNOSTIC_INTEGRATIONS = (
 
 
 QUALIFICATION_ROOT = "tests/qualification/"
+LOADGEN_ROOT = "tests/loadgen/"
 
 
 def select(paths, phase, available, graph=None, contents=None, fixture_literals=None, reach=None):
@@ -963,6 +964,12 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             shortcut = True
         if path in DIAGNOSTIC_INTEGRATIONS:
             reasons.add("Diagnostic integration script no fixture owns: run by hand, no CI target")
+            shortcut = True
+        if matches(path, EXTRA_OWN_FILES["host-memory"]):
+            linux_memory_checks = True
+            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, loop_cost.py and its plan writer, tests/loadgen)")
+        if path.startswith(LOADGEN_ROOT):
+            reasons.add("Load generator: the loadgen policy check runs its Go tests; the memory gate runs its bench")
             shortcut = True
         matched = shortcut
         for patterns, checks, native_checks, reason in RULES:
@@ -1128,6 +1135,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             "linux_memory_checks": linux_memory_checks, "manual_checks": sorted(manual_checks),
             "policy_skips": [unit for unit, inputs in POLICY_SELF_CHECKS
                              if not any(matches(path, inputs) for path in paths)],
+            "loadgen": any(path.startswith(LOADGEN_ROOT) for path in changed),
             "reasons": sorted(reasons)}
 
 
@@ -1195,7 +1203,8 @@ DIRECT, GRAPH, BROAD = 0, 1, 2
 EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    "deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
-                   "host-memory": ("tests/ci/host_memory.py",),
+                   "host-memory": ("tests/ci/host_memory.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
+                                   "tests/ci/bash_timing.py", "tests/ci/mysql_cost.py", LOADGEN_ROOT + "*"),
                    "host-process-test": (I + "host_process.py",)}
 # Zig 0.17.1: the compiler crashes (SEGV) on some collect builds.
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store")

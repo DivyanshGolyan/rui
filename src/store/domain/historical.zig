@@ -1240,7 +1240,7 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, page.session_head.?, seal });
             break :answer .record_seal;
         },
-        .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
+        .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self.bindTo(&page.binding.session), &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
         .corrupt => return error.SessionDamaged,
     };
 }

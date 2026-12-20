@@ -160,6 +160,12 @@ EOF
     fi
 }
 
+# Zig 0.17: the first zig fetch or zig build compiles the build runner from source,
+# even for a missing build file; later zig commands wait on its cache lock.
+prewarm_zig_build_runner() {
+    exec zig build --build-file "$(mktemp -u)/build.zig" --help >/dev/null 2>&1
+}
+
 mkdir -p "$local_bin" "$local_opt"
 
 step 'Installing system packages'
@@ -171,9 +177,7 @@ persist_path
 export PATH="$local_bin:$PATH"
 export ZIG_GLOBAL_CACHE_DIR="$HOME/.cache/zig"
 mkdir -p "$ZIG_GLOBAL_CACHE_DIR/tmp"
-# Zig 0.17: the first zig fetch or zig build compiles the build runner from source,
-# even for a missing build file; later zig commands wait on its cache lock.
-zig build --build-file "$(mktemp -u)/build.zig" --help >/dev/null 2>&1 &
+prewarm_zig_build_runner &
 runner_pid=$!
 trap 'kill "$runner_pid" 2>/dev/null || true' EXIT
 

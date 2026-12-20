@@ -2,7 +2,7 @@ import json
 import unittest
 
 from bash_timing import checked, summarize
-from mixed_workload import Call, Window
+from mixed_workload import TraceView
 
 
 def event(op, phase, ms, **fields):
@@ -18,14 +18,13 @@ def phases(op, start):
 
 class BashTiming(unittest.TestCase):
     def setUp(self):
-        self.window = Window(0)
-        self.window.begin, self.window.end = 1, 2
+        self.window = TraceView(1, 2, set(), {}, {})
         self.ids = {}
 
     def flush(self, rid, kind, at):
-        tool = 'bash' if kind == 'bash_wait' else kind
-        call = Call(0, 0, 0, tool, 25 if kind == 'bash_wait' else 0, 0, rid)
-        self.window.sent(0, call, at, at)
+        if kind in ('bash', 'bash_wait'):
+            self.window.all_bash.add(rid)
+        self.window.flushed[rid] = kind, at, 25 if kind == 'bash_wait' else 0
 
     def call(self, op, start, kind='bash', duration=45):
         rid = f'private-{op}'

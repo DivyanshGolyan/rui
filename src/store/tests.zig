@@ -559,7 +559,7 @@ pub fn settleTwoActionsForTesting(
 
 pub fn expectContent(storage: *Store, reference: ContentReference, expected: []const u8) !void {
     var reader: ContentReader = undefined;
-    reader.open(try storage.openContent(reference));
+    reader.open(try storage.openContent(storage.bind(), reference));
     defer reader.close();
     var actual: [128]u8 = undefined;
     var offset: usize = 0;
