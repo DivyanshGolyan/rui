@@ -361,6 +361,28 @@ pub noinline fn lookup(a: anytype, value: *Import) void {
     a.read(lookup_content, .{ .digest = value.digest, .length = value.length, .private = value.private, .slot = a.contentSlot() }, &value.found);
 }
 
+const lookup_retained = rsql.Read(.{
+    .sql = "SELECT content_id FROM content WHERE content_id=?1 AND digest=?2 AND byte_length=?3 AND private=?4",
+    .Args = struct { content_id: u64, digest: [32]u8, length: u64, private: bool },
+    .Row = lookup_content.Row,
+    .cardinality = .optional,
+});
+
+pub noinline fn lookupRetained(a: anytype, value: *Import, content_id: u64) void {
+    a.read(lookup_retained, .{ .content_id = content_id, .digest = value.digest, .length = value.length, .private = value.private }, &value.found);
+}
+
+const lookup_any = rsql.Read(.{
+    .sql = "SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3 ORDER BY slot LIMIT 1",
+    .Args = struct { digest: [32]u8, length: u64, private: bool },
+    .Row = lookup_content.Row,
+    .cardinality = .optional,
+});
+
+pub noinline fn lookupAnyLane(a: anytype, value: *Import) void {
+    a.read(lookup_any, .{ .digest = value.digest, .length = value.length, .private = value.private }, &value.found);
+}
+
 const lookup_pair = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT (SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3 AND slot=?7) AS first," ++

@@ -1681,37 +1681,79 @@ test "a member admitted earlier and opened just before an admission reads its se
     }.run);
 }
 
-test "a cold model survey hands a Session homed on another lane back as a target instead of writing it" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            const session = try store_testing.configureTestSessionHomedOn(&storage, 1, 2, "route");
-            try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
-            const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
-            defer mapped.unmap();
-            mapped.value.init();
-            defer mapped.value.deinit();
-            var out: [1]model_admission_domain.AttemptAdmission = undefined;
-            const lane = storage.testingLane();
-            lane.ready.distrust();
-            lane.count = 2;
-            defer lane.count = 1;
-            const next = switch (try storage.admitModelPassForTesting(.message, mapped.value, &out, .{ .select = .{} })) {
-                .next => |work| work,
-                .done => return error.TestUnexpectedResult,
-            };
-            try std.testing.expect(next == .select);
-            try std.testing.expectEqualStrings(session.slice(), &next.select.target.?);
-            try std.testing.expect(!storage.isFenced());
-            lane.count = 1;
-            try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
+fn admitHomedChats(storage: *Store, tmp: *std.testing.TmpDir, prefix: []const u8, cold: bool, chats: *[2]change_ring.Id) ![2]model_admission_domain.AttemptAdmission {
+    for (0..2) |home| {
+        var name_buffer: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buffer, "{s}-{d}", .{ prefix, home });
+        const session = try store_testing.configureTestSessionHomedOn(storage, @intCast(home), @intCast(storage.lanes().len), name);
+        chats[home] = session.slice()[0..change_ring.id_bytes].*;
+        try submitTestMessage(storage, tmp, name, name, session.slice(), "m");
+    }
+    const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
+    defer mapped.unmap();
+    mapped.value.init();
+    defer mapped.value.deinit();
+    var out: [2]model_admission_domain.AttemptAdmission = undefined;
+    var admitted: usize = 0;
+    for (storage.lanes()) |_| {
+        if (admitted == out.len) break;
+        if (cold) {
+            for (storage.lanes()) |*lane| lane.ready.distrust();
         }
-    }.run);
+        admitted += try storage.admitModels(.message, .{}, null, mapped.value, out[admitted..]);
+    }
+    try std.testing.expectEqual(@as(usize, out.len), admitted);
+    return out;
+}
+
+fn modelRoutes(case: *store_testing.Case) !void {
+    if (case.rerun) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    if (storage.lanes().len > 1) {
+        for ([_]bool{ true, false }) |cold| {
+            var prefix_buffer: [32]u8 = undefined;
+            const prefix = try std.fmt.bufPrint(&prefix_buffer, "l1-model-{d}", .{@intFromBool(cold)});
+            var chats: [2]change_ring.Id = undefined;
+            const pair = try admitHomedChats(&storage, &tmp, prefix, cold, &chats);
+            try std.testing.expect(!std.mem.eql(u8, &pair[0].session, &pair[1].session));
+            try std.testing.expect(pair[0].permit.binding.operation_id != pair[1].permit.binding.operation_id);
+            for (pair) |admission| try std.testing.expect(std.mem.eql(u8, &admission.session, &chats[0]) or std.mem.eql(u8, &admission.session, &chats[1]));
+            try std.testing.expect(!storage.isFenced());
+        }
+        return;
+    }
+    const session = try store_testing.configureTestSessionHomedOn(&storage, 1, 2, "route");
+    try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "one");
+    const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
+    defer mapped.unmap();
+    mapped.value.init();
+    defer mapped.value.deinit();
+    var out: [1]model_admission_domain.AttemptAdmission = undefined;
+    const lane = storage.testingLane();
+    lane.ready.distrust();
+    lane.count = 2;
+    defer lane.count = 1;
+    const next = switch (try storage.admitModelPassForTesting(.message, mapped.value, &out, .{ .select = .{} })) {
+        .next => |work| work,
+        .done => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(next == .select);
+    try std.testing.expectEqualStrings(session.slice(), &next.select.target.?);
+    try std.testing.expect(!storage.isFenced());
+    lane.count = 1;
+    try std.testing.expectEqual(1, try storage.admitModels(.message, .{}, null, mapped.value, &out));
+}
+
+test "a cold model survey hands a Session homed on another lane back as a target instead of writing it" {
+    try store_testing.forEachEngine(modelRoutes);
+}
+
+test "L1 T01 model routes admit each chat's call on its home lane, cold and warm" {
+    try store_testing.forEachEngine(modelRoutes);
 }
 
 test "a request start reads the first history round from where its caller remembers the Session resuming, with the admission or after it, and a stale memory costs only that round" {
@@ -3673,55 +3715,90 @@ test "retry admission takes the same due calls from the ready set and from the s
     }.run);
 }
 
-test "a cold retry survey writes this lane's due calls and hands the others to their home lane" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            if (case.rerun) return;
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            var message: [32]u8 = undefined;
-            var ids: [2]change_ring.Id = undefined;
-            var operations: [2]u64 = undefined;
-            for (0..2) |side| {
-                const candidate = try store_testing.configureTestSessionHomedOn(&storage, @intCast(side), 2, if (side == 0) "route-a" else "route-b");
-                ids[side] = candidate.slice()[0..change_ring.id_bytes].*;
-                const text = try std.fmt.bufPrint(&message, "route-retry-{d}", .{side});
-                try submitTestMessage(&storage, &tmp, text, text, candidate.slice(), "r");
-                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                operations[side] = binding.operation_id;
-                try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "route-retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
-            }
-            try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
-            const lane = storage.testingLane();
-            lane.ready.distrust();
-            lane.count = 2;
-            defer lane.count = 1;
-            var out: [2]model_admission_domain.AttemptAdmission = undefined;
-            var routed: [2]ready_set.DueRetry = undefined;
-            const pass = try storage.admitRetryPassForTesting(ActiveOperationFilter.empty(), &out, &routed);
-            try std.testing.expectEqual(@as(usize, 1), pass.admitted);
-            try std.testing.expectEqual(operations[0], out[0].permit.binding.operation_id);
-            try std.testing.expectEqual(@as(usize, 1), pass.routed);
-            try std.testing.expectEqualSlices(u8, &ids[1], &routed[0].session);
-            try std.testing.expect(!storage.isFenced());
-            const Held = struct {
-                id: u64,
-                fn contains(context: *const anyopaque, id: u64) bool {
-                    const self: *const @This() = @ptrCast(@alignCast(context));
-                    return self.id == id;
-                }
-            };
-            var held: Held = .{ .id = operations[0] };
-            const running: ActiveOperationFilter = .{ .context = &held, .containsFn = Held.contains, .maximum_exclusions = 1 };
-            lane.count = 1;
-            lane.ready.distrust();
-            try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(running, .{}, null, &out));
-            try std.testing.expectEqual(operations[1], out[0].permit.binding.operation_id);
+fn retryRoutes(case: *store_testing.Case) !void {
+    if (case.rerun) return;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    if (storage.lanes().len > 1) {
+        var homed_chats: [2]change_ring.Id = undefined;
+        const homed_admitted = try admitHomedChats(&storage, &tmp, "l1-retry", false, &homed_chats);
+        for (homed_admitted) |admission| {
+            try storage.settleModelAttemptFailure(admission.permit.binding, .{ .uncorrelated = "l1-retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
         }
-    }.run);
+        const homed_ops = [_]u64{ homed_admitted[0].permit.binding.operation_id, homed_admitted[1].permit.binding.operation_id };
+        try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+        for (storage.lanes()) |*lane| lane.ready.distrust();
+        var retry_out: [2]model_admission_domain.AttemptAdmission = undefined;
+        const Running = struct {
+            ids: []const u64,
+            fn contains(context: *const anyopaque, id: u64) bool {
+                const self: *const @This() = @ptrCast(@alignCast(context));
+                return std.mem.indexOfScalar(u64, self.ids, id) != null;
+            }
+        };
+        const both: Running = .{ .ids = &homed_ops };
+        try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(.{ .context = &both, .containsFn = Running.contains, .maximum_exclusions = homed_ops.len }, .{}, null, &retry_out));
+        for (storage.lanes()) |*lane| lane.ready.distrust();
+        const first_only: Running = .{ .ids = homed_ops[0..1] };
+        try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(.{ .context = &first_only, .containsFn = Running.contains, .maximum_exclusions = 1 }, .{}, null, &retry_out));
+        try std.testing.expectEqual(homed_ops[1], retry_out[0].permit.binding.operation_id);
+        for (storage.lanes()) |*lane| lane.ready.distrust();
+        const second_running: Running = .{ .ids = homed_ops[1..2] };
+        try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(.{ .context = &second_running, .containsFn = Running.contains, .maximum_exclusions = 1 }, .{}, null, &retry_out));
+        try std.testing.expectEqual(homed_ops[0], retry_out[0].permit.binding.operation_id);
+        for (storage.lanes()) |*lane| lane.ready.distrust();
+        try std.testing.expectEqual(@as(usize, 0), try storage.admitRetries(.{ .context = &both, .containsFn = Running.contains, .maximum_exclusions = homed_ops.len }, .{}, null, &retry_out));
+        return;
+    }
+    var message: [32]u8 = undefined;
+    var ids: [2]change_ring.Id = undefined;
+    var operations: [2]u64 = undefined;
+    for (0..2) |side| {
+        const candidate = try store_testing.configureTestSessionHomedOn(&storage, @intCast(side), 2, if (side == 0) "route-a" else "route-b");
+        ids[side] = candidate.slice()[0..change_ring.id_bytes].*;
+        const text = try std.fmt.bufPrint(&message, "route-retry-{d}", .{side});
+        try submitTestMessage(&storage, &tmp, text, text, candidate.slice(), "r");
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        operations[side] = binding.operation_id;
+        try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "route-retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+    }
+    try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+    const lane = storage.testingLane();
+    lane.ready.distrust();
+    lane.count = 2;
+    defer lane.count = 1;
+    var out: [2]model_admission_domain.AttemptAdmission = undefined;
+    var routed: [2]ready_set.DueRetry = undefined;
+    const pass = try storage.admitRetryPassForTesting(ActiveOperationFilter.empty(), &out, &routed);
+    try std.testing.expectEqual(@as(usize, 1), pass.admitted);
+    try std.testing.expectEqual(operations[0], out[0].permit.binding.operation_id);
+    try std.testing.expectEqual(@as(usize, 1), pass.routed);
+    try std.testing.expectEqualSlices(u8, &ids[1], &routed[0].session);
+    try std.testing.expect(!storage.isFenced());
+    const Held = struct {
+        id: u64,
+        fn contains(context: *const anyopaque, id: u64) bool {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            return self.id == id;
+        }
+    };
+    var held: Held = .{ .id = operations[0] };
+    const running: ActiveOperationFilter = .{ .context = &held, .containsFn = Held.contains, .maximum_exclusions = 1 };
+    lane.count = 1;
+    lane.ready.distrust();
+    try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(running, .{}, null, &out));
+    try std.testing.expectEqual(operations[1], out[0].permit.binding.operation_id);
+}
+
+test "a cold retry survey writes this lane's due calls and hands the others to their home lane" {
+    try store_testing.forEachEngine(retryRoutes);
+}
+
+test "L1 T01 retry routes take each home's due call once" {
+    try store_testing.forEachEngine(retryRoutes);
 }
 
 test "model admission returns exactly the healthy sibling saved by the final run in either order" {
