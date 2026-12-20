@@ -3656,6 +3656,7 @@ fn advanceModelPreparation(
     reactor: ?*provider.Reactor,
     lane: u8,
     preparation: *model_adapter.Preparation,
+    requests: Requests,
     listings: *listing_slot.ListingArray(ListingWork),
     byte_allowance: usize,
     item_allowance: usize,
@@ -3666,7 +3667,7 @@ fn advanceModelPreparation(
         .done => return true,
         .advance => |round| rounds[0] = round,
     }
-    advanceRounds(run, reactor, .{ .fixed = &preparation.request }, listings, &rounds);
+    advanceRounds(run, reactor, requests, listings, &rounds);
     return true;
 }
 
@@ -5423,6 +5424,34 @@ test "credential work frees a cancelled claim once the worker is idle and routes
     try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
 }
 
+fn sessionsOnBothLanes() [2]change_ring.Id {
+    var sessions: [2]?change_ring.Id = .{ null, null };
+    var counter: u16 = 0;
+    while (sessions[0] == null or sessions[1] == null) : (counter += 1) {
+        const candidate: change_ring.Id = .{ 'a', 'b', 'c', 'd', @truncate(counter >> 8), @truncate(counter) };
+        const lane = store_slice.home(&candidate, 2);
+        sessions[lane] = sessions[lane] orelse candidate;
+    }
+    return .{ sessions[0].?, sessions[1].? };
+}
+
+fn requestWithCharge(io: std.Io, tmp: *std.testing.TmpDir, charged: u64) !provider.PreparedRequest {
+    const output = try tmp.dir.createFile(io, "request", .{});
+    try output.writeStreamingAll(io, "body");
+    output.close(io);
+    const input = try tmp.dir.openFile(io, "request", .{});
+    try tmp.dir.deleteFile(io, "request");
+    return .{
+        .file = input,
+        .length = 4,
+        .charged = charged,
+        .structured_output = false,
+        .provider = provider_route.nameOf(.codex),
+        .codec = .@"openai-responses/1",
+        .headers = .{ .count = 0 },
+    };
+}
+
 test "each authentication claim signs with its own lane's request" {
     const io = std.Io.Threaded.global_single_threaded.io();
     const mapped = try pages.Mapped(Workspace).map();
@@ -5443,16 +5472,10 @@ test "each authentication claim signs with its own lane's request" {
     var worker = AuthWorker{ .io = io };
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody, .auth_worker = &worker, .lane_count = 2 };
 
-    var lane_sessions: [2]?change_ring.Id = .{ null, null };
-    var counter: u16 = 0;
-    while (lane_sessions[0] == null or lane_sessions[1] == null) : (counter += 1) {
-        const candidate: change_ring.Id = .{ 'a', 'b', 'c', 'd', @truncate(counter >> 8), @truncate(counter) };
-        const lane = store_slice.home(&candidate, 2);
-        lane_sessions[lane] = lane_sessions[lane] orelse candidate;
-    }
+    const sessions = sessionsOnBothLanes();
     var permits: [2]store_module.DispatchPermit = .{
-        .{ .binding = .{ .session = lane_sessions[0].?, .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } },
-        .{ .binding = .{ .session = lane_sessions[1].?, .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } },
+        .{ .binding = .{ .session = sessions[0], .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } },
+        .{ .binding = .{ .session = sessions[1], .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } },
     };
     const first_token = execution_state.custody.reserve().?;
     const first = try execution_state.custody.attach(first_token, &permits[0]);
@@ -5472,6 +5495,74 @@ test "each authentication claim signs with its own lane's request" {
     try std.testing.expect(requests.of(&run, first_claim) == &workspace.lane0.model_preparation.request);
     try std.testing.expect(requests.of(&run, second_claim) == &laneScratch(workspace, 1, false).?.model_preparation.request);
     try std.testing.expect(requests.of(&run, second_claim) != &workspace.lane0.model_preparation.request);
+}
+
+test "authentication on a nonzero lane takes and abandons its own request while lane 0 is idle or busy" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const mapped = try pages.Mapped(Workspace).map();
+    defer mapped.unmap();
+    const workspace = mapped.value;
+    defer workspace.extra.unmapAll();
+    var records: [2]execution.CustodyRecord = @splat(.{});
+    var host = Fixture{
+        .io = io,
+        .allocator = std.testing.allocator,
+        .lease = undefined,
+        .store = undefined,
+    };
+    var host_parts: TestParts = undefined;
+    host_parts.attach(&host, undefined);
+    var execution_state: execution_owner.Execution = undefined;
+    execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
+    var worker = AuthWorker{ .io = io };
+    var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody, .auth_worker = &worker, .lane_count = 2 };
+    run.scratch_budget = .{ .used = &host.scratch_used, .limit = 16 };
+    var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+    var reactor: provider.Reactor = undefined;
+    var slot_entries: [2]SlotTable.Entry = undefined;
+    run.slots = testSlots(&slot_entries, &.{});
+    const sessions = sessionsOnBothLanes();
+    var permits: [3]store_module.DispatchPermit = .{
+        .{ .binding = .{ .session = sessions[0], .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } },
+        .{ .binding = .{ .session = sessions[1], .turn_id = 7, .operation_id = 19, .attempt_ordinal = 3 } },
+        .{ .binding = .{ .session = sessions[1], .turn_id = 7, .operation_id = 19, .attempt_ordinal = 4 } },
+    };
+    const lane_one = laneScratch(workspace, 1, false).?;
+
+    lane_one.model_preparation.request = try requestWithCharge(io, &tmp, 3);
+    host.scratch_used.store(3, .release);
+    const taken_token = execution_state.custody.reserve().?;
+    const taken = try execution_state.custody.attach(taken_token, &permits[1]);
+    run.slots.set(run.slots.at(0), .{ .model_authenticating = .{ .owner = .{ .token = taken_token, .binding = taken }, .requested = true, .cancelled = true } });
+    worker.state = .{ .failed = .{ .err = error.AccessDenied } };
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .lanes = workspace }, &listings));
+    try std.testing.expect(run.slots.at(0).* == .free and worker.state == .idle);
+    try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+
+    const lane_zero_request = &workspace.lane0.model_preparation.request;
+    lane_zero_request.* = try requestWithCharge(io, &tmp, 4);
+    lane_one.model_preparation.request = try requestWithCharge(io, &tmp, 3);
+    host.scratch_used.store(7, .release);
+    const holder_token = execution_state.custody.reserve().?;
+    const holder = try execution_state.custody.attach(holder_token, &permits[0]);
+    run.slots.set(run.slots.at(0), .{ .model_preparing = .{ .token = holder_token, .binding = holder } });
+    const abandoned_token = execution_state.custody.reserve().?;
+    const abandoned = try execution_state.custody.attach(abandoned_token, &permits[2]);
+    run.slots.set(run.slots.at(1), .{ .model_authenticating = .{ .owner = .{ .token = abandoned_token, .binding = abandoned }, .cancelled = true } });
+    try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .lanes = workspace }, &listings));
+    try std.testing.expect(run.slots.at(1).* == .free and worker.state == .idle);
+    try std.testing.expectEqual(@as(u64, 4), host.scratch_used.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), execution_state.custody.occupied());
+
+    lane_zero_request.deinit(io, run.scratch_budget.?);
+    try execution_state.custody.detach(holder_token);
+    try execution_state.custody.cleanupComplete(holder_token);
+    run.slots.set(run.slots.at(0), .free);
+    try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
 }
 
 test "authentication worker answers each job with that job's result" {
@@ -7732,6 +7823,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
             null,
             0,
             &preparation,
+            .{ .fixed = &preparation.request },
             &listings,
             host.limits.request_preparation_byte_allowance,
             host.limits.request_preparation_item_allowance,
@@ -7979,7 +8071,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
         var scratch_written = false;
         while (run.slots.at(0).* != .free) : (advances += 1) {
             try std.testing.expect(advances < if (ordered_limit) @as(usize, 65536) else 4096);
-            try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, 0, &preparation, &listings, 64, 4));
+            try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, 0, &preparation, .{ .fixed = &preparation.request }, &listings, 64, 4));
             scratch_written = scratch_written or host.scratch_used.load(.acquire) != 0;
         }
         if (!damaged) try std.testing.expect(advances > 1 and scratch_written);
