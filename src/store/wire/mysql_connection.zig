@@ -291,6 +291,34 @@ pub const Connection = struct {
         try self.wait(std.c.POLL.IN);
     }
 
+    pub const max_awaited = 16;
+
+    pub fn awaitAnyReadable(connections: []const *Connection) Error!void {
+        std.debug.assert(connections.len > 0 and connections.len <= max_awaited);
+        var fds: [max_awaited]std.c.pollfd = undefined;
+        var deadline_ms = connections[0].deadline_ms;
+        for (connections, fds[0..connections.len]) |connection, *fd| {
+            std.debug.assert(!connection.lost and connection.probe != null);
+            fd.* = .{ .fd = connection.fd, .events = std.c.POLL.IN, .revents = 0 };
+            deadline_ms = @min(deadline_ms, connection.deadline_ms);
+        }
+        errdefer for (connections) |connection| {
+            connection.lost = true;
+        };
+        if (comptime metered) {
+            for (connections) |connection| {
+                if (connection.meter) |*meter| {
+                    if (meter.wait_ns) |wait_ns| {
+                        const started = std.Io.Clock.awake.now(meter.io);
+                        defer wait_ns.* += @intCast(started.durationTo(std.Io.Clock.awake.now(meter.io)).toNanoseconds());
+                        return pollFds(fds[0..connections.len], deadline_ms);
+                    }
+                }
+            }
+        }
+        return pollFds(fds[0..connections.len], deadline_ms);
+    }
+
     pub fn batchRoom(self: *const Connection) usize {
         return (prefix_len + self.batch_limit) -| @max(self.writer.end, self.headLen());
     }
@@ -579,8 +607,12 @@ pub const Connection = struct {
 
     fn pollReady(self: *Connection, events: i16) Error!void {
         var fds = [_]std.c.pollfd{.{ .fd = self.fd, .events = events, .revents = 0 }};
+        return pollFds(&fds, self.deadline_ms);
+    }
+
+    fn pollFds(fds: []std.c.pollfd, deadline_ms: u32) Error!void {
         while (true) {
-            const ready = std.c.poll(&fds, 1, @intCast(@min(self.deadline_ms, std.math.maxInt(c_int))));
+            const ready = std.c.poll(fds.ptr, @intCast(fds.len), @intCast(@min(deadline_ms, std.math.maxInt(c_int))));
             if (ready > 0) return;
             if (ready == 0) return error.DeadlineExceeded;
             if (std.posix.errno(ready) != .INTR) return error.ConnectionLost;
@@ -1203,6 +1235,135 @@ test "no byte within the deadline loses the connection" {
     const opened = openCached(connection, path, 20);
     try peer.join();
     try std.testing.expectError(error.DeadlineExceeded, opened);
+}
+
+test "an answer on one of two connections wakes the wait, and the other keeps waiting" {
+    const query = mysql.cached_tcp.chunks[3][1];
+    const sample = mysql.cached_tcp.chunks[4][1];
+    var release: std.Io.Event = .unset;
+    const quiet_steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &release }, .close };
+    const answering_steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .send = sample } };
+    var quiet_tmp = std.testing.tmpDir(.{});
+    defer quiet_tmp.cleanup();
+    var quiet_path_buffer: [128]u8 = undefined;
+    const quiet_path = try tmpSocket(&quiet_tmp, &quiet_path_buffer);
+    var answering_tmp = std.testing.tmpDir(.{});
+    defer answering_tmp.cleanup();
+    var answering_path_buffer: [128]u8 = undefined;
+    const answering_path = try tmpSocket(&answering_tmp, &answering_path_buffer);
+    var quiet_peer: Peer = try .unix(quiet_path, &quiet_steps);
+    try quiet_peer.start();
+    var answering_peer: Peer = try .unix(answering_path, &answering_steps);
+    try answering_peer.start();
+    const quiet = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(quiet);
+    const answering = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(answering);
+    const driven: anyerror!void = drive: {
+        defer release.set(std.testing.io);
+        openCached(quiet, quiet_path, 10_000) catch |err| break :drive err;
+        defer quiet.close();
+        openCached(answering, answering_path, 10_000) catch |err| break :drive err;
+        defer answering.close();
+        quiet.query(query[5..]) catch |err| break :drive err;
+        answering.query(query[5..]) catch |err| break :drive err;
+        var lanes = [_]*Connection{ quiet, answering };
+        std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        while (!(answering.arrived() catch |err| break :drive err)) {
+            Connection.awaitAnyReadable(&lanes) catch |err| break :drive err;
+        }
+        std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        break :drive {};
+    };
+    try quiet_peer.join();
+    try answering_peer.join();
+    try driven;
+}
+
+test "a lost connection fails only its lane in the wait" {
+    const query = mysql.cached_tcp.chunks[3][1];
+    var release: std.Io.Event = .unset;
+    const closing_steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .close };
+    const holding_steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &release }, .close };
+    var closing_tmp = std.testing.tmpDir(.{});
+    defer closing_tmp.cleanup();
+    var closing_path_buffer: [128]u8 = undefined;
+    const closing_path = try tmpSocket(&closing_tmp, &closing_path_buffer);
+    var holding_tmp = std.testing.tmpDir(.{});
+    defer holding_tmp.cleanup();
+    var holding_path_buffer: [128]u8 = undefined;
+    const holding_path = try tmpSocket(&holding_tmp, &holding_path_buffer);
+    var closing_peer: Peer = try .unix(closing_path, &closing_steps);
+    try closing_peer.start();
+    var holding_peer: Peer = try .unix(holding_path, &holding_steps);
+    try holding_peer.start();
+    const closing = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(closing);
+    const holding = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(holding);
+    const driven: anyerror!void = drive: {
+        defer release.set(std.testing.io);
+        openCached(closing, closing_path, 10_000) catch |err| break :drive err;
+        defer closing.close();
+        openCached(holding, holding_path, 10_000) catch |err| break :drive err;
+        defer holding.close();
+        closing.query(query[5..]) catch |err| break :drive err;
+        holding.query(query[5..]) catch |err| break :drive err;
+        var lanes = [_]*Connection{ closing, holding };
+        std.testing.expect(!(closing.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        Connection.awaitAnyReadable(&lanes) catch |err| break :drive err;
+        std.testing.expectError(error.ConnectionLost, closing.arrived()) catch |err| break :drive err;
+        std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        std.testing.expect(!holding.lost) catch |err| break :drive err;
+        break :drive {};
+    };
+    try closing_peer.join();
+    try holding_peer.join();
+    try driven;
+}
+
+test "a silent deadline loses every lane in the wait" {
+    const query = mysql.cached_tcp.chunks[3][1];
+    var release: std.Io.Event = .unset;
+    const steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &release }, .close };
+    var first_tmp = std.testing.tmpDir(.{});
+    defer first_tmp.cleanup();
+    var first_path_buffer: [128]u8 = undefined;
+    const first_path = try tmpSocket(&first_tmp, &first_path_buffer);
+    var second_tmp = std.testing.tmpDir(.{});
+    defer second_tmp.cleanup();
+    var second_path_buffer: [128]u8 = undefined;
+    const second_path = try tmpSocket(&second_tmp, &second_path_buffer);
+    var first_peer: Peer = try .unix(first_path, &steps);
+    try first_peer.start();
+    var second_peer: Peer = try .unix(second_path, &steps);
+    try second_peer.start();
+    const first = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(first);
+    const second = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(second);
+    const driven: anyerror!void = drive: {
+        defer release.set(std.testing.io);
+        openCached(first, first_path, 10_000) catch |err| break :drive err;
+        defer first.close();
+        openCached(second, second_path, 10_000) catch |err| break :drive err;
+        defer second.close();
+        first.deadline_ms = 20;
+        second.deadline_ms = 20;
+        first.query(query[5..]) catch |err| break :drive err;
+        second.query(query[5..]) catch |err| break :drive err;
+        var lanes = [_]*Connection{ first, second };
+        std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes)) catch |err| break :drive err;
+        std.testing.expectError(error.ConnectionLost, first.arrived()) catch |err| break :drive err;
+        std.testing.expectError(error.ConnectionLost, second.arrived()) catch |err| break :drive err;
+        break :drive {};
+    };
+    try first_peer.join();
+    try second_peer.join();
+    try driven;
 }
 
 test "the end of the stream mid-result loses the connection for every later call" {
