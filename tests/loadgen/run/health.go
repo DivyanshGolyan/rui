@@ -38,13 +38,14 @@ type limitsOut struct {
 }
 
 type measuredOut struct {
-	FrameLateP99Ns   int64   `json:"frame_late_p99_ns"`
-	FrameLateMaxNs   int64   `json:"frame_late_max_ns"`
-	ReleaseLateP99Ns int64   `json:"release_late_p99_ns"`
-	DispatchP99Ns    int64   `json:"dispatch_p99_ns"`
-	CPUShareMax      float64 `json:"cpu_share_max"`
-	SchedWaitP99Ns   int64   `json:"sched_wait_p99_ns"`
-	BlockedP99Ns     int64   `json:"blocked_p99_ns"`
+	FrameLateP99Ns    int64   `json:"frame_late_p99_ns"`
+	FrameLateMaxNs    int64   `json:"frame_late_max_ns"`
+	ReleaseLateP99Ns  int64   `json:"release_late_p99_ns"`
+	DispatchP99Ns     int64   `json:"dispatch_p99_ns"`
+	CPUShareMax       float64 `json:"cpu_share_max"`
+	SchedWaitP99Ns    int64   `json:"sched_wait_p99_ns"`
+	BlockedP99Ns      int64   `json:"blocked_p99_ns"`
+	SubmitQueuedP99Ns int64   `json:"submit_queued_p99_ns"`
 }
 
 type histo struct {
@@ -185,7 +186,7 @@ func p99(v []int64) int64 {
 }
 
 func assess(calls []*callRow, users []*userRow, s *sampler) healthOut {
-	var frame, dispatch, blocked, release []int64
+	var frame, dispatch, blocked, release, queued []int64
 	var frameMax int64
 	for _, c := range calls {
 		frame = append(frame, c.SelfLateNs)
@@ -194,7 +195,8 @@ func assess(calls []*callRow, users []*userRow, s *sampler) healthOut {
 		frameMax = max(frameMax, c.SelfLateNs)
 	}
 	for _, u := range users {
-		release = append(release, u.SubmittedNs-u.DueNs)
+		release = append(release, u.ReadyNs-u.DueNs)
+		queued = append(queued, u.SubmittedNs-u.ReadyNs)
 	}
 	h := healthOut{
 		Reasons: []string{},
@@ -206,13 +208,14 @@ func assess(calls []*callRow, users []*userRow, s *sampler) healthOut {
 			SchedWaitP99Ns:   limitSchedWaitP99Ns,
 		},
 		Measured: measuredOut{
-			FrameLateP99Ns:   p99(frame),
-			FrameLateMaxNs:   frameMax,
-			ReleaseLateP99Ns: p99(release),
-			DispatchP99Ns:    p99(dispatch),
-			CPUShareMax:      s.cpuMax,
-			SchedWaitP99Ns:   s.schedP99,
-			BlockedP99Ns:     p99(blocked),
+			FrameLateP99Ns:    p99(frame),
+			FrameLateMaxNs:    frameMax,
+			ReleaseLateP99Ns:  p99(release),
+			DispatchP99Ns:     p99(dispatch),
+			CPUShareMax:       s.cpuMax,
+			SchedWaitP99Ns:    s.schedP99,
+			BlockedP99Ns:      p99(blocked),
+			SubmitQueuedP99Ns: p99(queued),
 		},
 	}
 	m, l := h.Measured, h.Limits

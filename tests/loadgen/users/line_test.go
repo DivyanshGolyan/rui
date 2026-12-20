@@ -195,8 +195,8 @@ func TestAnswersInAnyOrder(t *testing.T) {
 		if !ok || o.Turn != 0 || o.Err != "" {
 			t.Fatalf("agent %d outcome = %+v, want accepted turn 0", a, o)
 		}
-		if o.SubmittedNs == 0 || o.SubmittedNs > o.AcceptedNs {
-			t.Errorf("agent %d submitted %d, accepted %d: want submitted <= accepted", a, o.SubmittedNs, o.AcceptedNs)
+		if o.ReadyNs == 0 || o.ReadyNs > o.SubmittedNs || o.SubmittedNs > o.AcceptedNs {
+			t.Errorf("agent %d ready %d, submitted %d, accepted %d: want ready <= submitted <= accepted", a, o.ReadyNs, o.SubmittedNs, o.AcceptedNs)
 		}
 	}
 	if !(got[2].AcceptedNs <= got[1].AcceptedNs && got[1].AcceptedNs <= got[0].AcceptedNs) {

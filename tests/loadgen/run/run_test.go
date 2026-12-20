@@ -87,7 +87,7 @@ func TestRunFixedPlan(t *testing.T) {
 		}
 	}
 	for _, u := range users {
-		if u.SubmittedNs == 0 || u.AcceptedNs < u.SubmittedNs {
+		if u.ReadyNs == 0 || u.SubmittedNs < u.ReadyNs || u.AcceptedNs < u.SubmittedNs {
 			t.Errorf("user row %+v", u)
 		}
 	}
@@ -493,6 +493,7 @@ type userOut struct {
 	Agent       int   `json:"agent"`
 	Turn        int   `json:"turn"`
 	DueNs       int64 `json:"due_ns"`
+	ReadyNs     int64 `json:"ready_ns"`
 	SubmittedNs int64 `json:"submitted_ns"`
 	AcceptedNs  int64 `json:"accepted_ns"`
 }

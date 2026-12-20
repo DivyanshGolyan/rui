@@ -110,9 +110,10 @@ func (c *line) Prepare(agents int) error {
 }
 
 func (c *line) Submit(agent, turn int, text string, done func(Outcome)) {
+	ready := clock.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	o := Outcome{Agent: agent, Turn: turn}
+	o := Outcome{Agent: agent, Turn: turn, ReadyNs: ready}
 	if c.err != nil {
 		o.Err = c.err.Error()
 		go done(o)

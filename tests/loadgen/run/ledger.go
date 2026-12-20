@@ -44,6 +44,7 @@ type userRow struct {
 	Agent       int   `json:"agent"`
 	Turn        int   `json:"turn"`
 	DueNs       int64 `json:"due_ns"`
+	ReadyNs     int64 `json:"ready_ns"`
 	SubmittedNs int64 `json:"submitted_ns"`
 	AcceptedNs  int64 `json:"accepted_ns"`
 }

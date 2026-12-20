@@ -108,6 +108,7 @@ func (d *driver) handle(e any) {
 			d.apply(d.mach.Step(e.ev), nil)
 		}
 	case userDone:
+		e.row.ReadyNs = e.o.ReadyNs
 		e.row.SubmittedNs = e.o.SubmittedNs
 		e.row.AcceptedNs = e.o.AcceptedNs
 		var ev core.Event = core.Accepted{Agent: e.row.Agent, Turn: e.row.Turn, Now: e.o.AcceptedNs}

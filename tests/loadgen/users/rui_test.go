@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"rui/tests/loadgen/clock"
 )
 
 type ruiRequest struct {
@@ -244,6 +246,41 @@ func TestRuiSubmitUsesTheAgentSessionAndTimes(t *testing.T) {
 	if o.SubmittedNs <= 0 || o.SubmittedNs > o.AcceptedNs {
 		t.Errorf("SubmittedNs = %d, AcceptedNs = %d, want 0 < SubmittedNs <= AcceptedNs",
 			o.SubmittedNs, o.AcceptedNs)
+	}
+	if err := c.Close(); err != nil {
+		t.Errorf("Close = %v", err)
+	}
+}
+
+func TestRuiReadyIsTakenBeforeTheSlotWait(t *testing.T) {
+	host := newRuiHost(t, accepted)
+	c := NewRui(ruiTestConfig(host.socket))
+	if err := c.Prepare(1); err != nil {
+		t.Fatal(err)
+	}
+	slots := c.(*rui).slots
+	for range ruiClients {
+		slots <- struct{}{}
+	}
+	ch := make(chan Outcome, 1)
+	before := clock.Now()
+	c.Submit(0, 1, "hello", func(o Outcome) { ch <- o })
+	time.Sleep(20 * time.Millisecond)
+	released := clock.Now()
+	for range ruiClients {
+		<-slots
+	}
+	o := awaitRuiOutcome(t, ch)
+
+	if o.Err != "" {
+		t.Fatalf("Err = %q, want none", o.Err)
+	}
+	if o.ReadyNs < before || o.ReadyNs >= released {
+		t.Errorf("ReadyNs = %d, want in [%d, %d): taken before the wait for a slot", o.ReadyNs, before, released)
+	}
+	if o.SubmittedNs < released || o.SubmittedNs > o.AcceptedNs {
+		t.Errorf("SubmittedNs = %d, AcceptedNs = %d, want SubmittedNs at or after %d, at or before AcceptedNs",
+			o.SubmittedNs, o.AcceptedNs, released)
 	}
 	if err := c.Close(); err != nil {
 		t.Errorf("Close = %v", err)

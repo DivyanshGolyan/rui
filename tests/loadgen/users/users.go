@@ -2,6 +2,7 @@ package users
 
 type Outcome struct {
 	Agent, Turn int
+	ReadyNs     int64
 	SubmittedNs int64
 	AcceptedNs  int64
 	Err         string

@@ -111,8 +111,9 @@ func (r *rui) Prepare(agents int) error {
 }
 
 func (r *rui) Submit(agent, turn int, text string, done func(Outcome)) {
+	ready := clock.Now()
 	go func() {
-		done(r.submit(agent, turn, text))
+		done(r.submit(agent, turn, text, ready))
 	}()
 }
 
@@ -136,8 +137,8 @@ func (r *rui) configure(agent int) (string, error) {
 	return reply.Answer.Session, nil
 }
 
-func (r *rui) submit(agent, turn int, text string) Outcome {
-	o := Outcome{Agent: agent, Turn: turn}
+func (r *rui) submit(agent, turn int, text string, ready int64) Outcome {
+	o := Outcome{Agent: agent, Turn: turn, ReadyNs: ready}
 	session, err := r.session(agent)
 	if err == nil {
 		body := messageBody{
