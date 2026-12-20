@@ -97,7 +97,10 @@ fn appNamesSql(comptime set: []const u8) []const u8 {
 }
 
 fn eligibleAppSql(comptime allowed: []const u8, comptime tool: []const u8) []const u8 {
-    return "(NOT EXISTS(" ++ appNamesSql(allowed) ++ ") OR " ++ tool ++ ".name IN (" ++ appNamesSql(allowed) ++ ")) AND NOT " ++ tool_set.hostShadowsSql(tool);
+    const private_read = "EXISTS(SELECT 1 FROM tool_set_member pm JOIN tool_record pt ON pt.tool_record_id=pm.tool_record_id " ++
+        "WHERE pm.tool_set_id=" ++ allowed ++ " AND " ++ tools.sql.privateRead("pt.owner", "pt.name") ++ ")";
+    return "(NOT EXISTS(" ++ appNamesSql(allowed) ++ ") OR " ++ tool ++ ".name IN (" ++ appNamesSql(allowed) ++ ")) AND NOT " ++ tool_set.hostShadowsSql(tool) ++
+        " AND NOT (" ++ tools.sql.reservedByPrivateRead(tool ++ ".name") ++ " AND " ++ private_read ++ ")";
 }
 
 pub const lane_join_sql = " LEFT JOIN session offer_lane ON offer_lane.session_ref=s.app_lane ";

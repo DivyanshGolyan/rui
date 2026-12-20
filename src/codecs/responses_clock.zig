@@ -5,8 +5,11 @@ pub const namespace = "clock";
 pub const description = "Read current UTC time in Unix seconds.";
 pub const input_schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}";
 
+pub const reserved_names = [_][]const u8{ namespace, name };
+
 pub fn reserved(candidate: []const u8) bool {
-    return std.mem.eql(u8, candidate, namespace) or std.mem.eql(u8, candidate, name);
+    for (reserved_names) |word| if (std.mem.eql(u8, candidate, word)) return true;
+    return false;
 }
 
 pub fn guidance(start: u64, buffer: []u8) error{CodecDeclined}![]const u8 {

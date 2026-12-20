@@ -1869,6 +1869,66 @@ test "SH-164 an attached child that names no tools offers every app tool its lan
     }.run);
 }
 
+test "a child's effective app offer respects the saved protocol at creation and after lane updates" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            var served: protocol.Served = .{};
+            try served.put(protocol.servedEntry(.codex, .chatgpt_device));
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = served });
+            defer storage.close() catch unreachable;
+            const apps =
+                \\[{"name":"clock","description":"App clock.","input_schema":{"type":"object"}},
+                \\ {"name":"curr_time","description":"App time.","input_schema":{"type":"object"}},
+                \\ {"name":"other","description":"Other.","input_schema":{"type":"object"}}]
+            ;
+            for ([_]bool{ false, true }) |later| {
+                var buffer: [128]u8 = undefined;
+                const root = try createRoot(&storage, if (later) "later-root" else "initial-root", if (later) null else apps, &buffer);
+                var children: [2]protocol.Bounded(protocol.max_session_bytes) = .{ .{}, .{} };
+                const efforts = [_][]const u8{ "high", "persistent" };
+                for (efforts, &children) |effort, *session| {
+                    var child: wire_request.ConfigureCommand = .{};
+                    var key: [64]u8 = undefined;
+                    try child.key.set(try std.fmt.bufPrint(&key, "child-{s}-{s}", .{ root, effort }));
+                    child.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, "ask");
+                    child.configuration.parent.state = .value;
+                    try child.configuration.parent.value.set(root);
+                    child.configuration.model.state = .value;
+                    try child.configuration.model.value.set("gpt-6.3-astra");
+                    child.configuration.reasoning_effort.state = .value;
+                    try child.configuration.reasoning_effort.value.set(effort);
+                    const result = try storage.configure(&child, .{});
+                    try std.testing.expect(result == .accepted);
+                    try session.set(result.accepted.session.slice());
+                }
+                if (later) {
+                    var update: wire_request.ConfigureCommand = .{};
+                    try update.key.set("later-apps");
+                    try update.session.set(root);
+                    declareAppTools(&update.configuration, apps);
+                    try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
+                }
+                for (efforts, &children) |effort, *session| {
+                    const persistent = std.mem.eql(u8, effort, "persistent");
+                    var offer: Offered = undefined;
+                    try offerOf(&storage, try admitMessage(&storage, &tmp, session.slice(), session.slice()), &offer);
+                    try std.testing.expectEqual(tool_record.Owner.app, offer.owner("other").?);
+                    if (persistent) {
+                        try std.testing.expect(offer.owner("clock") == null);
+                        try std.testing.expectEqual(tool_record.Owner.rui, offer.owner("curr_time").?);
+                    } else {
+                        try std.testing.expectEqual(tool_record.Owner.app, offer.owner("clock").?);
+                        try std.testing.expectEqual(tool_record.Owner.app, offer.owner("curr_time").?);
+                    }
+                }
+            }
+        }
+    }.run);
+}
+
 test "SH-165 a child that names an app tool offers that tool alone; a child that names only Host tools offers every app tool" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

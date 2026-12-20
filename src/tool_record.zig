@@ -775,12 +775,20 @@ pub const sql = struct {
         return "(" ++ owner ++ "='rui' AND " ++ name ++ "='" ++ private_read.name ++ "')";
     }
 
-    pub fn retired(comptime owner: []const u8, comptime name: []const u8) []const u8 {
+    fn quotedNames(comptime words: []const []const u8) []const u8 {
         comptime {
             var list: []const u8 = "";
-            for (retired_names) |retired_name| list = list ++ (if (list.len == 0) "" else ",") ++ "'" ++ retired_name ++ "'";
-            return "(" ++ owner ++ "='rui' AND " ++ name ++ " IN (" ++ list ++ "))";
+            for (words) |word| list = list ++ (if (list.len == 0) "" else ",") ++ "'" ++ word ++ "'";
+            return "(" ++ list ++ ")";
         }
+    }
+
+    pub fn reservedByPrivateRead(comptime name: []const u8) []const u8 {
+        return name ++ " IN " ++ quotedNames(&private_read.reserved_names);
+    }
+
+    pub fn retired(comptime owner: []const u8, comptime name: []const u8) []const u8 {
+        return "(" ++ owner ++ "='rui' AND " ++ name ++ " IN " ++ quotedNames(&retired_names) ++ ")";
     }
 
     pub fn offered(comptime owner: []const u8) []const u8 {
