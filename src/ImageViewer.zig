@@ -1,73 +1,156 @@
 const std = @import("std");
-const glyphs = @import("widgets/glyphs.zig");
+const print = @import("Chip.zig").print;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Caps = @import("terminal.zig").Caps;
 const Dialog = @import("Dialog.zig");
 const tile_layout = @import("tile_layout.zig");
+const model = @import("image_viewer.zig");
 const Self = @This();
-
-pub const Keys = enum { draft, history };
 
 pub const Props = struct {
     image: ?vaxis.Image,
     at: usize,
     count: usize,
     caps: Caps,
-    keys: Keys = .draft,
+    keys: model.Shown = .draft,
 };
 
 props: Props = .{ .image = null, .at = 0, .count = 1, .caps = .{} },
-hold: Dialog.Hold = .{},
+viewport: model.Viewport = .{},
+layout: ?struct { room: vxfw.Size, inset: vxfw.Size, cell: vxfw.Size } = null,
+controls: ?std.enums.EnumArray(model.Key, ?Dialog.Spot) = null,
 
 pub fn present(self: *Self, props: Props) void {
     std.debug.assert(props.at < props.count);
-    const same = props.at == self.props.at and (if (props.image) |shown| if (self.props.image) |had| shown.id == had.id else false else self.props.image == null);
-    if (!same) self.hold = .{};
+    const changed = props.at != self.props.at or props.keys != self.props.keys;
     self.props = props;
+    if (changed) {
+        self.controls = null;
+        self.viewport = .{};
+        if (self.layout != null) _ = self.picture();
+    }
+}
+
+pub fn pointer(self: *Self, shown: model.Shown, mouse: vaxis.Mouse) model.Effect {
+    const controls = self.controls orelse return .none;
+    if (mouse.type == .press and mouse.button == .left) {
+        for (std.enums.values(model.Key)) |key| {
+            const spot = controls.get(key) orelse continue;
+            if (spot.contains(mouse.row, mouse.col)) return self.viewport.key(shown, key);
+        }
+    }
+    const gesture: model.Gesture = switch (mouse.type) {
+        .press => if (mouse.mods.alt or mouse.mods.shift or mouse.mods.ctrl) return .none else switch (mouse.button) {
+            .wheel_up => .zoom_in,
+            .wheel_down => .zoom_out,
+            .middle => .toggle,
+            .left => .grab,
+            else => return .none,
+        },
+        .drag => if (mouse.button == .left) .drag else return .none,
+        .release => .release,
+        .motion => return .none,
+    };
+    return self.viewport.pointer(gesture, mouse.col, mouse.row);
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = draw };
 }
 
+fn picture(self: *Self) ?tile_layout.Preview {
+    const layout = self.layout.?;
+    const image = self.props.image orelse return null;
+    if (layout.cell.width == 0 or layout.cell.height == 0 or layout.room.width == 0 or layout.room.height == 0) return null;
+    const room = layout.room;
+    const cell = layout.cell;
+    var fit = tile_layout.fitted(image.width, image.height, cell, room);
+    fit.options.z_index = 1;
+    if (image.width == 0 or image.height == 0 or image.width > 65535 or image.height > 65535) {
+        self.viewport = .{};
+        return fit;
+    }
+    const width = @as(f64, @floatFromInt(image.width)) / @as(f64, @floatFromInt(cell.width));
+    const height = @as(f64, @floatFromInt(image.height)) / @as(f64, @floatFromInt(cell.height));
+    const factor = if (fit.options.size.?.cols != null) @as(f64, @floatFromInt(room.width)) / width else @as(f64, @floatFromInt(room.height)) / height;
+    const crop = self.viewport.crop(.{
+        .x = .{ .fit_cells = width * factor, .pixels = @intCast(image.width), .room = room.width, .inset = layout.inset.width },
+        .y = .{ .fit_cells = height * factor, .pixels = @intCast(image.height), .room = room.height, .inset = layout.inset.height },
+    }) orelse return fit;
+    return .{ .size = .{ .width = crop.x.cells, .height = crop.y.cells }, .options = .{
+        .z_index = 2,
+        .size = .{ .cols = crop.x.cells, .rows = crop.y.cells },
+        .clip_region = .{ .x = crop.x.start, .y = crop.y.start, .width = crop.x.length, .height = crop.y.length },
+    } };
+}
+
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const size = ctx.max.size();
     const look: Dialog.Look = .of(self.props.caps);
-    const frame: vxfw.Size = if (Dialog.framed(size)) .{ .width = 2 * Dialog.inset.width, .height = 2 * Dialog.inset.height } else .{};
-    const room: vxfw.Size = .{ .width = size.width -| frame.width, .height = size.height -| frame.height };
+    const framed = Dialog.framed(size);
+    const inset: vxfw.Size = if (framed) Dialog.inset else .{};
+    const footer = !framed and size.height > 1;
+    const room: vxfw.Size = .{ .width = size.width - 2 * inset.width, .height = size.height - 2 * inset.height - @as(u16, @intFromBool(footer)) };
     const title = try std.fmt.allocPrint(ctx.arena, "Image {d} of {d}", .{ self.props.at + 1, self.props.count });
-    const arrows = if (self.props.caps.unicode) "← →" else "< >";
-    const remove = if (self.props.caps.unicode) "⌫ remove" else "backspace remove";
-    const dot = try std.fmt.allocPrint(ctx.arena, " {s} ", .{glyphs.of(self.props.caps.unicode).dot});
-    const leave = switch (self.props.keys) {
-        .history => "esc",
-        .draft => if (self.props.count > 1)
-            try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}{s}esc", .{ arrows, dot, remove, dot })
-        else
-            try std.fmt.allocPrint(ctx.arena, "{s}{s}esc", .{ remove, dot }),
-    };
-    const label = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{self.props.at + 1});
-    const fit = if (self.props.image) |image| fit: {
-        if (ctx.cell_size.width == 0 or ctx.cell_size.height == 0 or room.width == 0 or room.height == 0) break :fit null;
-        break :fit tile_layout.fitted(image.width, image.height, ctx.cell_size, room);
-    } else null;
-    const shown: vxfw.Size = if (fit) |picture| picture.size else .{ .width = @intCast(@min(label.len, room.width)), .height = @min(1, room.height) };
-    const edges = @max(ctx.stringWidth(title) + 2, ctx.stringWidth(leave));
-    const content = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = @intCast(@min(room.width, @max(shown.width, edges))), .height = shown.height });
+    const content = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = room.width, .height = size.height - 2 * inset.height });
     @memset(content.buffer, .{ .style = look.ground });
-    if (content.size.width != 0 and content.size.height != 0) {
-        const col = (content.size.width - shown.width) / 2;
-        if (fit) |picture| {
-            const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
-            placement.* = .{ .img_id = self.props.image.?.id, .options = picture.options };
-            content.writeCell(col, 0, .{ .image = placement, .style = look.ground });
-        } else {
-            _ = @import("Chip.zig").print(content, ctx.withWidthMethod(.unicode), col, 0, label, look.quiet, content.size.width);
-        }
+    self.layout = .{ .cell = ctx.cell_size, .room = room, .inset = inset };
+    if (self.picture()) |preview| {
+        const placement = try ctx.cell_arena.create(vaxis.Image.Placement);
+        placement.* = .{ .img_id = self.props.image.?.id, .options = preview.options };
+        content.writeCell((room.width - preview.size.width) / 2, (room.height - preview.size.height) / 2, .{ .image = placement, .style = look.ground });
+    } else {
+        self.viewport = .{};
+        const label = try std.fmt.allocPrint(ctx.arena, "[Image {d}]", .{self.props.at + 1});
+        _ = print(content, ctx, (room.width -| @as(u16, @intCast(label.len))) / 2, room.height / 2, label, look.quiet, room.width);
     }
-    return self.hold.lay(ctx, self.widget(), look, content, size, .{ .title = title, .leave = leave }, @intCast(self.props.at));
+    var hold: Dialog.Hold = .{};
+    const layer = try hold.lay(ctx, self.widget(), look, content, size, .{ .title = title }, 0);
+    self.controls = .initFill(null);
+    if (framed or footer) try self.shortcuts(ctx, if (framed) layer.children[1].surface else content, look, inset.width);
+    return layer;
+}
+
+fn shortcuts(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, look: Dialog.Look, margin: u16) !void {
+    const row = surface.size.height - 1;
+    const width = surface.size.width - 2 * margin;
+    const zoomed = self.viewport.ticks != 0;
+    const browse = !zoomed and self.props.keys == .draft and self.props.count > 1;
+    const graphics = self.viewport.drawn != null;
+    const escape = if (width < 3) "x" else if (width < 24) "esc" else if (zoomed) "esc Fit" else "esc Close";
+    const level = if (zoomed) try std.fmt.allocPrint(ctx.arena, "{d}%", .{@as(u16, @intFromFloat(@round(self.viewport.scale() * 100)))}) else "Fit";
+    const hint = if (!zoomed) "Scroll to zoom" else if (width >= 58) "Drag or arrows to pan  Scroll to zoom" else if (width >= 31) "Drag to pan" else "Pan";
+    const Item = struct { text: []const u8, key: ?model.Key = null, show: bool = true, disabled: bool = false };
+    var end = surface.size.width - margin;
+    const gap: u16 = if (width >= 34) 2 else 1;
+    for ([_]Item{
+        .{ .text = escape, .key = .escape },
+        .{ .text = "+", .key = .zoom_in, .show = graphics, .disabled = self.viewport.ticks == 16 },
+        .{ .text = "-", .key = .zoom_out, .show = graphics, .disabled = !zoomed },
+        .{ .text = if (look.caps.unicode) "→" else ">", .key = .right, .show = browse, .disabled = self.props.at + 1 == self.props.count },
+        .{ .text = if (look.caps.unicode) "←" else "<", .key = .left, .show = browse, .disabled = self.props.at == 0 },
+        .{ .text = level, .show = graphics },
+        .{ .text = hint, .show = graphics },
+    }) |item| {
+        if (!item.show) continue;
+        const cells: u16 = @intCast(ctx.stringWidth(item.text));
+        if (end < margin + cells) break;
+        const start = end - cells;
+        if (margin > 0) {
+            @memset(surface.buffer[@as(usize, row) * surface.size.width + start - 1 ..][0 .. cells + 2], .{ .style = look.ground });
+        }
+        _ = print(surface, ctx, start, row, item.text, if (item.disabled or item.key == null) look.quiet else look.title, end);
+        if (item.key) |key| {
+            if (!item.disabled) {
+                const left = start -| 1;
+                const right = if (gap == 2 and end < surface.size.width) end + 1 else end;
+                self.controls.?.set(key, .{ .row = row, .col = left, .width = right - left });
+            }
+        }
+        end = start -| gap;
+    }
 }
 
 test "the viewer clears the screen and fits the shown image by its shape in the middle of the lit box" {
@@ -80,7 +163,7 @@ test "the viewer clears the screen and fits the shown image by its shape in the 
     const cases = [_]Case{
         .{ .size = .{ .width = 140, .height = 40 }, .image = .init(3, 1920, 1080), .at = .{ .row = 2, .col = 3 + 3 }, .fit = .{ .width = 128, .height = 36 } },
         .{ .size = .{ .width = 140, .height = 40 }, .image = .init(4, 100, 400), .at = .{ .row = 2, .col = 3 + 58 }, .fit = .{ .width = 18, .height = 36 } },
-        .{ .size = .{ .width = 30, .height = 8 }, .image = .init(5, 300, 160), .at = .{ .row = 0, .col = 0 }, .fit = .{ .width = 30, .height = 8 } },
+        .{ .size = .{ .width = 30, .height = 8 }, .image = .init(5, 300, 160), .at = .{ .row = 0, .col = 1 }, .fit = .{ .width = 27, .height = 7 } },
     };
     for (cases) |case| {
         viewer.present(.{ .image = case.image, .at = 1, .count = 3, .caps = .{ .unicode = true } });
@@ -98,7 +181,7 @@ test "the viewer clears the screen and fits the shown image by its shape in the 
             try std.testing.expect((fit.cols == null) != (fit.rows == null));
             if (fit.cols) |cols| try std.testing.expectEqual(case.fit.width, cols);
             if (fit.rows) |rows| try std.testing.expectEqual(case.fit.height, rows);
-            try std.testing.expectEqual(case.fit.height, content.surface.size.height);
+            try std.testing.expectEqual(1, placed.options.z_index.?);
         };
         try std.testing.expectEqual(case.at, found.?);
     }
@@ -111,8 +194,8 @@ test "the viewer's box names the image and its keys, and shows the label when th
     var viewer: Self = .{};
     const Case = struct { count: u8, image: ?vaxis.Image, title: []const u8, keys: []const u8 };
     for ([_]Case{
-        .{ .count = 3, .image = .init(3, 1920, 1080), .title = "Image 2 of 3", .keys = "← → · ⌫ remove · esc" },
-        .{ .count = 2, .image = null, .title = "Image 2 of 2", .keys = "← → · ⌫ remove · esc" },
+        .{ .count = 3, .image = .init(3, 1920, 1080), .title = "Image 2 of 3", .keys = "←  →  -  +  esc Close" },
+        .{ .count = 2, .image = null, .title = "Image 2 of 2", .keys = "←  →  esc Close" },
     }) |case| {
         viewer.present(.{ .image = case.image, .at = 1, .count = case.count, .caps = .{ .unicode = true } });
         const layer = try viewer.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = 100, .height = 30 }, .cell_size = .{ .width = 10, .height = 20 } });
@@ -131,10 +214,10 @@ test "the viewer's box names the image and its keys, and shows the label when th
     const bottom = single.children[1].surface;
     var last: std.ArrayList(u8) = .empty;
     for (0..bottom.size.width) |col| try last.appendSlice(allocator, bottom.readCell(@intCast(col), bottom.size.height - 1).char.grapheme);
-    try std.testing.expect(std.mem.indexOf(u8, last.items, "← →") == null and std.mem.indexOf(u8, last.items, "⌫ remove · esc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last.items, "← →") == null and std.mem.indexOf(u8, last.items, "esc Close") != null);
 }
 
-test "a sent message's image has no remove and no arrows in its keys, only esc" {
+test "a sent message's image has zoom shortcuts but no removal or browse shortcuts" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -154,4 +237,40 @@ test "a sent message's image has no remove and no arrows in its keys, only esc" 
         try std.testing.expect(std.mem.indexOf(u8, keys.items, "backspace") == null);
         try std.testing.expect(std.mem.indexOf(u8, keys.items, "<") == null and std.mem.indexOf(u8, keys.items, "←") == null);
     }
+}
+
+test "image viewer fits controls without overlap across tiny and framed terminals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var viewer: Self = .{};
+    for ([_]bool{ true, false }) |unicode| for ([_]u16{ 0, 1, 2, 3, 7, 10, 20, 23, 24, 33, 34, 39, 40, 80 }) |width| for ([_]u16{ 0, 1, 2, 9, 10, 24 }) |height| {
+        errdefer std.debug.print("width={d} height={d} unicode={}\n", .{ width, height, unicode });
+        viewer.present(.{ .image = .init(1, 1200, 800), .at = 1, .count = 3, .caps = .{ .unicode = unicode } });
+        const ctx: vxfw.DrawContext = .{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{ .width = 10, .height = 20 } };
+        for ([_]model.Key{ .escape, .zoom_in }) |key| {
+            _ = viewer.viewport.key(.draft, key);
+            const layer = try viewer.widget().draw(ctx);
+            var hit: [80]bool = @splat(false);
+            for (std.enums.values(model.Key)) |action| {
+                const spot = viewer.controls.?.get(action) orelse continue;
+                try std.testing.expect(spot.col + spot.width <= width and spot.row == height - 1);
+                for (spot.col..spot.col + spot.width) |i| {
+                    try std.testing.expect(!hit[i]);
+                    hit[i] = true;
+                }
+            }
+            try std.testing.expectEqual(width > 0 and height > 1, viewer.controls.?.get(.escape) != null);
+            if (width == 0 or height == 0) continue;
+            const content = layer.children[0].surface;
+            for (content.buffer) |cell| if (cell.image) |placement| {
+                try std.testing.expectEqual(if (key == .escape) @as(i32, 1) else 2, placement.options.z_index.?);
+                if (key == .zoom_in) {
+                    const clip = placement.options.clip_region.?;
+                    try std.testing.expect(clip.width.? > 0 and clip.x.? + clip.width.? <= 1200);
+                    try std.testing.expect(clip.height.? > 0 and clip.y.? + clip.height.? <= 800);
+                }
+            };
+        }
+    };
 }

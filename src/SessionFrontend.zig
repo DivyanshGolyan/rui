@@ -1071,11 +1071,15 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
     const self: *Self = @ptrCast(@alignCast(raw));
     if (event == .mouse and event.mouse.type == .press) self.cancelReadingPosition();
     if (event == .focus_out) {
+        self.image_view.viewport.drag = null;
         if (self.blurDraft()) ctx.redraw = true;
         if (self.cancelSelections(.interaction)) ctx.redraw = true;
         return;
     }
     const mouse = if (event == .mouse) event.mouse else return;
+    if (self.app_hooks.root.input().onMain()) {
+        if (self.keptViewing()) |viewing| return self.viewerEvent(ctx, event, viewing);
+    }
     if (self.app_content.capturePointerLifecycle(ctx, mouse)) return;
     if (mouse.type == .press or mouse.type == .motion) return;
     if (!self.app_content.capturesSelection()) return;
@@ -1291,7 +1295,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
     self.cancelReadingPosition();
     const clear_armed = self.clear_arm.take();
     if (self.presence != .here) return;
-    if (self.keptViewing()) |viewing| return self.viewerKey(ctx, event, viewing);
+    if (self.keptViewing()) |viewing| return self.viewerEvent(ctx, event, viewing);
     const quote_held = self.app_content.cancelQuote();
     if (quote_held) ctx.redraw = true;
     var input = keypress.sessionInput(event, clipboard_image.command_key);
@@ -1613,7 +1617,7 @@ fn imageRemoved(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
 fn removeImage(self: *Self, index: usize) void {
     self.notice.update(.withdraw);
     self.input.dropImage(index);
-    _ = self.viewer.update(self.input.images().len, .close);
+    self.viewer.at = null;
 }
 
 fn wantedThumbnails(self: *Self) composer_thumbnails.Holding {
@@ -1680,13 +1684,14 @@ fn appImage(raw: *anyopaque, ctx: *vxfw.EventContext, opened: FeedView.Opened) !
 
 fn openViewer(self: *Self, ctx: *vxfw.EventContext, viewing: Viewing) void {
     self.app_hooks.root.input().invalidateClipboardDestination();
+    self.image_view = .{};
     switch (viewing) {
         .draft => |index| {
             self.history_viewing = null;
-            _ = self.viewer.update(self.input.images().len, .{ .open = index });
+            self.viewer.at = index;
         },
         .history => |opened| {
-            _ = self.viewer.update(self.input.images().len, .close);
+            self.viewer.at = null;
             self.history_viewing = opened;
         },
     }
@@ -1706,32 +1711,41 @@ fn expandedDiagram(self: *Self, digest: [32]u8) ?vaxis.Image {
     return viewer(diagrams.context, digest);
 }
 
+fn presentDraftImage(self: *Self, at: usize) void {
+    self.image_view.present(.{ .image = if (at < self.thumbnails_shown.len) self.thumbnails_shown[at] else null, .at = at, .count = self.input.images().len, .caps = self.app_hooks.caps.* });
+}
+
 fn imageCover(raw: *anyopaque) ?vxfw.Widget {
     const self: *Self = @ptrCast(@alignCast(raw));
     const viewing = self.keptViewing() orelse return null;
     switch (viewing) {
-        .draft => |at| {
-            const held = self.input.images().len;
-            self.image_view.present(.{ .image = if (at < self.thumbnails_shown.len) self.thumbnails_shown[at] else null, .at = at, .count = held, .caps = self.app_hooks.caps.* });
-        },
+        .draft => |at| self.presentDraftImage(at),
         .history => |opened| self.image_view.present(.{ .image = expandedDiagram(self, opened.digest) orelse thumbnailAt(self, opened.digest), .at = opened.at, .count = opened.count, .caps = self.app_hooks.caps.*, .keys = .history }),
     }
     return self.image_view.widget();
 }
 
-fn viewerKey(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, viewing: Viewing) void {
+fn viewerEvent(self: *Self, ctx: *vxfw.EventContext, event: vxfw.Event, viewing: Viewing) void {
     ctx.consumeEvent();
-    const press = switch (event) {
-        .key_press => |press| press,
+    const effect = switch (event) {
+        .key_press => |press| blk: {
+            const key = tui_keys.viewerKey(keypress.classify(press)) orelse return;
+            break :blk self.image_view.viewport.key(viewing, key);
+        },
+        .mouse => |mouse| self.image_view.pointer(viewing, mouse),
         else => return,
     };
-    const key = image_viewer.takes(viewing, tui_keys.viewerKey(keypress.classify(.{ .codepoint = press.codepoint }))) orelse return;
+    if (effect == .none) return;
     switch (viewing) {
-        .draft => if (self.viewer.update(self.input.images().len, .{ .key = key })) |index| {
-            self.notice.update(.withdraw);
-            self.input.dropImage(index);
+        .draft => |at| {
+            self.viewer.apply(self.input.images().len, effect);
+            if (self.viewer.at) |next| {
+                if (next != at) self.presentDraftImage(next);
+            }
         },
-        .history => self.history_viewing = null,
+        .history => if (effect == .close) {
+            self.history_viewing = null;
+        },
     }
     ctx.redraw = true;
 }
@@ -2603,6 +2617,107 @@ test "image viewer owns Tab, pointer and delayed paste over the split chat" {
     };
 }
 
+test "image viewer root sends SGR zoom and drag, shortcuts and keys to draft, sent image and diagram" {
+    const diagrams = @import("diagram_feed.zig");
+    const Fixture = struct {
+        fn at(_: *anyopaque, _: [32]u8) ?vaxis.Image {
+            return .init(42, 1000, 500);
+        }
+        fn start(_: *anyopaque, _: diagrams.Diagrams.Ticket, _: diagrams.Request) void {
+            unreachable;
+        }
+        fn cancel(_: *anyopaque, _: diagrams.Diagrams.Ticket) void {
+            unreachable;
+        }
+        fn draw(held: *HeldFrontend) !vxfw.Surface {
+            testEnsureQueue(&held.self);
+            return held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{ .width = 10, .height = 20 } });
+        }
+        fn thumbnails(_: *anyopaque, _: []const feed_window.Image) composer_thumbnails.Shown {
+            var shown: composer_thumbnails.Shown = @splat(null);
+            shown[0] = .init(1, 100, 100);
+            shown[1] = .init(2, 800, 100);
+            return shown;
+        }
+        fn sgr(ctx: *vxfw.EventContext, frame: vxfw.Surface, bytes: []const u8) !void {
+            var parser: vaxis.Parser = .{};
+            const result = try parser.parse(bytes, null);
+            try @import("testing/app_events.zig").mouse(ctx, frame, result.event.?.mouse);
+            try std.testing.expect(ctx.consume_event);
+        }
+    };
+    for (std.enums.values(enum { draft, sent, diagram })) |source| {
+        errdefer std.debug.print("source={s}\n", .{@tagName(source)});
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        try held.settle();
+        var ctx = held.context();
+        var previews: diagrams.Diagrams = .{ .context = held, .start = Fixture.start, .cancel = Fixture.cancel, .profile = .{ .renderer = "test", .backend = "test", .options = "", .fonts = "", .metrics = "" }, .viewer = Fixture.at };
+        const image = try Input.Image.validate(@embedFile("codecs/fixtures/image-input/pixel.png"));
+        for (0..2) |_| try held.self.input.addImage(image);
+        held.self.app_hooks.thumbnails = Fixture.thumbnails;
+        _ = try Fixture.draw(held);
+        if (source == .draft) {
+            try imageOpened(&held.self, &ctx, 0);
+        } else {
+            if (source == .diagram) held.self.app_hooks.diagrams = &previews else held.self.app_hooks.thumbnail_at = Fixture.at;
+            try appImage(&held.self, &ctx, .{ .digest = image.digest(), .at = 0, .count = 2 });
+        }
+        const viewer = &held.self.image_view;
+        var frame = try Fixture.draw(held);
+        try std.testing.expectEqual(null, viewer.controls.?.get(.left));
+        try std.testing.expectEqual(null, viewer.controls.?.get(.zoom_out));
+        try std.testing.expectEqual(source == .draft, viewer.controls.?.get(.right) != null);
+        for (0..8) |_| try Fixture.sgr(&ctx, frame, "\x1b[<64;46;12M");
+        try std.testing.expectEqual(2.0, viewer.viewport.scale());
+        frame = try Fixture.draw(held);
+        try std.testing.expect(std.mem.indexOf(u8, try held.rendered(frame), "200%") != null);
+        const before = viewer.viewport.center.x;
+        try Fixture.sgr(&ctx, frame, "\x1b[<0;46;12M");
+        try Fixture.sgr(&ctx, frame, "\x1b[<32;40;12M");
+        try Fixture.sgr(&ctx, frame, "\x1b[<0;40;12m");
+        try std.testing.expect(viewer.viewport.center.x > before);
+        try std.testing.expectEqual(null, viewer.viewport.drag);
+        try Fixture.sgr(&ctx, frame, "\x1b[<1;40;12M");
+        try std.testing.expectEqual(1.0, viewer.viewport.scale());
+        try held.keys("+=-\x1b[C");
+        try std.testing.expectApproxEqAbs(@sqrt(2.0), viewer.viewport.scale(), 0.0001);
+        if (source == .draft) try std.testing.expectEqual(0, held.self.viewer.at.?);
+        try held.keys("\x1b");
+        frame = try Fixture.draw(held);
+        if (source == .draft) {
+            try held.keys("\x1b[C++\x1b[C");
+            try Fixture.sgr(&ctx, frame, "\x1b[<64;46;12M");
+            frame = try Fixture.draw(held);
+            try std.testing.expectEqual(1, held.self.viewer.at.?);
+            try std.testing.expectEqual(2.0, viewer.viewport.scale());
+            try std.testing.expect(viewer.viewport.center.x > 0.5);
+            try held.keys("\x1b");
+            frame = try Fixture.draw(held);
+            try held.keys("\x1b[D\x1b[C+");
+            try Fixture.sgr(&ctx, frame, "\x1b[<1;46;12M");
+            frame = try Fixture.draw(held);
+            try std.testing.expect(std.mem.indexOf(u8, try held.rendered(frame), "141%") != null);
+            try held.keys("\x1b");
+            frame = try Fixture.draw(held);
+            const prev = viewer.controls.?.get(.left).?;
+            try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = @intCast(prev.row), .col = @intCast(prev.col), .button = .left, .type = .press, .mods = .{} });
+            try std.testing.expectEqual(0, held.self.viewer.at.?);
+            frame = try Fixture.draw(held);
+        }
+        const plus = viewer.controls.?.get(.zoom_in).?;
+        try std.testing.expectEqual(3, plus.width);
+        try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = @intCast(plus.row), .col = @intCast(plus.col), .button = .left, .type = .press, .mods = .{} });
+        try std.testing.expect(viewer.viewport.scale() > 1);
+        for (0..2) |i| {
+            frame = try Fixture.draw(held);
+            const esc = viewer.controls.?.get(.escape).?;
+            try @import("testing/app_events.zig").mouse(&ctx, frame, .{ .row = @intCast(esc.row), .col = @intCast(esc.col), .button = .left, .type = .press, .mods = .{} });
+            try std.testing.expectEqual(i == 0, held.self.keptViewing() != null);
+        }
+    }
+}
+
 test "an opened draft image takes the viewer's keys, and a place left by removals elsewhere never reopens it" {
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     const held = try HeldFrontend.create();
@@ -2614,9 +2729,9 @@ test "an opened draft image takes the viewer's keys, and a place left by removal
     try held.keys("\x1b[Cx");
     try std.testing.expectEqual(@as(?usize, 2), held.self.viewer.at);
     try std.testing.expectEqualStrings("", held.self.input.composition().bytes);
-    try held.keys("\x7f");
-    try std.testing.expectEqual(2, held.self.input.images().len);
-    try std.testing.expectEqual(@as(?usize, 1), held.self.viewer.at);
+    try held.keys("\x7f\x1b[3~");
+    try std.testing.expectEqual(3, held.self.input.images().len);
+    try std.testing.expectEqual(@as(?usize, 2), held.self.viewer.at);
     try held.keys("\x1b");
     try std.testing.expectEqual(@as(?usize, null), held.self.viewer.at);
     try held.keys("y");
@@ -2630,7 +2745,7 @@ test "an opened draft image takes the viewer's keys, and a place left by removal
     try std.testing.expectEqualStrings("yz", held.self.input.composition().bytes);
 }
 
-test "a sent message's image opens over the screen with esc alone, and only escape closes it" {
+test "a sent message's image opens over the screen and ignores draft navigation" {
     const held = try HeldFrontend.create();
     defer held.destroy();
     try held.settle();
