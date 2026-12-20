@@ -3628,6 +3628,7 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     defer storage.close() catch {};
     const state = storage.testingLane().engineOf().mysql.state;
     state.testing_drop_armed = true;
+    try std.testing.expectEqual(@as(usize, 0), (try storage.redoLost()).count());
     const Twice = struct {
         fn held(lane: *store_core.Lane, id: u64) !void {
             const mysql = engineOf(lane).mysql.state;
@@ -3640,8 +3641,12 @@ fn sh2_store_mysql_live_a_write_that_loses(converted: bool) !void {
     try std.testing.expect(storage.redoPending());
     try std.testing.expect(storage.testingLane().redoPending());
     try std.testing.expectEqual(@as(u64, 1), state.testing_shape.reconnects);
-    try storage.finishRedo();
+    const lost = try storage.redoLost();
+    try std.testing.expectEqual(@as(usize, 1), lost.count());
+    try std.testing.expect(lost.isSet(storage.testingLane().index));
+    try std.testing.expect(!storage.redoPending());
     try std.testing.expect(!storage.testingLane().redoPending());
+    try std.testing.expectEqual(@as(usize, 0), (try storage.redoLost()).count());
     try std.testing.expectEqual(@as(u64, 2), state.testing_shape.reconnects);
     state.testing_drop_armed = false;
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9000200)}));

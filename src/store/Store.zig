@@ -128,6 +128,7 @@ pub const TicketSet = struct {
         return set.items[0..set.len];
     }
 };
+pub const LostLanes = std.bit_set.IntegerBitSet(store_slice.max_count);
 pub const TicketTiming = @import("ticket_timing.zig").Publication;
 pub const TicketState = enum {
     durable,
@@ -192,6 +193,10 @@ pub const Store = struct {
     pub fn bindTo(self: *const Store, session: *const change_ring.Id) *Lane {
         const owned_lanes = self.lanes();
         return &owned_lanes[store_slice.home(session, @intCast(owned_lanes.len))];
+    }
+
+    pub fn homeOf(self: *const Store, session: *const change_ring.Id) u8 {
+        return store_slice.home(session, @intCast(self.lanes().len));
     }
 
     pub fn bindToRef(self: *const Store, session: []const u8) *Lane {
@@ -899,18 +904,25 @@ pub const Store = struct {
     }
 
     pub fn finishRedo(self: *Store) error{StoreFenced}!void {
+        _ = try self.redoLost();
+    }
+
+    pub fn redoLost(self: *Store) error{StoreFenced}!LostLanes {
         return self.queue().run(finishRedoHeld, self.bind(), .{});
     }
 
-    fn finishRedoHeld(lane: *Lane) error{StoreFenced}!void {
+    fn finishRedoHeld(lane: *Lane) error{StoreFenced}!LostLanes {
         const self = lane.host;
         for (self.lanes()) |*each| rewindLost(each);
         if (self.isFenced()) return error.StoreFenced;
+        var lost: LostLanes = .empty;
         for (self.lanes()) |*each| {
+            if (each.loss.redo_pending) lost.set(each.index);
             each.loss.lost_group = false;
             each.loss.redo_pending = false;
         }
         self.loss().redo.store(false, .release);
+        return lost;
     }
 
     pub fn notePass(self: *Store, reactor: anytype) void {

@@ -50,6 +50,10 @@ pub fn rerunAfter(ours: Owner, theirs: Owner) bool {
     return settle(ours, theirs) == .not_saved;
 }
 
+pub fn tailRecovers(lanes: u8) bool {
+    return lanes > 1;
+}
+
 test "SH-101 a lost COMMIT is saved, not saved or no longer ours by the owner row alone" {
     for ([_]Commit{ .open, .sent, .stood }) |commit| {
         for ([_]bool{ false, true }) |armed| {
@@ -175,4 +179,9 @@ test "SH-203 a lost connection or a group rolled back is given up and redone exa
     try std.testing.expect(rerunAfter(ours, ours));
     try std.testing.expect(!rerunAfter(ours, .{ .epoch = 5, .commit_seq = 10 }));
     try std.testing.expect(!rerunAfter(ours, .{ .epoch = 6, .commit_seq = 9 }));
+}
+
+test "SH-204 a lost tail is recovered only when another lane shares the store" {
+    try std.testing.expect(!tailRecovers(1));
+    try std.testing.expect(tailRecovers(2));
 }
