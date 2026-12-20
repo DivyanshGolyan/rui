@@ -3,6 +3,7 @@ import json
 import os
 import pty
 import select
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -33,7 +34,9 @@ STATE = "state".ljust(512, "h")
 
 
 def pressure():
-    return int(Path("/proc/pressure/memory").read_text().splitlines()[0].split("total=")[1])
+    vm = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+    stalls = int(Path("/proc/pressure/memory").read_text().splitlines()[0].split("total=")[1])
+    return stalls, int(vm["pswpin"]), int(vm["pswpout"])
 
 
 def sample(pid):
@@ -300,7 +303,7 @@ def exercise(binary, root, host_env=None):
         assert echoed == [STATE.encode()] * turns.count and not endpoint.resets
         assert len(endpoint.streams) == HELD + 2 * turns.count + 2 * WORKERS
     if pressure() != start_pressure:
-        raise ValueError("memory pressure during trial")
+        raise ValueError("memory pressure or system paging during trial")
     with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute(
             "select count(*),sum(openai_listed),sum(context_window=1000001) from model_fact"
@@ -401,9 +404,19 @@ def trial(binary, host_env=None):
         return exercise(binary, root, host_env)
 
 
+def timeout_trial(signum, frame):
+    raise TimeoutError("long-lived Host trial exceeded three minutes")
+
+
 if __name__ == "__main__":
     memory.host_process.enter()
     binary = Path(sys.argv[1]).resolve()
     with binary.open("rb") as file:
         os.fsync(file.fileno())
-    print(json.dumps(trial(binary)))
+    signal.signal(signal.SIGALRM, timeout_trial)
+    signal.alarm(180)
+    try:
+        print(json.dumps(trial(binary)))
+    except (TimeoutError, ValueError) as error:
+        print(json.dumps({"invalid": memory.reason(error)}))
+        sys.exit(2)

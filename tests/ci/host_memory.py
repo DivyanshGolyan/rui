@@ -314,7 +314,7 @@ def measure(binary: Path) -> Readings:
     finally:
         os.close(descriptor)
     rows = {}
-    with tempfile.TemporaryDirectory(prefix="rui-host-memory-", dir="/tmp") as temporary:
+    with tempfile.TemporaryDirectory(prefix="rui-host-memory-") as temporary:
         root = host_process.canonical_fixture_root(temporary)
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", root / "key.pem",
                         "-out", root / "cert.pem", "-days", "1", "-subj", "/CN=localhost",
@@ -333,13 +333,16 @@ def measure(binary: Path) -> Readings:
 
 def history_runs(binary):
     trials = []
-    for _ in range(3):
+    for index in range(3):
         try:
-            output = subprocess.check_output([sys.executable, "-B", Path(__file__).with_name("busy_host.py"), binary],
-                                             timeout=180, text=True)
-            trials.append(host_history.metrics(json.loads(output)))
+            result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("busy_host.py"), binary],
+                                    text=True, stdout=subprocess.PIPE)
+            if result.returncode == 2 and result.stdout:
+                return f"trial {index + 1}: {json.loads(result.stdout)['invalid']}"
+            result.check_returncode()
+            trials.append(host_history.metrics(json.loads(result.stdout)))
         except (Exception, SystemExit) as error:
-            return reason(error)
+            return f"trial {index + 1}: {reason(error)}"
     return trials
 
 
@@ -378,7 +381,8 @@ def summary(version, machine, readings, judged):
     if readings.history is not None:
         lines.extend(["", "**Long-lived Host, seven model calls held until drain** (diagnostic, KiB). "
                       "Each run follows one Host. Growth is paired within a run. The transfer peak is sampled "
-                      "separately from the quiet readings. Swapped or pressure-affected trials are invalid.", "",
+                      "separately from the quiet readings. Swapped or pressure-affected trials are invalid. "
+                      "This workload has not been shown to cover sustained memory in normal use.", "",
                       "| Stage | Metric | Runs | Median | Range |", "| --- | --- | --- | --- | --- |"])
         if isinstance(readings.history, str):
             lines.append(table_row("Long-lived Host", "Private_Dirty", readings.history))
