@@ -14,7 +14,7 @@ const NodeId = Sources.NodeId;
 
 pub const most_decisions = 40;
 
-const os_reaching_namespaces = [_][]const u8{ "std.posix", "std.os", "std.c", "std.process", "std.Thread", "std.net", "std.time", "std.fs", "std.Io" };
+const system = [_][]const u8{ "std.posix", "std.os", "std.c", "std.process", "std.Thread", "std.net", "std.time", "std.fs", "std.Io" };
 
 const values = [_][]const u8{
     "std.Io.Writer",               "std.Io.Reader",               "std.Io.Timestamp",          "std.Io.Clock.Timestamp",
@@ -184,7 +184,7 @@ pub fn namesIo(ast: *const Ast, decl: Ast.Node.Index, binds_c: bool) ?[]const u8
         var buffer: [128]u8 = undefined;
         const path = dotted(ast, token, last, &buffer);
         if (startsWithAny(&values, path)) continue;
-        for (os_reaching_namespaces) |namespace| {
+        for (system) |namespace| {
             if (std.mem.startsWith(u8, path, namespace) and (path.len == namespace.len or path[namespace.len] == '.')) return namespace;
         }
     }
