@@ -1644,7 +1644,13 @@ fn drawScreen(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
     }
     if (self.app_hooks.diagrams) |diagrams| {
         const viewer = if (self.history_viewing) |opened| @import("diagram_feed.zig").Viewing.init(opened.digest, ctx.cell_size, self.app_hooks.root.coverSize()) else null;
-        if (diagrams.finishFrame(viewer, self.viewCaps(), self.keptViewing() != null)) surface = try self.app_screen.widget().draw(ctx);
+        const caps = self.viewCaps();
+        const covered = self.keptViewing() != null;
+        const result = diagrams.finishFrame(viewer, caps, covered);
+        if (result != .stable) surface = try self.app_screen.widget().draw(ctx);
+        if (result == .remeasure and diagrams.finishFrame(viewer, caps, covered) == .repaint) {
+            surface = try self.app_screen.widget().draw(ctx);
+        }
     }
     return surface;
 }
@@ -14836,11 +14842,14 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     previews.install(&held.screen.feed, key);
     try Helper.compactSearch(held);
     attachments.entries[0] = .{ .digest = @splat(42), .image = .init(99, 4096, 2048) };
-    _ = try drawPictured(held);
+    const denied = try drawPictured(held);
+    try std.testing.expect(screenTextPoint(denied, "Load", 0, 0) != null);
     try std.testing.expect(runtime.task.thread == null);
     try std.testing.expectEqual(99, attachments.lookup(@splat(42)).?.id);
     attachments.entries[0] = null;
-    _ = try drawPictured(held);
+    const loading = try drawPictured(held);
+    try std.testing.expect(screenTextPoint(loading, "Load", 0, 0) == null);
+    try std.testing.expect(Helper.placement(loading) == null);
     try Helper.wait(&runtime);
     try std.testing.expectEqual(0, bytes.written().len);
     _ = try drawPictured(held);
@@ -14929,16 +14938,21 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     try std.testing.expectEqual(before, bytes.written().len);
     try std.testing.expectEqual(0, runtime.count);
 
-    const tall = "flowchart TD\nA --> B\nB --> C\nC --> D\nD --> E\nE --> F\nF --> G\nG --> H\n";
+    const tall = "flowchart TD\nA --> B\nB --> C\nC --> D\nD --> E\nE --> F\nF --> G\nG --> H\nH --> I\nI --> J\nJ --> K\nK --> L\n";
     const second: feed_window.Key = .{ .position = 2 };
     try held.screen.feed.append(&.{.{ .key = second, .text = .{ .bytes = tall } }});
     previews.beginRead().add(second, 0, tall);
     previews.install(&held.screen.feed, second);
+    previews.beginRead().add(key, 0, "flowchart LR\nLoad --> Save\n");
+    previews.install(&held.screen.feed, key);
     _ = try drawPictured(held);
+    try std.testing.expectEqual(2, previews.demand.visible);
     try Helper.wait(&runtime);
     const shown = Helper.placement(try drawPictured(held)) orelse return error.MissingTallPreview;
     const image = runtime.lookup(self.app_content.tileImages()[0].digest).?;
-    try std.testing.expect(image.height > self.app_content.size.height * 20);
+    try std.testing.expect(image.height > self.app_content.size.height * 40);
+    try std.testing.expectEqual(1, previews.demand.count);
+    try std.testing.expect(runtime.task.thread == null);
     try held.screen.feed.append(&.{.{ .key = .{ .position = 3 }, .text = .{ .bytes = @as([48]u8, @splat(10)) ++ "after\n" } }});
     for (0..2) |_| {
         try std.testing.expect(Helper.placement(try drawPictured(held)) == null);
@@ -14946,11 +14960,24 @@ test "Mermaid runtime uploads rendered Markdown once, expands, releases and reco
     }
     for (0..50) |_| {
         self.app_content.scroll(-1);
-        _ = try drawPictured(held);
+        try std.testing.expect(Helper.placement(try drawPictured(held)) == null);
         if (runtime.task.thread != null) break;
     }
     try Helper.wait(&runtime);
-    const restored = Helper.placement(try drawPictured(held)) orelse return error.MissingRestoredPreview;
+    try std.testing.expect(Helper.placement(try drawPictured(held)) == null);
+    try std.testing.expectEqual(1, runtime.count);
+    const warm = bytes.written().len;
+    const restored = for (0..self.app_content.size.height) |_| {
+        self.app_content.scroll(-1);
+        if (Helper.placement(try drawPictured(held))) |placement| break placement;
+    } else return error.MissingRestoredPreview;
+    try std.testing.expectEqual(warm, bytes.written().len);
+    self.app_content.scroll(1);
+    try std.testing.expect(Helper.placement(try drawPictured(held)) == null);
+    try std.testing.expectEqual(1, runtime.count);
+    self.app_content.scroll(-1);
+    try std.testing.expectEqual(restored.img_id, Helper.placement(try drawPictured(held)).?.img_id);
+    try std.testing.expectEqual(warm, bytes.written().len);
     try std.testing.expect(restored.img_id != shown.img_id);
     const crop = restored.options.clip_region orelse return error.MissingBottomCrop;
     try std.testing.expectEqual(image.height, (crop.y orelse 0) + crop.height.?);
