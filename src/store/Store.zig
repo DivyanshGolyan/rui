@@ -3044,6 +3044,10 @@ pub const Store = struct {
         return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.load(.acquire);
     }
 
+    pub fn stagedWrites(self: *const Store) u64 {
+        return @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).staged_writes.load(.acquire);
+    }
+
     fn controlCommitted(self: *Store) void {
         _ = @as(*OutOfLine, @fieldParentPtr("ring", self.changes)).control_generation.fetchAdd(1, .release);
     }
@@ -3797,6 +3801,7 @@ const OutOfLine = struct {
     ids: HostValues,
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
+    staged_writes: std.atomic.Value(u64) = .init(0),
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     settled_generation: std.atomic.Value(u64),
@@ -3880,6 +3885,7 @@ fn createRing() error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.pump = .{ .pairs = .init(@intCast(owned.lanes.len)) };
     owned.model_timings = .{};
     owned.control_generation = .init(0);
+    owned.staged_writes = .init(0);
     owned.commit_wake = .init(null);
     owned.commit_subscriber = .init(null);
     owned.settled_generation = .init(0);
@@ -4055,6 +4061,7 @@ pub const Entry = struct {
             if (@import("builtin").is_test) if (untouchedForTesting(self.lane)) |id|
                 std.debug.panic("rows of Session {s} changed, but the entry point that changed them did not touch it", .{&id});
             self.lane.staged += 1;
+            _ = @as(*OutOfLine, @fieldParentPtr("ring", store.changes)).staged_writes.fetchAdd(1, .release);
             self.lane.outbox.stage(&self.lane.shard.touched, self.lane.staged);
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
             self.lane.survey.kept = if (self.lane.survey.kept == .fresh) .ready else .none;
