@@ -852,6 +852,15 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                     const row = page.rows[0];
                     try std.testing.expect(row.settled and !row.claimed and row.retry_due_ms == null);
                     try std.testing.expectEqualDeep(failure.evidence(), row.evidence.?);
+                    const activity = try store_core.activityPageForTesting(&storage, .{ .session = session, .kinds = .initOne(.turn_ended) });
+                    const presentation = @import("../../failure_presentation.zig");
+                    var buffer: [1024]u8 = undefined;
+                    var writer = std.Io.Writer.fixed(&buffer);
+                    for ([_]api.Row{ row, activity.items[0].value.turn_ended.diagnostic.? }) |observed| {
+                        writer.end = 0;
+                        try presentation.describe(observed, .{}).writeCopy(&writer, session.bytes[0..6].*);
+                        try std.testing.expect(std.mem.startsWith(u8, writer.buffered(), "Rui doesn't support this reply format (UnsupportedMessagePhase)."));
+                    }
                     try std.testing.expectEqual(binding.operation_id, row.subject.model.operation);
                     try std.testing.expectEqual(binding.attempt_ordinal, row.subject.model.attempt);
                     const bytes = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 64 * 1024, .full);
