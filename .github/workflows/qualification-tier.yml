@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      # Draft reservations are visible only with push access. This job never writes.
+      # GitHub: draft releases are visible only with push access.
       contents: write
     outputs:
       version: ${{ steps.plan.outputs.version }}

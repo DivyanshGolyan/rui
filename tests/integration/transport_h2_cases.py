@@ -86,10 +86,9 @@ def place_sqlite_temp_files(root):
     os.environ[SQLITE_TEMP] = str(directory)
 
 
+# SQLite 3.54: a spilling statement lazily opens a temp file, named etilqs_* or, on Linux,
+# an unnamed O_TMPFILE '#inode (deleted)'.
 def open_descriptors(pid):
-    """Descriptors pid holds open, less SQLite's temp files. SQLite opens one lazily when a statement first
-    spills, named etilqs_* or, since 3.54 on Linux, an unnamed O_TMPFILE '#inode (deleted)'; only the
-    directory place_sqlite_temp_files gives the Host identifies both."""
     directory = os.path.join(os.environ[SQLITE_TEMP], "")
     return sum(directory not in name for name in os_semantics.open_descriptor_names(pid))
 

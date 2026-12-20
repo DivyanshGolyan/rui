@@ -47,8 +47,7 @@ int rui_bash_observe(pid_t pid, struct rui_bash_observation *observation) {
     switch (info.si_code) {
     case CLD_EXITED:
         observation->kind = 1;
-        /* Darwin waitid can retain the full exit value; waitpid exposes only
-           its low byte. Keep observation and final reap on the same status. */
+        /* Darwin: waitid can report the full exit value; waitpid reports only its low byte. */
         observation->value = (uint8_t)info.si_status;
         break;
     case CLD_KILLED:
@@ -294,7 +293,7 @@ static int child_fd(int *fd) {
     return 0;
 }
 
-/* posix_spawnp searches ambient PATH. A configured child uses its own PATH. */
+/* POSIX: posix_spawnp searches the caller's PATH, not the PATH in envp. */
 static int spawn_from_environment(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
                                   const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
     if (strchr(path, '/') != NULL) return posix_spawn(pid, path, actions, attributes, argv, envp);

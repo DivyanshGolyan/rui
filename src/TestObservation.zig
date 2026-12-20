@@ -9,7 +9,8 @@ const TestHold = struct {
 };
 
 pub const Plan = enum { control, control_peers, status, stop, list, transport, dispatch, interrupt, recovery, managed, bash_cleanup, bash_pipes, execution, sqlite, request_wait, mixed_timing };
-pub const record_bytes = 512; // POSIX minimum atomic pipe-write size.
+// POSIX: PIPE_BUF is at least 512, the largest write every system keeps atomic on a pipe.
+pub const record_bytes = 512;
 const header_bytes = 28;
 const Shared = extern struct {
     version: u64,

@@ -467,15 +467,13 @@ fn planTemplate(storage: *Store, comptime template: rsql.Template, args: anytype
     try use(storage);
     try sendTemplate("EXPLAIN FORMAT=TREE ", template, args);
     const text = try readPlan(&root, out);
-    // A key that names no row is a const-table miss: MySQL plans no access path at all, so the plan proves nothing
-    // about the statement's probes. Bind a row that exists.
+    // MySQL: a key that names no row is a const-table miss, planned as "Zero rows" with no access path.
     if (std.mem.startsWith(u8, text, "-> Zero rows")) {
         std.debug.print("MySQL planned no access path, since a bound key names no row:\n{s}", .{text});
         return error.PlanBindsNoRow;
     }
-    // A statement whose every table MySQL reads while optimizing (a key-bound row and the probes that follow from it
-    // alone) plans as rows fetched before execution: none of its probes shows, so the plan proves nothing either. Plan
-    // such a probe over a statement that drives it once per row.
+    // MySQL: a statement whose every table is read while optimizing plans as "Rows fetched before execution",
+    // and none of its probes shows.
     if (std.mem.startsWith(u8, text, "-> Rows fetched before execution") and std.mem.indexOf(u8, text, " using ") == null) {
         std.debug.print("MySQL read every table while optimizing, so the plan shows no probe:\n{s}", .{text});
         return error.PlanShowsNoProbe;

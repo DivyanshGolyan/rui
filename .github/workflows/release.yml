@@ -121,10 +121,7 @@ jobs:
           } > notes.md
           GH_TOKEN="$RELEASE_TOKEN" python3 -B tests/ci/release.py publish "$VERSION" "$SHA" dist notes.md --npm-output "$GITHUB_OUTPUT"
   npm_publish:
-    # Publishes the npm tarballs after the GitHub release; scripts/publish.mjs reads their manifests
-    # and orders dependencies first. npm trusted publishing (OIDC) authenticates it: each package
-    # trusts this repository's promote.yml, the workflow that calls this one. No token is stored.
-    # A rerun skips versions npm already has.
+    # npm: trusted publishing (OIDC) trusts the calling workflow, so each package names promote.yml.
     needs: publish
     if: ${{ inputs.version != '' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04

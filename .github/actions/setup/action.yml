@@ -152,7 +152,7 @@ runs:
       if: ${{ (inputs.compiled != 'true' || inputs.packages-from-artifact != 'true') && (inputs.cold == 'true' || steps.caches.outputs.packages-hit != 'true') }}
       shell: bash
       env:
-        # GitHub-hosted archives come through the API, which anonymous load shedding spares.
+        # GitHub: anonymous load shedding spares API downloads.
         GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail

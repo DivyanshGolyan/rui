@@ -37,7 +37,7 @@ import zlib
 from urllib.parse import quote
 
 CACHE = pathlib.Path(os.environ.get("VERIFY_RUI_CACHE", pathlib.Path.home() / ".cache/verify-rui"))
-SCRATCH_PARENT = pathlib.Path("/private/tmp" if sys.platform == "darwin" else "/tmp")  # short paths: Unix socket limits
+SCRATCH_PARENT = pathlib.Path("/private/tmp" if sys.platform == "darwin" else "/tmp")  # POSIX: sun_path caps a Unix socket path near 104 bytes.
 HERE = pathlib.Path(__file__).resolve()
 if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_screen.py").is_file():
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
@@ -765,9 +765,7 @@ def tap_main(args):
         if slave > 2:
             os.close(slave)
         os.chdir(args.cwd)
-        # stty -g on this same tty before and after the target: the inner tty is
-        # revoked for the tap once its session leader exits (macOS), so the
-        # wrapper shell, not the tap, observes the restored termios.
+        # macOS: a pty is revoked for other readers once its session leader exits.
         wrapper = ('stty -g > "$1/stty-before.txt"; shift; "$@"; rc=$?; '
                    'stty -g > "$VERIFY_RUI_TERM/stty-after.txt"; printf "%s\\n" "$rc" > "$VERIFY_RUI_TERM/target-rc.txt"; exit "$rc"')
         loaded = json.loads(pathlib.Path(args.env[1:]).read_text()) if args.env.startswith("@") else json.loads(args.env)
@@ -1310,7 +1308,7 @@ def cmd_term(args):
             server_pid = int(run.tmux("display-message", "-p", "#{pid}").stdout.strip())
             run.own("tmux-server", server_pid, socket=str(run.sock))
         else:
-            # tmux 3.4 exits if it makes a window while window-size is manual.
+            # tmux 3.4: the server exits if it makes a window while window-size is manual.
             size_mode = run.tmux("show-options", "-gv", "window-size").stdout.strip()
             run.tmux("set-option", "-g", "window-size", "latest")
             run.tmux("new-window", "-d", "-t", "verify-rui", "-n", name, "-c", run.project, pane_cmd)
@@ -1381,7 +1379,7 @@ def cmd_send(args):
     elif args.hex is not None:
         payload, tmux_args = bytes.fromhex(args.hex), None
     else:
-        # Exact bytes even through tmux: tmux key names differ (Esc is literal text there).
+        # tmux: send-keys names differ from these keys (Esc is literal text there).
         payload = b"".join(KEYS[k] for k in args.keys)
         tmux_args = None
     via = args.via or ("fifo" if record["surface"] in ("pty", "tmux-client") else "tmux")
