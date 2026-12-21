@@ -4827,6 +4827,10 @@ fn showStaged(self: *Self) !void {
     };
     const placement = try FeedPolicy.land(landing_read, page, self.job.revealed(), .{ .low = window.low, .high = window.high, .high_continues = window.highContinues() }, rows);
     if (placement == .stale) return;
+    if (landing_read == .opening) window.last_scanned_step = null;
+    if (landing_read == .opening or read == .scan) {
+        for (rows) |*row| window.observeTail(row.steps.closed(row.key, row.at), placement == .count_only);
+    }
     if (read == .scan) self.unseen.update(.{ .scanned = .{ .rows = result.new_rows, .following = self.screen.anchor.following() } });
     const stage = switch (placement) {
         .stale, .count_only => return,
@@ -11084,6 +11088,36 @@ test "SessionFrontend Page Up reaches the earlier answer with seven grouped rang
     frontend.toggleGroup(key);
     try std.testing.expectEqual(range, window.stepsAt(key).collapsed);
     try std.testing.expectEqual(513, window.high.?.position);
+}
+
+test "SessionFrontend feed updates the open tail during a detached scan without moving the viewport" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    try fixture.beginScroll();
+    defer held.root.endSwitch();
+    const window = &held.screen.feed;
+    const range: feed_window.StepRange = .{ .first = .{ .position = 1, .ordinal = 0 }, .last = .{ .position = 501, .ordinal = 0 }, .first_at = 10, .last_at = 900, .count = 501 };
+    try fixture.page(.opening, &.{.{ .key = 1, .text = "\n", .steps = .{ .collapsed = range } }}, true, true);
+    const first = feed_window.Key.from(range.first);
+    try std.testing.expectEqual(2, window.showMembers(range, &.{
+        .{ .key = first, .text = .{ .bytes = "Read files\n" }, .joins_group = true, .steps = .{ .member = range } },
+        .{ .key = .{ .position = 2 }, .text = .{ .bytes = "List files\n" }, .joins_group = true, .steps = .{ .member = range } },
+    }).?);
+    held.screen.anchor.apply(.{ .pin = .{ .key = first } });
+    const pin = held.screen.anchor.anchor;
+    const added: feed_window.StepRange = .{ .first = .{ .position = 502, .ordinal = 0 }, .last = .{ .position = 506, .ordinal = 0 }, .first_at = 910, .last_at = 1000, .count = 5 };
+    try fixture.page(.scan, &.{
+        .{ .key = 502, .text = "\n", .steps = .{ .collapsed = added } },
+        .{ .key = 507, .text = "Latest answer\n" },
+    }, false, true);
+    try std.testing.expectEqual(506, window.stepsAt(first).member.count);
+    try std.testing.expectEqual(1000, window.moreMembers(false).?.last_at);
+    try fixture.page(.scan, &.{.{ .key = 508, .text = "Unrelated call\n", .steps = .single }}, false, true);
+    try std.testing.expectEqual(506, window.moreMembers(false).?.count);
+    try std.testing.expectEqual(2, window.count);
+    try std.testing.expectEqual(2, window.high.?.position);
+    try std.testing.expectEqual(pin, held.screen.anchor.anchor);
 }
 
 test "SessionFrontend Page Up reaches both sides of folded runs under entry and byte pressure" {

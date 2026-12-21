@@ -81,7 +81,7 @@ pub const Steps = union(enum) {
         return .{ .first = key.address(), .last = key.address(), .first_at = at, .last_at = at, .count = 1 };
     }
 
-    fn closed(self: Steps, key: Key, at: u64) ?StepRange {
+    pub fn closed(self: Steps, key: Key, at: u64) ?StepRange {
         return switch (self) {
             .ordinary, .member => null,
             .collapsed => |range| range,
@@ -516,6 +516,7 @@ pub const Window = struct {
     projected: std.AutoHashMapUnmanaged(Key, Steps) = .empty,
     reopen_above: ?StepRange = null,
     reopen_below: ?StepRange = null,
+    last_scanned_step: ?Key = null,
     at_start: bool = false,
     at_end: bool = false,
     low: ?Key = null,
@@ -777,6 +778,27 @@ pub const Window = struct {
         };
     }
 
+    fn extendMembers(self: *Window, old: StepRange, combined: StepRange) void {
+        var members = self.projected.valueIterator();
+        while (members.next()) |steps| {
+            if (steps.* == .member and std.meta.eql(steps.member.first, old.first)) steps.member = combined;
+        }
+        self.revision +%= 1;
+    }
+
+    pub fn observeTail(self: *Window, incoming: ?StepRange, detached: bool) void {
+        const previous = self.last_scanned_step;
+        self.last_scanned_step = if (incoming) |range| .from(range.last) else null;
+        if (!detached or self.count == 0) return;
+        const edge = self.stepsAt(self.entries[self.count - 1].key);
+        if (edge != .member) return;
+        const last = previous orelse return;
+        const next = incoming orelse return;
+        if (last.order(.from(edge.member.last)) == .eq and last.order(.from(next.first)) == .lt) {
+            self.extendMembers(edge.member, Steps.join(edge.member, next));
+        }
+    }
+
     pub const Extension = enum { separate, joined, expand };
 
     pub fn extendGroup(self: *Window, entry: Entry, backward: bool, anchor: *Feed) Error!Extension {
@@ -796,11 +818,7 @@ pub const Window = struct {
                 try self.rememberGroup(combined);
                 _ = self.tools.groups.remove(.from(old.first));
             }
-            var members = self.projected.valueIterator();
-            while (members.next()) |steps| {
-                if (steps.* == .member and std.meta.eql(steps.member.first, old.first)) steps.member = combined;
-            }
-            self.revision +%= 1;
+            self.extendMembers(old, combined);
             return .expand;
         }
         if (edge.pieces != 1) return .separate;
