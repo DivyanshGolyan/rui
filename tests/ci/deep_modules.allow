@@ -22,6 +22,7 @@ field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.feed
 field-leak app_input.Frame.modal
 field-leak feed_window.Window.document
+field-leak input_media.Scanner.length
 field-leak model_adapter.Preparation.page
 field-leak model_adapter.Preparation.request
 field-leak model_adapter.Preparation.settings
@@ -72,9 +73,11 @@ shallow-module server_host
 shallow-module session_chrome
 shallow-module stderr
 shallow-module store/domain/content
+shallow-module store/domain/session_facts
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
+core-read marks.Say.words
 shell-root Overview.appEvent 68 the app tick; a fixed script of pumps, each feeding one core event
 shell-root Overview.run 62 terminal app startup and teardown; owns the screen, scratch and app lifetimes
 shell-decision SessionFrontend.settleReader 48
