@@ -1054,7 +1054,7 @@ pub const Store = struct {
         if (std.mem.indexOfScalar(bool, closed[0..all.len], false) != null) return error.StoreFenced;
     }
 
-    const GroupEnd = enum { pass_end, writer, writer_may_hold };
+    const GroupEnd = enum { pass_end, writer };
 
     fn closeGroups(set: []const *Lane, end: GroupEnd, cause: CommitCause, follow: ?*PreflightRead, ok: []bool) void {
         comptime std.debug.assert(@sizeOf([compiled_lanes]GroupCommit) <= 40 * 1024);
@@ -1071,7 +1071,7 @@ pub const Store = struct {
             done.* = true;
             if (end == .pass_end and !write_batch.outlived(lane.shard.batch)) continue;
             executors[i] = .{ .lane = lane, .follow = follow };
-            const offer: ?write_batch.Group = if (end == .writer_may_hold) lane.groupFacts() else null;
+            const offer: ?write_batch.Group = if (end == .writer) lane.groupFacts() else null;
             begun[i] = executors[i].beginGroup(offer, cause, &closing[i]);
         }
         var members: [compiled_lanes]engine_api.Member = undefined;
@@ -4340,10 +4340,10 @@ pub const Lane = struct {
         return executor.finishGroup(if (may_hold) lane.groupFacts() else null, .retry);
     }
 
-    fn finishSet(contexts: []const *anyopaque, may_hold: bool, ok: []bool) void {
+    fn finishSet(contexts: []const *anyopaque, ok: []bool) void {
         var refs: [compiled_lanes]*Lane = undefined;
         for (contexts, 0..) |context, i| refs[i] = fromContext(context);
-        Store.closeGroups(refs[0..contexts.len], if (may_hold) .writer_may_hold else .writer, .retry, null, ok);
+        Store.closeGroups(refs[0..contexts.len], .writer, .retry, null, ok);
     }
 
     fn batchClosed(context: *anyopaque) bool {

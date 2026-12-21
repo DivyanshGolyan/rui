@@ -54,7 +54,7 @@ pub const Queue = struct {
     pub const Batch = struct {
         start: *const fn (*anyopaque) void,
         finish: *const fn (*anyopaque, may_hold: bool) bool,
-        finish_set: *const fn ([]const *anyopaque, bool, []bool) void,
+        finish_set: *const fn ([]const *anyopaque, []bool) void,
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
@@ -220,7 +220,7 @@ pub const Queue = struct {
             if (item.began) if (item.after) |after| after(item);
             contexts[index] = item.context;
         }
-        self.batch.finish_set(contexts[0..items.len], true, finished[0..items.len]);
+        self.batch.finish_set(contexts[0..items.len], finished[0..items.len]);
         for (items, 0..) |*item, index| {
             outcomes[index] = self.closeBatch(item.context, owner_only.observed, finished[index], item, rerunItem);
         }
@@ -686,8 +686,8 @@ const Batches = struct {
         return !self.fail;
     }
 
-    fn finishSet(contexts: []const *anyopaque, may_hold: bool, ok: []bool) void {
-        for (contexts, ok) |context, *done| done.* = finish(context, may_hold);
+    fn finishSet(contexts: []const *anyopaque, ok: []bool) void {
+        for (contexts, ok) |context, *done| done.* = finish(context, true);
     }
 };
 
@@ -867,8 +867,8 @@ test "a drain finishes each context before the next and retries only the lost pa
             return !self.lost;
         }
 
-        fn finishSet(contexts: []const *anyopaque, may_hold: bool, ok: []bool) void {
-            for (contexts, ok) |context, *done| done.* = finish(context, may_hold);
+        fn finishSet(contexts: []const *anyopaque, ok: []bool) void {
+            for (contexts, ok) |context, *done| done.* = finish(context, true);
         }
 
         fn recover(raw: *anyopaque) bool {
