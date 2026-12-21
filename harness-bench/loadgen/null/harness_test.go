@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"rui/tests/loadgen/codec/responses"
+	"harnessbench/loadgen/codec/responses"
 )
 
 type request struct {

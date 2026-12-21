@@ -9,7 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 
-	"rui/tests/loadgen/core"
+	"harnessbench/loadgen/core"
 )
 
 type timing struct {
