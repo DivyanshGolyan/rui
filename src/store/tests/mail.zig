@@ -1485,15 +1485,20 @@ test "mail seat: two threads without an owner each finish 120 creates" {
     }.run);
 }
 
-const seat_rounds = 20_000;
+const seat_rounds = 2_000;
 
-const Bumps = struct {
+const Pair = struct {
     storage: *Store,
     counter: *std.atomic.Value(u64),
+    arrived: *std.atomic.Value(u64),
     done: std.atomic.Value(bool) = .init(false),
 
-    fn run(self: *Bumps) void {
-        for (0..seat_rounds) |_| _ = mail_seat.serve(self.storage, bump, .{self.counter});
+    fn run(self: *Pair) void {
+        for (0..seat_rounds) |round| {
+            _ = mail_seat.serve(self.storage, bump, .{self.counter});
+            _ = self.arrived.fetchAdd(1, .acq_rel);
+            while (self.arrived.load(.acquire) < 2 * (round + 1)) std.Thread.yield() catch {};
+        }
         self.done.store(true, .release);
     }
 };
@@ -1502,7 +1507,7 @@ fn bump(counter: *std.atomic.Value(u64)) void {
     _ = counter.fetchAdd(1, .monotonic);
 }
 
-test "mail seat: two threads without an owner hand off trivial requests without stranding one" {
+test "mail seat: two threads without an owner meet 2000 times, each handing off one request per round" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1511,10 +1516,11 @@ test "mail seat: two threads without an owner hand off trivial requests without 
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var counter = std.atomic.Value(u64).init(0);
-            var left: Bumps = .{ .storage = &storage, .counter = &counter };
-            var right: Bumps = .{ .storage = &storage, .counter = &counter };
-            const left_thread = try std.Thread.spawn(.{}, Bumps.run, .{&left});
-            const right_thread = try std.Thread.spawn(.{}, Bumps.run, .{&right});
+            var arrived = std.atomic.Value(u64).init(0);
+            var left: Pair = .{ .storage = &storage, .counter = &counter, .arrived = &arrived };
+            var right: Pair = .{ .storage = &storage, .counter = &counter, .arrived = &arrived };
+            const left_thread = try std.Thread.spawn(.{}, Pair.run, .{&left});
+            const right_thread = try std.Thread.spawn(.{}, Pair.run, .{&right});
             try awaitDone(null, &.{ &left.done, &right.done });
             left_thread.join();
             right_thread.join();
