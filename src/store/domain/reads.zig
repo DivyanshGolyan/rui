@@ -137,6 +137,7 @@ pub const read_failures = .{
     .{ public_entry, error.ConversationReadFailed },
     .{ activity_entry, error.ActivityReadFailed },
     .{ public_tool_result, error.PublicContentReadFailed },
+    .{ published_results, error.PublicContentReadFailed },
     .{ hosted_call, error.ActivityReadFailed },
     .{ hosted_targets, error.ActivityReadFailed },
     .{ activity_item, error.ActivityReadFailed },
@@ -366,6 +367,14 @@ fn feedSources(comptime delivered: bool, comptime steps_only: bool) []const u8 {
 
 const published_calls = "(SELECT c.call_ordinal+1 FROM model_output_item c WHERE c.operation_id=e.source_operation_id " ++
     "AND c.call_ordinal IS NOT NULL ORDER BY c.operation_id DESC,c.call_ordinal DESC LIMIT 1)";
+
+const published_batch = rsql.Read(.{
+    .sql = "SELECT " ++ published_calls ++ " AS calls FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+        "WHERE e.session_ref=?1 AND e.entry_kind=7 AND e.session_position=?2",
+    .Args = struct { session: []const u8, position: u64 },
+    .Row = struct { calls: u64 },
+    .cardinality = .optional,
+});
 
 fn Publications(comptime forward: bool) type {
     const change = std.fmt.comptimePrint("(changed_fields/{d})%2=1", .{@as(u64, 1) << @backingInt(FeedRole.setting)});
@@ -643,6 +652,19 @@ const public_tool_result = rsql.Read(.{
     .compound = true,
 });
 
+const published_results = rsql.Read(.{
+    .sql = "SELECT k.slot," ++ rules.render(tool_fulfillment.content("c", "a")) ++ " AS content_id," ++
+        "c.session_ref=e.session_ref AND " ++ rules.render(tool_fulfillment.position("c", "a")) ++ "<=e.session_position AS consistent," ++
+        "c.operation_id,k.publication_at AS at," ++ resolutionActionSql("c", "a") ++ " AS resolution_action " ++
+        "FROM @rows(?1) k LEFT JOIN conversation_entry e @index(conversation_entry_activity_assistant) " ++
+        "ON e.session_ref=k.session AND e.entry_kind=7 AND e.session_position=k.position " ++
+        "LEFT JOIN model_output_item c @sqlite_index(model_output_call_order) ON c.session_ref=k.session AND c.operation_id=e.source_operation_id AND c.call_ordinal=k.ordinal AND c.item_kind=3 " ++
+        "LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal",
+    .Args = rsql.RowListOf(struct { slot: u64, session: SessionId, position: u64, ordinal: u64, publication_at: u64 }, page_size),
+    .Row = struct { slot: u64, content_id: rsql.Positive, consistent: bool, operation_id: rsql.Positive, at: rsql.Positive, resolution_action: ?rsql.Positive },
+    .cardinality = .each,
+});
+
 pub const PublicContent = struct { id: i64, value: content_value.Available, tool_operation: ?u64, admitted_at: ?u64, at: u64, source_action: ?u64 = null, owner: ?content_value.Owner = null, turn: ?u64 = null, revision: ?u64 = null };
 
 const PublicContentRead = struct {
@@ -653,6 +675,7 @@ const PublicContentRead = struct {
     content: PublicContent = undefined,
     missing: missing_assistant_entry.Result = null,
     metadata: content_domain.content_field.Result = null,
+    published: bool = false,
     outcome: ToolOutcomeCheck = .{},
     count: RowCount = .{},
     values: bool = false,
@@ -688,13 +711,17 @@ const PublicContentRead = struct {
         if (!try read.count.found()) return error.ContentNotFound;
     }
 
+    fn unverifiedOperation(read: *const PublicContentRead) ?u64 {
+        return if (read.published) null else read.content.tool_operation;
+    }
+
     fn queueMetadata(read: *PublicContentRead, a: anytype) void {
-        if (read.content.tool_operation) |operation| a.readEach(operation_outcome, .{ .operation = operation }, std.math.maxInt(u64), &read.outcome);
+        if (read.unverifiedOperation()) |operation| a.readEach(operation_outcome, .{ .operation = operation }, std.math.maxInt(u64), &read.outcome);
         a.read(content_domain.content_field, .{ .content_id = @intCast(read.content.id) }, &read.metadata);
     }
 
     fn takeMetadata(read: *PublicContentRead) !void {
-        if (read.content.tool_operation != null) try read.outcome.finish();
+        if (read.unverifiedOperation() != null) try read.outcome.finish();
         read.content.value = try content_parts.publicAvailable(.ofMetadata(@intCast(read.content.id), read.metadata), read.content.owner);
     }
 };
@@ -1036,7 +1063,7 @@ pub const ActivityQuery = struct {
     pub const path: transition.Path = .activity;
     pub const max_statements = 2 * activity_read.ActivityPage.items + CallRows.max_operations + activity_facts.CallActivity.max_entries;
     pub const rounds = transition.rounds(.{
-        .session = .{ .always, error.CorruptStore, .{.{ page_session, error.SessionReadFailed }} ++ report_domain.work_failures },
+        .session = .{ .always, error.CorruptStore, .{ .{ page_session, error.SessionReadFailed }, .{ published_batch, error.ActivityReadFailed } } ++ report_domain.work_failures },
         .rows = .{ .paged, error.CorruptStore, read_failures },
         .earlier = .{ .branch, error.CorruptStore, read_failures },
         .publications = .{ .paged, error.CorruptStore, .{ .{ publications_forward, error.ActivityReadFailed }, .{ publications_backward, error.ActivityReadFailed } } },
@@ -1060,6 +1087,8 @@ pub const ActivityQuery = struct {
         lower: u64 = 0,
         rows: Collected(ActivityPageRow, capacity) = .{},
         projection: activity_window.Projection = undefined,
+        batch: published_batch.Result = null,
+        results: published_results.Args.Buffer = .{},
         at: [capacity]ItemAt = undefined,
         missing: missing_assistant_entry.Result = null,
         calls: CallRows = undefined,
@@ -1090,13 +1119,14 @@ pub const ActivityQuery = struct {
             s.* = .{ .work = .{ .session = session } };
             s.session.workspace = &page.work.workspace;
             r.readInto(page_session, .{ .session = session }, &s.session, &s.found);
+            if (request.view != .raw and request.ordinal != null) r.read(published_batch, .{ .session = session, .position = request.position }, &s.batch);
             r.read(activity_sequence_guard, .{ .session = session }, &s.guard);
             _ = s.work.queue(r);
             return .{ .round = .session };
         }) {
             .session => return t.queueRows(r),
             .rows => {
-                if (request.ordinal != null and try t.cursor(r)) return .{ .round = .rows };
+                if (request.ordinal != null and s.batch == null and try t.cursor(r)) return .{ .round = .rows };
                 if (request.view != .raw) {
                     s.projection = .start(s.window, request, page);
                     return t.queuePublications(r);
@@ -1127,7 +1157,7 @@ pub const ActivityQuery = struct {
         if (s.work.queue(r)) return .{ .round = .work };
         page.work.work = try s.work.work(s.session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(t.io)) orelse return error.IntegerOutOfRange);
         if (request.view != .raw) {
-            for (s.projection.ordinary[0..page.count], s.at[0..page.count]) |address, *item| item.* = .{ .position = address.position, .ordinal = address.ordinal };
+            for (s.projection.ordinary[0..page.count], s.at[0..page.count]) |row, *item| item.* = .{ .position = row.key.position, .ordinal = row.key.ordinal };
             return t.hydrate(r, if (page.more) s.projection.last.? else null);
         }
         for (s.rows.slice(), s.at[0..s.rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
@@ -1186,7 +1216,9 @@ pub const ActivityQuery = struct {
             },
         };
         _ = s.work.queue(r);
-        if (request.ordinal) |ordinal| {
+        if (s.batch) |batch| {
+            if (request.ordinal.? == 0 or request.ordinal.? > batch.calls) return error.InvalidCursor;
+        } else if (request.ordinal) |ordinal| {
             try s.items.start(t.item_reads, session, t.page.end, &.{.{ .position = request.position, .ordinal = ordinal }}, t.page.items[0..1], null);
             _ = try t.cursor(r);
         }
@@ -1221,13 +1253,15 @@ pub const ActivityQuery = struct {
         const session = request.session.slice();
         const tail = s.window.tail(boundary);
         page.aggregates = .{ .as_of = tail.aggregates_at };
-        s.calls = .{ .activity = &page.aggregates.?.call_activity, .args = .{ .session = session, .position = tail.aggregates_at, .ordinal = tail.aggregates_ordinal } };
+        const through_position = request.view == .grouped or (request.view == .expanded and tail.aggregates_ordinal == null);
+        s.calls = .{ .activity = &page.aggregates.?.call_activity, .args = .{ .session = session, .position = tail.aggregates_at, .ordinal = tail.aggregates_ordinal, .first = tail.aggregates_at + @intFromBool(through_position) } };
         if (tail.assistants) |range| r.read(missing_assistant_entry, .{ .session = session, .lower = range.lower, .upper = range.upper }, &s.missing);
         if (request.kinds.eql(.full)) {
             r.readEach(call_activity, s.calls.args, std.math.maxInt(u64), &s.calls);
             r.readEach(queued, .{ .session = session, .position = tail.aggregates_at }, std.math.maxInt(u64), &s.waiting);
         }
         try s.items.start(t.item_reads, session, page.end, s.at[0..page.count], page.items[0..page.count], &s.calls);
+        if (request.view != .raw) try s.items.queuePublished(r, &s.projection, &s.results);
         _ = try s.items.advance(r, &t.scan);
         return .{ .round = .items };
     }
@@ -1454,8 +1488,8 @@ const ItemAt = struct {
 };
 
 const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND background_position IS NULL " ++
-    "UNION SELECT operation_id FROM model_output_item @sqlite_index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?2 " ++
-    "UNION SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position>=?2 AND background_position IS NULL UNION SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position>=?2), " ++
+    "UNION SELECT operation_id FROM model_output_item @sqlite_index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 " ++
+    "UNION SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 AND background_position IS NULL UNION SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position>=?4), " ++
     "tool_groups AS (SELECT op.operation_id,max(" ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ ") AS position " ++
     "FROM ops CROSS JOIN model_call op ON op.operation_id=ops.operation_id LEFT JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=op.operation_id AND tool_call.item_kind=3 " ++
     "LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
@@ -1468,7 +1502,7 @@ const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id 
     "LEFT JOIN tool_groups ON tool_groups.operation_id=op.operation_id WHERE op.session_ref=?1 AND " ++ store_schema.resolutionIs("op.resolution_code", .tool_proposals) ++ " " ++
     "AND (tool_groups.position IS NULL OR tool_groups.position>?2 OR (tool_groups.position=?2 AND ?3 IS NOT NULL AND tool_call.call_ordinal+1>?3)))";
 
-const CallArgs = struct { session: []const u8, position: u64, ordinal: ?u64 };
+const CallArgs = struct { session: []const u8, position: u64, ordinal: ?u64, first: u64 };
 const CallRow = struct { operation_id: rsql.Positive, call_ordinal: u64, position: ?rsql.Positive };
 
 const call_activity = rsql.Read(.{
@@ -2213,7 +2247,7 @@ const ItemRead = struct {
             3, 5, 16, 17, 18 => {
                 const content = &read.state.content;
                 switch (read.round) {
-                    1 => content.read.queue(a, session),
+                    1 => if (!content.read.published) content.read.queue(a, session),
                     2 => {
                         content.read.queueMetadata(a);
                         if (read.kind == 3) a.read(answer_entry, .{ .session = session, .position = read.position, .end = end }, &content.answer);
@@ -2271,11 +2305,16 @@ const ItemRead = struct {
         }
     }
 
-    fn take(read: *ItemRead, saved: ?union(enum) { reasoning: ItemAt.Reasoning, forwarded: Historical }) !void {
+    fn take(read: *ItemRead, saved: ?union(enum) { reasoning: ItemAt.Reasoning, forwarded: Historical, published }) !void {
         defer read.round += 1;
         const item = read.item;
         if (saved) |source| {
             switch (source) {
+                .published => {
+                    try read.select(.{ .kind = 5, .id = null });
+                    read.state.content.read.published = true;
+                    return;
+                },
                 .reasoning => |fact| {
                     item.* = .{ .position = read.position, .ordinal = read.ordinal, .at = fact.resolved_at, .value = .{ .reasoning = fact.value } };
                     if (fact.value.content == .value) read.exposes(fact.id, fact.value.content.value);
@@ -2456,7 +2495,10 @@ const ItemRead = struct {
     fn takeRow(read: *ItemRead) !void {
         const first = read.state.first;
         if (first.missing != null) return error.CorruptStore;
-        const row = first.row orelse return error.ContentNotFound;
+        try read.select(first.row orelse return error.ContentNotFound);
+    }
+
+    fn select(read: *ItemRead, row: activity_item.Row) !void {
         const item = read.item;
         item.* = .{ .position = read.position, .ordinal = read.ordinal, .at = undefined, .value = undefined };
         read.kind = row.kind;
@@ -2695,6 +2737,20 @@ const Items = struct {
             read.* = .{ .position = place.position, .ordinal = place.ordinal, .field = place.field, .item = item };
             if (place.reasoning) |fact| try read.take(.{ .reasoning = fact });
         }
+    }
+
+    fn queuePublished(self: *Items, a: anytype, projection: *const activity_window.Projection, keys: *published_results.Args.Buffer) !void {
+        if (!session_id.valid(self.session)) return;
+        for (self.reads, projection.ordinary[0..self.reads.len], 0..) |*read, row, slot| {
+            const at = row.publication_at orelse continue;
+            try read.take(.published);
+            keys.add(.{ .slot = slot, .session = self.session[0..session_id.bytes].*, .position = read.position, .ordinal = read.ordinal - 1, .publication_at = at });
+        }
+        if (keys.count != 0) a.readEach(published_results, keys.args(), keys.count, self);
+    }
+
+    pub fn visit(self: *Items, row: *const published_results.Row) bool {
+        return self.reads[row.slot].state.content.read.visit(row);
     }
 
     fn advance(self: *Items, a: anytype, storage: *ReasoningScan.Storage) !bool {

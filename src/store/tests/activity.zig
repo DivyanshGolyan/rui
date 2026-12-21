@@ -2556,6 +2556,7 @@ noinline fn expectFeedParity(storage: *Store, session: []const u8) !void {
                     try std.testing.expect(row == .item);
                     try std.testing.expectEqual(expected[start].key, row.boundary(direction));
                     try std.testing.expectEqual(expected[start].kind, std.meta.activeTag(row.item.value));
+                    try std.testing.expectEqual(expected[start].at, row.item.at);
                 } else {
                     const first = expected[if (direction == .forward) start else i - 1];
                     const last = expected[if (direction == .forward) i - 1 else start];
@@ -2716,6 +2717,79 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     }
                 }
             }
+        }
+    }.run);
+}
+
+test "grouped Activity charges only the requested details of a settled batch" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "query-config");
+            try submitTestMessage(&storage, &tmp, "query-input", "input", session.slice(), "propose");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const size = protocol.ActivityPage.items;
+            var ids: [3 * size][24]u8 = undefined;
+            var calls: [ids.len]TestingCall = undefined;
+            for (&calls, &ids, 0..) |*call, *id, i| {
+                const text = try std.fmt.bufPrint(id, "query-{d}", .{i});
+                call.* = .{ .item_id = text, .name = "unknown", .encoded_call_id = text, .decoded_call_id = text, .encoded_arguments = "", .decoded_arguments = "" };
+            }
+            try settleCallsForTesting(&storage, &tmp, binding, "query-calls", &calls);
+            var stop = try completeSessionStop("query-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            const end = try store_testing.queryU64(&storage, "SELECT max(acceptance_position) FROM model_output_item", .{});
+            var request: protocol.ActivityPage = .{ .view = .grouped, .end = end, .position = end - 1 };
+            try request.session.set(session.slice());
+            const summary = try readBounded(&storage, engine, request);
+            try std.testing.expectEqual(calls.len, summary.row(0).steps.count);
+            try std.testing.expectEqual(0, summary.count);
+            request.kinds = @import("../../activity_read.zig").conversation;
+            request.position = end;
+            request.ordinal = calls.len;
+            try std.testing.expectEqual(0, (try readBounded(&storage, engine, request)).rowCount());
+            for ([_]u64{ 0, calls.len + 1 }) |invalid| {
+                request.ordinal = invalid;
+                try std.testing.expectError(error.InvalidCursor, store_core.activityPageForTesting(&storage, request));
+            }
+            request.view = .expanded;
+            for ([_]bool{ false, true }) |backward| {
+                request.direction = if (backward) .backward else .forward;
+                request.position = if (backward) 0 else end - 1;
+                request.ordinal = null;
+                for (0..2) |page_number| {
+                    const details = try readBounded(&storage, engine, request);
+                    try std.testing.expectEqual(size, details.count);
+                    for (details.items[0..details.count], 0..) |*item, i| {
+                        const offset = page_number * size + i;
+                        try std.testing.expectEqual(end, item.position);
+                        try std.testing.expectEqual(if (backward) calls.len - offset else offset + 1, item.ordinal);
+                        try std.testing.expect(item.value == .tool_result);
+                    }
+                    request.position = end;
+                    request.ordinal = details.items[details.count - 1].ordinal;
+                }
+            }
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT rejection_content_id FROM model_output_item WHERE call_ordinal=0)", .{});
+            try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+        }
+
+        noinline fn readBounded(storage: *Store, engine: *store_testing.Case, request: protocol.ActivityPage) !protocol.ActivityFacts {
+            var work: store_testing.ReadWork = .{};
+            try work.begin(engine, storage);
+            defer work.cancel();
+            const page = try store_core.activityPageForTesting(storage, request);
+            const units = try work.finish();
+            const ceiling: u64 = switch (engine.engine) {
+                .sqlite => if (request.view == .expanded) 10_000 else 2_500,
+                .mysql => if (request.view == .expanded) 600 else 160,
+            };
+            try std.testing.expect(units > 0 and units <= ceiling);
+            return page;
         }
     }.run);
 }
