@@ -11173,12 +11173,22 @@
                 "items": {
                   "$ref": "#/components/schemas/ModelListEntry"
                 }
+              },
+              "catalog_status": {
+                "type": "string",
+                "enum": [
+                  "idle",
+                  "pending",
+                  "validated",
+                  "failed"
+                ]
               }
             },
             "required": [
               "version",
               "type",
-              "connections"
+              "connections",
+              "catalog_status"
             ],
             "additionalProperties": false
           },
@@ -11227,6 +11237,15 @@
                   "refused",
                   "unreadable"
                 ]
+              },
+              "catalog_status": {
+                "type": "string",
+                "enum": [
+                  "idle",
+                  "pending",
+                  "validated",
+                  "failed"
+                ]
               }
             },
             "required": [
@@ -11236,7 +11255,8 @@
               "instance",
               "generation",
               "status",
-              "cause"
+              "cause",
+              "catalog_status"
             ],
             "additionalProperties": false
           }
@@ -11263,6 +11283,32 @@
               "version",
               "kind",
               "store"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "$ref": "#/components/schemas/WireVersion"
+              },
+              "kind": {
+                "const": "model_list"
+              },
+              "store": {
+                "type": "string",
+                "maxLength": 492,
+                "x-rui-max-bytes": 492
+              },
+              "mode": {
+                "const": "snapshot"
+              }
+            },
+            "required": [
+              "version",
+              "kind",
+              "store",
+              "mode"
             ],
             "additionalProperties": false
           },

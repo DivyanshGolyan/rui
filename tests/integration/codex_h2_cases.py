@@ -289,11 +289,21 @@ def openai_base_url_run(*, catalog_available=False):
             assert b"chatgpt-account-id" not in headers, headers
         assert b"content-length" not in provider_headers()[0], provider_headers()[0]
         if catalog_available:
+            fixture.wait_for(lambda: model_refresh()["catalog_status"] == "validated", "saved catalog", timeout=20)
+            def catalog_requests():
+                with endpoint.lock:
+                    return [h for h in endpoint.request_headers if h[b":path"] == b"/api.json"]
+            cursor = len(catalog_requests())
+            for _ in range(3):
+                assert model_list() == expected
+            assert len(catalog_requests()) == cursor
+            ticket = model_refresh(mode="refresh", connection="openai")
+            assert ticket["status"] == "accepted" and ticket["catalog_status"] == "pending", ticket
             def revalidated():
-                model_list()
-                return next((headers for headers in endpoint.request_headers
-                             if headers[b":path"] == b"/api.json" and b"if-none-match" in headers), None)
-            conditional = fixture.wait_for(revalidated, "the saved catalog ETag on the next GET", timeout=20)
+                result = model_refresh(mode="observe", connection="openai", instance=ticket["instance"], generation=ticket["generation"])
+                return result["catalog_status"] == "validated"
+            fixture.wait_for(revalidated, "the saved catalog ETag on the next GET", timeout=20)
+            conditional, = catalog_requests()[cursor:]
             assert conditional[b"if-none-match"] == b'"catalog-v1"', conditional
             for headers in endpoint.request_headers:
                 if headers[b":path"] == b"/api.json":
@@ -670,8 +680,11 @@ def saved_catalog_run():
     }
     arguments = [*common, "--set", "providers={}", "--set", "connections=" + json.dumps([gateway, mapped])]
 
+    def ask(**fields):
+        return h2_fixture.closed_host_request(ready["socket"], store, "model_list", **fields)
+
     def listed():
-        return h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]
+        return ask()["connections"]
 
     def expected(source, models, gateway_models=()):
         return [
@@ -688,33 +701,57 @@ def saved_catalog_run():
         with endpoint.lock:
             return [headers for headers in endpoint.request_headers if headers[b":path"] == b"/api.json"]
 
-    def await_response(status, etag):
-        def observed():
-            listed()
-            with endpoint.lock:
-                return next((reply for reply in endpoint.catalog_responses
-                             if reply["status"] == status and reply["etag"] == etag), None)
-        return fixture.wait_for(observed, f"catalog {status} {etag}", timeout=30)
+    def refresh(connection="openai"):
+        ticket = ask(mode="refresh", connection=connection)
+        assert ticket["status"] == "accepted" and ticket["catalog_status"] == "pending", ticket
+        return dict(mode="observe", connection=connection, instance=ticket["instance"], generation=ticket["generation"])
 
-    def change_catalog(payload, etag):
+    def await_response(cursor, status, etag, previous, *, outcome="validated"):
+        def finished():
+            result = ask()
+            return result["catalog_status"] == outcome
+        fixture.wait_for(finished, f"catalog {status} {etag} {outcome}", timeout=30)
+        with endpoint.lock:
+            reply, = endpoint.catalog_responses[cursor:]
+        assert (reply["status"], reply["etag"]) == (status, etag), reply
+        assert reply["headers"].get(b"if-none-match") == previous, reply
+        assert len(catalog_requests()) == cursor + 1
+
+    def check_snapshot(poll, expected_status):
+        def settled():
+            status = ask(**poll)["status"]
+            assert status in ("pending", expected_status), status
+            return status == expected_status
+        fixture.wait_for(settled, "completed live check with a held catalog", timeout=20)
+        for _ in range(2):
+            snapshot = ask(mode="snapshot")
+            assert snapshot["catalog_status"] == "pending", snapshot
+            assert ask(**poll)["status"] == expected_status
+        stale = ask(**{**poll, "instance": "00" * 16})
+        assert stale["status"] == "stale_instance" and stale["connections"] == []
+        assert stale["catalog_status"] == "pending"
+
+    def change_catalog(payload, etag, *, live_status="succeeded"):
         with endpoint.lock:
             endpoint.catalog_release.clear()
             endpoint.catalog = payload
             endpoint.catalog_etag = etag
-        before = len(catalog_requests())
-        with endpoint.lock:
-            already_held = before > len(endpoint.catalog_responses)
-        listed()
-        if not already_held:
-            def requested():
-                listed()
-                return len(catalog_requests()) > before
-            fixture.wait_for(requested, "held catalog refresh", timeout=20)
+            cursor = len(endpoint.catalog_responses)
+        first = refresh()
+        fixture.wait_for(lambda: len(catalog_requests()) > cursor, "held catalog refresh", timeout=20)
+        second = refresh("gateway")
+        for poll in (first, second) * 3:
+            assert ask(**poll)["catalog_status"] == "pending"
+        check_snapshot(first, live_status)
+        assert len(catalog_requests()) == cursor + 1
+        return cursor
 
     try:
         host, ready = start_ready_process(arguments, env=env)
         await_list(expected("catalog_fallback", [shipped_openai_model(model) for model in CATALOG]),
                    "shipped fallback before any saved source")
+        failed = refresh()
+        check_snapshot(failed, "failed")
         endpoint.catalog_release.set()
         openai_shared = known_model(shipped, window, [changed_effort])
         gateway_shared = known_model(shipped, gateway_window, [refused_effort])
@@ -722,8 +759,14 @@ def saved_catalog_run():
         first = expected("catalog_fallback", [openai_shared, known_model(offline), saved_model],
                          [gateway_shared, known_model(other)])
         await_list(first, "saved fallback lists each provider's IDs and facts for the shared ID")
-        conditional = await_response("304", '"catalog-v1"')
-        assert conditional["headers"][b"if-none-match"] == b'"catalog-v1"', conditional
+        await_response(0, "200", '"catalog-v1"', None)
+        stale = ask(**{**failed, "instance": "00" * 16})
+        assert stale["status"] == "stale_instance" and stale["catalog_status"] == "validated", stale
+        for _ in range(4):
+            assert listed() == first
+        assert len(catalog_requests()) == 1
+        refresh()
+        await_response(1, "304", '"catalog-v1"', b'"catalog-v1"')
         assert listed() == first
 
         def configure_shared(name, allowed, denied, limit):
@@ -756,7 +799,7 @@ def saved_catalog_run():
                               [known_model(other), unknown_model(saved), gateway_shared, unknown_model(live)])
         await_list(live_first, "live lists replace saved membership and retain each provider's facts")
 
-        change_catalog(body({live: {}}), '"catalog-v2"')
+        cursor = change_catalog(body({live: {}}), '"catalog-v2"')
         for _ in range(8):
             assert listed() == live_first, "an in-flight refresh changed selected facts"
         endpoint.catalog_release.set()
@@ -768,17 +811,15 @@ def saved_catalog_run():
             return value if value == live_second else None
         fixture.wait_for(coherent_publication, "one-generation live known flags", timeout=30)
 
-        change_catalog(b'{"openai":{"models":', '"catalog-invalid"')
+        await_response(cursor, "200", '"catalog-v2"', b'"catalog-v1"')
+        cursor = change_catalog(b'{"openai":{"models":', '"catalog-invalid"')
         endpoint.catalog_release.set()
-        await_response("200", '"catalog-invalid"')
-        def retried_invalid():
-            listed()
-            with endpoint.lock:
-                return sum(reply["etag"] == '"catalog-invalid"' for reply in endpoint.catalog_responses) >= 2
-        fixture.wait_for(retried_invalid, "failed refresh retires and retries without replacing the saved source", timeout=30)
-        with endpoint.lock:
-            invalid_replies = [reply for reply in endpoint.catalog_responses if reply["etag"] == '"catalog-invalid"']
-        assert all(reply["headers"][b"if-none-match"] == b'"catalog-v2"' for reply in invalid_replies), invalid_replies
+        await_response(cursor, "200", '"catalog-invalid"', b'"catalog-v2"', outcome="failed")
+        for _ in range(4):
+            assert listed() == live_second
+        assert len(catalog_requests()) == cursor + 1
+        refresh()
+        await_response(cursor + 1, "200", '"catalog-invalid"', b'"catalog-v2"', outcome="failed")
         assert listed() == live_second
         fixture.stop_host(host)
         host = None
@@ -788,10 +829,12 @@ def saved_catalog_run():
         host, ready = start_ready_process(arguments, env=env)
         await_list(expected("catalog_fallback", [known_model(live)]), "saved facts survive restart and malformed refresh")
 
-        change_catalog(body({}), '"catalog-empty"')
+        cursor = change_catalog(body({}), '"catalog-empty"', live_status="failed")
         endpoint.catalog_release.set()
         await_list(expected("catalog_fallback", []), "empty saved generation suppresses shipped IDs")
-        await_response("304", '"catalog-empty"')
+        await_response(cursor, "200", '"catalog-empty"', b'"catalog-v2"')
+        refresh()
+        await_response(cursor + 1, "304", '"catalog-empty"', b'"catalog-empty"')
         fixture.stop_host(host)
         host = None
         endpoint.catalog_release.clear()
@@ -806,11 +849,12 @@ def saved_catalog_run():
         assert absent["answer"]["status"] == "accepted", absent
 
         large_ids = [f"saved-{index:04d}-" + "x" * 160 for index in range(4096)]
-        change_catalog(body({model: {} for model in reversed(large_ids)}), '"catalog-large"')
+        cursor = change_catalog(body({model: {} for model in reversed(large_ids)}), '"catalog-large"', live_status="failed")
         endpoint.catalog_release.set()
         large_models = [known_model(model) for model in large_ids]
         large = await_list(expected("catalog_fallback", large_models), "untruncated large saved catalog in sorted order")
         assert len(json.dumps(large).encode()) > 512 * 1024
+        await_response(cursor, "200", '"catalog-large"', b'"catalog-empty"')
         fixture.stop_host(host)
         host = None
         endpoint.catalog_release.clear()
@@ -821,12 +865,19 @@ def saved_catalog_run():
         codex_list = h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]
         assert codex_list == [{"connection": "codex", "source": "catalog", "catalog_provider": "openai",
                                "models": large_models}], codex_list
-        ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="codex")
-        assert ticket["status"] == "accepted", ticket
-        completion = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="codex", instance=ticket["instance"], generation=ticket["generation"])
-        assert completion["status"] == "unlisted", completion
+        cursor = len(endpoint.catalog_responses)
+        poll = refresh("codex")
+        completion = ask(**poll)
+        assert completion["status"] == "unlisted" and completion["catalog_status"] == "pending", completion
         assert completion["connections"] == codex_list, completion
         assert len(json.dumps(completion).encode()) > 512 * 1024
+        endpoint.catalog_release.set()
+        await_response(cursor, "304", '"catalog-large"', b'"catalog-large"')
+        for _ in range(3):
+            settled = ask(**poll)
+            assert settled["status"] == "unlisted" and settled["catalog_status"] == "validated", settled
+            assert settled["connections"] == codex_list
+        assert len(catalog_requests()) == cursor + 1
         for headers in catalog_requests():
             assert b"authorization" not in headers and b"chatgpt-account-id" not in headers, headers
             assert headers[b"accept-encoding"] == b"identity", headers

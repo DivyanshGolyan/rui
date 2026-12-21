@@ -127,7 +127,7 @@ pub const HostRead = struct {
 };
 
 const Refresh = @import("model_refresh_state.zig");
-const ModelWork = union(enum) { list, refresh: Refresh.Work };
+const ModelWork = union(enum) { list: model_list.Read, refresh: Refresh.Work };
 const ModelBody = union(enum) {
     ready: struct { menu: model_picker.Menu },
     refresh: client.ModelRefreshReply,
@@ -2306,7 +2306,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         },
         .archive => |request| self.queue(.{ .archive = request }),
         .pin => |request| self.queue(.{ .pin = request }),
-        .list_models => self.queue(.{ .models = .list }),
+        .list_models => |mode| self.queue(.{ .models = .{ .list = mode } }),
         .open => |reference| next = .{ .open = .{ .reference = reference } },
         .exit => return .{ .next = .leave, .intent_admission = effects.intent_admission },
     };
@@ -2611,10 +2611,10 @@ fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
 
 fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
     const attempt, const ticket, const deadline = switch (model_job) {
-        .list => {
-            const bytes = try requests.modelList(self.options.store, gpa);
+        .list => |mode| {
+            const bytes = try requests.modelList(self.options.store, gpa, mode);
             defer gpa.free(bytes);
-            return .{ .ready = .{ .menu = try model_picker.read(gpa, try protocol_reply.modelListProviders(bytes)) } };
+            return .{ .ready = .{ .menu = try protocol_reply.modelList(gpa, bytes) } };
         },
         .refresh => |issued| switch (issued) {
             .begin => |value| .{ value.attempt, @as(?client.ModelRefreshTicket, null), value.call_deadline },
@@ -2704,7 +2704,7 @@ fn takeChatRead(raw: *anyopaque) ?host_link.Ticket {
 
 fn askModels(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (view.requestModels(&self.state)) self.queue(.{ .models = .list });
+    if (view.requestModels(&self.state)) self.queue(.{ .models = .{ .list = .list } });
 }
 
 fn configureKeys(raw: *anyopaque, out_keys: *[view.max_requests]@import("configure_outcome.zig").Original) usize {
@@ -3280,10 +3280,10 @@ const fake_operations: Operations = .{
                 .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\n" } } },
                 .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
             }, model_list.unrefused);
-            try reply.writer.writeAll(protocol.model_list_reply.tail);
+            try reply.writer.writeAll(protocol.model_list_reply.suffix(.validated));
             const bytes = try reply.toOwnedSlice();
             defer gpa.free(bytes);
-            return .{ .ready = .{ .menu = try model_picker.read(gpa, try protocol_reply.modelListProviders(bytes)) } };
+            return .{ .ready = .{ .menu = try protocol_reply.modelList(gpa, bytes) } };
         }
     }.models,
     .open = struct {
@@ -5826,7 +5826,7 @@ test "upgrade quiescence cancels read jobs rather than granting them mutation cu
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     Read.cancelled = false;
-    rig.overview.queue(.{ .models = .list });
+    rig.overview.queue(.{ .models = .{ .list = .list } });
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), rig.overview, Read.settled);
     try std.testing.expect(Read.cancelled);
     try std.testing.expect(rig.overview.worker.thread == null);

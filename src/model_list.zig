@@ -5,6 +5,9 @@ const connection = @import("connection.zig");
 const provider_route = @import("provider_route.zig");
 const model_effort = @import("model_effort.zig");
 
+pub const Read = enum { list, snapshot };
+pub const CatalogStatus = enum { idle, pending, validated, failed };
+
 pub const Source = enum {
     catalog,
     pending,

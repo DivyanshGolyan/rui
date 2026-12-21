@@ -58,6 +58,7 @@ pub const Menu = struct {
     offers: []const Offer = &.{},
     ids: []u8 = &.{},
     sources: Sources = .{},
+    catalog_status: model_list.CatalogStatus = .idle,
     others: usize = 0,
     widest: usize = 0,
 

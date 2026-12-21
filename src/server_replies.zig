@@ -706,31 +706,33 @@ pub const Replies = struct {
     noinline fn replyModelList(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "model_list")) !void {
         if (request.mode == .list) {
             _ = self.lists.request(null);
+            _ = self.lists.requestCatalog(.use);
             self.lifecycle.wakeDispatch();
         }
         var generation: u64 = request.generation orelse 0;
         if (request.mode == .refresh) {
             if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
             generation = self.lists.request(request.connection.?) orelse return refuse(fd, 400, .invocation_error, "unknown_connection");
+            _ = self.lists.requestCatalog(.manual);
             self.lifecycle.wakeDispatch();
         }
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         const snapshot: ModelLists.Snapshot = switch (request.mode) {
-            .list => try self.lists.capture(a, .{ .providers = null }),
+            .list, .snapshot => try self.lists.capture(a, .{ .providers = null }),
             .observe => if (std.mem.eql(u8, &request.instance.?, &self.instance))
                 try self.lists.capture(a, .{ .providers = .{ .name = request.connection.?, .generation = generation } })
             else
-                .{},
-            .refresh => .{},
+                .{ .catalog_status = self.lists.catalogStatus() },
+            .refresh => .{ .catalog_status = .pending },
         };
         const facts = self.store.readModelCatalog(a, try snapshot.selection(a)) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             self.lifecycle.fenceDispatch("model catalog", err);
             return refuse(fd, 500, .invocation_error, "canonical_store_failure");
         };
-        if (request.mode == .list) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelList, .{ snapshot, self.usage, facts });
+        if (request.mode == .list or request.mode == .snapshot) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelList, .{ snapshot, self.usage, facts });
         return replyJsonGrowing(fd, 200, protocol.model_refresh_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelRefresh, .{ snapshot, self.usage, self.instance, request, generation, facts });
     }
 
@@ -998,7 +1000,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
             protocol.model_list_reply.head ++
                 "[{\"connection\":\"work\",\"source\":\"catalog\",\"catalog_provider\":\"openai\",\"models\":[" ++ sol ++ "[\"work\"],\"context_window\":null,\"efforts\":[]}]}," ++
                 "{\"connection\":\"home\",\"source\":\"catalog\",\"catalog_provider\":\"openai\",\"models\":[" ++ sol ++ "[],\"context_window\":null,\"efforts\":[]}]}]" ++
-                protocol.model_list_reply.tail,
+                comptime protocol.model_list_reply.suffix(.idle),
             out.buffered(),
         );
     }
@@ -1143,7 +1145,7 @@ fn controlSubject(comptime kind: command_spec.CommandKind, command: *const @Fiel
 fn renderModelList(out: protocol.JsonOut, snapshot: ModelLists.Snapshot, usage: *ConnectionUsage, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     out.writer.writeAll(protocol.model_list_reply.head) catch return error.BufferTooLarge;
     _ = snapshot.write(out.writer, facts, usage) catch return error.BufferTooLarge;
-    out.writer.writeAll(protocol.model_list_reply.tail) catch return error.BufferTooLarge;
+    out.writer.writeAll(protocol.model_list_reply.suffix(snapshot.catalog_status)) catch return error.BufferTooLarge;
 }
 
 fn renderModelRefresh(out: protocol.JsonOut, snapshot: ModelLists.Snapshot, usage: *ConnectionUsage, instance_id: protocol.InstanceId, request: *const @FieldType(wire_request.Request, "model_list"), generation: u64, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
@@ -1163,7 +1165,8 @@ fn renderModelRefresh(out: protocol.JsonOut, snapshot: ModelLists.Snapshot, usag
         }
     } else writer.writeAll("[]") catch return error.BufferTooLarge;
     const instance = std.fmt.bytesToHex(instance_id, .lower);
-    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ &instance, generation, @tagName(status), @tagName(cause) }) catch return error.BufferTooLarge;
+    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"", .{ &instance, generation, @tagName(status), @tagName(cause) }) catch return error.BufferTooLarge;
+    writer.writeAll(protocol.model_list_reply.suffix(snapshot.catalog_status)) catch return error.BufferTooLarge;
 }
 
 fn renderAppCallClaim(out: protocol.JsonOut, call: ?protocol.ClaimedAppCall) !void {

@@ -2488,6 +2488,8 @@ export interface components {
             /** @constant */
             type: "model_list";
             connections: components["schemas"]["ModelListEntry"][];
+            /** @enum {string} */
+            catalog_status: "idle" | "pending" | "validated" | "failed";
         } | {
             version: components["schemas"]["WireVersion"];
             /** @constant */
@@ -2499,12 +2501,21 @@ export interface components {
             status: "accepted" | "pending" | "succeeded" | "unlisted" | "failed" | "superseded" | "unknown" | "stale_instance";
             /** @enum {string} */
             cause: "none" | "no_answer" | "unauthorized" | "not_found" | "refused" | "unreadable";
+            /** @enum {string} */
+            catalog_status: "idle" | "pending" | "validated" | "failed";
         };
         ModelListRequest: {
             version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "model_list";
             store: string;
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "model_list";
+            store: string;
+            /** @constant */
+            mode: "snapshot";
         } | {
             version: components["schemas"]["WireVersion"];
             /** @constant */

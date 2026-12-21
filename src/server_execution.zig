@@ -1292,12 +1292,15 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     const reactor = initReactor(run, reactor_storage, budget, listing_urls) catch return;
     defer if (reactor) |active| active.deinit();
     _ = run.shared.model_lists.request(null);
+    _ = run.shared.model_lists.requestCatalog(.startup);
     const initial_catalog = run.shared.model_lists.takeWork() orelse false;
     startListings(run, reactor, &workspace.listings, initial_catalog);
     defer if (reactor) |active| {
         for (listing_slot.ListingSlot.all) |kind| {
             const work = workspace.listings.getPtr(kind);
-            if (work.generation != null) listingFailed(run, kind, work.generation, error.ListingCancelled);
+            if (kind == .catalog) {
+                if (work.response != null) run.shared.model_lists.finishCatalog(.failed);
+            } else if (work.generation != null) listingFailed(run, kind, work.generation, error.ListingCancelled);
             endListing(run, active, kind, work);
         }
     };
@@ -1338,13 +1341,13 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .wake = run.shared.lifecycle.dispatchWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
-                listingFailed(run, .catalog, null, err);
+                catalogUnavailable(err);
                 break :reactor null;
             }
             run.shared.lifecycle.fenceDispatch("transport reactor initialization", err);
             return error.Fenced;
         };
-        if (reactor_storage.catalog_endpoint_error) |err| listingFailed(run, .catalog, null, err);
+        if (reactor_storage.catalog_endpoint_error) |err| catalogUnavailable(err);
         break :reactor reactor_storage;
     };
 }
@@ -1886,6 +1889,7 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
         if (kind == .catalog and !catalog) continue;
         if (kind != .catalog and run.settings.providers.listed(kind) == null) continue;
         const active = reactor orelse {
+            if (kind == .catalog) run.shared.model_lists.finishCatalog(.failed);
             if (run.settings.providers.listed(kind)) |found| {
                 if (run.shared.model_lists.startRefresh(found.name)) |generation|
                     run.shared.model_lists.publishGeneration(found.name, generation, error.ListingUnavailable);
@@ -1897,7 +1901,9 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
             work.generation = run.shared.model_lists.startRefresh(found.name) orelse continue;
         }
         if (active.listing_endpoints.get(kind) == null) {
-            if (kind != .catalog) listingFailed(run, kind, work.generation, error.ListingUnavailable);
+            if (kind == .catalog) {
+                run.shared.model_lists.finishCatalog(.failed);
+            } else listingFailed(run, kind, work.generation, error.ListingUnavailable);
             work.generation = null;
             continue;
         }
@@ -1979,7 +1985,12 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
 
 fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, generation: ?u64, err: anyerror) void {
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, generation, err);
-    if (usageRead(run.settings.providers, kind) != null) return;
+    if (kind != .catalog) return;
+    run.shared.model_lists.finishCatalog(.failed);
+    catalogUnavailable(err);
+}
+
+fn catalogUnavailable(err: anyerror) void {
     stderr.print("rui: models.dev catalog unavailable ({s}); the saved catalog stands\n", .{@errorName(err)});
 }
 
@@ -1989,7 +2000,8 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
     const body = fetch.answer(work.response.?, kind == .catalog) catch |err| return listingFailed(run, kind, work.generation, err);
     if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
     if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, work.usage_account, body, work.response.?[usage_fetch.max_response_bytes..][0..usage_fetch.parse_scratch_bytes]);
-    saveCatalogAnswer(run.shared.store, work, fetch.stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
+    saveCatalogAnswer(run.shared.store, work, fetch.stream.status().?, body) catch |err| return listingFailed(run, kind, work.generation, err);
+    run.shared.model_lists.finishCatalog(.validated);
 }
 
 fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, account: provider.AccountEmail, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
@@ -2775,12 +2787,13 @@ const ListModels = struct {
         const query: ModelLists.Query = if (request.model) |id| .{ .model = id } else .{ .connection = request.connection orelse input.calling_connection };
         const lists = run_state.shared.model_lists;
         if (request.refresh) {
-            _ = lists.request(switch (query) {
+            const requested = lists.request(switch (query) {
                 .connection => |name| name,
                 .model => null,
             });
+            if (query == .model or requested != null) _ = lists.requestCatalog(.manual);
             run_state.shared.lifecycle.wakeDispatch();
-        }
+        } else if (lists.requestCatalog(.use)) run_state.shared.lifecycle.wakeDispatch();
         var out: std.Io.Writer.Allocating = .init(arena);
         try out.writer.writeAll("{");
         const snapshot = try lists.capture(arena, .{ .discovery = query });
@@ -2903,6 +2916,7 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
         .{ .explicit = name }
     else lookup: {
         const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
+        if (run.shared.model_lists.requestCatalog(.use)) run.shared.lifecycle.wakeDispatch();
         const snapshot = run.shared.model_lists.capture(arena, .{ .discovery = .{ .model = model } }) catch return .retry_later;
         const need = snapshot.selection(arena) catch return .retry_later;
         const facts = run.shared.store.readModelCatalog(arena, need) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
@@ -8911,6 +8925,11 @@ test "catalog answer slims saves and a 304 keeps its generation and facts" {
     const first = (try storage.readModelCatalogSource()).?;
     try std.testing.expectEqualStrings("\"saved\"", catalogValidator(work.url.?, &first).?);
     try std.testing.expect(catalogValidator("https://catalog.example/another", &first) == null);
+    var missing = first;
+    missing.etag = .{};
+    try std.testing.expect(catalogValidator(work.url.?, &missing) == null);
+    missing.etag = null;
+    try std.testing.expect(catalogValidator(work.url.?, &missing) == null);
     try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
     work.generation = first.generation + 1;
     try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));

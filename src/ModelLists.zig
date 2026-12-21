@@ -15,10 +15,75 @@ providers: *const providers_module.Providers = &providers_module.none,
 mutex: std.Io.Mutex = .init,
 live: connection_names.NameArray(model_list.List) = .{},
 asked: std.atomic.Value(bool) = .init(false),
-catalog_asked: std.atomic.Value(bool) = .init(false),
+catalog_check: CatalogCheck = .{},
 refreshes: connection_names.NameArray(Refresh) = .{},
 
 const Refresh = @import("listing_refresh.zig").Refresh;
+
+const CatalogCheck = struct {
+    const Reason = enum { startup, use, manual };
+    const Result = enum { validated, failed };
+    const fresh_seconds = 24 * 60 * 60;
+    const retry_seconds = 60;
+
+    phase: enum { idle, queued, running, validated, failed } = .idle,
+    check_after: i64 = 0,
+
+    fn status(self: CatalogCheck) model_list.CatalogStatus {
+        return switch (self.phase) {
+            .queued, .running => .pending,
+            .idle => .idle,
+            .validated => .validated,
+            .failed => .failed,
+        };
+    }
+
+    fn ask(self: *CatalogCheck, reason: Reason, now: i64) bool {
+        if (self.status() == .pending or (reason == .use and now < self.check_after)) return false;
+        self.phase = .queued;
+        return true;
+    }
+
+    fn start(self: *CatalogCheck) bool {
+        if (self.phase != .queued) return false;
+        self.phase = .running;
+        return true;
+    }
+
+    fn finish(self: *CatalogCheck, result: Result, now: i64) void {
+        std.debug.assert(self.phase == .running);
+        switch (result) {
+            .validated => {
+                self.phase = .validated;
+                self.check_after = now +| fresh_seconds;
+            },
+            .failed => {
+                self.phase = .failed;
+                self.check_after = @max(self.check_after, now +| retry_seconds);
+            },
+        }
+    }
+};
+
+pub fn catalogStatus(self: *Self) model_list.CatalogStatus {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return self.catalog_check.status();
+}
+
+pub fn requestCatalog(self: *Self, reason: CatalogCheck.Reason) bool {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (!self.catalog_check.ask(reason, std.Io.Clock.boot.now(self.io).toSeconds())) return false;
+    self.asked.store(true, .release);
+    return true;
+}
+
+pub fn finishCatalog(self: *Self, result: CatalogCheck.Result) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    self.catalog_check.finish(result, std.Io.Clock.boot.now(self.io).toSeconds());
+}
 
 pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
     const name = selected orelse {
@@ -28,7 +93,6 @@ pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
             if (self.live.find(each) == null) continue;
             _ = refresh.ask(true);
         }
-        self.catalog_asked.store(true, .release);
         self.asked.store(true, .release);
         return null;
     };
@@ -119,6 +183,7 @@ pub fn capture(self: *Self, arena: std.mem.Allocator, view: View) !Snapshot {
     var result: Snapshot = .{ .view = view, .names = names, .connections = self.providers.configured };
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    result.catalog_status = self.catalog_check.status();
     if (view == .providers) if (view.providers) |selected| {
         const refresh = self.refreshes.get(selected.name);
         result.observation = if (refresh) |value| value.observe(selected.generation) else .unknown;
@@ -157,6 +222,7 @@ pub fn capture(self: *Self, arena: std.mem.Allocator, view: View) !Snapshot {
 pub const Snapshot = struct {
     view: View = .{ .providers = null },
     observation: Observation = .succeeded,
+    catalog_status: model_list.CatalogStatus = .idle,
     names: []const connection.Name = &.{},
     connections: []const connection.Connections.Entry = &.{},
     entries: []const model_list.Entry = &.{},
@@ -289,7 +355,9 @@ fn writeAvailability(out: *std.Io.Writer, row: Availability) !void {
 
 pub fn takeWork(self: *Self) ?bool {
     if (!self.asked.swap(false, .acq_rel)) return null;
-    return self.catalog_asked.swap(false, .acq_rel);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return self.catalog_check.start();
 }
 
 test "EXR-100 each connection's model list is published and rendered on its own" {
@@ -345,9 +413,50 @@ test "EXR-100 model-list asks before one take fold into one true take" {
     defer lists.deinit();
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
     _ = lists.request(null);
-    _ = lists.request(null);
+    try std.testing.expect(lists.requestCatalog(.startup));
+    try std.testing.expect(!lists.requestCatalog(.use));
     try std.testing.expectEqual(@as(?bool, true), lists.takeWork());
+    try std.testing.expect(!lists.requestCatalog(.manual));
+    lists.finishCatalog(.validated);
+    _ = lists.request(null);
+    try std.testing.expect(!lists.requestCatalog(.use));
+    try std.testing.expectEqual(@as(?bool, false), lists.takeWork());
+    try std.testing.expect(lists.requestCatalog(.manual));
+    try std.testing.expectEqual(@as(?bool, true), lists.takeWork());
+    lists.finishCatalog(.failed);
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
+}
+
+test "one catalog validation covers a day of use but not a manual check" {
+    var catalog_check: CatalogCheck = .{};
+    try std.testing.expectEqual(.idle, catalog_check.status());
+    try std.testing.expect(catalog_check.ask(.use, 1));
+    try std.testing.expectEqual(.pending, catalog_check.status());
+    try std.testing.expect(!catalog_check.ask(.manual, 2));
+    try std.testing.expect(catalog_check.start());
+    try std.testing.expect(!catalog_check.start());
+    try std.testing.expect(!catalog_check.ask(.use, 3));
+    try std.testing.expectEqual(.pending, catalog_check.status());
+    catalog_check.finish(.validated, 10);
+    try std.testing.expectEqual(.validated, catalog_check.status());
+    const stale = 10 + 24 * 60 * 60;
+    try std.testing.expect(!catalog_check.ask(.use, stale - 1));
+    try std.testing.expect(catalog_check.ask(.use, stale));
+    try std.testing.expect(catalog_check.start());
+    catalog_check.finish(.failed, stale);
+    try std.testing.expectEqual(.failed, catalog_check.status());
+    try std.testing.expect(!catalog_check.ask(.use, stale + 59));
+    try std.testing.expect(catalog_check.ask(.use, stale + 60));
+    try std.testing.expect(catalog_check.start());
+    catalog_check.finish(.failed, stale + 61);
+    try std.testing.expect(catalog_check.ask(.manual, stale + 61));
+    try std.testing.expect(catalog_check.start());
+    catalog_check.finish(.validated, stale + 62);
+    try std.testing.expect(catalog_check.ask(.manual, stale + 62));
+    try std.testing.expect(catalog_check.start());
+    catalog_check.finish(.failed, stale + 63);
+    try std.testing.expect(!catalog_check.ask(.use, stale + 600));
+    try std.testing.expect(catalog_check.ask(.startup, stale + 600));
 }
 
 test "refresh requests coalesce per connection without affecting another" {

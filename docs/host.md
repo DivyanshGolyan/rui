@@ -265,6 +265,10 @@ Set **Model catalog** in a custom connection or add `catalog_provider` to its `m
 
 Rui matches a model ID **within** that provider. Two connections can offer the same ID with different context limits and effort choices. An explicit mapping wins. Without one, Rui recognizes its built-in adapters and the official OpenAI and Anthropic origins. A gateway named `openai` does not become OpenAI. A catalog mapping alone does not apply direct OpenAI pricing or image costs to a gateway.
 
+The Host checks one shared models.dev catalog at startup and on manual refresh. After a successful check it waits until the catalog is used at least 24 hours later before checking automatically again. Failed checks leave the last good catalog in place. If the catalog is missing or stale, the next use can retry after a minute. You can refresh immediately. A new connection takes effect on restart. An unknown provider does not cause repeated downloads of a fresh catalog.
+
+Opening the picker never waits for the catalog download. A manual refresh reports the status of live discovery for that connection, not the shared download. A connection without a live list reports `unlisted` even while the catalog is updating.
+
 A successful live list wins, even when empty. A failed request leaves the last successful live list in place. Until the first success, the picker uses the saved catalog, or the bundled one if none was saved. Without a mapping you can use live discovery or put exact IDs in `models.allow`. Patterns containing `*` filter IDs but do not add them. Existing saved selections and explicit limits remain in place.
 
 Test in the connection form lists the endpoint's models, then sends one real request in the connection's dialect (one instruction, one user message, one tool, low effort) to the first allowed listed model, or to the first allowed model named without `*` when there is no usable list. It reports whether the provider accepted that request, or its HTTP status and the provider's own error code and message. The request is billed like any other. Saving does not wait for Test, and a refused Test does not block it.

@@ -68,6 +68,12 @@ A plan's GET borrows a lease from the Host's one sign-in worker only when no mod
 A model-list reply never waits for the network, and the Host retains no fact snapshot between requests.
 A connection's `catalog_provider` identifies the models.dev source of its facts, or is null when there is no mapping. The same model ID may have a different `known`, `context_window`, `efforts` and refusal list on each connection.
 A successful live list, including an empty list, controls membership. A catalog lookup for a live list selects the listed keys only. Fallback reads select the matching provider ranges. One reply uses one saved generation.
+
+`catalog_status` on `model_list` and `model_refresh` describes the Host's shared check, not a connection ticket.
+It is `idle` before the first check, `pending` while queued or running, `validated` after saving a complete response or revalidating that generation, and `failed` after an unsuccessful check.
+A refresh request starts or joins that check before it returns `accepted` with `catalog_status` set to `pending`. `mode: "snapshot"` returns the current menu and shared status without requesting live discovery or a catalog check. Observing a ticket also requests no work. The ticket can report `unlisted` while the check is still pending.
+The Host checks at startup and on explicit refresh. A picker read, `list_models` call or child model lookup can start a check after 24 hours without a successful validation. When a check fails, automatic retries wait at least one minute and still respect the last successful check. There is no idle timer.
+
 Batches share one queued write transaction with source publication last. The primary key is `(provider, model_id)` and separately committed batches would overwrite old facts before publication.
 
 ### Search Session history

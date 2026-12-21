@@ -525,11 +525,14 @@ pub const Requests = struct {
         return parseToolsStatus(gpa, reply);
     }
 
-    pub fn modelList(self: Requests, store_path: []const u8, gpa: std.mem.Allocator) ![]u8 {
+    pub fn modelList(self: Requests, store_path: []const u8, gpa: std.mem.Allocator, mode: @import("model_list.zig").Read) ![]u8 {
         try self.check();
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
-        try body.appendShape(protocol.model_list_request, .{paths.store_identity.slice()});
+        switch (mode) {
+            .list => try body.appendShape(protocol.model_list_request, .{paths.store_identity.slice()}),
+            .snapshot => try body.appendShape(protocol.model_snapshot_request, .{paths.store_identity.slice()}),
+        }
         var read = try openRead(self, &paths, "/v1/model-list", body.slice(), null);
         defer read.close(self.io);
         return readModelListResponse(self.measured(&read.attempt), read.fd, gpa);
@@ -4936,7 +4939,7 @@ test "a model list without a Host to answer it fails before any parse" {
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const store = path[0..try tmp.dir.realPath(std.testing.io, &path)];
     const requests: Requests = .{ .io = std.testing.io };
-    try std.testing.expect(if (requests.modelList(store, std.testing.allocator)) |_| false else |_| true);
+    try std.testing.expect(if (requests.modelList(store, std.testing.allocator, .list)) |_| false else |_| true);
 }
 
 test "client capture rejects noncanonical Session references before publication" {
@@ -6074,6 +6077,7 @@ test "every request renders its exact worst-case bound from the shape it writes"
         .{ protocol.skill_suggestions_session_request, .{ &store, &session, &skill_prefix }, comptime protocol.shapeBytes(protocol.skill_suggestions_session_request) },
         .{ protocol.skill_suggestions_workspace_request, .{ &store, &workspace, &skill_prefix }, comptime protocol.shapeBytes(protocol.skill_suggestions_workspace_request) },
         .{ protocol.model_list_request, .{&store}, comptime protocol.shapeBytes(protocol.model_list_request) },
+        .{ protocol.model_snapshot_request, .{&store}, comptime protocol.shapeBytes(protocol.model_snapshot_request) },
         .{ protocol.model_refresh_request, .{ &store, &connection_name }, comptime protocol.shapeBytes(protocol.model_refresh_request) },
         .{ protocol.model_observe_request, .{ &store, &connection_name, instance, id }, protocol.max_model_list_request_bytes },
     };
@@ -6309,7 +6313,7 @@ test "runtime catalog model list client accepts a reply larger than its shipped 
         try body.writer.print("{s}\",\"known\":true,\"refused\":[],\"context_window\":null,\"efforts\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
-    try body.writer.writeAll(protocol.model_list_reply.tail);
+    try body.writer.writeAll(protocol.model_list_reply.suffix(.validated));
     try std.testing.expect(body.written().len > protocol.model_list_reply.max_bytes);
     const response = try std.fmt.allocPrint(
         allocator,
@@ -6341,7 +6345,7 @@ test "runtime catalog model list client accepts a reply larger than its shipped 
     joined = true;
     try std.testing.expect(peer.failure == null);
     try std.testing.expectEqualStrings(body.written(), received);
-    var menu = try @import("model_picker.zig").read(allocator, try protocol_reply.modelListProviders(received));
+    var menu = try protocol_reply.modelList(allocator, received);
     defer menu.deinit(allocator);
     try std.testing.expectEqual(count, menu.entries.len);
     for (menu.entries) |entry| try std.testing.expect(entry.offers[0].known);
@@ -6362,7 +6366,7 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
         try body.writer.print("{s}\",\"known\":true,\"refused\":[],\"context_window\":null,\"efforts\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
-    try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\",\"cause\":\"none\"}");
+    try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\",\"cause\":\"none\",\"catalog_status\":\"validated\"}");
     try std.testing.expect(body.written().len > protocol.model_list_reply.max_bytes);
     const response = try std.fmt.allocPrint(
         allocator,
@@ -8347,7 +8351,7 @@ test "MCP tool list landing: empty, pending, landed, missing, never and restarte
 }
 
 test "model refresh replies bind observations to the requested generation and Host" {
-    const raw = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"pending\",\"cause\":\"none\"}";
+    const raw = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"pending\",\"cause\":\"none\",\"catalog_status\":\"validated\"}";
     const body = try std.testing.allocator.dupe(u8, raw);
     defer std.testing.allocator.free(body);
     const matching: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };
