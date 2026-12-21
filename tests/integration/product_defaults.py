@@ -22,8 +22,9 @@ def _load():
         values[name] = text if number == "" else int(number)
     triggers = source.split("pub const provider_compaction_triggers", 1)[1].split("};", 1)[0]
     values["provider_compaction_triggers"] = {provider: int(tokens) for provider, tokens in _TRIGGER.findall(triggers)}
-    steps = source.split("pub const price_steps", 1)[1].split("};", 1)[0]
-    values["price_steps"] = {model: int(tokens) for model, tokens in _STEP.findall(steps)}
+    for name in ("price_steps", "codex_plan_windows"):
+        steps = source.split(f"pub const {name}", 1)[1].split("};", 1)[0]
+        values[name] = {model: int(tokens) for model, tokens in _STEP.findall(steps)}
     withheld = re.findall(r'^const default_tools = without\(tools, "(\w+)"\);$', source, re.MULTILINE)
     values["tools"] = ",".join(name for name in BUILT_IN_TOOLS if name not in withheld)
     declared = set(re.findall(r"^pub const (\w+)", source, re.MULTILINE))
@@ -73,6 +74,8 @@ def context_window(model, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):
 
 def compaction_trigger(provider, model, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):
     model_trigger = context_window(model, catalog_provider=catalog_provider) * DEFAULTS.compaction_trigger_percent // 100
+    if provider in ("codex", "chatgpt") and model in DEFAULTS.codex_plan_windows:
+        return min(model_trigger, DEFAULTS.codex_plan_windows[model] * DEFAULTS.compaction_trigger_percent // 100)
     provider_trigger = DEFAULTS.provider_compaction_triggers.get(provider, model_trigger)
     step = DEFAULTS.price_steps.get(model)
     step_trigger = step * DEFAULTS.compaction_trigger_percent // 100 if step else model_trigger

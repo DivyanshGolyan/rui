@@ -34,6 +34,14 @@ For another compatible provider, change `providers.openai.endpoint` to that prov
 Set `compactAt` below the selected model's context window with room for the response.
 It is a compaction trigger, not a guarantee that every input fits.
 
+On Codex and ChatGPT plans, `gpt-6.1-sol`, `gpt-6.1-terra` and `gpt-6.2-sol` default to automatic compaction at 450,000 tokens (90% of 500,000).
+`gpt-6-sol` and the Astra models through `gpt-6.3-astra` keep their 244,800-token default.
+A smaller catalog window lowers the trigger to at most 90% of that window.
+New sessions use the selected model’s default when you omit `compactAt`.
+Switching to or from one of the three 500,000-token models on these plans recalculates a default-derived trigger.
+An explicit trigger stays fixed even if it equals the previous default. Use `--compaction-trigger default` to resume automatic selection.
+Opening an existing session leaves its saved trigger unchanged.
+
 ## Send work and wait for an answer
 
 Save this example as `example.mts` in your application project:
