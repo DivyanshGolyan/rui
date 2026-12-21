@@ -10951,6 +10951,61 @@ fn uncertainAppliedHandoff() !void {
     try std.testing.expectEqualStrings("keyed original", try self.input.message(original));
 }
 
+test "SessionFrontend Page Up reaches messages beyond folded rows at the resident entry and byte limits" {
+    const wide = @as([940]u8, @splat('x')) ++ "\n";
+    for ([_]struct { last: usize, tool: []const u8 }{
+        .{ .last = 101, .tool = "tool\n" },
+        .{ .last = 102, .tool = "tool\n" },
+        .{ .last = 102, .tool = wide },
+    }) |case| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        held.size.width = 84;
+        held.size.height = 49;
+        const list: vxfw.Text = .{ .text = "Previous list" };
+        held.root.overview = list.widget();
+        held.root.committed = .list;
+        try held.root.beginSwitch(std.testing.allocator, &held.screen.vx, null);
+        defer held.root.endSwitch();
+        var visits: @import("chat_open.zig").Visits = .{};
+        const visit = visits.accept(held.self.session[0..session_id.bytes].*);
+        held.root.visit(.{ .select = visit });
+        held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
+        var rows: [513]FeedFixture.Row = undefined;
+        rows[0] = .{ .key = 1, .text = "Earlier answer\n" };
+        var n: usize = 1;
+        const prose = [_][]const u8{ "A\nA\nA\nA\n", "B\nB\nB\nB\n", "C\nC\nC\nC\n", "D\nD\n", "E\nE\nE\nE\n", "F\nF\nF\n", "" };
+        for ([_]usize{ 85, 130, 154, 16, 9, 10, case.last }, prose) |count, text| {
+            for (0..count) |_| {
+                rows[n] = .{ .key = n + 1, .text = case.tool, .joins_group = true };
+                n += 1;
+            }
+            if (text.len != 0) {
+                rows[n] = .{ .key = n + 1, .text = text };
+                n += 1;
+            }
+        }
+        try fixture.page(.opening, rows[n - 16 .. n], false, true);
+        var presses: usize = 0;
+        for (0..128) |_| {
+            const shown = try held.shownThroughRoot();
+            if (std.mem.indexOf(u8, shown, "Earlier answer") != null) break;
+            const read = FeedPolicy.nextRead(held.self.feedState(), .allow_margin);
+            if (read == .scan) {
+                try fixture.page(.scan, &.{}, false, true);
+            } else if (read == .fill_above) {
+                const end: usize = @intCast(held.screen.feed.low.?.position - 1);
+                try fixture.page(.fill_above, rows[end -| 16..end], end <= 16, false);
+            } else {
+                if (presses == 5) return error.UnreachableOlderAnswer;
+                try held.keys("\x1b[5~");
+                presses += 1;
+            }
+        } else return error.NoProgress;
+    }
+}
+
 test "SessionFrontend feed keeps following when full rows leave no room inside the margins" {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
@@ -10962,7 +11017,7 @@ test "SessionFrontend feed keeps following when full rows leave no room inside t
     try fixture.page(.opening, &.{ .{ .key = 10, .text = dense[0..30_000] }, .{ .key = 11, .text = "between\n" }, .{ .key = 12, .text = dense[30_000..60_000] } }, true, true);
     try std.testing.expectEqual(@as(usize, 3), window.count);
     _ = try held.shown();
-    held.screen.height = 500;
+    held.screen.height = 1000;
     try fixture.page(.scan, &.{.{ .key = 13, .text = dense[60_000..] }}, false, true);
     try std.testing.expect(held.screen.anchor.following() and window.at_end and !window.at_start);
     try std.testing.expectEqual(@as(u64, 11), window.entries[0].key.position);

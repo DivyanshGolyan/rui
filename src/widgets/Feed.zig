@@ -28,7 +28,7 @@ pub fn Feed(comptime Key: type) type {
                 return self.drop_front == 0 and self.drop_back == 0;
             }
         };
-        pub const margin_screens = 3;
+        pub const margin_screens = 1;
         pub const bank_screens = 4;
 
         anchor: Anchor = .end,
@@ -168,6 +168,21 @@ pub fn Feed(comptime Key: type) type {
             return result;
         }
 
+        pub fn releaseOpposite(self: *Self, entries: []const Entry, height: u32, edges: Edges, side: Side) bool {
+            if (height == 0 or entries.len < 2 or self.pendingScroll(edges) != side) return false;
+            self.spend(entries, height, edges, side);
+            if (self.pendingScroll(edges) != side) return false;
+            if (side == .above) return true;
+            const layout = self.measure(entries, height, edges);
+            const first = entryRows(entries[0]);
+            if (layout.top >= first) return true;
+            const moved = @min(@as(u64, @intCast(self.banked_rows)), first - layout.top);
+            const target = layout.top + moved;
+            if (target < layout.total) self.pinAt(entries, target);
+            self.banked_rows -= @intCast(moved);
+            return target == first;
+        }
+
         fn spend(self: *Self, entries: []const Entry, height: u32, edges: Edges, side: Side) void {
             if (height == 0 or self.banked_rows == 0) return;
             if ((self.banked_rows < 0) != (side == .above)) return;
@@ -268,6 +283,28 @@ pub fn Feed(comptime Key: type) type {
     };
 }
 
+test "Feed domain: a full window releases the opposite edge only after scrolling through its visible rows" {
+    const F = Feed(i32);
+    const entries: []const F.Entry = &.{ .{ .key = 1, .lines = &.{3} }, .{ .key = 2, .lines = &.{1} } };
+    const edges: F.Edges = .{ .start = false, .end = false };
+    var feed: F = .{ .anchor = .{ .at = .{ .key = 1 } } };
+    try std.testing.expect(!feed.releaseOpposite(entries, 10, edges, .above));
+    try std.testing.expect(!feed.releaseOpposite(entries, 10, edges, .below));
+    for (1..4) |step| {
+        feed.scroll(entries, 10, 1, edges);
+        try std.testing.expect(!feed.releaseOpposite(entries, 10, edges, .above));
+        try std.testing.expectEqual(step == 3, feed.releaseOpposite(entries, 10, edges, .below));
+        const view = feed.visible(entries, 10, edges);
+        try std.testing.expectEqual(step / 3, view.first);
+        try std.testing.expectEqual(step % 3, view.row);
+    }
+    feed.scroll(entries, 10, -4, edges);
+    try std.testing.expect(feed.releaseOpposite(entries, 10, edges, .above));
+    const older: []const F.Entry = &.{ .{ .key = 0, .lines = &.{2} }, entries[0] };
+    feed.prepend(older, 10, edges);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .row = 1 }, feed.visible(older, 10, edges));
+}
+
 test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
     const F = Feed(i32);
     const middle: F.Anchor = .{ .at = .{ .key = 20, .line = 1, .row = 1 } };
@@ -331,29 +368,29 @@ test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {
         .{ .name = "both short nearer top", .anchor = .{ .at = .{ .key = 20, .line = 1 } }, .edges = neither, .key = 20, .line = 1, .following = false, .need = .{ .margin = .above } },
         .{ .name = "both short nearer bottom", .anchor = .{ .at = .{ .key = 20, .line = 1, .row = 2 } }, .edges = neither, .key = 20, .line = 1, .row = 2, .following = false, .need = .{ .margin = .below } },
         .{ .name = "both short tie", .anchor = middle, .edges = neither, .key = 20, .line = 1, .row = 1, .following = false, .need = .{ .margin = .above } },
-        .{ .name = "one screen is not enough margin", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .edges = .{ .start = false, .end = true }, .key = 2, .following = false, .need = .{ .margin = .above } },
-        .{ .name = "three screens is enough margin", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 4 } }, .edges = neither, .key = 4, .following = false },
-        .{ .name = "below three screens requests newer", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 8 } }, .edges = .{ .start = true, .end = false }, .key = 8, .following = false, .need = .{ .margin = .below } },
+        .{ .name = "less than one screen requests older", .entries = long, .height = 3, .anchor = .{ .at = .{ .key = 2 } }, .edges = .{ .start = false, .end = true }, .key = 2, .following = false, .need = .{ .margin = .above } },
+        .{ .name = "one screen is enough margin", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .edges = neither, .key = 2, .following = false },
+        .{ .name = "below one screen requests newer", .entries = long, .height = 5, .anchor = .{ .at = .{ .key = 8 } }, .edges = .{ .start = true, .end = false }, .key = 8, .following = false, .need = .{ .margin = .below } },
         .{ .name = "trim keeps hidden entries at both viewport edges", .entries = folded, .height = 7, .limit = 0, .key = 2 },
-        .{ .name = "trim keeps hidden entries at both margin edges", .entries = folded, .height = 1, .anchor = .{ .at = .{ .key = 3 } }, .limit = 0, .key = 3, .following = false },
-        .{ .name = "trim releases hidden entries beyond the upper margin", .entries = folded, .height = 1, .limit = 0, .key = 4, .row = 2, .drops = .{ .drop_front = 2 } },
-        .{ .name = "trim releases hidden entries beyond the lower margin", .entries = folded, .height = 1, .anchor = .{ .at = .{ .key = 2 } }, .limit = 0, .key = 2, .following = false, .drops = .{ .drop_back = 2 } },
-        .{ .name = "at the loaded top prefetch keeps both margins", .entries = folded, .edges = neither, .height = 3, .move = -4, .limit = 0, .key = 2, .following = false, .need = .{ .margin = .above } },
+        .{ .name = "trim keeps hidden entries at both margin edges", .entries = folded, .height = 3, .anchor = .{ .at = .{ .key = 3 } }, .limit = 0, .key = 3, .following = false },
+        .{ .name = "trim releases hidden entries beyond the upper margin", .entries = folded, .height = 1, .limit = 0, .key = 4, .row = 2, .drops = .{ .drop_front = 3 } },
+        .{ .name = "trim releases hidden entries beyond the lower margin", .entries = folded, .height = 1, .anchor = .{ .at = .{ .key = 2 } }, .limit = 0, .key = 2, .following = false, .drops = .{ .drop_back = 3 } },
+        .{ .name = "at the loaded top prefetch keeps the opposite margin", .entries = folded, .edges = neither, .height = 4, .move = -3, .limit = 0, .key = 2, .following = false, .need = .{ .margin = .above } },
         .{ .name = "scroll past the top frees the lower margin but keeps the visible group", .entries = folded, .edges = neither, .height = 3, .move = -5, .limit = 0, .key = 2, .following = false, .need = .{ .viewport = .above }, .bank = -1, .drops = .{ .drop_back = 3 } },
         .{ .name = "scroll past the bottom frees the upper margin but keeps the visible group", .entries = folded, .edges = neither, .height = 3, .move = 1, .limit = 0, .key = 4, .following = false, .need = .{ .viewport = .below }, .bank = 1, .drops = .{ .drop_front = 3 } },
         .{ .name = "a banked scroll keeps partially visible entries", .entries = base, .edges = neither, .height = 6, .move = -3, .limit = 0, .key = 20, .following = false, .need = .{ .viewport = .above }, .bank = -1 },
         .{ .name = "trim far back", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 2 } }, .limit = 6, .key = 2, .following = false, .drops = .{ .drop_back = 4 } },
         .{ .name = "trim far front", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 9 } }, .limit = 6, .key = 9, .following = false, .drops = .{ .drop_front = 4 } },
         .{ .name = "trim follows newest", .entries = long, .height = 2, .limit = 6, .key = 10, .drops = .{ .drop_front = 4 } },
-        .{ .name = "trim protects loading margins over bound", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 5 } }, .limit = 0, .key = 5, .following = false, .drops = .{ .drop_front = 1, .drop_back = 2 } },
-        .{ .name = "trim keeps partial entries", .entries = both, .anchor = middle, .height = 1, .limit = 0, .key = 20, .line = 1, .row = 1, .following = false, .drops = .{ .drop_back = 1 } },
+        .{ .name = "trim protects loading margins over bound", .entries = long, .height = 2, .anchor = .{ .at = .{ .key = 5 } }, .limit = 0, .key = 5, .following = false, .drops = .{ .drop_front = 3, .drop_back = 4 } },
+        .{ .name = "trim keeps partial entries", .entries = both, .anchor = middle, .height = 1, .limit = 0, .key = 20, .line = 1, .row = 1, .following = false, .drops = .{ .drop_front = 1, .drop_back = 2 } },
         .{ .name = "missing key uses successor", .height = 2, .entries = removed, .anchor = middle, .key = 30, .row = 1, .following = false },
         .{ .name = "missing key near the end backfills before its successor", .entries = removed, .anchor = middle, .key = 10, .row = 3, .following = false },
         .{ .name = "missing before first", .anchor = .{ .at = .{ .key = 10, .row = 1 } }, .key = 20, .following = false },
         .{ .name = "missing after last", .height = 1, .anchor = .{ .at = .{ .key = 40, .line = 10, .row = 10 } }, .key = 30, .row = 2, .following = false },
         .{ .name = "missing after last backfills the final screen", .anchor = .{ .at = .{ .key = 40, .line = 10, .row = 10 } }, .key = 20, .line = 1, .row = 3, .following = false },
         .{ .name = "taller view keeps the short chat bottom aligned", .anchor = middle, .height = 20, .key = 20, .pad = 12, .following = false },
-        .{ .name = "trim keeps the margin above the backfilled viewport", .entries = long, .anchor = .{ .at = .{ .key = 10 } }, .height = 4, .limit = 0, .key = 9, .following = false, .drops = .{ .drop_front = 2 } },
+        .{ .name = "trim keeps the margin above the backfilled viewport", .entries = long, .anchor = .{ .at = .{ .key = 10 } }, .height = 4, .limit = 0, .key = 9, .following = false, .drops = .{ .drop_front = 6 } },
         .{ .name = "zero height is inert", .anchor = middle, .height = 0, .move = 50, .edges = neither, .limit = 0, .key = null, .following = false },
     };
     for (cases) |case| {
