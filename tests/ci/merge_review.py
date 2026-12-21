@@ -76,7 +76,60 @@ def same_change(api, repo, reviewed, head, base):
     return endpoints(reviewed) == endpoints(head)
 
 
-def usage_failure_time(comments, prior, api, repo, head, fixed, posted=None):
+EDIT_HISTORY = """
+query($id: ID!) {
+  node(id:$id) { ... on IssueComment {
+    userContentEdits(first:100) { totalCount nodes { editor { __typename login } editedAt deletedAt diff } }
+  } }
+}
+"""
+
+
+def failed_at(comment, head):
+    state = marker_state(SUMMARY, comment, ("code_review",), ("status", "commit_sha"))
+    if state and state["status"] == "failed" and state["commit_sha"] == head:
+        return code_review_time(comment)
+
+
+def verified_failure(api, comment, head, failed, posted):
+    if failed_at(comment, head) == failed and instant(comment.get("updated_at", comment["created_at"])) < posted:
+        return True
+    result = api("POST", "graphql", [("query", EDIT_HISTORY), ("id", comment["node_id"])])
+    if result.get("errors"):
+        return False
+    history = result["data"]["node"]["userContentEdits"]
+    editor = {"__typename": "Bot", "login": CODEX.removesuffix("[bot]")}
+    return len(history["nodes"]) == history["totalCount"] and any(
+        edit["editor"] == editor and not edit["deletedAt"] and edit["diff"] and instant(edit["editedAt"]) < posted
+        and failed_at({"body": edit["diff"]}, head) == failed for edit in history["nodes"])
+
+
+def limit_proof(api, comments, head, verdict):
+    bot = [c for c in comments if c["user"]["login"] == CODEX]
+    if verdict is None:
+        failures = [(c, time) for c in bot if (time := failed_at(c, head))]
+        if len(failures) != 1:
+            return None
+        summary, time = failures[0]
+        posted = None
+    else:
+        proof = verdict.get("usage_limit")
+        if not proof:
+            return None
+        posted, time = instant(verdict["when"]), proof["failed_at"]
+        summary = next((c for c in bot if c["node_id"] == proof["summary"]), None)
+        if not summary or not verified_failure(api, summary, head, time, posted):
+            return None
+    notices = [c for c in bot if (c.get("body") or "").startswith(LIMIT) and instant(time) < instant(c["created_at"])
+               and (posted is None or instant(c["created_at"]) < posted)]
+    if len(notices) != 1:
+        return None
+    found = {"summary": summary["node_id"], "failed_at": time, "notice": notices[0]["node_id"]}
+    if verdict is None or found == proof:
+        return found
+
+
+def usage_evidence(comments, prior, api, repo, head, fixed, verdict=None):
     interim = [o for o in prior if o["source"] == "interim"]
     if not full_id(head):
         return None
@@ -86,28 +139,18 @@ def usage_failure_time(comments, prior, api, repo, head, fixed, posted=None):
         first = interim[0]
         if first["clean"] or first.get("fixed") or not full_id(first["head"]) or not ancestor(api, repo, first["head"], head):
             return None
-        head, posted = first["head"], first["when"]
+        head, verdict = first["head"], first
     elif interim:
         return None
-    notices, failed = [], []
-    for comment in comments:
-        if comment["user"]["login"] != CODEX:
-            continue
-        if (comment.get("body") or "").startswith(LIMIT):
-            notices.append(instant(comment["created_at"]))
-        state = marker_state(SUMMARY, comment, ("code_review",), ("status", "commit_sha"))
-        if state and state["status"] == "failed" and state["commit_sha"] == head:
-            failed.append(instant(code_review_time(comment)))
-    if len(failed) == 1 and any(failed[0] <= when and (posted is None or when < instant(posted)) for when in notices):
-        return failed[0]
-    return None
+    proof = limit_proof(api, comments, head, verdict)
+    if proof and all(instant(o["when"]) < instant(proof["failed_at"]) for o in prior if o["source"] != "interim"):
+        return proof
 
 
-def interim_refusal(number, repo, api, head, fixed):
+def interim_evidence(number, repo, api, head, fixed):
     comments, outcomes, ignored = record(number, repo, api)
-    if ignored or usage_failure_time(comments, outcomes, api, repo, head, fixed) is None:
-        return f"PR #{number} needs a verified Codex usage limit for one interim review and any correction."
-    return None
+    if not ignored:
+        return usage_evidence(comments, outcomes, api, repo, head, fixed)
 
 
 def requested_on_base(comments, changed, answered):
@@ -133,9 +176,10 @@ def checked(number, repo, api, expected_head):
         return f"PR #{number}'s review lacks a full commit ID."
     answered = instant(last["when"])
     if last["source"] == "interim":
-        answered = usage_failure_time(comments, outcomes[:-1], api, repo, last["head"], last.get("fixed"), last["when"])
-        if answered is None:
+        proof = usage_evidence(comments, outcomes[:-1], api, repo, last["head"], last.get("fixed"), last)
+        if not proof:
             return f"PR #{number} needs a verified Codex usage-limit response and its interim review."
+        answered = instant(proof["failed_at"])
     owner, name = repo.split("/")
     query = CONTEXT.replace("NUMBER", str(int(number)))
     result = api("POST", "graphql", [("query", query), ("owner", owner), ("name", name)])

@@ -1,9 +1,12 @@
+import argparse
 import copy
 import json
+import tempfile
 from pathlib import Path
 import unittest
 
 import merge_review
+import open_pr
 from pr_timeline import CODEX, review_outcomes
 
 FIXTURES = json.loads(Path(__file__).with_name("merge_review_fixtures.json").read_text())
@@ -13,6 +16,18 @@ def verdict(findings, when, association="OWNER", marker="sonnet", login="Divyans
     state = {"commit_sha": "7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", "has_unresolved_findings": findings}
     return {"user": {"login": login}, "author_association": association, "created_at": when,
             "body": f"## Review\n<!-- {marker}-review-state:v1 {json.dumps(state)} -->"}
+
+
+def usage_failure(sha):
+    failed, limit = copy.deepcopy(FIXTURES["2302"])
+    failed["node_id"], limit["node_id"] = "summary", "notice"
+    failed["body"] = failed["body"].replace("11c8540936b5a2b4643070364da113443db36a83", sha)
+    return failed, limit
+
+
+def posted_interim(sha, failed, findings=None):
+    proof = {"summary": "summary", "failed_at": merge_review.code_review_time(failed), "notice": "notice"}
+    return dict(verdict(False, WHEN), body=open_pr.review_comment(sha, "agent", findings, evidence=proof))
 
 
 def refusal(comments, reviews=()):
@@ -81,10 +96,14 @@ class CoverageTest(unittest.TestCase):
         self.tree = TREE
         self.fork = BASE
         self.compared = []
+        self.edits = []
 
     def api(self, method, path, fields=()):
         if path == "graphql":
             self.assertEqual(method, "POST")
+            if "userContentEdits" in dict(fields)["query"]:
+                self.assertEqual(dict(fields)["id"], "summary")
+                return {"data": {"node": {"userContentEdits": {"nodes": self.edits, "totalCount": len(self.edits)}}}}
             return {"data": {"repository": {"pullRequest": self.pr}}}
         self.assertEqual(method, "GET")
         if "/comments?" in path:
@@ -168,27 +187,73 @@ class CoverageTest(unittest.TestCase):
                 self.pr[field] = old
 
     def test_only_the_recorded_codex_limit_unlocks_the_interim_review(self):
-        failed, limit = copy.deepcopy(FIXTURES["2302"])
-        failed["body"] = failed["body"].replace("11c8540936b5a2b4643070364da113443db36a83", HEAD)
-        interim = verdict(False, WHEN, marker="interim")
-        interim["body"] = interim["body"].replace("7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", HEAD)
+        failed, limit = usage_failure(HEAD)
+        interim = posted_interim(HEAD, failed)
         self.comments = [failed, limit]
-        self.assertIsNone(merge_review.interim_refusal(7, "owner/repo", self.api, HEAD, False))
-        self.assertIsNotNone(merge_review.interim_refusal(7, "owner/repo", self.api, HEAD, True))
+        self.assertIsNotNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, False))
+        self.assertIsNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, True))
         self.comments.append(interim)
-        self.assertIsNotNone(merge_review.interim_refusal(7, "owner/repo", self.api, HEAD, False))
-        self.assertIsNotNone(merge_review.interim_refusal(7, "owner/repo", self.api, HEAD, True))
+        self.assertIsNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, False))
+        self.assertIsNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, True))
         self.assertIsNone(self.reason())
         for wrong in ([interim], [failed, interim], [limit, interim], [failed, dict(limit, created_at=AFTER), interim],
-                      [failed, dict(limit, user={"login": "stranger"}), interim], [FIXTURES["2302"][0], limit, interim]):
+                      [failed, limit, dict(limit, node_id="another"), interim],
+                      [failed, dict(limit, user={"login": "stranger"}), interim], [usage_failure(BASE)[0], limit, interim]):
             self.comments = wrong
             self.assertIn("usage", self.reason())
 
+    def test_ready_summary_edits_preserve_only_the_original_verified_limit(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        findings = Path(folder.name, "findings.md")
+        findings.write_text("One issue.")
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                first = REVIEWED if fixed else HEAD
+                failed, notice = usage_failure(first)
+                self.comments = [failed, notice]
+
+                def post(method, path, fields=()):
+                    if method == "POST" and path.endswith("/comments"):
+                        self.comments.append(dict(verdict(False, AFTER if len(self.comments) > 2 else WHEN),
+                                                  body=dict(fields)["body"]))
+                        return {}
+                    return self.api(method, path, fields)
+
+                for correction in ([False, True] if fixed else [False]):
+                    args = argparse.Namespace(head=None if correction else first, reviewer="agent", fixed=correction,
+                                              findings=findings if fixed and not correction else None)
+                    code, message = open_pr.post_review(post, "owner/repo", {"number": 7, "head": {"sha": HEAD if correction else first}},
+                                                       args, land=lambda *_: "ready")
+                    self.assertEqual(code, 0, message)
+                self.assertIsNone(self.reason())
+                old = {"editor": {"__typename": "Bot", "login": CODEX.removesuffix("[bot]")},
+                       "deletedAt": None, "editedAt": failed["created_at"], "diff": failed["body"]}
+                ready = "2026-11-25T10:07:00Z"
+                failed["body"] = failed["body"].replace(first, HEAD).replace("2026-11-25T09:42:51.687001Z", ready)
+                failed["updated_at"] = ready
+                self.edits = [dict(old, diff=failed["body"], editedAt=ready), old]
+                self.comments.append(dict(notice, node_id="later", created_at=ready))
+                self.assertIsNone(self.reason())
+                for wrong in ([], [dict(old, deletedAt=ready)], [dict(old, diff=None)],
+                              [dict(old, editor={"__typename": "User", "login": "stranger"})],
+                              [dict(old, editedAt=WHEN)], [dict(old, diff=old["diff"].replace(first, BASE))]):
+                    self.edits = wrong
+                    self.assertIsNotNone(self.reason())
+                self.edits = [old]
+                for changes in ({"node_id": "other"}, {"user": {"login": "stranger"}}, {"created_at": WHEN}):
+                    self.comments[1] = dict(notice, **changes)
+                    self.assertIsNotNone(self.reason())
+                self.comments[1] = notice
+                self.reviews = [{"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": ready, "commit_id": HEAD}]
+                self.assertIn("findings", self.reason())
+                self.reviews[0]["submitted_at"] = BEFORE
+                self.assertIn("usage", self.reason())
+                self.reviews = []
+
     def test_the_usage_fallback_must_have_been_requested_on_the_new_base(self):
-        failed, limit = copy.deepcopy(FIXTURES["2302"])
-        failed["body"] = failed["body"].replace("11c8540936b5a2b4643070364da113443db36a83", HEAD)
-        interim = verdict(False, WHEN, marker="interim")
-        interim["body"] = interim["body"].replace("7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", HEAD)
+        failed, limit = usage_failure(HEAD)
+        interim = posted_interim(HEAD, failed)
         ask = "2026-11-25T09:56:00Z"
         self.comments = [failed, limit, interim, {"user": {"login": "owner"}, "author_association": "OWNER",
                          "body": "@codex review", "created_at": ask, "updated_at": ask}]
@@ -212,14 +277,12 @@ class CoverageTest(unittest.TestCase):
         self.assertIn("could not verify", merge_review.pr_refusal(7, api=partial))
 
     def test_fixed_must_follow_the_qualified_interim_findings(self):
-        failed, limit = copy.deepcopy(FIXTURES["2302"])
-        failed["body"] = failed["body"].replace("11c8540936b5a2b4643070364da113443db36a83", REVIEWED)
-        findings = verdict(True, WHEN, marker="interim")
-        findings["body"] = findings["body"].replace("7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", REVIEWED)
+        failed, limit = usage_failure(REVIEWED)
+        findings = posted_interim(REVIEWED, failed, "One issue.")
         fixed = verdict(False, AFTER, marker="interim")
         fixed["body"] = fixed["body"].replace("7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", HEAD)
         self.comments = [failed, limit, findings]
-        self.assertIsNone(merge_review.interim_refusal(7, "owner/repo", self.api, HEAD, True))
+        self.assertIsNotNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, True))
         self.comments.append(fixed)
         self.assertIn("usage", self.reason())
         fixed["body"] = fixed["body"].replace('false}', 'false, "fixed": true}')

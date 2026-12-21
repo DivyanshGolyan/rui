@@ -172,8 +172,11 @@ def review_outcomes(comments, reviews, number, warn=warning):
             if state and state.get("status", "completed") == "completed":
                 outcome = {"when": when, "head": state["commit_sha"],
                            "clean": state["has_unresolved_findings"] is False, "source": source}
-                if source == "interim" and state.get("fixed") is True:
-                    outcome["fixed"] = True
+                if source == "interim":
+                    if state.get("fixed") is True:
+                        outcome["fixed"] = True
+                    elif "usage_limit" in state:
+                        outcome["usage_limit"] = state["usage_limit"]
                 result.append(outcome)
     return sorted(result, key=lambda outcome: instant(outcome["when"]))
 

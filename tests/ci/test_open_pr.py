@@ -249,7 +249,7 @@ class OpenPrTest(unittest.TestCase):
         posted = []
         args = argparse.Namespace(head="c" * 40, reviewer="Example", findings=None, fixed=False)
         code, message = open_pr.post_review(lambda *args: posted.append(args), "example/rui",
-                                            {"number": 9, "head": {"sha": "d" * 40}}, args, lambda *unused: None, land=self.fail)
+                                            {"number": 9, "head": {"sha": "d" * 40}}, args, lambda *unused: {"notice": "test"}, land=self.fail)
         self.assertEqual((code, posted), (1, []))
         self.assertIn("review head", message)
 
@@ -259,7 +259,7 @@ class OpenPrTest(unittest.TestCase):
         args = argparse.Namespace(head=reviewed, reviewer="Example", findings=None, fixed=False)
         landed = []
         code, message = open_pr.post_review(lambda *call: posted.append(call), "example/rui",
-                                            {"number": 9, "head": {"sha": head}}, args, lambda *unused: None,
+                                            {"number": 9, "head": {"sha": head}}, args, lambda *unused: {"notice": "test"},
                                             land=lambda repo, pr: landed.append(pr["number"]) or "Ready.")
         self.assertEqual((code, landed), (0, [9]))
         self.assertTrue(message.endswith("Ready."))
@@ -296,12 +296,12 @@ class OpenPrTest(unittest.TestCase):
                 with self.subTest(fields=fields):
                     landed = []
                     args = argparse.Namespace(**{"head": None, "reviewer": "Example", "findings": None, "fixed": False, **fields})
-                    code, _ = open_pr.post_review(lambda *call: None, "example/rui", pr, args, lambda *unused: None,
+                    code, _ = open_pr.post_review(lambda *call: None, "example/rui", pr, args, lambda *unused: {"notice": "test"},
                                                   land=lambda repo, pr: landed.append(9) or "")
                     self.assertEqual((code, bool(landed)), (0, lands))
             failing = lambda repo, pr: (_ for _ in ()).throw(subprocess.CalledProcessError(1, "gh", stderr="not mergeable"))
             args = argparse.Namespace(head=head, reviewer="Example", findings=None, fixed=False)
-            code, message = open_pr.post_review(lambda *call: None, "example/rui", pr, args, lambda *unused: None, land=failing)
+            code, message = open_pr.post_review(lambda *call: None, "example/rui", pr, args, lambda *unused: {"notice": "test"}, land=failing)
             self.assertEqual(code, 1)
             self.assertIn("Posted the review verdict", message)
             self.assertIn("not mergeable", message)
