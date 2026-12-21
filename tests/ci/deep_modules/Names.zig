@@ -45,9 +45,26 @@ pub fn localAliases(arena: Allocator, ast: *const Ast) Allocator.Error![]const L
     return found.items;
 }
 
-pub fn localAliasTarget(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, decl: Ast.TokenIndex) ?ItemId {
+pub fn localAliasTarget(items: *const Items.Items, sources: *const Sources, file: FileId, decl: Ast.TokenIndex) ?ItemId {
     for (items.local_aliases[@backingInt(file)]) |alias| {
-        if (alias.token == decl) return resolveNode(items, sources, scope, file, alias.init, 0);
+        if (alias.token == decl) return resolveNode(items, sources, containerAt(items, sources, file, alias.token), file, alias.init, 0);
+    }
+    return null;
+}
+
+fn containerAt(items: *const Items.Items, sources: *const Sources, file: FileId, token: Ast.TokenIndex) ItemId {
+    const ast = &sources.files[@backingInt(file)].ast;
+    var current = items.files[@backingInt(file)];
+    while (innerContainer(items, ast, current, token)) |child| current = child;
+    return current;
+}
+
+fn innerContainer(items: *const Items.Items, ast: *const Ast, container: ItemId, token: Ast.TokenIndex) ?ItemId {
+    for (items.children[@backingInt(container)]) |child| {
+        const item = items.get(child);
+        if (item.kind != .type and item.kind != .namespace) continue;
+        const body = item.type_expr orelse continue;
+        if (ast.firstToken(body) <= token and token <= ast.lastToken(body)) return child;
     }
     return null;
 }
@@ -79,7 +96,7 @@ fn resolveOneHop(items: *const Items.Items, sources: *const Sources, scope: Item
             const token = ast.nodeMainToken(node);
             if (localAliasAt(items, file, token, ast.tokenSlice(token))) |alias| {
                 if (hops >= max_hops) return null;
-                return resolveOneHop(items, sources, scope, file, alias.init, hops + 1);
+                return resolveOneHop(items, sources, containerAt(items, sources, file, alias.token), file, alias.init, hops + 1);
             }
             return lookupName(items, scope, ast.tokenSlice(token));
         },
@@ -117,7 +134,7 @@ fn resolveNode(items: *const Items.Items, sources: *const Sources, scope: ItemId
             const token = ast.nodeMainToken(node);
             if (localAliasAt(items, file, token, ast.tokenSlice(token))) |alias| {
                 if (hops >= max_hops) return null;
-                return resolveNode(items, sources, scope, file, alias.init, hops + 1);
+                return resolveNode(items, sources, containerAt(items, sources, file, alias.token), file, alias.init, hops + 1);
             }
             const found = lookupName(items, scope, ast.tokenSlice(token)) orelse return null;
             return settle(items, sources, found, hops);
@@ -408,4 +425,55 @@ test "a function-local alias is unknown outside the block that declares it" {
     const scope = scopeAt(items, loaded.main, "later");
     const node = lastNodeWithSource(ast, "T.consume") orelse return error.TestNodeMissing;
     try testing.expectEqual(@as(?ItemId, null), resolvePath(items, sources, scope, loaded.main, node));
+}
+
+const alias_scope_main_text =
+    \\const helper_ns = @import("helpers.zig");
+    \\fn helper() void {}
+    \\fn direct() void {
+    \\    const Local = helper_ns;
+    \\    _ = Local.helper;
+    \\}
+    \\fn Factory() type {
+    \\    const Root = @This();
+    \\    const H = helper_ns;
+    \\    return struct {
+    \\        const helper_ns = struct { pub fn helper() void {} };
+    \\        pub fn run() void {
+    \\            _ = Root.helper;
+    \\            _ = H.helper;
+    \\        }
+    \\    };
+    \\}
+    \\
+;
+
+const alias_scope_helpers_text = "pub fn helper() void {}\n";
+
+const AliasScopeRow = struct { scope: []const u8, expr: []const u8, expect: []const u8 };
+
+const alias_scope_rows = [_]AliasScopeRow{
+    .{ .scope = "direct", .expr = "Local.helper", .expect = "helpers.helper" },
+    .{ .scope = "Factory.run", .expr = "Root.helper", .expect = "main.helper" },
+    .{ .scope = "Factory.run", .expr = "H.helper", .expect = "helpers.helper" },
+};
+
+test "a function-local alias resolves its initializer in the container that declares it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loaded = try loadFixture(a, &.{
+        .{ .path = "src/main.zig", .text = alias_scope_main_text },
+        .{ .path = "src/helpers.zig", .text = alias_scope_helpers_text },
+    });
+    const items = &loaded.items;
+    const sources = &loaded.sources;
+    const ast = &sources.files[@backingInt(loaded.main)].ast;
+    for (alias_scope_rows) |row| {
+        errdefer std.debug.print("row: `{s}` in {s}\n", .{ row.expr, row.scope });
+        const scope = scopeAt(items, loaded.main, row.scope);
+        const node = nodeWithSource(ast, row.expr) orelse return error.TestNodeMissing;
+        const id = resolvePath(items, sources, scope, loaded.main, node) orelse return error.TestExpectedItem;
+        try testing.expectEqualStrings(row.expect, try pathOf(a, items, id));
+    }
 }
