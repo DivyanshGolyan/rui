@@ -205,12 +205,10 @@ def model_listing(binary, root, store):
 
 @contextlib.contextmanager
 def mcp_listing(binary, root, store):
-    silent = socket.socket()
-    try:
+    with socket.socket() as silent, host_process.short_interface_directory() as runtime:
         silent.bind(("127.0.0.1", 0))
         silent.listen(1)
         silent.settimeout(10)
-        runtime = Path(tempfile.mkdtemp(dir=root))
         document = {"store": {"sqlite": {"dir": str(store)}},
                     "interface": {"dir": str(runtime), "lifetime": "stdin"},
                     "providers": {"openai": {"endpoint": "https://127.0.0.1:1/v1/responses", "key": {"value": "sk-synthetic"}}},
@@ -226,8 +224,6 @@ def mcp_listing(binary, root, store):
                 yield host.pid
         finally:
             host_process.stop_process(host)
-    finally:
-        silent.close()
 
 
 def held_scenario(name, metric, open_host):
