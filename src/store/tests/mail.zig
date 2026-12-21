@@ -1320,6 +1320,11 @@ fn expectCreated(storage: *Store, creator: *Creator, sessions: u64) !void {
     try std.testing.expectEqual(@as(u64, 1), try count(storage, "SELECT count(*) FROM session WHERE session_ref=?1", .{creator.outcome.session.slice()}));
 }
 
+fn settledSessionCount(storage: *Store) !u64 {
+    try storage.settle();
+    return count(storage, "SELECT count(*) FROM session", .{});
+}
+
 fn creatingCase(case: *testing.Case, kind: Kind, from_other_thread: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1332,7 +1337,7 @@ fn creatingCase(case: *testing.Case, kind: Kind, from_other_thread: bool) !void 
     defer creator.deinit();
     creator.parent = try parentSession(&storage);
     try creator.prepare(&tmp);
-    const before = try count(&storage, "SELECT count(*) FROM session", .{});
+    const before = try settledSessionCount(&storage);
     const ownership = storage.mailOwnership();
     if (from_other_thread) {
         const thread = try std.Thread.spawn(.{}, Creator.run, .{&creator});
@@ -1371,7 +1376,7 @@ test "mail seat: a parked owner leaves a creating command queued until its next 
             defer creator.deinit();
             creator.parent = try parentSession(&storage);
             try creator.prepare(&tmp);
-            const before = try count(&storage, "SELECT count(*) FROM session", .{});
+            const before = try settledSessionCount(&storage);
             const ownership = storage.mailOwnership();
             const thread = try std.Thread.spawn(.{}, Creator.run, .{&creator});
             try awaitQueued(&storage);
@@ -1405,7 +1410,7 @@ test "mail seat: owner exit answers a queued creating command before the deferra
             defer creator.deinit();
             creator.parent = try parentSession(&storage);
             try creator.prepare(&tmp);
-            const before = try count(&storage, "SELECT count(*) FROM session", .{});
+            const before = try settledSessionCount(&storage);
             const ownership = storage.mailOwnership();
             const thread = try std.Thread.spawn(.{}, Creator.run, .{&creator});
             try awaitQueued(&storage);
@@ -1430,7 +1435,7 @@ test "mail seat: a replayed create answers its first Session and joiners share o
             const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
             const parent = try parentSession(&storage);
-            const before = try count(&storage, "SELECT count(*) FROM session", .{});
+            const before = try settledSessionCount(&storage);
             var first: Creator = .{ .storage = &storage, .kind = .configure, .key = "replay-child", .parent = parent, .arena = .init(std.testing.allocator) };
             defer first.deinit();
             try first.prepare(&tmp);
