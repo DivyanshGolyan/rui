@@ -5,7 +5,7 @@ commands run without approval or sandboxing. Give the adapter separate cores.
 
     python3 tests/ci/codex_bench.py --codex /path/to/codex --loadgen /path/to/loadgen \
         --catalog /path/to/models.json --agents 1000 --out /path/to/new-run \
-        --host-cpus 0-11 --generator-cpus 14,15
+        --host-cpus 0-9 --generator-cpus 12-15,28-31
 
 Use codex-rs/models-manager/models.json from the matching Codex tag (tested on
 0.179.0). No credentials or online inference required. The app server executes
@@ -232,7 +232,7 @@ async def run(args, header, rows):
     profile = loop_cost.ROOT / 'tests/loadgen/harness/codex.json'
     async with contextlib.AsyncExitStack() as stack:
         gen = await stack.enter_async_context(launch(root, 'generator.log', args.generator_cpus, args.loadgen,
-            'run', '--plan', plan, '--out', ledger, '--harness', profile, '--cpus', '2'))
+            'run', '--plan', plan, '--out', ledger, '--harness', profile, '--cpus', str(args.generator_count)))
 
         async def expect(kind):
             message = await receive(gen.stdout)
@@ -286,18 +286,28 @@ async def run(args, header, rows):
 
 
 def validate_cpus(host, generator):
+    siblings = {i: Path(f'/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list').read_text()
+                for i in os.sched_getaffinity(0)}
+    return generator_budget(host, generator, siblings)
+
+
+def generator_budget(host, generator, siblings):
     def cores(mask):
         cpus = set()
         for part in mask.split(','):
-            first, _, last = part.partition('-')
-            cpus.update(range(int(first), int(last or first) + 1))
-        if not cpus or not cpus <= os.sched_getaffinity(0):
+            first, separator, last = part.partition('-')
+            start, end = int(first), int(last if separator else first)
+            if end < start or end > max(siblings):
+                raise ValueError(f'invalid CPU range: {part}')
+            cpus.update(range(start, end + 1))
+        if not cpus or not cpus <= siblings.keys():
             raise ValueError(f'CPUs outside admission mask: {mask}')
-        return [Path(f'/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list').read_text() for i in cpus]
+        return [siblings[i] for i in cpus]
 
     workload = cores(generator)
-    if len(workload) != 2 or len(set(workload)) != 2 or set(workload).intersection(cores(host)):
-        raise ValueError('reserve two physical cores separate from the app server for loadgen')
+    if len(set(workload)) < 2 or set(workload).intersection(cores(host)):
+        raise ValueError('reserve at least two physical cores separate from the app server for loadgen')
+    return len(workload)
 
 
 def main():
@@ -309,7 +319,7 @@ def main():
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--agents', type=int, default=1)
     parser.add_argument('--host-cpus', required=True)
-    parser.add_argument('--generator-cpus', required=True, help='Two physical cores, e.g. 14,15')
+    parser.add_argument('--generator-cpus', required=True, help='At least two physical cores, e.g. 12-15,28-31')
     args = parser.parse_args()
     args.codex = args.codex.resolve(strict=True)
     args.loadgen = args.loadgen.resolve(strict=True)
@@ -320,7 +330,7 @@ def main():
     if args.agents < 1:
         parser.error('agents must be positive')
     try:
-        validate_cpus(args.host_cpus, args.generator_cpus)
+        args.generator_count = validate_cpus(args.host_cpus, args.generator_cpus)
     except ValueError as exc:
         parser.error(str(exc))
     os.umask(0o077)
