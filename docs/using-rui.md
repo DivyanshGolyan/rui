@@ -47,7 +47,7 @@ Restart may interrupt Sessions across all eligible same-user Hosts, even when yo
 
 ## Record slowdowns
 
-Open **Settings › Profiling** and choose **On** to start in this terminal. Or run `rui profile enable` before starting the terminal client. Profiling is off by default. The choice persists across launches under the same home directory until you turn it off. Reopen Settings to refresh the usage and Host status.
+Open **Settings › Profiling** and choose **Timings** to record timings in this terminal or **Timings + memory** to include memory samples. Or run `rui profile enable` before starting the terminal client. Profiling is off by default. The choice persists across launches under the same home directory until you turn it off. Reopen Settings to refresh the saved mode, timing storage usage and Host status.
 
 Rui records timings locally in `~/.rui-profile/profile.bin`. It requests Host timings only for the participating client’s own requests. The recording excludes chat content, keystrokes, paths, credentials and real identifiers. Rui uploads nothing. Automatic hang reports work independently.
 
@@ -76,7 +76,7 @@ The default limit is 256 MiB across participants. Oldest records go first. To ch
 
 ### Record memory during terminal activity
 
-Use `rui profile enable --memory` before starting the terminal. This enables timings and adds a **separate 1 MiB limit** for memory history in `~/.rui-profile/memory.bin`, shared by participating terminals. The timing limit stays unchanged. Ordinary `enable` and Settings › On start timings alone when recording is off. The SDK recorder only records timings.
+Choose **Settings › Profiling › Timings + memory** or run `rui profile enable --memory` before starting the terminal. This enables timings and adds a **separate 1 MiB limit** for memory history in `~/.rui-profile/memory.bin`, shared by participating terminals. The timing limit stays unchanged. Switch to **Timings** to stop memory sampling while keeping timings active. Choose **Off** to stop both. Both choices keep existing history. When recording is off, `rui profile enable` starts timings alone. The SDK recorder only records timings.
 
 ```sh
 rui profile enable --memory

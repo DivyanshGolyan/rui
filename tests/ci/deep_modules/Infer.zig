@@ -259,6 +259,7 @@ const Env = struct {
         switch (site.role) {
             .var_decl => {
                 const decl = tree.fullVarDecl(site.node) orelse return;
+                if (Names.localAliasTarget(env.items, env.sources, env.file, site.order) != null) return;
                 const name = tree.tokenSlice(decl.ast.mut_token + 1);
                 const t = if (decl.ast.type_node.unwrap()) |type_node|
                     Types.ofTypeExpr(env.items, env.sources, env.scope, env.file, type_node)
