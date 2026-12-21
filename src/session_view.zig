@@ -9,6 +9,7 @@ const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const protocol = @import("protocol.zig");
 const activity_read = @import("activity_read.zig");
+const FeedRole = @import("activity_facts.zig").FeedRole;
 const content_value = @import("content_value.zig");
 const value_reads = @import("value_reads.zig");
 const Text = @import("TerminalText.zig");
@@ -1526,7 +1527,6 @@ fn imageStrip(display: *const value_reads.Display, sink: anytype) !void {
 }
 
 fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: protocol.ActivityItem.Message, labels: Labels, tiles: bool, shown_as: Shown, sink: anytype, format: Format) !void {
-    if (!visibleMessage(value)) return;
     if (messageLabel(value.state, labels)) |label| try labelRow(sink, label, format.colour);
     switch (value.origin) {
         .peer => |sender| return peerLine(sink, sender, value.admitted_at),
@@ -1964,11 +1964,11 @@ const FeedActivity = union(enum) {
     hosted: *const protocol.ToolPresentation,
     peer: *const protocol.ActivityItem.Message,
 
-    fn from(value: *const protocol.ActivityItem.Value) ?FeedActivity {
+    fn from(value: *const protocol.ActivityItem.Value, role: FeedRole) ?FeedActivity {
         return switch (value.*) {
             .tool_result => |*result| .{ .result = result },
             .hosted_call => |*hosted| .{ .hosted = &hosted.presentation },
-            .received => |*received| if (received.origin == .peer) .{ .peer = received } else null,
+            .received => |*received| if (role == .step) .{ .peer = received } else null,
             else => null,
         };
     }
@@ -1978,14 +1978,6 @@ const FeedActivity = union(enum) {
             .result => |result| &result.presentation,
             .hosted => |presentation| presentation,
             .peer => null,
-        };
-    }
-
-    fn joinsGroup(self: FeedActivity) bool {
-        const presentation = self.tool() orelse return true;
-        return switch (presentation.sign) {
-            .finished, .sent, .failed, .stopped => true,
-            .needs_you, .active => false,
         };
     }
 
@@ -2276,6 +2268,7 @@ pub const Rendered = struct {
 };
 
 const Projection = struct {
+    role: FeedRole,
     activity: ?FeedActivity,
     row: Rendered,
 
@@ -2297,9 +2290,11 @@ const Projection = struct {
     }
 
     fn from(value: *const protocol.ActivityItem.Value, session: ?[]const u8) Projection {
-        const activity = FeedActivity.from(value);
+        const role = FeedRole.of(value);
+        const activity = FeedActivity.from(value, role);
         const error_copy = if (session) |id| failure(value, id) else null;
         return .{
+            .role = role,
             .activity = activity,
             .row = .{
                 .tight = if (activity) |a| a.tight() else switch (value.*) {
@@ -2307,7 +2302,7 @@ const Projection = struct {
                     else => false,
                 },
                 .error_copy = error_copy,
-                .joins_group = if (activity) |a| a.joinsGroup() else false,
+                .joins_group = role == .step,
             },
         };
     }
@@ -2321,42 +2316,27 @@ pub fn gap(above: bool, below: bool, tool_pair: bool) bool {
     return !(tool_pair or (above and below));
 }
 
-pub fn visibleMessage(value: protocol.ActivityItem.Message) bool {
-    return value.origin.personFacing();
-}
-
 pub fn render(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool) !bool {
     _ = try renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold, tiles, null);
     return false;
 }
 
 pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold, tiles: bool, captures: ?*Captures) !Rendered {
+    _ = held;
     const format: Format = .{ .captures = captures, .colour = colour, .home = home, .destination = destination };
     const projection = Projection.from(&item.value, reads.sessionId());
     const row = projection.row;
-    switch (item.value) {
-        .admission, .received, .user => |value| if (!visibleMessage(value)) return .{ .tight = false, .joins_group = false },
-        else => {},
-    }
+    if (projection.role == .hidden or projection.role == .watched) return row;
     if (projection.activity) |activity| {
         try activity.write(reads, scratch, &item, sink, format, fold, tiles, row.error_copy);
         return row;
     }
     switch (item.value) {
-        .admission => |value| {
-            _ = value;
-            _ = held;
-            return row;
-        },
-        .received => |value| try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, format),
-        .user => |value| {
-            if (value.origin != .person) return row;
-            try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, format);
-        },
+        .admission => unreachable,
+        .received, .user => |value| try messageWith(reads, scratch, item, value, .none, tiles, .of(fold), sink, format),
         .assistant => |assistant| try renderAnswer(reads, scratch, item, assistant.content, false, sink, format),
         .tool_result, .hosted_call => unreachable,
         .turn_ended => |ended| {
-            if (ended.ending.sign() == .finished) return row;
             if (!std.mem.eql(u8, ended.session.slice(), reads.sessionId())) {
                 try agentEnded(sink, ended.session.slice(), ended.ending, ended.code.slice(), colour);
             } else {

@@ -351,13 +351,30 @@ const activity_backward = ActivityPage(false);
 
 const PublicationArgs = struct { session: []const u8, lower: u64, upper: u64 };
 
+const FeedRole = activity_facts.FeedRole;
+
+fn feedSources(comptime delivered: bool, comptime steps_only: bool) []const u8 {
+    var list: []const u8 = "";
+    for (std.enums.values(SourceKind)) |source| {
+        const role = FeedRole.input(source, delivered);
+        if (role == .hidden or (steps_only and role != .step)) continue;
+        if (list.len != 0) list = list ++ ",";
+        list = list ++ std.fmt.comptimePrint("{d}", .{@backingInt(source)});
+    }
+    return list;
+}
+
 const published_calls = "(SELECT c.call_ordinal+1 FROM model_output_item c WHERE c.operation_id=e.source_operation_id " ++
     "AND c.call_ordinal IS NOT NULL ORDER BY c.operation_id DESC,c.call_ordinal DESC LIMIT 1)";
 
 fn Publications(comptime forward: bool) type {
+    const change = std.fmt.comptimePrint("(changed_fields/{d})%2=1", .{@as(u64, 1) << @backingInt(FeedRole.setting)});
+    const ended = if (FeedRole.ending(true) == .hidden) "outcome_code<>'" ++ TurnOutcome.completed_code ++ "'" else "outcome_code IS NOT NULL";
+    comptime std.debug.assert(FeedRole.ending(false) == .row and FeedRole.published_tool == .step);
+    comptime std.debug.assert(@backingInt(FeedRole.setting) == 0);
     return rsql.Read(.{
         .sql = "WITH messages(position,ordinal,steps,at) AS (SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_user) " ++
-            "WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.source_kind=1 AND e.session_position BETWEEN ?2 AND ?3 " ++
+            "WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.source_kind IN (" ++ feedSources(true, false) ++ ") AND e.session_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++
@@ -368,13 +385,13 @@ fn Publications(comptime forward: bool) type {
             "WHERE e.session_ref=?1 AND e.entry_kind=7 AND e.session_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT i.session_position,0,1,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
             "WHERE i.session_ref=?1 AND i.item_kind=5 AND i.session_position BETWEEN ?2 AND ?3 " ++
-            "), events(position,ordinal,steps,at) AS (SELECT admission_position,0,CASE WHEN source_kind=2 THEN 1 ELSE 0 END,admitted_at FROM admission @index(admission_activity) " ++
-            "WHERE session_ref=?1 AND source_kind IN (1,2,5) AND admission_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT outcome_position,0,0,NULL FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_code<>'" ++ TurnOutcome.completed_code ++ "' AND outcome_position BETWEEN ?2 AND ?3 " ++
+            "), events(position,ordinal,steps,at) AS (SELECT admission_position,0,CASE WHEN source_kind IN (" ++ feedSources(false, true) ++ ") THEN 1 ELSE 0 END,admitted_at FROM admission @index(admission_activity) " ++
+            "WHERE session_ref=?1 AND source_kind IN (" ++ feedSources(false, false) ++ ") AND admission_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT outcome_position,0,0,NULL FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND " ++ ended ++ " AND outcome_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT stop_position,0,0,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT position,0,0,NULL FROM session_inbox @index(session_inbox_feed) WHERE target_ref=?1 AND kind='ending' AND position BETWEEN ?2 AND ?3 " ++
             ") SELECT position,ordinal,steps,at FROM messages UNION ALL SELECT position,ordinal,steps,at FROM events " ++
-            "UNION ALL SELECT change_position,0,0,NULL FROM session_revision @index(session_revision_change) WHERE session_ref=?1 AND changed_fields%2=1 AND change_position BETWEEN ?2 AND ?3" ++ (if (forward) " ORDER BY 1,2" else " ORDER BY 1 DESC,2 DESC"),
+            "UNION ALL SELECT change_position,0,0,NULL FROM session_revision @index(session_revision_change) WHERE session_ref=?1 AND " ++ change ++ " AND change_position BETWEEN ?2 AND ?3" ++ (if (forward) " ORDER BY 1,2" else " ORDER BY 1 DESC,2 DESC"),
         .Args = PublicationArgs,
         .Row = activity_window.Publication,
         .cardinality = .each,

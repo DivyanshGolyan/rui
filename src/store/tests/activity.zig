@@ -1053,6 +1053,7 @@ test "a web search call shows as its line, in the conversation and the activity,
                 "{\"type\":\"web_search_call\",\"id\":\"ws3\",\"action\":{\"type\":\"find_in_page\",\"url\":\"ziglang.org\",\"pattern\":\"Io\"}}",
                 "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}",
             }, "done");
+            try expectFeedParity(&storage, session.slice());
             const expected = [_]struct { []const u8, protocol.ToolPresentation.Code }{
                 .{ "Find “Io” in ziglang.org", .succeeded },
                 .{ "Open ziglang.org/x", .failed },
@@ -1773,6 +1774,7 @@ test "each setting a revision changes is one session_changed row at the position
             try std.testing.expectEqual(@as(usize, 2), seen);
             try std.testing.expect(admissions[0] < page.items[0].position and page.items[0].position < admissions[1]);
             request.direction = .backward;
+            try expectFeedParity(&storage, session.slice());
             const backward = try store_core.activityPageForTesting(&storage, request);
             try std.testing.expectEqual(@as(usize, 2), backward.count);
             try std.testing.expectEqual(protocol.SessionField.label, backward.items[0].value.session_changed.field);
@@ -2519,6 +2521,84 @@ test "approval mail binds the parent decision across reopen and relay" {
     }.run);
 }
 
+noinline fn expectFeedParity(storage: *Store, session: []const u8) !void {
+    const facts = @import("../../activity_facts.zig");
+    const Expected = struct { key: facts.Search.Cursor, at: u64, kind: facts.Item.Kind, step: bool };
+    var request: protocol.ActivityPage = .{ .kinds = @import("../../activity_read.zig").conversation };
+    try request.session.set(session);
+    for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
+        request.direction = direction;
+        request.view = .raw;
+        const raw = try store_core.activityPageForTesting(storage, request);
+        try std.testing.expect(!raw.more);
+        var expected: [protocol.ActivityPage.items]Expected = undefined;
+        var len: usize = 0;
+        for (raw.items[0..raw.count]) |*item| {
+            const role = facts.FeedRole.of(&item.value);
+            if (role == .hidden) continue;
+            expected[len] = .{ .key = .{ .position = item.position, .ordinal = item.ordinal }, .at = item.at, .kind = item.value, .step = role == .step };
+            len += 1;
+        }
+        for ([_]protocol.ActivityPage.View{ .expanded, .grouped }) |view| {
+            request.view = view;
+            const page = try store_core.activityPageForTesting(storage, request);
+            try std.testing.expect(!page.more);
+            var i: usize = 0;
+            for (0..page.rowCount()) |row_index| {
+                try std.testing.expect(i < len);
+                const row = page.row(row_index);
+                const start = i;
+                i += 1;
+                if (view == .grouped and expected[start].step) {
+                    while (i < len and expected[i].step) i += 1;
+                }
+                if (i == start + 1) {
+                    try std.testing.expect(row == .item);
+                    try std.testing.expectEqual(expected[start].key, row.boundary(direction));
+                    try std.testing.expectEqual(expected[start].kind, std.meta.activeTag(row.item.value));
+                } else {
+                    const first = expected[if (direction == .forward) start else i - 1];
+                    const last = expected[if (direction == .forward) i - 1 else start];
+                    try std.testing.expect(row == .steps);
+                    try std.testing.expectEqual(facts.StepRange{ .first = first.key, .last = last.key, .first_at = first.at, .last_at = last.at, .count = i - start }, row.steps);
+                }
+            }
+            try std.testing.expectEqual(len, i);
+        }
+    }
+}
+
+test "grouped Activity matches the raw feed across delivered messages, peer admissions and settings" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
+            const receiver = try configureTestSession(&storage, "receiver");
+            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+            var change = try completeConfiguration("switch", receiver.slice(), try canonicalCwd(std.testing.io, &cwd), "model-a");
+            try change.configuration.provider.value.set("openai");
+            change.configuration.label.state = .value;
+            try change.configuration.label.value.set("renamed");
+            try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
+            const target = receiver.slice();
+            const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "first" }, .{ .id = target, .text = "second" } });
+            try std.testing.expect(try store_testing.sendMessage(&storage, first, target, null));
+            const next = try shared_fixtures.nextMessageAgent(&storage);
+            try std.testing.expect(try store_testing.sendMessage(&storage, next, target, null));
+            inline for (.{ "peer-one", "peer-two" }) |name| {
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, name, &.{.{ .encoded = "ok", .decoded = "ok" }});
+            }
+            try expectFeedParity(&storage, sender.slice());
+            try expectFeedParity(&storage, target);
+        }
+    }.run);
+}
+
 test "grouped Activity returns one range per run and reads its details in either direction" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2535,6 +2615,7 @@ test "grouped Activity returns one range per run and reads its details in either
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             const publication = try store_testing.queryU64(&storage, "SELECT max(acceptance_position) FROM action_operation", .{});
             try store_testing.exec(&storage, "UPDATE action_operation SET resolved_at=CASE WHEN acceptance_position=?1 THEN 100 ELSE 200 END", .{publication});
+            try expectFeedParity(&storage, session.slice());
             for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
                 var request: protocol.ActivityPage = .{ .view = .grouped, .direction = direction, .limit = 1 };
                 try request.session.set(session.slice());
