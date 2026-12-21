@@ -354,7 +354,6 @@ ops: Operations,
 state: view.State,
 storage: *view.Storage,
 models_menu: model_picker.Menu = .{},
-selected_model: model_picker.Selection = .{},
 search: overview_search.Search = .{},
 search_editor: @import("DraftEditor.zig") = .init(&.{}),
 search_bytes: [@typeInfo(@FieldType(overview_search.Query, "bytes")).array.len]u8 = undefined,
@@ -2254,8 +2253,8 @@ fn menuRead(self: *Self, menu: model_picker.Menu) error{OutOfMemory}!?Next {
 }
 
 fn menuAnswered(self: *Self, value: view.Event, menu: *model_picker.Menu) error{OutOfMemory}!?Next {
-    const before = view.models(&self.state).revision;
-    defer if (view.models(&self.state).revision != before) {
+    const before = modelsSnapshot(self).revision;
+    defer if (modelsSnapshot(self).revision != before) {
         self.models_menu.deinit(self.init.gpa);
         self.models_menu = menu.*;
     } else menu.deinit(self.init.gpa);
@@ -2344,7 +2343,7 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     if (self.worker.thread != null) return;
     const next: Job = self.commands.next(jobs == .lent) orelse if (refresh) |value|
         .{ .models = .{ .refresh = value } }
-    else if (self.selected_model.request(modelsSnapshot(self), self.modelTarget())) |lookup|
+    else if (view.lookupModel(&self.state, &self.models_menu, self.modelTarget())) |lookup|
         .{ .models = .{ .resolve = lookup } }
     else
         return;
@@ -2533,10 +2532,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
 
         .models => |model_job| switch (model_job) {
-            .resolve => |lookup| {
-                self.selected_model = lookup.complete(if (outcome) |_| &answer.menu.value else |_| null);
-                return null;
-            },
+            .resolve => |lookup| return self.event(.{ .model_resolved = lookup.complete(if (outcome) |_| &answer.menu.value else |_| null) }),
             .list => {
                 outcome catch |err| return self.event(.{ .models = .failed(err) });
                 const menu = answer.menu.value;
@@ -2708,8 +2704,7 @@ fn modelTarget(self: *const Self) ?model_picker.Target {
 
 fn modelsSnapshot(raw: *anyopaque) @import("model_choice.zig").Snapshot {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const shown = view.models(&self.state);
-    return .{ .menu = if (shown.shows_menu) &self.models_menu else null, .selected = &self.selected_model, .revision = shown.revision, .ready = shown.ready, .limited = shown.limited };
+    return view.models(&self.state, &self.models_menu);
 }
 
 fn chatReads(raw: *anyopaque) view.ChatReads {
@@ -5726,6 +5721,7 @@ test "the worker resolves the current App settings effort choices without changi
     const api = provider_route.nameOf(.openai);
     const Stub = struct {
         fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
+            Seen.now.model_lists += 1;
             if (job != .resolve) return error.TestUnexpectedResult;
             const target = &job.resolve.target;
             return .{ .ready = .{ .menu = try model_picker.testMenu(&.{.{
@@ -5736,29 +5732,54 @@ test "the worker resolves the current App settings effort choices without changi
             }}) } };
         }
     };
-    const rig = try openOverview();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
     const overview = rig.overview;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try overview.root.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(try rig.settle() == null);
     overview.ops.models = Stub.models;
     _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = api, .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "visible\n" } } }}));
-    var ctx = rig.context();
-    defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
     const page = &overview.root.settings_page;
-    try page.stored.values.provider.set(api.slice());
     for ([_][]const u8{ "gpt-4.1", "unlisted-custom" }, [_]bool{ true, false }) |id, known| {
-        try page.stored.values.model.set(id);
+        try pin(home, api.slice(), id);
+        page.select(.effort);
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        defer page.cancelChoice();
+        var pending = try rig.shown(140, 40);
+        defer pending.deinit();
+        try std.testing.expectEqual(1, page.panel.cursor.choice.?.list.labels.len);
+        const revision = modelsSnapshot(overview).revision;
+        const requests = Seen.now.model_lists;
         try overview.dispatch(.all);
         try std.testing.expect(overview.worker.thread != null);
         try rig.answered();
-        _ = try overview.complete();
+        ctx.redraw = false;
+        const before = overview.state.revision();
+        try overview.root.widget().handleEvent(&ctx, .tick);
+        try std.testing.expect(overview.state.revision() != before);
+        try std.testing.expect(ctx.redraw);
+        var resolved = try rig.shown(140, 40);
+        defer resolved.deinit();
+        const labels = page.panel.cursor.choice.?.list.labels;
+        try std.testing.expectEqualStrings("model default", labels[0]);
+        try std.testing.expectEqual(known, labels.len == 1);
         const snapshot = modelsSnapshot(overview);
+        try std.testing.expectEqual(revision, snapshot.revision);
         try std.testing.expectEqual(known, snapshot.offer(api, id).?.known);
         try std.testing.expectEqual(!known, snapshot.efforts(api, id).contains(.high));
         try std.testing.expectEqual(1, overview.models_menu.entries.len);
         try std.testing.expectEqualStrings("visible", overview.models_menu.entries[0].id);
-        try overview.dispatch(.all);
-        try std.testing.expect(overview.worker.thread == null);
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expectEqual(requests + 1, Seen.now.model_lists);
     }
 }
 
