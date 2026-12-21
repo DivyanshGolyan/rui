@@ -507,13 +507,19 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         };
         const previous_failure = failures.observe(item);
         var row = try scanItem(job, task, reads, &captures, holds_queue, item, offset, toggled) orelse continue;
-        if (row.joins_group and page.view == .grouped) row.steps = .single;
         if (row.error_copy) |*copy| copy.previous_failure = previous_failure;
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
         }
-        if (job.request.members) |range| row.steps = .{ .member = range };
+        if (job.request.members) |range| {
+            row.steps = .{ .member = range };
+        } else if (row.joins_group) {
+            if (page.view == .grouped) row.steps = .single;
+            if (page.view == .raw and job.request.reveal != null) {
+                row.steps = if (try stepAt(reads, key, &page.facts)) |range| .{ .member = range } else .single;
+            }
+        }
         offset = row.offset + row.length;
         const placement = FeedScan.place(plan, key, row.pieces, row.length);
         placeRow(&job.result, key, row, placement, &stopped);
@@ -582,7 +588,9 @@ pub fn readPosition(raw: *anyopaque, task: *Task) !void {
     if (row.key.item().order(key.item()) != .eq or key.piece >= row.pieces) return;
     if (key.piece != 0) {
         const room = job.env.pieces.?;
+        const steps = row.steps;
         row.* = try room.cache.copy(task.io, room.file, key.piece, job.env.files.inspection, 0);
+        row.steps = steps;
         job.result.low = row.key;
         job.result.high = row.key;
         job.result.output_length = row.length;
@@ -1572,7 +1580,7 @@ const FakeHost = struct {
         return .{ .position = position, .ordinal = if (value == .tool_result) 1 else row.ordinal, .at = 1, .value = value };
     }
 
-    fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
+    fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), view: protocol.ActivityPage.View, kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
         var facts: protocol.ActivityFacts = .{ .end = end, .direction = direction };
         var next: ?Row = if (ordinal) |at| first: {
             if (position != 0 and position <= end) {
@@ -1587,14 +1595,30 @@ const FakeHost = struct {
         while (next) |row| {
             const value = self.item(row, end);
             if (kinds.contains(std.meta.activeTag(value.value))) {
-                if (facts.count == limit) break;
+                if (facts.rowCount() == limit) break;
+                if (view == .grouped and View.isStep(&value.value)) {
+                    var range = feed_window.Steps.one(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
+                    var after = step(row, end, direction);
+                    while (after) |other| {
+                        const neighbor = self.item(other, end);
+                        if (!View.isStep(&neighbor.value)) break;
+                        const one = feed_window.Steps.one(.{ .position = neighbor.position, .ordinal = neighbor.ordinal }, neighbor.at);
+                        range = if (direction == .forward) feed_window.Steps.join(range, one) else feed_window.Steps.join(one, range);
+                        after = step(other, end, direction);
+                    }
+                    if (range.count > 1) {
+                        facts.groups[facts.rowCount()] = range;
+                        next = after;
+                        continue;
+                    }
+                }
                 facts.items[facts.count] = value;
                 facts.count += 1;
             }
             next = step(row, end, direction);
         }
         facts.more = next != null;
-        const boundary = activity_facts.Aggregates.position(end, direction == .forward, facts.more, if (facts.count == 0) null else facts.items[facts.count - 1].position);
+        const boundary = activity_facts.Aggregates.position(end, direction == .forward, facts.more, if (facts.rowCount() == 0) null else facts.row(facts.rowCount() - 1).boundary(direction).position);
         var aggregates: activity_facts.Aggregates = .{ .as_of = boundary };
         for (self.tail, @as(usize, @intCast(self.history)) + 1..) |_, at| {
             if (at > boundary) break;
@@ -1642,7 +1666,7 @@ const FakeHost = struct {
         }
         var storage: [4096]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&storage);
-        const Cursor = struct { end: ?[]const u8 = null, position: []const u8, ordinal: ?[]const u8 = null, direction: []const u8 = "forward", kinds: []const protocol.ActivityItem.Kind = &.{}, limit: []const u8 = "16" };
+        const Cursor = struct { end: ?[]const u8 = null, position: []const u8, ordinal: ?[]const u8 = null, direction: []const u8 = "forward", view: protocol.ActivityPage.View = .raw, kinds: []const protocol.ActivityItem.Kind = &.{}, limit: []const u8 = "16" };
         const cursor = try std.json.parseFromSliceLeaky(Cursor, fixed.allocator(), request.body, .{ .ignore_unknown_fields = true });
         const position = try std.fmt.parseInt(u64, cursor.position, 10);
         if (request.is("/v1/activity-page")) {
@@ -1651,7 +1675,7 @@ const FakeHost = struct {
             const ordinal = if (cursor.ordinal) |value| try std.fmt.parseInt(u64, value, 10) else null;
             var kinds: protocol.ActivityPage.Kinds = .{};
             for (cursor.kinds) |kind| kinds.insert(kind);
-            var facts = self.page(end, position, ordinal, if (std.mem.eql(u8, cursor.direction, "backward")) .backward else .forward, kinds, try std.fmt.parseInt(u8, cursor.limit, 10));
+            var facts = self.page(end, position, ordinal, if (std.mem.eql(u8, cursor.direction, "backward")) .backward else .forward, cursor.view, kinds, try std.fmt.parseInt(u8, cursor.limit, 10));
             facts.work.read_version.generation = self.pages;
             if (self.pages == 3) if (self.page_fault) |fault| switch (fault) {
                 .cancel => return self.page_task.?.cancel(),
@@ -1924,7 +1948,7 @@ test "CLI-35 an Activity read keeps its resolved Store across alias retarget" {
             var arena = std.heap.FixedBufferAllocator.init(&storage);
             const body = try std.json.parseFromSliceLeaky(struct { store: []const u8 }, arena.allocator(), request.body, .{ .ignore_unknown_fields = true });
             const fixture: FakeHost = .{ .history = 50, .tail = &.{}, .end = 50 };
-            var page = fixture.page(50, 25, null, .backward, .full, 7);
+            var page = fixture.page(50, 25, null, .backward, .raw, .full, 7);
             try page.work.workspace.set(body.store);
             var output = std.Io.Writer.Allocating.init(std.testing.allocator);
             defer output.deinit();
@@ -1997,7 +2021,7 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
             const request = try fake_host.readRequest(fd, &buffer) orelse return;
             var storage: [4096]u8 = undefined;
             var arena = std.heap.FixedBufferAllocator.init(&storage);
-            const Cursor = struct { store: []const u8, session: []const u8, action: ?[]const u8 = null, end: ?[]const u8 = null, position: ?[]const u8 = null, ordinal: ?[]const u8 = null, direction: []const u8 = "forward", kinds: []const protocol.ActivityItem.Kind = &.{}, limit: []const u8 = "16" };
+            const Cursor = struct { store: []const u8, session: []const u8, action: ?[]const u8 = null, end: ?[]const u8 = null, position: ?[]const u8 = null, ordinal: ?[]const u8 = null, direction: []const u8 = "forward", view: protocol.ActivityPage.View = .raw, kinds: []const protocol.ActivityItem.Kind = &.{}, limit: []const u8 = "16" };
             const wire = try std.json.parseFromSliceLeaky(Cursor, arena.allocator(), request.body, .{ .ignore_unknown_fields = true });
             try std.testing.expectEqualStrings(self.root, wire.store);
             try std.testing.expectEqualStrings("k7m2qx", wire.session);
@@ -2019,7 +2043,7 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
                     const ordinal = if (wire.ordinal) |value| try std.fmt.parseInt(u64, value, 10) else null;
                     var kinds: protocol.ActivityPage.Kinds = .{};
                     for (wire.kinds) |kind| kinds.insert(kind);
-                    page = fixture.page(end, position, ordinal, if (std.mem.eql(u8, wire.direction, "backward")) .backward else .forward, kinds, try std.fmt.parseInt(u8, wire.limit, 10));
+                    page = fixture.page(end, position, ordinal, if (std.mem.eql(u8, wire.direction, "backward")) .backward else .forward, wire.view, kinds, try std.fmt.parseInt(u8, wire.limit, 10));
                 }
                 if (self.mode != .permission and self.page_count == 1 and !self.retarget_after_stop_search) try self.retarget();
                 if (self.mode == .stop and self.page_count == 2 and self.retarget_after_stop_search) try self.retarget();
@@ -3152,6 +3176,15 @@ test "Activity reveal opens a middle step with its full range and reads no hidde
         try std.testing.expectEqual(3, row.steps.member.last.position);
     }
     try std.testing.expect(!job.result.at_end);
+    for (1..4) |position| {
+        const pin: Key = .{ .position = position };
+        var restored: Job = .{ .request = .{ .reveal = pin } };
+        try host.readWith(&restored, readPosition);
+        try std.testing.expectEqual(pin, restored.result.landed.?);
+        try std.testing.expectEqual(1, restored.result.row_count);
+        try std.testing.expect(restored.result.rows[0].steps == .member);
+        try std.testing.expectEqual(job.result.rows[0].steps.member, restored.result.rows[0].steps.member);
+    }
 }
 
 test "Activity reveal of an invisible admission or running call lands on the preceding row" {
@@ -3902,7 +3935,13 @@ test "peer activity joins settled work through the feed scan" {
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     try host.read(&job);
     try std.testing.expectEqual(@as(usize, 0), host.contents);
-    try std.testing.expectEqual(@as(usize, 3), job.result.row_count);
+    try std.testing.expectEqual(1, job.result.row_count);
+    const range = job.result.rows[0].steps.collapsed;
+    try std.testing.expectEqual(3, range.count);
+    try std.testing.expectEqualStrings("\n", host.shown);
+    job = .{ .request = .{ .target = .{ .group = range } } };
+    try host.readWith(&job, tool);
+    try std.testing.expectEqual(3, job.result.row_count);
     for (job.result.rows[0..3], 0..) |row, i| {
         const bytes = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
         const marker = if (i == 2) tool_fold.row_marker else tool_fold.heading_marker;
@@ -3914,19 +3953,17 @@ test "peer activity joins settled work through the feed scan" {
     for (job.result.rows[0..3], &docs, &entries) |row, *doc, *entry| {
         try doc.append(host.shown[@intCast(row.offset)..][0..@intCast(row.length)]);
         try doc.prepare();
-        entry.* = .{ .key = row.key, .text = feed_window.Text.fromDocument(doc), .has_source = row.has_source, .tight = row.tight, .joins_group = row.joins_group, .at = row.at };
+        entry.* = .{ .key = row.key, .text = feed_window.Text.fromDocument(doc), .has_source = row.has_source, .tight = row.tight, .joins_group = row.joins_group, .steps = row.steps, .at = row.at };
     }
     try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.session_link ++ "9f8e7d") != null);
     var window: feed_window.Window = .{};
-    try window.append(entries[1..]);
-    try window.prepend(entries[0..1]);
+    defer window.deinit();
+    try window.append(&.{.summary(range)});
     const layout: Viewport.Layout = .{ .width = 80, .method = .unicode };
     const closed = window.heights(layout);
-    try std.testing.expectEqual(@as(u32, 1), closed[0].lines[0]);
-    try std.testing.expectEqual(@as(usize, 0), closed[1].lines.len);
-    try std.testing.expectEqual(@as(usize, 0), closed[2].lines.len);
-    defer window.deinit();
-    try window.toggleGroup(entries[0].key);
+    try std.testing.expectEqual(1, closed.len);
+    try std.testing.expectEqual(1, closed[0].lines[0]);
+    try std.testing.expectEqual(3, window.showMembers(range, &entries).?);
     const opened = window.heights(layout);
     try std.testing.expectEqual(@as(u32, 2), opened[0].lines[0]);
     try std.testing.expectEqualSlices(u32, &.{1}, opened[1].lines);

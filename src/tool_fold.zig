@@ -69,8 +69,6 @@ pub const Row = struct {
     length: usize = 1,
     at: u64 = 0,
     joins_group: bool = false,
-    count: u64 = 1,
-    first_at: ?u64 = null,
 };
 
 pub const Rows = struct {
@@ -131,10 +129,10 @@ pub fn groupAround(entries: Rows, index: usize) ?Group {
     for (first..last + 1) |i| {
         const member = entries.row(i);
         if (member.length == 0) continue;
-        count += member.count;
+        count += 1;
     }
     if (count < 2) return null;
-    const base = if (shownBefore(entries, first)) |before| entries.row(before).at else entries.row(first).first_at orelse entries.row(first).at;
+    const base = if (shownBefore(entries, first)) |before| entries.row(before).at else entries.row(first).at;
     return .{ .first = first, .last = last, .count = count, .seconds = entries.row(last).at -| base };
 }
 

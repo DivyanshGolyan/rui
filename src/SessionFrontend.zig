@@ -4322,7 +4322,9 @@ fn dropOpenRequest(self: *Self) void {
 
 fn landOn(self: *Self, landed: ?feed_window.Key, near: bool) void {
     const key = landed orelse return;
-    if (self.screen.feed.closedGroupAround(key)) |head| self.toggleGroup(head);
+    if (!near) {
+        if (self.screen.feed.closedGroupAround(key)) |head| self.toggleGroup(head);
+    }
     self.app_content.land(key, !near, self.input.revision);
     if (near) return self.notice.update(.{ .post = Say.quiet("That item has no row in the chat; showing where it was.") });
     const item = self.screen.feed.spotAct(.{ .key = key }) orelse return;
@@ -10366,7 +10368,7 @@ const FeedFixture = struct {
     held: *HeldFrontend,
     file: std.Io.File,
     opening_verdict: ?Submission.Verdict = null,
-    const Row = struct { key: u64, text: []const u8, admission: bool = false, joins_group: bool = false, target: ?View.Collapsed = null, message_key: ?[36]u8 = null, excluded_key: ?[36]u8 = null, queue_terminal: bool = false };
+    const Row = struct { key: u64, text: []const u8, admission: bool = false, joins_group: bool = false, steps: feed_window.Steps = .ordinary, target: ?View.Collapsed = null, message_key: ?[36]u8 = null, excluded_key: ?[36]u8 = null, queue_terminal: bool = false };
 
     fn create() !FeedFixture {
         return createWithDrafts("unused", null);
@@ -10401,7 +10403,11 @@ const FeedFixture = struct {
         frontend.job.result.at_start = start;
         frontend.job.result.at_end = end;
         frontend.job.result.low = if (rows.len == 0) null else .{ .position = rows[0].key };
-        frontend.job.result.high = if (rows.len == 0) frontend.screen.feed.high else .{ .position = rows[rows.len - 1].key, .ordinal = if (end) std.math.maxInt(u64) else 0 };
+        frontend.job.result.high = if (rows.len == 0) frontend.screen.feed.high else high: {
+            const last = rows[rows.len - 1];
+            const position = if (last.steps == .collapsed) last.steps.collapsed.last.position else last.key;
+            break :high .{ .position = position, .ordinal = if (end) std.math.maxInt(u64) else 0 };
+        };
         if (read == .opening or read == .scan) frontend.job.result.queue_cutoff = if (frontend.job.result.high) |high| high.position else 0;
         if (frontend.job.result.high) |high| frontend.job.result.cursor = .{ .position = high.position, .ordinal = if (high.ordinal == std.math.maxInt(u64)) null else high.ordinal };
         var offset: u64 = 0;
@@ -10420,7 +10426,7 @@ const FeedFixture = struct {
             const i = frontend.job.result.row_count;
             frontend.job.result.row_count += 1;
             try self.file.writePositionalAll(std.testing.io, row.text, offset);
-            frontend.job.result.rows[i] = .{ .key = .{ .position = row.key }, .offset = offset, .length = row.text.len, .tight = false, .joins_group = row.joins_group, .message_key = row.message_key, .excluded_key = row.excluded_key, .queue_terminal = row.queue_terminal };
+            frontend.job.result.rows[i] = .{ .key = .{ .position = row.key }, .offset = offset, .length = row.text.len, .tight = row.steps != .ordinary, .joins_group = row.joins_group or row.steps != .ordinary, .steps = row.steps, .message_key = row.message_key, .excluded_key = row.excluded_key, .queue_terminal = row.queue_terminal };
             if (row.target) |target| {
                 frontend.job.result.rows[i].collapsed_targets[0] = target;
                 frontend.job.result.rows[i].collapsed_count = 1;
@@ -10432,6 +10438,20 @@ const FeedFixture = struct {
             fn complete(_: *anyopaque, _: *Task) !void {}
         }.complete);
         try frontend.settleReader();
+    }
+    const previous: vxfw.Text = .{ .text = "Previous list" };
+    fn beginScroll(self: FeedFixture) !void {
+        const held = self.held;
+        held.size.width = 84;
+        held.size.height = 49;
+        held.root.overview = previous.widget();
+        held.root.committed = .list;
+        try held.root.beginSwitch(std.testing.allocator, &held.screen.vx, null);
+        errdefer held.root.endSwitch();
+        var visits: @import("chat_open.zig").Visits = .{};
+        const visit = visits.accept(held.self.session[0..session_id.bytes].*);
+        held.root.visit(.{ .select = visit });
+        held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
     }
     fn longPage(self: FeedFixture, read: feed_reads.Read, first: u64) !void {
         var rows: [16]Row = undefined;
@@ -11018,6 +11038,54 @@ fn uncertainAppliedHandoff() !void {
     try std.testing.expectEqualStrings("keyed original", try self.input.message(original));
 }
 
+const folded_messages = [_][]const u8{ "A\nA\nA\nA\n", "B\nB\nB\nB\n", "C\nC\nC\nC\n", "D\nD\n", "E\nE\nE\nE\n", "F\nF\nF\n", "" };
+
+test "SessionFrontend Page Up reaches the earlier answer with seven grouped ranges and pages their members on demand" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    try fixture.beginScroll();
+    defer held.root.endSwitch();
+    var rows: [13]FeedFixture.Row = undefined;
+    var position: u64 = 2;
+    for ([_]u64{ 85, 130, 154, 16, 9, 10, 102 }, folded_messages, 0..) |count, text, i| {
+        const range: feed_window.StepRange = .{ .first = .{ .position = position, .ordinal = 0 }, .last = .{ .position = position + count - 1, .ordinal = 0 }, .count = count, .first_at = 1, .last_at = 1 };
+        rows[2 * i] = .{ .key = position, .text = "\n", .steps = .{ .collapsed = range } };
+        position += count;
+        if (text.len != 0) {
+            rows[2 * i + 1] = .{ .key = position, .text = text };
+            position += 1;
+        }
+    }
+    try fixture.page(.opening, &rows, false, true);
+    const window = &held.screen.feed;
+    try std.testing.expectEqual(13, window.count);
+    try std.testing.expectEqual(513, window.high.?.position);
+    try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), "102 steps") != null);
+    try fixture.page(.fill_above, &.{.{ .key = 1, .text = "Earlier answer\n" }}, true, false);
+    try held.keys("\x1b[5~");
+    try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), "Earlier answer") != null);
+    try held.keys("\x1b[6~");
+    const range = rows[12].steps.collapsed;
+    const key = feed_window.Key.from(range.first);
+    const frontend = &held.self;
+    frontend.toggleGroup(key);
+    try std.testing.expectEqual(range, frontend.asks.queued.ready.target.group);
+    frontend.dropOpenRequest();
+    try fixture.file.writePositionalAll(std.testing.io, "Read files\n", 0);
+    frontend.job.result.row_count = 16;
+    for (frontend.job.result.rows[0..16], 0..) |*row, i| {
+        row.* = .{ .key = .{ .position = key.position + i }, .offset = 0, .length = "Read files\n".len, .tight = true, .joins_group = true, .steps = .{ .member = range } };
+    }
+    try frontend.showMembers(range);
+    try std.testing.expectEqual(range, window.moreMembers(false).?);
+    try fixture.page(.fill_below, &.{.{ .key = key.position + 16, .text = "Next detail\n", .steps = .{ .member = range } }}, false, false);
+    try std.testing.expectEqual(range, window.stepsAt(.{ .position = key.position + 16 }).member);
+    frontend.toggleGroup(key);
+    try std.testing.expectEqual(range, window.stepsAt(key).collapsed);
+    try std.testing.expectEqual(513, window.high.?.position);
+}
+
 test "SessionFrontend Page Up reaches both sides of folded runs under entry and byte pressure" {
     const wide = @as([940]u8, @splat('x')) ++ "\n";
     for ([_]struct { last: usize, tool: []const u8, one_run: bool = false }{
@@ -11030,22 +11098,12 @@ test "SessionFrontend Page Up reaches both sides of folded runs under entry and 
         const fixture = try FeedFixture.create();
         defer fixture.destroy();
         const held = fixture.held;
-        held.size.width = 84;
-        held.size.height = 49;
-        const list: vxfw.Text = .{ .text = "Previous list" };
-        held.root.overview = list.widget();
-        held.root.committed = .list;
-        try held.root.beginSwitch(std.testing.allocator, &held.screen.vx, null);
+        try fixture.beginScroll();
         defer held.root.endSwitch();
-        var visits: @import("chat_open.zig").Visits = .{};
-        const visit = visits.accept(held.self.session[0..session_id.bytes].*);
-        held.root.visit(.{ .select = visit });
-        held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
         var rows: [1027]FeedFixture.Row = undefined;
         rows[0] = .{ .key = 1, .text = "Earlier answer\n" };
         var n: usize = 1;
-        const prose = [_][]const u8{ "A\nA\nA\nA\n", "B\nB\nB\nB\n", "C\nC\nC\nC\n", "D\nD\n", "E\nE\nE\nE\n", "F\nF\nF\n", "" };
-        for ([_]usize{ 85, 130, 154, 16, 9, 10, case.last }, prose) |count, text| {
+        for ([_]usize{ 85, 130, 154, 16, 9, 10, case.last }, folded_messages) |count, text| {
             if (case.one_run and text.len != 0) continue;
             for (0..count) |_| {
                 rows[n] = .{ .key = n + 1, .text = case.tool, .joins_group = true };

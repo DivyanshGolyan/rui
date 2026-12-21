@@ -514,6 +514,8 @@ pub const Window = struct {
     tools: Tools = .{},
     errors: std.AutoHashMapUnmanaged(Key, View.ErrorCopy) = .empty,
     projected: std.AutoHashMapUnmanaged(Key, Steps) = .empty,
+    reopen_above: ?StepRange = null,
+    reopen_below: ?StepRange = null,
     at_start: bool = false,
     at_end: bool = false,
     low: ?Key = null,
@@ -779,6 +781,10 @@ pub const Window = struct {
 
     pub fn extendGroup(self: *Window, entry: Entry, backward: bool, anchor: *Feed) Error!Extension {
         const incoming = entry.steps.closed(entry.key, entry.at) orelse return .separate;
+        if (entry.steps == .collapsed and self.tools.groupOpen(entry.key) and (backward or self.count != 0)) {
+            if (backward) self.reopen_above = incoming else self.reopen_below = incoming;
+            return .expand;
+        }
         if (self.count == 0 or entry.pieces != 1) return .separate;
         const i = if (backward) 0 else self.count - 1;
         const edge = self.entries[i];
@@ -786,6 +792,10 @@ pub const Window = struct {
         const old = if (existing == .member) existing.member else existing.closed(edge.key, edge.at) orelse return .separate;
         const combined = if (backward) Steps.join(incoming, old) else Steps.join(old, incoming);
         if (existing == .member) {
+            if (backward) {
+                try self.rememberGroup(combined);
+                _ = self.tools.groups.remove(.from(old.first));
+            }
             var members = self.projected.valueIterator();
             while (members.next()) |steps| {
                 if (steps.* == .member and std.meta.eql(steps.member.first, old.first)) steps.member = combined;
@@ -829,7 +839,13 @@ pub const Window = struct {
         }
     }
 
+    fn rememberGroup(self: *Window, range: StepRange) Error!void {
+        const first = Key.from(range.first);
+        if (!self.tools.groupOpen(first)) self.tools.groups.put(self.tools.allocator, first, {}) catch return error.WindowFull;
+    }
+
     pub fn moreMembers(self: *const Window, backward: bool) ?StepRange {
+        if (if (backward) self.reopen_above else self.reopen_below) |range| return range;
         if (self.count == 0) return null;
         const edge = self.entries[if (backward) 0 else self.count - 1];
         const steps = self.stepsAt(edge.key);
@@ -849,6 +865,7 @@ pub const Window = struct {
         while (end < self.count and self.entries[end].key.item().order(last) != .gt) end += 1;
         if (end == begin) return;
         try self.splice(begin, end - begin, &.{Entry.summary(range)});
+        _ = self.tools.groups.remove(first);
         if (begin == 0) self.low = first;
         if (begin + 1 == self.count and !self.at_end) self.high = last;
         if (anchor.anchor == .at and anchor.anchor.at.key.order(first) != .lt and anchor.anchor.at.key.item().order(last) != .gt) anchor.apply(.{ .pin = .{ .key = first } });
@@ -917,7 +934,8 @@ pub const Window = struct {
     pub fn retainViewport(window: *Window, anchor: *Feed, height: u16, layout: viewport.Layout, presentation: Presentation) void {
         if (window.count < 2 or height == 0 or anchor.banked_rows != 0) return;
         const entries = window.anchored(anchor, layout, presentation)[0..window.count];
-        const drops = anchor.trim(entries, height, 1, window.edges());
+        var drops = anchor.trim(entries, height, 1, window.edges());
+        if (drops.drop_back != 0) drops.drop_back -= window.gapPlain(window.count - drops.drop_back - 1);
         if (!drops.dropsNothing()) window.trim(drops.drop_front, drops.drop_back);
     }
 
@@ -957,10 +975,12 @@ pub const Window = struct {
         self.groupTimerFailures();
         for (self.entries[0..self.count]) |*entry| entry.offset -= start_byte;
         if (drop_front != 0) {
+            self.reopen_above = null;
             self.at_start = false;
             self.low = if (self.count != 0) self.entries[0].key else null;
         }
         if (drop_back != 0) {
+            self.reopen_below = null;
             self.at_end = false;
             self.high = if (self.count != 0) self.through(self.entries[self.count - 1].key) else null;
         }
@@ -1781,9 +1801,7 @@ pub const Window = struct {
         return .{
             .length = if (entry.key.piece == 0) entry.length else 0,
             .at = entry.at,
-            .joins_group = entry.joins_group and steps != .member,
-            .count = if (steps == .collapsed) steps.collapsed.count else 1,
-            .first_at = if (steps == .collapsed) steps.collapsed.first_at else null,
+            .joins_group = entry.joins_group and steps == .ordinary,
         };
     }
 
@@ -1815,13 +1833,13 @@ pub const Window = struct {
     fn roleOf(self: *const Window, index: usize) Role {
         const entry = self.entries[index];
         const steps = self.stepsAt(entry.key);
-        if (steps == .member) {
-            const range = steps.member;
+        if (steps == .member or steps == .collapsed) {
+            const range = if (steps == .member) steps.member else steps.collapsed;
             const last = entry.key.item().order(.from(range.last)) == .eq;
             if (entry.key.piece != 0) return .{ .piece = .{ .in_run = true, .last = last } };
             if (entry.key.order(.from(range.first)) != .eq) return .{ .member = .{ .last = last } };
             const base = if (index == 0) range.first_at else self.entries[index - 1].at;
-            return .{ .first = .{ .open = true, .group = .{ .first = index, .last = index, .count = range.count, .seconds = range.last_at -| base } } };
+            return .{ .first = .{ .open = steps == .member, .group = .{ .first = index, .last = index, .count = range.count, .seconds = range.last_at -| base } } };
         }
         if (entry.key.piece != 0) return self.pieceRole(index);
         if (!entry.joins_group) return .plain;
@@ -1953,6 +1971,7 @@ pub const Window = struct {
     }
 
     pub fn closedGroupAround(self: *const Window, key: Key) ?Key {
+        if (self.stepsAt(key) == .collapsed) return key;
         const index = self.indexOf(key) orelse return null;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return null;
         const head = self.entries[group.first].key;
@@ -1965,8 +1984,11 @@ pub const Window = struct {
     }
 
     pub fn groupOpen(self: *const Window, key: Key) bool {
-        if (self.stepsAt(key) == .member) return true;
-        return self.tools.groupOpen(key);
+        return switch (self.stepsAt(key)) {
+            .member => true,
+            .collapsed, .single => false,
+            .ordinary => self.tools.groupOpen(key),
+        };
     }
 
     fn appendFmt(doc: *FoldDoc, comptime fmt: []const u8, args: anytype) void {
@@ -2196,6 +2218,9 @@ pub const Window = struct {
         if (targets_needed > self.targets.len) return error.WindowFull;
         if (new_steps != 0) self.projected.ensureUnusedCapacity(self.tools.allocator, new_steps) catch return error.WindowFull;
         if (new_errors != 0) self.errors.ensureUnusedCapacity(self.tools.allocator, new_errors) catch return error.WindowFull;
+        for (incoming) |entry| if (entry.steps == .member) try self.rememberGroup(entry.steps.member);
+        if (first == 0) self.reopen_above = null;
+        if (first + remove == self.count) self.reopen_below = null;
         self.forgetRows(self.entries[first..][0..remove]);
         if (remove > incoming.len or length < self.document.length or targets_needed < self.target_count) self.spaceReleased();
         var kept_targets: usize = 0;
@@ -4486,4 +4511,50 @@ test "feed_window a live batch extends an open group without skipping newly publ
     try testing.expectEqual(1, window.count);
     try testing.expectEqual(Key.from(more.last), window.high.?);
     try testing.expectEqual(1026, window.roleOf(0).first.group.count);
+}
+
+test "feed_window an idle fill settles at a margin ending in a gap" {
+    var window: Window = .{};
+    defer window.deinit();
+    for (1..6) |i| try window.append(&.{testEntry(i, "a\n")});
+    window.at_start = true;
+    window.at_end = true;
+    var anchor: Feed = .{};
+    anchor.apply(.{ .pin = .{ .key = .{ .position = 1 } } });
+    window.retainViewport(&anchor, 4, test_layout, .{});
+    try testing.expect(anchor.need(window.heights(test_layout), 4, window.edges()) == .none);
+}
+
+test "feed_window falling back onto a summary never opens empty details" {
+    var window: Window = .{};
+    defer window.deinit();
+    const range: StepRange = .{ .first = .{ .position = 1, .ordinal = 0 }, .last = .{ .position = 11, .ordinal = 0 }, .first_at = 1, .last_at = 11, .count = 11 };
+    try window.append(&.{Entry.summary(range)});
+    try window.openGroupContaining(.from(range.first));
+    try testing.expect(!window.roleOf(0).first.open);
+    try testing.expect(!window.groupOpen(.from(range.first)));
+}
+
+test "feed_window open steps reload from either side after eviction until explicitly collapsed" {
+    const range: StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 3, .ordinal = 0 }, .first_at = 1, .last_at = 11, .count = 2 };
+    const members = [_]Entry{
+        .{ .key = .from(range.first), .text = .{ .bytes = "first\n" }, .joins_group = true, .steps = .{ .member = range } },
+        .{ .key = .from(range.last), .text = .{ .bytes = "last\n" }, .joins_group = true, .steps = .{ .member = range } },
+    };
+    for ([_]bool{ true, false }) |backward| {
+        var window: Window = .{};
+        defer window.deinit();
+        var anchor: Feed = .{};
+        try window.append(&.{ testEntry(1, "before"), Entry.summary(range), testEntry(4, "after") });
+        try testing.expectEqual(2, window.showMembers(range, &members).?);
+        if (backward) window.trim(3, 0) else window.trim(0, 3);
+        try testing.expectEqual(.expand, try window.extendGroup(Entry.summary(range), backward, &anchor));
+        try testing.expectEqual(range, window.moreMembers(backward).?);
+        if (backward) try window.prepend(&members) else try window.append(&members);
+        try testing.expectEqual(null, window.moreMembers(backward));
+        try window.collapse(range, &anchor);
+        if (backward) window.trim(1, 0) else window.trim(0, 1);
+        try testing.expectEqual(.separate, try window.extendGroup(Entry.summary(range), backward, &anchor));
+        try testing.expectEqual(null, window.moreMembers(backward));
+    }
 }
