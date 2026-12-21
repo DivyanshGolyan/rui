@@ -242,7 +242,7 @@ fn faultAt(case: *testing.Case, index: usize, fault: ParkFault) !void {
     defer deferral.end();
     const ownership = storage.mailOwnership();
     defer ownership.end();
-    _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = live }, .event)});
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     _ = try reachPark(&storage, &stalls, index);
     switch (fault) {
         .lost => {
@@ -250,7 +250,7 @@ fn faultAt(case: *testing.Case, index: usize, fault: ParkFault) !void {
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
             try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
-            try std.testing.expect(storage.mailState().pairs.pending().queued);
+            try std.testing.expectEqual(index > 0, storage.mailState().pairs.pending().queued);
         },
         .redone => {
             for (storage.lanes()) |*lane| lane.syncer.giveUpAsked();
