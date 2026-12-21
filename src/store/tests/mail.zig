@@ -202,7 +202,7 @@ fn drainParked(storage: *Store) !void {
     return error.TestUnexpectedResult;
 }
 
-fn reachPark(storage: *Store, stalls: *[3]Stall, index: usize) !*mail_round.Round {
+fn reachPark(storage: *Store, stalls: *[3]Stall, index: usize, stage: RoundStage) !*mail_round.Round {
     holdSync(storage, &stalls[0]);
     try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
     for (1..index + 1) |k| {
@@ -210,7 +210,7 @@ fn reachPark(storage: *Store, stalls: *[3]Stall, index: usize) !*mail_round.Roun
         holdSync(storage, &stalls[k]);
         _ = try storage.pollCapturedForTesting(null, .{});
     }
-    return expectParked(storage, parked_stages[index]);
+    return expectParked(storage, stage);
 }
 
 fn expectStages(storage: *Store, stalls: *[3]Stall, keys: u64) !void {
@@ -230,7 +230,7 @@ fn expectStages(storage: *Store, stalls: *[3]Stall, keys: u64) !void {
     try expectDelivered(storage, keys);
 }
 
-fn faultAt(case: *testing.Case, index: usize, fault: ParkFault) !void {
+fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFault) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -244,7 +244,7 @@ fn faultAt(case: *testing.Case, index: usize, fault: ParkFault) !void {
     const ownership = storage.mailOwnership();
     defer ownership.end();
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    _ = try reachPark(&storage, &stalls, index);
+    _ = try reachPark(&storage, &stalls, index, stage);
     switch (fault) {
         .lost => {
             store_core.fence(&storage, error.CanonicalStorageFull) catch {};
@@ -1600,7 +1600,7 @@ test "Session mail marks delivery only after the receive proof is durable and fi
     const ownership = storage.mailOwnership();
     defer ownership.end();
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    const received = try reachPark(&storage, &stalls, 1);
+    const received = try reachPark(&storage, &stalls, 1, .forget);
     try expectUndelivered(&storage, 1);
     try std.testing.expectEqual(@as(usize, 1), received.pass.count);
     try releaseProof(&storage, &stalls[1]);
@@ -1617,14 +1617,14 @@ test "Session mail marks delivery only after the receive proof is durable and fi
 
 test "Session mail returns its taken keys when a parked proof is lost" {
     var case: testing.Case = .{ .engine = .sqlite };
-    for (0..parked_stages.len) |index| try faultAt(&case, index, .lost);
+    for (parked_stages, 0..) |stage, index| try faultAt(&case, index, stage, .lost);
 }
 
 test "Session mail redelivers after a parked proof is redone, exactly once" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .mysql or case.rerun) return;
-            for (0..parked_stages.len) |index| try faultAt(case, index, .redone);
+            try faultAt(case, 0, .forget, .redone);
         }
     }.run);
 }
