@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
+import host_process
+
 MYSQL_VERSION = "8.4.13"
 MYSQL_TOP = f"mysql-{MYSQL_VERSION}-linux-glibc2.28-x86_64-minimal"
 MYSQL_URL = f"https://cdn.mysql.com/Downloads/MySQL-8.4/{MYSQL_TOP}.tar.xz"
@@ -312,4 +314,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    os.environ.update(host_process.enter())
     raise SystemExit(main())
