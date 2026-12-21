@@ -513,7 +513,8 @@ pub const Window = struct {
     refresh_checked: ?Checked = null,
     tools: Tools = .{},
     errors: std.AutoHashMapUnmanaged(Key, View.ErrorCopy) = .empty,
-    projected: std.AutoHashMapUnmanaged(Key, Steps) = .empty,
+    projected: std.AutoHashMapUnmanaged(Key, union(enum) { single, collapsed: StepRange, member }) = .empty,
+    open_ranges: std.ArrayList(StepRange) = .empty,
     reopen_above: ?StepRange = null,
     reopen_below: ?StepRange = null,
     last_scanned_step: ?Key = null,
@@ -539,6 +540,7 @@ pub const Window = struct {
     }
 
     pub fn deinit(self: *Window) void {
+        self.open_ranges.deinit(self.tools.allocator);
         self.projected.deinit(self.tools.allocator);
         self.errors.deinit(self.tools.allocator);
         self.tools.deinit();
@@ -768,7 +770,11 @@ pub const Window = struct {
     }
 
     pub fn stepsAt(self: *const Window, key: Key) Steps {
-        return self.projected.get(key) orelse .ordinary;
+        return switch (self.projected.get(key) orelse return .ordinary) {
+            .single => .single,
+            .collapsed => |range| .{ .collapsed = range },
+            .member => .{ .member = self.open_ranges.items[self.openRangeIndex(key.item())] },
+        };
     }
 
     fn through(self: *const Window, key: Key) Key {
@@ -779,10 +785,7 @@ pub const Window = struct {
     }
 
     fn extendMembers(self: *Window, old: StepRange, combined: StepRange) void {
-        var members = self.projected.valueIterator();
-        while (members.next()) |steps| {
-            if (steps.* == .member and std.meta.eql(steps.member.first, old.first)) steps.member = combined;
-        }
+        self.open_ranges.items[self.openRangeIndex(.from(old.first))] = combined;
         self.revision +%= 1;
     }
 
@@ -798,13 +801,14 @@ pub const Window = struct {
     pub fn observeTail(self: *Window, incoming: ?StepRange, detached: bool) void {
         const previous = self.last_scanned_step;
         self.last_scanned_step = if (incoming) |range| .from(range.last) else null;
-        if (!detached or self.count == 0) return;
-        const edge = self.stepsAt(self.entries[self.count - 1].key);
-        if (edge != .member) return;
+        if (!detached) return;
         const last = previous orelse return;
         const next = incoming orelse return;
-        if (last.order(.from(edge.member.last)) == .eq and last.order(.from(next.first)) == .lt) {
-            self.extendMembers(edge.member, Steps.join(edge.member, next));
+        const index = self.openRangeIndex(last);
+        if (index == self.open_ranges.items.len) return;
+        const open = self.open_ranges.items[index];
+        if (last.order(.from(open.last)) == .eq and last.order(.from(next.first)) == .lt) {
+            self.extendMembers(open, Steps.join(open, next));
         }
     }
 
@@ -812,10 +816,7 @@ pub const Window = struct {
 
     pub fn extendGroup(self: *Window, entry: Entry, backward: bool, anchor: *Feed) Error!Extension {
         const incoming = entry.steps.closed(entry.key, entry.at) orelse return .separate;
-        if (entry.steps == .collapsed and self.tools.groupOpen(entry.key) and (backward or self.count != 0)) {
-            if (backward) self.reopen_above = incoming else self.reopen_below = incoming;
-            return .expand;
-        }
+        if ((backward or self.count != 0) and self.reopenRange(incoming, backward)) return .expand;
         if (self.count == 0 or entry.pieces != 1) return .separate;
         const i = if (backward) 0 else self.count - 1;
         const edge = self.entries[i];
@@ -823,10 +824,6 @@ pub const Window = struct {
         const old = if (existing == .member) existing.member else existing.closed(edge.key, edge.at) orelse return .separate;
         const combined = if (backward) Steps.join(incoming, old) else Steps.join(old, incoming);
         if (existing == .member) {
-            if (backward) {
-                try self.rememberGroup(combined);
-                _ = self.tools.groups.remove(.from(old.first));
-            }
             self.extendMembers(old, combined);
             return .expand;
         }
@@ -866,9 +863,34 @@ pub const Window = struct {
         }
     }
 
+    fn openRangeIndex(self: *const Window, key: Key) usize {
+        return std.sort.lowerBound(StepRange, self.open_ranges.items, key, struct {
+            fn compare(at: Key, range: StepRange) std.math.Order {
+                return at.order(.from(range.last));
+            }
+        }.compare);
+    }
+
+    fn openedRange(self: *const Window, incoming: StepRange) ?StepRange {
+        const index = self.openRangeIndex(.from(incoming.first));
+        if (index == self.open_ranges.items.len) return null;
+        const saved = self.open_ranges.items[index];
+        if (Key.from(incoming.last).order(.from(saved.first)) == .lt) return null;
+        if (Key.from(incoming.first).order(.from(saved.first)) == .lt or Key.from(incoming.last).order(.from(saved.last)) == .gt) return incoming;
+        return saved;
+    }
+
     fn rememberGroup(self: *Window, range: StepRange) Error!void {
-        const first = Key.from(range.first);
-        if (!self.tools.groupOpen(first)) self.tools.groups.put(self.tools.allocator, first, {}) catch return error.WindowFull;
+        const index = self.openRangeIndex(.from(range.first));
+        if (self.openedRange(range)) |open| {
+            self.open_ranges.items[index] = open;
+        } else self.open_ranges.insert(self.tools.allocator, index, range) catch return error.WindowFull;
+    }
+
+    fn reopenRange(self: *Window, incoming: StepRange, backward: bool) bool {
+        const range = self.openedRange(incoming) orelse return false;
+        if (backward) self.reopen_above = range else self.reopen_below = range;
+        return true;
     }
 
     pub fn pageMembers(self: *const Window, read: @import("feed_reads.zig").Read) ?StepRange {
@@ -900,7 +922,7 @@ pub const Window = struct {
         while (end < self.count and self.entries[end].key.item().order(last) != .gt) end += 1;
         if (end == begin) return;
         try self.splice(begin, end - begin, &.{Entry.summary(range)});
-        _ = self.tools.groups.remove(first);
+        _ = self.open_ranges.orderedRemove(self.openRangeIndex(first));
         if (begin == 0) self.low = first;
         if (begin + 1 == self.count and !self.at_end) self.high = last;
         if (anchor.anchor == .at and anchor.anchor.at.key.order(first) != .lt and anchor.anchor.at.key.item().order(last) != .gt) anchor.apply(.{ .pin = .{ .key = first } });
@@ -2277,7 +2299,12 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = plan(entry.text);
-            if (entry.steps != .ordinary) self.projected.putAssumeCapacity(entry.key, entry.steps);
+            switch (entry.steps) {
+                .ordinary => {},
+                .single => self.projected.putAssumeCapacity(entry.key, .single),
+                .collapsed => |range| self.projected.putAssumeCapacity(entry.key, .{ .collapsed = range }),
+                .member => self.projected.putAssumeCapacity(entry.key, .member),
+            }
             if (entry.key.piece == 0) if (entry.error_copy) |copy| self.errors.putAssumeCapacity(entry.key, copy);
             self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .method = entry.text.method, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
             for (entry.messages) |target| {
@@ -4592,4 +4619,67 @@ test "feed_window open steps reload from either side after eviction until explic
         try testing.expectEqual(.separate, try window.extendGroup(Entry.summary(range), backward, &anchor));
         try testing.expectEqual(null, window.moreMembers(backward));
     }
+}
+
+test "feed_window a reopened range keeps its full count when the Host separates steps around undrawn rows" {
+    const step = struct {
+        fn part(at: u64, count: u64) Entry {
+            const key: Key = .{ .position = at };
+            if (count == 1) return .{ .key = key, .text = .{ .bytes = "step\n" }, .at = at, .joins_group = true, .steps = .single };
+            return .summary(.{ .first = key.address(), .last = .{ .position = at + count - 1, .ordinal = 0 }, .first_at = at, .last_at = at + count - 1, .count = count });
+        }
+    }.part;
+    for ([_]u64{ 1, 2 }) |left| for ([_]u64{ 1, 2 }) |right| for ([_]bool{ true, false }) |backward| {
+        var window: Window = .{};
+        defer window.deinit();
+        var anchor: Feed = .{};
+        const older = step(2, left);
+        const newer = step(6, right);
+        try window.append(&.{ testEntry(1, "before"), older });
+        try testing.expectEqual(.joined, try window.extendGroup(newer, false, &anchor));
+        try window.append(&.{testEntry(9, "after")});
+        const range = window.stepsAt(older.key).collapsed;
+        try testing.expectEqual(left + right, range.count);
+        var details: [4]Entry = undefined;
+        const members = details[0..range.count];
+        for (members, 0..) |*entry, i| {
+            const position = if (i < left) 2 + i else 6 + i - left;
+            entry.* = step(position, 1);
+            entry.steps = .{ .member = range };
+        }
+        try testing.expectEqual(members.len, window.showMembers(range, members).?);
+        if (backward) window.trim(members.len + 1, 0) else window.trim(0, members.len + 1);
+        const incoming = if (backward) newer else older;
+        try testing.expectEqual(.expand, try window.extendGroup(incoming, backward, &anchor));
+        try testing.expectEqual(range, window.moreMembers(backward).?);
+        if (backward) try window.prepend(members) else try window.append(members);
+        const heading = window.roleOf(window.indexOf(older.key).?).first;
+        try testing.expect(heading.open);
+        try testing.expectEqual(range.count, heading.group.count);
+        try window.collapse(range, &anchor);
+        if (backward) window.trim(1, 0) else window.trim(0, 1);
+        try testing.expectEqual(.separate, try window.extendGroup(incoming, backward, &anchor));
+    };
+}
+
+test "feed_window an evicted open range grows on a detached scan and survives a reveal of just its last batch" {
+    var window: Window = .{};
+    defer window.deinit();
+    var anchor: Feed = .{};
+    const old: StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 0 }, .count = 2, .first_at = 1, .last_at = 2 };
+    const more: StepRange = .{ .first = .{ .position = 6, .ordinal = 1 }, .last = .{ .position = 6, .ordinal = 3 }, .count = 3, .first_at = 3, .last_at = 3 };
+    const all = Steps.join(old, more);
+    try window.append(&.{ testEntry(1, "before"), .{ .key = .from(old.first), .text = .{ .bytes = "first\n" }, .steps = .{ .member = old } } });
+    window.observeTail(old, false);
+    window.trim(0, 1);
+    window.observeTail(more, true);
+    try testing.expectEqual(.expand, try window.extendGroup(.summary(old), false, &anchor));
+    try testing.expectEqual(all, window.moreMembers(false).?);
+    window.beginReveal();
+    const last = Key.from(more.last);
+    try window.append(&.{.{ .key = last, .text = .{ .bytes = "last\n" }, .steps = .{ .member = more } }});
+    try testing.expectEqual(all, window.moreMembers(true).?);
+    try testing.expectEqual(null, window.moreMembers(false));
+    try window.collapse(window.stepsAt(last).member, &anchor);
+    try testing.expectEqual(all, window.stepsAt(.from(old.first)).collapsed);
 }
