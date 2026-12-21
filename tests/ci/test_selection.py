@@ -2838,7 +2838,8 @@ class PolicySelfCheckTableTest(unittest.TestCase):
 
 class HostMemoryGateInputsSelectionTest(unittest.TestCase):
     def test_bench_and_its_imports_select_the_memory_gate(self):
-        for path in ("tests/ci/host_memory.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
+        for path in ("tests/ci/host_memory.py", "tests/ci/busy_host.py", "tests/ci/host_history.py",
+                     "tests/integration/h2_fixture.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
                      "tests/ci/bash_timing.py"):
             with self.subTest(path=path):
                 self.assertTrue(select([path], "review", AVAILABLE)["linux_memory_checks"])

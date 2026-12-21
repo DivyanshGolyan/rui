@@ -148,6 +148,8 @@ pub const MailState = struct {
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
     generation: ?u64 = null,
+    notice_pending: std.atomic.Value(bool) = .init(true),
+    results_waiting: bool = false,
 };
 
 pub const Store = struct {
@@ -803,6 +805,7 @@ pub const Store = struct {
     }
 
     fn peerCommitted(self: *Store) void {
+        self.mailState().notice_pending.store(true, .release);
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
@@ -1143,7 +1146,7 @@ pub const Store = struct {
 
     fn invalidateReadiness(lane: *Lane) void {
         lane.survey.kept = .none;
-        lane.shard.forgetEmptyMail();
+        lane.forgetEmptyMail();
         lane.ready.distrust();
     }
 
@@ -4334,6 +4337,7 @@ pub const Lane = struct {
 
     pub fn forgetEmptyMail(lane: *Lane) void {
         lane.shard.forgetEmptyMail();
+        lane.host.peerCommitted();
     }
 
     pub fn emptyMail(lane: *Lane) ?*std.EnumSet(Shard.MailIndex) {
@@ -5044,6 +5048,7 @@ pub const BatchExecutor = struct {
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
         const lane = executor.lane;
+        lane.forgetEmptyMail();
         const rolled_back = lane.engine == .mysql and lane.engine.mysql.rolledBackGroup();
         _ = @errorName(lane.classify(err));
         if (rolled_back) return;

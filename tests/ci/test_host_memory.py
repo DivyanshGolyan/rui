@@ -1,6 +1,7 @@
 from pathlib import Path
 import contextlib
 import io
+import json
 import os
 import resource
 import subprocess
@@ -10,7 +11,7 @@ import unittest
 
 from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, HEADLINE_AGENTS, HEADLINE_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
-                         SCENARIOS, WAITING_BUDGET, raise_descriptor_limit, ramp_runs, restored_process_state, summary,
+                         SCENARIOS, WAITING_BUDGET, mcp_listing, raise_descriptor_limit, ramp_runs, restored_process_state, summary,
                          verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
@@ -318,6 +319,36 @@ class MemoryTableTest(unittest.TestCase):
                 result = run_main(Path(directory) / "absent-rui", {**os.environ, "RUI_HOST_MEMORY_NOTES": str(notes)})
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(notes.read_text(), result.stdout)
+
+
+class McpListingTest(unittest.TestCase):
+    def test_long_store_and_short_interface_survive_until_listing_stops(self):
+        with tempfile.TemporaryDirectory(prefix="long-" + "x" * 100) as directory:
+            root = Path(directory)
+            store = root / "store"
+            binary = root / "host-fixture"
+            binary.write_text(f"#!{sys.executable}\n" + """
+import json, pathlib, socket, sys, urllib.parse
+stream = sys.stdin.buffer
+settings = json.loads(stream.read(int.from_bytes(stream.read(4), 'big')))
+store = pathlib.Path(settings['store']['sqlite']['dir'])
+store.mkdir()
+(store / 'settings').write_text(json.dumps(settings))
+url = urllib.parse.urlsplit(settings['tools']['mcp']['silent']['url'])
+with socket.create_connection((url.hostname, url.port)) as conn:
+    conn.recv(1)
+""")
+            binary.chmod(0o700)
+            with self.assertRaisesRegex(RuntimeError, "abort reading"):
+                with mcp_listing(binary, root, store):
+                    settings = json.loads((store / "settings").read_text())
+                    runtime = Path(settings["interface"]["dir"])
+                    self.assertTrue(runtime.is_dir())
+                    self.assertLessEqual(len(os.fsencode(runtime)), 94)
+                    self.assertFalse(runtime.is_relative_to(root))
+                    raise RuntimeError("abort reading")
+            self.assertFalse(runtime.exists())
+            self.assertTrue(store.is_dir())
 
 
 if __name__ == "__main__":

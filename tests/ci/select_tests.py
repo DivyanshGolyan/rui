@@ -967,7 +967,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             shortcut = True
         if matches(path, EXTRA_OWN_FILES["host-memory"]):
             linux_memory_checks = True
-            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, loop_cost.py and its plan writer, tests/loadgen)")
+            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, busy Host fixtures, loop_cost.py and its plan writer, tests/loadgen)")
         if path.startswith(LOADGEN_ROOT):
             reasons.add("Load generator: the loadgen policy check runs its Go tests; the memory gate runs its bench")
             shortcut = True
@@ -1203,7 +1203,8 @@ DIRECT, GRAPH, BROAD = 0, 1, 2
 EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    "deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
-                   "host-memory": ("tests/ci/host_memory.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
+                   "host-memory": ("tests/ci/host_memory.py", "tests/ci/busy_host.py", "tests/ci/host_history.py",
+                                   I + "h2_fixture.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
                                    "tests/ci/bash_timing.py", "tests/ci/mysql_cost.py", LOADGEN_ROOT + "*"),
                    "host-process-test": (I + "host_process.py",)}
 # Zig 0.17.1: the compiler crashes (SEGV) on some collect builds.

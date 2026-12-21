@@ -29,18 +29,24 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     const self = db.mailState();
     self.mutex.lockUncancelable(db.io);
     defer self.mutex.unlock(db.io);
+    const idle = self.cursor == null and self.held == null;
+    const pairs = self.pairs.pending();
+    const waiting = self.results_waiting or pairs.blocked;
+    const start = idle and (self.notice_pending.swap(false, .acquire) or (waiting and self.generation != db.commitGeneration()));
+    if (!start and idle and !pairs.queued) return false;
+    errdefer if (start) self.notice_pending.store(true, .release);
     if (db.commitGeneration() != db.settledGeneration()) try db.settle();
     var remaining: usize = ready.credit;
     var more = false;
     const generation = db.settledGeneration();
-    if (self.cursor != null or self.held != null or self.generation != generation) {
-        const start = self.cursor == null and self.held == null;
+    if (start or !idle) {
         if (start or self.cursor != null) {
             const page = try db.queue().run(discoverMailHeld, db.bind(), .{self.cursor});
             for (page.keys[0..page.len]) |key| try self.pairs.notice(alloc, key);
             self.cursor = page.after;
         }
         if (start or self.held != null) {
+            if (start) self.results_waiting = false;
             const page = try discoverResults(db, self.held);
             const count = @min(page.len, ready.credit / 2);
             remaining -= count;
@@ -50,13 +56,13 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
                 const binding = if (bind != null) try db.queue().run(heldBindingHeld, db.bindTo(&target.ref), .{ target, arena.allocator() }) else null;
                 const captured = if (binding) |value| try bind.?(arena.allocator(), db, &target.ref, value) else null;
                 const result = try db.queue().write(drainResultHeld, db.bindTo(&target.ref), .{ target, if (captured) |*value| value else prepared, faults });
-                if (result == .admitted) more = true;
+                if (result == .admitted) more = true else self.results_waiting = true;
             }
             if (more) try db.settle();
             self.held = if (count < page.len) page.targets[count - 1].ref else page.after;
         }
         if (start) self.generation = generation;
-        if (self.cursor != null or self.held != null or generation != self.generation) more = true;
+        if (self.cursor != null or self.held != null or self.notice_pending.load(.acquire)) more = true;
     }
     const pass = self.pairs.takeUpTo(remaining);
     if (try deliverPass(db, &self.pairs, &pass, bind, prepared, faults)) more = true;
