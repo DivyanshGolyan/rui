@@ -12,8 +12,12 @@ query($owner:String!, $name:String!) {
     pullRequest(number:NUMBER) {
       state isDraft headRefOid baseRefName baseRefOid
       reviewThreads(first:100) { totalCount nodes { id isResolved } }
-      timelineItems(last:1, itemTypes:[BASE_REF_CHANGED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
-        nodes { ... on BaseRefChangedEvent { createdAt } ... on BaseRefForcePushedEvent { createdAt } }
+      timelineItems(last:1, itemTypes:[BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
+        nodes {
+          ... on BaseRefChangedEvent { createdAt }
+          ... on AutomaticBaseChangeSucceededEvent { createdAt }
+          ... on BaseRefForcePushedEvent { createdAt }
+        }
       }
     }
   }
