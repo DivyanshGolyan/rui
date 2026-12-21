@@ -1307,6 +1307,7 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     defer deferral.end();
     const ownership = run.shared.store.mailOwnership();
     defer ownership.end();
+    defer run.shared.store.finishParkedMail() catch {};
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);

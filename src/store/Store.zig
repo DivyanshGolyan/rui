@@ -12,6 +12,7 @@ const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
 const mail_seat = @import("mail_seat.zig");
+const mail_round = @import("mail_round.zig");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
 const store_schema = @import("schema.zig");
@@ -151,6 +152,7 @@ pub const MailState = struct {
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
+    parked: ?*mail_round.Round = null,
 };
 
 pub const Store = struct {
@@ -244,6 +246,10 @@ pub const Store = struct {
 
     pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
         return self.mail.poll(self, binder, null, faults);
+    }
+
+    pub fn finishParkedMail(self: *Store) !void {
+        return mail_round.finishParked(self);
     }
 
     pub fn mailOwnership(self: *Store) mail_seat.Ownership {

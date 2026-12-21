@@ -692,7 +692,7 @@ test "Session mail claimed Message reply completes archive while the child endin
             try std.testing.expectEqual(.pending, storage.archiveSession(&archive, .{}).accepted.completion);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail a JOIN session_mail b ON b.sender_ref=a.sender_ref AND b.target_ref=a.target_ref WHERE a.kind='ending' AND b.kind='reply' AND a.outbox_id<b.outbox_id", .{}));
             const target: protocol.Birth = .{ .ref = parent.slice()[0..6].*, .id = try count(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent.slice()}) };
-            const discoverResults = @import("../mail_pump.zig").discoverResults;
+            const discoverResults = @import("../mail_round.zig").discoverResults;
             try std.testing.expectEqual(0, (try discoverResults(&storage, null)).len);
             try hop(&storage, child.slice(), parent.slice(), &tree, true);
             const retained = try discoverResults(&storage, null);

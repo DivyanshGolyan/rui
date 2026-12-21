@@ -127,6 +127,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../corpus_schema.zig"),
         @embedFile("../mail_ready.zig"),
         @embedFile("../mail_pump.zig"),
+        @embedFile("../mail_round.zig"),
         @embedFile("../mail_seat.zig"),
         @embedFile("../migration_step.zig"),
         @embedFile("../mail_upgrade.zig"),
