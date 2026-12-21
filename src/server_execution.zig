@@ -929,6 +929,47 @@ fn testBashAttempt(shared: Shared, custody: *execution.CustodyPool, token: execu
 
 var test_places: bash_paths.Places = undefined;
 
+const TestBashWork = struct { preparation: bash.Preparation, prepared: bash.Prepared };
+
+fn prepareTestBash(scratch: bash.Scratch, work: *TestBashWork, arguments: store_module.ContentLocation, input: *const store_module.ActionExecutionInput, root: []const u8, action_id: u64) !void {
+    if (work.preparation.start(scratch, std.testing.allocator, arguments, &.{}, input, root, default_bash_path, action_id, .{})) |initial| {
+        var failure = initial;
+        try failure.cleanup.cleanup(scratch);
+        return failure.cause;
+    }
+    var preparation_owned = true;
+    defer if (preparation_owned) {
+        var cleanup = work.preparation.cancel();
+        cleanup.cleanup(scratch) catch unreachable;
+    };
+    while (true) {
+        var progress = work.preparation.advance(&work.prepared);
+        switch (progress) {
+            .pending => {},
+            .prepared => {
+                preparation_owned = false;
+                return;
+            },
+            .failed => |*failure| {
+                preparation_owned = false;
+                try failure.cleanup.cleanup(scratch);
+                return failure.cause;
+            },
+        }
+    }
+}
+
+fn launchTestBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) !*bash.Execution {
+    var refused: bash.ArgumentSizes = .{};
+    const bash_execution = try std.testing.allocator.create(bash.Execution);
+    bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places) catch |err| {
+        std.testing.allocator.destroy(bash_execution);
+        return err;
+    };
+    moveSlot(run, slot, .bash, .{ .attempt = slot.bash_preparing.attempt, .execution = bash_execution });
+    return bash_execution;
+}
+
 test "execution slots change only through attachSlot and moveSlot" {
     const source = @embedFile("server_execution.zig");
     var production: std.ArrayList(u8) = .empty;
@@ -3341,9 +3382,26 @@ noinline fn completeBash(run: *Run, initial: *ExecutionSlot, pending: *BashSettl
     pending.len += 1;
 }
 
+const BashSettleTrace = struct {
+    const max_sets = 4;
+    sets: usize = 0,
+    widths: [max_sets]usize = undefined,
+    slots: [max_sets][store_module.max_lanes]usize = undefined,
+
+    fn record(self: *BashSettleTrace, entries: []const BashSettleEntry) void {
+        if (self.sets == max_sets) return;
+        self.widths[self.sets] = entries.len;
+        for (entries, 0..) |entry, index| self.slots[self.sets][index] = entry.slot;
+        self.sets += 1;
+    }
+};
+
+var bash_settle_trace: if (@import("builtin").is_test) BashSettleTrace else void = if (@import("builtin").is_test) .{} else {};
+
 fn flushBashSettlements(run: *Run, pending: *BashSettlePending) void {
     const count = pending.len;
     if (count == 0) return;
+    if (comptime @import("builtin").is_test) bash_settle_trace.record(pending.entries[0..count]);
     var items: [store_module.max_lanes]action_attempt.ResultItem = undefined;
     var delivered: [store_module.max_lanes]action_attempt.Delivered = undefined;
     for (pending.entries[0..count], items[0..count]) |*entry, *item| item.* = entry.item;
@@ -6629,43 +6687,11 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         const binding = slot.bash_preparing.attempt.binding;
         const arguments_location = try storage.openContent(storage.bindToRef(input.session.slice()), input.arguments);
         const scratch = bashScratch(&run);
-        const work = try pages.Mapped(struct { preparation: bash.Preparation, prepared: bash.Prepared }).map();
+        const work = try pages.Mapped(TestBashWork).map();
         defer work.unmap();
-        const preparation = &work.value.preparation;
-        if (preparation.start(scratch, std.testing.allocator, arguments_location, &.{}, &input, root, default_bash_path, binding.action_id, .{})) |initial| {
-            var failure = initial;
-            try failure.cleanup.cleanup(scratch);
-            return failure.cause;
-        }
-        var preparation_owned = true;
-        defer if (preparation_owned) {
-            var cleanup = preparation.cancel();
-            cleanup.cleanup(scratch) catch unreachable;
-        };
-        const prepared = &work.value.prepared;
-        while (true) {
-            var progress = preparation.advance(prepared);
-            switch (progress) {
-                .pending => {},
-                .prepared => {
-                    preparation_owned = false;
-                    break;
-                },
-                .failed => |*failure| {
-                    preparation_owned = false;
-                    try failure.cleanup.cleanup(scratch);
-                    return failure.cause;
-                },
-            }
-        }
-        defer prepared.cleanup() catch unreachable;
-        var refused: bash.ArgumentSizes = .{};
-        const bash_execution = try std.testing.allocator.create(bash.Execution);
-        bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places) catch |err| {
-            std.testing.allocator.destroy(bash_execution);
-            return err;
-        };
-        moveSlot(&run, slot, .bash, .{ .attempt = slot.bash_preparing.attempt, .execution = bash_execution });
+        try prepareTestBash(scratch, work.value, arguments_location, &input, root, binding.action_id);
+        defer work.value.prepared.cleanup() catch unreachable;
+        const bash_execution = try launchTestBash(&run, slot, &work.value.prepared);
         var window: [bash.copy_window_bytes]u8 = undefined;
         const service = .{ .execution = bash_execution, .scratch = scratch, .window = &window };
         defer if (slot.* == .bash) {
@@ -10150,6 +10176,228 @@ test "settle batch flushes a lane conflict and settles each completion on its ow
         const digest = protocol.contentDigest(case.text);
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{case.owner.binding.operation_id}));
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id WHERE i.operation_id=?1 AND c.digest=?2 AND c.byte_length=?3", .{ case.owner.binding.operation_id, store_module.testing.Blob{ .bytes = &digest }, case.text.len }));
+    }
+}
+
+fn bashSettledCount(storage: *store_module.Store, action_id: u64) !u64 {
+    return store_module.testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{action_id});
+}
+
+const BashSettleFixture = struct {
+    tmp: std.testing.TmpDir,
+    storage: store_module.Store,
+    root: [protocol.max_store_bytes]u8,
+    root_length: usize,
+    lease: platform.StoreLease,
+    records: [2]execution.CustodyRecord = @splat(.{}),
+    slot_entries: [2]SlotTable.Entry = undefined,
+    inputs: [2]store_module.ActionExecutionInput = undefined,
+    windows: [2][bash.copy_window_bytes]u8 = undefined,
+    prepared: [2]bool = @splat(false),
+    host: Fixture,
+    run: Run,
+    parts: TestParts = undefined,
+    execution: execution_owner.Execution = undefined,
+    work: pages.Mapped(Workspace),
+    works: pages.Mapped([2]TestBashWork),
+    entries: [4]output_retention.Entry = @splat(.{}),
+    retention: output_retention.Queue,
+
+    fn init(self: *BashSettleFixture, case: *const store_module.testing.Case) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try store_module.testing.testingStoreLanes(case, &self.storage, &self.tmp, std.testing.io);
+        errdefer self.storage.close() catch unreachable;
+        self.root_length = try self.tmp.dir.realPath(std.testing.io, &self.root);
+        self.lease.paths = .{};
+        try self.lease.paths.scratch.set(self.path());
+        self.host = .{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &self.lease, .store = &self.storage };
+        self.parts.attach(&self.host, &self.lease);
+        self.execution.init(&self.records, null, &self.parts.lifecycle, &self.host.scratch_used, null);
+        self.run = .{ .shared = testing_parts.sharedOf(&self.host), .settings = testing_parts.settingsOf(&self.host), .execution = &self.execution, .custody = self.execution.attempts(&self.storage, self.host.probes, null).custody };
+        self.retention = output_retention.Queue.initialize(std.testing.io, self.path(), self.budget(), &self.entries);
+        self.run.shared.retention = &self.retention;
+        self.run.slots = testSlots(&self.slot_entries, &.{});
+        self.run.bash_scan = .fixed((&test_places)[0..1]);
+        self.run.lane_count = @intCast(self.storage.lanes().len);
+        self.work = try pages.Mapped(Workspace).map();
+        self.work.value.model_admission.init();
+        self.works = try pages.Mapped([2]TestBashWork).map();
+    }
+
+    fn path(self: *BashSettleFixture) []const u8 {
+        return self.root[0..self.root_length];
+    }
+
+    fn budget(self: *BashSettleFixture) ScratchBudget {
+        return .{ .used = &self.host.scratch_used, .limit = 4 * 1024 * 1024 };
+    }
+
+    fn deinit(self: *BashSettleFixture) void {
+        shutdownExecution(&self.run, self.work.value);
+        for (self.prepared, 0..) |done, index| if (done) self.works.value[index].prepared.cleanup() catch unreachable;
+        self.works.unmap();
+        self.work.unmap();
+        self.retention.cleanupAll();
+        self.storage.close() catch unreachable;
+        self.tmp.cleanup();
+    }
+
+    fn admit(self: *BashSettleFixture, index: usize, home: u8, key: []const u8, command: []const u8) !void {
+        const session = try store_module.testing.configureTestSessionHomedOn(&self.storage, home, @intCast(self.storage.lanes().len), key);
+        var name: [96]u8 = undefined;
+        const message = try std.fmt.bufPrint(&name, "{s}-message", .{key});
+        try store_module.testingSubmitMessage(&self.storage, &self.tmp, message, message, session.slice(), "run");
+        const model = (try self.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        var arguments_buffer: [256]u8 = undefined;
+        const arguments = try std.fmt.bufPrint(&arguments_buffer, "{{\"description\":\"{s}\",\"cmd\":\"{s}\",\"timeout_ms\":10000}}", .{ key, command });
+        const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, arguments, .{});
+        defer std.testing.allocator.free(encoded);
+        try store_module.settleCallsForTesting(&self.storage, &self.tmp, model, key, &.{.{
+            .item_id = key,
+            .name = "bash",
+            .encoded_call_id = key,
+            .decoded_call_id = key,
+            .encoded_arguments = encoded[1 .. encoded.len - 1],
+            .decoded_arguments = arguments,
+        }});
+        var admission = (try self.storage.admitNextBash(.{ .free_credit = .one, .mcp_open = true }, 10_000, .{}, &self.inputs[index])).?;
+        const token = self.run.custody.reserve().?;
+        try std.testing.expectEqual(index, @as(usize, token.index));
+        const attempt = try testBashAttempt(testing_parts.sharedOf(&self.host), self.run.custody, token, &admission.permit);
+        moveSlot(&self.run, self.run.slots.at(index), .bash_preparing, .{ .attempt = attempt });
+        try std.testing.expectEqual(home, bashLane(&self.run, attempt.binding));
+    }
+
+    fn launch(self: *BashSettleFixture, index: usize) !void {
+        const slot = self.run.slots.at(index);
+        const binding = slot.bash_preparing.attempt.binding;
+        const arguments = try self.storage.openContent(self.storage.bindToRef(self.inputs[index].session.slice()), self.inputs[index].arguments);
+        try prepareTestBash(bashScratch(&self.run), &self.works.value[index], arguments, &self.inputs[index], self.path(), binding.action_id);
+        self.prepared[index] = true;
+        _ = try launchTestBash(&self.run, slot, &self.works.value[index].prepared);
+    }
+
+    fn waitRetired(self: *BashSettleFixture, index: usize) !void {
+        const execution_slot = self.run.slots.at(index);
+        const service = .{ .execution = execution_slot.bash.execution, .scratch = bashScratch(&self.run), .window = &self.windows[index] };
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), service, bash_service.retired);
+        try execution_slot.bash.execution.checkRetired();
+        try std.testing.expectEqual(store_module.ActionResolutionCode.succeeded, execution_slot.bash.execution.resultCode(bashScratch(&self.run)));
+    }
+
+    fn actionId(self: *BashSettleFixture, index: usize) u64 {
+        return self.run.slots.at(index).bash.attempt.binding.action_id;
+    }
+
+    fn reclaim(self: *BashSettleFixture, index: usize) !void {
+        try std.testing.expect(reclaimBash(&self.run, self.run.slots.at(index), std.Io.Clock.Timestamp.now(std.testing.io, .awake)));
+    }
+};
+
+test "settle batch joins two lanes into one set and closes both slots" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    try store_module.testing.forEachEngine(joinsTwoLanesIntoOneSet);
+}
+
+fn joinsTwoLanesIntoOneSet(case: *const store_module.testing.Case) !void {
+    if (case.engine != .mysql) return;
+    const mapped = try pages.Mapped(BashSettleFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .works = undefined, .retention = undefined };
+    try fixture.init(case);
+    defer fixture.deinit();
+    try fixture.admit(0, 0, "lane-zero", "printf zero");
+    try fixture.admit(1, 1, "lane-one", "printf one");
+    try fixture.launch(0);
+    try fixture.launch(1);
+    try fixture.waitRetired(0);
+    try fixture.waitRetired(1);
+    bash_settle_trace = .{};
+    _ = advanceBash(&fixture.run, fixture.work.value);
+    try std.testing.expectEqual(@as(usize, 1), bash_settle_trace.sets);
+    try std.testing.expectEqual(@as(usize, 2), bash_settle_trace.widths[0]);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, bash_settle_trace.slots[0][0..2]);
+    for (0..2) |index| {
+        try std.testing.expect(std.meta.activeTag(fixture.run.slots.at(index).bash.delivery) == .closed);
+        try std.testing.expectEqual(@as(u64, 1), try bashSettledCount(&fixture.storage, fixture.actionId(index)));
+        try fixture.reclaim(index);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.occupied);
+}
+
+test "settle batch settles two completions on one lane in two sets" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    try store_module.testing.forEachEngine(settlesTwoCompletionsOnOneLane);
+}
+
+fn settlesTwoCompletionsOnOneLane(case: *const store_module.testing.Case) !void {
+    if (case.engine != .mysql) return;
+    const mapped = try pages.Mapped(BashSettleFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .works = undefined, .retention = undefined };
+    try fixture.init(case);
+    defer fixture.deinit();
+    try fixture.admit(0, 0, "same-zero", "printf zero");
+    try fixture.admit(1, 0, "same-one", "printf one");
+    try fixture.launch(0);
+    try fixture.launch(1);
+    try fixture.waitRetired(0);
+    try fixture.waitRetired(1);
+    bash_settle_trace = .{};
+    _ = advanceBash(&fixture.run, fixture.work.value);
+    try std.testing.expectEqual(@as(usize, 2), bash_settle_trace.sets);
+    try std.testing.expectEqual(@as(usize, 1), bash_settle_trace.widths[0]);
+    try std.testing.expectEqual(@as(usize, 1), bash_settle_trace.widths[1]);
+    try std.testing.expectEqual(@as(usize, 0), bash_settle_trace.slots[0][0]);
+    try std.testing.expectEqual(@as(usize, 1), bash_settle_trace.slots[1][0]);
+    for (0..2) |index| {
+        try std.testing.expect(std.meta.activeTag(fixture.run.slots.at(index).bash.delivery) == .closed);
+        try std.testing.expectEqual(@as(u64, 1), try bashSettledCount(&fixture.storage, fixture.actionId(index)));
+        try fixture.reclaim(index);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.occupied);
+}
+
+test "settle batch releases a claimed completion without an item" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    try store_module.testing.forEachEngine(releasesClaimedCompletion);
+}
+
+fn releasesClaimedCompletion(case: *const store_module.testing.Case) !void {
+    if (case.engine != .mysql) return;
+    const mapped = try pages.Mapped(BashSettleFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .works = undefined, .retention = undefined };
+    try fixture.init(case);
+    defer fixture.deinit();
+    try fixture.admit(0, 0, "claim-zero", "printf '%024000d' 0; printf '%024000d' 0 >&2");
+    try fixture.admit(1, 1, "claim-one", "printf one");
+    try fixture.launch(0);
+    try fixture.launch(1);
+    try fixture.waitRetired(0);
+    try fixture.waitRetired(1);
+    const stdout_name = fixture.run.slots.at(0).bash.execution.stdout_capture.name;
+    const stderr_name = fixture.run.slots.at(0).bash.execution.stderr_capture.name;
+    const claimed_action = fixture.actionId(0);
+    try std.testing.expectEqual(action_attempt.Delivered.delivered, fixture.run.slots.at(0).bash.attempt.settle(.{ .text = .{ .code = .succeeded, .text = "prior result" } }));
+    bash_settle_trace = .{};
+    _ = advanceBash(&fixture.run, fixture.work.value);
+    try std.testing.expectEqual(@as(usize, 1), bash_settle_trace.sets);
+    try std.testing.expectEqual(@as(usize, 1), bash_settle_trace.widths[0]);
+    try std.testing.expectEqual(@as(usize, 1), bash_settle_trace.slots[0][0]);
+    try std.testing.expectEqual(@as(usize, 0), fixture.retention.occupied());
+    try std.testing.expect(std.meta.activeTag(fixture.run.slots.at(0).*) == .free);
+    try std.testing.expectEqual(@as(u64, 1), try bashSettledCount(&fixture.storage, claimed_action));
+    try std.testing.expect(std.meta.activeTag(fixture.run.slots.at(1).bash.delivery) == .closed);
+    try std.testing.expectEqual(@as(u64, 1), try bashSettledCount(&fixture.storage, fixture.actionId(1)));
+    try fixture.reclaim(1);
+    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.occupied);
+    for ([_]protocol.Bounded(96){ stdout_name, stderr_name }) |name| {
+        try std.testing.expectError(error.FileNotFound, fixture.tmp.dir.openFile(std.testing.io, name.slice(), .{}));
     }
 }
 
