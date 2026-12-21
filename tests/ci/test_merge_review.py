@@ -151,6 +151,15 @@ class CoverageTest(unittest.TestCase):
                 self.assertIn("review", self.reason())
                 setattr(self, field, old)
 
+    def test_the_latest_base_change_query_covers_manual_and_automatic_retargets_and_forced_updates(self):
+        query = " ".join(merge_review.CONTEXT.split())
+        for event, kind in (("BASE_REF_CHANGED_EVENT", "BaseRefChangedEvent"),
+                            ("AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT", "AutomaticBaseChangeSucceededEvent"),
+                            ("BASE_REF_FORCE_PUSHED_EVENT", "BaseRefForcePushedEvent")):
+            with self.subTest(event=event):
+                self.assertRegex(query, rf"timelineItems\(last:1, itemTypes:\[[^]]*\b{event}\b")
+                self.assertIn(f"... on {kind} {{ createdAt }}", query)
+
     def test_a_retarget_requires_a_new_request_even_if_the_old_review_finishes_late(self):
         self.pr["timelineItems"]["nodes"] = [{"createdAt": BEFORE}]
         for sha in (REVIEWED, HEAD):
