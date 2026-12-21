@@ -368,8 +368,7 @@ def interactive_cases(state, binding=False, null_code=False):
                     assert set(message_records) - set(before_messages) == {f"{accepted_key}.json"}
                     assert message_records[f"{accepted_key}.json"] == accepted_request
                     assert len(proxy.exchanges) == 1 and proxy.mutations == [("/v1/message", accepted_request)]
-                    proxy.rewrite = None
-                    proxy.route = route
+                    proxy.retarget(route)
                     relabeled = invoke(home, "session", "configure", "--store", store, "--session", session, "--label", "fatal read")
                     assert relabeled.returncode == 0, relabeled
                 if binding and line is not None:
@@ -408,7 +407,7 @@ def interactive_cases(state, binding=False, null_code=False):
                         human.return_to_live(master, lambda screen: "Last submission error" not in screen)
                         human.settled_frame(master, b"\r")
                         assert len(proxy.exchanges) == 1, "empty input retried unconfirmed intent"
-                        proxy.rewrite = lambda response: response
+                        proxy.retarget(proxy.rule().route, lambda response: response)
                         if route == "/v1/control/permission-decision":
                             os.write(master, b"\x12")
                             output += human.read_terminal(master, "Decision confirmed.")
@@ -948,7 +947,7 @@ def proxy_disarm_cases(state):
             accept_release.set()
             assert answer(queued).endswith(b"\r\n\r\nok"), "a request queued across disarm was lost"
             assert len(gate_calls) == 1 and len(selected.exchanges) == 1, (gate_calls, selected.exchanges)
-            assert proxy.exchanges == [] and proxy.route is None, "disarm left a rule selecting requests"
+            assert proxy.exchanges == [] and proxy.rule().route is None, "disarm left a rule selecting requests"
             echo(line, b"second")
     finally:
         release.set()

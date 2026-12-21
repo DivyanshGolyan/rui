@@ -1,3 +1,4 @@
+import collections
 import json
 import os
 import pathlib
@@ -32,6 +33,9 @@ def announced(result):
     return match[1]
 
 
+Rule = collections.namedtuple("Rule", "route rewrite before_forward match_record exchanges mutations")
+
+
 class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
     def __init__(self, host, route=None, rewrite=None, *, before_forward=None, match_record=None):
         self.path = pathlib.Path(host.rui_ready_fields["socket"])
@@ -60,19 +64,29 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
         self.thread.start()
 
     def arm(self, route, rewrite=None, *, before_forward=None, match_record=None):
+        rule = Rule(route, rewrite, before_forward, match_record, [], [])
         with self.rule_lock:
-            self.route, self.rewrite = route, rewrite
-            self.before_forward, self.match_record = before_forward, match_record
-            self.exchanges, self.mutations = [], []
-            return types.SimpleNamespace(exchanges=self.exchanges, mutations=self.mutations)
+            self._rule = rule
+        return types.SimpleNamespace(exchanges=rule.exchanges, mutations=rule.mutations)
+
+    def retarget(self, route, rewrite=None):
+        with self.rule_lock:
+            self._rule = self._rule._replace(route=route, rewrite=rewrite)
 
     def disarm(self):
         self.arm(None)
 
     def rule(self):
         with self.rule_lock:
-            return types.SimpleNamespace(route=self.route, rewrite=self.rewrite, before_forward=self.before_forward,
-                match_record=self.match_record, exchanges=self.exchanges, mutations=self.mutations)
+            return self._rule
+
+    @property
+    def exchanges(self):
+        return self.rule().exchanges
+
+    @property
+    def mutations(self):
+        return self.rule().mutations
 
     def close(self, *, after_restore=None):
         restored = self.path.with_suffix(".canonical-restore")
