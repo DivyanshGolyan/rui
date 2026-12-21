@@ -4859,9 +4859,18 @@ fn showStaged(self: *Self) !void {
         try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
         const entry = stagedEntry(row, document, &targets);
-        if (!self.insertFeed(entry, at_step.prepend)) {
-            complete = false;
-            break;
+        switch (try window.extendGroup(entry, at_step.prepend, &self.screen.anchor)) {
+            .joined => {},
+            .expand => {
+                complete = false;
+                self.reading.fills = .{};
+                break;
+            },
+            .separate => if (!self.insertFeed(entry, at_step.prepend)) {
+                complete = false;
+                if (inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
+                break;
+            },
         }
         self.showImageFailure(row);
         if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, entry.key);
@@ -4879,7 +4888,6 @@ fn showStaged(self: *Self) !void {
         if (row.queue_terminal) self.queue.update(.{ .terminal = row.key.position });
         inserted += 1;
     }
-    if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
     const settled: feed_window.Window.Settled = .{
         .complete = complete,
         .low = result.low,
@@ -5046,7 +5054,6 @@ fn makeFeedRoom(self: *Self, need: feed_window.Window.Room) bool {
 
 fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     const window = &self.screen.feed;
-    if (window.extendGroup(entry, backward, &self.screen.anchor) catch false) return true;
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}

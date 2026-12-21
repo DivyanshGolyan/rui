@@ -775,18 +775,29 @@ pub const Window = struct {
         };
     }
 
-    pub fn extendGroup(self: *Window, entry: Entry, backward: bool, anchor: *Feed) Error!bool {
-        const incoming = entry.steps.closed(entry.key, entry.at) orelse return false;
-        if (self.count == 0 or entry.pieces != 1) return false;
+    pub const Extension = enum { separate, joined, expand };
+
+    pub fn extendGroup(self: *Window, entry: Entry, backward: bool, anchor: *Feed) Error!Extension {
+        const incoming = entry.steps.closed(entry.key, entry.at) orelse return .separate;
+        if (self.count == 0 or entry.pieces != 1) return .separate;
         const i = if (backward) 0 else self.count - 1;
         const edge = self.entries[i];
-        if (edge.pieces != 1) return false;
-        const old = self.stepsAt(edge.key).closed(edge.key, edge.at) orelse return false;
-        const first, const last = if (backward) .{ incoming, old } else .{ old, incoming };
-        const combined = Entry.summary(Steps.join(first, last));
-        try self.splice(i, 1, &.{combined});
-        if (anchor.anchor == .at and anchor.anchor.at.key.order(edge.key) == .eq) anchor.apply(.{ .pin = .{ .key = combined.key } });
-        return true;
+        const existing = self.stepsAt(edge.key);
+        const old = if (existing == .member) existing.member else existing.closed(edge.key, edge.at) orelse return .separate;
+        const combined = if (backward) Steps.join(incoming, old) else Steps.join(old, incoming);
+        if (existing == .member) {
+            var members = self.projected.valueIterator();
+            while (members.next()) |steps| {
+                if (steps.* == .member and std.meta.eql(steps.member.first, old.first)) steps.member = combined;
+            }
+            self.revision +%= 1;
+            return .expand;
+        }
+        if (edge.pieces != 1) return .separate;
+        const summary = Entry.summary(combined);
+        try self.splice(i, 1, &.{summary});
+        if (anchor.anchor == .at and anchor.anchor.at.key.order(edge.key) == .eq) anchor.apply(.{ .pin = .{ .key = summary.key } });
+        return .joined;
     }
 
     pub fn showMembers(self: *Window, range: StepRange, entries: []const Entry) ?usize {
@@ -824,6 +835,7 @@ pub const Window = struct {
         const steps = self.stepsAt(edge.key);
         if (steps != .member) return null;
         const range = steps.member;
+        if (if (backward) self.lowContinued() else self.highContinues()) return range;
         if (edge.key.item().order(.from(if (backward) range.first else range.last)) == .eq) return null;
         return range;
     }
@@ -4421,11 +4433,57 @@ test "feed_window a 10,000-step range occupies one row, pages in either directio
     try testing.expectEqual(1, window.count);
     try testing.expectEqual(1, window.document.length);
     const newer: Entry = .{ .key = .{ .position = 10004 }, .text = .{ .bytes = "latest step\n" }, .at = 400, .joins_group = true, .steps = .single };
-    try testing.expect(try window.extendGroup(newer, false, &anchor));
+    try testing.expectEqual(.joined, try window.extendGroup(newer, false, &anchor));
     try testing.expectEqual(10001, window.roleOf(0).first.group.count);
     try testing.expectEqual(null, window.showMembers(range, &members));
     try testing.expectEqual(head, window.entries[0].key);
     try testing.expectEqual(1, window.projected.count());
     window.trim(1, 0);
     try testing.expectEqual(0, window.projected.count());
+}
+
+test "feed_window both boundary items keep their group across piece eviction" {
+    const range: StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 1026, .ordinal = 0 }, .first_at = 1, .last_at = 1025, .count = 1025 };
+    for ([_]u64{ 2, 500, 1026 }) |position| {
+        var window: Window = .{};
+        defer window.deinit();
+        const start: Entry = .{ .key = .{ .position = position }, .text = .{ .bytes = "first part\n" }, .pieces = 2, .joins_group = true, .steps = .{ .member = range } };
+        try window.append(&.{start});
+        try testing.expectEqual(range, window.moreMembers(false).?);
+        const part: Entry = .{ .key = .{ .position = position, .piece = 1 }, .text = .{ .bytes = "last part\n" }, .pieces = 2, .joins_group = true, .steps = .{ .member = window.moreMembers(false).? } };
+        try window.append(&.{part});
+        window.trim(1, 0);
+        try testing.expectEqual(range, window.moreMembers(true).?);
+        try testing.expectEqual(position == range.last.position, window.moreMembers(false) == null);
+        try window.prepend(&.{start});
+        try testing.expectEqual(position == range.first.position, window.moreMembers(true) == null);
+        if (position == range.first.position) try testing.expectEqual(range.count, window.roleOf(0).first.group.count);
+    }
+}
+
+test "feed_window a live batch extends an open group without skipping newly published details" {
+    var window: Window = .{};
+    defer window.deinit();
+    var anchor: Feed = .{};
+    const range: StepRange = .{ .first = .{ .position = 3, .ordinal = 1 }, .last = .{ .position = 3, .ordinal = 2 }, .first_at = 5, .last_at = 6, .count = 2 };
+    try window.append(&.{
+        .{ .key = .from(range.first), .text = .{ .bytes = "one\n" }, .joins_group = true, .steps = .{ .member = range } },
+        .{ .key = .from(range.last), .text = .{ .bytes = "two\n" }, .joins_group = true, .steps = .{ .member = range } },
+    });
+    anchor.apply(.{ .pin = .{ .key = .from(range.last) } });
+    window.high = .from(range.last);
+    window.at_end = true;
+    const more: StepRange = .{ .first = .{ .position = 6, .ordinal = 1 }, .last = .{ .position = 6, .ordinal = 1024 }, .first_at = 8, .last_at = 8, .count = 1024 };
+    try testing.expectEqual(.expand, try window.extendGroup(.summary(more), false, &anchor));
+    window.settle(.forward, false, .{ .complete = false, .low = null, .high = .from(more.last), .at_start = false, .at_end = true });
+    try testing.expectEqual(Key.from(range.last), anchor.anchor.at.key);
+    try testing.expectEqual(Key.from(range.last), window.high.?);
+    try testing.expect(!window.at_end);
+    try testing.expectEqual(1026, window.roleOf(0).first.group.count);
+    const joined = window.moreMembers(false).?;
+    try testing.expectEqual(more.last, joined.last);
+    try window.collapse(joined, &anchor);
+    try testing.expectEqual(1, window.count);
+    try testing.expectEqual(Key.from(more.last), window.high.?);
+    try testing.expectEqual(1026, window.roleOf(0).first.group.count);
 }
