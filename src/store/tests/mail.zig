@@ -231,7 +231,7 @@ fn faultAt(case: *testing.Case, index: usize, fault: ParkFault) !void {
     var storage: Store = undefined;
     try testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var stalls = [_]Stall{.{}} ** 3;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
     defer openAll(&stalls);
     const live = try installed(&storage);
     const deferral = storage.queue().deferOnThisThread();
@@ -1540,7 +1540,7 @@ test "Session mail parks each stage on its proof and resumes when the proof land
     var storage: Store = undefined;
     try testing.testingStore(&case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var stalls = [_]Stall{.{}} ** 3;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
     defer openAll(&stalls);
     const live = try installed(&storage);
     const deferral = storage.queue().deferOnThisThread();
@@ -1558,7 +1558,7 @@ test "Session mail parks on each stage for every taken key" {
     var storage: Store = undefined;
     try testing.testingStore(&case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var stalls = [_]Stall{.{}} ** 3;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
     defer openAll(&stalls);
     const live = try installed(&storage);
     const second = try installedNamed(&storage, "target-two");
