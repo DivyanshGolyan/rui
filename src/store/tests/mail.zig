@@ -1700,7 +1700,7 @@ test "Session mail owner exit finishes a parked round before the seat is release
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
     _ = try expectParked(&storage, .discover);
-    storage.finishParkedMail();
+    try storage.finishParkedMail();
     ownership.end();
     try std.testing.expect(storage.mailState().parked == null);
     try expectDelivered(&storage, 1);

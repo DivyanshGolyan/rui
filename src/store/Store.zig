@@ -248,8 +248,8 @@ pub const Store = struct {
         return self.mail.poll(self, binder, null, faults);
     }
 
-    pub fn finishParkedMail(self: *Store) void {
-        self.mail.finish_parked(self) catch {};
+    pub fn finishParkedMail(self: *Store) !void {
+        return self.mail.finish_parked(self);
     }
 
     pub fn mailOwnership(self: *Store) mail_seat.Ownership {
