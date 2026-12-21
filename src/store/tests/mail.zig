@@ -251,7 +251,7 @@ fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFaul
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
             try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
-            try std.testing.expectEqual(index > 0, storage.mailState().pairs.pending().queued);
+            try std.testing.expectEqual(stage != .discover, storage.mailState().pairs.pending().queued);
         },
         .redone => {
             engineOf(storage.testingLane()).mysql.state.testing_drop = .before_commit;
@@ -262,7 +262,7 @@ fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFaul
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
             try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
-            try std.testing.expectEqual(index > 0, storage.mailState().pairs.pending().queued);
+            try std.testing.expectEqual(stage != .discover, storage.mailState().pairs.pending().queued);
             try expectPending(&storage);
             try expectUndelivered(&storage, 1);
             openAll(&stalls);
