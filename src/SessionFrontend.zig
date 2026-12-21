@@ -11038,7 +11038,7 @@ test "SessionFrontend feed keeps following when full rows leave no room inside t
     try fixture.page(.opening, &.{ .{ .key = 10, .text = dense[0..30_000] }, .{ .key = 11, .text = "between\n" }, .{ .key = 12, .text = dense[30_000..60_000] } }, true, true);
     try std.testing.expectEqual(@as(usize, 3), window.count);
     _ = try held.shown();
-    held.screen.height = 1000;
+    held.screen.height = 500;
     try fixture.page(.scan, &.{.{ .key = 13, .text = dense[60_000..] }}, false, true);
     try std.testing.expect(held.screen.anchor.following() and window.at_end and !window.at_start);
     try std.testing.expectEqual(@as(u64, 11), window.entries[0].key.position);

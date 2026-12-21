@@ -123,7 +123,7 @@ The interface preserves the shell's previous screen; conversation output enters 
 This is accepted for one library-owned renderer.
 There is no history mode, frozen transcript or seam listing.
 Sending invalidates a page requested before it.
-The feed prefetches about one screen above and below the viewport.
+The three-screen fill margin is a loading target, not a promise at arbitrary terminal sizes.
 When the window fills, an explicit scroll can evict rows at the opposite edge even if the viewport still has room.
 Inspection and Action pages remain separate bounded documents.
 There is no Message page: every message and tool output opens in place in the feed, and a search hit lands on its row there (or the row before an item the feed shows no row for).
