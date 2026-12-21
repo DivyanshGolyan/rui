@@ -351,6 +351,8 @@ fn copyTemplate(tmp: *std.testing.TmpDir, io: std.Io, database: []const u8, sele
 
 pub const Engine = enum { sqlite, mysql };
 
+pub const SyncStall = @import("syncer.zig").Syncer.Stall;
+
 pub const Case = struct {
     engine: Engine,
     rerun: bool = false,
@@ -2196,4 +2198,8 @@ pub fn settleModelFailureWithTimings(storage: *Store, binding: AttemptBinding, f
     storage.modelTimingSource().* = timingSource(&values);
     defer storage.modelTimingSource().* = original;
     return storage.settleModelAttemptFailure(binding, failure, disposition, faults);
+}
+
+pub fn fenceForTesting(storage: *Store, err: anyerror) void {
+    store_core.fence(storage, err) catch {};
 }

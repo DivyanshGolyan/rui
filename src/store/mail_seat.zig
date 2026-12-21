@@ -25,8 +25,10 @@ pub const Announce = struct {
 
 pub const Seat = struct {
     driver: std.atomic.Value(std.Thread.Id) = .init(0),
+    owner: std.atomic.Value(std.Thread.Id) = .init(0),
     requests: Requests = .{},
     pause: if (builtin.is_test) ?*Pause else void = if (builtin.is_test) null else {},
+    driver_waits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 };
 
 pub const Ownership = struct {
@@ -34,6 +36,7 @@ pub const Ownership = struct {
     io: std.Io,
 
     pub fn end(self: Ownership) void {
+        self.seat.owner.store(0, .release);
         self.seat.driver.store(0, .release);
         driveSeat(self.seat, self.io, std.Thread.getCurrentId());
     }
@@ -43,7 +46,23 @@ pub fn acquire(seat: *Seat, io: std.Io) Ownership {
     const me = std.Thread.getCurrentId();
     std.debug.assert(seat.driver.load(.monotonic) != me);
     acquireSpin(seat, me);
+    seat.owner.store(me, .release);
     return .{ .seat = seat, .io = io };
+}
+
+pub fn ownedHere(seat: *const Seat) bool {
+    return seat.owner.load(.acquire) == std.Thread.getCurrentId();
+}
+
+pub fn noteWait(seat: *Seat) void {
+    if (comptime builtin.is_test) {
+        if (ownedHere(seat)) seat.driver_waits += 1;
+    }
+}
+
+pub fn waitsForTesting(seat: *const Seat) usize {
+    comptime std.debug.assert(builtin.is_test);
+    return seat.driver_waits;
 }
 
 pub fn serve(

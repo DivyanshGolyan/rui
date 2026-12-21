@@ -151,6 +151,7 @@ pub const MailState = struct {
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
+    parked: ?*anyopaque = null,
 };
 
 pub const Store = struct {
@@ -161,6 +162,7 @@ pub const Store = struct {
         submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
+        finish_parked: *const fn (*Store) anyerror!void,
     },
 
     io: std.Io,
@@ -244,6 +246,10 @@ pub const Store = struct {
 
     pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
         return self.mail.poll(self, binder, null, faults);
+    }
+
+    pub fn finishParkedMail(self: *Store) !void {
+        return self.mail.finish_parked(self);
     }
 
     pub fn mailOwnership(self: *Store) mail_seat.Ownership {
@@ -1039,6 +1045,11 @@ pub const Store = struct {
     pub fn syncerForTesting(self: *Store) *Syncer {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
         return &self.bind().syncer;
+    }
+
+    pub fn holdSyncForTesting(self: *Store, stall: *Syncer.Stall) void {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        for (self.lanes()) |*lane| lane.syncer.holdForTesting(stall);
     }
 
     fn ticketLane(self: *Store, ticket: Ticket) *Lane {
