@@ -73,11 +73,19 @@ pub const Steps = union(enum) {
     collapsed: StepRange,
     member: StepRange,
 
+    pub fn join(older: StepRange, newer: StepRange) StepRange {
+        return .{ .first = older.first, .last = newer.last, .first_at = older.first_at, .last_at = newer.last_at, .count = older.count + newer.count };
+    }
+
+    pub fn one(key: Key, at: u64) StepRange {
+        return .{ .first = key.address(), .last = key.address(), .first_at = at, .last_at = at, .count = 1 };
+    }
+
     fn closed(self: Steps, key: Key, at: u64) ?StepRange {
         return switch (self) {
             .ordinary, .member => null,
             .collapsed => |range| range,
-            .single => .{ .first = key.address(), .last = key.address(), .first_at = at, .last_at = at, .count = 1 },
+            .single => one(key, at),
         };
     }
 };
@@ -775,7 +783,7 @@ pub const Window = struct {
         if (edge.pieces != 1) return false;
         const old = self.stepsAt(edge.key).closed(edge.key, edge.at) orelse return false;
         const first, const last = if (backward) .{ incoming, old } else .{ old, incoming };
-        const combined = Entry.summary(.{ .first = first.first, .last = last.last, .first_at = first.first_at, .last_at = last.last_at, .count = first.count + last.count });
+        const combined = Entry.summary(Steps.join(first, last));
         try self.splice(i, 1, &.{combined});
         if (anchor.anchor == .at and anchor.anchor.at.key.order(edge.key) == .eq) anchor.apply(.{ .pin = .{ .key = combined.key } });
         return true;

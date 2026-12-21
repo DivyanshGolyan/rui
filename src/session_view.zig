@@ -1959,6 +1959,11 @@ test "a tool row marks itself bare without content, and with content folds where
     for (cases) |case| try std.testing.expectEqual(case.expected, case.fold.toolRow(case.has_content));
 }
 
+pub fn isStep(value: *const protocol.ActivityItem.Value) bool {
+    const step = FeedActivity.from(value) orelse return false;
+    return step.joinsGroup();
+}
+
 const FeedActivity = union(enum) {
     result: *const protocol.ActivityItem.ToolResult,
     hosted: *const protocol.ToolPresentation,
