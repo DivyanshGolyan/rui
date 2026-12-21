@@ -147,7 +147,7 @@ const CatalogBindings = struct {
     }
 
     fn add(self: CatalogBindings, w: *std.Io.Writer, comma: *bool, name: []const u8) std.Io.Writer.Error!void {
-        const provider = self.served.catalogProvider(name) orelse return;
+        const provider = self.served.binding(name).provider orelse return;
         var row: rsql.CatalogBinding.Buffer = .{};
         row.add(.{ .route_name = .{ .bytes = name }, .catalog_key = .{ .bytes = provider } });
         const json = row.args().rows;

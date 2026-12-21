@@ -155,7 +155,7 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
             result.table.set(provider_route.nameOf(named), .{
                 .endpoint = target,
                 .credential = credential,
-                .legacy_gateway = named == .openai and provider_route.Binding.legacyGateway(target),
+                .legacy_gateway = named == .openai and @import("model_binding.zig").Binding.legacyGateway(target),
                 .label = named.facts().shown,
                 .codec = named.facts().codec,
                 .web_search = named.runsTool("web_search"),
@@ -814,11 +814,11 @@ test "only an official legacy API endpoint provides catalog and price defaults" 
         try legacy.endpoint.?.text.set(target);
         const sources = fromSettings(settings, &no_connected);
         const routes = sources.served();
-        try std.testing.expectEqual(index < 2, routes.catalogProvider("openai") != null);
-        try std.testing.expectEqual(index < 2, routes.imageCostRule("openai", "gpt-4.1") != null);
+        try std.testing.expectEqual(index < 2, routes.binding("openai").provider != null);
+        try std.testing.expectEqual(index < 2, routes.binding("openai").imageCostRule("gpt-4.1") != null);
         try std.testing.expectEqualStrings(target, sources.get(provider_route.nameOf(.openai)).?.endpoint);
         try std.testing.expect(sources.liveList(provider_route.nameOf(.openai)) != null);
-        try std.testing.expectEqualStrings("openai", routes.catalogProvider("codex").?);
+        try std.testing.expectEqualStrings("openai", routes.binding("codex").provider.?);
     }
 }
 
@@ -1045,11 +1045,11 @@ test "a connection keeps its own facts under a built-in name, and a built-in ent
     try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/1", .web_search = true }, "https://beta.example/v1/responses", .{ .key = "sk-beta-key" }, false);
     const served = fromSettings(&settings, &connected).served();
     try std.testing.expectEqual(provider_name.Codec.@"openai-responses/3", served.protocols("openai").configured.?);
-    try std.testing.expect(!served.runsTool("openai", "web_search"));
+    try std.testing.expect(!served.binding("openai").runsTool("web_search"));
     try std.testing.expectEqual(provider_name.Codec.@"openai-responses/1", served.protocols("beta").configured.?);
-    try std.testing.expect(served.runsTool("beta", "web_search"));
+    try std.testing.expect(served.binding("beta").runsTool("web_search"));
     try std.testing.expectEqual(Provider.codex.facts().codec, served.protocols("codex").configured.?);
-    try std.testing.expectEqual(Provider.codex.runsTool("web_search"), served.runsTool("codex", "web_search"));
+    try std.testing.expectEqual(Provider.codex.runsTool("web_search"), served.binding("codex").runsTool("web_search"));
 }
 
 test "the served set holds the longest connections list beside every built-in, and an openai connection replaces its built-in" {

@@ -68,6 +68,7 @@ A plan's GET borrows a lease from the Host's one sign-in worker only when no mod
 A model-list reply never waits for the network, and the Host retains no fact snapshot between requests.
 A connection's `catalog_provider` identifies the models.dev source of its facts, or is null when there is no mapping. The same model ID may have a different `known`, `context_window`, `efforts` and refusal list on each connection.
 A successful live list, including an empty list, controls membership. A catalog lookup for a live list selects the listed keys only. Fallback reads select the matching provider ranges. One reply uses one saved generation.
+`mode: "resolve"` with `connection` and `model` reads just that pair, without starting discovery, refreshing the catalog or changing picker membership. The `model_list` response uses the connection’s current `source` and reports the requested model’s facts even when that ID is absent from discovery. A filtered ID has no row. An unknown allowed ID gets its normal unlisted efforts.
 
 `catalog_status` on `model_list` and `model_refresh` describes the Host's shared check, not a connection ticket.
 It is `idle` before the first check, `pending` while queued or running, `validated` after saving a complete response or revalidating that generation, and `failed` after an unsuccessful check.

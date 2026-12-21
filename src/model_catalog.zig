@@ -48,27 +48,6 @@ pub fn imageCapability(provider: ?[]const u8, model: []const u8) ImageCapability
     return capability.image;
 }
 
-// OpenAI images and vision guide, checked 2026-11-18: these rules apply to auto detail
-// on the API route only. https://developers.openai.com/api/docs/guides/images-vision.md
-pub const ImageCostRule = enum { astra_auto, gpt41_auto };
-pub fn imageCostRule(provider: []const u8, model: []const u8) ?ImageCostRule {
-    if (!std.mem.eql(u8, provider, "openai")) return null;
-    if (std.mem.eql(u8, model, "gpt-6-astra")) return .astra_auto;
-    if (std.mem.eql(u8, model, "gpt-4.1")) return .gpt41_auto;
-    return null;
-}
-
-test "image cost facts are exact and provider qualified" {
-    try std.testing.expectEqual(ImageCostRule.astra_auto, imageCostRule("openai", "gpt-6-astra").?);
-    try std.testing.expectEqual(ImageCostRule.gpt41_auto, imageCostRule("openai", "gpt-4.1").?);
-    for ([_][]const u8{ "codex", "chatgpt" }) |provider| {
-        try std.testing.expect(imageCostRule(provider, "gpt-6-astra") == null);
-        try std.testing.expect(imageCostRule(provider, "gpt-4.1") == null);
-    }
-    try std.testing.expect(imageCostRule("openai", "gpt-4.1-mini") == null);
-    try std.testing.expect(imageCostRule("openai", "GPT-6-ASTRA") == null);
-}
-
 test "image capability uses the exact provider and model or stays unknown" {
     try std.testing.expectEqual(ImageCapability.supported, imageCapability("openai", "gpt-4.1"));
     try std.testing.expectEqual(ImageCapability.supported, imageCapability("llmgateway", "auto"));
@@ -85,25 +64,25 @@ pub const max_provider_bytes = 256;
 
 pub const ReasoningEffort = enum { none, low, medium, high, xhigh, max, persistent };
 
-pub fn validModelSyntax(model: []const u8) bool {
-    return validIdentifier(model, max_model_bytes);
-}
-
-pub fn validProvider(provider: []const u8) bool {
-    return validIdentifier(provider, max_provider_bytes);
-}
-
-fn validIdentifier(value: []const u8, limit: usize) bool {
-    if (value.len == 0 or value.len > limit) return false;
-    for (value) |byte| if (byte < 0x21 or byte > 0x7e) return false;
-    return true;
-}
-
 pub const Efforts = std.enums.EnumSet(ReasoningEffort);
 
 pub const Key = struct {
     provider: []const u8,
     id: []const u8,
+
+    pub fn validModelSyntax(model: []const u8) bool {
+        return validIdentifier(model, max_model_bytes);
+    }
+
+    pub fn validProvider(provider: []const u8) bool {
+        return validIdentifier(provider, max_provider_bytes);
+    }
+
+    fn validIdentifier(value: []const u8, limit: usize) bool {
+        if (value.len == 0 or value.len > limit) return false;
+        for (value) |byte| if (byte < 0x21 or byte > 0x7e) return false;
+        return true;
+    }
 
     pub fn lessThan(_: void, a: Key, b: Key) bool {
         return switch (std.mem.order(u8, a.provider, b.provider)) {
@@ -221,8 +200,8 @@ fn indexOf(entries: []const Entry, id: []const u8) ?usize {
 
 test "model catalog provider names are bounded printable non-space ASCII" {
     const long: [max_provider_bytes + 1]u8 = @splat('x');
-    for ([_][]const u8{ "wafer.ai", "a/b", "!~", long[0..max_provider_bytes] }) |name| try std.testing.expect(validProvider(name));
-    for ([_][]const u8{ "", "two words", "\t", "\x7f", "é", &long }) |name| try std.testing.expect(!validProvider(name));
+    for ([_][]const u8{ "wafer.ai", "a/b", "!~", long[0..max_provider_bytes] }) |name| try std.testing.expect(Key.validProvider(name));
+    for ([_][]const u8{ "", "two words", "\t", "\x7f", "é", &long }) |name| try std.testing.expect(!Key.validProvider(name));
 }
 
 test "model catalog lookup scopes repeated IDs to an exact case-sensitive provider range" {
@@ -248,8 +227,8 @@ test "model catalog lookup scopes repeated IDs to an exact case-sensitive provid
 test "model catalog shipped facts are sorted unique and valid" {
     const released: []const Entry = &Projection(snapshot).entries;
     inline for (.{ shipped, released }) |entries| for (entries, 0..) |entry, i| {
-        try std.testing.expect(validProvider(entry.provider));
-        try std.testing.expect(validModelSyntax(entry.id));
+        try std.testing.expect(Key.validProvider(entry.provider));
+        try std.testing.expect(Key.validModelSyntax(entry.id));
         if (i != 0) try std.testing.expect(Key.lessThan({}, entries[i - 1].key(), entry.key()));
     };
     const openai = forProvider(released, "openai");
