@@ -29,6 +29,12 @@ outputs:
   tools-identity:
     description: Hash of native build tools and platform ABI inputs
     value: ${{ steps.tools.outputs.identity }}
+  compiler-key:
+    description: Cache key of the pinned compiler for this platform
+    value: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+  compiler-hit:
+    description: Whether the pinned compiler came from the cache
+    value: ${{ steps.compiler-cache.outputs.cache-hit }}
   build-hit:
     description: Whether the build cache restored an exact key
     value: ${{ steps.build-cache.outputs.cache-hit }}

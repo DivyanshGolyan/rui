@@ -73,15 +73,58 @@ test('prune every PR snapshot and old main snapshots without crossing platform o
 
 test('a completed main run rewarms a platform whose baseline GitHub evicted', async () => {
   const main = 'refs/heads/main';
-  const both = [cache(1, main, 'Linux-X64', 'baseline'), cache(2, main, 'macOS-ARM64', 'baseline')];
+  const arm = {...cache(4, main), key: 'rui-compiler-Linux-ARM64-0.17.1'};
+  const both = [cache(1, main, 'Linux-X64', 'baseline'), cache(2, main, 'macOS-ARM64', 'baseline'), arm];
   assert.deepEqual((await run(both, {event: 'workflow_run'})).dispatched, []);
-  const evicted = await run([both[1], cache(3, main, 'Linux-X64', 'compiled')], {event: 'workflow_run'});
+  const evicted = await run([both[1], arm, cache(3, main, 'Linux-X64', 'compiled')], {event: 'workflow_run'});
   assert.ifError(evicted.error);
   assert.deepEqual(evicted.dispatched, [{baseline_only: 'true'}]);
   assert.deepEqual((await run([both[1]], {event: 'workflow_run', warming: 'in_progress'})).dispatched, [],
     'a warmup already running is not queued again');
   assert.deepEqual((await run([both[1]], {event: 'workflow_dispatch'})).dispatched, [],
     'the warmup run itself never redispatches, so a failed save cannot loop');
+});
+
+test('an evicted Linux ARM64 compiler requests one full warmup, since only maintenance writes it', async () => {
+  const main = 'refs/heads/main';
+  const baselines = [cache(1, main, 'Linux-X64', 'baseline'), cache(2, main, 'macOS-ARM64', 'baseline')];
+  const armOnly = await run(baselines, {event: 'workflow_run'});
+  assert.ifError(armOnly.error);
+  assert.deepEqual(armOnly.dispatched, [{baseline_only: 'false'}]);
+  const both = await run([baselines[1]], {event: 'workflow_run'});
+  assert.deepEqual(both.dispatched, [{baseline_only: 'false'}], 'one dispatch covers every missing group');
+  assert.deepEqual((await run(baselines, {event: 'workflow_run', warming: 'queued'})).dispatched, []);
+});
+
+test('every platform the setup installs a compiler for has a retained cache and a writer', async () => {
+  const root = `${__dirname}/../..`;
+  const setup = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
+  const install = setup.split('    - name: Install pinned compiler\n')[1].split('    - ')[0];
+  const names = {'Linux/x86_64': 'Linux-X64', 'Linux/aarch64': 'Linux-ARM64', 'Darwin/arm64': 'macOS-ARM64'};
+  const platforms = [...install.matchAll(/^ +([A-Za-z]+\/[a-z0-9_]+)\)$/gm)].map(([, pair]) => {
+    assert.ok(Object.hasOwn(names, pair), `${pair} needs a cache platform name here`);
+    return names[pair];
+  });
+  assert.deepEqual(platforms.sort(), Object.values(names).sort());
+  const main = 'refs/heads/main';
+  const compilers = platforms.map((platform, id) => ({...cache(id + 1, main), key: `rui-compiler-${platform}-0.17.1`}));
+  const kept = await run(compilers);
+  assert.ifError(kept.error);
+  assert.deepEqual(kept.ids, compilers.map(c => c.id), 'maintenance must not delete a current compiler');
+  for (const platform of platforms) assert.ok(kept.logs[0].includes(`"compiler/${platform}"`), platform);
+
+  // Linux ARM64 has no main job that publishes caches; release packages are read-only.
+  const workflow = readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8');
+  const arm = workflowJobs(workflow).stock_maker_arm;
+  assert.match(arm, /runs-on: ubuntu-24\.04-arm$/m);
+  const save = arm.split('      - name: Keep the pinned compiler for cold Linux ARM64 release packages\n')[1];
+  assert.ok(save, 'stock_maker_arm must save the compiler it installed');
+  assert.match(save, /uses: actions\/cache\/save@/);
+  assert.match(save, /path: \$\{\{ runner\.temp \}\}\/rui-zig$/m);
+  assert.match(save, /key: \$\{\{ steps\.setup\.outputs\.compiler-key \}\}$/m);
+  const caches = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
+  assert.match(caches, /path: \$\{\{ runner\.temp \}\}\/rui-zig\n +key: rui-compiler-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-0\.17\.1$/m,
+    'the save path and key must match the restore exactly');
 });
 
 test('maintenance attributes deleted snapshots and reports retained group bytes', async () => {

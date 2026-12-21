@@ -35,6 +35,12 @@ inputs:
     description: Allow explicit failure-safe cache saves; read-only cache workflows pass 'false' to restore only
     default: ${{ github.ref == 'refs/heads/main' }}
 outputs:
+  compiler-key:
+    description: Cache key of the pinned compiler for this platform
+    value: ${{ steps.caches.outputs.compiler-key }}
+  compiler-hit:
+    description: Whether the pinned compiler came from the cache
+    value: ${{ steps.caches.outputs.compiler-hit }}
   build-match:
     description: How the build cache restored - exact, restore-key, r2 or miss
     value: ${{ steps.caches.outputs.build-match }}
