@@ -1,4 +1,5 @@
 const std = @import("std");
+const hosted_calls = @import("hosted_calls.zig");
 const store = @import("store.zig");
 const tool_result = @import("tool_result.zig");
 const action_attempt = @import("action_attempt.zig");
@@ -416,7 +417,7 @@ const Active = struct {
 };
 
 pub const Calls = struct {
-    entries: []?*Active = &.{},
+    tracked: hosted_calls.Table(Active, .first_free) = .{},
     limits: Limits = .{},
     environment: ?*const std.process.Environ.Map = null,
     gh: []const u8 = "gh",
@@ -430,25 +431,15 @@ pub const Calls = struct {
     }
 
     pub fn any(self: *const Calls) bool {
-        for (self.entries) |entry| if (entry != null) return true;
-        return false;
+        return self.tracked.any();
     }
 
     pub fn contains(self: *const Calls, action: u64) bool {
-        for (self.entries) |entry| if (entry) |active| {
-            if (active.action() == action) return true;
-        };
-        return false;
+        return self.tracked.contains(action);
     }
 
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, call: store.ReadyAction) Admission {
-        if (self.entries.len == 0) {
-            self.entries = results.allocator.alloc(?*Active, parts.custody.capacity()) catch return .retry_later;
-            @memset(self.entries, null);
-        }
-        const entry = for (self.entries) |*entry| {
-            if (entry.* == null) break entry;
-        } else return .retry_later;
+        self.tracked.reserveOne(results.allocator) catch return .retry_later;
         const active = switch (Active.open(parts, results, call, self.limits.deadline_ms)) {
             .active => |active| active,
             .answer => |answer| return answer,
@@ -463,32 +454,29 @@ pub const Calls = struct {
             active.destroy(results);
             return .admitted;
         };
-        entry.* = active;
+        self.tracked.install(active);
         return .admitted;
     }
 
     pub fn service(self: *Calls, results: tool_result.Results) bool {
-        var progress = false;
-        for (self.entries) |*entry| if (entry.*) |active| switch (active.advance()) {
-            .running => {},
-            .fenced => return progress,
+        return self.tracked.service(results.allocator, results, step);
+    }
+
+    fn step(active: *Active, results: tool_result.Results) hosted_calls.Step {
+        switch (active.advance()) {
+            .running => return .waiting,
+            .fenced => return .halt,
             .settled => {
                 active.destroy(results);
-                entry.* = null;
-                progress = true;
+                return .retired;
             },
-        };
-        return progress;
+        }
     }
 
     pub fn shutdown(self: *Calls, results: tool_result.Results) void {
-        for (self.entries) |entry| if (entry) |active| active.cancel();
-        for (self.entries) |*entry| if (entry.*) |active| {
-            active.destroy(results);
-            entry.* = null;
-        };
-        results.allocator.free(self.entries);
-        self.entries = &.{};
+        for (self.tracked.entries.items) |entry| entry.active.cancel();
+        for (self.tracked.entries.items) |entry| entry.active.destroy(results);
+        self.tracked.deinit(results.allocator);
     }
 };
 
