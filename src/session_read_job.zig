@@ -133,6 +133,7 @@ pub const Job = struct {
 
     pub const Result = struct {
         work: protocol.PageWork = .{},
+        page: ?FeedPolicy.Page = null,
         line: ?Line = null,
         hint: ?session_line.Hint.Found = null,
         status: bool = false,

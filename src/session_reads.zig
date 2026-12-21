@@ -139,7 +139,7 @@ fn takeLine(line: *?Line, current: *const protocol_reply.Current, moment: Moment
     };
 }
 
-fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !session_line.Hint.Found {
+fn readHint(reads: client.SessionReads, job: Work, first: Line.First) !session_line.Hint.Found {
     if (first.sender) |peer| {
         var buffer: [View.peer_prefix.len + protocol.max_session_bytes]u8 = undefined;
         const summary = std.fmt.bufPrint(&buffer, View.peer_prefix ++ "{s}", .{peer.session.slice()}) catch unreachable;
@@ -153,7 +153,7 @@ fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !ses
     return if (line.len == 0) .absent else .{ .line = line };
 }
 
-fn readFirstLine(reads: client.SessionReads, job: *const Job, position: u64, value: content_value.Value, refused: enum { absent, fails }) !?queued_line.Line {
+fn readFirstLine(reads: client.SessionReads, job: Work, position: u64, value: content_value.Value, refused: enum { absent, fails }) !?queued_line.Line {
     var buffer: [session_line.max_line_bytes + 1]u8 = undefined;
     const reply = value_reads.firstLineWith(reads, position, value, job.env.files.parts, &buffer) catch |err| switch (err) {
         error.InvalidResponse => return if (refused == .absent) null else err,
@@ -172,8 +172,27 @@ pub const Env = job_types.Env;
 pub const Request = job_types.Request;
 pub const Job = job_types.Job;
 
+const Work = struct {
+    env: *const Env,
+    request: *const Request,
+    result: *Job.Result,
+
+    fn of(raw: *anyopaque) Work {
+        const job: *Job = @ptrCast(@alignCast(raw));
+        return .{ .env = &job.env, .request = &job.request, .result = &job.result };
+    }
+
+    fn revealed(self: Work) ?Key {
+        return self.result.landed orelse self.request.reveal;
+    }
+
+    fn sessionProvider(self: Work) ?@import("connection.zig").Name {
+        return if (self.result.line) |line| line.provider else self.request.provider;
+    }
+};
+
 pub fn recall(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     const requests = task.requests();
     const step = job.request.recall.?;
     const from = draft_recall.page(step.from, step.older);
@@ -203,7 +222,7 @@ pub fn recall(raw: *anyopaque, task: *Task) !void {
     }
 }
 
-fn stageRecalled(requests: client.Requests, job: *const Job, io: std.Io, at: Input.Recalled, content: content_value.Reference) !?Input.Found {
+fn stageRecalled(requests: client.Requests, job: Work, io: std.Io, at: Input.Recalled, content: content_value.Reference) !?Input.Found {
     try job.env.files.scratch.setLength(io, 0);
     var staging: RecallStaging = .{ .io = io, .file = job.env.files.scratch, .check = DraftEditor.textCheck() };
     const reference: protocol_reply.CommandObservation.ContentReference = .{ .bytes = content.length, .digest = content.digest };
@@ -285,13 +304,13 @@ pub const CommandRun = struct {
 };
 
 pub fn permission(raw: *anyopaque, task: *Task) !void {
-    return scanWorker(raw, task, true);
+    return scanWorker(Work.of(raw), task, true);
 }
 
-fn pageCursor(job: *const Job, plan: FeedPolicy.Page) protocol_reply.ActivityCursor {
+fn pageCursor(job: Work, plan: FeedPolicy.Page, members: ?feed_window.StepRange) protocol_reply.ActivityCursor {
     var cursor: protocol_reply.ActivityCursor = .{
         .direction = if (plan.direction == .backward) .backward else .forward,
-        .view = if (job.request.members != null) .expanded else plan.view,
+        .view = if (members != null) .expanded else plan.view,
         .limit = plan.limit,
         .kinds = if (plan.kinds == .all) .full else activity_read.conversation,
         .end = if (plan.kinds == .all and plan.continuing) job.request.cursor.end else null,
@@ -304,7 +323,7 @@ fn pageCursor(job: *const Job, plan: FeedPolicy.Page) protocol_reply.ActivityCur
 }
 
 pub fn readTitleHint(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     job.result.hint = .absent;
     const requests = task.requests();
     const paths = requests.resolveActivityRoute(job.env.store, job.env.session, .{}) catch |err| switch (@as(anyerror, err)) {
@@ -319,7 +338,7 @@ pub fn readTitleHint(raw: *anyopaque, task: *Task) !void {
 }
 
 pub fn reveal(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     const requests = task.requests();
     const key = job.request.reveal.?;
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
@@ -374,7 +393,7 @@ fn stepAt(reads: client.SessionReads, key: Key, exact: *const protocol.ActivityF
     return if (range.count > 1) range else null;
 }
 
-fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !void {
+fn landAt(job: Work, task: *Task, reads: client.SessionReads, key: Key) !void {
     const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
@@ -389,14 +408,13 @@ fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !void {
     }
     const item = &exact.facts.items[0];
     const target: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    job.request.members = try stepAt(reads, target, &exact.facts);
-    const start = if (call or job.request.members != null) beforeItem(target) else pageStart(&previous.facts);
+    const members = try stepAt(reads, target, &exact.facts);
+    const start = if (call or members != null) beforeItem(target) else pageStart(&previous.facts);
     const plan: FeedPolicy.Page = if (item.value == .call)
         .{ .direction = .backward, .kinds = .visible, .started_from = key, .from = key }
     else
         .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
-    job.request.feed_page = plan;
-    try scanAt(job, task, reads, plan);
+    try scanAt(job, task, reads, plan, members);
     job.result.landed = nearest(job.result.shownRows(), target);
     job.result.near = job.result.landed == null or job.result.landed.?.order(target) != .eq;
 }
@@ -427,18 +445,21 @@ fn resultOf(reads: client.SessionReads, call: *const protocol.ActivityItem.Call,
 }
 
 pub fn scan(raw: *anyopaque, task: *Task) !void {
-    return scanWorker(raw, task, false);
+    return scanWorker(Work.of(raw), task, false);
 }
 
-fn scanWorker(raw: *anyopaque, task: *Task, prepare_permission: bool) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
-    const requests = task.requests();
+fn scanWorker(job: Work, task: *Task, prepare_permission: bool) !void {
     const cursor = job.request.cursor;
     const plan = job.request.feed_page orelse FeedPolicy.resumed(.{ .position = cursor.position, .ordinal = cursor.ordinal, .end = cursor.end }, job.request.opening);
-    const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, pageCursor(job, plan));
+    return scanPage(job, task, plan, job.request.members, prepare_permission);
+}
+
+fn scanPage(job: Work, task: *Task, plan: FeedPolicy.Page, members: ?feed_window.StepRange, prepare_permission: bool) !void {
+    const requests = task.requests();
+    const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, pageCursor(job, plan, members));
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
     if (job.request.accepted) |probe| job.result.accepted = try readAccepted(requests, &paths, job.env.session, probe);
-    try scanAt(job, task, reads, plan);
+    try scanAt(job, task, reads, plan, members);
     if (prepare_permission) if (job.result.work.work.first_action) |action| {
         try job.env.files.action.setLength(task.io, 0);
         var output: DisplayCapture = .{ .task = task, .file = job.env.files.action };
@@ -499,8 +520,9 @@ fn previousFailure(reads: client.SessionReads, view: protocol.ActivityPage.View,
     return if (between.facts.count == 0) prior else null;
 }
 
-fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.Page) !void {
-    const page = switch (try reads.activityPage(pageCursor(job, plan))) {
+fn scanAt(job: Work, task: *Task, reads: client.SessionReads, plan: FeedPolicy.Page, members: ?feed_window.StepRange) !void {
+    job.result.page = plan;
+    const page = switch (try reads.activityPage(pageCursor(job, plan, members))) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
@@ -513,7 +535,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     const holds_queue = page.facts.work.work.state.holdsQueue();
     var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = page.view != .raw or !page.kinds.contains(.skill) };
     var failures: @import("timer_failures.zig").Page = .{};
-    var scan_page: PageScan = .{ .result = &job.result, .plan = plan, .page = &page, .members = job.request.members };
+    var scan_page: PageScan = .{ .result = job.result, .plan = plan, .page = &page, .members = members };
     while (scan_page.next()) |item| {
         const previous_failure = failures.observe(item);
         var row = try scanItem(job, task, reads, &captures, holds_queue, item, job.result.output_length, toggled) orelse continue;
@@ -525,7 +547,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         row.steps = scan_page.stepsFor(&row, job.request.reveal != null) orelse if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
         if (scan_page.place(row)) break;
     }
-    closePage(&job.result, plan, &page, scan_page.stopped, scan_page.clipped);
+    closePage(job.result, plan, &page, scan_page.stopped, scan_page.clipped);
 }
 
 const PageScan = struct {
@@ -590,17 +612,18 @@ const PageScan = struct {
 };
 
 pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     const plan = job.request.feed_page.?;
     const edge = plan.from.?;
     const room = job.env.pieces.?;
     const drawn = drawnOf(job, edge.item(), foldOf(job.request, null, edge.item()));
     if (room.cache.of(drawn) == null) {
-        try renderExact(job, task, edge.item());
-        job.result = .{};
+        try scanPage(job, task, exactPage(edge.item()), job.request.members, false);
+        job.result.* = .{};
     }
-    const wanted = room.cache.neighbour(drawn, edge.piece, plan.direction == .forward) orelse return scanPast(job, task);
+    const wanted = room.cache.neighbour(drawn, edge.piece, plan.direction == .forward) orelse return scanPast(job, task, plan);
     const row = try room.cache.copy(task.io, room.file, wanted, job.env.files.inspection, 0);
+    job.result.page = plan;
     job.result.rows[0] = row;
     if (job.request.members) |range| job.result.rows[0].steps = .{ .member = range };
     job.result.row_count = 1;
@@ -609,10 +632,11 @@ pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     job.result.output_length = row.length;
 }
 
-fn scanPast(job: *Job, task: *Task) !void {
-    job.request.feed_page.?.piece = false;
-    job.request.feed_page.?.from = job.request.feed_page.?.from.?.item();
-    return scan(job, task);
+fn scanPast(job: Work, task: *Task, plan: FeedPolicy.Page) !void {
+    var past = plan;
+    past.piece = false;
+    past.from = plan.from.?.item();
+    return scanPage(job, task, past, job.request.members, false);
 }
 
 fn beforeItem(key: Key) ?Key {
@@ -627,10 +651,9 @@ fn exactPage(key: Key) FeedPolicy.Page {
 }
 
 pub fn readPosition(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     const key = job.request.reveal.?;
-    job.request.feed_page = exactPage(key);
-    try scan(job, task);
+    try scanPage(job, task, exactPage(key), job.request.members, false);
     if (job.result.row_count != 1) return;
     const row = &job.result.rows[0];
     if (row.key.item().order(key.item()) != .eq or key.piece >= row.pieces) return;
@@ -646,17 +669,10 @@ pub fn readPosition(raw: *anyopaque, task: *Task) !void {
     job.result.landed = row.key;
 }
 
-fn renderExact(job: *Job, task: *Task, key: Key) !void {
-    const asked = job.request.feed_page;
-    defer job.request.feed_page = asked;
-    job.request.feed_page = exactPage(key);
-    try scan(job, task);
-}
-
 pub fn refreshRows(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     const refresh = job.request.row_refresh.?;
-    try renderExact(job, task, refresh.key.item());
+    try scanPage(job, task, exactPage(refresh.key.item()), null, false);
     if (job.result.row_count != 1) return;
     const row = &job.result.rows[0];
     if (row.key.order(refresh.key.item()) != .eq or row.pieces <= 1) return;
@@ -696,7 +712,7 @@ fn toggledTool(target: ?Target) ?@FieldType(Target, "tool") {
     return if (one == .tool) one.tool else null;
 }
 
-fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page) !void {
+fn readPageFacts(job: Work, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page) !void {
     job.result.work = facts.work;
     const asked: feed_reads.CurrentTake.Asked = .{
         .line_stale = lineStale(job.request.line_read, facts),
@@ -705,7 +721,7 @@ fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *con
         .read_tools = job.request.read_tools,
     };
     if (feed_reads.CurrentTake.of(asked)) |take| try readCurrentFacts(job, task, reads, facts, take);
-    if (try takeAggregates(&job.result, facts, job.request.queued_line)) |value| {
+    if (try takeAggregates(job.result, facts, job.request.queued_line)) |value| {
         const queued = job.result.queued;
         job.result.queued_line = .{ .admission = queued.newest_admission, .line = (try readFirstLine(reads, job, queued.newest_position, value, .fails)).? };
     }
@@ -725,7 +741,7 @@ fn takeAggregates(result: *Job.Result, facts: *const activity_facts.Page, shown:
     return null;
 }
 
-fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, take: feed_reads.CurrentTake) !void {
+fn readCurrentFacts(job: Work, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, take: feed_reads.CurrentTake) !void {
     const current = try View.currentWith(reads, job.env.files.scratch);
     if (take.line) takeLine(&job.result.line, &current, .{ .revision = facts.work.revision, .end = facts.end });
     if (take.tools) job.result.tools = if (current.background_count == 0) .{} else try readTools(task.io, &current, job.env.files.scratch);
@@ -756,7 +772,7 @@ fn watchedAdmission(page: *const activity_facts.Page, watched: ?[36]u8) ?@import
     return null;
 }
 
-fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.Captures, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
+fn scanItem(job: Work, task: *Task, reads: client.SessionReads, captures: *View.Captures, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
     if (!FeedScan.considers(FeedRole.of(&item.value) != .hidden, toggled, key)) return null;
     var row = rowOf(item.*, key, offset, job.env.session);
@@ -824,12 +840,12 @@ fn rowOf(item: activity_facts.Item, key: Key, offset: u64, session: []const u8) 
     };
 }
 
-fn pieceRoom(job: *const Job, key: Key, fold: View.Fold) ?RowCapture.Pieced {
+fn pieceRoom(job: Work, key: Key, fold: View.Fold) ?RowCapture.Pieced {
     const room = job.env.pieces orelse return null;
     return .{ .room = room, .drawn = drawnOf(job, key, fold) };
 }
 
-fn drawnOf(job: *const Job, key: Key, fold: View.Fold) Env.Drawn {
+fn drawnOf(job: Work, key: Key, fold: View.Fold) Env.Drawn {
     return .{ .key = key, .fold = fold, .colour = job.request.colour, .width_method = job.request.width_method, .tiles = job.request.tiles };
 }
 
@@ -846,7 +862,7 @@ fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
     };
 }
 
-fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, parts: content_value.Value.Parts, row: *RenderedRow) !void {
+fn collectImages(job: Work, task: *Task, reads: client.SessionReads, parts: content_value.Value.Parts, row: *RenderedRow) !void {
     var images: RowImages = .{};
     listImages(reads, parts, job.env.files.parts, &images) catch |err| return row.images.failed(.list, err);
     row.images = images;
@@ -889,21 +905,18 @@ const ImageSink = struct {
 };
 
 pub fn tool(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     const key = switch (job.request.target.?) {
         .tool => |one| one.key,
         .group => |range| {
             const head = Key.from(range.first);
             const before = beforeItem(head);
-            job.request.members = range;
-            job.request.feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = before, .from = before };
-            try scan(raw, task);
+            try scanPage(job, task, .{ .direction = .forward, .kinds = .visible, .started_from = before, .from = before }, range, false);
             if (job.result.row_count == 0 or job.result.rows[0].key.order(head) != .eq) return error.ToolRowMissing;
             return;
         },
     };
-    job.request.feed_page = exactPage(key);
-    try scan(raw, task);
+    try scanPage(job, task, exactPage(key), null, false);
     if (job.result.row_count != 1) return error.ToolRowMissing;
 }
 
@@ -1132,7 +1145,7 @@ const RowCapture = struct {
 };
 
 pub fn copyAnswer(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     const requests = task.requests();
     const Sink = struct {
         io: std.Io,
@@ -1372,7 +1385,7 @@ test "SUI-137 a canonical Store failure on a configure observation fails the ins
 }
 
 pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
-    const job: *Job = @ptrCast(@alignCast(raw));
+    const job = Work.of(raw);
     try job.env.files.inspection.setLength(task.io, 0);
     var buffer: [4096]u8 = undefined;
     var output = job.env.files.inspection.writer(task.io, &buffer);
@@ -3099,7 +3112,7 @@ test "session_reads forward request cursor stays exclusive during queue transiti
     const job: Job = .{ .request = .{ .cursor = .{ .end = 90, .position = 40, .ordinal = 2 } } };
     for ([_]u64{ 0, 1, 7, std.math.maxInt(u64) }) |ordinal| for ([_]bool{ false, true }) |continuing| {
         const key: Key = .{ .position = 40, .ordinal = ordinal };
-        const cursor = pageCursor(&job, .{ .direction = .forward, .kinds = .all, .started_from = key, .from = key, .continuing = continuing });
+        const cursor = pageCursor(.of(@constCast(&job)), .{ .direction = .forward, .kinds = .all, .started_from = key, .from = key, .continuing = continuing }, null);
         try cursor.validate();
         try std.testing.expectEqual(@as(u64, 40), cursor.position);
         try std.testing.expectEqual(if (ordinal == std.math.maxInt(u64)) @as(?u64, null) else ordinal, cursor.ordinal);

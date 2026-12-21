@@ -4667,8 +4667,8 @@ fn answerChatRead(self: *Self, joined: Joined, end: ReadEnd) !void {
 
 fn watchValid(self: *const Self, end: ReadEnd) bool {
     const request = &self.job.request;
-    if (end == .complete and request.width_method != self.screen.vx.caps.unicode and (request.feed_page != null or request.phase == .images or request.phase == .tool)) return false;
-    return end != .complete or self.reading.opening.accepts(request.phase, request.feed_read, request.feed_page, std.meta.eql(request.local_message_key, self.watchedMessageKey()));
+    if (end == .complete and request.width_method != self.screen.vx.caps.unicode and (self.job.result.page != null or request.phase == .images or request.phase == .tool)) return false;
+    return end != .complete or self.reading.opening.accepts(request.phase, request.feed_read, self.job.result.page, std.meta.eql(request.local_message_key, self.watchedMessageKey()));
 }
 
 fn settleReader(self: *Self) !void {
@@ -4719,7 +4719,7 @@ fn settleReader(self: *Self) !void {
                 .retry = plan.retry,
                 .complete = end == .complete,
                 .landed = self.job.result.landed != null,
-                .has_page = request.feed_page != null,
+                .has_page = self.job.result.page != null,
                 .current_request = self.pageAsked(),
             })) {
                 .none => {},
@@ -4813,7 +4813,7 @@ pub fn queuedRow(self: *const Self) ?struct { newest: u64, waiting: queued_line.
 
 fn showStaged(self: *Self) !void {
     defer self.observeFeed();
-    const page = self.job.request.feed_page orelse return;
+    const page = self.job.result.page orelse return;
     const read = self.job.request.feed_read;
     const window = &self.screen.feed;
     const result = &self.job.result;
@@ -5121,6 +5121,7 @@ test "upgrade reading position handles an older page, missing target and input d
         self.restoreReadingPosition(.{ .session = "k7m2qx".*, .pin = .{ .key = key, .line = 1 } });
         const target = (try self.nextRead(.allow_margin)).?.reveal;
         self.job = .{ .request = .{ .phase = .fill, .feed_read = .fill_below, .reveal = target, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+        self.job.result.page = self.job.request.feed_page;
         self.job.result.rows[0] = .{ .key = key, .offset = 0, .length = text.len, .tight = false };
         self.job.result.row_count = 1;
         self.job.result.low = key;
@@ -5180,6 +5181,7 @@ test "Activity reveal publishes only installed targets and discards superseded r
             else => key,
         };
         self.job = .{ .request = .{ .phase = .fill, .feed_read = .fill_below, .reveal = target, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+        self.job.result.page = self.job.request.feed_page;
         self.job.result.rows[0] = .{ .key = row, .offset = 0, .length = 7, .tight = false };
         self.job.result.row_count = if (case == .missing) 0 else 1;
         self.job.result.low = row;
@@ -5248,6 +5250,7 @@ test "Activity reveal at the end fills the chat through resize without following
     const target = "last reply\n";
     try file.writePositionalAll(std.testing.io, before ++ target, 0);
     self.job = .{ .request = .{ .reveal = key, .feed_read = .fill_below, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.result.page = self.job.request.feed_page;
     self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = before.len, .tight = false };
     self.job.result.rows[1] = .{ .key = key, .offset = before.len, .length = target.len, .tight = false };
     self.job.result.row_count = 2;
@@ -5278,6 +5281,7 @@ test "Activity reveal pins the exact row and preserves the draft" {
     try seedFeed(held.screen, "old");
     try page.writePositionalAll(std.testing.io, "before\ntarget\nafter\n", 0);
     self.job = .{ .request = .{ .reveal = .{ .position = 20, .ordinal = 2 }, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.result.page = self.job.request.feed_page;
     self.job.request.feed_read = .fill_below;
     self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = 7, .tight = false };
     self.job.result.rows[1] = .{ .key = .{ .position = 20, .ordinal = 2 }, .offset = 7, .length = 7, .tight = false };
@@ -5308,6 +5312,7 @@ test "Activity reveal of a call lands on its tool row: pinned, selected and open
     const call: feed_window.Key = .{ .position = 20 };
     const result: feed_window.Key = .{ .position = 21, .ordinal = 1 };
     self.job = .{ .request = .{ .reveal = call, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.result.page = self.job.request.feed_page;
     self.job.request.feed_read = .fill_below;
     self.job.result.rows[0] = .{ .key = .{ .position = 10 }, .offset = 0, .length = 7, .tight = false };
     self.job.result.rows[1] = .{ .key = result, .offset = 7, .length = heading.len, .tight = false };
@@ -5491,6 +5496,7 @@ test "Activity reveal retains the exact folded row while surrounding rows exceed
     for (0..3) |i| try page.writePositionalAll(std.testing.io, &block, i * block.len);
     const key: feed_window.Key = .{ .position = 20 };
     self.job = .{ .request = .{ .reveal = key, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null } } };
+    self.job.result.page = self.job.request.feed_page;
     self.job.request.feed_read = .fill_below;
     for (0..3) |i| self.job.result.rows[i] = .{
         .key = .{ .position = 10 + @as(u64, @intCast(i)) * 10 },
@@ -5797,6 +5803,7 @@ test "archive badges follow only completed server snapshots and stay distinct fr
         try self.applyReader(.{ .cancelled = .{ .phase = .activity, .rendering = false } });
         try std.testing.expectEqual(previous, self.line.archive_state);
         self.job.request.feed_page = FeedPolicy.request(.scan, self.feedState());
+        self.job.result.page = self.job.request.feed_page;
         try self.applyReader(.complete);
         try std.testing.expectEqual(case.archive, self.line.archive_state);
         try std.testing.expectEqualDeep(case.work, self.live.work.state);
@@ -6685,6 +6692,7 @@ fn armActivityRead(held: *HeldFrontend) void {
     held.self.job.request.phase = .activity;
     held.self.job.request.feed_read = .scan;
     held.self.job.request.feed_page = FeedPolicy.request(.scan, held.self.feedState());
+    held.self.job.result.page = held.self.job.request.feed_page;
 }
 
 fn startReader(held: *HeldFrontend, worker: Task.Run) !void {
@@ -8471,6 +8479,7 @@ test "one settled stop read updates the chat and its list row without a listing"
     const text = "▪ Stopped\n";
     try fixture.file.writePositionalAll(std.testing.io, text, 0);
     job.result = .{
+        .page = job.request.feed_page,
         .work = .{ .read_version = .{ .instance = @splat(0xab), .generation = 2 }, .work = stopped },
         .row_count = 1,
         .new_rows = 1,
@@ -10405,6 +10414,7 @@ const FeedFixture = struct {
         frontend.job.request.feed_read = read;
         if (job.request.accepted != null) job.result.accepted = self.opening_verdict;
         job.request.feed_page = FeedPolicy.request(read, frontend.feedState());
+        frontend.job.result.page = job.request.feed_page;
         frontend.job.result.row_count = 0;
         if (snapshot) |value| {
             frontend.job.result.queued = value.queued;
@@ -10491,6 +10501,7 @@ test "SessionFrontend a feed read started before a send is retried without advan
         const job = self.freeze(if (reveal) .fill else .activity);
         job.request.feed_read = if (reveal) .fill_below else .scan;
         job.request.feed_page = FeedPolicy.request(job.request.feed_read, self.feedState());
+        job.result.page = job.request.feed_page;
         if (reveal) {
             job.request.reveal = .{ .position = 9 };
             self.asks.reveal = .{ .reading = .{ .request = self.pageAsked(), .key = job.request.reveal.? } };
@@ -11370,6 +11381,7 @@ test "a sparse tail refuses obsolete opening snapshots before queue or cursor ad
         try self.jumpToEnd();
         const job = self.freeze(.activity);
         try std.testing.expectEqual(feed_reads.Read.opening, job.request.feed_read);
+        job.result.page = job.request.feed_page;
         job.result.low = .{ .position = 316 };
         job.result.high = .{ .position = 331 };
         job.result.at_end = true;
@@ -11480,6 +11492,7 @@ test "a sparse tail keeps the old viewport until the first visible page, failure
                 const job = self.freeze(.fill);
                 job.request.feed_read = next.read;
                 job.request.feed_page = next.page;
+                job.result.page = job.request.feed_page;
                 if (ending == .cancelled) try self.scroll(false, 1);
                 if (ending == .superseded) self.refreshAcceptedMessage();
                 job.result.at_start = true;
@@ -12218,6 +12231,7 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
             const job = frontend.freeze(.activity);
             frontend.job.request.feed_read = read;
             job.request.feed_page = FeedPolicy.request(read, frontend.feedState());
+            job.result.page = job.request.feed_page;
             var bytes: [2048]u8 = undefined;
             var out = std.Io.Writer.fixed(&bytes);
             for (0..16) |index| try out.print(View.Mark.summary ++ "┄ item {d:0>2}" ++ View.Mark.reset ++ "\n", .{index});
@@ -14947,6 +14961,7 @@ test "navigation keeps the origin inert after a sparse failure until explicit ke
         const job = self.freeze(.fill);
         job.request.feed_read = next.read;
         job.request.feed_page = next.page;
+        job.result.page = job.request.feed_page;
         try self.launch(job, RowWorkers.fail);
         try self.settleReader();
         for (0..3) |_| {
