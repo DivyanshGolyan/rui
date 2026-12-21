@@ -13,10 +13,21 @@ const feed_tools = @import("feed_tools.zig");
 const input_media = @import("input_media.zig");
 const Say = @import("marks.zig").Say;
 
+const activity_facts = @import("activity_facts.zig");
+pub const StepRange = activity_facts.StepRange;
+
 pub const Key = struct {
     position: u64,
     ordinal: u64 = 0,
     piece: u32 = 0,
+
+    pub fn from(cursor: activity_facts.Search.Cursor) Key {
+        return .{ .position = cursor.position, .ordinal = cursor.ordinal };
+    }
+
+    fn address(key: Key) activity_facts.Search.Cursor {
+        return .{ .position = key.position, .ordinal = key.ordinal };
+    }
 
     pub fn order(a: Key, b: Key) std.math.Order {
         const primary = std.math.order(a.position, b.position);
@@ -56,6 +67,29 @@ pub const Text = struct {
         return .{ .method = document.width_method, .bytes = bytes, .styles = document.styles[0..bytes.len] };
     }
 };
+pub const Steps = union(enum) {
+    ordinary,
+    single,
+    collapsed: StepRange,
+    member: StepRange,
+
+    pub fn join(older: StepRange, newer: StepRange) StepRange {
+        return .{ .first = older.first, .last = newer.last, .first_at = older.first_at, .last_at = newer.last_at, .count = older.count + newer.count };
+    }
+
+    pub fn one(key: Key, at: u64) StepRange {
+        return .{ .first = key.address(), .last = key.address(), .first_at = at, .last_at = at, .count = 1 };
+    }
+
+    pub fn closed(self: Steps, key: Key, at: u64) ?StepRange {
+        return switch (self) {
+            .ordinary, .member => null,
+            .collapsed => |range| range,
+            .single => one(key, at),
+        };
+    }
+};
+
 pub const Entry = struct {
     key: Key,
     text: Text,
@@ -67,9 +101,14 @@ pub const Entry = struct {
     has_source: bool = false,
     at: u64 = 0,
     joins_group: bool = false,
+    steps: Steps = .ordinary,
     images: Images = .{},
     pieces: u32 = 1,
     head_lines: u2 = 0,
+
+    pub fn summary(range: StepRange) Entry {
+        return .{ .key = .from(range.first), .text = .{ .bytes = "\n" }, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } };
+    }
 };
 
 fn lastLines(bytes: []const u8, lines: u2) usize {
@@ -474,6 +513,11 @@ pub const Window = struct {
     refresh_checked: ?Checked = null,
     tools: Tools = .{},
     errors: std.AutoHashMapUnmanaged(Key, View.ErrorCopy) = .empty,
+    projected: std.AutoHashMapUnmanaged(Key, union(enum) { single, collapsed: StepRange, member }) = .empty,
+    open_ranges: std.ArrayList(StepRange) = .empty,
+    reopen_above: ?StepRange = null,
+    reopen_below: ?StepRange = null,
+    last_scanned_step: ?Key = null,
     at_start: bool = false,
     at_end: bool = false,
     low: ?Key = null,
@@ -496,6 +540,8 @@ pub const Window = struct {
     }
 
     pub fn deinit(self: *Window) void {
+        self.open_ranges.deinit(self.tools.allocator);
+        self.projected.deinit(self.tools.allocator);
         self.errors.deinit(self.tools.allocator);
         self.tools.deinit();
     }
@@ -657,6 +703,7 @@ pub const Window = struct {
         if (rows[0].error_copy) |*copy| {
             if (self.errors.get(rows[0].key)) |prior| copy.previous_failure = prior.previous_failure;
         }
+        for (rows) |*row| row.steps = self.stepsAt(self.entries[index].key);
         try self.splice(index, refresh.resident, rows);
         if (self.low) |low| {
             if (low.order(refresh.key) == .eq) self.low = rows[0].key;
@@ -703,7 +750,7 @@ pub const Window = struct {
                 self.at_end = page.at_end;
             }
         } else {
-            self.high = if (page.complete) page.high else if (self.count != 0) self.entries[self.count - 1].key else self.high;
+            self.high = if (page.complete) page.high else if (self.count != 0) self.through(self.entries[self.count - 1].key) else self.high;
             self.at_end = page.complete and page.at_end;
         }
     }
@@ -722,6 +769,165 @@ pub const Window = struct {
         self.settle(.forward, false, page);
     }
 
+    pub fn stepsAt(self: *const Window, key: Key) Steps {
+        return switch (self.projected.get(key) orelse return .ordinary) {
+            .single => .single,
+            .collapsed => |range| .{ .collapsed = range },
+            .member => .{ .member = self.open_ranges.items[self.openRangeIndex(key.item())] },
+        };
+    }
+
+    fn through(self: *const Window, key: Key) Key {
+        return switch (self.stepsAt(key)) {
+            .collapsed => |range| .from(range.last),
+            else => key,
+        };
+    }
+
+    fn extendMembers(self: *Window, old: StepRange, combined: StepRange) void {
+        self.open_ranges.items[self.openRangeIndex(.from(old.first))] = combined;
+        self.revision +%= 1;
+    }
+
+    pub fn beginScan(self: *Window, read: @import("feed_reads.zig").Read) bool {
+        switch (read) {
+            .opening => self.last_scanned_step = null,
+            .scan => {},
+            .fill_above, .fill_below, .permission, .hint => return false,
+        }
+        return true;
+    }
+
+    pub fn observeTail(self: *Window, incoming: ?StepRange, detached: bool) void {
+        const previous = self.last_scanned_step;
+        self.last_scanned_step = if (incoming) |range| .from(range.last) else null;
+        if (!detached) return;
+        const last = previous orelse return;
+        const next = incoming orelse return;
+        const index = self.openRangeIndex(last);
+        if (index == self.open_ranges.items.len) return;
+        const open = self.open_ranges.items[index];
+        if (last.order(.from(open.last)) == .eq and last.order(.from(next.first)) == .lt) {
+            self.extendMembers(open, Steps.join(open, next));
+        }
+    }
+
+    pub const Extension = enum { separate, joined, expand };
+
+    pub fn extendGroup(self: *Window, entry: Entry, backward: bool, anchor: *Feed) Error!Extension {
+        const incoming = entry.steps.closed(entry.key, entry.at) orelse return .separate;
+        if ((backward or self.count != 0) and self.reopenRange(incoming, backward)) return .expand;
+        if (self.count == 0 or entry.pieces != 1) return .separate;
+        const i = if (backward) 0 else self.count - 1;
+        const edge = self.entries[i];
+        const existing = self.stepsAt(edge.key);
+        const old = if (existing == .member) existing.member else existing.closed(edge.key, edge.at) orelse return .separate;
+        const combined = if (backward) Steps.join(incoming, old) else Steps.join(old, incoming);
+        if (existing == .member) {
+            self.extendMembers(old, combined);
+            return .expand;
+        }
+        if (edge.pieces != 1) return .separate;
+        const summary = Entry.summary(combined);
+        try self.splice(i, 1, &.{summary});
+        if (anchor.anchor == .at and anchor.anchor.at.key.order(edge.key) == .eq) anchor.apply(.{ .pin = .{ .key = summary.key } });
+        return .joined;
+    }
+
+    pub fn showMembers(self: *Window, range: StepRange, entries: []const Entry) ?usize {
+        const key = Key.from(range.first);
+        const index = self.indexOf(key) orelse return null;
+        const steps = self.stepsAt(self.entries[index].key);
+        if (steps != .collapsed or !std.meta.eql(steps.collapsed, range)) return null;
+        if (entries.len == 0 or entries[0].key.order(key) != .eq) return null;
+        const tail = entries[entries.len - 1];
+        if (tail.key.order(.from(range.last)) == .eq and tail.pieces == 1) {
+            if (self.splice(index, 1, entries)) |_| return entries.len else |_| {}
+        }
+        var at = index;
+        var take = entries.len;
+        while (true) {
+            self.splice(at, self.count - at, entries[0..take]) catch {
+                if (take > 1) {
+                    take -= 1;
+                } else {
+                    if (at == 0) return null;
+                    self.trim(1, 0);
+                    at -= 1;
+                }
+                continue;
+            };
+            self.high = entries[take - 1].key;
+            self.at_end = false;
+            return take;
+        }
+    }
+
+    fn openRangeIndex(self: *const Window, key: Key) usize {
+        return std.sort.lowerBound(StepRange, self.open_ranges.items, key, struct {
+            fn compare(at: Key, range: StepRange) std.math.Order {
+                return at.order(.from(range.last));
+            }
+        }.compare);
+    }
+
+    fn openedRange(self: *const Window, incoming: StepRange) ?StepRange {
+        const index = self.openRangeIndex(.from(incoming.first));
+        if (index == self.open_ranges.items.len) return null;
+        const saved = self.open_ranges.items[index];
+        if (Key.from(incoming.last).order(.from(saved.first)) == .lt) return null;
+        if (Key.from(incoming.first).order(.from(saved.first)) == .lt or Key.from(incoming.last).order(.from(saved.last)) == .gt) return incoming;
+        return saved;
+    }
+
+    fn rememberGroup(self: *Window, range: StepRange) Error!void {
+        const index = self.openRangeIndex(.from(range.first));
+        if (self.openedRange(range)) |open| {
+            self.open_ranges.items[index] = open;
+        } else self.open_ranges.insert(self.tools.allocator, index, range) catch return error.WindowFull;
+    }
+
+    fn reopenRange(self: *Window, incoming: StepRange, backward: bool) bool {
+        const range = self.openedRange(incoming) orelse return false;
+        if (backward) self.reopen_above = range else self.reopen_below = range;
+        return true;
+    }
+
+    pub fn pageMembers(self: *const Window, read: @import("feed_reads.zig").Read) ?StepRange {
+        return switch (read) {
+            .fill_above => self.moreMembers(true),
+            .fill_below => self.moreMembers(false),
+            .opening, .scan, .permission, .hint => null,
+        };
+    }
+
+    pub fn moreMembers(self: *const Window, backward: bool) ?StepRange {
+        if (if (backward) self.reopen_above else self.reopen_below) |range| return range;
+        if (self.count == 0) return null;
+        const edge = self.entries[if (backward) 0 else self.count - 1];
+        const steps = self.stepsAt(edge.key);
+        if (steps != .member) return null;
+        const range = steps.member;
+        if (if (backward) self.lowContinued() else self.highContinues()) return range;
+        if (edge.key.item().order(.from(if (backward) range.first else range.last)) == .eq) return null;
+        return range;
+    }
+
+    pub fn collapse(self: *Window, range: StepRange, anchor: *Feed) Error!void {
+        const first = Key.from(range.first);
+        const last = Key.from(range.last);
+        var begin: usize = 0;
+        while (begin < self.count and self.entries[begin].key.order(first) == .lt) begin += 1;
+        var end = begin;
+        while (end < self.count and self.entries[end].key.item().order(last) != .gt) end += 1;
+        if (end == begin) return;
+        try self.splice(begin, end - begin, &.{Entry.summary(range)});
+        _ = self.open_ranges.orderedRemove(self.openRangeIndex(first));
+        if (begin == 0) self.low = first;
+        if (begin + 1 == self.count and !self.at_end) self.high = last;
+        if (anchor.anchor == .at and anchor.anchor.at.key.order(first) != .lt and anchor.anchor.at.key.item().order(last) != .gt) anchor.apply(.{ .pin = .{ .key = first } });
+    }
+
     pub fn prepend(self: *Window, entries: []const Entry) Error!void {
         try self.splice(0, 0, entries);
     }
@@ -737,7 +943,7 @@ pub const Window = struct {
 
     fn replaceAt(self: *Window, index: usize, remove: usize, key: Key, new_text: Text, images: Images, messages: []const MessageTarget, pieces: u32) Error!void {
         const old = self.entries[index];
-        try self.splice(index, remove, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .error_copy = self.errors.get(old.key), .message_key = old.message_key, .has_source = old.has_source, .at = old.at, .joins_group = old.joins_group, .images = images, .messages = messages, .pieces = pieces }});
+        try self.splice(index, remove, &.{.{ .key = key, .text = new_text, .tight = old.tight, .ended_turn = old.ended_turn, .error_copy = self.errors.get(old.key), .message_key = old.message_key, .has_source = old.has_source, .at = old.at, .joins_group = old.joins_group, .steps = self.stepsAt(old.key), .images = images, .messages = messages, .pieces = pieces }});
     }
 
     fn firstOfItem(self: *const Window, key: Key) ?usize {
@@ -782,6 +988,14 @@ pub const Window = struct {
 
     pub const Room = union(enum) { prepend, append, replace: Key };
 
+    pub fn retainViewport(window: *Window, anchor: *Feed, height: u16, layout: viewport.Layout, presentation: Presentation) void {
+        if (window.count < 2 or height == 0 or anchor.banked_rows != 0) return;
+        const entries = window.anchored(anchor, layout, presentation)[0..window.count];
+        var drops = anchor.trim(entries, height, 1, window.edges());
+        if (drops.drop_back != 0) drops.drop_back -= window.gapPlain(window.count - drops.drop_back - 1);
+        if (!drops.dropsNothing()) window.trim(drops.drop_front, drops.drop_back);
+    }
+
     pub fn makeRoom(window: *Window, need: Room, anchor: *Feed, height: u16, layout: viewport.Layout, presentation: Presentation) bool {
         const entries = window.anchored(anchor, layout, presentation)[0..window.count];
         var drops = anchor.trim(entries, height, window.count -| 1, window.edges());
@@ -810,20 +1024,22 @@ pub const Window = struct {
         const end = self.count - drop_back;
         const start_byte = if (drop_front < self.count) self.entries[drop_front].offset else self.document.length;
         const end_byte = if (end < self.count) self.entries[end].offset else self.document.length;
-        self.forgetErrors(self.entries[0..drop_front]);
-        self.forgetErrors(self.entries[end..self.count]);
+        self.forgetRows(self.entries[0..drop_front]);
+        self.forgetRows(self.entries[end..self.count]);
         self.document.retain(start_byte, end_byte);
         std.mem.copyForwards(Stored, &self.entries, self.entries[drop_front..end]);
         self.count = end - drop_front;
         self.groupTimerFailures();
         for (self.entries[0..self.count]) |*entry| entry.offset -= start_byte;
         if (drop_front != 0) {
+            self.reopen_above = null;
             self.at_start = false;
             self.low = if (self.count != 0) self.entries[0].key else null;
         }
         if (drop_back != 0) {
+            self.reopen_below = null;
             self.at_end = false;
-            self.high = if (self.count != 0) self.entries[self.count - 1].key else null;
+            self.high = if (self.count != 0) self.through(self.entries[self.count - 1].key) else null;
         }
         var kept: usize = 0;
         for (self.targets[0..self.target_count]) |target| if (self.indexOf(target.point.key) != null) {
@@ -1515,7 +1731,13 @@ pub const Window = struct {
     }
 
     pub fn selectionLine(self: *const Window, layout: viewport.Layout, position: viewport.Position, presentation: Presentation) viewport.SelectionLine {
-        if (!self.document.tiled(position.offset)) return self.document.selectionLine(layout, position);
+        if (!self.document.tiled(position.offset)) {
+            var line = self.document.selectionLine(layout, position);
+            if (line.blank) if (self.pointAt(position.offset)) |point| {
+                if (self.stepsAt(point.key) == .collapsed) line.blank = false;
+            };
+            return line;
+        }
         const point = self.pointAt(position.offset) orelse return .{ .offset = position.offset };
         const entry = self.entries[self.indexOf(point.key).?];
         var inset = layout;
@@ -1632,7 +1854,12 @@ pub const Window = struct {
     fn foldRowAt(context: *const anyopaque, index: usize) tool_fold.Row {
         const window: *const Window = @ptrCast(@alignCast(context));
         const entry = window.entries[index];
-        return .{ .length = if (entry.key.piece == 0) entry.length else 0, .at = entry.at, .joins_group = entry.joins_group };
+        const steps = window.stepsAt(entry.key);
+        return .{
+            .length = if (entry.key.piece == 0) entry.length else 0,
+            .at = entry.at,
+            .joins_group = entry.joins_group and steps == .ordinary,
+        };
     }
 
     const ItemRows = struct {
@@ -1662,6 +1889,15 @@ pub const Window = struct {
 
     fn roleOf(self: *const Window, index: usize) Role {
         const entry = self.entries[index];
+        const steps = self.stepsAt(entry.key);
+        if (steps == .member or steps == .collapsed) {
+            const range = if (steps == .member) steps.member else steps.collapsed;
+            const last = entry.key.item().order(.from(range.last)) == .eq;
+            if (entry.key.piece != 0) return .{ .piece = .{ .in_run = true, .last = last } };
+            if (entry.key.order(.from(range.first)) != .eq) return .{ .member = .{ .last = last } };
+            const base = if (index == 0) range.first_at else self.entries[index - 1].at;
+            return .{ .first = .{ .open = steps == .member, .group = .{ .first = index, .last = index, .count = range.count, .seconds = range.last_at -| base } } };
+        }
         if (entry.key.piece != 0) return self.pieceRole(index);
         if (!entry.joins_group) return .plain;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return .plain;
@@ -1792,6 +2028,7 @@ pub const Window = struct {
     }
 
     pub fn closedGroupAround(self: *const Window, key: Key) ?Key {
+        if (self.stepsAt(key) == .collapsed) return key;
         const index = self.indexOf(key) orelse return null;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return null;
         const head = self.entries[group.first].key;
@@ -1804,7 +2041,11 @@ pub const Window = struct {
     }
 
     pub fn groupOpen(self: *const Window, key: Key) bool {
-        return self.tools.groupOpen(key);
+        return switch (self.stepsAt(key)) {
+            .member => true,
+            .collapsed, .single => false,
+            .ordinary => self.tools.groupOpen(key),
+        };
     }
 
     fn appendFmt(doc: *FoldDoc, comptime fmt: []const u8, args: anytype) void {
@@ -1993,8 +2234,11 @@ pub const Window = struct {
         }
     };
 
-    fn forgetErrors(self: *Window, removed: []const Stored) void {
-        for (removed) |entry| _ = self.errors.remove(entry.key);
+    fn forgetRows(self: *Window, removed: []const Stored) void {
+        for (removed) |entry| {
+            _ = self.errors.remove(entry.key);
+            _ = self.projected.remove(entry.key);
+        }
     }
 
     fn splice(self: *Window, first: usize, remove: usize, incoming: []const Entry) Error!void {
@@ -2004,9 +2248,11 @@ pub const Window = struct {
         const old_end = if (first + remove < self.count) self.entries[first + remove].offset else self.document.length;
         var added: usize = 0;
         var new_errors: u32 = 0;
+        var new_steps: u32 = 0;
         for (incoming, 0..) |entry, i| {
             if (i != 0) std.debug.assert(incoming[i - 1].key.order(entry.key) == .lt);
             added += plan(entry.text).length;
+            if (entry.steps != .ordinary and !self.projected.contains(entry.key)) new_steps += 1;
             if (entry.key.piece == 0 and entry.error_copy != null and !self.errors.contains(entry.key)) new_errors += 1;
         }
         if (incoming.len != 0) {
@@ -2027,8 +2273,12 @@ pub const Window = struct {
             }
         }
         if (targets_needed > self.targets.len) return error.WindowFull;
+        if (new_steps != 0) self.projected.ensureUnusedCapacity(self.tools.allocator, new_steps) catch return error.WindowFull;
         if (new_errors != 0) self.errors.ensureUnusedCapacity(self.tools.allocator, new_errors) catch return error.WindowFull;
-        self.forgetErrors(self.entries[first..][0..remove]);
+        for (incoming) |entry| if (entry.steps == .member) try self.rememberGroup(entry.steps.member);
+        if (first == 0) self.reopen_above = null;
+        if (first + remove == self.count) self.reopen_below = null;
+        self.forgetRows(self.entries[first..][0..remove]);
         if (remove > incoming.len or length < self.document.length or targets_needed < self.target_count) self.spaceReleased();
         var kept_targets: usize = 0;
         for (self.targets[0..self.target_count]) |target| {
@@ -2049,6 +2299,12 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = plan(entry.text);
+            switch (entry.steps) {
+                .ordinary => {},
+                .single => self.projected.putAssumeCapacity(entry.key, .single),
+                .collapsed => |range| self.projected.putAssumeCapacity(entry.key, .{ .collapsed = range }),
+                .member => self.projected.putAssumeCapacity(entry.key, .member),
+            }
             if (entry.key.piece == 0) if (entry.error_copy) |copy| self.errors.putAssumeCapacity(entry.key, copy);
             self.entries[first + i] = .{ .key = entry.key, .inserted = self.revision, .method = entry.text.method, .offset = offset, .length = p.length, .tight = entry.tight, .ended_turn = entry.ended_turn, .message_key = entry.message_key, .has_source = entry.has_source, .at = entry.at, .joins_group = entry.joins_group, .images = entry.images, .pieces = entry.pieces, .head = if (p.head == entry.text.bytes.len) @intCast(lastLines(entry.text.bytes, entry.head_lines)) else 0 };
             for (entry.messages) |target| {
@@ -4224,4 +4480,206 @@ test "late width refresh remains eligible after an image read failed" {
     window.settleRefreshFailure(window.nextRowRefresh(.wcwidth, true).?, true);
     try testing.expect(window.nextRowRefresh(.wcwidth, true) == null);
     try testing.expect(window.nextRowRefresh(.unicode, true).?.reason == .width);
+}
+
+test "feed_window a 10,000-step range occupies one row, pages in either direction and closes without losing either edge" {
+    var window: Window = .{};
+    defer window.deinit();
+    var anchor: Feed = .{};
+    const range: StepRange = .{ .first = .{ .position = 4, .ordinal = 1 }, .last = .{ .position = 10003, .ordinal = 1 }, .count = 10000, .first_at = 200, .last_at = 365 };
+    const head = Key.from(range.first);
+    const tail = Key.from(range.last);
+    try window.append(&.{ testEntry(3, "before"), Entry.summary(range), testEntry(10004, "after") });
+    window.trim(1, 1);
+    try testing.expectEqual(head, window.low.?);
+    try testing.expectEqual(tail, window.high.?);
+    try testing.expectEqual(1, window.count);
+    try testing.expectEqual(1, window.document.length);
+    const layout: viewport.Layout = .{ .width = 84, .method = .unicode };
+    const fold = window.foldFor(0, layout, .{});
+    try testing.expect(std.mem.indexOf(u8, fold.first.?.doc.text(), "10000 steps") != null);
+    try testing.expectEqual(165, window.roleOf(0).first.group.seconds);
+    var members: [16]Entry = undefined;
+    for (&members, 0..) |*entry, i| {
+        entry.* = .{ .key = .{ .position = 4 + i, .ordinal = 1 }, .text = .{ .bytes = "visible detail\n" }, .joins_group = true, .steps = .{ .member = range } };
+    }
+    try testing.expectEqual(members.len, window.showMembers(range, &members).?);
+    try testing.expectEqual(range.count, window.roleOf(0).first.group.count);
+    try testing.expectEqual(null, window.moreMembers(true));
+    try testing.expectEqual(range, window.moreMembers(false).?);
+    try testing.expectEqual(members[members.len - 1].key, window.high.?);
+    anchor.apply(.{ .pin = .{ .key = members[5].key } });
+    window.trim(4, 2);
+    try testing.expect(window.roleOf(0) == .member);
+    try testing.expectEqual(range, window.moreMembers(true).?);
+    try testing.expectEqual(range, window.moreMembers(false).?);
+    try window.collapse(range, &anchor);
+    try testing.expectEqual(head, anchor.anchor.at.key);
+    try testing.expectEqual(head, window.low.?);
+    try testing.expectEqual(tail, window.high.?);
+    try testing.expectEqual(1, window.count);
+    try testing.expectEqual(1, window.document.length);
+    const newer: Entry = .{ .key = .{ .position = 10004 }, .text = .{ .bytes = "latest step\n" }, .at = 400, .joins_group = true, .steps = .single };
+    try testing.expectEqual(.joined, try window.extendGroup(newer, false, &anchor));
+    try testing.expectEqual(10001, window.roleOf(0).first.group.count);
+    try testing.expectEqual(null, window.showMembers(range, &members));
+    try testing.expectEqual(head, window.entries[0].key);
+    try testing.expectEqual(1, window.projected.count());
+    window.trim(1, 0);
+    try testing.expectEqual(0, window.projected.count());
+}
+
+test "feed_window both boundary items keep their group across piece eviction" {
+    const range: StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 1026, .ordinal = 0 }, .first_at = 1, .last_at = 1025, .count = 1025 };
+    for ([_]u64{ 2, 500, 1026 }) |position| {
+        var window: Window = .{};
+        defer window.deinit();
+        const start: Entry = .{ .key = .{ .position = position }, .text = .{ .bytes = "first part\n" }, .pieces = 2, .joins_group = true, .steps = .{ .member = range } };
+        try window.append(&.{start});
+        try testing.expectEqual(range, window.moreMembers(false).?);
+        const part: Entry = .{ .key = .{ .position = position, .piece = 1 }, .text = .{ .bytes = "last part\n" }, .pieces = 2, .joins_group = true, .steps = .{ .member = window.moreMembers(false).? } };
+        try window.append(&.{part});
+        window.trim(1, 0);
+        try testing.expectEqual(range, window.moreMembers(true).?);
+        try testing.expectEqual(position == range.last.position, window.moreMembers(false) == null);
+        try window.prepend(&.{start});
+        try testing.expectEqual(position == range.first.position, window.moreMembers(true) == null);
+        if (position == range.first.position) try testing.expectEqual(range.count, window.roleOf(0).first.group.count);
+    }
+}
+
+test "feed_window a live batch extends an open group without skipping newly published details" {
+    var window: Window = .{};
+    defer window.deinit();
+    var anchor: Feed = .{};
+    const range: StepRange = .{ .first = .{ .position = 3, .ordinal = 1 }, .last = .{ .position = 3, .ordinal = 2 }, .first_at = 5, .last_at = 6, .count = 2 };
+    try window.append(&.{
+        .{ .key = .from(range.first), .text = .{ .bytes = "one\n" }, .joins_group = true, .steps = .{ .member = range } },
+        .{ .key = .from(range.last), .text = .{ .bytes = "two\n" }, .joins_group = true, .steps = .{ .member = range } },
+    });
+    anchor.apply(.{ .pin = .{ .key = .from(range.last) } });
+    window.high = .from(range.last);
+    window.at_end = true;
+    const more: StepRange = .{ .first = .{ .position = 6, .ordinal = 1 }, .last = .{ .position = 6, .ordinal = 1024 }, .first_at = 8, .last_at = 8, .count = 1024 };
+    try testing.expectEqual(.expand, try window.extendGroup(.summary(more), false, &anchor));
+    window.settle(.forward, false, .{ .complete = false, .low = null, .high = .from(more.last), .at_start = false, .at_end = true });
+    try testing.expectEqual(Key.from(range.last), anchor.anchor.at.key);
+    try testing.expectEqual(Key.from(range.last), window.high.?);
+    try testing.expect(!window.at_end);
+    try testing.expectEqual(1026, window.roleOf(0).first.group.count);
+    const joined = window.moreMembers(false).?;
+    try testing.expectEqual(more.last, joined.last);
+    try window.collapse(joined, &anchor);
+    try testing.expectEqual(1, window.count);
+    try testing.expectEqual(Key.from(more.last), window.high.?);
+    try testing.expectEqual(1026, window.roleOf(0).first.group.count);
+}
+
+test "feed_window an idle fill settles at a margin ending in a gap" {
+    var window: Window = .{};
+    defer window.deinit();
+    for (1..6) |i| try window.append(&.{testEntry(i, "a\n")});
+    window.at_start = true;
+    window.at_end = true;
+    var anchor: Feed = .{};
+    anchor.apply(.{ .pin = .{ .key = .{ .position = 1 } } });
+    window.retainViewport(&anchor, 4, test_layout, .{});
+    try testing.expect(anchor.need(window.heights(test_layout), 4, window.edges()) == .none);
+}
+
+test "feed_window falling back onto a summary never opens empty details" {
+    var window: Window = .{};
+    defer window.deinit();
+    const range: StepRange = .{ .first = .{ .position = 1, .ordinal = 0 }, .last = .{ .position = 11, .ordinal = 0 }, .first_at = 1, .last_at = 11, .count = 11 };
+    try window.append(&.{Entry.summary(range)});
+    try window.openGroupContaining(.from(range.first));
+    try testing.expect(!window.roleOf(0).first.open);
+    try testing.expect(!window.groupOpen(.from(range.first)));
+}
+
+test "feed_window open steps reload from either side after eviction until explicitly collapsed" {
+    const range: StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 3, .ordinal = 0 }, .first_at = 1, .last_at = 11, .count = 2 };
+    const members = [_]Entry{
+        .{ .key = .from(range.first), .text = .{ .bytes = "first\n" }, .joins_group = true, .steps = .{ .member = range } },
+        .{ .key = .from(range.last), .text = .{ .bytes = "last\n" }, .joins_group = true, .steps = .{ .member = range } },
+    };
+    for ([_]bool{ true, false }) |backward| {
+        var window: Window = .{};
+        defer window.deinit();
+        var anchor: Feed = .{};
+        try window.append(&.{ testEntry(1, "before"), Entry.summary(range), testEntry(4, "after") });
+        try testing.expectEqual(2, window.showMembers(range, &members).?);
+        if (backward) window.trim(3, 0) else window.trim(0, 3);
+        try testing.expectEqual(.expand, try window.extendGroup(Entry.summary(range), backward, &anchor));
+        try testing.expectEqual(range, window.moreMembers(backward).?);
+        if (backward) try window.prepend(&members) else try window.append(&members);
+        try testing.expectEqual(null, window.moreMembers(backward));
+        try window.collapse(range, &anchor);
+        if (backward) window.trim(1, 0) else window.trim(0, 1);
+        try testing.expectEqual(.separate, try window.extendGroup(Entry.summary(range), backward, &anchor));
+        try testing.expectEqual(null, window.moreMembers(backward));
+    }
+}
+
+test "feed_window a reopened range keeps its full count when the Host separates steps around undrawn rows" {
+    const step = struct {
+        fn part(at: u64, count: u64) Entry {
+            const key: Key = .{ .position = at };
+            if (count == 1) return .{ .key = key, .text = .{ .bytes = "step\n" }, .at = at, .joins_group = true, .steps = .single };
+            return .summary(.{ .first = key.address(), .last = .{ .position = at + count - 1, .ordinal = 0 }, .first_at = at, .last_at = at + count - 1, .count = count });
+        }
+    }.part;
+    for ([_]u64{ 1, 2 }) |left| for ([_]u64{ 1, 2 }) |right| for ([_]bool{ true, false }) |backward| {
+        var window: Window = .{};
+        defer window.deinit();
+        var anchor: Feed = .{};
+        const older = step(2, left);
+        const newer = step(6, right);
+        try window.append(&.{ testEntry(1, "before"), older });
+        try testing.expectEqual(.joined, try window.extendGroup(newer, false, &anchor));
+        try window.append(&.{testEntry(9, "after")});
+        const range = window.stepsAt(older.key).collapsed;
+        try testing.expectEqual(left + right, range.count);
+        var details: [4]Entry = undefined;
+        const members = details[0..range.count];
+        for (members, 0..) |*entry, i| {
+            const position = if (i < left) 2 + i else 6 + i - left;
+            entry.* = step(position, 1);
+            entry.steps = .{ .member = range };
+        }
+        try testing.expectEqual(members.len, window.showMembers(range, members).?);
+        if (backward) window.trim(members.len + 1, 0) else window.trim(0, members.len + 1);
+        const incoming = if (backward) newer else older;
+        try testing.expectEqual(.expand, try window.extendGroup(incoming, backward, &anchor));
+        try testing.expectEqual(range, window.moreMembers(backward).?);
+        if (backward) try window.prepend(members) else try window.append(members);
+        const heading = window.roleOf(window.indexOf(older.key).?).first;
+        try testing.expect(heading.open);
+        try testing.expectEqual(range.count, heading.group.count);
+        try window.collapse(range, &anchor);
+        if (backward) window.trim(1, 0) else window.trim(0, 1);
+        try testing.expectEqual(.separate, try window.extendGroup(incoming, backward, &anchor));
+    };
+}
+
+test "feed_window an evicted open range grows on a detached scan and survives a reveal of just its last batch" {
+    var window: Window = .{};
+    defer window.deinit();
+    var anchor: Feed = .{};
+    const old: StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 0 }, .count = 2, .first_at = 1, .last_at = 2 };
+    const more: StepRange = .{ .first = .{ .position = 6, .ordinal = 1 }, .last = .{ .position = 6, .ordinal = 3 }, .count = 3, .first_at = 3, .last_at = 3 };
+    const all = Steps.join(old, more);
+    try window.append(&.{ testEntry(1, "before"), .{ .key = .from(old.first), .text = .{ .bytes = "first\n" }, .steps = .{ .member = old } } });
+    window.observeTail(old, false);
+    window.trim(0, 1);
+    window.observeTail(more, true);
+    try testing.expectEqual(.expand, try window.extendGroup(.summary(old), false, &anchor));
+    try testing.expectEqual(all, window.moreMembers(false).?);
+    window.beginReveal();
+    const last = Key.from(more.last);
+    try window.append(&.{.{ .key = last, .text = .{ .bytes = "last\n" }, .steps = .{ .member = more } }});
+    try testing.expectEqual(all, window.moreMembers(true).?);
+    try testing.expectEqual(null, window.moreMembers(false));
+    try window.collapse(window.stepsAt(last).member, &anchor);
+    try testing.expectEqual(all, window.stepsAt(.from(old.first)).collapsed);
 }

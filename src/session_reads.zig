@@ -7,6 +7,7 @@ const protocol_reply = @import("protocol_reply.zig");
 const protocol = @import("protocol.zig");
 const activity_facts = @import("activity_facts.zig");
 const FeedRole = @import("activity_window.zig").FeedRole;
+const ActivityRow = @import("activity_window.zig").Row;
 const content_value = @import("content_value.zig");
 const input_media = @import("input_media.zig");
 const draft_image_store = @import("draft_image_store.zig");
@@ -290,6 +291,7 @@ pub fn permission(raw: *anyopaque, task: *Task) !void {
 fn pageCursor(job: *const Job, plan: FeedPolicy.Page) protocol_reply.ActivityCursor {
     var cursor: protocol_reply.ActivityCursor = .{
         .direction = if (plan.direction == .backward) .backward else .forward,
+        .view = if (job.request.members != null) .expanded else plan.view,
         .limit = plan.limit,
         .kinds = if (plan.kinds == .all) .full else activity_read.conversation,
         .end = if (plan.kinds == .all and plan.continuing) job.request.cursor.end else null,
@@ -322,12 +324,8 @@ pub fn reveal(raw: *anyopaque, task: *Task) !void {
     const key = job.request.reveal.?;
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
-    if (try landAt(job, task, reads, key, .result) != .call) return;
-    _ = try landAt(job, task, reads, (try resultOf(reads, key)) orelse key, .row);
+    try landAt(job, task, reads, key);
 }
-
-const Landing = enum { landed, near, call };
-const CallLands = enum { result, row };
 
 fn exactCursor(previous: *const protocol.ActivityFacts) protocol_reply.ActivityCursor {
     if (previous.count == 0) return .{ .position = 0, .limit = 1 };
@@ -355,35 +353,77 @@ fn nearest(rows: []const RenderedRow, key: Key) ?Key {
     return found;
 }
 
-fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key, call: CallLands) !Landing {
+fn adjacentSteps(reads: client.SessionReads, end: u64, key: Key, direction: @FieldType(protocol.ActivityPage, "direction")) !?feed_window.StepRange {
+    const page = switch (try reads.activityPage(.{ .view = .grouped, .kinds = activity_read.conversation, .end = end, .position = key.position, .ordinal = key.ordinal, .direction = direction, .limit = 1 })) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
+    };
+    if (ActivityRow.count(&page.facts) == 0) return null;
+    return switch (ActivityRow.at(&page.facts, 0)) {
+        .steps => |range| range,
+        .item => |one| if (FeedRole.of(&one.value) == .step) feed_window.Steps.one(.{ .position = one.position, .ordinal = one.ordinal }, one.at) else null,
+    };
+}
+
+fn stepAt(reads: client.SessionReads, key: Key, exact: *const protocol.ActivityFacts) !?feed_window.StepRange {
+    const hit = &exact.items[0];
+    if (FeedRole.of(&hit.value) != .step) return null;
+    var range = feed_window.Steps.one(key, hit.at);
+    if (try adjacentSteps(reads, exact.end, key, .backward)) |previous| range = feed_window.Steps.join(previous, range);
+    if (try adjacentSteps(reads, exact.end, key, .forward)) |next| range = feed_window.Steps.join(range, next);
+    return if (range.count > 1) range else null;
+}
+
+fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !void {
     const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    const exact = switch (try reads.activityPage(exactCursor(&previous.facts))) {
+    var exact = switch (try reads.activityPage(exactCursor(&previous.facts))) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    if (try isCall(&exact.facts, key) and call == .result) return .call;
-    const start = pageStart(&previous.facts);
-    const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
+    const call = try isCall(&exact.facts, key);
+    if (call) {
+        if (try resultOf(reads, &exact.facts.items[0].value.call, exact.facts.end)) |result| exact.facts.items[0] = result;
+    }
+    const item = &exact.facts.items[0];
+    const target: Key = .{ .position = item.position, .ordinal = item.ordinal };
+    job.request.members = try stepAt(reads, target, &exact.facts);
+    const start = if (call or job.request.members != null) beforeItem(target) else pageStart(&previous.facts);
+    const plan: FeedPolicy.Page = if (item.value == .call)
+        .{ .direction = .backward, .kinds = .visible, .started_from = key, .from = key }
+    else
+        .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
     job.request.feed_page = plan;
     try scanAt(job, task, reads, plan);
-    job.result.landed = nearest(job.result.shownRows(), key);
-    job.result.near = job.result.landed == null or job.result.landed.?.order(key) != .eq;
-    return if (job.result.near) .near else .landed;
+    job.result.landed = nearest(job.result.shownRows(), target);
+    job.result.near = job.result.landed == null or job.result.landed.?.order(target) != .eq;
 }
 
-fn resultOf(reads: client.SessionReads, call: Key) !?Key {
-    const after = switch (try reads.activityPage(.{ .position = call.position, .ordinal = call.ordinal, .kinds = .initMany(&.{.tool_result}) })) {
+fn resultOf(reads: client.SessionReads, call: *const protocol.ActivityItem.Call, end: u64) !?protocol.ActivityItem {
+    const after = switch (try reads.activityPage(.{ .end = end, .position = call.position, .kinds = .initOne(.tool_result), .limit = 1 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    for (after.facts.items[0..after.facts.count]) |item| switch (item.value) {
-        .tool_result => |result| if (result.call == call.position) return .{ .position = item.position, .ordinal = item.ordinal },
-        else => {},
+    if (after.facts.count == 0) return null;
+    const first = &after.facts.items[0];
+    if (first.value.tool_result.call == call.position) return first.*;
+    if (first.value.tool_result.call > call.position or call.call_ordinal == 0) return null;
+    const result = switch (try reads.activityPage(.{
+        .view = .expanded,
+        .kinds = activity_read.conversation,
+        .end = first.position,
+        .position = first.position,
+        .ordinal = call.call_ordinal,
+        .limit = 1,
+    })) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
     };
-    return null;
+    if (result.facts.count == 0) return null;
+    const row = &result.facts.items[0];
+    return if (row.value == .tool_result and row.value.tool_result.call == call.position) row.* else null;
 }
 
 pub fn scan(raw: *anyopaque, task: *Task) !void {
@@ -444,6 +484,21 @@ fn readAccepted(requests: client.Requests, paths: *const @import("platform.zig")
     };
 }
 
+fn failureGap(view: protocol.ActivityPage.View, prior: ?u64, position: u64) ?protocol_reply.ActivityCursor {
+    const previous = prior orelse return null;
+    if (view == .raw or previous + 1 == position) return null;
+    return .{ .position = previous, .end = position - 1, .kinds = @import("timer_failures.zig").boundaries, .limit = 1 };
+}
+
+fn previousFailure(reads: client.SessionReads, view: protocol.ActivityPage.View, prior: ?u64, position: u64) !?u64 {
+    const gap = failureGap(view, prior, position) orelse return prior;
+    const between = switch (try reads.activityPage(gap)) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
+    };
+    return if (between.facts.count == 0) prior else null;
+}
+
 fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.Page) !void {
     const page = switch (try reads.activityPage(pageCursor(job, plan))) {
         .page => |page| page,
@@ -456,42 +511,83 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     try job.env.files.inspection.setLength(task.io, 0);
     const toggled = toggledTool(job.request.target);
     const holds_queue = page.facts.work.work.state.holdsQueue();
-    var offset: u64 = 0;
-    var stopped: ?Key = null;
-    var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = !page.kinds.contains(.skill) };
+    var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = page.view != .raw or !page.kinds.contains(.skill) };
     var failures: @import("timer_failures.zig").Page = .{};
-    for (0..page.facts.count) |index| {
-        const item = page.facts.items[feed_scan.readingIndex(page.facts.direction, page.facts.count, index)];
-        const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
-        if (job.result.low == null) job.result.low = key;
-        job.result.high = key;
-        const previous_failure = failures.observe(&item);
-        var row = try scanItem(job, task, reads, &captures, holds_queue, &item, offset, toggled) orelse continue;
-        if (row.error_copy) |*copy| copy.previous_failure = previous_failure;
+    var scan_page: PageScan = .{ .result = &job.result, .plan = plan, .page = &page, .members = job.request.members };
+    while (scan_page.next()) |item| {
+        const previous_failure = failures.observe(item);
+        var row = try scanItem(job, task, reads, &captures, holds_queue, item, job.result.output_length, toggled) orelse continue;
+        if (row.error_copy) |*copy| copy.previous_failure = try previousFailure(reads, page.view, previous_failure, item.position);
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
         }
-        offset = row.offset + row.length;
-        const placement = FeedScan.place(plan, key, row.pieces, row.length);
-        placeRow(&job.result, key, row, placement, &stopped);
-        if (placement.ends_page) break;
+        row.steps = scan_page.stepsFor(&row, job.request.reveal != null) orelse if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
+        if (scan_page.place(row)) break;
     }
-    job.result.output_length = offset;
-    closePage(&job.result, plan, &page, stopped);
+    closePage(&job.result, plan, &page, scan_page.stopped, scan_page.clipped);
 }
 
-fn placeRow(result: *@FieldType(Job, "result"), key: Key, row: RenderedRow, placement: FeedScan.Placement, stopped: *?Key) void {
-    if (placement.restarts) {
-        result.row_count = 0;
-        result.new_rows = 0;
-        result.low = row.key;
+const PageScan = struct {
+    result: *Job.Result,
+    plan: FeedPolicy.Page,
+    page: *const protocol_reply.ActivityPage,
+    members: ?feed_window.StepRange,
+    index: usize = 0,
+    clipped: bool = false,
+    stopped: ?Key = null,
+
+    fn next(self: *PageScan) ?*const activity_facts.Item {
+        const facts = &self.page.facts;
+        const count = ActivityRow.count(facts);
+        while (self.index < count) {
+            const fact = ActivityRow.at(facts, feed_scan.readingIndex(facts.direction, count, self.index));
+            self.index += 1;
+            const key = Key.from(fact.boundary(.backward));
+            if (self.members) |range| {
+                if (key.order(.from(range.first)) == .lt or key.order(.from(range.last)) == .gt) {
+                    self.clipped = true;
+                    continue;
+                }
+            }
+            if (self.result.low == null) self.result.low = key;
+            self.result.high = .from(fact.boundary(.forward));
+            switch (fact) {
+                .item => |item| return item,
+                .steps => |range| _ = self.place(.{ .key = key, .offset = self.result.output_length, .length = 0, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } }),
+            }
+        }
+        return null;
     }
-    result.rows[result.row_count] = row;
-    result.row_count += 1;
-    if (placement.new_row) result.new_rows += 1;
-    if (placement.stops) stopped.* = key;
-}
+
+    fn stepsFor(self: *const PageScan, row: *const RenderedRow, revealing: bool) ?feed_window.Steps {
+        if (self.members) |range| return .{ .member = range };
+        if (!row.joins_group) return row.steps;
+        return switch (self.page.view) {
+            .grouped => .single,
+            .raw => if (revealing) null else row.steps,
+            .expanded => row.steps,
+        };
+    }
+
+    fn place(self: *PageScan, row: RenderedRow) bool {
+        const key = row.key.item();
+        const length = if (row.steps == .collapsed) 1 else row.length;
+        const placement = FeedScan.place(self.plan, key, row.pieces, length);
+        const result = self.result;
+        if (placement.restarts) {
+            result.row_count = 0;
+            result.new_rows = 0;
+            result.low = row.key;
+        }
+        result.rows[result.row_count] = row;
+        result.row_count += 1;
+        result.output_length = row.offset + row.length;
+        if (placement.new_row) result.new_rows += 1;
+        if (placement.stops) self.stopped = key;
+        return placement.ends_page;
+    }
+};
 
 pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
@@ -506,6 +602,7 @@ pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     const wanted = room.cache.neighbour(drawn, edge.piece, plan.direction == .forward) orelse return scanPast(job, task);
     const row = try room.cache.copy(task.io, room.file, wanted, job.env.files.inspection, 0);
     job.result.rows[0] = row;
+    if (job.request.members) |range| job.result.rows[0].steps = .{ .member = range };
     job.result.row_count = 1;
     job.result.low = row.key;
     job.result.high = row.key;
@@ -518,9 +615,15 @@ fn scanPast(job: *Job, task: *Task) !void {
     return scan(job, task);
 }
 
+fn beforeItem(key: Key) ?Key {
+    if (key.ordinal > 1) return .{ .position = key.position, .ordinal = key.ordinal - 1 };
+    if (key.position == 1) return null;
+    return .{ .position = key.position - 1, .ordinal = std.math.maxInt(u64) };
+}
+
 fn exactPage(key: Key) FeedPolicy.Page {
-    const before: Key = if (key.ordinal == 0) .{ .position = key.position - 1, .ordinal = std.math.maxInt(u64) } else .{ .position = key.position, .ordinal = key.ordinal - 1 };
-    return .{ .direction = .forward, .kinds = .visible, .limit = 1, .started_from = before, .from = before };
+    const before = beforeItem(key);
+    return .{ .direction = .forward, .kinds = .visible, .view = .raw, .limit = 1, .started_from = before, .from = before };
 }
 
 pub fn readPosition(raw: *anyopaque, task: *Task) !void {
@@ -533,7 +636,9 @@ pub fn readPosition(raw: *anyopaque, task: *Task) !void {
     if (row.key.item().order(key.item()) != .eq or key.piece >= row.pieces) return;
     if (key.piece != 0) {
         const room = job.env.pieces.?;
+        const steps = row.steps;
         row.* = try room.cache.copy(task.io, room.file, key.piece, job.env.files.inspection, 0);
+        row.steps = steps;
         job.result.low = row.key;
         job.result.high = row.key;
         job.result.output_length = row.length;
@@ -571,8 +676,8 @@ pub fn refreshRows(raw: *anyopaque, task: *Task) !void {
     job.result.output_length = offset;
 }
 
-fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage, stopped: ?Key) void {
-    const edges = FeedScan.edges(plan, page.facts.more, stopped != null);
+fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage, stopped: ?Key, clipped: bool) void {
+    const edges = FeedScan.edges(plan, page.facts.more or clipped, stopped != null);
     result.at_start = edges.at_start;
     result.at_end = edges.at_end;
     if (result.at_end) result.high = if (page.facts.end == 0) null else .{ .position = page.facts.end, .ordinal = std.math.maxInt(u64) };
@@ -600,17 +705,24 @@ fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *con
         .read_tools = job.request.read_tools,
     };
     if (feed_reads.CurrentTake.of(asked)) |take| try readCurrentFacts(job, task, reads, facts, take);
-    const aggregates = facts.aggregates orelse return error.InvalidActivityPage;
-    job.result.calls = aggregates.call_activity;
-    job.result.queued = aggregates.queued;
-    job.result.queue_cutoff = aggregates.as_of;
-    const queued = aggregates.queued;
-    if (queued.count != 0 and queued.newest_admission != job.request.queued_line) {
-        job.result.queued_line = .{ .admission = queued.newest_admission, .line = switch (queued.newest_content orelse return error.InvalidActivityPage) {
-            .value => |value| (try readFirstLine(reads, job, queued.newest_position, value, .fails)).?,
-            .unavailable => plain(session_line.max_line_bytes, View.unavailable_words),
-        } };
+    if (try takeAggregates(&job.result, facts, job.request.queued_line)) |value| {
+        const queued = job.result.queued;
+        job.result.queued_line = .{ .admission = queued.newest_admission, .line = (try readFirstLine(reads, job, queued.newest_position, value, .fails)).? };
     }
+}
+
+fn takeAggregates(result: *Job.Result, facts: *const activity_facts.Page, shown: u64) !?content_value.Value {
+    const aggregates = facts.aggregates orelse return error.InvalidActivityPage;
+    result.calls = aggregates.call_activity;
+    result.queued = aggregates.queued;
+    result.queue_cutoff = aggregates.as_of;
+    const queued = aggregates.queued;
+    if (queued.count == 0 or queued.newest_admission == shown) return null;
+    switch (queued.newest_content orelse return error.InvalidActivityPage) {
+        .value => |value| return value,
+        .unavailable => result.queued_line = .{ .admission = queued.newest_admission, .line = plain(session_line.max_line_bytes, View.unavailable_words) },
+    }
+    return null;
 }
 
 fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, take: feed_reads.CurrentTake) !void {
@@ -663,24 +775,25 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
-    if (job.request.tiles and feed_scan.keeps(capture.length)) try collectItemImages(job, task, reads, item, fold != .closed, &row);
+    if (imageParts(item, job.request.tiles, capture.length, fold != .closed)) |parts| try collectImages(job, task, reads, parts, &row);
     try capture.finish();
-    if (capture.cut or capture.writer != null) {
-        if (capture.diagrams) |batch| batch.discardRow(key);
-    }
+    if (capture.discardedDiagrams()) |batch| batch.discardRow(key);
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
     if (!feed_scan.keeps(row.length)) return null;
     return row;
 }
 
-fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *const activity_facts.Item, open: bool, row: *RenderedRow) !void {
-    switch (item.value) {
-        .received => |message| if (open or message.origin != .peer) try collectImages(job, task, reads, message.content, row),
-        .admission, .user => |message| try collectImages(job, task, reads, message.content, row),
-        .tool_result => |result| if (open) try collectImages(job, task, reads, result.content, row),
-        else => {},
-    }
+fn imageParts(item: *const activity_facts.Item, tiles: bool, length: u64, open: bool) ?content_value.Value.Parts {
+    if (!tiles or !feed_scan.keeps(length)) return null;
+    const content = switch (item.value) {
+        .received => |message| if (open or message.origin != .peer) message.content else return null,
+        .admission, .user => |message| message.content,
+        .tool_result => |result| if (open) result.content else return null,
+        else => return null,
+    };
+    if (content != .value or content.value != .parts) return null;
+    return content.value.parts;
 }
 
 fn messageContent(item: *const activity_facts.Item) content_value.Available {
@@ -733,14 +846,7 @@ fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
     };
 }
 
-fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, content: content_value.Available, row: *RenderedRow) !void {
-    const parts = switch (content) {
-        .value => |value| switch (value) {
-            .parts => |parts| parts,
-            .text => return,
-        },
-        .unavailable => return,
-    };
+fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, parts: content_value.Value.Parts, row: *RenderedRow) !void {
     var images: RowImages = .{};
     listImages(reads, parts, job.env.files.parts, &images) catch |err| return row.images.failed(.list, err);
     row.images = images;
@@ -784,16 +890,21 @@ const ImageSink = struct {
 
 pub fn tool(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
-    const key = job.request.target.?.tool.key;
-    var from: Key = .{ .position = key.position - 1, .ordinal = std.math.maxInt(u64) };
-    while (true) {
-        job.request.feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = from, .from = from };
-        try scan(raw, task);
-        if (job.result.row_count == 1) return;
-        const reached = job.result.high orelse return error.ToolRowMissing;
-        if (job.result.at_end or reached.order(key) != .lt) return error.ToolRowMissing;
-        from = reached;
-    }
+    const key = switch (job.request.target.?) {
+        .tool => |one| one.key,
+        .group => |range| {
+            const head = Key.from(range.first);
+            const before = beforeItem(head);
+            job.request.members = range;
+            job.request.feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = before, .from = before };
+            try scan(raw, task);
+            if (job.result.row_count == 0 or job.result.rows[0].key.order(head) != .eq) return error.ToolRowMissing;
+            return;
+        },
+    };
+    job.request.feed_page = exactPage(key);
+    try scan(raw, task);
+    if (job.result.row_count != 1) return error.ToolRowMissing;
 }
 
 pub fn writeSubmission(view: ?Submission.View, failure: ?[]const u8, out: *std.Io.Writer) !void {
@@ -989,6 +1100,10 @@ const RowCapture = struct {
     fn closingMark(cut: bool, closing: ?View.Collapsed, marks: usize, length: u64) ?View.Collapsed {
         if (!cut or marks == @typeInfo(@FieldType(RenderedRow, "collapsed_targets")).array.len) return null;
         return if (length + show_less.len <= feed_window.row_capacity) closing else null;
+    }
+
+    fn discardedDiagrams(self: *const @This()) @TypeOf(self.diagrams) {
+        return if (self.cut or self.writer != null) self.diagrams else null;
     }
 
     fn finish(self: *@This()) !void {
@@ -1453,7 +1568,7 @@ const FakeHost = struct {
 
     const PageFault = enum { cancel, instance, generation, end };
     const ImageStage = enum { list, first, second };
-    const Tail = struct { value: protocol.ActivityItem.Value, excluded_at: ?u64 = null, applied_at: ?u64 = null };
+    const Tail = struct { value: protocol.ActivityItem.Value, batch_size: u64 = 1, excluded_at: ?u64 = null, applied_at: ?u64 = null };
     const text = "please wait\nfor the build";
 
     fn content() content_value.Reference {
@@ -1478,12 +1593,22 @@ const FakeHost = struct {
 
     const Row = struct { position: u64, ordinal: u64 = 0 };
 
-    fn step(row: Row, end: u64, direction: @FieldType(protocol.ActivityFacts, "direction")) ?Row {
-        const following: Row = switch (direction) {
-            .forward => .{ .position = row.position + 1 },
-            .backward => if (row.position <= 1) return null else .{ .position = row.position - 1 },
+    fn edge(self: *const FakeHost, position: u64, direction: @FieldType(protocol.ActivityFacts, "direction")) Row {
+        if (position <= self.history) return .{ .position = position };
+        const tail = self.tail[position - self.history - 1];
+        if (tail.value != .tool_result) return .{ .position = position };
+        return .{ .position = position, .ordinal = if (direction == .forward) 1 else tail.batch_size };
+    }
+
+    fn step(self: *const FakeHost, row: Row, end: u64, direction: @FieldType(protocol.ActivityFacts, "direction")) ?Row {
+        if (row.ordinal != 0) {
+            if (direction == .backward and row.ordinal > 1) return .{ .position = row.position, .ordinal = row.ordinal - 1 };
+            if (direction == .forward and row.ordinal < self.edge(row.position, .backward).ordinal) return .{ .position = row.position, .ordinal = row.ordinal + 1 };
+        }
+        return switch (direction) {
+            .forward => if (row.position < end) self.edge(row.position + 1, direction) else null,
+            .backward => if (row.position > 1) self.edge(row.position - 1, direction) else null,
         };
-        return if (following.position <= end) following else null;
     }
 
     fn item(self: *const FakeHost, row: Row, end: u64) protocol.ActivityItem {
@@ -1508,32 +1633,56 @@ const FakeHost = struct {
             value.admission.state = .applied;
             value.admission.turn = 1;
         };
-        return .{ .position = position, .ordinal = if (value == .tool_result) 1 else row.ordinal, .at = 1, .value = value };
+        if (value == .tool_result and row.ordinal > 1) value.tool_result.call += row.ordinal - 1;
+        return .{ .position = position, .ordinal = if (value == .tool_result) @max(row.ordinal, 1) else row.ordinal, .at = 1, .value = value };
     }
 
-    fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
+    fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), view: protocol.ActivityPage.View, kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
         var facts: protocol.ActivityFacts = .{ .end = end, .direction = direction };
         var next: ?Row = if (ordinal) |at| first: {
             if (position != 0 and position <= end) {
-                const current = self.item(.{ .position = position }, end).ordinal;
-                if (if (direction == .forward) current > at else current < at) break :first .{ .position = position };
+                const current = self.edge(position, direction);
+                if (if (direction == .forward) current.ordinal > at else current.ordinal < at) break :first current;
             }
-            break :first step(.{ .position = position, .ordinal = at }, end, direction);
+            break :first self.step(.{ .position = position, .ordinal = at }, end, direction);
         } else switch (direction) {
-            .forward => step(.{ .position = position }, end, direction),
-            .backward => if (position != 0) step(.{ .position = position }, end, direction) else if (end >= 1) .{ .position = end } else null,
+            .forward => self.step(.{ .position = position }, end, direction),
+            .backward => if (position != 0) self.step(.{ .position = position }, end, direction) else if (end >= 1) self.edge(end, direction) else null,
         };
         while (next) |row| {
             const value = self.item(row, end);
-            if (kinds.contains(std.meta.activeTag(value.value))) {
-                if (facts.count == limit) break;
+            if (kinds.contains(std.meta.activeTag(value.value)) and (view == .raw or FeedRole.of(&value.value) != .hidden)) {
+                if (ActivityRow.count(&facts) == limit) break;
+                if (view == .grouped and FeedRole.of(&value.value) == .step) {
+                    var range = feed_window.Steps.one(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
+                    var after = self.step(row, end, direction);
+                    while (after) |other| {
+                        const neighbor = self.item(other, end);
+                        switch (FeedRole.of(&neighbor.value)) {
+                            .hidden => {
+                                after = self.step(other, end, direction);
+                                continue;
+                            },
+                            .step => {},
+                            else => break,
+                        }
+                        const one = feed_window.Steps.one(.{ .position = neighbor.position, .ordinal = neighbor.ordinal }, neighbor.at);
+                        range = if (direction == .forward) feed_window.Steps.join(range, one) else feed_window.Steps.join(one, range);
+                        after = self.step(other, end, direction);
+                    }
+                    if (range.count > 1) {
+                        facts.groups[ActivityRow.count(&facts)] = range;
+                        next = after;
+                        continue;
+                    }
+                }
                 facts.items[facts.count] = value;
                 facts.count += 1;
             }
-            next = step(row, end, direction);
+            next = self.step(row, end, direction);
         }
         facts.more = next != null;
-        const boundary = activity_facts.Aggregates.position(end, direction == .forward, facts.more, if (facts.count == 0) null else facts.items[facts.count - 1].position);
+        const boundary = activity_facts.Aggregates.position(end, direction == .forward, facts.more, if (ActivityRow.count(&facts) == 0) null else ActivityRow.at(&facts, ActivityRow.count(&facts) - 1).boundary(direction).position);
         var aggregates: activity_facts.Aggregates = .{ .as_of = boundary };
         for (self.tail, @as(usize, @intCast(self.history)) + 1..) |_, at| {
             if (at > boundary) break;
@@ -1581,7 +1730,7 @@ const FakeHost = struct {
         }
         var storage: [4096]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&storage);
-        const Cursor = struct { end: ?[]const u8 = null, position: []const u8, ordinal: ?[]const u8 = null, direction: []const u8 = "forward", kinds: []const protocol.ActivityItem.Kind = &.{}, limit: []const u8 = "16" };
+        const Cursor = struct { end: ?[]const u8 = null, position: []const u8, ordinal: ?[]const u8 = null, direction: []const u8 = "forward", view: protocol.ActivityPage.View = .raw, kinds: []const protocol.ActivityItem.Kind = &.{}, limit: []const u8 = "16" };
         const cursor = try std.json.parseFromSliceLeaky(Cursor, fixed.allocator(), request.body, .{ .ignore_unknown_fields = true });
         const position = try std.fmt.parseInt(u64, cursor.position, 10);
         if (request.is("/v1/activity-page")) {
@@ -1590,7 +1739,7 @@ const FakeHost = struct {
             const ordinal = if (cursor.ordinal) |value| try std.fmt.parseInt(u64, value, 10) else null;
             var kinds: protocol.ActivityPage.Kinds = .{};
             for (cursor.kinds) |kind| kinds.insert(kind);
-            var facts = self.page(end, position, ordinal, if (std.mem.eql(u8, cursor.direction, "backward")) .backward else .forward, kinds, try std.fmt.parseInt(u8, cursor.limit, 10));
+            var facts = self.page(end, position, ordinal, if (std.mem.eql(u8, cursor.direction, "backward")) .backward else .forward, cursor.view, kinds, try std.fmt.parseInt(u8, cursor.limit, 10));
             facts.work.read_version.generation = self.pages;
             if (self.pages == 3) if (self.page_fault) |fault| switch (fault) {
                 .cancel => return self.page_task.?.cancel(),
@@ -1863,7 +2012,7 @@ test "CLI-35 an Activity read keeps its resolved Store across alias retarget" {
             var arena = std.heap.FixedBufferAllocator.init(&storage);
             const body = try std.json.parseFromSliceLeaky(struct { store: []const u8 }, arena.allocator(), request.body, .{ .ignore_unknown_fields = true });
             const fixture: FakeHost = .{ .history = 50, .tail = &.{}, .end = 50 };
-            var page = fixture.page(50, 25, null, .backward, .full, 7);
+            var page = fixture.page(50, 25, null, .backward, .raw, .full, 7);
             try page.work.workspace.set(body.store);
             var output = std.Io.Writer.Allocating.init(std.testing.allocator);
             defer output.deinit();
@@ -1936,7 +2085,7 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
             const request = try fake_host.readRequest(fd, &buffer) orelse return;
             var storage: [4096]u8 = undefined;
             var arena = std.heap.FixedBufferAllocator.init(&storage);
-            const Cursor = struct { store: []const u8, session: []const u8, action: ?[]const u8 = null, end: ?[]const u8 = null, position: ?[]const u8 = null, ordinal: ?[]const u8 = null, direction: []const u8 = "forward", kinds: []const protocol.ActivityItem.Kind = &.{}, limit: []const u8 = "16" };
+            const Cursor = struct { store: []const u8, session: []const u8, action: ?[]const u8 = null, end: ?[]const u8 = null, position: ?[]const u8 = null, ordinal: ?[]const u8 = null, direction: []const u8 = "forward", view: protocol.ActivityPage.View = .raw, kinds: []const protocol.ActivityItem.Kind = &.{}, limit: []const u8 = "16" };
             const wire = try std.json.parseFromSliceLeaky(Cursor, arena.allocator(), request.body, .{ .ignore_unknown_fields = true });
             try std.testing.expectEqualStrings(self.root, wire.store);
             try std.testing.expectEqualStrings("k7m2qx", wire.session);
@@ -1958,7 +2107,7 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
                     const ordinal = if (wire.ordinal) |value| try std.fmt.parseInt(u64, value, 10) else null;
                     var kinds: protocol.ActivityPage.Kinds = .{};
                     for (wire.kinds) |kind| kinds.insert(kind);
-                    page = fixture.page(end, position, ordinal, if (std.mem.eql(u8, wire.direction, "backward")) .backward else .forward, kinds, try std.fmt.parseInt(u8, wire.limit, 10));
+                    page = fixture.page(end, position, ordinal, if (std.mem.eql(u8, wire.direction, "backward")) .backward else .forward, wire.view, kinds, try std.fmt.parseInt(u8, wire.limit, 10));
                 }
                 if (self.mode != .permission and self.page_count == 1 and !self.retarget_after_stop_search) try self.retarget();
                 if (self.mode == .stop and self.page_count == 2 and self.retarget_after_stop_search) try self.retarget();
@@ -3069,6 +3218,39 @@ test "Activity reveal seeks a bounded window and requires the exact identity" {
     try std.testing.expectError(error.ActivityTargetMissing, host.readWith(&missing, reveal));
 }
 
+test "Activity reveal opens a middle step with its full range and reads no hidden content" {
+    const search = try protocol.ToolLine.plain("Search");
+    const tail = [_]FakeHost.Tail{
+        .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = 1 }, .action = .{ .kind = .search } } } },
+        .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .failed, .sign = .failed, .publication_position = 2 }, .action = .{ .kind = .search } } } },
+        .{ .value = .{ .hosted_call = .{ .presentation = .{ .line = search, .code = .succeeded, .sign = .finished, .publication_position = 3 }, .action = .{ .kind = .search } } } },
+        .{ .value = .{ .assistant = .{ .content = .{ .value = FakeHost.textValue() }, .final = true } } },
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
+    const key: Key = .{ .position = 2 };
+    var job: Job = .{ .request = .{ .reveal = key } };
+    try host.readWith(&job, reveal);
+    try std.testing.expectEqual(key, job.result.landed.?);
+    try std.testing.expect(!job.result.near);
+    try std.testing.expectEqual(2, job.result.row_count);
+    try std.testing.expectEqual(0, host.contents);
+    for (job.result.shownRows()) |row| {
+        try std.testing.expectEqual(3, row.steps.member.count);
+        try std.testing.expectEqual(1, row.steps.member.first.position);
+        try std.testing.expectEqual(3, row.steps.member.last.position);
+    }
+    try std.testing.expect(!job.result.at_end);
+    for (1..4) |position| {
+        const pin: Key = .{ .position = position };
+        var restored: Job = .{ .request = .{ .reveal = pin } };
+        try host.readWith(&restored, readPosition);
+        try std.testing.expectEqual(pin, restored.result.landed.?);
+        try std.testing.expectEqual(1, restored.result.row_count);
+        try std.testing.expect(restored.result.rows[0].steps == .member);
+        try std.testing.expectEqual(job.result.rows[0].steps.member, restored.result.rows[0].steps.member);
+    }
+}
+
 test "Activity reveal of an invisible admission or running call lands on the preceding row" {
     const Action = struct {
         pub fn run(_: *@This(), host: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
@@ -3092,6 +3274,28 @@ test "Activity reveal of an invisible admission or running call lands on the pre
         var action: Action = .{};
         try host.withHost(&action);
     }
+}
+
+test "Activity reveal of an unanswered call leaves later messages reachable" {
+    const message: FakeHost.Tail = .{ .value = .{ .assistant = .{ .content = .{ .value = FakeHost.textValue() }, .final = true } } };
+    const tail = [_]FakeHost.Tail{
+        message,
+        .{ .value = .{ .call = .{ .position = 2, .operation = 1, .turn = 1, .call_ordinal = 0, .action = 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } } },
+        message,
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
+    var job: Job = .{ .request = .{ .reveal = .{ .position = 2 } } };
+    try host.readWith(&job, reveal);
+    try std.testing.expect(job.result.near);
+    try std.testing.expectEqual(Key{ .position = 1 }, job.result.landed.?);
+    try std.testing.expect(!job.result.at_end);
+    try std.testing.expectEqual(job.result.landed, job.result.high);
+    const edge = job.result.high;
+    job = .{ .request = .{ .feed_read = .fill_below, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = edge, .from = edge } } };
+    try host.read(&job);
+    try std.testing.expectEqual(1, job.result.row_count);
+    try std.testing.expectEqual(Key{ .position = 3 }, job.result.shownRows()[0].key);
+    try std.testing.expect(job.result.at_end);
 }
 
 test "Activity reveal of a call lands on the tool row of the result that answers it" {
@@ -3121,6 +3325,26 @@ test "Activity reveal of a call lands on the tool row of the result that answers
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
     var action: Action = .{};
     try host.withHost(&action);
+}
+
+test "Activity reveal seeks a result after the first page of a folded tool batch" {
+    const size = 5 * protocol.ActivityPage.items + 1;
+    const line = try protocol.ToolLine.plain("Check step");
+    const tail = try std.testing.allocator.alloc(FakeHost.Tail, size + 1);
+    defer std.testing.allocator.free(tail);
+    for (tail[0..size], 0..) |*entry, ordinal| {
+        entry.* = .{ .value = .{ .call = .{ .position = ordinal + 1, .operation = 1, .turn = 1, .call_ordinal = ordinal, .action = ordinal + 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } } };
+    }
+    tail[size] = .{ .batch_size = size, .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = FakeHost.content() } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = tail.len }, .call = 1, .input = .unavailable } } };
+    for ([_]u64{ 1, 16, 17, 41, size }) |position| {
+        var host: FakeHost = .{ .history = 0, .tail = tail, .end = tail.len };
+        var job: Job = .{ .request = .{ .reveal = .{ .position = position } } };
+        try host.readWith(&job, reveal);
+        try std.testing.expect(!job.result.near);
+        try std.testing.expectEqual(Key{ .position = tail.len, .ordinal = position }, job.result.landed.?);
+        try std.testing.expectEqual(size, job.result.shownRows()[0].steps.member.count);
+        try std.testing.expect(host.pages <= 8);
+    }
 }
 
 test "session_reads row caps never split UTF-8 scalars or presentation controls" {
@@ -3566,7 +3790,7 @@ test "session_reads native queued personal bands preserve peer presentation and 
 }
 
 test "session_reads hides every background Action admission without fetching content" {
-    for ([_]bool{ false, true }) |held| {
+    for ([_]protocol.ActivityPage.View{ .raw, .grouped }) |view| for ([_]bool{ false, true }) |held| {
         for ([_]protocol.ActivityItem.Kind{ .received, .user }) |kind| for (std.enums.values(@FieldType(protocol.ActivityItem.Message, "state"))) |state| {
             if (kind == .user and state != .applied) continue;
             var background = FakeHost.message(7).admission;
@@ -3580,16 +3804,16 @@ test "session_reads hides every background Action admission without fetching con
             };
             const tail = [_]FakeHost.Tail{.{ .value = value }};
             var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .held = held, .refuse_content = true };
-            var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+            var job: Job = .{ .request = .{ .opening = true, .feed_page = .{ .direction = .backward, .kinds = .all, .view = view, .started_from = null, .from = null }, .line_read = .{ .revision = 1, .end = 1 } } };
             try host.read(&job);
             try std.testing.expectEqual(@as(usize, 0), host.contents);
             try std.testing.expectEqual(@as(usize, 0), job.result.row_count);
             try std.testing.expectEqual(@as(u64, 0), job.result.queued.count);
             try std.testing.expect(job.result.queued_line == null);
-            try std.testing.expectEqualDeep(@as(?Key, .{ .position = 1 }), job.result.low);
+            try std.testing.expectEqualDeep(@as(?Key, if (view == .raw) .{ .position = 1 } else null), job.result.low);
             try std.testing.expectEqual(@as(u64, 1), job.result.cursor.position);
         };
-    }
+    };
 }
 
 test "session_reads queued summary ignores background Actions among person and peer Messages" {
@@ -3648,10 +3872,17 @@ test "session_reads advances through pages containing only hidden background Act
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 21, .held = true };
     var job: Job = .{ .request = .{ .line_read = .{ .revision = 1, .end = 21 } } };
     try host.read(&job);
+    try std.testing.expectEqual(@as(u64, 21), job.result.cursor.position);
+    try std.testing.expect(job.result.at_end and job.result.row_count == 0);
+    try std.testing.expectEqual(1, host.pages);
+    job.result = .{};
+    job.request.feed_page = .{ .direction = .forward, .kinds = .all, .view = .raw, .started_from = null, .from = null };
+    try host.read(&job);
     try std.testing.expectEqual(@as(usize, 0), job.result.row_count);
     try std.testing.expectEqual(@as(u64, 16), job.result.cursor.position);
     try std.testing.expect(!job.result.at_end);
     job.request.cursor = job.result.cursor;
+    job.request.feed_page = null;
     job.result = .{};
     try host.read(&job);
     try std.testing.expectEqual(@as(u64, 21), job.result.cursor.position);
@@ -3817,7 +4048,14 @@ test "peer activity joins settled work through the feed scan" {
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     try host.read(&job);
     try std.testing.expectEqual(@as(usize, 0), host.contents);
-    try std.testing.expectEqual(@as(usize, 3), job.result.row_count);
+    try std.testing.expectEqual(1, job.result.row_count);
+    const range = job.result.rows[0].steps.collapsed;
+    try std.testing.expectEqual(3, range.count);
+    try std.testing.expectEqual(1, job.result.new_rows);
+    try std.testing.expectEqualStrings("", host.shown);
+    job = .{ .request = .{ .target = .{ .group = range } } };
+    try host.readWith(&job, tool);
+    try std.testing.expectEqual(3, job.result.row_count);
     for (job.result.rows[0..3], 0..) |row, i| {
         const bytes = host.shown[@intCast(row.offset)..][0..@intCast(row.length)];
         const marker = if (i == 2) tool_fold.row_marker else tool_fold.heading_marker;
@@ -3829,19 +4067,17 @@ test "peer activity joins settled work through the feed scan" {
     for (job.result.rows[0..3], &docs, &entries) |row, *doc, *entry| {
         try doc.append(host.shown[@intCast(row.offset)..][0..@intCast(row.length)]);
         try doc.prepare();
-        entry.* = .{ .key = row.key, .text = feed_window.Text.fromDocument(doc), .has_source = row.has_source, .tight = row.tight, .joins_group = row.joins_group, .at = row.at };
+        entry.* = .{ .key = row.key, .text = feed_window.Text.fromDocument(doc), .has_source = row.has_source, .tight = row.tight, .joins_group = row.joins_group, .steps = row.steps, .at = row.at };
     }
     try std.testing.expect(std.mem.indexOf(u8, host.shown, TerminalText.session_link ++ "9f8e7d") != null);
     var window: feed_window.Window = .{};
-    try window.append(entries[1..]);
-    try window.prepend(entries[0..1]);
+    defer window.deinit();
+    try window.append(&.{.summary(range)});
     const layout: Viewport.Layout = .{ .width = 80, .method = .unicode };
     const closed = window.heights(layout);
-    try std.testing.expectEqual(@as(u32, 1), closed[0].lines[0]);
-    try std.testing.expectEqual(@as(usize, 0), closed[1].lines.len);
-    try std.testing.expectEqual(@as(usize, 0), closed[2].lines.len);
-    defer window.deinit();
-    try window.toggleGroup(entries[0].key);
+    try std.testing.expectEqual(1, closed.len);
+    try std.testing.expectEqual(1, closed[0].lines[0]);
+    try std.testing.expectEqual(3, window.showMembers(range, &entries).?);
     const opened = window.heights(layout);
     try std.testing.expectEqual(@as(u32, 2), opened[0].lines[0]);
     try std.testing.expectEqualSlices(u32, &.{1}, opened[1].lines);
@@ -3953,6 +4189,12 @@ test "a sparse tail reaches the feed before visible history through backward Act
     }
     var host: FakeHost = .{ .history = 315, .history_users = true, .tail = &tail, .end = 331, .held = true };
     var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 331 } } };
+    try host.read(&job);
+    try std.testing.expectEqual(16, job.result.row_count);
+    try std.testing.expectEqual(315, job.result.shownRows()[15].key.position);
+    try std.testing.expectEqual(1, host.pages);
+    job.result = .{};
+    job.request.feed_page = .{ .direction = .backward, .kinds = .all, .view = .raw, .started_from = null, .from = null };
     try host.read(&job);
     try std.testing.expectEqual(0, job.result.row_count);
     try std.testing.expect(!job.result.at_start and job.result.at_end);
@@ -4126,7 +4368,7 @@ test "captured commands reuse Activity facts across direction, filtered pages an
             for ([_]u8{ 1, 16 }) |limit| {
                 var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, "hidden", input, "hidden" } };
                 const edge: ?Key = if (backward and limit == 1) .{ .position = 4 } else null;
-                var job: Job = .{ .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
+                var job: Job = .{ .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .view = if (filtered) .grouped else .raw, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
                 try host.read(&job);
                 const expected: usize = if (limit == 1) 1 else 2;
                 try std.testing.expectEqual(expected, job.result.row_count);
@@ -4215,7 +4457,7 @@ test "captured commands continue through filtered and split pages and discard in
         for ([_]bool{ false, true }) |backward| {
             for ([_]u8{ 1, 16 }) |limit| {
                 const edge: ?Key = if (backward and !filtered) .{ .position = @as(u64, limit) + 1 } else null;
-                var job: Job = .{ .env = .{ .init = imageInit(std.testing.io) }, .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
+                var job: Job = .{ .env = .{ .init = imageInit(std.testing.io) }, .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .view = if (filtered) .grouped else .raw, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
                 var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{input} };
                 try host.read(&job);
                 try std.testing.expectEqual(1, job.result.row_count);
@@ -4260,7 +4502,7 @@ test "captured commands account for omitted source without binding a clipped lab
             if (expanded) try tools.set(.{ .position = 1 }, .{ .open = true });
             job.request.expansions = tools.read();
             try host.read(&job);
-            try std.testing.expectEqual(1, host.pages);
+            try std.testing.expectEqual(2, host.pages);
             var targets = std.mem.splitSequence(u8, host.shown, TerminalText.link_open);
             _ = targets.next();
             var count: usize = 0;
@@ -4292,8 +4534,14 @@ test "captured commands skip filtered gaps without a possible reference" {
 }
 
 test "timer failures in a backward Activity scan retain consecutive links and split on hidden success" {
-    var tail: [4]FakeHost.Tail = undefined;
+    var tail: [6]FakeHost.Tail = undefined;
     for (&tail, 1..) |*row, turn| {
+        if (turn == 5) {
+            var background = FakeHost.message(turn).admission;
+            background.origin = .{ .action = 19 };
+            row.* = .{ .value = .{ .received = background } };
+            continue;
+        }
         row.* = .{ .value = .{ .turn_ended = if (turn == 3) .{
             .session = try .from("k7m2qx"),
             .turn = turn,
@@ -4309,15 +4557,16 @@ test "timer failures in a backward Activity scan retain consecutive links and sp
             .code = try .from("provider_failure"),
             .content = null,
             .timer_update = true,
-            .timer_source = .{ .action_id = 9, .ordinal = if (turn == 4) 3 else turn, .settings_revision = 1 },
+            .timer_source = .{ .action_id = 9, .ordinal = if (turn == 6) 4 else if (turn == 4) 3 else turn, .settings_revision = 1 },
             .diagnostic = .{ .subject = .{ .model = .{ .operation = turn, .attempt = 1 } }, .observed_at = 42, .evidence = .{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } } },
         } } };
     }
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     try host.read(&job);
-    try std.testing.expectEqual(3, job.result.row_count);
-    for (job.result.rows[0..3], [_]?u64{ null, 1, null }) |row, expected| {
+    try std.testing.expectEqual(4, job.result.row_count);
+    try std.testing.expectEqual(3, host.pages);
+    for (job.result.rows[0..4], [_]?u64{ null, 1, null, 4 }) |row, expected| {
         try std.testing.expectEqual(expected, row.error_copy.?.previous_failure);
     }
 }

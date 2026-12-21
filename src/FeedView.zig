@@ -4836,6 +4836,26 @@ test "FeedView semantic selection excludes folded tool details and the generated
     });
 }
 
+test "FeedView drag copy and Alt-drag quote skip a closed range spanning many pages" {
+    const gpa = std.testing.allocator;
+    const window = try testWindow();
+    defer gpa.destroy(window);
+    defer window.deinit();
+    const range: resident.StepRange = .{ .first = .{ .position = 2, .ordinal = 0 }, .last = .{ .position = 10001, .ordinal = 0 }, .count = 10000, .first_at = 10, .last_at = 30 };
+    try window.append(&.{
+        .{ .key = .{ .position = 1 }, .text = .{ .bytes = "start\n" }, .tight = true },
+        .summary(range),
+        .{ .key = .{ .position = 10002 }, .text = .{ .bytes = "finish\n" }, .tight = true },
+    });
+    try SelectionWitness.checkWindow(window, .end, 32, 3, .{
+        .from = .{ .x = 0, .y = 0 },
+        .to = .{ .x = 5, .y = 2 },
+        .text = "start\nfinish",
+        .draft = "> start\n> finish\n",
+        .highlight = &.{ "#####", "", "######" },
+    });
+}
+
 test "FeedView semantic selection distinguishes message caps from empty body lines" {
     const text = "start\n" ++ PendingText.user_message_on ++ "\nbody\n\n" ++ PendingText.user_message_off ++ "next\n";
     try SelectionWitness.check(text, 16, .{

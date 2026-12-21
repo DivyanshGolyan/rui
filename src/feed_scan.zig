@@ -47,7 +47,10 @@ pub fn Scan(comptime Cursor: type) type {
         pub fn edges(page: Page, more: bool, stopped: bool) Edges {
             return .{
                 .at_start = page.direction == .backward and !more and !stopped,
-                .at_end = (page.direction == .backward or !more) and !(page.direction == .forward and stopped),
+                .at_end = switch (page.direction) {
+                    .backward => page.from == null,
+                    .forward => !more and !stopped,
+                },
             };
         }
     };
@@ -123,7 +126,7 @@ test "a row in pieces stops the scan: forward it ends the page, backward it rest
     }
 }
 
-test "a page is at the start only going backward with no more and no stop, and at the end unless a forward scan stopped or more follows" {
+test "feed_scan only backward pages from the tail and completed forward pages cover the end" {
     const Want = TestScan.Edges;
     const Case = struct { direction: @FieldType(TestScan.Page, "direction"), more: bool, stopped: bool, want: Want };
     const cases = [_]Case{
@@ -139,5 +142,10 @@ test "a page is at the start only going backward with no more and no stop, and a
     for (cases) |case| {
         const page: TestScan.Page = .{ .direction = case.direction, .kinds = .all, .started_from = null, .from = null };
         try std.testing.expectEqual(case.want, TestScan.edges(page, case.more, case.stopped));
+        var interior = page;
+        interior.from = .{ .position = 5 };
+        var expected = case.want;
+        if (page.direction == .backward) expected.at_end = false;
+        try std.testing.expectEqual(expected, TestScan.edges(interior, case.more, case.stopped));
     }
 }

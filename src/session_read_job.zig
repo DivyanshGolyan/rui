@@ -70,6 +70,7 @@ pub const Request = struct {
     reveal: ?Key = null,
     row_refresh: ?feed_window.Window.RowRefresh = null,
     target: ?Target = null,
+    members: ?feed_window.StepRange = null,
     expansions: feed_window.Tools.Read = .{},
     recall: ?Input.Step = null,
     queued_line: u64 = 0,

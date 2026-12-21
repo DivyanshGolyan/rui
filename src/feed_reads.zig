@@ -290,6 +290,7 @@ pub fn Policy(comptime Cursor: type) type {
         pub const Page = struct {
             direction: enum { backward, forward },
             kinds: enum { all, visible },
+            view: activity.ActivityPage.View = .grouped,
             limit: u8 = activity.ActivityPage.items,
             started_from: ?Cursor,
             from: ?Cursor,
