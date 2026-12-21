@@ -694,6 +694,9 @@ ISOLATED_EXECUTION_TARGETS = {"check", "check-full", "admission-debug-integratio
                               "transport-h2-integration", "codex-h2-integration", "upgrade-integration"}
 
 
+TIMED_HOST_TARGETS = ("skills-integration",)
+
+
 class ExecutionBatch(NamedTuple):
     args: list[str]
     process_phase: str | None = None
@@ -703,7 +706,10 @@ def execution_groups(batches, *, overlap_darwin_execution=False):
     if not overlap_darwin_execution or len(batches) < 2 or batches[1][0] in ISOLATED_EXECUTION_TARGETS:
         return [(ExecutionBatch(batch),) for batch in batches]
     processes, shared, *remaining = batches
+    timed = [target for target in shared if target in TIMED_HOST_TARGETS]
+    shared = [target for target in shared if target not in TIMED_HOST_TARGETS]
     initial = (ExecutionBatch([processes[0], *shared, *processes[1:]], "batch"),
+               *(ExecutionBatch([target]) for target in timed),
                ExecutionBatch(processes, "exclusive"))
     return [initial, *((ExecutionBatch(batch),) for batch in remaining)]
 

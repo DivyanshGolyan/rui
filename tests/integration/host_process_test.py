@@ -104,6 +104,30 @@ def prove_wait_deadline():
     print("wait_for budgets: a deadline refuses ready evidence returned at or after it; a timeout keeps a late ready result")
 
 
+def prove_wait_names_live_hosts():
+    def timeout_text(**kwargs):
+        try:
+            wait_for(lambda: False, "never", timeout=0.05, **kwargs)
+        except host_process.WaitTimeout as error:
+            return str(error)
+        raise AssertionError("wait_for accepted False")
+
+    hosts = [start_ready_process(child("print('ready', flush=True); time.sleep(60)"))[0] for _ in range(2)]
+    exited, _ = start_ready_process(child("print('ready', flush=True)"))
+    exited.wait(5)
+    try:
+        text = timeout_text()
+        for host in hosts:
+            report = text.partition(f"\nHost {host.pid} waits:\n")[2].partition("\nHost ")[0]
+            assert str(host.pid) in report, (host.pid, text)
+        assert f"Host {exited.pid} " not in text, text
+        assert "waits:" not in timeout_text(hosts=False)
+    finally:
+        dispose_all(*(lambda host=host: stop_process(host) for host in (*hosts, exited)))
+    assert "waits:" not in timeout_text(), "a stopped Host was sampled"
+    print("wait_for timeouts: every live started Host reports where it waits, and stopped or exited ones do not")
+
+
 def prove_wait_hooks():
     events = []
     watched = [123]
@@ -178,6 +202,7 @@ def prove_short_interface_directory():
 def main():
     prove_short_interface_directory()
     prove_wait_deadline()
+    prove_wait_names_live_hosts()
     prove_wait_hooks()
     prove_dispose_all()
     prove_peer_disconnects()

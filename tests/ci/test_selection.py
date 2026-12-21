@@ -2149,6 +2149,16 @@ fi
 if [ "$CHECK_OVERLAP" = 1 ]; then
     touch "$GATE_DIR/$identity.started"
     case "$TEST_PART:$identity" in
+        parallel-execution:dispatch_integration.py:*)
+            touch "$GATE_DIR/isolated.started"
+            for peer in read_image_integration.py bash_owner_integration.py bash_integration.py \
+                    bash_environment_integration.py bash_lifecycle_integration.py bash_recovery_integration.py \
+                    codex_integration.py control_integration.py descriptor_capacity_integration.py; do
+                test -e "$GATE_DIR/$peer.release.done" || exit 44
+            done
+            if [ "$fixture" = dispatch_integration.py:core ]; then
+                test -e "$GATE_DIR/dispatch_integration.py:independent.release.done" || exit 44
+            fi ;;
         parallel-execution:admission_integration.sh.release|parallel-execution:peer_integration.py.release)
             touch "$GATE_DIR/isolated.started"
             test -e "$GATE_DIR/dispatch_integration.py:independent.release.done" &&
@@ -2628,7 +2638,7 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         self.assertEqual(outputs["parallel"], parallel_expected | {"native "})
         phases = {"dispatch_integration.py:independent release", "dispatch_integration.py:core release"}
         self.assertEqual(outputs["parallel-execution"], outputs["execution"] - {"dispatch_integration.py release"} | phases)
-        exclusive = {"admission_integration.sh release", "peer_integration.py release"}
+        exclusive = {"admission_integration.sh release", "peer_integration.py release"} | phases
         self.assertEqual(outputs["parallel-execution-exclusive"], exclusive)
         self.assertEqual(outputs["parallel-execution-batch"], outputs["parallel-execution"] - exclusive)
         self.assertEqual(outputs["execution"] & outputs["callers"], set())
@@ -2662,7 +2672,8 @@ case "$(basename "$1")" in control_integration.py) exit 42 ;; esac
             (root / "getconf").chmod(0o755)
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", GATE_DIR=str(root),
                        TEST_PYTHON=sys.executable, RUI_TEST_PAUSE_SOCKET_BINARY="pause-socket")
-            fixtures = 11
+            fixtures = len(self.run_part("parallel-execution-batch")[1])
+            self.assertEqual(fixtures, 9)
             with subprocess.Popen(["/bin/sh", "tests/integration/check.sh", "release", "debug", "status", "sessions",
                                    "activity", "preferences", "parallel-execution-batch", "notice", "mysql-admin"],
                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as driver:
@@ -2712,11 +2723,16 @@ case "$(basename "$1")" in control_integration.py) exit 42 ;; esac
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_parallel_execution_drains_failed_peers_before_stale_socket_fixtures(self):
-        result, lines = self.run_part("parallel-execution", fail="dispatch_integration.py peer_integration.py",
-                                      overlap=True, hold="dispatch_integration.py:independent dispatch_integration.py:core")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(self.failed_records(result, lines), {"dispatch", "dispatch-independent", "peer"})
-        self.assertEqual(lines[-2:], ["admission_integration.sh release", "peer_integration.py release"])
+        for part in ("parallel-execution", "parallel-execution-exclusive"):
+            with self.subTest(part=part):
+                result, lines = self.run_part(part, fail="dispatch_integration.py peer_integration.py",
+                                              overlap=True, hold="" if part.endswith("exclusive") else
+                                              "bash_integration.py control_integration.py")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(self.failed_records(result, lines), {"dispatch", "dispatch-independent", "peer"})
+                self.assertEqual(lines[-4:], ["dispatch_integration.py:independent release",
+                                              "dispatch_integration.py:core release",
+                                              "admission_integration.sh release", "peer_integration.py release"])
 
     def test_failure_or_invalid_part_cannot_report_success(self):
         complete = {}
