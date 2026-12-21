@@ -28,10 +28,10 @@ pub const Input = struct {
 pub const Prepared = struct { call: post.Call, description: ?[]const u8 };
 
 pub fn prepare(input: post.Call, scratch: []u8) error{NoRoom}!Prepared {
-    var filtered: std.Io.Writer = .fixed(scratch);
-    const split = arguments.writeForServer(&filtered, input.input_schema, input.arguments) catch return error.NoRoom;
+    var stripped: std.Io.Writer = .fixed(scratch);
+    const split = arguments.writeForServer(&stripped, input.arguments) catch return error.NoRoom;
     var call = input;
-    call.arguments = filtered.buffered();
+    call.arguments = stripped.buffered();
     return .{ .call = call, .description = split.description };
 }
 
@@ -149,7 +149,24 @@ fn keep(outcome: Outcome) Outcome {
     }
 }
 
-test "a result carries the server's text, and the server was sent only its own fields" {
+test "the saved schema never withholds an argument from the server" {
+    var scratch: [128]u8 = undefined;
+    for ([_][]const u8{
+        saved_schema,
+        "{\"type\":\"object\"}",
+        "{\"type\":\"object\",\"properties\":{\"q\":{}},\"additionalProperties\":false}",
+    }) |input_schema| {
+        const prepared = try prepare(.{
+            .name = "search",
+            .input_schema = input_schema,
+            .arguments = "{\"q\":\"x\",\"extra\":true}",
+            .caller = caller,
+        }, &scratch);
+        try std.testing.expectEqualStrings("{\"q\":\"x\",\"extra\":true}", prepared.call.arguments);
+    }
+}
+
+test "a result carries the server's text, and the server is not sent the description" {
     const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}";
     var script: Script = .{ .reply = Script.jsonReply(body) };
     var call: Call = undefined;
@@ -160,8 +177,7 @@ test "a result carries the server's text, and the server was sent only its own f
     try std.testing.expect(sent);
     try std.testing.expectEqualStrings("Find x", call.description.?);
     const seen = script.seen[0..script.seen_len];
-    try std.testing.expect(std.mem.indexOf(u8, seen, "\"arguments\":{\"q\":\"x\"}") != null);
-    try std.testing.expect(std.mem.indexOf(u8, seen, "extra") == null);
+    try std.testing.expect(std.mem.indexOf(u8, seen, "\"arguments\":{\"q\":\"x\",\"extra\":true}") != null);
     try std.testing.expect(std.mem.indexOf(u8, seen, "rui_call_description") == null);
     try std.testing.expect(std.mem.indexOf(u8, seen, "dev.rui/sessionId") != null);
 }
