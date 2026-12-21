@@ -3864,20 +3864,29 @@ test "model admission returns exactly the healthy sibling saved by the final run
     }.run);
 }
 
-const LaneState = enum { cold, warm, distrusted };
+const LaneState = enum { cold, warm, distrusted, stale };
 
-fn admitSetFixture(case: *store_testing.Case, count: usize, comptime set: bool, comptime state: LaneState, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
+fn admitOnce(storage: *Store, set: bool, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
+    return if (set)
+        storage.admitModelSet(.message, faults, null, preparation, batch)
+    else
+        storage.admitModelBatch(.message, faults, null, preparation, batch);
+}
+
+fn admitSetFixture(case: *store_testing.Case, count: usize, comptime set: bool, comptime state: LaneState, faults: Faults, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
+    var first_session: Session = undefined;
     for (0..count) |index| {
         var key_buffer: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buffer, "set-{d}", .{index});
         var message_buffer: [32]u8 = undefined;
         const message = try std.fmt.bufPrint(&message_buffer, "set-message-{d}", .{index});
         const session = try configureTestSession(&storage, key);
+        if (index == 0) first_session = session;
         ids[index] = session.slice()[0..change_ring.id_bytes].*;
         try submitTestMessage(&storage, &tmp, message, message, session.slice(), "q");
     }
@@ -3886,19 +3895,38 @@ fn admitSetFixture(case: *store_testing.Case, count: usize, comptime set: bool, 
         try std.testing.expect(storage.testingLane().current());
     }
     if (state == .distrusted) storage.testingLane().ready.distrust();
+    if (state == .stale) {
+        try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{first_session.slice()});
+        storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
+    }
     const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
     defer mapped.unmap();
     mapped.value.init();
     defer mapped.value.deinit();
     var batch: Store.ModelAdmissions = .{ .out = out };
-    const admitted = if (set)
-        try storage.admitModelSet(.message, .{}, null, mapped.value, &batch)
-    else
-        try storage.admitModelBatch(.message, .{}, null, mapped.value, &batch);
+    if (faults.attempt_before_commit) {
+        try std.testing.expectError(error.InjectedAttemptCommitFailure, admitOnce(&storage, set, faults, mapped.value, &batch));
+        try std.testing.expectEqual(@as(usize, 0), batch.items().len);
+        return 0;
+    }
+    const admitted = try admitOnce(&storage, set, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
     try std.testing.expectEqual(admitted, batch.items().len);
     for (batch.items()) |admission| {
         try ModelOracle.checkBinding(&storage, admission);
         try std.testing.expect(admission.watch.?.staged != 0);
+    }
+    if (state == .stale) {
+        const width = @import("../transition.zig").cohort_max;
+        var picks: [width]ready_set.Pick = undefined;
+        try std.testing.expect(case.rerun or storage.testingLane().ready.trusted());
+        if (storage.testingLane().ready.trusted()) for (storage.testingLane().ready.oldestModels(.of(storage.servedSet(), storage.connectionPauses()), .message, &picks)) |pick| {
+            try std.testing.expect(!std.mem.eql(u8, &pick.session, &ids[0]));
+        };
+    }
+    if (faults.admission_timing) |timing| {
+        try std.testing.expect(timing.acquired_ns != 0);
+        try std.testing.expect(timing.requested_ns <= timing.acquired_ns);
+        try std.testing.expect(timing.acquired_ns <= timing.released_ns);
     }
     return admitted;
 }
@@ -3928,14 +3956,14 @@ fn configuredIndex(ids: []const change_ring.Id, session: change_ring.Id) !usize 
     return error.TestUnexpectedResult;
 }
 
-fn expectSetMatchesBatch(case: *store_testing.Case, count: usize, comptime state: LaneState) !usize {
+fn expectSetMatchesBatch(case: *store_testing.Case, count: usize, comptime state: LaneState, faults: Faults) !usize {
     const width = @import("../transition.zig").cohort_max;
     var single_ids: [width]change_ring.Id = undefined;
     var set_ids: [width]change_ring.Id = undefined;
     var single_out: [width]model_admission_domain.AttemptAdmission = undefined;
     var set_out: [width]model_admission_domain.AttemptAdmission = undefined;
-    const single = try admitSetFixture(case, count, false, state, &single_ids, &single_out);
-    const set = try admitSetFixture(case, count, true, state, &set_ids, &set_out);
+    const single = try admitSetFixture(case, count, false, state, faults, &single_ids, &single_out);
+    const set = try admitSetFixture(case, count, true, state, faults, &set_ids, &set_out);
     try std.testing.expectEqual(single, set);
     for (single_out[0..single], set_out[0..set]) |expected, actual| {
         try std.testing.expectEqual(try configuredIndex(single_ids[0..count], expected.session), try configuredIndex(set_ids[0..count], actual.session));
@@ -3949,7 +3977,7 @@ test "a warm one-lane set admission matches the single-lane batch admission" {
         fn run(case: *store_testing.Case) !void {
             const width = @import("../transition.zig").cohort_max;
             for ([_]usize{ 1, 2, width }) |count| {
-                const admitted = try expectSetMatchesBatch(case, count, .warm);
+                const admitted = try expectSetMatchesBatch(case, count, .warm, .{});
                 try std.testing.expect(admitted >= 1 and admitted <= count);
             }
         }
@@ -3960,7 +3988,46 @@ test "a distrusted one-lane set admission matches the single-lane batch admissio
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]usize{ 1, 2 }) |count| {
-                try std.testing.expectEqual(@as(usize, 1), try expectSetMatchesBatch(case, count, .distrusted));
+                try std.testing.expectEqual(@as(usize, 1), try expectSetMatchesBatch(case, count, .distrusted, .{}));
+            }
+        }
+    }.run);
+}
+
+test "a stale ready member is refreshed the same by the set and the single-lane admission" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try std.testing.expectEqual(@as(usize, 0), try expectSetMatchesBatch(case, 1, .stale, .{}));
+            try std.testing.expectEqual(@as(usize, 1), try expectSetMatchesBatch(case, 2, .stale, .{}));
+        }
+    }.run);
+}
+
+test "an attempt commit failure admits nothing on either caller" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]usize{ 1, 2 }) |count| {
+                _ = try expectSetMatchesBatch(case, count, .warm, .{ .attempt_before_commit = true });
+            }
+        }
+    }.run);
+}
+
+test "admission timing stamps are ordered for the set and the single-lane caller" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const width = @import("../transition.zig").cohort_max;
+            var ids: [width]change_ring.Id = undefined;
+            var out: [width]model_admission_domain.AttemptAdmission = undefined;
+            for ([_]bool{ false, true }) |set| {
+                var timing: Faults.AdmissionTiming = .{ .requested_ns = 0, .acquired_ns = 0, .released_ns = 0 };
+                if (set) {
+                    _ = try admitSetFixture(case, 2, true, .warm, .{ .admission_timing = &timing }, &ids, &out);
+                } else {
+                    _ = try admitSetFixture(case, 2, false, .warm, .{ .admission_timing = &timing }, &ids, &out);
+                }
+                try std.testing.expect(timing.requested_ns <= timing.acquired_ns);
+                try std.testing.expect(timing.acquired_ns <= timing.released_ns);
             }
         }
     }.run);

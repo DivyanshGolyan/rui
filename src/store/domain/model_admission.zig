@@ -1972,6 +1972,43 @@ pub const AdmitModel = struct {
         floor: ?ChosenFloor = null,
         offer: tool_offer.Stored = .{},
         starting: ?*Starting = null,
+
+        pub fn cohort(lane: *store_core.Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, preparation: ?*const AdmissionPreparation, starting: ?*Starting, picks: []ready_set.Pick, inputs: []Input, contexts: []Context) []Input {
+            const run = lane.oldestAdmissionPicks(kind, skip, picks);
+            for (run, 0..) |pick, i| inputs[i] = input(lane, kind, pick.session, i, if (i == 0 and skip == null) preparation else null, &contexts[i]);
+            if (run.len != 0) inputs[0].starting = starting;
+            return inputs[0..run.len];
+        }
+
+        pub fn options(inputs: []const Input, faults: Faults) Group.Options {
+            return .{
+                .stop_on_first_deferred = inputs[0].preparation != null,
+                .faults = faults,
+                .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
+            };
+        }
+
+        pub fn gather(inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
+            var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
+            for (selected.slice()) |i| switch (answers[i].verdict) {
+                .committed => |admission| batch.add(admission),
+                .failed => |err| if (failure == null) {
+                    failure = err;
+                },
+                .gone, .declined => {
+                    stale.sessions[stale.len] = inputs[i].session;
+                    if (answers[i].verdict == .declined) stale.stopped.set(stale.len);
+                    stale.len += 1;
+                },
+                .deferred => {},
+            };
+            if (failure) |err| return err;
+            return batch.len;
+        }
+
+        pub fn oldestDeferred(answers: []const Group.Answer, selected: transition.Selection) bool {
+            return std.mem.indexOfScalar(usize, selected.slice(), 0) != null and answers[0].verdict == .deferred;
+        }
     };
 
     pub const Starting = struct {
@@ -2291,15 +2328,15 @@ pub const AdmitModel = struct {
     };
 
     pub const Stale = struct {
-        indices: transition.Selection = .{},
+        sessions: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
         stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
+        len: usize = 0,
     };
 
     pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, batch: *Admissions, stale: *Stale) !Pass {
         var answers: [rsql.HeadsRead.capacity]Group.Answer = undefined;
-        var options: Group.Options = .{ .faults = faults, .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null };
+        var options = Input.options(inputs, faults);
         const oldest = &inputs[0];
-        options.stop_on_first_deferred = oldest.preparation != null;
         var measurement: Measurement = undefined;
         while (true) {
             const selected = try Group.run(entry, inputs, &answers, options);
@@ -2322,30 +2359,8 @@ pub const AdmitModel = struct {
                 },
                 else => {},
             };
-            return .{ .done = try gather(&answers, selected, batch, stale) };
+            return .{ .done = try Input.gather(inputs, &answers, selected, batch, stale) };
         }
-    }
-
-    pub fn gather(answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
-        var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
-        for (selected.slice()) |i| switch (answers[i].verdict) {
-            .committed => |admission| batch.add(admission),
-            .failed => |err| if (failure == null) {
-                failure = err;
-            },
-            .gone, .declined => {
-                stale.indices.indices[stale.indices.len] = i;
-                stale.indices.len += 1;
-                if (answers[i].verdict == .declined) stale.stopped.set(i);
-            },
-            .deferred => {},
-        };
-        if (failure) |err| return err;
-        return batch.len;
-    }
-
-    pub fn oldestDeferred(answers: []const Group.Answer, selected: transition.Selection) bool {
-        return std.mem.indexOfScalar(usize, selected.slice(), 0) != null and answers[0].verdict == .deferred;
     }
 };
 

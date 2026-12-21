@@ -2064,6 +2064,14 @@ pub const Store = struct {
                 return @fieldParentPtr("resumable", resumable);
             }
 
+            fn beginLane(item: *Queue.SetItem) bool {
+                const slot = slotOf(item);
+                if (slot.index == 0) if (slot.shared.faults.admission_timing) |timing| {
+                    timing.acquired_ns = Faults.AdmissionTiming.now(Lane.fromContext(item.context).host.io);
+                };
+                return admitModelLaneHeld(item);
+            }
+
             fn admitModelLaneHeld(item: *Queue.SetItem) bool {
                 const slot = slotOf(item);
                 const shared = slot.shared;
@@ -2090,56 +2098,40 @@ pub const Store = struct {
                     slot.entry.release();
                     return false;
                 }
-                const run = lane.oldestAdmissionPicks(shared.kind, shared.skip, slot.picks[0..most]);
-                if (run.len == 0) {
+                slot.starting = lane.requestStarting(shared.start);
+                const members = model_admission_domain.AdmitModel.Input.cohort(lane, shared.kind, shared.skip, if (slot.index == 0) shared.preparation else null, if (slot.starting) |*value| value else null, slot.picks[0..most], &slot.inputs, &slot.contexts);
+                if (members.len == 0) {
                     slot.entry.release();
                     return false;
                 }
-                slot.width = run.len;
-                shared.left -|= run.len;
-                slot.starting = if (shared.start) |chosen| if (lane.engine.batches()) T.Starting{ .start = chosen, .selector = lane.host.storedSelector() } else null else null;
-                for (run, 0..) |pick, i| {
-                    const prepared: ?*const model_admission_domain.AdmissionPreparation = if (i == 0 and slot.index == 0 and shared.skip == null) shared.preparation else null;
-                    slot.inputs[i] = T.input(lane, shared.kind, pick.session, i, prepared, &slot.contexts[i]);
-                }
-                slot.inputs[0].starting = if (slot.starting) |*value| value else null;
-                const options: Group.Options = .{
-                    .credit = most,
-                    .stop_on_first_deferred = slot.inputs[0].preparation != null,
-                    .faults = shared.faults,
-                    .before_commit = if (shared.faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
-                };
-                slot.resumable.start(&slot.entry, slot.inputs[0..run.len], slot.answers[0..run.len], options);
+                slot.width = members.len;
+                shared.left -|= members.len;
+                slot.resumable.start(&slot.entry, members, slot.answers[0..members.len], model_admission_domain.AdmitModel.Input.options(members, shared.faults));
                 return true;
             }
 
             fn finishLane(item: *Queue.SetItem) void {
                 const slot = slotOf(item);
+                defer if (slot.shared.faults.admission_timing) |timing| {
+                    timing.released_ns = Faults.AdmissionTiming.now(Lane.fromContext(item.context).host.io);
+                };
                 if (!item.began) return;
-                const lane = Lane.fromContext(item.context);
                 slot.resumable.deinit();
                 var admissions: ModelAdmissions = .{ .out = slot.admitted[0..] };
                 var stale: T.Stale = .{};
                 var result: anyerror!usize = 0;
                 if (slot.resumable.outcome) |selected| {
-                    if (T.oldestDeferred(slot.answers[0..slot.width], selected) and slot.shared.skip == null) slot.fallback = true;
-                    result = T.gather(slot.answers[0..slot.width], selected, &admissions, &stale);
+                    if (model_admission_domain.AdmitModel.Input.oldestDeferred(slot.answers[0..slot.width], selected) and slot.shared.skip == null) slot.fallback = true;
+                    result = model_admission_domain.AdmitModel.Input.gather(slot.inputs[0..slot.width], slot.answers[0..slot.width], selected, &admissions, &stale);
                 } else |err| {
                     result = err;
                 }
                 if (result) |_| {
-                    if (lane.ready.trusted() and stale.indices.len != 0) {
-                        var reader: ReadAccess = .open(&slot.entry);
-                        for (stale.indices.slice()) |i| lane.destination().refreshModel(&reader, slot.inputs[i].session, stale.stopped.isSet(i), lane.host.servedSet()) catch |err| {
-                            lane.ready.distrust();
-                            result = err;
-                            break;
-                        };
-                        reader.deinit();
-                    }
-                    if (result) |_| {
+                    if (refreshStaleModels(&slot.entry, &stale)) |_| {
                         if (admissions.len == 0) slot.fallback = true;
-                    } else |_| {}
+                    } else |err| {
+                        result = err;
+                    }
                 } else |_| {}
                 slot.result = slot.entry.finish(error{}, result);
                 slot.n = admissions.len;
@@ -2181,6 +2173,7 @@ pub const Store = struct {
         };
         errdefer preparation.deinit();
         if (selected.select.target != null) return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
+        if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         var order: TurnOrder = .{};
         if (self.lanes().len == 1) {
             order.lanes[0] = 0;
@@ -2190,7 +2183,6 @@ pub const Store = struct {
         }
         if (order.len == 0) return 0;
         std.debug.assert(start == null or self.lanes().len == 1);
-        if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         var shared: Shared = .{
             .kind = admission_kind,
             .faults = faults,
@@ -2215,7 +2207,7 @@ pub const Store = struct {
             set[n] = .{
                 .context = lane,
                 .run = &slot.resumable,
-                .begin = &Slot.admitModelLaneHeld,
+                .begin = &Slot.beginLane,
                 .end = &Slot.finishLane,
                 .rerun = &Slot.redoLane,
                 .after = &Slot.stamp,
@@ -2224,22 +2216,22 @@ pub const Store = struct {
                 .awaitAnswer = member.awaitAnswer,
             };
         }
-        if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         self.queue().writeSet(set[0..count], Lane.driveSet);
-        if (faults.admission_timing) |timing| timing.released_ns = Faults.AdmissionTiming.now(self.io);
         completion = .{ .accepted = null };
         var failure: ?anyerror = null;
         var flagged: ?*Lane = null;
         for (slots[0..count], set[0..count]) |*slot, done| {
-            if (done.completion == .rejected) {
+            const rejected = done.completion == .rejected;
+            if (rejected) {
                 var lost: ModelAdmissions = .{ .out = slot.admitted[0..slot.n], .len = slot.n };
                 discardAdmissions(&lost, start);
-                failure = failure orelse error.StoreFenced;
-                continue;
+            } else {
+                for (slot.admitted[0..slot.n]) |admission| batch.add(admission);
             }
-            for (slot.admitted[0..slot.n]) |admission| batch.add(admission);
-            if (done.completion.lost()) failure = failure orelse error.StoreFenced;
-            if (slot.result) |_| {} else |err| failure = failure orelse err;
+            if (slot.result) |_| {
+                if (done.completion.lost()) failure = failure orelse error.StoreFenced;
+            } else |err| failure = failure orelse err;
+            if (rejected) continue;
             if (slot.fallback and flagged == null) flagged = Lane.fromContext(done.context);
         }
         if (failure) |err| return err;
@@ -2400,10 +2392,9 @@ pub const Store = struct {
     }
 
     fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
-        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (lane.engine.batches()) .{ .start = chosen, .selector = self.storedSelector() } else null else null;
+        var starting = lane.requestStarting(start);
         const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, batch, work);
         return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
@@ -2449,31 +2440,26 @@ pub const Store = struct {
                 if (work.select.target == null and !entry.lane.homes(&session)) return .{ .next = .{ .select = .{ .target = session, .skip = work.select.skip } } };
                 inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
                 inputs[0].offer = work.select.offer;
+                inputs[0].starting = starting;
                 break :width 1;
-            } else width: {
-                const run = entry.lane.oldestAdmissionPicks(admission_kind, work.select.skip, picks[0..@min(batch.out.len, picks.len)]);
-                var count: usize = 0;
-                for (run) |pick| {
-                    const slot = if (count == 0 and work.select.skip == null) preparation else null;
-                    inputs[count] = T.input(entry.lane, admission_kind, pick.session, count, slot, &contexts[count]);
-                    count += 1;
-                }
-                if (count == 0) return .{ .done = 0 };
-                break :width count;
-            };
-            inputs[0].starting = starting;
+            } else model_admission_domain.AdmitModel.Input.cohort(entry.lane, admission_kind, work.select.skip, preparation, starting, picks[0..@min(batch.out.len, picks.len)], &inputs, &contexts).len;
+            if (width == 0) return .{ .done = 0 };
             var stale: T.Stale = .{};
             const pass = try T.admit(entry, inputs[0..width], preparation, faults, batch, &stale);
-            if (ready.trusted() and stale.indices.len != 0) {
-                var reader = ReadAccess.open(entry);
-                defer reader.deinit();
-                errdefer ready.distrust();
-                for (stale.indices.slice()) |i| try entry.lane.destination().refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
-            }
+            try refreshStaleModels(entry, &stale);
             if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
             if (refreshed) ready.distrust();
             refreshed = true;
         }
+    }
+
+    fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
+        const ready = &entry.lane.ready;
+        if (!ready.trusted() or stale.len == 0) return;
+        var reader = ReadAccess.open(entry);
+        defer reader.deinit();
+        errdefer ready.distrust();
+        for (stale.sessions[0..stale.len], 0..) |session, i| try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
     }
 
     fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
@@ -4157,6 +4143,11 @@ pub const Lane = struct {
             .core, .action => lane.ready.coreWorkReady(),
             .retry => true,
         };
+    }
+
+    pub fn requestStarting(lane: *Lane, start: ?historical_domain.RequestStart) ?model_admission_domain.AdmitModel.Starting {
+        const chosen = start orelse return null;
+        return if (lane.engine.batches()) .{ .start = chosen, .selector = lane.host.storedSelector() } else null;
     }
 
     pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, picks: []ready_set.Pick) []ready_set.Pick {
