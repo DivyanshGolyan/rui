@@ -677,10 +677,15 @@ pub fn requestStatus(state: *const State, kind: RequestKind, reference: Referenc
     return null;
 }
 
-pub fn requestModels(state: *State) bool {
+pub const ModelRequest = union(enum) { list, retry: model_picker.Lookup };
+
+pub fn requestModels(state: *State, request: ModelRequest) ?model_list.Read {
     var effects: Effects = .{};
-    state.askModels(&effects, .list);
-    return effects.slice().len > 0;
+    switch (request) {
+        .list => state.askModels(&effects, .list),
+        .retry => |drawn| state.models.selected.retry(drawn),
+    }
+    return if (effects.slice().len > 0) effects.slice()[0].list_models else null;
 }
 
 pub fn lookupModel(state: *State, menu: *const model_picker.Menu, target: ?model_picker.Target) ?model_picker.Lookup {
@@ -1177,9 +1182,9 @@ pub const ModelsRead = union(enum) {
     invalid,
 
     pub fn failed(err: anyerror) ModelsRead {
-        return switch (err) {
-            error.InvalidModelList, error.InvalidResponse, error.ResponseTooLarge => .invalid,
-            else => .unanswered,
+        return switch (model_picker.ReadFailure.of(err)) {
+            .invalid => .invalid,
+            .unanswered => .unanswered,
         };
     }
 };

@@ -63,7 +63,7 @@ pub const Backend = struct {
     archive: *const fn (*anyopaque) anyerror!view.IntentAdmission,
     copy_last_answer: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
     models: *const fn (*anyopaque) ModelChoice.Snapshot,
-    ask_models: *const fn (*anyopaque) void,
+    ask_models: *const fn (*anyopaque, view.ModelRequest) void,
     choose_draft: ?*const fn (*anyopaque, DraftEdit) anyerror!void = null,
 };
 
@@ -352,13 +352,13 @@ fn showEfforts(self: *Self) void {
     const provider = if (draft) |choice| choice.connection else self.read.session.provider;
     const saved = if (draft == null) model_effort.Selection.of(model, self.read.session.effort) else null;
     const models = self.backend.models(self.backend.context);
-    if (self.effort_choices.replace(.of(self.shownEffort(), model, models.efforts(provider, model), saved)) or !self.panel.choosing()) {
+    if (self.effort_choices.replace(.of(self.shownEffort(), model, models.effortRead(provider, model), saved)) or !self.panel.choosing()) {
         self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
     }
 }
 
 fn openModel(self: *Self, draft: ?DraftChoice) void {
-    self.backend.ask_models(self.backend.context);
+    self.backend.ask_models(self.backend.context, .list);
     const provider = if (draft) |choice| choice.connection else self.read.session.provider;
     const model = if (draft) |choice| choice.model else self.read.session.model.slice();
     self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, provider, model);
@@ -392,6 +392,10 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !vo
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (row) {
         0 => switch (self.effort_choices.pick(choice)) {
+            .retry => |drawn| {
+                self.backend.ask_models(self.backend.context, .{ .retry = drawn });
+                self.showEfforts();
+            },
             .choose => |effort| try self.save(ctx, row, .{ .effort = effort }),
             .new_session => {
                 self.note(row, " · start a new conversation to change effort");
@@ -775,9 +779,12 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return .{ .menu = self.menu, .selected = &self.selected };
     }
-    fn askModels(raw: *anyopaque) void {
+    fn askModels(raw: *anyopaque, request: view.ModelRequest) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
-        self.model_asks += 1;
+        switch (request) {
+            .list => self.model_asks += 1,
+            .retry => |drawn| self.selected.retry(drawn),
+        }
     }
     fn props(self: *const Fixture) Props {
         return .{ .caps = .{ .unicode = self.unicode, .background = self.background }, .copied = self.copy_notice.showsPanelCopy(0), .save = self.state_value };
@@ -1986,12 +1993,21 @@ test "Chat info and the standalone effort choices rebind an omitted model while 
         page.refresh();
         if (standalone) try page.openStandaloneChoice(&ctx, .effort) else try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(1, page.effort_choices.slice().len);
+        const shown = if (standalone) page.standaloneWidget() else page.widget();
+        const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
+        const first = fixture.selected.request(Fixture.models(&fixture), page.modelTarget()).?;
+        fixture.selected = first.complete(error.InvalidModelList);
+        _ = try shown.draw(draw_ctx);
+        try std.testing.expect(page.effort_choices.pick(1) == .retry);
+        try shown.handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
+        try shown.handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        try std.testing.expectEqual(0, fixture.model_asks);
+        try std.testing.expectEqual(1, page.panel.cursor.choice.?.list.labels.len);
         const lookup = fixture.selected.request(Fixture.models(&fixture), page.modelTarget()).?;
         var exact = try picker.testMenu(&.{.{ .provider = provider, .list = .catalog, .catalog_provider = "openai", .exact = id }});
         defer exact.deinit(std.testing.allocator);
         fixture.selected = lookup.complete(&exact);
-        const shown = if (standalone) page.standaloneWidget() else page.widget();
-        _ = try shown.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} });
+        _ = try shown.draw(draw_ctx);
         const labels = page.panel.cursor.choice.?.list.labels;
         try std.testing.expectEqual(known, labels.len == 1);
         try std.testing.expectEqualStrings("model default", labels[0]);

@@ -1047,7 +1047,7 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
                 if (frontend.isDraft()) return self.root.focusChat(ctx);
             };
             try self.root.openStartupModel(ctx, provider);
-            askModels(self);
+            askModels(self, .list);
         },
         .focus_chat => try self.root.focusChat(ctx),
         .compose => |composer| {
@@ -1376,7 +1376,7 @@ fn attachSession(self: *Self, ctx: *vxfw.EventContext, reference: ?view.Referenc
     if (creation) |draft| {
         frontend.openDraft(draft, if (self.prospect) |retained| retained.input else null);
         self.prospect = null;
-        askModels(self);
+        askModels(self, .list);
     }
     const diagrams = if (self.diagram_runtime != null) self.init.gpa.create(Diagrams) catch null else null;
     if (diagrams) |d| self.diagram_runtime.?.attach(d);
@@ -2209,7 +2209,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return view.connectionCheck(&owner(raw).state, name);
         }
     };
-    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .profiling = .{ .io = self.init.io, .home = self.options.home }, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
+    return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .profiling = .{ .io = self.init.io, .home = self.options.home }, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .release = Callbacks.release, .check_updates = Callbacks.checkUpdates, .caps = Callbacks.caps, .models = modelsSnapshot, .ask_models = askModels, .pick_startup_model = Callbacks.pickStartupModel, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .mcp = .{ .clipboard = &self.clipboard, .allocator = self.init.gpa, .context = self, .submit = Callbacks.mcp, .open_link = Callbacks.openLink }, .ask_connections = Callbacks.askConnections, .edit_connections = if (platform.resolveClientSelection(self.options.store) == .directory) .{ .allocator = self.init.gpa, .detail = Callbacks.connectionDetail, .submit = Callbacks.editConnection, .check = .{ .submit = Callbacks.checkDraftConnection, .cancel = Callbacks.cancelDraftConnectionCheck } } else null, .sign_out = if (platform.resolveClientSelection(self.options.store) == .directory) Callbacks.signOut else null, .check_connection = Callbacks.checkConnection, .check_of = Callbacks.connectionCheck, .restart_host = Callbacks.restartHost, .restart_of = Callbacks.restartOf, .seconds = Callbacks.seconds };
 }
 
 fn destroy(self: *Self) void {
@@ -2532,7 +2532,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
 
         .models => |model_job| switch (model_job) {
-            .resolve => |lookup| return self.event(.{ .model_resolved = lookup.complete(if (outcome) |_| &answer.menu.value else |_| null) }),
+            .resolve => |lookup| return self.event(.{ .model_resolved = lookup.complete(if (outcome) |_| &answer.menu.value else |err| err) }),
             .list => {
                 outcome catch |err| return self.event(.{ .models = .failed(err) });
                 const menu = answer.menu.value;
@@ -2717,9 +2717,9 @@ fn takeChatRead(raw: *anyopaque) ?host_link.Ticket {
     return self.state.takeChatRead();
 }
 
-fn askModels(raw: *anyopaque) void {
+fn askModels(raw: *anyopaque, request: view.ModelRequest) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (view.requestModels(&self.state)) self.queue(.{ .models = .{ .list = .list } });
+    if (view.requestModels(&self.state, request)) |mode| self.queue(.{ .models = .{ .list = mode } });
 }
 
 fn configureKeys(raw: *anyopaque, out_keys: *[view.max_requests]@import("configure_outcome.zig").Original) usize {
@@ -5720,9 +5720,15 @@ test "pending model discovery yields to queued Session work and list reads" {
 test "the worker resolves the current App settings effort choices without changing discovery" {
     const api = provider_route.nameOf(.openai);
     const Stub = struct {
+        var failure: ?anyerror = null;
+
         fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
             Seen.now.model_lists += 1;
             if (job != .resolve) return error.TestUnexpectedResult;
+            if (failure) |err| {
+                failure = null;
+                return err;
+            }
             const target = &job.resolve.target;
             return .{ .ready = .{ .menu = try model_picker.testMenu(&.{.{
                 .provider = target.provider,
@@ -5730,6 +5736,19 @@ test "the worker resolves the current App settings effort choices without changi
                 .list = .{ .live = .{ .bytes = "" } },
                 .exact = target.model.slice(),
             }}) } };
+        }
+
+        fn deliverNext(rig: *Rig, ctx: *vxfw.EventContext) !void {
+            const overview = rig.overview;
+            try overview.dispatch(.all);
+            try std.testing.expect(overview.worker.thread != null);
+            try rig.answered();
+            ctx.redraw = false;
+            const before = overview.state.revision();
+            try overview.root.widget().handleEvent(ctx, .tick);
+            try std.testing.expect(overview.state.revision() != before);
+            try std.testing.expect(ctx.redraw);
+            try std.testing.expect(try rig.settle() == null);
         }
     };
     var tmp = std.testing.tmpDir(.{});
@@ -5759,15 +5778,17 @@ test "the worker resolves the current App settings effort choices without changi
         try std.testing.expectEqual(1, page.panel.cursor.choice.?.list.labels.len);
         const revision = modelsSnapshot(overview).revision;
         const requests = Seen.now.model_lists;
-        try overview.dispatch(.all);
-        try std.testing.expect(overview.worker.thread != null);
-        try rig.answered();
-        ctx.redraw = false;
-        const before = overview.state.revision();
-        try overview.root.widget().handleEvent(&ctx, .tick);
-        try std.testing.expect(overview.state.revision() != before);
-        try std.testing.expect(ctx.redraw);
-        var resolved = try rig.shown(140, 40);
+        Stub.failure = if (known) error.InvalidResponse else error.ConnectionResetByPeer;
+        try Stub.deliverNext(rig, &ctx);
+        try std.testing.expectEqual(requests + 1, Seen.now.model_lists);
+        var failure_frame = try rig.shown(46, 30);
+        defer failure_frame.deinit();
+        try std.testing.expect(std.mem.indexOf(u8, try failure_frame.text(), "Retry") != null);
+        try std.testing.expectEqual(revision, modelsSnapshot(overview).revision);
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        try Stub.deliverNext(rig, &ctx);
+        var resolved = try rig.shown(46, 30);
         defer resolved.deinit();
         const labels = page.panel.cursor.choice.?.list.labels;
         try std.testing.expectEqualStrings("model default", labels[0]);
@@ -5778,8 +5799,7 @@ test "the worker resolves the current App settings effort choices without changi
         try std.testing.expectEqual(!known, snapshot.efforts(api, id).contains(.high));
         try std.testing.expectEqual(1, overview.models_menu.entries.len);
         try std.testing.expectEqualStrings("visible", overview.models_menu.entries[0].id);
-        try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(requests + 1, Seen.now.model_lists);
+        try std.testing.expectEqual(requests + 2, Seen.now.model_lists);
     }
 }
 
