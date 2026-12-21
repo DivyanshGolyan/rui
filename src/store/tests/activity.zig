@@ -2600,6 +2600,61 @@ test "grouped Activity matches the raw feed across delivered messages, peer admi
     }.run);
 }
 
+test "grouped Activity applies child endings between steps before limiting either direction" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |completed| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const root = try configureTestSession(&storage, "root");
+                const parent = try configureTestSession(&storage, "parent");
+                const child = try configureTestSession(&storage, "child");
+                try store_testing.attach(&storage, root.slice(), parent.slice());
+                try store_testing.attach(&storage, parent.slice(), child.slice());
+                try submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "answer");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
+                const target = root.slice();
+                const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "before" }, .{ .id = target, .text = "after" } });
+                try std.testing.expect(try store_testing.sendMessage(&storage, first, target, null));
+                if (completed) {
+                    try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, "answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
+                } else {
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
+                }
+                try std.testing.expect(try store_testing.deliverChildEnding(&storage, binding.turn_id, .{}));
+                const next = try shared_fixtures.nextMessageAgent(&storage);
+                try std.testing.expect(try store_testing.sendMessage(&storage, next, target, null));
+                const raw = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.turn_ended) });
+                try std.testing.expectEqual(1, raw.count);
+                try std.testing.expectEqual(completed, raw.items[0].value.turn_ended.ending.sign() == .finished);
+                const start = try store_testing.queryU64(&storage, "SELECT min(admission_position) FROM admission WHERE session_ref=?1", .{target});
+                for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
+                    const page = try store_core.activityPageForTesting(&storage, .{
+                        .session = root,
+                        .view = .grouped,
+                        .direction = direction,
+                        .position = if (direction == .forward) start - 1 else 0,
+                        .limit = 1,
+                    });
+                    try std.testing.expectEqual(1, page.rowCount());
+                    if (completed) {
+                        try std.testing.expectEqual(2, page.row(0).steps.count);
+                    } else {
+                        try std.testing.expect(page.more and page.row(0) == .item);
+                    }
+                }
+                try expectFeedParity(&storage, target);
+                try store_testing.exec(&storage, "UPDATE session_inbox SET frame_content_id=NULL WHERE target_ref=?1 AND kind='ending'", .{target});
+                try expectFeedParity(&storage, target);
+            }
+        }
+    }.run);
+}
+
 test "grouped Activity returns one range per run and reads its details in either direction" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
