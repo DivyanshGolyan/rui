@@ -146,34 +146,32 @@ func TestStreamFlushError(t *testing.T) {
 }
 
 func TestBlockedTrailerKeepsCompletion(t *testing.T) {
-	for _, mode := range []string{"fixed", "timed"} {
-		t.Run(mode, func(t *testing.T) {
-			budget := int64(100 * time.Millisecond)
-			header := core.Header{Mode: mode, TurnTimeoutNs: budget, DrainNs: budget}
-			if mode == "timed" {
-				header.TurnTimeoutNs = int64(time.Minute)
-			}
-			start := clock.Now()
-			d := &driver{plan: &core.Plan{Header: header}, endNs: start, stop: make(chan struct{}), events: make(chan any, 2)}
+	for _, tc := range []struct {
+		name, mode    string
+		timeout, want int64
+	}{
+		{"fixed", "fixed", 100, 110},
+		{"drain first", "timed", 100, 80},
+		{"reply first", "timed", 50, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := core.Header{Mode: tc.mode, TurnTimeoutNs: tc.timeout, DrainNs: 30}
+			d := &driver{plan: &core.Plan{Header: header}, endNs: 50}
+			tm := timing{SentNs: 20, DoneDueNs: 25, DoneOutcome: "skipped"}
 			w := &flakyFlusher{}
-			blocked := false
+			stream := responses.NewStream(responses.Reply{ResponseID: "r1", Text: "ok"})
+			writer := replyWriter{d: d, recv: 10, ctx: context.Background(), w: w, rc: http.NewResponseController(w), t: &tm, sse: stream, n: stream.Len()}
+			now := time.Unix(0, 25)
 			w.failFlush = func(p []byte, _ int) bool {
-				if !bytes.Contains(p, []byte("[DONE]")) {
-					return false
+				if !bytes.Contains(p, []byte("[DONE]")) || w.deadline != time.Unix(0, tc.want) {
+					t.Fatalf("trailer %q deadline %v, want %d ns", p, w.deadline, tc.want)
 				}
-				if w.deadline.IsZero() || time.Until(w.deadline) > time.Second {
-					t.Fatalf("unbounded deadline %v", w.deadline)
-				}
-				blocked = true
-				<-time.After(time.Until(w.deadline))
+				now = w.deadline
 				return true
 			}
-			var tm timing
-			d.stream(context.Background(), w, "r1", responses.NewStream(responses.Reply{ResponseID: "r1", Text: "ok"}), start, core.Step{}, &tm, 0)
-			sent := (<-d.events).(replyDone).ev.(core.Sent)
-			trailer := (<-d.events).(trailerDone)
-			if !blocked || trailer.t.DoneOutcome != "failed" || trailer.t.DoneFlushedNs != 0 || sent.Now != tm.SentNs || sent.Now >= start+budget {
-				t.Fatalf("blocked=%v sent=%+v timing=%+v", blocked, sent, tm)
+			writer.flushDone(now.Add(time.Duration(writer.trailerDeadline() - now.UnixNano())))
+			if now.UnixNano() != tc.want || tm.DoneOutcome != "failed" || tm.DoneFlushedNs != 0 || tm.SentNs != 20 || !w.deadline.IsZero() {
+				t.Fatalf("end %v deadline %v timing %+v", now, w.deadline, tm)
 			}
 		})
 	}

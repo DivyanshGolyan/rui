@@ -132,12 +132,17 @@ func (s *replyWriter) writeReply() core.Event {
 	return core.Sent{ResponseID: s.id, Now: s.prevEnd}
 }
 
-func (s *replyWriter) writeDone() {
+func (s *replyWriter) trailerDeadline() int64 {
 	h := s.d.plan.Header
 	deadline := s.recv + h.TurnTimeoutNs
 	if h.Mode == "timed" {
 		deadline = min(deadline, s.d.endNs+h.DrainNs)
 	}
+	return deadline
+}
+
+func (s *replyWriter) writeDone() {
+	deadline := s.trailerDeadline()
 	if s.t.DoneDueNs >= deadline {
 		return
 	}
@@ -151,7 +156,11 @@ func (s *replyWriter) writeDone() {
 	if remaining <= 0 {
 		return
 	}
-	if err := s.rc.SetWriteDeadline(time.Now().Add(remaining)); err != nil {
+	s.flushDone(time.Now().Add(remaining))
+}
+
+func (s *replyWriter) flushDone(deadline time.Time) {
+	if err := s.rc.SetWriteDeadline(deadline); err != nil {
 		s.t.DoneOutcome = "failed"
 		return
 	}
