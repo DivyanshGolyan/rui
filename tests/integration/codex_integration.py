@@ -76,6 +76,48 @@ def start(store, endpoint, *extra, pause=None):
     return host
 
 
+def agent_efforts(state, store, endpoint):
+    astra = "gpt-6.3-astra"
+    parent_model = "gpt-6.1-sol"
+    target = {"connection": "codex", "model": astra}
+    cases = {
+        "explicit": ({"spec": {**target, "effort": "persistent"}}, (astra, "persistent")),
+        "preset": ({"preset": "astra"}, (astra, "persistent")),
+        "reset": ({"preset": "astra", "spec": {"effort": None}}, (astra, start_effort(astra))),
+        "override": ({"preset": "astra", "spec": {"effort": "high"}}, (astra, "high")),
+        "inherited": ({"spec": {"effort": "persistent"}}, None),
+        "fallback": ({"spec": {"preferences": {"reasoning_effort": "persistent"}}}, (parent_model, start_effort(parent_model))),
+        "unsupported": ({"spec": {"connection": "chatgpt", "model": astra, "effort": "persistent"}}, None),
+    }
+    calls = [("start_agent", key, json.dumps({"task": key, "attached": False, **args}))
+             for key, (args, _) in cases.items()]
+    with endpoint.lock:
+        first = len(endpoint.requests)
+        endpoint.responses.append(fixture.sse_tool_calls("agent-efforts", calls))
+        for i in range(len(calls) + 1):
+            endpoint.responses.append(fixture.sse_answer(f"reply-{i}", f"r-{i}", f"m-{i}", "done")[0])
+    parent = fixture.command("session", "start", "--store", store, "--workspace", fixture.fixture_workspace(),
+                             "--connection", "codex", "--model", parent_model, "--tools", "start_agent",
+                             "--key", "agent-efforts", "--record", state / "agent-efforts.json", input="start children")["context"]["session"]
+    fixture.wait_for(lambda: fixture.completed_observation(store, "agent-efforts"), "agent effort results")
+    with endpoint.lock:
+        requests = [json.loads(raw) for raw in endpoint.requests[first:]]
+    outputs = {item["call_id"]: item["output"] for req in requests for item in req["input"]
+               if item.get("type") == "function_call_output"}
+    rows = fixture.command("session", "list", "--store", store, "--all")["sessions"]
+    children = {row["reference"] for row in rows if row["creator"] == parent}
+    for key, (_, expected) in cases.items():
+        if expected is None:
+            assert "unsupported_reasoning_effort" in outputs[key] and "Nothing was started" in outputs[key], outputs[key]
+            continue
+        assert outputs[key].startswith("Started "), outputs[key]
+        child = outputs[key].split()[1].rstrip(".")
+        children.remove(child)
+        saved = fixture.command("session", "inspect", "--store", store, "--session", child)["session"]
+        assert saved["connection"] == "codex" and (saved["model"], saved["reasoning_effort"]) == expected, (key, saved)
+    assert not children, children
+
+
 def run():
     state = pathlib.Path(tempfile.mkdtemp(prefix="rui-codex.")).resolve()
     credential_dir = state / "private"
@@ -323,7 +365,9 @@ def run():
         assert len(endpoint.requests) == 4
         fixture.stop_host(host)
         handoff.close()
-        host = start(stop_store, url)
+        host = start(stop_store, url, "--set", f"providers.chatgpt.endpoint={url}",
+                     "--set", "providers.chatgpt.unauthenticated=true",
+                     "--set", 'presets.astra={"connection":"codex","model":"gpt-6.3-astra","preferences":{"reasoning_effort":"persistent"}}')
         diagnostics = None
         expected_agent = expected_user_agent()
         mismatches = []
@@ -395,6 +439,7 @@ def run():
             assert len(endpoint.requests) == 14 + index, endpoint.requests
             request = json.loads(endpoint.requests[-1])
             assert request["model"] == "unlisted-effort-model" and request["reasoning"] == {"effort": effort}, request
+        agent_efforts(state, stop_store, endpoint)
         print("unlisted effort passed: all grammar values forwarded, provider refusal preserved without fallback or resend")
         print(f"codex request envelopes passed: nine exact model IDs, client default effort, ChatGPT compaction/reservation defaults, low verbosity, explicit parallel calls, User-Agent={expected_agent}")
         print("codex synthetic managed journey passed: approved effect once, private continuation, fresh Host, post-restart dispatch, no authentication resend, stopped authentication/handoff and unsupported settings never launch")

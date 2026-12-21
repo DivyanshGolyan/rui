@@ -1111,13 +1111,13 @@ export interface components {
             compactAt?: number | null;
             outputReservation?: number | null;
             /** @enum {string|null} */
-            effort?: null | "none" | "low" | "medium" | "high" | "xhigh" | "max";
+            effort?: null | "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
             label?: string | null;
             compactionInstructions?: string | null;
             metadata?: Record<string, never> | null;
             preferences?: {
                 /** @enum {string} */
-                reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
+                reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
                 /** @enum {string} */
                 permission_mode?: "ask" | "bypass";
             };

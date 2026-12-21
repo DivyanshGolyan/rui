@@ -50,11 +50,9 @@ pub const start_agent_schema = "{\"type\":\"object\",\"properties\":{" ++
     "},\"additionalProperties\":false}" ++
     "},\"required\":[\"task\",\"attached\"],\"additionalProperties\":false}";
 
-pub const AgentEffort = enum { none, low, medium, high, xhigh, max };
-
 const agent_effort_values = blk: {
     var values: []const u8 = "";
-    for (std.meta.fieldNames(AgentEffort)) |word| values = values ++ (if (values.len == 0) "" else ",") ++ "\"" ++ word ++ "\"";
+    for (std.meta.fieldNames(@import("model_catalog.zig").ReasoningEffort)) |word| values = values ++ (if (values.len == 0) "" else ",") ++ "\"" ++ word ++ "\"";
     break :blk values;
 };
 
