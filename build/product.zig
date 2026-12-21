@@ -2,6 +2,7 @@ const std = @import("std");
 const Translator = @import("translate_c").Translator;
 const darwin = @import("darwin.zig");
 const code_digest = @import("../src/code_digest.zig");
+const store_sources = @import("store_sources.zig");
 
 pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool) void {
     configureOptions(b, compile, enabled, "");
@@ -144,6 +145,7 @@ pub fn configureUnitRoot(
     options: *std.Build.Step.Options,
 ) void {
     compile.root_module.addOptions("unit_test_options", options);
+    compile.root_module.addImport("store_sources", store_sources.add(b));
     configurePauses(b, compile, true);
     configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?, true);
     configureYaml(b, compile, true);
