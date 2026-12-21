@@ -175,7 +175,7 @@ pub fn Feed(comptime Key: type) type {
             if (side == .above) return true;
             const layout = self.measure(entries, height, edges);
             const first = entryRows(entries[0]);
-            if (layout.top >= first) return true;
+            if (layout.top >= first or entries[1].lines.len == 0) return true;
             const moved = @min(@as(u64, @intCast(self.banked_rows)), first - layout.top);
             const target = layout.top + moved;
             if (target < layout.total) self.pinAt(entries, target);
