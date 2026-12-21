@@ -669,7 +669,7 @@ test "SUI-246 Model choice lights the row Enter picks from the moment it opens, 
 }
 
 test "Model choice orders and draws shared IDs using the active connection's facts" {
-    var menu = try picker.read(std.testing.allocator,
+    var menu = try picker.read(std.testing.allocator, .idle,
         \\[{"connection":"codex","source":"live","catalog_provider":"one","models":[
         \\{"id":"alpha","known":true,"refused":[],"context_window":32000,"efforts":["low"]},
         \\{"id":"beta","known":false,"refused":[],"context_window":null,"efforts":[]}]},

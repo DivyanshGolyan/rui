@@ -704,17 +704,13 @@ pub const Replies = struct {
     }
 
     noinline fn replyModelList(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "model_list")) !void {
-        if (request.mode == .list) {
-            _ = self.lists.request(null);
-            _ = self.lists.requestCatalog(.use);
-            self.lifecycle.wakeDispatch();
-        }
+        if (request.mode == .list and self.lists.request(.list).wake) self.lifecycle.wakeDispatch();
         var generation: u64 = request.generation orelse 0;
         if (request.mode == .refresh) {
             if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
-            generation = self.lists.request(request.connection.?) orelse return refuse(fd, 400, .invocation_error, "unknown_connection");
-            _ = self.lists.requestCatalog(.manual);
-            self.lifecycle.wakeDispatch();
+            const receipt = self.lists.request(.{ .manual = request.connection.? });
+            generation = receipt.generation orelse return refuse(fd, 400, .invocation_error, "unknown_connection");
+            if (receipt.wake) self.lifecycle.wakeDispatch();
         }
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
@@ -724,7 +720,7 @@ pub const Replies = struct {
             .observe => if (std.mem.eql(u8, &request.instance.?, &self.instance))
                 try self.lists.capture(a, .{ .providers = .{ .name = request.connection.?, .generation = generation } })
             else
-                .{ .catalog_status = self.lists.catalogStatus() },
+                try self.lists.capture(a, .status),
             .refresh => .{ .catalog_status = .pending },
         };
         const facts = self.store.readModelCatalog(a, try snapshot.selection(a)) catch |err| {
@@ -1074,9 +1070,9 @@ test "a refresh observation names why a connection's model list could not be rea
         .{ .result = "{\"data\":[{\"id\":\"m\"}]}", .status = .succeeded, .cause = .none },
     };
     for (cases) |case| {
-        const generation = lists.request(work).?;
+        const generation = lists.request(.{ .live = work }).generation.?;
         try std.testing.expectEqual(generation, lists.startRefresh(work).?);
-        lists.publishGeneration(work, generation, case.result);
+        lists.finish(.{ .live = .{ .name = work, .generation = generation, .body = case.result } });
         var request: @FieldType(wire_request.Request, "model_list") = .{ .mode = .observe, .connection = work, .instance = instance, .generation = generation };
         var out = std.Io.Writer.fixed(&bytes);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

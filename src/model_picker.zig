@@ -273,7 +273,7 @@ const Listed = struct {
     }
 };
 
-pub fn read(gpa: std.mem.Allocator, providers: []const u8) error{ OutOfMemory, InvalidModelList }!Menu {
+pub fn read(gpa: std.mem.Allocator, catalog_status: model_list.CatalogStatus, providers: []const u8) error{ OutOfMemory, InvalidModelList }!Menu {
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const temporary = scratch.allocator();
@@ -284,7 +284,7 @@ pub fn read(gpa: std.mem.Allocator, providers: []const u8) error{ OutOfMemory, I
     var count: usize = 0;
     for (lists) |list| count += list.models.len;
     const listed = try temporary.alloc(Listed, count);
-    var menu: Menu = .{};
+    var menu: Menu = .{ .catalog_status = catalog_status };
     errdefer menu.deinit(gpa);
     var index: usize = 0;
     for (lists) |list| {
@@ -341,7 +341,7 @@ pub fn testMenu(lists: []const model_list.Entry) !Menu {
     var bytes: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer bytes.deinit();
     try model_list.writeProviders(&bytes.writer, catalog.shipped, lists, model_list.unrefused);
-    return read(std.testing.allocator, bytes.written());
+    return read(std.testing.allocator, .idle, bytes.written());
 }
 
 fn expectOrder(shown: Shown, ids: []const []const u8) !void {
@@ -399,7 +399,7 @@ test "the default leads, known models follow in catalog order, then the others b
 }
 
 test "the Host decides which models are known and the scoped catalog orders them" {
-    var menu = try read(std.testing.allocator,
+    var menu = try read(std.testing.allocator, .idle,
         \\[{"connection":"openai","source":"live","catalog_provider":"openai","models":[
         \\{"id":"o9","known":false,"refused":[],"context_window":null,"efforts":[]},
         \\{"id":"gpt-6-luna","known":false,"refused":[],"context_window":null,"efforts":[]},
@@ -429,11 +429,11 @@ test "repeated live IDs yield one offer and conflicting facts invalidate the rep
     const head = "[{\"connection\":\"work\",\"source\":\"live\",\"catalog_provider\":null,\"models\":[";
     const item = "{\"id\":\"alpha\",\"known\":true,\"refused\":[],\"context_window\":null,\"efforts\":[]}";
     const conflict = "{\"id\":\"alpha\",\"known\":false,\"refused\":[],\"context_window\":null,\"efforts\":[]}";
-    var menu = try read(std.testing.allocator, head ++ item ++ "," ++ item ++ "]}]");
+    var menu = try read(std.testing.allocator, .idle, head ++ item ++ "," ++ item ++ "]}]");
     defer menu.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), menu.entries.len);
     try std.testing.expectEqual(@as(usize, 1), menu.entries[0].offers.len);
-    try std.testing.expectError(error.InvalidModelList, read(std.testing.allocator, head ++ item ++ "," ++ conflict ++ "]}]"));
+    try std.testing.expectError(error.InvalidModelList, read(std.testing.allocator, .idle, head ++ item ++ "," ++ conflict ++ "]}]"));
 }
 
 test "a reply Rui cannot read is refused whole" {
@@ -460,7 +460,7 @@ test "a reply Rui cannot read is refused whole" {
         head ++ model ++ "\"context_window\":null,\"efforts\":[\"high\",\"low\"]}" ++ tail,
         head ++ model ++ "\"context_window\":null,\"efforts\":[\"low\",\"low\"]}" ++ tail,
         "[] []",
-    }) |reply| try std.testing.expectError(error.InvalidModelList, read(std.testing.allocator, reply));
+    }) |reply| try std.testing.expectError(error.InvalidModelList, read(std.testing.allocator, .idle, reply));
 }
 
 fn pickerMenu() !Menu {
@@ -565,7 +565,7 @@ test "MRF-8 a shared ID keeps the chosen connection's efforts, known flag, limit
         \\{"id":"gpt-6.3-astra","known":false,"refused":[],"context_window":null,"efforts":["high","persistent"]}]}
     ;
     for ([_][]const u8{ "[" ++ first ++ "," ++ second ++ "]", "[" ++ second ++ "," ++ first ++ "]" }) |reply| {
-        var menu = try read(std.testing.allocator, reply);
+        var menu = try read(std.testing.allocator, .idle, reply);
         defer menu.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(usize, 1), menu.entries.len);
         const entry = menu.entries[0];
@@ -587,7 +587,7 @@ test "MRF-8 a shared ID keeps the chosen connection's efforts, known flag, limit
 }
 
 test "the Host's catalog key determines chat eligibility even for a built-in name" {
-    var menu = try read(std.testing.allocator,
+    var menu = try read(std.testing.allocator, .idle,
         \\[{"connection":"openai","source":"live","catalog_provider":null,"models":[
         \\{"id":"gpt-image-2","known":false,"refused":[],"context_window":null,"efforts":[]}]},
         \\{"connection":"work","source":"catalog","catalog_provider":"openai","models":[
