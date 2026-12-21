@@ -2271,8 +2271,7 @@ pub const Store = struct {
         completion = .{ .accepted = null };
         var failure: ?anyerror = null;
         var flagged: ?*Lane = null;
-        var joined: usize = 0;
-        var fell_back: usize = 0;
+        var tally: model_admission_domain.SetLanes = .{};
         for (slots[0..count], set[0..count]) |*slot, done| {
             const rejected = done.completion == .rejected;
             if (rejected) {
@@ -2284,11 +2283,11 @@ pub const Store = struct {
             if (slot.result) |_| {
                 if (done.completion.lost()) failure = failure orelse error.StoreFenced;
             } else |err| failure = failure orelse err;
+            tally.count(.{ .rejected = rejected, .began = done.began, .fallback = slot.fallback });
             if (rejected) continue;
-            if (slot.fallback) fell_back += 1 else if (done.began) joined += 1;
             if (slot.fallback and flagged == null) flagged = Lane.fromContext(done.context);
         }
-        self.bind().noteAdmissions(joined, fell_back);
+        self.bind().noteAdmissions(tally.joined, tally.fallbacks);
         if (failure) |err| return err;
         if (flagged) |lane| if (batch.len < batch.out.len) {
             std.debug.assert(start == null or batch.len == 0);
