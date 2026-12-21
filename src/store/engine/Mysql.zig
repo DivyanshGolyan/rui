@@ -44,9 +44,11 @@ pub const State = struct {
     epoch: u64 = 0,
     issued: ?*const engine.Marks = null,
     lane: Lane = 0,
+    lanes: u8 = 1,
     commit_seq: u64 = 0,
     changes: i64 = 0,
     failure: ?Failure = null,
+    tail: mysql_commit.Tail = .whole,
     pass_failure: ?Failure = null,
     last_error: ServerErrorText = .{},
     kinds: []row_decoder.Kind = &.{},
@@ -197,6 +199,7 @@ pub fn openLane(io: std.Io, options: wire.Options, selector: []const u8, store_o
     errdefer destroyState(state);
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(state));
     state.lane = spec.index;
+    state.lanes = spec.count;
     var refusal_buffer: [1024]u8 = undefined;
     var refusal = std.Io.Writer.fixed(&refusal_buffer);
     if (@import("builtin").is_test) {
@@ -336,7 +339,10 @@ fn lost(self: *Mysql) Failure {
     const err: Failure = switch (decided.failure) {
         .connection_lost => error.StoreConnectionLost,
         .commit_outcome_unknown => error.CommitOutcomeUnknown,
-        .after_commit => error.FailedAfterCommit,
+        .after_commit => blk: {
+            s.tail = s.tail.on(.lost_after_answer, s.lanes);
+            break :blk error.FailedAfterCommit;
+        },
     };
     self.state.failure = err;
     self.state.rerunnable = decided.rerunnable;
@@ -603,6 +609,17 @@ pub const Settled = struct { lane: usize, failure: ?Failure };
 
 pub fn awaitAny(lanes: []const *Mysql) Settled {
     std.debug.assert(lanes.len > 0 and lanes.len <= wire.Connection.max_awaited);
+    if (metrics.enabled) {
+        const io: std.Io = lanes[0].state.io;
+        const before: u64 = awakeNs(io);
+        const settled: Settled = awaitLanes(lanes);
+        lanes[0].state.counters.sets.waitedTogether(lanes.len, awakeNs(io) -| before);
+        return settled;
+    }
+    return awaitLanes(lanes);
+}
+
+fn awaitLanes(lanes: []const *Mysql) Settled {
     var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
     for (lanes, connections[0..lanes.len]) |lane, *connection| connection.* = &lane.state.connection;
     while (true) {
@@ -655,6 +672,7 @@ fn passFailed(self: *Mysql, err: Failure) Failure!void {
 fn sendMessage(self: *Mysql) Failure!void {
     try self.check();
     self.state.commit_stood = false;
+    self.state.tail = self.state.tail.on(.sent, self.state.lanes);
     if (is_test and (self.state.testing_drop == .next_pass or ((self.state.commit_result != 0 or self.state.inline_commit != .none) and
         (self.state.testing_drop == .before_commit or (self.state.testing_drop_armed and self.state.armed)))))
     {
@@ -760,11 +778,13 @@ pub fn finishPass(self: *Mysql) Failure!void {
     }
     const prior = self.state.pass_failure;
     self.state.pass_failure = null;
-    self.drain() catch |err| {
-        if (fences(err)) return err;
-        return prior orelse err;
+    if (self.state.tail != .lost) self.drain() catch |err| {
+        if (self.state.tail != .lost) {
+            if (fences(err)) return err;
+            return prior orelse err;
+        }
     };
-    try self.check();
+    if (self.state.tail == .lost) try self.settleLostTail() else try self.check();
     if (prior) |err| return err;
 }
 pub fn discardBatch(self: *Mysql) Failure!void {
@@ -1023,6 +1043,16 @@ pub fn commitKeptOut(self: *const Mysql) bool {
     return self.state.commit_out;
 }
 
+pub fn excusesFailure(self: *const Mysql, failure: anyerror) bool {
+    return self.state.tail.excuses(failure);
+}
+
+fn settleLostTail(self: *Mysql) Failure!void {
+    if (!self.reconnectUnsaved()) return self.state.failure orelse error.FailedAfterCommit;
+    self.forgetLostTransaction();
+    self.state.tail = self.state.tail.on(.proved, self.state.lanes);
+}
+
 pub fn keepCommitOut(self: *Mysql) void {
     self.state.commit_out = true;
 }
@@ -1146,6 +1176,17 @@ pub fn noteCohort(self: *Mysql, name: []const u8, members: usize, before: metric
     if (metrics.enabled) {
         const after = self.metricSample();
         self.state.counters.ranCohort(name, members, after.trips - before.trips, after.wait_ns - before.wait_ns);
+    }
+}
+
+pub fn noteSet(self: *Mysql, width: usize, wall_ns: u64) void {
+    if (metrics.enabled) self.state.counters.sets.drove(width, wall_ns);
+}
+
+pub fn notePages(self: *Mysql, joined: usize, fallbacks: usize) void {
+    if (metrics.enabled) {
+        self.state.counters.sets.page_joined += joined;
+        self.state.counters.sets.page_fallbacks += fallbacks;
     }
 }
 

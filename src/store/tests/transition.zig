@@ -131,6 +131,13 @@ const Fake = struct {
         return .pending;
     }
 
+    pub fn settled(f: *Fake) bool {
+        return switch (f.advance()) {
+            .pending => false,
+            .done => true,
+        };
+    }
+
     pub fn answered(f: *const Fake) bool {
         return f.ready;
     }
@@ -239,6 +246,22 @@ test "driveSet of one member advances and awaits exactly as drive does" {
     transition.drive(void, &twin);
     var solo = Fake{ .pends = 2, .lane_of = &lane_a };
     var members = [_]engine.Member{Fake.member(&solo)};
+    engine.driveSet(&members);
+    try std.testing.expectEqual(twin.advances, solo.advances);
+    try std.testing.expectEqual(twin.waits, solo.waits);
+    try std.testing.expectEqual(@as(u8, 1), solo.waits);
+}
+
+test "Member.of drives a fake resumable exactly as a hand-built Member does" {
+    var lane_a: engine.Engine = undefined;
+    var twin = Fake{ .pends = 2, .lane_of = &lane_a };
+    var hand = [_]engine.Member{Fake.member(&twin)};
+    engine.driveSet(&hand);
+    var solo = Fake{ .pends = 2, .lane_of = &lane_a };
+    const m: engine.Member = .of(Fake, &solo, &lane_a);
+    try std.testing.expectEqual(@as(*anyopaque, &solo), m.context);
+    try std.testing.expectEqual(@as(*engine.Engine, &lane_a), m.lane);
+    var members = [_]engine.Member{m};
     engine.driveSet(&members);
     try std.testing.expectEqual(twin.advances, solo.advances);
     try std.testing.expectEqual(twin.waits, solo.waits);

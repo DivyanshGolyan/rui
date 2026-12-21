@@ -1058,6 +1058,148 @@ test "L1 L11 live openLane opens a follower lane under a primary with its own co
     try primary.close();
 }
 
+fn laneWrite(mysql: *Mysql, id: u64) !void {
+    var text: [24]u8 = undefined;
+    const body = try std.fmt.bufPrint(&text, "lost tail {d}", .{id});
+    try mysql.bind(live_insert, &.{ .id = id, .digest = protocol.contentDigest(body) }, 0);
+    try mysql.startPass();
+    _ = try mysql.stepWrite();
+    mysql.endStatement();
+    try mysql.finishPass();
+}
+
+fn commitLostAfterAnswer(mysql: *Mysql, id: u64) !void {
+    const seq = mysql.state.commit_seq;
+    try mysql.queueCommit();
+    try mysql.bind(live_count, &.{ .id = id }, 0);
+    try mysql.startPass();
+    try std.testing.expectEqual(seq + 1, mysql.state.commit_seq);
+    mysql.state.connection.disconnect();
+    try std.testing.expectError(error.FailedAfterCommit, mysql.nextRow());
+}
+
+fn countLane(mysql: *Mysql) !u64 {
+    if (!try mysql.nextRow()) return error.TestUnexpectedResult;
+    var row: live_count.Row = undefined;
+    try mysql.decodeRow(live_count.Row, &row, null);
+    mysql.endStatement();
+    try mysql.finishPass();
+    return row.n;
+}
+
+test "L1 L16 a lost COMMIT answer on a two-lane store is settled from the saved tail" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    try storage.close();
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    var buffer: [160]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
+    const config = (try dialect.rootConfig()).?;
+    const options: wire.Options = .{
+        .address = .{ .unix_socket = config.socket },
+        .user = config.conformance_user,
+        .password = "rui_conformance",
+        .database = name,
+    };
+    var primary = try Mysql.openLane(std.testing.io, options, selector, .{}, .{ .count = 2 });
+    try primary.control(.begin);
+    try laneWrite(&primary, 9000601);
+    try commitLostAfterAnswer(&primary, 9000601);
+    try std.testing.expect(primary.state.tail == .lost);
+    try primary.finishPass();
+    try std.testing.expect(primary.state.tail == .dropped);
+    try std.testing.expect(primary.state.failure == null);
+    try std.testing.expectEqual(@as(u64, 1), primary.state.testing_shape.reconnects);
+    try root.query("SELECT commit_seq FROM store_lane WHERE lane=0");
+    try std.testing.expectEqual(try readU64(&root), primary.state.commit_seq);
+    try root.query("SELECT count(*) FROM content WHERE content_id=9000601");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
+    const recovered = primary.state.commit_seq;
+    try primary.control(.begin);
+    try laneWrite(&primary, 9000602);
+    try primary.queueCommit();
+    try primary.bind(live_count, &.{ .id = 9000602 }, 0);
+    try primary.startPass();
+    try std.testing.expectEqual(recovered + 1, primary.state.commit_seq);
+    try std.testing.expect(primary.state.tail != .dropped);
+    try std.testing.expectEqual(@as(u64, 1), try countLane(&primary));
+    try primary.close();
+}
+
+test "L1 L17 a lost COMMIT answer whose owner row moved is OwnershipLost without a further reconnect" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    try storage.close();
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    var buffer: [160]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
+    const config = (try dialect.rootConfig()).?;
+    const options: wire.Options = .{
+        .address = .{ .unix_socket = config.socket },
+        .user = config.conformance_user,
+        .password = "rui_conformance",
+        .database = name,
+    };
+    var primary = try Mysql.openLane(std.testing.io, options, selector, .{}, .{ .count = 2 });
+    try primary.control(.begin);
+    try laneWrite(&primary, 9000603);
+    try commitLostAfterAnswer(&primary, 9000603);
+    try setLaneSeq(0, primary.state.commit_seq + 1);
+    try std.testing.expectError(error.OwnershipLost, primary.finishPass());
+    try std.testing.expectEqual(@as(u64, 1), primary.state.testing_shape.reconnects);
+    try std.testing.expect(primary.state.tail != .dropped);
+    primary.close() catch {};
+}
+
+test "L1 L18 fenceAfterCommit after a COMMIT answer still fails the pass and leaves the tail whole" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try openLive(&storage, &tmp);
+    const name_buffer = engineOf(storage.testingLane()).mysql.state.testing_database;
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    var selector_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const selector = selector_buffer[0..try tmp.dir.realPath(std.testing.io, &selector_buffer)];
+    try storage.close();
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    var buffer: [160]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
+    const config = (try dialect.rootConfig()).?;
+    const options: wire.Options = .{
+        .address = .{ .unix_socket = config.socket },
+        .user = config.conformance_user,
+        .password = "rui_conformance",
+        .database = name,
+    };
+    var primary = try Mysql.openLane(std.testing.io, options, selector, .{}, .{ .count = 2 });
+    try primary.control(.begin);
+    try laneWrite(&primary, 9000604);
+    const seq = primary.state.commit_seq;
+    try primary.queueCommit();
+    try primary.bind(live_count, &.{ .id = 9000604 }, 0);
+    try primary.startPass();
+    try std.testing.expectEqual(seq + 1, primary.state.commit_seq);
+    try std.testing.expectEqual(error.FailedAfterCommit, primary.fenceAfterCommit());
+    try std.testing.expectError(error.FailedAfterCommit, primary.finishPass());
+    try std.testing.expect(primary.state.tail == .whole);
+    primary.close() catch {};
+}
+
 test "L1 L15 a MySQL Store opens every compiled lane and closes them" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try available()) return error.SkipZigTest;
@@ -1165,6 +1307,110 @@ test "store.mysql applySet commits one per-Session write per lane and reruns onl
     try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
     try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
     try std.testing.expect(!storage.isFenced());
+}
+
+fn openTwoLaneRequests(storage: *Store, tmp: *std.testing.TmpDir) ![2]store_core.AttemptBinding {
+    try testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    const first = try testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, "page-set-lane-a");
+    const second = try testing.configureTestSessionHomedOn(storage, 1, store_core.compiled_lanes, "page-set-lane-b");
+    try testing.submitTestMessage(storage, tmp, "page-set-message-a", "page-set-message-a", first.slice(), "question");
+    try testing.submitTestMessage(storage, tmp, "page-set-message-b", "page-set-message-b", second.slice(), "question");
+    var found: [2]?store_core.AttemptBinding = .{ null, null };
+    for (0..2) |_| {
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        found[storage.bindTo(&binding.session).index] = binding;
+    }
+    return .{ found[0] orelse return error.TestUnexpectedResult, found[1] orelse return error.TestUnexpectedResult };
+}
+
+test "store.mysql page read set answers a settings page on one lane and an entry page on the other" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneRequests(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var settings_page: testing.TestingPage = undefined;
+    settings_page.open(&storage, admitted[0]);
+    defer settings_page.close();
+    var entry_page: testing.TestingPage = undefined;
+    entry_page.open(&storage, admitted[1]);
+    defer entry_page.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try entry_page.settings(&settings);
+    while (!try entry_page.validateOutputsStep()) {}
+    var bytes: usize = 64 * 1024;
+    var items: usize = 1024;
+    try std.testing.expectError(error.PageRead, entry_page.page.nextEntryStep(0, &bytes, &items));
+    try std.testing.expectError(error.PageRead, settings_page.page.settings(&settings));
+    var results = [_]anyerror!void{ undefined, undefined };
+    var pages = [_]*historical_domain.RequestPage{ &settings_page.page, &entry_page.page };
+    storage.readRequestPageSet(&pages, &results);
+    try results[0];
+    try results[1];
+    try settings_page.page.settings(&settings);
+    bytes = 64 * 1024;
+    items = 1024;
+    _ = try entry_page.page.nextEntryStep(0, &bytes, &items);
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql page read set answers StoreConnectionLost for a lane whose connection drops and answers the other" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneRequests(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var lane_a: testing.TestingPage = undefined;
+    lane_a.open(&storage, admitted[0]);
+    defer lane_a.close();
+    var lane_b: testing.TestingPage = undefined;
+    lane_b.open(&storage, admitted[1]);
+    defer lane_b.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try std.testing.expectError(error.PageRead, lane_a.page.settings(&settings));
+    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
+    engineOf(storage.bindTo(&admitted[1].session)).mysql.state.testing_drop = .next_pass;
+    var results = [_]anyerror!void{ undefined, undefined };
+    var pages = [_]*historical_domain.RequestPage{ &lane_a.page, &lane_b.page };
+    storage.readRequestPageSet(&pages, &results);
+    try results[0];
+    try std.testing.expectError(error.StoreConnectionLost, results[1]);
+    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
+    try lane_b.settings(&settings);
+}
+
+test "store.mysql page read set answers StoreFenced for a lane that refuses entry and answers the other" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const admitted = try openTwoLaneRequests(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    var lane_a: testing.TestingPage = undefined;
+    lane_a.open(&storage, admitted[0]);
+    defer lane_a.close();
+    var lane_b: testing.TestingPage = undefined;
+    lane_b.open(&storage, admitted[1]);
+    defer lane_b.close();
+    var settings: historical_domain.HistoricalSettings = undefined;
+    try std.testing.expectError(error.PageRead, lane_a.page.settings(&settings));
+    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
+    const lane_b_lane = storage.bindTo(&admitted[1].session);
+    lane_b_lane.loss.rewind_pending = true;
+    var results = [_]anyerror!void{ undefined, undefined };
+    var pages = [_]*historical_domain.RequestPage{ &lane_a.page, &lane_b.page };
+    storage.readRequestPageSet(&pages, &results);
+    lane_b_lane.loss.rewind_pending = false;
+    try results[0];
+    try std.testing.expectError(error.StoreFenced, results[1]);
+    try std.testing.expect(lane_b.page.read != null);
+    try std.testing.expect(lane_b.page.read.?.answer == null);
 }
 
 fn rootU64(comptime fmt: []const u8, args: anytype) !u64 {

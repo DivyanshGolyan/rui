@@ -340,6 +340,7 @@ const cores = .{
     .{ "outcome_code.zig", @import("outcome_code.zig") },
     .{ "output_item.zig", @import("output_item.zig") },
     .{ "output_record.zig", @import("output_record.zig") },
+    .{ "output_rejection.zig", @import("output_rejection.zig") },
     .{ "overview_search.zig", @import("overview_search.zig") },
     .{ "overview_style.zig", @import("overview_style.zig") },
     .{ "overview_view.zig", @import("overview_view.zig") },

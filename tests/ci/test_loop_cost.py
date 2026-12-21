@@ -263,6 +263,22 @@ class LoadgenTest(unittest.TestCase):
                     self.assertEqual(row["action"]["description"], "Run tests")
 
 
+class GeneratorHealthTest(unittest.TestCase):
+    def test_only_a_timing_claim_refuses_an_invalid_generator(self):
+        late = "frame_late_p99 7144068ns exceeds 5000000ns"
+        cases = [
+            ("valid", [], True, None),
+            ("valid", [], False, None),
+            ("invalid", [late], True, f"load generator was the limit: {late}"),
+            ("invalid", [late, "release_late_p99 9ns exceeds 5ns"], True,
+             f"load generator was the limit: {late}; release_late_p99 9ns exceeds 5ns"),
+            ("invalid", [late], False, None),
+        ]
+        for verdict, reasons, timing_claim, expected in cases:
+            with self.subTest(verdict=verdict, reasons=reasons, timing_claim=timing_claim):
+                self.assertEqual(loop_cost.generator_refusal(verdict, reasons, timing_claim), expected)
+
+
 class FailingMysql:
     url = "mysql://unused/rui_loop_cost_x"
 
@@ -303,6 +319,29 @@ class SetupFailureTest(unittest.TestCase):
         self.assertEqual(list(scratch.iterdir()), [])
         self.assertEqual(len(refused), 1)
         return refused[0]
+
+    def test_mysql_runs_reclaim_scratch_after_host_failure(self):
+        root = Path(self.stub).parent
+        host = root / "host"
+        host.write_text(f"""#!{sys.executable}
+import sys
+from pathlib import Path
+if sys.argv[2] == 'serve':
+    runtime = next((Path(a.split('=', 1)[1]) for a in sys.argv if a.startswith('interface.dir=')),
+                   Path(__file__).parent / 'unowned')
+    scratch = runtime / 'scratch'
+    scratch.mkdir(parents=True, exist_ok=True)
+    (scratch / 'history-memo-1-1.tmp').touch()
+    Path(__file__).with_suffix('.runtime').write_text(str(runtime))
+    sys.exit(1)
+""")
+        host.chmod(0o755)
+        for _ in range(2):
+            mysql = FailingMysql()
+            mysql.create = lambda rui: None
+            self.measure(host, mysql)
+            self.assertTrue(mysql.dropped)
+            self.assertFalse(Path(host.with_suffix(".runtime").read_text()).exists())
 
     def test_a_refused_database_is_reported_and_dropped(self):
         mysql = FailingMysql()

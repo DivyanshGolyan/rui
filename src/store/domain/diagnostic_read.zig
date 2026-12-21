@@ -39,6 +39,7 @@ const Saved = struct {
     claim_retry: bool,
     claim: ?rsql.Blob(Evidence.encoded_len),
     present: bool,
+    rejection: ?facts.Rejection,
 
     fn subject(self: *const Saved) !api.Subject {
         const owner = std.enums.fromInt(facts.Owner, self.owner_kind) orelse return error.CorruptStore;
@@ -69,9 +70,11 @@ const scan_limit = api.Page.capacity + 1;
 const select = "SELECT f.owner_kind,f.owner_id,f.occurrence,f.edge,f.observed_at,f.retry_due_ms," ++
     "CASE WHEN @octets(f.facts_v1)=64 THEN f.facts_v1 END AS payload," ++
     "c.edge IS NOT NULL AS paired,c.retry_due_ms IS NOT NULL AS claim_retry,CASE WHEN @octets(c.facts_v1)=64 THEN c.facts_v1 END AS claim," ++
-    "CASE WHEN f.owner_kind=1 THEN EXISTS(SELECT 1 FROM model_call m WHERE m.operation_id=f.owner_id AND m.session_ref=f.session_ref AND m.attempt_ordinal>=f.occurrence) " ++
-    "ELSE EXISTS(SELECT 1 FROM action_operation a WHERE a.action_id=f.owner_id AND a.session_ref=f.session_ref) END AS present " ++
-    "FROM failure_fact f LEFT JOIN failure_fact c ON f.owner_kind=1 AND c.session_ref=f.session_ref AND c.session_created_seq=f.session_created_seq " ++
+    "CASE WHEN f.owner_kind=1 THEN o.operation_id IS NOT NULL " ++
+    "ELSE EXISTS(SELECT 1 FROM action_operation a WHERE a.action_id=f.owner_id AND a.session_ref=f.session_ref) END AS present," ++
+    facts.rejection_sql ++ " " ++
+    "FROM failure_fact f LEFT JOIN model_call o ON f.owner_kind=1 AND o.operation_id=f.owner_id AND o.session_ref=f.session_ref AND o.attempt_ordinal>=f.occurrence " ++
+    "LEFT JOIN failure_fact c ON f.owner_kind=1 AND c.session_ref=f.session_ref AND c.session_created_seq=f.session_created_seq " ++
     "AND c.owner_kind=f.owner_kind AND c.owner_id=f.owner_id AND c.occurrence=f.occurrence AND c.edge=CASE WHEN f.edge=1 THEN 2 ELSE 1 END " ++
     "WHERE f.session_ref=?1 AND f.session_created_seq=?2 AND (f.edge<>1 OR c.edge IS NULL) AND ";
 const Args = struct { session: []const u8, seq: u64, owner: u8, id: u64, occurrence: u64, edge: u8 };
@@ -93,14 +96,14 @@ fn append(out: *api.Page, row: *const Saved) !void {
     if (!row.present) return;
     const subject = try row.subject();
     const model = subject == .model;
-    out.rows[out.count] = .{
+    out.rows[out.count] = facts.withRejection(.{
         .subject = subject,
         .observed_at = row.observed_at,
         .retry_due_ms = row.retry_due_ms,
         .evidence = row.evidence(),
         .claimed = row.paired or (model and row.edge == @backingInt(facts.ModelEdge.claim)),
         .settled = !model or row.edge == @backingInt(facts.ModelEdge.settle),
-    };
+    }, row.rejection);
     out.count += 1;
 }
 
