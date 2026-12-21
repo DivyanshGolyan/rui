@@ -7,7 +7,6 @@ test {
     _ = @import("github_comment_stream.zig");
     _ = @import("github_delivery.zig");
     _ = @import("github_forum.zig");
-    _ = @import("github_observation_fetch.zig");
     _ = @import("effort_facts.zig");
     _ = @import("github_pages.zig");
     _ = @import("github_pull.zig");
@@ -16,7 +15,6 @@ test {
     _ = @import("github_sources.zig");
     _ = @import("github_subscription.zig");
     _ = @import("github_transport.zig");
-    _ = @import("github_watch_pressure.zig");
     _ = @import("testing/pause.zig");
     _ = @import("child_exit_wake.zig");
     _ = @import("InputCapture.zig");

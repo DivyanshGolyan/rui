@@ -47,21 +47,6 @@ pub const State = struct {
         @memcpy(self.confirmed[0..self.len], saved.confirmed);
     }
 
-    pub fn writeCheckpoint(self: *const State, encoder: anytype) !void {
-        try encoder.write(self.head);
-        try encoder.write(@as(u64, self.rotation));
-        try encoder.count(self.len);
-        for (self.confirmed[0..self.len]) |row| try encoder.write(row);
-    }
-
-    pub fn readCheckpoint(self: *State, d: anytype) !void {
-        self.head = try d.read(?watch.Digest);
-        self.rotation = std.math.cast(usize, try d.read(u64)) orelse return error.InvalidBaseline;
-        const n = try d.count(self.confirmed.len);
-        for (self.confirmed[0..n]) |*row| row.* = try d.read(workflow.Identity);
-        self.len = n;
-    }
-
     fn reset(self: *State, head: ?watch.Digest) void {
         self.head = head;
         self.len = 0;
