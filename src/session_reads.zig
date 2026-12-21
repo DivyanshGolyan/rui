@@ -497,10 +497,8 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         job.result.high = .from(fact.boundary(.forward));
         const item = switch (fact) {
             .steps => |range| {
-                try job.env.files.inspection.writePositionalAll(task.io, "\n", offset);
-                const summary: RenderedRow = .{ .key = key, .offset = offset, .length = 1, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } };
+                const summary: RenderedRow = .{ .key = key, .offset = offset, .length = 0, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } };
                 placeRow(&job.result, key, summary, FeedScan.place(plan, key, 1, 1), &stopped);
-                offset += 1;
                 continue;
             },
             .item => |item| item,
@@ -3938,7 +3936,8 @@ test "peer activity joins settled work through the feed scan" {
     try std.testing.expectEqual(1, job.result.row_count);
     const range = job.result.rows[0].steps.collapsed;
     try std.testing.expectEqual(3, range.count);
-    try std.testing.expectEqualStrings("\n", host.shown);
+    try std.testing.expectEqual(1, job.result.new_rows);
+    try std.testing.expectEqualStrings("", host.shown);
     job = .{ .request = .{ .target = .{ .group = range } } };
     try host.readWith(&job, tool);
     try std.testing.expectEqual(3, job.result.row_count);

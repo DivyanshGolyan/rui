@@ -4859,9 +4859,8 @@ fn showStaged(self: *Self) !void {
     for (0..rows.len) |step| {
         const at_step = stage.row(step, rows.len);
         const row = &rows[at_step.index];
-        try self.stagedRow(row, document);
         var targets: [16]feed_window.MessageTarget = undefined;
-        const entry = stagedEntry(row, document, &targets);
+        const entry = try self.stagedEntry(row, document, &targets);
         switch (try window.extendGroup(entry, at_step.prepend, &self.screen.anchor)) {
             .joined => {},
             .expand => {
@@ -4962,7 +4961,9 @@ fn pinIfGone(self: *Self, key: feed_window.Key) void {
     if (self.screen.anchor.anchor == .at and self.screen.feed.indexOf(self.screen.anchor.anchor.at.key) == null) self.screen.anchor.apply(.{ .pin = .{ .key = key } });
 }
 
-fn stagedEntry(row: *const reads.RenderedRow, document: *viewport.Document, targets: *[16]feed_window.MessageTarget) feed_window.Entry {
+fn stagedEntry(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document, targets: *[16]feed_window.MessageTarget) !feed_window.Entry {
+    if (row.steps == .collapsed) return .summary(row.steps.collapsed);
+    try self.stagedRow(row, document);
     return .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .steps = row.steps, .images = row.residentImages(), .pieces = row.pieces, .head_lines = row.head_lines };
 }
 
@@ -4974,8 +4975,7 @@ fn stagedEntries(self: *Self, temporary: std.mem.Allocator, rows: []const reads.
     const document = try temporary.create(viewport.Document);
     const entries = try temporary.alloc(feed_window.Entry, rows.len);
     for (rows, entries, 0..) |*row, *entry, i| {
-        try self.stagedRow(row, document);
-        entry.* = stagedEntry(row, document, try temporary.create([16]feed_window.MessageTarget));
+        entry.* = try self.stagedEntry(row, document, try temporary.create([16]feed_window.MessageTarget));
         if (i + 1 < rows.len) {
             entry.text.bytes = try temporary.dupe(u8, entry.text.bytes);
             entry.text.styles = try temporary.dupe(viewport.RetainedStyle, entry.text.styles);
@@ -11088,6 +11088,20 @@ test "SessionFrontend Page Up reaches the earlier answer with seven grouped rang
     frontend.toggleGroup(key);
     try std.testing.expectEqual(range, window.stepsAt(key).collapsed);
     try std.testing.expectEqual(513, window.high.?.position);
+}
+
+test "SessionFrontend feed width changes never fetch hidden detail for closed ranges" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const held = fixture.held;
+    const range: feed_window.StepRange = .{ .first = .{ .position = 1, .ordinal = 0 }, .last = .{ .position = 1025, .ordinal = 0 }, .count = 1025, .first_at = 10, .last_at = 15 };
+    try fixture.page(.opening, &.{.{ .key = 1, .text = "\n", .steps = .{ .collapsed = range } }}, true, true);
+    const window = &held.screen.feed;
+    try std.testing.expectEqual(1, window.count);
+    for ([_]viewport.Method{ .unicode, .wcwidth }) |method| try std.testing.expect(window.nextRowRefresh(method, true) == null);
+    try fixture.page(.scan, &.{.{ .key = 1026, .text = "New answer\n" }}, false, true);
+    const changed: viewport.Method = if (held.screen.vx.caps.unicode == .unicode) .wcwidth else .unicode;
+    try std.testing.expectEqual(1026, window.nextRowRefresh(changed, true).?.key.position);
 }
 
 test "SessionFrontend feed updates the open tail during a detached scan without moving the viewport" {
