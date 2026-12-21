@@ -127,6 +127,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../corpus_schema.zig"),
         @embedFile("../mail_ready.zig"),
         @embedFile("../mail_pump.zig"),
+        @embedFile("../mail_seat.zig"),
         @embedFile("../migration_step.zig"),
         @embedFile("../mail_upgrade.zig"),
         @embedFile("../mail_upgrade_value.zig"),
@@ -270,7 +271,7 @@ test "Store entry points queue and fence only through canonical access" {
             try std.testing.expect(std.mem.indexOf(u8, body, "entry.finish") != null or std.mem.indexOf(u8, body, ".leave" ++ "(") != null);
         }
     }
-    try std.testing.expectEqual(@as(usize, 7), locks);
+    try std.testing.expectEqual(@as(usize, 5), locks);
     try std.testing.expectEqual(@as(usize, 1), fence_stores);
     try std.testing.expectEqual(@as(usize, 1), fence_loads);
     try std.testing.expect(entered > 0);

@@ -11,6 +11,7 @@ pub fn hostLanes(mysql: bool) u8 {
 const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
+const mail_seat = @import("mail_seat.zig");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
 const store_schema = @import("schema.zig");
@@ -143,7 +144,7 @@ const mysql_metrics = @import("engine/mysql_metrics.zig");
 pub const metrics_enabled = mysql_metrics.enabled;
 
 pub const MailState = struct {
-    mutex: std.Io.Mutex = .init,
+    seat: mail_seat.Seat = .{},
     pairs: mail_ready.Ready,
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
@@ -243,6 +244,10 @@ pub const Store = struct {
 
     pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
         return self.mail.poll(self, binder, null, faults);
+    }
+
+    pub fn mailOwnership(self: *Store) mail_seat.Ownership {
+        return mail_seat.acquire(&self.mailState().seat, self.io);
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
@@ -804,7 +809,7 @@ pub const Store = struct {
         if (lost_group) return error.StoreCloseFailed;
     }
 
-    fn peerCommitted(self: *Store) void {
+    pub fn peerCommitted(self: *Store) void {
         self.mailState().notice_pending.store(true, .release);
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
