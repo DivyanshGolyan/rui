@@ -3832,7 +3832,7 @@
               "items": {
                 "type": "array",
                 "items": {
-                  "$ref": "#/components/schemas/ActivityItem"
+                  "$ref": "#/components/schemas/ActivityRow"
                 }
               },
               "more": {
@@ -3988,6 +3988,14 @@
           "limit": {
             "$ref": "#/components/schemas/Decimal"
           },
+          "view": {
+            "type": "string",
+            "enum": [
+              "raw",
+              "grouped",
+              "expanded"
+            ]
+          },
           "since": {
             "anyOf": [
               {
@@ -4014,6 +4022,67 @@
           "limit"
         ],
         "additionalProperties": false
+      },
+      "ActivityRow": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/ActivityItem"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "position": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "ordinal": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "at": {
+                "$ref": "#/components/schemas/Decimal"
+              },
+              "value": {
+                "type": "object",
+                "properties": {
+                  "steps": {
+                    "type": "object",
+                    "properties": {
+                      "last_position": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
+                      "last_ordinal": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
+                      "last_at": {
+                        "$ref": "#/components/schemas/Decimal"
+                      },
+                      "count": {
+                        "$ref": "#/components/schemas/Decimal"
+                      }
+                    },
+                    "required": [
+                      "last_position",
+                      "last_ordinal",
+                      "last_at",
+                      "count"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "steps"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "position",
+              "ordinal",
+              "at",
+              "value"
+            ],
+            "additionalProperties": false
+          }
+        ]
       },
       "ActivitySearchFactsCursor": {
         "type": "object",

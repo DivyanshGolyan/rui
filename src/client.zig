@@ -463,7 +463,9 @@ pub const Requests = struct {
         try protocol_reply.validateIdentityInputs("", session);
         try cursor.validate();
         var body: protocol.RequestBuffer = .{};
-        try body.appendShape((protocol.activity_page_request.head ++ protocol.activity_page_request.tail), .{ paths.store_identity.slice(), session, cursor.end, cursor.position, cursor.ordinal, cursor.direction, cursor.kinds, cursor.limit });
+        try body.appendShape(protocol.activity_page_request.head, .{ paths.store_identity.slice(), session, cursor.end, cursor.position, cursor.ordinal, cursor.direction, cursor.kinds, cursor.limit });
+        if (cursor.view != .raw) try body.appendShape(protocol.activity_page_request.view, .{cursor.view});
+        try body.appendShape(protocol.activity_page_request.tail, .{});
         var read = try openRead(self, paths, "/v1/activity-page", body.slice(), null);
         defer read.close(self.io);
         const Sink = struct {
@@ -6070,7 +6072,7 @@ test "every request renders its exact worst-case bound from the shape it writes"
         .{ protocol.read_action_arguments_request, .{ &store, &session, id }, protocol.max_read_action_arguments_request_bytes },
         .{ protocol.read_action_call_id_request, .{ &store, &session, id }, protocol.max_read_action_call_id_request_bytes },
         .{ (protocol.activity_page_request.head ++ protocol.activity_page_request.tail), .{ &store, &session, optional_id, id, optional_id, Direction.backward, protocol.ActivityPage.Kinds.full, id }, comptime protocol.shapeBytes(protocol.activity_page_request.head ++ protocol.activity_page_request.tail) },
-        .{ protocol.activity_page_request.all, .{ &store, &session, optional_id, id, optional_id, Direction.backward, protocol.ActivityPage.Kinds.full, id, @as(?[]const u8, &observation_token) }, protocol.max_activity_page_request_bytes },
+        .{ protocol.activity_page_request.all, .{ &store, &session, optional_id, id, optional_id, Direction.backward, protocol.ActivityPage.Kinds.full, id, protocol.ActivityPage.View.expanded, @as(?[]const u8, &observation_token) }, protocol.max_activity_page_request_bytes },
         .{ protocol.activity_search_request.all, .{ &store, &session, &search_query, protocol.ActivityPage.Kinds.full, optional_id, optional_id, id }, protocol.max_activity_search_request_bytes },
         .{ protocol.activity_content_request.head ++ protocol.activity_content_request.tail, .{ &store, &session, id, id }, comptime protocol.shapeBytes(protocol.activity_content_request.head ++ protocol.activity_content_request.tail) },
         .{ protocol.activity_content_request.all, .{ &store, &session, id, id, id }, protocol.max_activity_content_request_bytes },

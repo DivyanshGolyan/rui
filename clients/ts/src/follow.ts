@@ -1,7 +1,5 @@
-import type { FeedKind, PageRequest } from "./feed.ts";
-import type { components } from "./wire.ts";
+import type { FeedKind, PageRequest, RawReply as Reply } from "./feed.ts";
 
-type Reply = components["schemas"]["ActivityPageReply"];
 export type Page = Extract<Reply, { delta: "full" }>;
 
 export const MAX_WATCHED_SESSIONS = 256;

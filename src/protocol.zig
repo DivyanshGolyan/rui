@@ -2003,7 +2003,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseActivityPage(self: *Parser, out: *ActivityPage, members: *Members) !void {
-            const Field = enum { session, end, position, ordinal, direction, kinds, limit, since };
+            const Field = enum { session, end, position, ordinal, direction, kinds, limit, view, since };
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .session => try self.readSmallString(&out.session),
@@ -2014,6 +2014,11 @@ fn ParserOf(comptime Custody: type) type {
                 .position => out.position = try self.readCanonicalU64(),
                 .ordinal => if (!try self.readNull()) {
                     out.ordinal = try self.readCanonicalU64();
+                },
+                .view => {
+                    var view: Bounded(8) = .{};
+                    try self.readSmallString(&view);
+                    out.view = std.meta.stringToEnum(ActivityPage.View, view.slice()) orelse return error.InvalidCursor;
                 },
                 .direction => {
                     var direction: Bounded(8) = .{};
@@ -2690,9 +2695,10 @@ pub const activity_search_request = struct {
 pub const max_activity_search_request_bytes = shapeBytes(activity_search_request.all);
 pub const activity_page_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"activity_page\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"end\":", Hole.optional_id, ",\"position\":\"", Hole.decimal, "\",\"ordinal\":", Hole.optional_id, ",\"direction\":\"", Hole{ .tag = @FieldType(ActivityPage, "direction") }, "\",\"kinds\":", Hole{ .tag_set = ActivityItem.Kind }, ",\"limit\":\"", Hole.decimal, "\"" };
+    pub const view = .{ ",\"view\":\"", Hole{ .tag = ActivityPage.View }, "\"" };
     pub const since = .{ ",\"since\":", Hole{ .optional_string = change_ring.SessionToken.max_bytes } };
     pub const tail = .{"}"};
-    pub const all = head ++ since ++ tail;
+    pub const all = head ++ view ++ since ++ tail;
 };
 pub const OwnerJson = struct {
     owner: content_value.Owner,
@@ -3442,7 +3448,11 @@ test "fixed JSON buffers preserve control bytes and enforce capacity" {
 }
 
 test "an activity page names its kinds once each, in order, and a limit from 1 to 16" {
-    const cases = [_]struct { body: []const u8, failure: ?anyerror = null }{
+    const cases = [_]struct { body: []const u8, view: ActivityPage.View = .raw, failure: ?anyerror = null }{
+        .{ .body = "[\"admission\",\"user\",\"assistant\",\"tool_result\",\"hosted_call\",\"turn_ended\",\"stop\",\"received\",\"session_changed\"],\"limit\":\"1\",\"view\":\"grouped\"", .view = .grouped },
+        .{ .body = "[\"admission\",\"user\",\"assistant\",\"tool_result\",\"hosted_call\",\"turn_ended\",\"stop\",\"received\",\"session_changed\"],\"limit\":\"1\",\"view\":\"expanded\"", .view = .expanded },
+        .{ .body = "[\"admission\"],\"limit\":\"1\",\"view\":\"grouped\"", .failure = error.InvalidCursor },
+        .{ .body = "[\"user\"],\"limit\":\"1\",\"view\":\"fold\"", .failure = error.InvalidCursor },
         .{ .body = "[\"admission\"],\"limit\":\"1\"" },
         .{ .body = "[\"admission\",\"received\"],\"limit\":\"16\"" },
         .{ .body = "[\"received\",\"approval_requested\"],\"limit\":\"1\"" },
@@ -3464,6 +3474,7 @@ test "an activity page names its kinds once each, in order, and a limit from 1 t
         } else {
             const request = try parseForTest(&parser);
             try std.testing.expect(request == .activity_page);
+            try std.testing.expectEqual(case.view, request.activity_page.view);
         }
     }
 }

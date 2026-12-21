@@ -1031,7 +1031,7 @@ export interface components {
             end: components["schemas"]["Decimal"];
             /** @enum {string} */
             direction: "forward" | "backward";
-            items: components["schemas"]["ActivityItem"][];
+            items: components["schemas"]["ActivityRow"][];
             more: boolean;
             aggregates: components["schemas"]["Aggregates"] | null;
             work: components["schemas"]["PageWork"];
@@ -1060,7 +1060,22 @@ export interface components {
             /** @description Each at most once, in the order the enum lists them. */
             kinds: ("admission" | "user" | "assistant" | "call" | "tool_result" | "hosted_call" | "turn_ended" | "stop" | "received" | "approval_requested" | "session_changed" | "compacted" | "model_call" | "instruction" | "skill" | "agents_md" | "reasoning")[];
             limit: components["schemas"]["Decimal"];
+            /** @enum {string} */
+            view?: "raw" | "grouped" | "expanded";
             since?: string | null;
+        };
+        ActivityRow: components["schemas"]["ActivityItem"] | {
+            position: components["schemas"]["Decimal"];
+            ordinal: components["schemas"]["Decimal"];
+            at: components["schemas"]["Decimal"];
+            value: {
+                steps: {
+                    last_position: components["schemas"]["Decimal"];
+                    last_ordinal: components["schemas"]["Decimal"];
+                    last_at: components["schemas"]["Decimal"];
+                    count: components["schemas"]["Decimal"];
+                };
+            };
         };
         ActivitySearchFactsCursor: {
             position: components["schemas"]["Decimal"];
