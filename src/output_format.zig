@@ -44,6 +44,11 @@ pub const OutputMetadataWriter = struct {
         faults: Faults,
         retained: *?named_scratch.Owner,
     ) !OutputMetadataWriter {
+        const file = try open(io, scratch_path, name, faults.unlink, retained);
+        return .{ .io = io, .file = file, .budget = budget, .fail_writes = faults.writes };
+    }
+
+    pub fn open(io: std.Io, scratch_path: []const u8, name: []const u8, fail_unlink: bool, retained: *?named_scratch.Owner) !std.Io.File {
         retained.* = null;
         var scratch = try std.Io.Dir.cwd().openDir(io, scratch_path, .{});
         defer scratch.close(io);
@@ -52,23 +57,23 @@ pub const OutputMetadataWriter = struct {
             .exclusive = true,
             .permissions = .fromMode(0o600),
         });
-        if (faults.unlink) {
+        if (fail_unlink) {
             retained.* = .init(
                 io,
                 file,
                 null,
                 name,
-                budget,
+                null,
                 0,
                 .injected_failure,
             );
             return error.InjectedMetadataUnlinkFailure;
         }
         scratch.deleteFile(io, name) catch |err| {
-            retained.* = .init(io, file, null, name, budget, 0, .native);
+            retained.* = .init(io, file, null, name, null, 0, .native);
             return err;
         };
-        return .{ .io = io, .file = file, .budget = budget, .fail_writes = faults.writes };
+        return file;
     }
 
     pub fn append(self: *OutputMetadataWriter, record: *const OutputMetadataRecord) !void {
@@ -97,6 +102,12 @@ pub const OutputMetadataWriter = struct {
         if (self.sealed) return;
         if (try self.file.length(self.io) != self.charged) return error.MetadataSealFailed;
         self.sealed = true;
+    }
+
+    pub fn empty(self: *OutputMetadataWriter) !void {
+        defer self.* = undefined;
+        defer self.budget.release(self.charged);
+        try self.file.setLength(self.io, 0);
     }
 
     pub fn deinit(self: *OutputMetadataWriter) void {

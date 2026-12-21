@@ -1099,9 +1099,38 @@ const LaneScratch = struct {
     metadata: output_format.OutputMetadataWriter,
     event_data: output_decode.EventData,
     settling: ?Settling,
+    metadata_file: ?std.Io.File,
+    event_data_file: ?std.Io.File,
 
     fn idle(self: *LaneScratch) void {
         self.settling = null;
+        self.metadata_file = null;
+        self.event_data_file = null;
+    }
+
+    fn startMetadata(self: *LaneScratch, io: std.Io, scratch_path: []const u8, name: []const u8, budget: ScratchBudget, faults: output_format.OutputMetadataWriter.Faults, retained: *?named_scratch.Owner) !void {
+        const file = self.metadata_file orelse try output_format.OutputMetadataWriter.open(io, scratch_path, name, faults.unlink, retained);
+        self.metadata_file = file;
+        self.metadata = .{ .io = io, .file = file, .budget = budget, .fail_writes = faults.writes };
+    }
+
+    fn startEventData(self: *LaneScratch, io: std.Io, scratch_path: []const u8, name: []const u8, budget: ScratchBudget, retained: *?named_scratch.Owner) !void {
+        const file = self.event_data_file orelse try output_decode.EventData.open(io, scratch_path, name, false, retained);
+        self.event_data_file = file;
+        self.event_data = .{ .io = io, .file = file, .budget = budget };
+    }
+
+    fn endMetadata(self: *LaneScratch) void {
+        endReply(&self.metadata, &self.metadata_file);
+    }
+
+    fn endEventData(self: *LaneScratch) void {
+        endReply(&self.event_data, &self.event_data_file);
+    }
+
+    fn closeFiles(self: *LaneScratch, io: std.Io) void {
+        if (self.metadata_file) |file| file.close(io);
+        if (self.event_data_file) |file| file.close(io);
     }
 
     fn settlingArmed(self: *const LaneScratch) bool {
@@ -1113,12 +1142,20 @@ const LaneScratch = struct {
     }
 
     fn closeSettling(self: *LaneScratch) void {
-        self.event_data.deinit();
-        self.metadata.deinit();
+        self.endEventData();
+        self.endMetadata();
         self.settling.?.response.deinit();
         self.settling = null;
     }
 };
+
+fn endReply(writer: anytype, kept: *?std.Io.File) void {
+    const io = writer.io;
+    writer.empty() catch {
+        kept.*.?.close(io);
+        kept.* = null;
+    };
+}
 
 const ExtraLanes = struct {
     maps: [store_module.max_lanes - 1]?pages.Mapped(LaneScratch) = @splat(null),
@@ -1144,18 +1181,21 @@ const ExtraLanes = struct {
         return self.maps[lane - 1] != null;
     }
 
-    fn release(self: *ExtraLanes, lane: u8) void {
+    fn release(self: *ExtraLanes, io: std.Io, lane: u8) void {
         std.debug.assert(lane != 0);
-        dropMapping(&self.maps[lane - 1]);
+        dropMapping(io, &self.maps[lane - 1]);
     }
 
-    fn unmapAll(self: *ExtraLanes) void {
-        for (&self.maps) |*entry| dropMapping(entry);
+    fn unmapAll(self: *ExtraLanes, io: std.Io) void {
+        for (&self.maps) |*entry| dropMapping(io, entry);
     }
 };
 
-fn dropMapping(entry: *?pages.Mapped(LaneScratch)) void {
-    if (entry.*) |mapped| mapped.unmap();
+fn dropMapping(io: std.Io, entry: *?pages.Mapped(LaneScratch)) void {
+    if (entry.*) |mapped| {
+        mapped.value.closeFiles(io);
+        mapped.unmap();
+    }
     entry.* = null;
 }
 
@@ -1179,6 +1219,11 @@ const Workspace = struct {
     image_calls: server_read_image.Calls,
     turn_state: execution_turn.State,
     extra: ExtraLanes,
+
+    fn closeLanes(self: *Workspace, io: std.Io) void {
+        self.lane0.closeFiles(io);
+        self.extra.unmapAll(io);
+    }
 };
 
 const OriginalBashOutcome = struct {
@@ -1249,7 +1294,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     };
     defer mapped_workspace.unmap();
     const workspace = mapped_workspace.value;
-    defer workspace.extra.unmapAll();
+    workspace.lane0.idle();
+    defer workspace.closeLanes(run.shared.io);
     defer workspace.bash_lanes.releaseAll();
     workspace.model_admission.init();
     defer workspace.model_admission.deinit();
@@ -3809,7 +3855,7 @@ fn releaseIdleLanes(run: *Run, workspace: *Workspace) void {
             .settling_armed = workspace.extra.settlingArmed(index),
         };
         if (!laneReclaimable(state)) continue;
-        workspace.extra.release(index);
+        workspace.extra.release(run.shared.io, index);
     }
 }
 
@@ -4682,7 +4728,7 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
         lane = lane_zero;
         break :fallback &workspace.lane0;
     };
-    scratch.metadata = output_format.OutputMetadataWriter.init(
+    scratch.startMetadata(
         run.shared.io,
         run.shared.lease.paths.scratch.slice(),
         metadata_name,
@@ -4693,13 +4739,13 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
         },
         &retained_metadata,
     ) catch |err| return .{ .finished = scratchUnavailable(run, &answered, rejected, http_status, retained_metadata, err, .metadata) };
-    defer if (!armed) scratch.metadata.deinit();
+    defer if (!armed) scratch.endMetadata();
     var data_name_buffer: [96]u8 = undefined;
     const data_name = named_scratch.NumericName.response.format(&data_name_buffer, owner.binding.operation_id, owner.binding.attempt_ordinal) catch unreachable;
     var retained_data: ?named_scratch.Owner = null;
-    scratch.event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err|
+    scratch.startEventData(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, &retained_data) catch |err|
         return .{ .finished = scratchUnavailable(run, &answered, rejected, http_status, retained_data, err, .data) };
-    defer if (!armed) scratch.event_data.deinit();
+    defer if (!armed) scratch.endEventData();
     run.shared.probes.traceOperation("validation_started", owner.binding);
     const operation = owner.decoded;
     output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &scratch.metadata, &scratch.event_data, operation, .{
@@ -5885,7 +5931,7 @@ test "each authentication claim signs with its own lane's request" {
     const mapped = try pages.Mapped(Workspace).map();
     defer mapped.unmap();
     const workspace = mapped.value;
-    defer workspace.extra.unmapAll();
+    defer workspace.closeLanes(std.testing.io);
     var records: [2]execution.CustodyRecord = @splat(.{});
     var host = Fixture{
         .io = io,
@@ -5932,7 +5978,7 @@ test "authentication on a nonzero lane takes and abandons its own request while 
     const mapped = try pages.Mapped(Workspace).map();
     defer mapped.unmap();
     const workspace = mapped.value;
-    defer workspace.extra.unmapAll();
+    defer workspace.closeLanes(std.testing.io);
     var records: [2]execution.CustodyRecord = @splat(.{});
     var host = Fixture{
         .io = io,
@@ -8146,7 +8192,7 @@ test "lane scratch resolves lane 0 inline and maps each extra lane once" {
     const mapped = try pages.Mapped(Workspace).map();
     defer mapped.unmap();
     const workspace = mapped.value;
-    defer workspace.extra.unmapAll();
+    defer workspace.closeLanes(std.testing.io);
     try std.testing.expect(laneScratch(workspace, 0, true) == &workspace.lane0);
     try std.testing.expect(laneScratch(workspace, 1, true) == null);
     try std.testing.expect(!workspace.extra.mapped(1));
@@ -8155,7 +8201,7 @@ test "lane scratch resolves lane 0 inline and maps each extra lane once" {
     try std.testing.expect(laneScratch(workspace, 1, true) == lane_one);
     try std.testing.expect(laneScratch(workspace, 2, true) == null);
     try std.testing.expect(laneScratch(workspace, 15, false) != null);
-    workspace.extra.release(1);
+    workspace.extra.release(std.testing.io, 1);
     try std.testing.expect(!workspace.extra.mapped(1));
 }
 
@@ -8178,7 +8224,7 @@ test "lane scratch keeps an armed settlement's extra lane mapped until settlemen
     const mapped = try pages.Mapped(Workspace).map();
     defer mapped.unmap();
     const workspace = mapped.value;
-    defer workspace.extra.unmapAll();
+    defer workspace.closeLanes(std.testing.io);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -8190,8 +8236,8 @@ test "lane scratch keeps an armed settlement's extra lane mapped until settlemen
     const lane = laneScratch(workspace, 1, false).?;
     try std.testing.expect(workspace.extra.mapped(1));
     var retained: ?named_scratch.Owner = null;
-    lane.metadata = try output_format.OutputMetadataWriter.init(io, root_path, "metadata", budget, .{}, &retained);
-    try lane.event_data.init(io, root_path, "data", budget, false, &retained);
+    try lane.startMetadata(io, root_path, "metadata", budget, .{}, &retained);
+    try lane.startEventData(io, root_path, "data", budget, &retained);
     const record: output_format.OutputMetadataRecord = .{ .tag = .item, .start = 0, .length = 1 };
     try lane.metadata.append(&record);
     try lane.event_data.append(false, "{}");
@@ -8207,6 +8253,7 @@ test "lane scratch keeps an armed settlement's extra lane mapped until settlemen
 
     var entries: [store_module.cohort_max + 1]SlotTable.Entry = undefined;
     var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .custody = undefined, .slots = testSlots(&entries, &.{}) };
+    run.shared.io = io;
     releaseIdleLanes(&run, workspace);
     try std.testing.expect(workspace.extra.mapped(1));
     try std.testing.expect(workspace.extra.settlingArmed(1));
@@ -8216,6 +8263,94 @@ test "lane scratch keeps an armed settlement's extra lane mapped until settlemen
     try std.testing.expect(!workspace.extra.settlingArmed(1));
     releaseIdleLanes(&run, workspace);
     try std.testing.expect(!workspace.extra.mapped(1));
+}
+
+test "a lane's next reply reuses its scratch files and sees only its own bytes" {
+    const io = std.testing.io;
+    const mapped = try pages.Mapped(Workspace).map();
+    defer mapped.unmap();
+    const workspace = mapped.value;
+    defer workspace.closeLanes(io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_path = root[0..try tmp.dir.realPath(io, &root)];
+    var used: std.atomic.Value(u64) = .init(0);
+    const budget = ScratchBudget{ .used = &used, .limit = 1024 * 1024 };
+    const lane = laneScratch(workspace, 0, false).?;
+    var retained: ?named_scratch.Owner = null;
+    const record: output_format.OutputMetadataRecord = .{ .tag = .item, .start = 0, .length = 1 };
+
+    try std.testing.expectError(error.InjectedMetadataUnlinkFailure, lane.startMetadata(io, root_path, "failed", budget, .{ .unlink = true }, &retained));
+    retained.?.resources.?.removal = .native;
+    _ = try retained.?.reclaim(root_path);
+
+    try lane.startMetadata(io, root_path, "metadata", budget, .{}, &retained);
+    try lane.startEventData(io, root_path, "data", budget, &retained);
+    const files = [_]std.Io.File{ lane.metadata.file, lane.event_data.file };
+    try lane.metadata.append(&record);
+    try lane.metadata.append(&record);
+    try lane.event_data.append(false, "a long first reply");
+    lane.endEventData();
+    lane.endMetadata();
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+    for (files) |file| try std.testing.expectEqual(@as(u64, 0), try file.length(io));
+
+    try lane.startMetadata(io, root_path, "unused", budget, .{}, &retained);
+    try lane.startEventData(io, root_path, "unused", budget, &retained);
+    try std.testing.expectEqual(files[0].handle, lane.metadata.file.handle);
+    try std.testing.expectEqual(files[1].handle, lane.event_data.file.handle);
+    try lane.metadata.append(&record);
+    try lane.event_data.append(false, "short");
+    try lane.metadata.sealForRead();
+    try lane.event_data.seal();
+    try std.testing.expectEqual(@as(u64, output_format.output_metadata_record_bytes), try lane.metadata.file.length(io));
+    var bytes: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("short", bytes[0..try lane.event_data.file.readPositionalAll(io, &bytes, 0)]);
+    lane.endEventData();
+    lane.endMetadata();
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+}
+
+test "a lane opens a fresh scratch file when it cannot empty the one it kept" {
+    const io = std.testing.io;
+    const mapped = try pages.Mapped(Workspace).map();
+    defer mapped.unmap();
+    const workspace = mapped.value;
+    defer workspace.closeLanes(io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_path = root[0..try tmp.dir.realPath(io, &root)];
+    var used: std.atomic.Value(u64) = .init(0);
+    const budget = ScratchBudget{ .used = &used, .limit = 1024 * 1024 };
+    const lane = laneScratch(workspace, 0, false).?;
+    var retained: ?named_scratch.Owner = null;
+    try tmp.dir.writeFile(io, .{ .sub_path = "stale", .data = "stale" });
+
+    try lane.startMetadata(io, root_path, "metadata", budget, .{}, &retained);
+    try lane.startEventData(io, root_path, "data", budget, &retained);
+    try lane.metadata.append(&.{ .tag = .item, .start = 0, .length = 1 });
+    try lane.event_data.append(false, "{}");
+    lane.metadata.file.close(io);
+    lane.metadata.file = try tmp.dir.openFile(io, "stale", .{});
+    lane.metadata_file = lane.metadata.file;
+    lane.event_data.file.close(io);
+    lane.event_data.file = try tmp.dir.openFile(io, "stale", .{});
+    lane.event_data_file = lane.event_data.file;
+    lane.endEventData();
+    lane.endMetadata();
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+    try std.testing.expect(lane.metadata_file == null);
+    try std.testing.expect(lane.event_data_file == null);
+
+    try lane.startMetadata(io, root_path, "next-metadata", budget, .{}, &retained);
+    try lane.startEventData(io, root_path, "next-data", budget, &retained);
+    try std.testing.expectEqual(@as(u64, 0), try lane.metadata.file.length(io));
+    try std.testing.expectEqual(@as(u64, 0), try lane.event_data.file.length(io));
+    try lane.event_data.append(false, "{}");
+    lane.endEventData();
+    lane.endMetadata();
 }
 
 test "model preparation ownership is checked per Store lane" {
