@@ -2604,8 +2604,7 @@ def main(selected="all"):
 
             def after_admission(response):
                 assert json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]["status"] == "accepted"
-                proxy.route = "/v1/activity-page"
-                proxy.rewrite = hold_observation
+                proxy.retarget("/v1/activity-page", hold_observation)
                 return response
 
             proxy = canonical_fixture.ReplyProxy(host, "/v1/message", after_admission)

@@ -1,5 +1,6 @@
 from terminal_screen import (ESCAPE, PLACEHOLDER, DIVIDER_GLYPHS, PANE_COLUMN, cell_width, chat_footer_row,
                              composer_box, composer_bounds, composer_line, footer_text, split_pane_row, fence_key)
+import contextlib
 import json
 import os
 import re
@@ -59,7 +60,7 @@ def marker(screen):
 
 class Chrome:
 
-    def __init__(self, prefix, responses):
+    def __init__(self, prefix, responses, *, proxied=False):
         self.state = screen_fixture_root(prefix)
         self.home = self.state / "home"
         self.home.mkdir(mode=0o700)
@@ -74,21 +75,34 @@ class Chrome:
         self.renderers = {}
         self.descriptors = []
         self.fence = 0
+        self.proxied = proxied
+        self.proxy = None
 
     def __enter__(self):
         self.host = fixture.start_host(self.store, f"http://127.0.0.1:{self.endpoint.server_port}/responses")
         run(self.home, "defaults", "configure", "--store", self.store)
+        if self.proxied:
+            self.proxy = canonical_fixture.ReplyProxy(self.host)
         return self
 
     def __exit__(self, kind, value, traceback):
         dispose_all(
             *(lambda caller=caller: stop_process(caller, timeout=5) for caller in self.callers),
             *(lambda fd=fd: close_pty(fd) for fd in self.descriptors),
+            lambda: self.proxy.close() if self.proxy is not None else None,
             lambda: fixture.stop_host(self.host) if self.host is not None else None,
             self.endpoint.shutdown, self.endpoint.server_close, lambda: self.thread.join(timeout=5),
         )
         if kind is None:
             shutil.rmtree(self.state)
+
+    @contextlib.contextmanager
+    def inject(self, route, rewrite, *, before_forward=None):
+        gate = self.proxy.arm(route, rewrite, before_forward=before_forward)
+        try:
+            yield gate
+        finally:
+            self.proxy.disarm()
 
     def send_while_held(self, master, keys):
         self.fence += 1
@@ -163,7 +177,7 @@ def configure_refresh_case():
         release = threading.Event()
         captured = threading.Event()
         statuses = []
-        with Chrome("rui-chrome-configure-refresh.", [fixture.sse_answer("r", "q", "m", "DONE")[0]]) as chrome:
+        with Chrome("rui-chrome-configure-refresh.", [fixture.sse_answer("r", "q", "m", "DONE")[0]], proxied=True) as chrome:
             verify_private_chrome(chrome)
             session = chrome.session(model="gpt-6.1-terra")
             initial = json.loads(private_chrome_command(chrome, "session", "inspect", "--store", chrome.store, "--session", session))
@@ -179,34 +193,33 @@ def configure_refresh_case():
                 captured.set()
                 assert release.wait(15), "Current gate not released"
                 return response
-            proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/inspect-session", hold_current)
-            try:
-                picker = chrome.settled(master, click)
-                assert "✓" in picker, picker
-                if field == "model":
-                    filtered = chrome.settled(master, b"gpt-5.5")
-                    assert re.search(r"│\s+gpt-5\.5\s+│", filtered) is not None, filtered
-                os.write(master, b"\x1b[A\r" if field == "effort" else b"\r")
+            with chrome.inject("/v1/inspect-session", hold_current) as proxy:
                 try:
-                    # macOS: the PTY buffer holds a few KB, and a writer blocks once it fills.
-                    fixture.wait_for(captured.is_set, "accepted Current request", timeout=10)
-                except WaitTimeout:
-                    shown = chrome.frame(master, b"", lambda frame: True, timeout=5)
-                    raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
-                expected_model = "gpt-6.1-terra" if field == "effort" else "gpt-5.5"
-                expected_effort = "medium" if field == "effort" else "high"
-                assert statuses[0]["session"]["model"] == expected_model, statuses
-                assert statuses[0]["session"]["reasoning_effort"] == expected_effort, statuses
-                os.write(master, b"config probe\r")
-                fixture.wait_for(lambda: len(chrome.endpoint.requests) == 1, "configured provider request")
-                shown = chrome.frame(master, b"", lambda frame: "config probe" in frame)
-                assert "gpt-6.1-terra · high" not in footer(shown), ("stale configured footer", shown)
-                assert "Updating" in footer(shown), shown
-                request = json.loads(chrome.endpoint.requests[0])
-                assert request["model"] == expected_model and request["reasoning"]["effort"] == expected_effort, request
-            finally:
-                release.set()
-                proxy.close()
+                    picker = chrome.settled(master, click)
+                    assert "✓" in picker, picker
+                    if field == "model":
+                        filtered = chrome.settled(master, b"gpt-5.5")
+                        assert re.search(r"│\s+gpt-5\.5\s+│", filtered) is not None, filtered
+                    os.write(master, b"\x1b[A\r" if field == "effort" else b"\r")
+                    try:
+                        # macOS: the PTY buffer holds a few KB, and a writer blocks once it fills.
+                        fixture.wait_for(captured.is_set, "accepted Current request", timeout=10)
+                    except WaitTimeout:
+                        shown = chrome.frame(master, b"", lambda frame: True, timeout=5)
+                        raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
+                    expected_model = "gpt-6.1-terra" if field == "effort" else "gpt-5.5"
+                    expected_effort = "medium" if field == "effort" else "high"
+                    assert statuses[0]["session"]["model"] == expected_model, statuses
+                    assert statuses[0]["session"]["reasoning_effort"] == expected_effort, statuses
+                    os.write(master, b"config probe\r")
+                    fixture.wait_for(lambda: len(chrome.endpoint.requests) == 1, "configured provider request")
+                    shown = chrome.frame(master, b"", lambda frame: "config probe" in frame)
+                    assert "gpt-6.1-terra · high" not in footer(shown), ("stale configured footer", shown)
+                    assert "Updating" in footer(shown), shown
+                    request = json.loads(chrome.endpoint.requests[0])
+                    assert request["model"] == expected_model and request["reasoning"]["effort"] == expected_effort, request
+                finally:
+                    release.set()
             chrome.frame(master, b"", lambda frame: f"{expected_model} · {expected_effort}" in frame)
             chrome.leave(master, caller)
     print("session chrome: a pending Current refresh does not display stale settings for a send", flush=True)
@@ -229,7 +242,7 @@ def sidebar_click(frame, label, *, ctrl=False):
 def sidebar_switch_case():
     chats = (("alpha", "FIRST 東京 BODY"), ("beta", "SECOND BODY"), ("gamma", "THIRD BODY"))
     replies = [fixture.sse_answer(label, "reason-" + label, "message-" + label, body)[0] for label, body in chats]
-    with Chrome("rui-switch.", replies) as chrome:
+    with Chrome("rui-switch.", replies, proxied=True) as chrome:
         verify_private_chrome(chrome)
         sessions = {}
         for label, _ in chats:
@@ -272,27 +285,26 @@ def sidebar_switch_case():
             current = capture.frame.colors(capture.style("alpha"))
             captured.clear()
             release.clear()
-            proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=hold_destination)
-            try:
-                capture.listener = lambda frame, *_: visible(frame)
-                chrome.send_while_held(master, sidebar_click(draft, "beta"))
-                fixture.wait_for(draining(master, captured.is_set), "pending beta read")
-                assert visible(capture.completed) == "alpha"
-                assert capture.frame.colors(capture.style("alpha")) == current, "the held chat lost its current row"
-                stale = b"\x1b[<0;78;23M\x1b[<0;78;23mLEAK\x1b[200~PASTED\x1b[201~\r"
-                chrome.frame(master, stale, lambda frame:
-                    visible(frame) == "alpha" and "Input ignored while opening chat." in frame)
-                latest = sidebar_click(draft, "gamma")
+            with chrome.inject(route, lambda response: response, before_forward=hold_destination) as proxy:
+                try:
+                    capture.listener = lambda frame, *_: visible(frame)
+                    chrome.send_while_held(master, sidebar_click(draft, "beta"))
+                    fixture.wait_for(draining(master, captured.is_set), "pending beta read")
+                    assert visible(capture.completed) == "alpha"
+                    assert capture.frame.colors(capture.style("alpha")) == current, "the held chat lost its current row"
+                    stale = b"\x1b[<0;78;23M\x1b[<0;78;23mLEAK\x1b[200~PASTED\x1b[201~\r"
+                    chrome.frame(master, stale, lambda frame:
+                        visible(frame) == "alpha" and "Input ignored while opening chat." in frame)
+                    latest = sidebar_click(draft, "gamma")
 
-                def arrived(frame):
-                    active = visible(frame)
-                    assert active != "beta", "an obsolete choice replaced the visible conversation"
-                    return active == "gamma"
-                switched = chrome.frame(master, latest, arrived)
-                assert composing(switched, "") and not proxy.mutations
-            finally:
-                release.set()
-                proxy.close()
+                    def arrived(frame):
+                        active = visible(frame)
+                        assert active != "beta", "an obsolete choice replaced the visible conversation"
+                        return active == "gamma"
+                    switched = chrome.frame(master, latest, arrived)
+                    assert composing(switched, "") and not proxy.mutations
+                finally:
+                    release.set()
             chrome.await_release(master)
             draft = chrome.frame(master, sidebar_click(switched, "alpha"), lambda frame: visible(frame) == "alpha")
             assert composing(draft, "saved draft")
@@ -338,21 +350,20 @@ def sidebar_switch_case():
                     return False
                 return hold_destination(record)
 
-            proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=hold_both)
-            try:
-                capture.listener = lambda frame, *_: visible(frame)
-                chrome.send_while_held(master, keys)
-                fixture.wait_for(draining(master, captured.is_set), "pending beta before Escape")
-                if rapid:
-                    chrome.send_while_held(master, sidebar_click(capture.completed, "gamma"))
-                    fixture.wait_for(draining(master, replacing.is_set), "pending gamma before Escape")
-                if from_list:
-                    assert "A Archive" in capture.completed, "opening a chat discarded the selection before it arrived"
-                chrome.frame(master, ESCAPE, lambda frame:
-                    visible(frame) == "alpha" and composing(frame, "saved draft") and capture.frame.visible != from_list)
-            finally:
-                release.set()
-                proxy.close()
+            with chrome.inject(route, lambda response: response, before_forward=hold_both) as proxy:
+                try:
+                    capture.listener = lambda frame, *_: visible(frame)
+                    chrome.send_while_held(master, keys)
+                    fixture.wait_for(draining(master, captured.is_set), "pending beta before Escape")
+                    if rapid:
+                        chrome.send_while_held(master, sidebar_click(capture.completed, "gamma"))
+                        fixture.wait_for(draining(master, replacing.is_set), "pending gamma before Escape")
+                    if from_list:
+                        assert "A Archive" in capture.completed, "opening a chat discarded the selection before it arrived"
+                    chrome.frame(master, ESCAPE, lambda frame:
+                        visible(frame) == "alpha" and composing(frame, "saved draft") and capture.frame.visible != from_list)
+                finally:
+                    release.set()
             chrome.await_release(master)
             assert visible(capture.completed) == "alpha" and capture.frame.visible != from_list
 
@@ -382,7 +393,7 @@ def search_landing_case():
 
     messages = ["historicalneedle", *(f"recent{i}" for i in range(10)), "sourcebody"]
     replies = [fixture.sse_answer(text, "reason-" + text, "message-" + text, text)[0] for text in messages]
-    with Chrome("rui-landing.", replies) as chrome:
+    with Chrome("rui-landing.", replies, proxied=True) as chrome:
         verify_private_chrome(chrome)
         target, source = chrome.session(), chrome.session()
         for index, text in enumerate(messages):
@@ -406,22 +417,20 @@ def search_landing_case():
         def observe(frame, *_):
             panes.append("\n".join(row[PANE_COLUMN:] for row in frame.splitlines()))
 
-        proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/activity-page", lambda response: response,
-                                             before_forward=hold_reveal)
-        try:
-            capture = terminal_capture(master)
-            capture.listener = observe
-            chrome.send_while_held(master, b"\r")
-            fixture.wait_for(draining(master, captured.is_set), "historical reveal requested")
-            observe(capture.completed)
-            release.set()
-            fixture.wait_for(draining(master, lambda: "historicalneedle" in panes[-1]), "requested hit visible in chat")
-            chrome.await_release(master)
-            assert all(("sourcebody" in pane) != ("historicalneedle" in pane) and "recent9" not in pane for pane in panes), \
-                "search exposed an empty or unrelated page before the requested hit"
-        finally:
-            release.set()
-            proxy.close()
+        with chrome.inject("/v1/activity-page", lambda response: response, before_forward=hold_reveal) as proxy:
+            try:
+                capture = terminal_capture(master)
+                capture.listener = observe
+                chrome.send_while_held(master, b"\r")
+                fixture.wait_for(draining(master, captured.is_set), "historical reveal requested")
+                observe(capture.completed)
+                release.set()
+                fixture.wait_for(draining(master, lambda: "historicalneedle" in panes[-1]), "requested hit visible in chat")
+                chrome.await_release(master)
+                assert all(("sourcebody" in pane) != ("historicalneedle" in pane) and "recent9" not in pane for pane in panes), \
+                    "search exposed an empty or unrelated page before the requested hit"
+            finally:
+                release.set()
         chrome.leave(master, caller)
 
         def hold_confirmation(record):
@@ -439,47 +448,46 @@ def search_landing_case():
             captured.clear()
             release.clear()
             route = "/v1/inspect-session" if gate is hold_confirmation else "/v1/activity-page"
-            proxy = canonical_fixture.ReplyProxy(chrome.host, route, lambda response: response, before_forward=gate)
-            try:
-                capture = terminal_capture(master)
-                frames = []
-                capture.listener = lambda frame, *_: frames.append(frame)
-                chrome.send_while_held(master, b"\r")
-                fixture.wait_for(draining(master, captured.is_set), "compact historical selection held")
-                chrome.send_while_held(master, b"IGNORED" if cancel else b"\x1b[200~")
-                fixture.wait_for(draining(master, lambda: "Input ignored" in capture.completed or "recent9" in capture.completed), "pending input notice")
-                assert frames and all(result_visible(frame) and "recent9" not in frame for frame in frames), \
-                    "compact reveal exposed the old viewport before the hit"
-                if cancel:
-                    chrome.send_while_held(master, ESCAPE)
-                    fixture.wait_for(draining(master, lambda: capture.frame.visible and "Input ignored" not in capture.completed),
-                                     "Search regained the caret")
-                release.set()
-                if not cancel:
-                    chrome.send_while_held(master, b"PASTED\x1b[201~")
-                chrome.await_release(master)
-                assert not proxy.mutations and all("IGNORED" not in frame and "PASTED" not in frame for frame in frames)
-                if origin == source:
-                    chrome.frame(master, b"EDIT", lambda frame: "historicalneedleEDIT" in frame)
-                    assert capture.frame.visible, "restored Search must own the terminal cursor"
-                elif cancel:
-                    assert all(result_visible(frame) for frame in frames)
-                    restored = chrome.frame(master, ESCAPE, lambda frame: composing(frame, "LEFT"))
-                    assert "recent9" in restored and "historicalneedle" not in restored
-                else:
-                    assert "historicalneedle" in capture.completed and composing(capture.completed, "LEFT")
-                if origin == target:
-                    chrome.frame(master, b"OK", lambda frame: composing(frame, "LEFTOK"))
-            finally:
-                release.set()
-                proxy.close()
+            with chrome.inject(route, lambda response: response, before_forward=gate) as proxy:
+                try:
+                    capture = terminal_capture(master)
+                    frames = []
+                    capture.listener = lambda frame, *_: frames.append(frame)
+                    chrome.send_while_held(master, b"\r")
+                    fixture.wait_for(draining(master, captured.is_set), "compact historical selection held")
+                    chrome.send_while_held(master, b"IGNORED" if cancel else b"\x1b[200~")
+                    fixture.wait_for(draining(master, lambda: "Input ignored" in capture.completed or "recent9" in capture.completed), "pending input notice")
+                    assert frames and all(result_visible(frame) and "recent9" not in frame for frame in frames), \
+                        "compact reveal exposed the old viewport before the hit"
+                    if cancel:
+                        chrome.send_while_held(master, ESCAPE)
+                        fixture.wait_for(draining(master, lambda: capture.frame.visible and "Input ignored" not in capture.completed),
+                                         "Search regained the caret")
+                    release.set()
+                    if not cancel:
+                        chrome.send_while_held(master, b"PASTED\x1b[201~")
+                    chrome.await_release(master)
+                    assert not proxy.mutations and all("IGNORED" not in frame and "PASTED" not in frame for frame in frames)
+                    if origin == source:
+                        chrome.frame(master, b"EDIT", lambda frame: "historicalneedleEDIT" in frame)
+                        assert capture.frame.visible, "restored Search must own the terminal cursor"
+                    elif cancel:
+                        assert all(result_visible(frame) for frame in frames)
+                        restored = chrome.frame(master, ESCAPE, lambda frame: composing(frame, "LEFT"))
+                        assert "recent9" in restored and "historicalneedle" not in restored
+                    else:
+                        assert "historicalneedle" in capture.completed and composing(capture.completed, "LEFT")
+                    if origin == target:
+                        chrome.frame(master, b"OK", lambda frame: composing(frame, "LEFTOK"))
+                finally:
+                    release.set()
             chrome.leave(master, caller)
 
 
 def compact_navigation_case():
     replies = [fixture.sse_answer(label, "reason-" + label, "message-" + label, label + " body")[0]
                for label in ("alpha", "beta")]
-    with Chrome("rui-compact.", replies) as chrome:
+    with Chrome("rui-compact.", replies, proxied=True) as chrome:
         verify_private_chrome(chrome)
         sessions = {}
         for label in ("alpha", "beta"):
@@ -499,27 +507,26 @@ def compact_navigation_case():
             captured.set()
             return release.wait(30)
 
-        proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/activity-page", lambda response: response, before_forward=hold)
-        try:
-            frames = []
-            capture = terminal_capture(master)
-            capture.listener = lambda frame, *_: frames.append(frame)
-            click = sidebar_click(listing, "beta")
-            chrome.send_while_held(master, click)
-            fixture.wait_for(draining(master, captured.is_set), "compact Activity held")
-            chrome.send_while_held(master, click + b"blocked")
-            fixture.wait_for(draining(master, lambda: "Input ignored" in capture.completed or "Opening…" in capture.completed),
-                             "input during repeated selection")
-            assert all("Search" in frame and "New" in frame and "Archived" in frame for frame in frames), \
-                "compact chat selection replaced or rearranged list controls"
-            release.set()
-            destination = chrome.frame(master, b"", lambda frame: "beta body" in frame and composing(frame, ""))
-            chrome.await_release(master)
-            assert "Chat still opening." not in destination and "Input ignored" not in destination, "stale opening notice"
-            assert not proxy.mutations
-        finally:
-            release.set()
-            proxy.close()
+        with chrome.inject("/v1/activity-page", lambda response: response, before_forward=hold) as proxy:
+            try:
+                frames = []
+                capture = terminal_capture(master)
+                capture.listener = lambda frame, *_: frames.append(frame)
+                click = sidebar_click(listing, "beta")
+                chrome.send_while_held(master, click)
+                fixture.wait_for(draining(master, captured.is_set), "compact Activity held")
+                chrome.send_while_held(master, click + b"blocked")
+                fixture.wait_for(draining(master, lambda: "Input ignored" in capture.completed or "Opening…" in capture.completed),
+                                 "input during repeated selection")
+                assert all("Search" in frame and "New" in frame and "Archived" in frame for frame in frames), \
+                    "compact chat selection replaced or rearranged list controls"
+                release.set()
+                destination = chrome.frame(master, b"", lambda frame: "beta body" in frame and composing(frame, ""))
+                chrome.await_release(master)
+                assert "Chat still opening." not in destination and "Input ignored" not in destination, "stale opening notice"
+                assert not proxy.mutations
+            finally:
+                release.set()
         chrome.leave(master, caller)
 
 
@@ -530,7 +537,7 @@ def configure_receipt_case():
     for b_unknown in (False, True):
         responses = [fixture.sse_answer("seed-a", "r1", "m1", "SEED A")[0],
                      fixture.sse_answer("seed-b", "r2", "m2", "SEED B")[0]]
-        with Chrome("rui-chrome-configure-receipt.", responses) as chrome:
+        with Chrome("rui-chrome-configure-receipt.", responses, proxied=True) as chrome:
             verify_private_chrome(chrome)
             original = chrome.session(model="gpt-6.1-terra")
             other = chrome.session(model="gpt-6.1-terra")
@@ -548,31 +555,27 @@ def configure_receipt_case():
             def forward(record):
                 attempts.append(record)
                 return len(attempts) > 1 and not (b_unknown and len(attempts) == 2)
-            proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/configure", lambda response: response,
-                                                 before_forward=forward)
-            try:
-                failed = chrome.settled(master, b"\x1b[A\r", timeout=20)
-                assert len(attempts) == 1, attempts
-                a = json.loads(attempts[0])["key"]
-                assert "not confirmed" in failed.lower() and draft_visible(failed), failed
-                assert ("gpt-6.1-terra · high" in failed and "Effort" in conversation_text(failed)
-                        and footer(failed).endswith("enter edit · esc close")), failed
-                closed = chrome.settled(master, ESCAPE)
-                assert "Effort" not in conversation_text(closed), closed
-                chrome.frame(master, footer_click(closed, marker="gpt-6.1-terra"), lambda frame: "✓" in frame)
-                second = chrome.frame(master, b"gpt-5.5\r", lambda frame:
-                    (("Model" in conversation_text(frame) and
-                      (footer(frame).endswith("enter retry · esc close") or footer(frame).endswith("enter edit · esc close")))
-                     if b_unknown else "gpt-5.5 · high" in frame), timeout=20)
-                fixture.wait_for(lambda: len(attempts) == 2, "second independent Configure")
-                b = json.loads(attempts[1])["key"]
-                assert a != b and draft_visible(second), (a, b, second)
-                if b_unknown:
-                    assert footer(second).endswith("enter edit · esc close"), second
-                    second = chrome.frame(master, b"\x1b", lambda frame: draft_visible(frame) and
-                                          not footer(frame).endswith(("enter retry · esc close", "enter edit · esc close")))
-            finally:
-                proxy.close()
+            with chrome.inject("/v1/configure", lambda response: response, before_forward=forward) as proxy:
+                    failed = chrome.settled(master, b"\x1b[A\r", timeout=20)
+                    assert len(attempts) == 1, attempts
+                    a = json.loads(attempts[0])["key"]
+                    assert "not confirmed" in failed.lower() and draft_visible(failed), failed
+                    assert ("gpt-6.1-terra · high" in failed and "Effort" in conversation_text(failed)
+                            and footer(failed).endswith("enter edit · esc close")), failed
+                    closed = chrome.settled(master, ESCAPE)
+                    assert "Effort" not in conversation_text(closed), closed
+                    chrome.frame(master, footer_click(closed, marker="gpt-6.1-terra"), lambda frame: "✓" in frame)
+                    second = chrome.frame(master, b"gpt-5.5\r", lambda frame:
+                        (("Model" in conversation_text(frame) and
+                          (footer(frame).endswith("enter retry · esc close") or footer(frame).endswith("enter edit · esc close")))
+                         if b_unknown else "gpt-5.5 · high" in frame), timeout=20)
+                    fixture.wait_for(lambda: len(attempts) == 2, "second independent Configure")
+                    b = json.loads(attempts[1])["key"]
+                    assert a != b and draft_visible(second), (a, b, second)
+                    if b_unknown:
+                        assert footer(second).endswith("enter edit · esc close"), second
+                        second = chrome.frame(master, b"\x1b", lambda frame: draft_visible(frame) and
+                                              not footer(frame).endswith(("enter retry · esc close", "enter edit · esc close")))
 
             switched = chrome.frame(master, sidebar_click(second, "other-config"),
                                     lambda frame: composing(frame, "") and "other-config" in frame)
