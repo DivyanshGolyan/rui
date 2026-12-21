@@ -4395,7 +4395,7 @@ fn sh201_a_pass_of_accesses_shares_one_transaction(case: *store_testing.Case) !v
                     break :blk .settle;
                 },
                 .waiting_writer => blk: {
-                    try storage.queue().run(finishWithWaitingWriter, storage.testingLane(), .{});
+                    try storage.queue().runSettled(finishWithWaitingWriter, storage.testingLane(), .{});
                     break :blk .waiting_writer;
                 },
             };

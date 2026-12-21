@@ -2352,8 +2352,8 @@ test "Host settings take an MCP URL over HTTPS anywhere and plain HTTP only to a
     }
 }
 
-test "Host settings fit a sixty-fourth of the memory headline because a Host holds them for life" {
-    try std.testing.expect(@sizeOf(Settings) <= memory_budget.headline / 64);
+test "Host settings fit a sixty-fourth of the waiting memory budget because a Host holds them for life" {
+    try std.testing.expect(@sizeOf(Settings) <= memory_budget.waiting / 64);
 }
 
 test "Host settings named sets replace and removed credentials are wiped" {
