@@ -39,6 +39,10 @@ fn letter(pair: protocol.Pair, kind: protocol.Kind) mail.Letter {
     return .{ .pair = pair, .kind = kind, .value = .{ .small = .{ .bytes = "a\x00\xff" } } };
 }
 
+fn owed(pair: protocol.Pair) mail.Letter {
+    return .{ .pair = pair, .kind = .owed, .value = .{ .small = .clear } };
+}
+
 const Send = struct {
     pub const Guards = error{CorruptStore};
     letters: []const mail.Letter,
@@ -1547,7 +1551,7 @@ test "Session mail parks each stage on its proof and resumes when the proof land
     defer deferral.end();
     const ownership = storage.mailOwnership();
     defer ownership.end();
-    _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = live }, .event)});
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     try expectStages(&storage, &stalls, 1);
 }
 
@@ -1566,7 +1570,7 @@ test "Session mail parks on each stage for every taken key" {
     defer deferral.end();
     const ownership = storage.mailOwnership();
     defer ownership.end();
-    _ = try post(storage.testingLane(), &.{ letter(.{ .from = sender, .to = live }, .event), letter(.{ .from = vacant, .to = second }, .event) });
+    _ = try post(storage.testingLane(), &.{ owed(.{ .from = sender, .to = live }), owed(.{ .from = vacant, .to = second }) });
     try expectStages(&storage, &stalls, 2);
 }
 
@@ -1597,7 +1601,7 @@ test "Session mail poll without an owner returns only after its round is durable
     {
         const deferral = storage.queue().deferOnThisThread();
         defer deferral.end();
-        _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = live }, .event)});
+        _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     }
     _ = try storage.pollCapturedForTesting(null, .{});
     try std.testing.expect(storage.mailState().parked == null);
@@ -1623,7 +1627,7 @@ test "Session mail waits in place when its parked round cannot be allocated" {
     mail_round.testing_fail_alloc = true;
     defer mail_round.testing_fail_alloc = false;
     holdSync(&storage, &stall);
-    _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = live }, .event)});
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     _ = try storage.pollCapturedForTesting(null, .{});
     ownership.end();
     try std.testing.expect(storage.mailState().parked == null);
@@ -1648,7 +1652,7 @@ test "Session mail owner exit finishes a parked round before the seat is release
     defer deferral.end();
     const ownership = storage.mailOwnership();
     holdSync(&storage, &stall);
-    _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = live }, .event)});
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
     _ = try expectParked(&storage, .discover);
     try storage.finishParkedMail();
@@ -1669,7 +1673,7 @@ test "Session mail drains a parked owner on every engine" {
             const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
             const ownership = storage.mailOwnership();
-            _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = live }, .event)});
+            _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
             try drainParked(&storage);
             try storage.settle();
             try std.testing.expect(storage.mailState().parked == null);
