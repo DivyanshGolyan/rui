@@ -226,17 +226,16 @@ test "fuzz mcp reply reading" {
                             .left_out => |left| if (left.name) |name| try std.testing.expect(within(name, bytes)),
                         };
                     } else |_| {}
-                    if (reply.readCall(result)) |call| switch (call) {
-                        .complete => |final| {
+                    switch (reply.readCallAnswer(.{ .bytes = bytes, .id = id })) {
+                        .result => |final| {
                             try std.testing.expect(within(final.content, bytes) or std.mem.eql(u8, final.content, "[]"));
                             if (final.structured) |value| try std.testing.expect(within(value, bytes));
                         },
-                        .input_required => |asked| {
-                            if (asked.requests) |value| try std.testing.expect(within(value, bytes));
-                            if (asked.request_state) |value| try std.testing.expect(within(value, bytes));
-                        },
                         .task => |handle| try std.testing.expect(within(handle.id, bytes) and handle.id.len <= reply.max_task_id_bytes),
-                    } else |_| {}
+                        .refused => |failure| try std.testing.expect(within(failure.body, bytes)),
+                        .server_error => |failure| try std.testing.expect(within(failure.message, bytes)),
+                        .waiting, .task_lost => return error.TestUnexpectedResult,
+                    }
                     if (reply.readTask(result, "t")) |state| switch (state.status) {
                         .completed => |final| try std.testing.expect(within(final.content, bytes) or std.mem.eql(u8, final.content, "[]")),
                         .failed => |failure| try std.testing.expect(within(failure.message, bytes)),

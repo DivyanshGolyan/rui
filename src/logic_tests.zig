@@ -154,7 +154,6 @@ const cores = .{
     .{ "command_queue.zig", @import("command_queue.zig") },
     .{ "command_reply.zig", @import("command_reply.zig") },
     .{ "command_spec.zig", @import("command_spec.zig") },
-    .{ "command_value.zig", @import("command_value.zig") },
     .{ "compaction_floor.zig", @import("compaction_floor.zig") },
     .{ "configuration_admission.zig", @import("configuration_admission.zig") },
     .{ "configuration_apply.zig", @import("configuration_apply.zig") },
@@ -680,13 +679,6 @@ fn importNames(comptime importer: []const u8) [cores.len][]const u8 {
 test "the HTTP/1.1 parser stays within the core boundary" {
     if (core_boundary.check(@embedFile("http1/Parser.zig"), &.{})) |violation| {
         std.debug.print("http1/Parser.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
-        return error.CoreBoundaryViolation;
-    }
-}
-
-test "the HTTP/1.1 request writer stays within the core boundary" {
-    if (core_boundary.check(@embedFile("http1/request.zig"), &.{"Parser.zig"})) |violation| {
-        std.debug.print("http1/request.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }
