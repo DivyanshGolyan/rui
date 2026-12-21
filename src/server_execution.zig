@@ -7212,6 +7212,7 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
+    try storage.settle();
     host.lifecycle.connectDispatchWake(&storage);
     defer storage.commitWake().store(null, .release);
 
