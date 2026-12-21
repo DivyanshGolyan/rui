@@ -265,7 +265,7 @@ fn receiverShift(items: *const Items.Items, sources: *const Sources, scope: Item
     const ast = &sources.files[@backingInt(file)].ast;
     if (ast.nodeTag(fn_expr) != .field_access or !items.get(callee).takesSelf()) return 0;
     const base = ast.nodeData(fn_expr).node_and_token[0];
-    return if (Names.resolvePath(items, sources, scope, file, base) == null) 1 else 0;
+    return if (Names.isValueReceiver(items, sources, scope, file, base)) 1 else 0;
 }
 
 fn bindNestedFns(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, locals: []Infer.Locals, file: FileId) Allocator.Error!void {
@@ -454,7 +454,7 @@ const Pass = struct {
     fn receiverOffset(self: *const Pass, at: Here, fn_expr: Ast.Node.Index, callee: ItemId) usize {
         if (self.ast.nodeTag(fn_expr) != .field_access or !self.items.get(callee).takesSelf()) return 0;
         const base = self.ast.nodeData(fn_expr).node_and_token[0];
-        return if (Names.resolvePath(self.items, self.sources, at.scope, self.file, base) == null) 1 else 0;
+        return if (Names.isValueReceiver(self.items, self.sources, at.scope, self.file, base)) 1 else 0;
     }
 
     fn expectFields(self: *Pass, at: Here, node: Ast.Node.Index) Allocator.Error!bool {

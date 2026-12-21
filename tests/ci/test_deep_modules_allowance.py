@@ -325,6 +325,23 @@ class CheckTest(unittest.TestCase):
         self.commit("field-leak T.x\nfield-leak T.y\ntangle a,b,c\n")
         self.assertEqual(len(allowance.check(self.root)[2]), 1)
 
+    def test_check_lets_a_change_to_the_shared_reference_reader_grow_every_lint(self):
+        rules = self.root / allowance.RULES
+        rules.mkdir(parents=True, exist_ok=True)
+        grown = "field-leak T.x\nfield-leak T.y\ntangle a,b,c\n"
+        for name in allowance.SHARED_RULE_FILES:
+            with self.subTest(name):
+                (rules / name).write_text("const reads = 1;\n")
+                run_git(self.root, "add", "-A")
+                self.commit("field-leak T.x\ntangle a,b\n")
+                self.base()
+                self.commit(grown)
+                self.assertEqual(len(allowance.check(self.root)[2]), 2)
+                (rules / name).write_text("const reads = 2;\n")
+                run_git(self.root, "add", "-A")
+                self.commit(grown)
+                self.assertEqual(allowance.check(self.root)[2], [])
+
     def test_check_refuses_a_rule_change_that_also_changes_the_measured_code(self):
         rules = self.root / allowance.RULES
         rules.mkdir(parents=True, exist_ok=True)
