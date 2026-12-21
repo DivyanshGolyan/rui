@@ -80,7 +80,7 @@ def facts(root=ROOT):
                               ("tool_record.zig", "Owner"),
                               ("call_classification.zig", "BashArguments"),
                               ("provider_name.zig", "Provider"),
-                              ("model_picker.zig", "Entry")):
+                              ("model_catalog.zig", "Selection")):
         source = root / "src" / file
         if source.exists():
             shared.update(declaration_members(source.read_text(), declaration))
