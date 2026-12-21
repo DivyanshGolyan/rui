@@ -16,20 +16,32 @@ const content_string = @import("../../content_string.zig");
 const command_reply = @import("../../command_reply.zig");
 const core_tools = @import("../../core_tools.zig");
 const mail_seat = @import("../mail_seat.zig");
+const syncer = @import("../syncer.zig");
 const poll = @import("test_poll");
 const wire_request = @import("../../wire_request.zig");
+const mail_round = @import("../mail_round.zig");
+const store_core = @import("../Store.zig");
 const Key = ready.Key;
 const count = testing.queryU64;
+const engineOf = testing.engineOf;
 const sender: protocol.Birth = .{ .ref = "aaaaaa".*, .id = 41 };
 const vacant: protocol.Birth = .{ .ref = "bbbbbb".*, .id = 42 };
 
 fn installed(storage: *Store) !protocol.Birth {
-    const ref = try testing.configureTestSession(storage, "target");
+    return installedNamed(storage, "target");
+}
+
+fn installedNamed(storage: *Store, name: []const u8) !protocol.Birth {
+    const ref = try testing.configureTestSession(storage, name);
     return .{ .ref = ref.slice()[0..6].*, .id = try count(storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{ref.slice()}) };
 }
 
 fn letter(pair: protocol.Pair, kind: protocol.Kind) mail.Letter {
     return .{ .pair = pair, .kind = kind, .value = .{ .small = .{ .bytes = "a\x00\xff" } } };
+}
+
+fn owed(pair: protocol.Pair) mail.Letter {
+    return .{ .pair = pair, .kind = .owed, .value = .{ .small = .clear } };
 }
 
 const Send = struct {
@@ -121,6 +133,146 @@ fn forget(storage: *Store, tokens: []const mail.DeliveryToken) !void {
 fn drainMail(storage: *Store) !void {
     for (0..8) |_| if (!try storage.pollCapturedForTesting(null, .{})) return;
     return error.TestUnexpectedResult;
+}
+
+const RoundStage = mail_round.Stage;
+const Stall = syncer.Syncer.Stall;
+const parked_stages = [_]RoundStage{ .discover, .forget, .finish };
+const ParkFault = enum { lost, redone };
+
+fn holdSync(storage: *Store, stall: *Stall) void {
+    storage.holdSyncForTesting(stall);
+}
+
+fn openAll(stalls: []Stall) void {
+    for (stalls) |*stall| stall.open.set(std.testing.io);
+}
+
+fn unblock(stall: *Stall) void {
+    stall.waiting.set(std.testing.io);
+    stall.open.set(std.testing.io);
+}
+
+fn releaseWhenWaiting(io: std.Io, stall: *Stall) void {
+    stall.waiting.waitUncancelable(io);
+    stall.open.set(io);
+}
+
+fn durableParked(storage: *Store) bool {
+    const round = mail_round.parkedRound(storage.mailState()) orelse return false;
+    return storage.ticketSetState(&round.set) == .durable;
+}
+
+fn releaseProof(storage: *Store, stall: *Stall) !void {
+    stall.open.set(std.testing.io);
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), storage, durableParked);
+}
+
+fn expectParked(storage: *Store, stage: RoundStage) !*mail_round.Round {
+    const self = storage.mailState();
+    const round = mail_round.parkedRound(self) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(stage, round.stage);
+    try std.testing.expect(round.proving);
+    try std.testing.expectEqual(@as(usize, 0), mail_seat.waitsForTesting(&self.seat));
+    try std.testing.expectEqual(@as(usize, 0), storage.queue().owned_waits);
+    return round;
+}
+
+fn expectPending(storage: *Store) !void {
+    const passes = storage.testingAccessPasses().*;
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    try std.testing.expectEqual(passes, storage.testingAccessPasses().*);
+}
+
+fn expectUndelivered(storage: *Store, keys: u64) !void {
+    try std.testing.expectEqual(keys, try count(storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
+}
+
+fn expectDelivered(storage: *Store, keys: u64) !void {
+    try std.testing.expectEqual(@as(u64, 0), try count(storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
+    try std.testing.expectEqual(keys, try count(storage, "SELECT count(*) FROM session_mail WHERE delivered IS NOT NULL", .{}));
+}
+
+fn drainParked(storage: *Store) !void {
+    for (0..16) |_| {
+        if (try storage.pollCapturedForTesting(null, .{})) continue;
+        if (storage.mailState().parked == null) return;
+        try storage.settle();
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn reachPark(storage: *Store, stalls: *[3]Stall, index: usize, stage: RoundStage) !*mail_round.Round {
+    holdSync(storage, &stalls[0]);
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    for (1..index + 1) |k| {
+        try releaseProof(storage, &stalls[k - 1]);
+        holdSync(storage, &stalls[k]);
+        _ = try storage.pollCapturedForTesting(null, .{});
+    }
+    return expectParked(storage, stage);
+}
+
+fn expectStages(storage: *Store, stalls: *[3]Stall, keys: u64) !void {
+    holdSync(storage, &stalls[0]);
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    for (parked_stages, 0..) |stage, index| {
+        const round = try expectParked(storage, stage);
+        try expectPending(storage);
+        if (index > 0) try std.testing.expectEqual(@as(usize, @intCast(keys)), round.pass.count);
+        if (index < 2) try expectUndelivered(storage, keys) else try expectDelivered(storage, keys);
+        try releaseProof(storage, &stalls[index]);
+        if (index + 1 < stalls.len) holdSync(storage, &stalls[index + 1]);
+        _ = try storage.pollCapturedForTesting(null, .{});
+    }
+    try std.testing.expect(storage.mailState().parked == null);
+    try drainParked(storage);
+    try expectDelivered(storage, keys);
+}
+
+fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFault) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
+    defer openAll(&stalls);
+    const live = try installed(&storage);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+    _ = try reachPark(&storage, &stalls, index, stage);
+    switch (fault) {
+        .lost => {
+            store_core.fence(&storage, error.CanonicalStorageFull) catch {};
+            try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
+            try std.testing.expect(storage.mailState().parked == null);
+            try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
+            try std.testing.expectEqual(stage != .discover, storage.mailState().pairs.pending().queued);
+        },
+        .redone => {
+            engineOf(storage.testingLane()).mysql.state.testing_drop = .before_commit;
+            _ = try testing.configureTestSession(&storage, "redo-loss");
+            try std.testing.expectError(error.StoreFenced, storage.closeGroup());
+            try std.testing.expect(storage.redoPending());
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
+            try std.testing.expect(storage.mailState().parked == null);
+            try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
+            try std.testing.expectEqual(stage != .discover, storage.mailState().pairs.pending().queued);
+            try expectPending(&storage);
+            try expectUndelivered(&storage, 1);
+            openAll(&stalls);
+            try storage.finishRedo();
+            try std.testing.expect(!storage.redoPending());
+            try drainParked(&storage);
+            try storage.settle();
+            try expectDelivered(&storage, 1);
+        },
+    }
 }
 
 test "Session mail replays a lost token and forgets only the exact address before a sparse successor" {
@@ -692,7 +844,7 @@ test "Session mail claimed Message reply completes archive while the child endin
             try std.testing.expectEqual(.pending, storage.archiveSession(&archive, .{}).accepted.completion);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail a JOIN session_mail b ON b.sender_ref=a.sender_ref AND b.target_ref=a.target_ref WHERE a.kind='ending' AND b.kind='reply' AND a.outbox_id<b.outbox_id", .{}));
             const target: protocol.Birth = .{ .ref = parent.slice()[0..6].*, .id = try count(&storage, "SELECT birth_id FROM session WHERE session_ref=?1", .{parent.slice()}) };
-            const discoverResults = @import("../mail_pump.zig").discoverResults;
+            const discoverResults = @import("../mail_round.zig").discoverResults;
             try std.testing.expectEqual(0, (try discoverResults(&storage, null)).len);
             try hop(&storage, child.slice(), parent.slice(), &tree, true);
             const retained = try discoverResults(&storage, null);
@@ -1162,6 +1314,7 @@ fn parentSession(storage: *Store) !Ref {
 
 const Creator = struct {
     const Outcome = struct { replayed: bool = false, session: Ref = .{} };
+    const Reply = struct { tag: []const u8 = "", code: []const u8 = "", replayed: bool = false };
 
     storage: *Store,
     kind: Kind,
@@ -1176,6 +1329,7 @@ const Creator = struct {
     id: std.atomic.Value(std.Thread.Id) = .init(0),
     done: std.atomic.Value(bool) = .init(false),
     err: ?anyerror = null,
+    reply: Reply = .{},
 
     fn prepare(self: *Creator, tmp: *std.testing.TmpDir) !void {
         switch (self.kind) {
@@ -1215,12 +1369,20 @@ const Creator = struct {
         self.done.store(true, .release);
     }
 
+    fn reset(self: *Creator) void {
+        self.done.store(false, .release);
+        self.err = null;
+        self.reply = .{};
+    }
+
     fn create(self: *Creator) !void {
         switch (self.kind) {
             .configure => {
                 const reply = try self.storage.configure(&self.configure_cmd, .{});
                 switch (reply) {
                     .accepted => |accepted| try self.record(accepted.replayed, accepted.session),
+                    .rejected => |rejected| self.reply = .{ .tag = "rejected", .code = @tagName(rejected.code), .replayed = rejected.replayed },
+                    .infrastructure_failure => self.reply = .{ .tag = "infrastructure_failure" },
                     else => return error.NotAccepted,
                 }
             },
@@ -1228,6 +1390,8 @@ const Creator = struct {
                 const reply = self.storage.submitMessageWithModel(&self.message_cmd, null, .{});
                 switch (reply) {
                     .accepted => |accepted| try self.record(accepted.replayed, accepted.session),
+                    .rejected => |rejected| self.reply = .{ .tag = "rejected", .code = @tagName(rejected.code), .replayed = rejected.replayed },
+                    .infrastructure_failure => self.reply = .{ .tag = "infrastructure_failure" },
                     else => return error.NotAccepted,
                 }
             },
@@ -1396,6 +1560,187 @@ test "mail seat: a parked owner leaves a creating command queued until its next 
     }.run);
 }
 
+test "Session mail parks each stage on its proof and resumes when the proof lands" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
+    defer openAll(&stalls);
+    const live = try installed(&storage);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+    try expectStages(&storage, &stalls, 1);
+}
+
+test "Session mail parks on each stage for every taken key" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
+    defer openAll(&stalls);
+    const live = try installed(&storage);
+    const second = try installedNamed(&storage, "target-two");
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    _ = try post(storage.testingLane(), &.{ owed(.{ .from = sender, .to = live }), owed(.{ .from = vacant, .to = second }) });
+    try expectStages(&storage, &stalls, 2);
+}
+
+test "Session mail marks delivery only after the receive proof is durable and finishes the key after the forget proof" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
+    defer openAll(&stalls);
+    const live = try installed(&storage);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+    const received = try reachPark(&storage, &stalls, 1, .forget);
+    try expectUndelivered(&storage, 1);
+    try std.testing.expectEqual(@as(usize, 1), received.pass.count);
+    try releaseProof(&storage, &stalls[1]);
+    holdSync(&storage, &stalls[2]);
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    const finishing = try expectParked(&storage, .finish);
+    try expectDelivered(&storage, 1);
+    try std.testing.expectEqual(@as(usize, 1), finishing.pass.count);
+    try expectPending(&storage);
+    openAll(&stalls);
+    try drainParked(&storage);
+    try expectDelivered(&storage, 1);
+}
+
+test "Session mail returns its taken keys when a parked proof is lost" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    for (parked_stages, 0..) |stage, index| try faultAt(&case, index, stage, .lost);
+}
+
+test "Session mail redelivers after a parked proof is redone, exactly once" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            if (case.engine != .mysql or case.rerun) return;
+            try faultAt(case, 0, .forget, .redone);
+        }
+    }.run);
+}
+
+test "Session mail poll without an owner returns only after its round is durable" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const live = try installed(&storage);
+    try storage.settle();
+    var stall: Stall = .{};
+    const releaser = try std.Thread.spawn(.{}, releaseWhenWaiting, .{ std.testing.io, &stall });
+    defer releaser.join();
+    defer unblock(&stall);
+    holdSync(&storage, &stall);
+    {
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+    }
+    _ = try storage.pollCapturedForTesting(null, .{});
+    try std.testing.expect(storage.mailState().parked == null);
+    try expectDelivered(&storage, 1);
+}
+
+test "Session mail waits in place when its parked round cannot be allocated" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const live = try installed(&storage);
+    try storage.settle();
+    var stall: Stall = .{};
+    const releaser = try std.Thread.spawn(.{}, releaseWhenWaiting, .{ std.testing.io, &stall });
+    defer releaser.join();
+    defer unblock(&stall);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    mail_round.testing_fail_alloc = true;
+    defer mail_round.testing_fail_alloc = false;
+    holdSync(&storage, &stall);
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+    _ = try storage.pollCapturedForTesting(null, .{});
+    ownership.end();
+    try std.testing.expect(storage.mailState().parked == null);
+    try std.testing.expect(mail_seat.waitsForTesting(&storage.mailState().seat) > 0);
+    try expectDelivered(&storage, 1);
+}
+
+test "Session mail owner exit finishes a parked round before the seat is released" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const live = try installed(&storage);
+    try storage.settle();
+    var stall: Stall = .{};
+    const releaser = try std.Thread.spawn(.{}, releaseWhenWaiting, .{ std.testing.io, &stall });
+    defer releaser.join();
+    defer unblock(&stall);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    holdSync(&storage, &stall);
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    _ = try expectParked(&storage, .discover);
+    try storage.finishParkedMail();
+    ownership.end();
+    try std.testing.expect(storage.mailState().parked == null);
+    try expectDelivered(&storage, 1);
+}
+
+test "Session mail drains a parked owner on every engine" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const live = try installed(&storage);
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            const ownership = storage.mailOwnership();
+            _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+            try drainParked(&storage);
+            try storage.settle();
+            try std.testing.expect(storage.mailState().parked == null);
+            try std.testing.expectEqual(@as(usize, 0), mail_seat.waitsForTesting(&storage.mailState().seat));
+            try expectDelivered(&storage, 1);
+            ownership.end();
+        }
+    }.run);
+}
+
 test "mail seat: owner exit answers a queued creating command before the deferral ends" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -1551,6 +1896,192 @@ test "mail seat: a request queued during the driver's re-check window is run by 
             try poll.waitUntil(io, poll.after(io, wait_limit), &late.ran, poll.isSet);
             try poll.waitUntil(io, poll.after(io, wait_limit), seat, seatFree);
             try std.testing.expect(first_ran.load(.acquire));
+        }
+    }.run);
+}
+
+fn seatOwned(seat: *mail_seat.Seat) bool {
+    return seat.driver.load(.acquire) != 0;
+}
+
+const Held = struct {
+    stall: *syncer.Syncer.Stall,
+    creator: *Creator,
+
+    fn ready(self: Held) bool {
+        return self.stall.waiting.isSet() or self.creator.done.load(.acquire);
+    }
+};
+
+const Poller = struct {
+    storage: *Store,
+    creator: *Creator,
+    err: ?anyerror = null,
+
+    fn run(self: *Poller) void {
+        self.serve() catch |err| {
+            self.err = err;
+        };
+    }
+
+    fn serve(self: *Poller) !void {
+        const deferral = self.storage.queue().deferOnThisThread();
+        defer deferral.end();
+        const ownership = self.storage.mailOwnership();
+        defer ownership.end();
+        try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), PollUntilDone{ .storage = self.storage, .creator = self.creator }, PollUntilDone.ready);
+    }
+};
+
+const PollUntilDone = struct {
+    storage: *Store,
+    creator: *Creator,
+
+    fn ready(self: PollUntilDone) !bool {
+        if (self.creator.done.load(.acquire)) return true;
+        _ = self.storage.pollCapturedForTesting(null, .{}) catch |err| {
+            if (err == error.StoreFenced) return self.creator.done.load(.acquire);
+            return err;
+        };
+        return false;
+    }
+};
+
+fn serveRefusal(poller: *Poller, stall: ?*syncer.Syncer.Stall) !void {
+    const io = std.testing.io;
+    const poll_thread = try std.Thread.spawn(.{}, Poller.run, .{poller});
+    defer poll_thread.join();
+    try poll.waitUntil(io, poll.after(io, wait_limit), &poller.storage.mailState().seat, seatOwned);
+    const thread = try std.Thread.spawn(.{}, Creator.run, .{poller.creator});
+    defer thread.join();
+    if (stall) |held| {
+        defer held.open.set(io);
+        try poll.waitUntil(io, poll.after(io, wait_limit), Held{ .stall = held, .creator = poller.creator }, Held.ready);
+        try std.testing.expect(!poller.creator.done.load(.acquire));
+        try std.testing.expect(held.waiting.isSet());
+    }
+}
+
+fn firstRefusal(storage: *Store, creator: *Creator) !void {
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    creator.run();
+    if (creator.err) |err| return err;
+    try std.testing.expectEqualStrings("rejected", creator.reply.tag);
+    try std.testing.expect(!creator.reply.replayed);
+}
+
+fn expectReply(creator: *const Creator, poller: *const Poller, tag: []const u8, code: []const u8, replayed: bool) !void {
+    if (poller.err) |err| return err;
+    if (creator.err) |err| return err;
+    try std.testing.expectEqualStrings(tag, creator.reply.tag);
+    try std.testing.expectEqualStrings(code, creator.reply.code);
+    try std.testing.expectEqual(replayed, creator.reply.replayed);
+}
+
+const Refusal = enum { plain, held, failed };
+
+fn refusalCase(case: *testing.Case, kind: Kind, replay: bool, mode: Refusal) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var creator: Creator = .{ .storage = &storage, .kind = kind, .key = "refused-child", .arena = .init(std.testing.allocator) };
+    defer creator.deinit();
+    try creator.parent.set("zzzzzz");
+    try creator.prepare(&tmp);
+    if (replay) {
+        try firstRefusal(&storage, &creator);
+        creator.reset();
+    }
+    var poller: Poller = .{ .storage = &storage, .creator = &creator };
+    switch (mode) {
+        .plain => {
+            try serveRefusal(&poller, null);
+            try expectReply(&creator, &poller, "rejected", "unknown_session", replay);
+        },
+        .held => {
+            var stall: syncer.Syncer.Stall = .{};
+            storage.syncerForTesting().testing_stall = &stall;
+            defer storage.syncerForTesting().testing_stall = null;
+            try serveRefusal(&poller, &stall);
+            try expectReply(&creator, &poller, "rejected", "unknown_session", replay);
+        },
+        .failed => {
+            var wal_fault: testing.TestingWalSyncFault = undefined;
+            try wal_fault.arm(&storage);
+            defer wal_fault.disarm();
+            try serveRefusal(&poller, null);
+            try expectReply(&creator, &poller, "infrastructure_failure", "", false);
+        },
+    }
+}
+
+test "mail seat: an observed refusal waits for its covering sync" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            if (case.engine != .sqlite) return;
+            inline for ([_]Kind{ .configure, .message }) |kind| {
+                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, .held);
+            }
+        }
+    }.run);
+}
+
+test "mail seat: an observed refusal is answered by its owner's poll on every engine" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            inline for ([_]Kind{ .configure, .message }) |kind| {
+                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, .plain);
+            }
+        }
+    }.run);
+}
+
+test "mail seat: an observed refusal reports a failed covering sync as an infrastructure failure" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            if (case.engine != .sqlite) return;
+            inline for ([_]Kind{ .configure, .message }) |kind| {
+                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, .failed);
+            }
+        }
+    }.run);
+}
+
+fn ownerAnswers(case: *testing.Case, kind: Kind) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var creator: Creator = .{ .storage = &storage, .kind = kind, .key = "owner-child", .arena = .init(std.testing.allocator) };
+    defer creator.deinit();
+    creator.parent = try parentSession(&storage);
+    try creator.prepare(&tmp);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    const waits = storage.queue().owned_waits;
+    creator.run();
+    if (creator.err) |err| return err;
+    try std.testing.expectEqual(waits, storage.queue().owned_waits);
+    if (kind == .start_agent) return;
+    creator.reset();
+    creator.run();
+    if (creator.err) |err| return err;
+    try std.testing.expect(creator.outcome.replayed);
+    try std.testing.expectEqual(waits, storage.queue().owned_waits);
+}
+
+test "mail seat: an owner-thread command answers without a blocking sync" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            inline for ([_]Kind{ .configure, .message, .start_agent }) |kind| try ownerAnswers(case, kind);
         }
     }.run);
 }

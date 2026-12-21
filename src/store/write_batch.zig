@@ -207,17 +207,21 @@ fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRollback
     var undo = Undo.start(host, s, fault);
     while (try undo.advance(host)) host.awaitAnswer();
 }
-pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
+pub fn beginFinish(host: anytype, plan: FinishPlan) void {
+    if (plan.result == .hold) return;
+    host.apply(plan.before);
+}
+
+pub fn endFinish(host: anytype, plan: FinishPlan, outcome: anyerror!void) bool {
     if (plan.result == .hold) {
         host.apply(plan.then);
         return true;
     }
-    host.apply(plan.before);
     defer host.apply(plan.then);
     switch (plan.result) {
         .nothing => {},
         .hold => unreachable,
-        .commit => host.finishCommit() catch |err| {
+        .commit => outcome catch |err| {
             host.finishFailure(err);
             return false;
         },
@@ -228,6 +232,12 @@ pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
     }
     host.announce();
     return true;
+}
+
+pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
+    beginFinish(host, plan);
+    const outcome: anyerror!void = if (plan.result == .commit) host.finishCommit() else {};
+    return endFinish(host, plan, outcome);
 }
 pub fn closed(s: State) bool {
     return s == .saved;
@@ -990,6 +1000,32 @@ test "SH-199 a held batch commits nothing, announces nothing and stays open as o
                 try std.testing.expectEqual(@as(usize, 1), host.event_count);
                 try std.testing.expectEqual(TestEvent.apply, host.events[0].?);
             },
+        }
+    };
+}
+
+test "D5a split finish: beginFinish then endFinish equals executeFinish for every plan" {
+    const groups_now = groupFactsForTesting(.{ .batches = true });
+    const refuses = groupFactsForTesting(.{ .batches = false });
+    for (all_states) |s| for ([_]?Group{ null, refuses, groups_now }) |offer| {
+        const plan = switch (finishDecision(s, offer)) {
+            .result => |p| p,
+            .unreachable_phase => continue,
+        };
+        for ([_]TestFailure{ .none, .control1 }) |failure| {
+            var whole: TestHost = .{ .state = s, .failure = failure };
+            const whole_ok = executeFinish(&whole, plan);
+            var split: TestHost = .{ .state = s, .failure = failure };
+            beginFinish(&split, plan);
+            const outcome: anyerror!void = if (plan.result == .commit) split.finishCommit() else {};
+            const split_ok = endFinish(&split, plan, outcome);
+            try std.testing.expectEqual(whole_ok, split_ok);
+            try std.testing.expectEqualDeep(whole.state, split.state);
+            try std.testing.expectEqual(whole.control_count, split.control_count);
+            try std.testing.expectEqual(whole.announcements, split.announcements);
+            try std.testing.expectEqual(whole.finish_failures, split.finish_failures);
+            try std.testing.expectEqual(whole.event_count, split.event_count);
+            try std.testing.expectEqualSlices(?TestEvent, &whole.events, &split.events);
         }
     };
 }

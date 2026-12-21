@@ -1309,6 +1309,51 @@ test "store.mysql applySet commits one per-Session write per lane and reruns onl
     try std.testing.expect(!storage.isFenced());
 }
 
+fn insertHeldOn(storage: *Store, lane: *store_core.Lane, id: u64) !void {
+    try storage.queue().write(insertHeld, lane, .{id});
+    try std.testing.expect(engineOf(lane).mysql.inTransaction());
+}
+
+test "store.mysql close group commits every open lane's group as one set" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const lanes = storage.lanes();
+    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), lanes.len);
+    for (lanes, 0..) |*lane, i| try insertHeldOn(&storage, lane, 9100 + @as(u64, i));
+    @import("engine.zig").testing_widest = 0;
+    try storage.closeGroup();
+    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
+    for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
+    for (0..lanes.len) |i| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{9100 + @as(u64, i)}));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql close group loses only the lane whose connection drops with its group open" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch {};
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const lanes = storage.lanes();
+    try insertHeldOn(&storage, &lanes[0], 9200);
+    try testing.interruptMysqlGroupOn(&storage, &lanes[1], 9201);
+    try std.testing.expectError(error.StoreFenced, storage.closeGroup());
+    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9200)}));
+    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9201)}));
+    try std.testing.expect(storage.redoPending());
+}
+
 fn openTwoLaneRequests(storage: *Store, tmp: *std.testing.TmpDir) ![2]store_core.AttemptBinding {
     try testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
     const first = try testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, "page-set-lane-a");
