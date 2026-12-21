@@ -18,7 +18,7 @@ pub const Status = struct {
     host: Host = .pending,
 };
 pub const Snapshot = Timing.Contents;
-pub const Action = union(enum) { enable: ?u64, memory, disable, clear };
+pub const Action = union(enum) { enable: ?u64, timings, memory, disable, clear };
 
 const private_file = @import("private_file.zig");
 const c = @import("posix");
@@ -215,7 +215,11 @@ fn memoryConfig(io: Io, path: []const u8, old: Timing.Header, next: Timing.Heade
     defer file.close(io);
     var h = Memory.Header.load(io, file) catch |err| if (err == error.InvalidProfile and action == .clear) Memory.Header{} else return err;
     if (h.generation != old.generation) h = .{};
-    const recording = action == .memory or (old.enabled == 1 and h.enabled == 1 and action != .disable);
+    const recording = switch (action) {
+        .memory => true,
+        .timings, .disable => false,
+        .enable, .clear => old.enabled == 1 and h.enabled == 1,
+    };
     if (action == .clear) h = .{};
     if (recording and h.enabled == 0) h.host = 0;
     h.generation = next.generation;
@@ -269,7 +273,7 @@ fn configured(old: Timing.Header, action: Action) !Timing.Header {
             h.limit = limit;
             h.enabled = 1;
         },
-        .memory => h.enabled = 1,
+        .timings, .memory => h.enabled = 1,
         .disable => h.enabled = 0,
         .clear => h = .{ .limit = h.limit, .enabled = h.enabled },
     }
@@ -282,8 +286,9 @@ pub fn configure(io: Io, path: []const u8, action: Action) !Status {
     if (action == .enable) if (action.enable) |limit| {
         if (!Timing.validLimit(limit)) return error.InvalidProfileLimit;
     };
-    const file = open(io, path, if (action == .enable or action == .memory) .create else .write) catch |err| switch (err) {
-        error.FileNotFound => if (action == .enable or action == .memory) return err else return .{},
+    const create = action == .enable or action == .timings or action == .memory;
+    const file = open(io, path, if (create) .create else .write) catch |err| switch (err) {
+        error.FileNotFound => if (create) return err else return .{},
         else => return err,
     };
     defer file.close(io);
@@ -294,7 +299,7 @@ pub fn configure(io: Io, path: []const u8, action: Action) !Status {
     var h = try configured(old, action);
     const rotate = action == .clear or old.enabled != h.enabled;
     if (rotate) io.random(std.mem.asBytes(&h.generation));
-    if (action == .memory or rotate) {
+    if (action == .memory or action == .timings or rotate) {
         memoryConfig(io, path, old, h, action) catch |err| {
             if (action == .disable) try h.commit(io, file);
             return err;
