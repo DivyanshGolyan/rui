@@ -1,14 +1,13 @@
 const std = @import("std");
-const protocol = @import("protocol.zig");
-const model_list = @import("model_list.zig");
-const Observation = @import("model_observation.zig").Observation;
+const model_observation = @import("model_observation.zig");
+const Observation = model_observation.Observation;
 
-pub const Ending = union(enum) { listed, failed: protocol.ModelRefreshCause };
+pub const Ending = union(enum) { listed, failed: model_observation.Cause };
 
 pub const Refresh = struct {
     generation: u64 = 0,
     phase: Phase = .idle,
-    cause: protocol.ModelRefreshCause = .none,
+    cause: model_observation.Cause = .none,
 
     const Phase = enum { idle, queued, running, succeeded, unlisted, failed };
 
@@ -88,7 +87,7 @@ pub const Catalog = struct {
     phase: enum { idle, queued, running, validated, failed } = .idle,
     check_after: i64 = 0,
 
-    pub fn status(self: Catalog) model_list.CatalogStatus {
+    pub fn status(self: Catalog) model_observation.CatalogStatus {
         return switch (self.phase) {
             .queued, .running => .pending,
             .idle => .idle,

@@ -165,7 +165,7 @@ pub const Models = struct {
     catalog_provider: ?[]const u8 = null,
 
     pub fn literalId(pattern: []const u8) bool {
-        return catalog.validModelSyntax(pattern) and std.mem.indexOfScalar(u8, pattern, '*') == null;
+        return catalog.Key.validModelSyntax(pattern) and std.mem.indexOfScalar(u8, pattern, '*') == null;
     }
 
     pub const List = enum {
@@ -304,7 +304,7 @@ pub const HostField = *const fn (name: []const u8) bool;
 pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
     if (baseProblem(c.base_url, c.cleartext())) |problem| return problem;
     if (c.models.catalog_provider) |provider| {
-        if (!catalog.validProvider(provider)) return refusal(.invalid_catalog_provider, "models.catalog_provider");
+        if (!catalog.Key.validProvider(provider)) return refusal(.invalid_catalog_provider, "models.catalog_provider");
     }
     const base = std.mem.trimEnd(u8, c.base_url, "/");
     switch (c.credential) {

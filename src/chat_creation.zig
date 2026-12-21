@@ -5,7 +5,7 @@ const Connection = @import("connection.zig").Name;
 const session_line = @import("session_line.zig");
 const NameSet = @import("connection_names.zig").NameSet;
 const model_capability = @import("model_capability.zig");
-const model_effort = @import("model_effort.zig");
+const Models = @import("model_picker.zig").Snapshot;
 const model_catalog = @import("model_catalog.zig");
 
 pub const Choice = @import("chat_choice.zig").Choice;
@@ -83,8 +83,9 @@ pub const FirstCreation = struct {
         return if (self.servedBy(served)) "Choose a model first." else "Choose an available connection.";
     }
 
-    pub fn settings(self: *const FirstCreation, known: ?*const NameSet, served: NameSet, pending: bool, efforts: model_catalog.Efforts) Settings {
-        return .{ .connection = self.route.connection, .model = self.route.model.slice(), .effort = self.shownEffort(known, pending, efforts), .served = served };
+    pub fn settings(self: *const FirstCreation, known: ?*const NameSet, served: NameSet, pending: bool, models: Models) Settings {
+        const shown = self.footer(known, pending, models);
+        return .{ .connection = self.route.connection, .model = shown.model, .effort = shown.effort, .served = served };
     }
 
     fn shownEffort(self: *const FirstCreation, served: ?*const NameSet, pending: bool, efforts: model_catalog.Efforts) ?session_line.ReasoningEffort {
@@ -94,7 +95,8 @@ pub const FirstCreation = struct {
         return if (efforts.contains(saved)) saved else null;
     }
 
-    pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool, efforts: model_catalog.Efforts) session_line.Line.Draft {
+    pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool, models: Models) session_line.Line.Draft {
+        const efforts = models.efforts(self.route.connection, self.route.model.slice());
         return .{
             .connection = &self.route.connection,
             .model = self.route.model.slice(),
@@ -115,7 +117,7 @@ pub const FirstCreation = struct {
 
     pub fn chooseModel(self: *FirstCreation, model: []const u8, served: ?*const NameSet) !void {
         if (!self.servedBy(served)) return error.ConnectionUnavailable;
-        if (!@import("model_catalog.zig").validModelSyntax(model)) return error.InvalidModel;
+        if (!model_catalog.Key.validModelSyntax(model)) return error.InvalidModel;
         if (self.route.model.eql(model)) return;
         try self.route.model.set(model);
         self.route.effort = null;
@@ -169,7 +171,7 @@ test "a draft is ready once a model is chosen and its connection is served, and 
         const served: ?*const NameSet = if (names) |*set| set else null;
         try std.testing.expectEqual(case.ready, draft.ready(served));
         try std.testing.expectEqualStrings(case.missing, draft.missing(served));
-        const footer = draft.footer(served, true, .empty);
+        const footer = draft.footer(served, true, .{});
         try std.testing.expectEqual(case.ready, footer.ready);
         try std.testing.expect(footer.pending);
         try std.testing.expectEqualStrings(case.model, footer.model);
@@ -197,12 +199,31 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
         var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{}, .effort = case.effort }, .workspace = .{}, .preferences = .{ .reasoning_effort = case.saved } };
         try draft.route.model.set(case.model);
         const served: NameSet = .of(&.{case.served});
-        const available = model_effort.offered(model_capability.default_facts, .ofProvider(.codex), case.model);
-        const settings = draft.settings(&served, served, case.pending, available);
+        const settings = draft.settings(&served, served, case.pending, .{});
         try std.testing.expectEqual(case.shown, settings.effort);
-        try std.testing.expectEqual(settings.effort, draft.footer(&served, case.pending, available).effort);
+        try std.testing.expectEqual(settings.effort, draft.footer(&served, case.pending, .{}).effort);
         try std.testing.expectEqualStrings(case.model, settings.model);
         try std.testing.expect(settings.connection.eql(codex) and settings.served.contains(case.served));
+    }
+}
+
+test "a draft shows the saved effort only on the connection which offers it" {
+    const work = Connection.parse("work").?;
+    const home = Connection.parse("home").?;
+    const served: NameSet = .of(&.{ work, home });
+    const snapshot: Models = .{ .menu = &.{ .entries = &.{.{ .id = "shared", .offers = &.{
+        .{ .provider = work, .efforts = .init(.{ .low = true }) },
+        .{ .provider = home },
+    } }} } };
+    var draft: FirstCreation = .{ .route = .{ .connection = work, .model = try .from("shared") }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    for ([_]Connection{ work, home }) |name| {
+        _ = try draft.chooseConnection(name, &served);
+        try draft.chooseModel("shared", &served);
+        const settings = draft.settings(&served, served, false, snapshot);
+        const footer = draft.footer(&served, false, snapshot);
+        try std.testing.expectEqual(if (name.eql(work)) @as(?session_line.ReasoningEffort, .low) else null, settings.effort);
+        try std.testing.expectEqual(settings.effort, footer.effort);
+        try std.testing.expectEqual(name.eql(work), footer.has_efforts);
     }
 }
 

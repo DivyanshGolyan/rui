@@ -192,7 +192,7 @@ pub fn capture(self: *Self, arena: std.mem.Allocator, view: View) !Snapshot {
             .provider = name,
             .list = list,
             .policy = self.providers.get(name).?.policy,
-            .catalog_provider = routes.catalogProvider(name.slice()),
+            .catalog_provider = routes.binding(name.slice()).provider,
             .protocols = routes.protocols(name.slice()),
             .refresh = refresh.observe(refresh.generation),
         };
@@ -411,6 +411,33 @@ test "EXR-100 a request schedules the available lists and one shared validation"
     try std.testing.expectEqual(@as(?bool, true), lists.takeWork());
     lists.finish(.{ .catalog = .failed });
     try std.testing.expectEqual(.failed, (try lists.capture(alloc, .status)).catalog_status);
+    try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
+}
+
+test "an explicit connection check joins the shared validation without conflating their results" {
+    const name = connection.Name.parse("work").?;
+    var served: providers_module.Providers = .{};
+    try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
+    defer lists.deinit();
+    const intent: Request = .{ .manual = name };
+    const receipt = lists.request(intent);
+    try std.testing.expect(receipt.wake);
+    try std.testing.expectEqual(receipt.generation, lists.request(intent).generation);
+    try std.testing.expectEqual(@as(?bool, true), lists.takeWork());
+    const generation = lists.startRefresh(name).?;
+    try std.testing.expectEqual(receipt.generation.?, generation);
+    lists.finish(.{ .live = .{ .name = name, .generation = generation, .body = error.ListingRefused } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const view: View = .{ .providers = .{ .name = name, .generation = generation } };
+    const pending = try lists.capture(arena.allocator(), view);
+    try std.testing.expect(pending.observation == .failed);
+    try std.testing.expectEqual(.pending, pending.catalog_status);
+    lists.finish(.{ .catalog = .validated });
+    const settled = try lists.capture(arena.allocator(), view);
+    try std.testing.expectEqual(pending.observation, settled.observation);
+    try std.testing.expectEqual(.validated, settled.catalog_status);
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
 }
 

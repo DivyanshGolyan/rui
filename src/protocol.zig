@@ -3272,8 +3272,8 @@ pub const model_list_reply = struct {
         return head.len + model_list.providersBytes(facts) + shapeBytes(tail);
     }
 };
-pub const ModelRefreshStatus = enum { accepted, pending, succeeded, unlisted, failed, superseded, unknown, stale_instance };
-pub const ModelRefreshCause = enum { none, no_answer, unauthorized, not_found, refused, unreadable };
+pub const ModelRefreshStatus = @import("model_observation.zig").Status;
+pub const ModelRefreshCause = @import("model_observation.zig").Cause;
 pub const model_refresh_reply = struct {
     pub const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":";
     pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\",\"cause\":\"", Hole{ .tag = ModelRefreshCause }, "\"" } ++ model_list_reply.tail;
