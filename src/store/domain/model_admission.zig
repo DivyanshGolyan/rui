@@ -1428,9 +1428,9 @@ const continue_turn = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
 });
 
-const bind_admissions = rsql.Write(.{
+pub const bind_admissions = rsql.Write(.{
     .loop_debt = true,
-    .sql = "UPDATE admission SET turn_id=batch.turn_id FROM @rows(?1) batch WHERE admission.session_ref=batch.session AND admission_id<=batch.cutoff AND " ++ rules.render(queuedInput("admission")),
+    .sql = "UPDATE admission @index(admission_session_order) SET turn_id=batch.turn_id FROM @rows(?1) batch WHERE admission.session_ref=batch.session AND admission_id<=batch.cutoff AND " ++ rules.render(queuedInput("admission")),
     .Args = rsql.RowList(struct { turn_id: u64, session: change_ring.Id, cutoff: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
 });
