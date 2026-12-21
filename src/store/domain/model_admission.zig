@@ -1,3 +1,4 @@
+const ImageCostRule = @import("../../model_binding.zig").ImageCostRule;
 const Pending = @import("../../session_state.zig").Pending;
 const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
@@ -11,7 +12,6 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const provider_name = @import("../../provider_name.zig");
 const codecs = @import("../../codecs.zig");
 const effort_facts = @import("../../effort_facts.zig");
-const product_defaults = @import("../../product_defaults.zig");
 const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
 const output_format = @import("../../output_format.zig");
@@ -410,9 +410,9 @@ pub const CompactionRead = struct {
     bytes_args: context_bytes.Args = undefined,
     bytes: context_bytes.Result = undefined,
     compound_bytes: context_compound_bytes.Result = undefined,
-    rule: ?model_catalog.ImageCostRule = null,
+    rule: ?ImageCostRule = null,
 
-    pub fn imageCostRule(read: *const CompactionRead) ?model_catalog.ImageCostRule {
+    pub fn imageCostRule(read: *const CompactionRead) ?ImageCostRule {
         return read.rule;
     }
 
@@ -436,7 +436,7 @@ pub const CompactionRead = struct {
             },
             .first => a.read(first_runnable, .{ .session = read.session }, &read.first),
             .bytes => {
-                read.rule = a.lane.host.servedSet().imageCostRule(read.provider.slice(), read.model);
+                read.rule = a.lane.host.servedSet().binding(read.provider.slice()).imageCostRule(read.model);
                 a.read(context_bytes, read.bytes_args, &read.bytes);
             },
             .compound_bytes => a.read(context_compound_bytes, read.bytes_args, &read.compound_bytes),
@@ -1136,7 +1136,7 @@ pub const PartsPressure = struct {
         return raw - self.manifest_bytes +| self.text_bytes;
     }
 
-    fn apply(self: PartsPressure, facts: *turn_policy.CompactionFacts, image_rule: ?model_catalog.ImageCostRule) void {
+    fn apply(self: PartsPressure, facts: *turn_policy.CompactionFacts, image_rule: ?ImageCostRule) void {
         facts.unknown_images = self.unknown_images;
         if (image_rule) |rule| switch (rule) {
             .astra_auto => {
@@ -1169,7 +1169,7 @@ pub const PartsPressure = struct {
         loaded: bool = false,
         cursor: ?@import("../../os/pages.zig").Mapped(content_parts.Cursor) = null,
         total: PartsPressure = .{},
-        rule: ?model_catalog.ImageCostRule = null,
+        rule: ?ImageCostRule = null,
         ready: bool = false,
 
         pub fn init(self: *Read, session: []const u8, covered: u64, frontier: u64, results: u64, cutoff: u64) void {
@@ -1336,7 +1336,7 @@ pub const AdmissionPreparation = struct {
         self.phase = .weighing;
     }
 
-    fn matches(self: *const AdmissionPreparation, kind: ModelAdmissionKind, selection: *const Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage, rule: ?model_catalog.ImageCostRule) bool {
+    fn matches(self: *const AdmissionPreparation, kind: ModelAdmissionKind, selection: *const Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage, rule: ?ImageCostRule) bool {
         if (self.phase == .idle or self.kind != kind or self.read.rule != rule) return false;
         if (!std.mem.eql(u8, &self.read.session, &selection.session.ref) or self.revision != facts.revision.get() or
             self.selection.first_admission.get() != selection.first_admission.get() or
@@ -1704,7 +1704,7 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             .tool_set_id = tool_set_id,
             .import_ordinal = import_ordinal,
             .effort = .{ .derive = null },
-            .limits = Limits.of(facts, served.catalogProvider(facts.provider.slice())),
+            .limits = modelLimits(facts, served.binding(facts.provider.slice()).provider),
         },
     };
     const turn_id = opening.turn orelse try r.identity(.turn_id);
@@ -1755,22 +1755,12 @@ pub const OperationValues = struct {
     limits: Limits,
 };
 
-pub const Limits = struct {
-    context_window: u64,
-    output_limit: u32,
+pub const Limits = model_capability.Limits;
 
-    fn of(facts: anytype, provider: ?[]const u8) Limits {
-        if (facts.catalog_known) return .{
-            .context_window = facts.catalog_context_window orelse product_defaults.unlisted_context_window,
-            .output_limit = facts.catalog_output_limit orelse product_defaults.unlisted_output_limit,
-        };
-        const shipped = model_catalog.forProvider(model_catalog.shipped, provider);
-        return .{
-            .context_window = model_capability.contextWindow(shipped, facts.model.slice()),
-            .output_limit = model_capability.outputLimit(shipped, facts.model.slice()),
-        };
-    }
-};
+fn modelLimits(facts: anytype, provider: ?[]const u8) Limits {
+    if (facts.catalog_known) return .fromCatalog(facts.catalog_context_window, facts.catalog_output_limit);
+    return model_capability.limits(model_catalog.forProvider(model_catalog.shipped, provider), facts.model.slice());
+}
 
 fn effortPlan(facts: *const SelectedRow) effort_facts.Plan {
     const known: ?effort_facts.Known = if (facts.effort_binding) |binding| .{
@@ -2094,9 +2084,9 @@ pub const AdmitModel = struct {
         covered: u64,
         frontier: u64,
         results: u64,
-        rule: ?model_catalog.ImageCostRule,
+        rule: ?ImageCostRule,
 
-        fn of(selection: Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage, rule: ?model_catalog.ImageCostRule) Candidate {
+        fn of(selection: Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage, rule: ?ImageCostRule) Candidate {
             return .{
                 .selection = selection,
                 .revision = facts.revision.get(),
@@ -2173,7 +2163,7 @@ pub const AdmitModel = struct {
             compaction.usage_tokens = stored.usage_tokens;
             purpose = turn_policy.nextPurpose(compaction);
             const slot = member.preparation;
-            const rule = member.gate.served.imageCostRule(facts.provider.slice(), facts.model.slice());
+            const rule = member.gate.served.binding(facts.provider.slice()).imageCostRule(facts.model.slice());
             var key: PressureKey = .{ .session = facts.head.ref, .covered = coverage.covered, .frontier = coverage.frontier, .results = coverage.results, .cutoff = selection.cutoff.get(), .first = first_admission };
             const measured = member.measurement;
             switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), .{
@@ -2268,7 +2258,7 @@ pub const AdmitModel = struct {
                 .tool_set_id = offer,
                 .import_ordinal = null,
                 .effort = effortPlan(facts),
-                .limits = Limits.of(facts, member.gate.served.catalogProvider(facts.provider.slice())),
+                .limits = modelLimits(facts, member.gate.served.binding(facts.provider.slice()).provider),
             },
         } } };
     }

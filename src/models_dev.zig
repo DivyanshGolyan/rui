@@ -81,7 +81,7 @@ fn parseRecords(comptime generation: bool, scratch: std.mem.Allocator, body: []c
     while (try parser.key()) |provider| {
         defer parser.release(provider);
         const name = text(provider);
-        if (!catalog.validProvider(name)) return error.InvalidCatalog;
+        if (!catalog.Key.validProvider(name)) return error.InvalidCatalog;
         try parser.expect(.object_begin);
         var found_models = false;
         while (try parser.key()) |member| {
@@ -104,7 +104,7 @@ fn parseRecords(comptime generation: bool, scratch: std.mem.Allocator, body: []c
             while (try parser.key()) |id_token| {
                 defer parser.release(id_token);
                 const id = text(id_token);
-                if (!catalog.validModelSyntax(id) or models.contains(id)) {
+                if (!catalog.Key.validModelSyntax(id) or models.contains(id)) {
                     try parser.skip();
                     continue;
                 }

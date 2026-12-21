@@ -54,7 +54,7 @@ fn creationPermission(requested: *const Choice) *const Choice {
 }
 
 fn compactionTrigger(facts: []const catalog.Entry, direct: ?Provider, model: []const u8) u64 {
-    const model_trigger = capability.contextWindow(facts, model) * product.compaction_trigger_percent / 100;
+    const model_trigger = capability.limits(facts, model).context_window * product.compaction_trigger_percent / 100;
     const provider = direct orelse return model_trigger;
     const provider_trigger = for (product.provider_compaction_triggers) |entry| {
         if (std.mem.eql(u8, entry.provider, @tagName(provider))) break entry.tokens;

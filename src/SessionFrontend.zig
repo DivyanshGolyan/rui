@@ -752,7 +752,7 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
         const known = self.knownServed();
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels().efforts(draft.route.connection, draft.route.model.slice())) });
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels()) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = self.panel.currentUnknown() });
 }
@@ -851,7 +851,7 @@ pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
         .copied = self.notice.showsPanelCopy(now_ms),
         .draft = if (self.prospective) |*creation| draft: {
             const known = self.knownServed();
-            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels().efforts(creation.route.connection, creation.route.model.slice()));
+            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels());
         } else null,
         .save = self.infoSaveState(),
         .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,

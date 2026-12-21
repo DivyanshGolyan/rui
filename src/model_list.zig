@@ -5,12 +5,7 @@ const connection = @import("connection.zig");
 const provider_route = @import("provider_route.zig");
 const model_effort = @import("model_effort.zig");
 
-pub const Source = enum {
-    catalog,
-    pending,
-    catalog_fallback,
-    live,
-};
+pub const Source = @import("model_observation.zig").Source;
 
 pub const max_live_models = 512;
 pub const max_live_id_bytes = 16 * 1024;

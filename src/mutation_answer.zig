@@ -353,7 +353,7 @@ fn creationConfiguration(partial: anytype) Error!?@import("creation_receipt.zig"
     return if (@hasField(@TypeOf(answer), "configuration")) config: {
         try require(partial, ".answer.configuration");
         const c = answer.configuration;
-        if (!@import("model_catalog.zig").validModelSyntax(c.model.slice())) return error.InvalidResponse;
+        if (!@import("model_catalog.zig").Key.validModelSyntax(c.model.slice())) return error.InvalidResponse;
         break :config .{
             .connection = @import("connection.zig").Name.parse(c.connection.value.slice()) orelse return error.InvalidResponse,
             .model = c.model.value,
