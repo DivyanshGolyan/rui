@@ -5,7 +5,6 @@ import os
 import re
 import shutil
 import subprocess
-import termios
 import threading
 
 import model_fixture as fixture
@@ -18,6 +17,7 @@ from human_cli_fixture import (
     footer_click,
     conversation_text,
     keyed_frame,
+    resize_live,
     run,
     settled_frame,
     terminal_capture,
@@ -669,7 +669,7 @@ def peer_disclosure_case():
         chrome.settled(master, b"\x1b[A")
         opened = chrome.settled(master, b"\r")
         assert opened.count(body) == 1 and "**Inspect**" not in opened, opened
-        termios.tcsetwinsize(master, (40, 140))
+        resize_live(master, 140, 40)
         wide = chrome.frame(master, b"", lambda frame: len(rows(frame)) == 40 and body in frame)
         assert f"Received message from {sender}" in wide and wide.count(body) == 1, wide
         chrome.endpoint.responses.append(fixture.sse_answer("refresh", "reason", "reply", "Updated.")[0])
