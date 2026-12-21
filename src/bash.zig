@@ -591,15 +591,18 @@ pub const Execution = struct {
         fault: ?anyerror,
     };
 
-    pub fn quiet(self: *const Execution, now: std.Io.Clock.Timestamp) bool {
+    pub fn awaitsEvents(self: *const Execution) bool {
         const seen = self.lifecycle.view();
         if (!self.watched or seen.phase != .running or !std.meta.eql(self.faults, Faults{})) return false;
-        if (deadline.reached(now, seen.deadline.?)) return false;
         for (std.enums.values(BashLifecycle.Stream)) |stream| {
             const state = seen.pipes.get(stream);
             if (state != .closed and state != .reading) return false;
         }
         return true;
+    }
+
+    pub fn due(self: *const Execution, now: std.Io.Clock.Timestamp) bool {
+        return deadline.reached(now, self.lifecycle.view().deadline.?);
     }
 
     pub fn service(self: *Execution, scratch: Scratch, window: []u8) ServiceResult {
@@ -1216,7 +1219,7 @@ fn runningWithDeadline(started: std.Io.Clock.Timestamp, timeout_ms: u64) Executi
     };
 }
 
-test "only a watched running command with no fault, its deadline ahead and every pipe reading or closed waits quietly" {
+test "only a watched running command with no fault and every pipe reading or closed awaits events, whatever its deadline" {
     const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
     const ahead = deadline.after(started, 50);
     const reached = deadline.after(started, 100);
@@ -1254,8 +1257,9 @@ test "only a watched running command with no fault, its deadline ahead and every
                 .lifecycle => .{ .lifecycle = .signal },
             },
         };
-        const quiet = phase == .running and fault == .none and !due and pipes != .stdout_tail and watched;
-        try std.testing.expectEqual(quiet, execution.quiet(if (due) reached else ahead));
+        const awaits = phase == .running and fault == .none and pipes != .stdout_tail and watched;
+        try std.testing.expectEqual(awaits, execution.awaitsEvents());
+        if (phase == .running) try std.testing.expectEqual(due, execution.due(if (due) reached else ahead));
     };
 }
 
