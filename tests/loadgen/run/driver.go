@@ -29,6 +29,10 @@ type (
 		dispatchNs int64
 		ev         core.Event
 	}
+	trailerDone struct {
+		id string
+		t  timing
+	}
 	userDone struct {
 		row *userRow
 		o   users.Outcome
@@ -65,6 +69,8 @@ type driver struct {
 	userRows []*userRow
 
 	drained                            bool
+	pendingTrailers                    int
+	turnsFinished                      bool
 	drainedNs, startNs, beginNs, endNs int64
 }
 
@@ -104,9 +110,14 @@ func (d *driver) handle(e any) {
 		}
 		row.timing = e.t
 		row.dispatchNs = e.dispatchNs
-		if e.ev != nil {
-			d.apply(d.mach.Step(e.ev), nil)
+		if _, ok := e.ev.(core.Sent); ok {
+			d.pendingTrailers++
 		}
+		d.apply(d.mach.Step(e.ev), nil)
+	case trailerDone:
+		d.byID[e.id].timing = e.t
+		d.pendingTrailers--
+		d.drainIfReady()
 	case userDone:
 		e.row.ReadyNs = e.o.ReadyNs
 		e.row.SubmittedNs = e.o.SubmittedNs
@@ -282,16 +293,24 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 				row.Proof = e.State
 			}
 		case core.Drained:
-			d.drained = true
+			d.turnsFinished = true
 			d.drainedNs = e.At
-			d.sampler.finish()
-			say(d.stdout, d.stderr, drainedMsg{Type: "drained", AtNs: e.At})
+			d.drainIfReady()
 		case core.Fail:
 			d.fail(failureFrom(e.Failure))
 		default:
 			d.fail(failure{Phase: "internal", Reason: fmt.Sprintf("unexpected effect %T", eff)})
 		}
 	}
+}
+
+func (d *driver) drainIfReady() {
+	if !d.turnsFinished || d.pendingTrailers != 0 {
+		return
+	}
+	d.drained = true
+	d.sampler.finish()
+	say(d.stdout, d.stderr, drainedMsg{Type: "drained", AtNs: d.drainedNs})
 }
 
 func (d *driver) fail(f failure) {
