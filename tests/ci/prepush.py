@@ -448,7 +448,7 @@ def reach_map(paths, load=fixture_reach.load):
 def loadgen_check(go_path):
     if go_path:
         return ["env", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local", "sh", "-c",
-                "cd tests/loadgen && go vet ./... && go test ./..."]
+                "cd harness-bench/loadgen && go vet ./... && go test ./..."]
     return Skipped("go is not on PATH: PR CI runs it")
 
 

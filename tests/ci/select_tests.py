@@ -926,7 +926,7 @@ DIAGNOSTIC_INTEGRATIONS = (
 
 
 QUALIFICATION_ROOT = "tests/qualification/"
-LOADGEN_ROOT = "tests/loadgen/"
+LOADGEN_ROOT = "harness-bench/loadgen/"
 
 
 def select(paths, phase, available, graph=None, contents=None, fixture_literals=None, reach=None):
@@ -974,7 +974,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             shortcut = True
         if matches(path, EXTRA_OWN_FILES["host-memory"]):
             linux_memory_checks = True
-            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, busy Host fixtures, loop_cost.py and its plan writer, tests/loadgen)")
+            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, busy Host fixtures, loop_cost.py and its plan writer, harness-bench/loadgen)")
         if path.startswith(LOADGEN_ROOT):
             reasons.add("Load generator: the loadgen policy check runs its Go tests; the memory gate runs its bench")
             shortcut = True

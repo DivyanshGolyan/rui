@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"rui/tests/loadgen/clock"
+	"harnessbench/loadgen/clock"
 )
 
 const ruiClients = 32
