@@ -122,10 +122,26 @@ def prove_wait_names_live_hosts():
             assert str(host.pid) in report, (host.pid, text)
         assert f"Host {exited.pid} " not in text, text
         assert "waits:" not in timeout_text(hosts=False)
+
+        class StalledObservations:
+            def dispose(self, deadline):
+                during.append(timeout_text())
+
+            def snapshot(self):
+                return None
+
+            def close(self):
+                pass
+
+        during = []
+        hosts[0].rui_observations = StalledObservations()
+        stop_process(hosts[0])
+        assert f"\nHost {hosts[0].pid} waits:\n" in during[0], during
     finally:
         dispose_all(*(lambda host=host: stop_process(host) for host in (*hosts, exited)))
     assert "waits:" not in timeout_text(), "a stopped Host was sampled"
-    print("wait_for timeouts: every live started Host reports where it waits, and stopped or exited ones do not")
+    print("wait_for timeouts: every live started Host, one still disposing included, reports where it waits; "
+          "stopped or exited ones do not")
 
 
 def prove_wait_hooks():

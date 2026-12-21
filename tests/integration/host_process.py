@@ -1337,7 +1337,6 @@ def stop_process(process, timeout=10, *, seal_observations=True):
     errors = []
     incoming_error = sys.exc_info()[1]
     snapshot = None
-    _retire_host(process)
     observations = getattr(process, "rui_observations", None)
     if seal_observations and process.poll() is None and observations is not None:
         try:
@@ -1355,6 +1354,7 @@ def stop_process(process, timeout=10, *, seal_observations=True):
         process.wait(timeout=max(0, deadline - time.monotonic()))
     except BaseException as error:
         errors.append(error)
+    _retire_host(process)
     diagnostics = getattr(process, "rui_diagnostics", None)
     for close in (observations.close if observations else None, diagnostics.close if diagnostics else None,
                   process.stdout.close if process.stdout else None, process.stderr.close if process.stderr else None):
