@@ -1,24 +1,35 @@
-name: Arm reviewed PRs
+name: Merge reviewed PRs
 on:
   push:
     branches: [main]
+  workflow_run:
+    workflows: [Selected checks]
+    types: [completed]
+  issue_comment:
+    types: [created, edited]
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: arm-reviewed
-  cancel-in-progress: true
 jobs:
-  arm:
-    if: ${{ !github.event.repository.private && github.ref == 'refs/heads/main' }}
+  merge:
+    if: >-
+      github.event.repository.private == false && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'issue_comment' ||
+       (github.event.issue.pull_request &&
+        ((github.event.comment.user.login == 'chatgpt-codex-connector[bot]' && contains(github.event.comment.body, 'codex-review-state:v1')) ||
+         (contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && contains(github.event.comment.body, 'interim-review-state:v1')))))
+    concurrency:
+      group: arm-reviewed
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/heads/main
           persist-credentials: false
           sparse-checkout: tests/ci
-      - name: Arm each clean-reviewed PR into main
+      - name: Merge reviewed heads with successful admission
         env:
           GH_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
-        run: python3 -B tests/ci/arm_reviewed.py
+        run: python3 -B tests/ci/land_reviewed.py

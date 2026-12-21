@@ -461,7 +461,7 @@ pub const ConfigurationReads = struct {
     defaults: configuration_defaults.Resolved = undefined,
     next: CurrentConfiguration,
     validated: ValidatedConfiguration = undefined,
-    step: union(enum) { validating: Validating, applying: ApplyState } = undefined,
+    step: union(enum) { declaration_host: configuration_admission.Basis, validating: Validating, applying: ApplyState } = undefined,
     applied: Applied = undefined,
     found: store_access.Found = .missing,
     reference: [session_id.bytes]u8 = undefined,
@@ -984,7 +984,7 @@ pub const Validation = union(enum) {
 
 const Validating = struct {
     model: model_facts.Model,
-    basis: configuration_admission.Basis,
+    provider: connection.Name,
     tool_capabilities: configuration_defaults.ToolCapabilities,
     workspace_matches: ?bool,
     tools: *const command_input.ToolsField,
@@ -997,13 +997,13 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
     const at = ran orelse return validateRequest(a, request, reads);
     switch (at) {
         .lane => return validateLane(a, request, reads),
-        .declaration_host => return afterDeclaration(a, request, reads, reads.step.validating.basis),
+        .declaration_host => return afterDeclaration(a, request, reads, reads.step.declaration_host),
         .model => return validateModel(a, request, reads),
         .saved_tools => {
             try savedNames(reads);
             if (reads.switching) {
                 reads.lane_tools.requested = (try reads.host.checked()).requested;
-                if (configuration_admission.toolsRejection(&reads.lane_tools, request.served, connection.Name.parse(reads.configuration.provider.value.slice()).?, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
+                if (configuration_admission.toolsRejection(&reads.lane_tools, request.served, reads.step.validating.provider, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
             }
             if (reads.configuration.loaded_tools.state != .value) return finishValidation(request, reads);
             reads.step.validating.tools = &reads.saved_tools;
@@ -1165,8 +1165,7 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
         for (declared_apps) |app| if (codecs.reservedName(next.codec, app.name)) return .{ .rejected = .app_tool_host_clash };
     }
     if (declared_apps.len != 0 and reads.host.checkDeclaration(a, declared_apps)) {
-        reads.step = .{ .validating = undefined };
-        reads.step.validating.basis = basis;
+        reads.step = .{ .declaration_host = basis };
         return .{ .round = .declaration_host };
     }
     return afterDeclaration(a, request, reads, basis);
@@ -1187,17 +1186,21 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
             }
         }
     }
+    const choice = configuration_admission.chooseProvider(.{
+        .compaction_trigger = configuration.compaction_trigger,
+        .output_reservation = configuration.output_reservation,
+        .provider = configuration.provider,
+        .tools = configuration.tools,
+    }, basis, request.served, &reads.lane_tools);
+    const provider = if (choice == .chosen) choice.chosen.provider else next.provider;
     reads.step = .{ .validating = undefined };
     const v = &reads.step.validating;
-    v.basis = basis;
-    const provider = switch (basis) {
-        .saved => |saved| saved.provider,
-        .created => |created| created,
-    };
+    const binding = request.served.binding(provider.slice());
     v.tool_capabilities = .{
+        .catalog_provider = binding.provider,
         .tool_result_images = toolResultImages(request.served, provider),
         .can_read_images = @import("../../os/read_image_file.zig").available,
-        .web_search = request.served.runsTool(provider.slice(), "web_search"),
+        .web_search = binding.runsTool("web_search"),
     };
     var offer = configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), v.tool_capabilities);
     if (tool_defs.requiredRead(next.codec)) |record| {
@@ -1219,12 +1222,15 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
             configuration.loaded_tools = loaded;
         }
     }
+    if (choice == .rejected) return .{ .rejected = choice.rejected };
+    reads.switching = choice.chosen.switching;
+    v.provider = provider;
     if (offer) |selected| {
         reads.tools = tool_set.Selection.of(&reads.lane_tools, selected, try request.declarations.create(tool_set.SelectionDetail));
         if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
     }
     v.model = .{};
-    v.model.read(a, if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice());
+    v.model.read(a, v.tool_capabilities.catalog_provider, if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice());
     if (!creating) a.readInto(compaction_choice, .{ .session = request.session }, &reads.compaction_choice.row, &reads.compaction_choice.found);
     return .{ .round = .model };
 }
@@ -1265,25 +1271,13 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     const v = &reads.step.validating;
     const next = &reads.next;
     const current_configuration: ?*const CurrentConfiguration = if (reads.found.get()) next else null;
-    const provider = switch (configuration_admission.chooseProvider(.{
-        .compaction_trigger = configuration.compaction_trigger,
-        .output_reservation = configuration.output_reservation,
-        .provider = configuration.provider,
-        .tools = configuration.tools,
-    }, v.basis, request.served, &reads.lane_tools)) {
-        .rejected => |rejection| return .{ .rejected = rejection },
-        .chosen => |chosen| provider: {
-            reads.switching = chosen.switching;
-            break :provider chosen.provider;
-        },
-    };
     const model = if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice();
     reads.compaction_choice_before = if (reads.compaction_choice.found == .found) reads.compaction_choice.row.default_derived else null;
     const codec = next.codec;
     reads.defaults = configuration_defaults.resolve(v.model.facts(), .{
         .creating = creating,
         .parent = if (reads.inherits_parent) .{ .tools = reads.saved_tools.names.slice(), .apps = reads.parent_apps.slice(), .permission_mode = try permissionMode(reads.inherited.permission_mode) } else null,
-        .provider = provider,
+        .direct_provider = request.served.binding(v.provider.slice()).direct,
         .codec = codec,
         .model = model,
         .tool_capabilities = v.tool_capabilities,
@@ -1348,7 +1342,7 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
     if (request.session.len == 0) if (request.initial_skills) |captured| if (captured.* == .unavailable) return .{ .rejected = .skills_unavailable };
 
     if (!request.served.protocols(next.provider.slice()).servesSaved(next.codec)) return .{ .rejected = .connection_wire_differs };
-    if (!request.served.allowsModel(next.provider.slice(), next.model.slice())) return .{ .rejected = .model_not_allowed };
+    if (!request.served.binding(next.provider.slice()).allowsModel(next.model.slice())) return .{ .rejected = .model_not_allowed };
 
     reads.validated.content_actions = content_actions;
     return .{ .ready = &reads.validated };

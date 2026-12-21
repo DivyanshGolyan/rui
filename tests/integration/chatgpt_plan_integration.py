@@ -121,7 +121,9 @@ def model_list_request(host, store, **fields):
 
 
 def plan_entry(reply):
-    return next(entry for entry in reply["connections"] if entry["connection"] == "chatgpt")
+    plan = next(entry for entry in reply["connections"] if entry["connection"] == "chatgpt")
+    assert plan["catalog_provider"] == "openai", plan
+    return plan
 
 
 def settled_list(host, store, source, description):

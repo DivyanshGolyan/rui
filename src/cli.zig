@@ -4,7 +4,6 @@ const terminal = @import("terminal.zig");
 const provider_route = @import("provider_route.zig");
 const host_endpoint = @import("host_endpoint.zig");
 const utf8_validation = @import("utf8_validation.zig");
-const model_catalog = @import("model_catalog.zig");
 const TerminalEditor = @import("TerminalEditor.zig");
 const TerminalText = @import("TerminalText.zig");
 const stderr = @import("stderr.zig");
@@ -2823,13 +2822,13 @@ test "a Label argument sets, clears or refuses before capture" {
 }
 
 fn admitModel(model: []const u8) error{InvalidModel}!void {
-    if (model_capability.supportsModel(model_catalog.shipped, model)) return;
     var bytes: [4 * protocol.max_model_bytes + model_capability.model_help.len + 256]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
     if (model_capability.validModelSyntax(model)) {
-        out.writeAll("rui: this client's catalog does not list ") catch unreachable;
+        if (model_capability.bundledId(model)) return;
+        out.writeAll("rui: the bundled catalogs do not list ") catch unreachable;
         writeSafeTextTo(&out, model) catch unreachable;
-        out.writeAll("; client defaults use estimated limits.\n") catch unreachable;
+        out.writeAll("; the Host estimates missing limits for your connection.\n") catch unreachable;
         _ = @import("stderr.zig").write(out.buffered());
         return;
     }

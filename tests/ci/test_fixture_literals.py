@@ -37,8 +37,8 @@ def owned_numbers(root):
             numbers[value] = f"DEFAULTS.{name}"
     for provider, tokens in defaults.provider_compaction_triggers.items():
         numbers[tokens] = f"DEFAULTS.provider_compaction_triggers[{provider!r}]"
-    models = [(model, repr(model)) for model, row in product_defaults.CATALOG.items()
-              if row.openai_listed and product_defaults.context_window(model) >= SMALLEST_WINDOW]
+    models = [(model, repr(model)) for model in product_defaults.catalog_for("openai")
+              if product_defaults.context_window(model) >= SMALLEST_WINDOW]
     for model, spelled in [(defaults.recommended_model, "DEFAULTS.recommended_model"), (None, "an unlisted model")] + models:
         numbers.setdefault(product_defaults.context_window(model), f"context_window({spelled})")
         for provider in re.findall(r"\w+", providers[1]):
@@ -172,13 +172,23 @@ class FixtureLiteralsTest(unittest.TestCase):
             self.assertEqual(line_numbers(tool_list_findings(root, ["bash", "skill", "web_search"])),
                              [("src/store/pinned_tests.zig", 1), ("tests/integration/pinned.py", 5)])
 
+    def test_unbound_connection_has_no_shipped_facts(self):
+        defaults = product_defaults.DEFAULTS
+        self.assertEqual(product_defaults.catalog_for(None), {})
+        self.assertEqual(product_defaults.context_window(defaults.recommended_model, catalog_provider=None),
+                         defaults.unlisted_context_window)
+
     def test_fact_pickers_find_a_model_in_the_shipped_catalog(self):
-        defaults, catalog = product_defaults.DEFAULTS, product_defaults.CATALOG
-        text_only = catalog[product_defaults.text_only_model()]
+        defaults = product_defaults.DEFAULTS
+        catalog = product_defaults.catalog_for("openai")
+        azure = product_defaults.catalog_for("azure")
+        text_id = product_defaults.text_only_model(catalog_provider="azure")
+        text_only = azure[text_id]
         self.assertTrue(text_only.chat and text_only.image is False and not text_only.efforts)
-        self.assertGreaterEqual(product_defaults.context_window(product_defaults.text_only_model()), defaults.unlisted_context_window)
-        image = catalog[product_defaults.chat_model(image=True, effortless=True)]
-        self.assertTrue(image.chat and image.image is True and not image.efforts)
+        self.assertGreaterEqual(product_defaults.context_window(text_id, catalog_provider="azure"), defaults.unlisted_context_window)
+        for owner, rows in (("openai", catalog), ("azure", azure)):
+            image = rows[product_defaults.chat_model(catalog_provider=owner, image=True, effortless=True)]
+            self.assertTrue(image.chat and image.image is True and not image.efforts)
         split = product_defaults.trigger_differs_model("codex", "openai")
         self.assertIn(defaults.reasoning_effort, catalog[split].efforts)
         self.assertNotEqual(product_defaults.compaction_trigger("codex", split), product_defaults.compaction_trigger("openai", split))

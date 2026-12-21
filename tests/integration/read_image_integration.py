@@ -322,12 +322,12 @@ def prove_unsupported_retained(root):
     processes = []
     try:
         store = state / "store"
-        processes.append(fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses"))
+        processes.append(fixture.start_azure_image_host(store, endpoint))
         configured = fixture.command(
             "session", "configure", "--store", store, "--workspace", workspace,
             "--record", state / "configure.json", "--key", "configure",
-            "--connection", "codex", "--model", chat_model(image=True, effortless=True), "--tools", "read_image",
-            "--permission-mode", "bypass",
+            "--connection", "images", "--model", chat_model(catalog_provider="azure", image=True, effortless=True),
+            "--tools", "read_image", "--permission-mode", "bypass",
         )
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["context"]["session"]
@@ -346,11 +346,11 @@ def prove_unsupported_retained(root):
         query = "SELECT action_id,attempt_ordinal,resolution_code FROM action_operation WHERE session_ref=?"
         before = rows(store, query, (session,))
         assert len(before) == 1 and before[0][2] == "succeeded", before
-        processes.append(fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses"))
+        processes.append(fixture.start_azure_image_host(store, endpoint))
         image.unlink()
         switched = fixture.command(
             "session", "configure", "--store", store, "--session", session,
-            "--record", state / "switch.json", "--key", "switch", "--model", text_only_model(),
+            "--record", state / "switch.json", "--key", "switch", "--model", text_only_model(catalog_provider="azure"),
             "--compaction-trigger", "default",
         )
         assert switched["answer"]["status"] == "accepted", switched

@@ -151,6 +151,7 @@ pub const MailState = struct {
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
+    parked: ?*anyopaque = null,
 };
 
 pub const Store = struct {
@@ -161,6 +162,7 @@ pub const Store = struct {
         submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
+        finish_parked: *const fn (*Store) anyerror!void,
     },
 
     io: std.Io,
@@ -244,6 +246,10 @@ pub const Store = struct {
 
     pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
         return self.mail.poll(self, binder, null, faults);
+    }
+
+    pub fn finishParkedMail(self: *Store) !void {
+        return self.mail.finish_parked(self);
     }
 
     pub fn mailOwnership(self: *Store) mail_seat.Ownership {
@@ -395,14 +401,15 @@ pub const Store = struct {
         owned.tools = tools;
     }
 
-    pub fn saveModelFacts(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
+    pub fn saveModelFacts(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8, origin: ?[]const u8) !void {
         if (etag) |value| if (value.len > 512) return error.InvalidCatalogEtag;
-        return self.queue().write(saveModelFactsHeld, self.bind(), .{ entries, etag });
+        if (origin) |value| if (value.len != 64) return error.InvalidCatalogOrigin;
+        return self.queue().write(saveModelFactsHeld, self.bind(), .{ entries, etag, origin });
     }
 
-    fn saveModelFactsHeld(lane: *Lane, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
+    fn saveModelFactsHeld(lane: *Lane, entries: []const model_catalog.Entry, etag: ?[]const u8, origin: ?[]const u8) !void {
         defer lane.releaseBulkMemory(.saved);
-        return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
+        return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag, .origin = origin }, .{});
     }
 
     pub fn applySet(self: *Store, comptime T: type, set_lanes: []const *Lane, inputs: []const T.Input, ts: []T, runs: []transition.Run(T), faults: Faults, answers: []transition.Run(T).Answer) void {
@@ -416,16 +423,17 @@ pub const Store = struct {
         }
     }
 
-    pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
-        return self.queue().run(readModelCatalogHeld, self.bind(), .{arena});
+    pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator, need: model_catalog.Selection) ![]const model_catalog.Entry {
+        if (need.providers.len == 0 and need.keys.len == 0) return &.{};
+        return self.queue().run(readModelCatalogHeld, self.bind(), .{ arena, need });
     }
 
-    fn readModelCatalogHeld(lane: *Lane, arena: std.mem.Allocator) ![]const model_catalog.Entry {
+    fn readModelCatalogHeld(lane: *Lane, arena: std.mem.Allocator, need: model_catalog.Selection) ![]const model_catalog.Entry {
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{OutOfMemory}) = .open(&entry);
         defer access.deinit();
-        const facts = model_facts_domain.readSelected(&access, arena);
+        const facts = model_facts_domain.readSelected(&access, arena, need);
         return entry.finish(error{OutOfMemory}, facts);
     }
 
@@ -444,39 +452,19 @@ pub const Store = struct {
         return result;
     }
 
-    pub fn modelFact(self: *Store, id: []const u8) !?model_facts_domain.Fact {
-        return self.queue().run(modelFactHeld, self.bind(), .{id});
+    pub fn modelFact(self: *Store, key: model_catalog.Key) !?model_facts_domain.Fact {
+        return self.queue().run(modelFactHeld, self.bind(), .{key});
     }
 
-    fn modelFactHeld(lane: *Lane, id: []const u8) !?model_facts_domain.Fact {
+    fn modelFactHeld(lane: *Lane, key: model_catalog.Key) !?model_facts_domain.Fact {
         const entry = try enter(lane, .none);
         defer entry.release();
-        var access: Access(.read, error{}) = .open(&entry);
+        var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
         var result: ?model_facts_domain.Fact = null;
-        access.read(model_facts_domain.fact, .{ .id = id }, &result);
+        access.read(model_facts_domain.fact, key, &result);
         try entry.finish(Ordinary.none, access.run());
         return result;
-    }
-
-    pub fn readOpenAiModelIds(self: *Store, allocator: std.mem.Allocator) ![][]const u8 {
-        return self.queue().runSettled(readOpenAiModelIdsHeld, self.bind(), .{allocator});
-    }
-
-    fn readOpenAiModelIdsHeld(lane: *Lane, allocator: std.mem.Allocator) ![][]const u8 {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: Access(.read, error{}) = .open(&entry);
-        defer access.deinit();
-        var ids: ModelIds = .{ .allocator = allocator };
-        errdefer {
-            for (ids.items.items) |id| allocator.free(id);
-            ids.items.deinit(allocator);
-        }
-        access.readEach(model_facts_domain.openai_ids, .{}, std.math.maxInt(u64), &ids);
-        try entry.finish(Ordinary.none, access.run());
-        if (ids.failed) return error.OutOfMemory;
-        return ids.items.toOwnedSlice(allocator);
     }
 
     pub fn kind(self: *const Store) Kind {
@@ -1127,6 +1115,11 @@ pub const Store = struct {
     pub fn syncerForTesting(self: *Store) *Syncer {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
         return &self.bind().syncer;
+    }
+
+    pub fn holdSyncForTesting(self: *Store, stall: *Syncer.Stall) void {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        for (self.lanes()) |*lane| lane.syncer.holdForTesting(stall);
     }
 
     fn ticketLane(self: *Store, ticket: Ticket) *Lane {
@@ -3003,7 +2996,7 @@ pub const Store = struct {
 
     fn openImportedOperationHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
         defer lane.releaseScratch();
-        return transition.apply(lane, import_open.OpenImported, .{ .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+        return transition.apply(lane, import_open.OpenImported, .{ .served = lane.host.servedSet(), .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
@@ -3012,7 +3005,7 @@ pub const Store = struct {
 
     fn openImportedHeadHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
         defer lane.releaseScratch();
-        return transition.apply(lane, import_open.OpenImported, .{ .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
+        return transition.apply(lane, import_open.OpenImported, .{ .served = lane.host.servedSet(), .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
     }
 
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
@@ -5930,22 +5923,3 @@ pub fn readUnixMilliseconds(io: std.Io) !i64 {
     if (value <= 0) return error.ClockReadFailed;
     return value;
 }
-
-const ModelIds = struct {
-    allocator: std.mem.Allocator,
-    items: std.ArrayList([]const u8) = .empty,
-    failed: bool = false,
-
-    pub fn visit(self: *ModelIds, row: *const model_facts_domain.openai_ids.Row) bool {
-        const id = self.allocator.dupe(u8, row.model_id.slice()) catch {
-            self.failed = true;
-            return false;
-        };
-        self.items.append(self.allocator, id) catch {
-            self.allocator.free(id);
-            self.failed = true;
-            return false;
-        };
-        return true;
-    }
-};

@@ -77,7 +77,7 @@ pub fn placeholder(comptime Args: type, comptime slot: rsql.Slot) Placeholder {
     return switch (slot) {
         .argument, .exact => |index| valuePlaceholder(slot == .exact, ArgType(Args, index)),
         .now => .plain,
-        .served, .admits => .bytes,
+        .served, .admits, .catalog_providers => .bytes,
     };
 }
 
@@ -129,12 +129,41 @@ fn admitsName(index: usize, bound: Bound) []const u8 {
     return if (connection_pause.Gate.of(bound.served, bound.pauses).admits(name)) name else "";
 }
 
+const CatalogBindings = struct {
+    served: *const provider_route.Served,
+
+    pub fn format(self: CatalogBindings, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        var comma = false;
+        try w.writeAll("'[");
+        for (&provider_route.built_in_names) |*name| try self.add(w, &comma, name.slice());
+        for (self.served.items()) |*entry| {
+            if (provider_route.builtInOf(entry.name) == null) try self.add(w, &comma, entry.name.slice());
+        }
+        for (self.served.configured) |*entry| {
+            const name = &entry.value.name;
+            if (provider_route.builtInOf(name.*) == null and self.served.of(name.slice()) == null) try self.add(w, &comma, name.slice());
+        }
+        try w.writeAll("]'");
+    }
+
+    fn add(self: CatalogBindings, w: *std.Io.Writer, comma: *bool, name: []const u8) std.Io.Writer.Error!void {
+        const provider = self.served.binding(name).provider orelse return;
+        var row: rsql.CatalogBinding.Buffer = .{};
+        row.add(.{ .route_name = .{ .bytes = name }, .catalog_key = .{ .bytes = provider } });
+        const json = row.args().rows;
+        if (comma.*) try w.writeByte(',');
+        try w.writeAll(json[1 .. json.len - 1]);
+        comma.* = true;
+    }
+};
+
 fn slotLength(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, bound: Bound) Error!usize {
     return switch (slot) {
         .argument, .exact => |index| valueLength(slot == .exact, ArgType(Args, index), argument(Args, index, args)),
         .now => std.fmt.count("{d}", .{bound.now}),
         .served => |index| bytesLength(servedName(index, bound).len),
         .admits => |index| bytesLength(admitsName(index, bound).len),
+        .catalog_providers => std.fmt.count("{f}", .{CatalogBindings{ .served = bound.served }}),
     };
 }
 
@@ -144,6 +173,7 @@ fn writeSlot(comptime Args: type, comptime slot: rsql.Slot, args: *const Args, b
         .now => try w.print("{d}", .{bound.now}),
         .served => |index| try writeBytes(servedName(index, bound), w),
         .admits => |index| try writeBytes(admitsName(index, bound), w),
+        .catalog_providers => try (CatalogBindings{ .served = bound.served }).format(w),
     }
 }
 

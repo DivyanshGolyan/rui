@@ -12,21 +12,27 @@ SNAPSHOT = Path("src/model_catalog_snapshot.zig")
 URL = "https://models.dev/api.json"
 PROVENANCE = re.compile(r"(?m)^// (Generated projection of .*|Source SHA-256: .*)$")
 LISTED = 30
-ENTRY = re.compile(r'(?m)^        \.\{ \.id = "([^"]+)"')
+IDENTIFIER = r'"((?:[^"\\]|\\.)+)"'
+ENTRY = re.compile(r'^        \.\{ \.model = \.\{ \.provider = ' + IDENTIFIER + r', \.id = ' + IDENTIFIER)
 
 
 def facts(text):
     return PROVENANCE.sub("", text)
 
 
-def ids(text):
-    return set(ENTRY.findall(text))
+def entries(text):
+    rows = {}
+    for line in text.splitlines():
+        if match := ENTRY.match(line):
+            key = tuple(re.sub(r"\\(.)", r"\1", part) for part in match.groups())
+            rows[key] = line
+    return rows
 
 
 def summary(old, new):
-    before, after = ids(old), ids(new)
-    added, removed = sorted(after - before), sorted(before - after)
-    changed = sum(1 for line in set(new.splitlines()) - set(old.splitlines()) if ENTRY.match(line)) - len(added)
+    before, after = entries(old), entries(new)
+    added, removed = sorted(after.keys() - before.keys()), sorted(before.keys() - after.keys())
+    changed = sum(before[key] != after[key] for key in before.keys() & after.keys())
     return added, removed, changed
 
 
@@ -53,8 +59,8 @@ def main(argv=None):
     added, removed, changed = summary(old, new)
     print(f"model catalog: {len(added)} added, {len(removed)} removed, {changed} changed")
     for sign, models in (("+", added), ("-", removed)):
-        for model in models[:LISTED]:
-            print(f"  {sign} {model}")
+        for provider, model in models[:LISTED]:
+            print(f"  {sign} {provider} {model}")
         if len(models) > LISTED:
             print(f"  {sign} ... {len(models) - LISTED} more")
     return 3

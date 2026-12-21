@@ -54,7 +54,8 @@ test "a failed revision write rolls back the compaction choice" {
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-        var create = try completeConfiguration("choice-rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "claude-opus-5-5");
+        try storage.saveModelFacts(&.{.{ .provider = "openai", .id = "wide-model", .context_window = 1000000, .efforts = .{} }}, null, null);
+        var create = try completeConfiguration("choice-rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "wide-model");
         create.configuration.compaction_trigger.state = .omitted;
         session = (try storage.configure(&create, .{})).accepted.session;
         revision = (try storage.inspectSessionForTesting(session.slice())).revision;

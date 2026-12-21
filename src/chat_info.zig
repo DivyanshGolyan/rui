@@ -311,7 +311,8 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
             const model = if (draft) |choice| choice.model else self.read.session.model.slice();
             const provider = if (draft) |choice| choice.connection else self.read.session.provider;
             const saved = if (draft == null) model_effort.Selection.of(model, self.read.session.effort) else null;
-            self.effort_choices = .of(self.shownEffort(), model, provider, saved);
+            const models = self.backend.models(self.backend.context);
+            self.effort_choices = .of(self.shownEffort(), model, models.efforts(provider, model), saved);
             self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
         },
         1 => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.read.session.permission)),
@@ -719,6 +720,15 @@ const Fixture = struct {
         self.session.compaction_trigger = 244_800;
         self.session.context_estimate = 18;
     }
+    fn highOnly(self: *Fixture) !void {
+        const id = "fixture-high";
+        self.session.provider = provider_route.nameOf(.codex);
+        try self.session.model.set(id);
+        self.menu = comptime &.{ .entries = &.{.{ .id = id, .offers = &.{.{
+            .provider = provider_route.nameOf(.codex),
+            .efforts = .init(.{ .high = true }),
+        }} }} };
+    }
     fn backend(self: *Fixture) Backend {
         return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .models = models, .ask_models = askModels };
     }
@@ -875,7 +885,7 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
         for (page.panel.cursor.choice.?.list.labels) |label| if (std.mem.eql(u8, label, @tagName(effort))) {
             offered = true;
         };
-        try std.testing.expectEqual(capability.admitsReasoningEffort(catalog.shipped, null, page.read.session.model.slice(), effort), offered);
+        try std.testing.expectEqual(capability.admitsReasoningEffort(capability.default_facts, null, page.read.session.model.slice(), effort), offered);
     }
     page.panel.cursor.point(0);
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1737,7 +1747,7 @@ test "Chat info natural body matches the mock grows by actual Model rows and shr
     const picker = @import("model_picker.zig");
     const entries = comptime blk: {
         var result: [10]picker.Entry = undefined;
-        for (&result, 0..) |*entry, index| entry.* = .{ .id = std.fmt.comptimePrint("model-{d}", .{index}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
+        for (&result, 0..) |*entry, index| entry.* = .{ .id = std.fmt.comptimePrint("model-{d}", .{index}), .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} };
         break :blk result;
     };
     const menu: picker.Menu = .{ .entries = &entries };
@@ -1905,7 +1915,7 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     const picker = @import("model_picker.zig");
     const entries = comptime blk: {
         var result: [10]picker.Entry = undefined;
-        for (&result, 0..) |*entry, index| entry.* = .{ .id = if (index == 0) "gpt-6.1-sol" else std.fmt.comptimePrint("model-{d}", .{index}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
+        for (&result, 0..) |*entry, index| entry.* = .{ .id = if (index == 0) "gpt-6.1-sol" else std.fmt.comptimePrint("model-{d}", .{index}), .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} };
         break :blk result;
     };
     const menu: picker.Menu = .{ .entries = &entries };
@@ -1949,7 +1959,7 @@ test "Chat info standalone effort checks the actual Session effort without chang
     for ([_]bool{ false, true }) |explicit| for ([_]?catalog.ReasoningEffort{ .high, .low, null }) |effort| {
         var fixture: Fixture = .{};
         fixture.init();
-        try fixture.session.model.set("azure/gpt-5-pro");
+        try fixture.highOnly();
         fixture.session.effort = effort;
         fixture.session.effort_override = explicit;
         var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
@@ -2049,7 +2059,7 @@ test "SUI-136 field notices clear only for the observed Configure key" {
 test "Chat info standalone failure retry preserves field-only presentation and the actual effort check" {
     var fixture: Fixture = .{};
     fixture.init();
-    try fixture.session.model.set("azure/gpt-5-pro");
+    try fixture.highOnly();
     fixture.session.effort = .high;
     fixture.session.effort_override = false;
     var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };

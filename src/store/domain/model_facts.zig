@@ -9,166 +9,220 @@ pub const Source = struct {
     etag: ?Bounded(512),
     generation: u64,
     fetched_at: i64,
+    scope: ?Bounded(catalog.max_provider_bytes) = null,
+    origin: ?Bounded(64) = null,
 };
 
 pub const Fact = struct {
     context_window: ?u32,
     efforts: u8,
-    openai_listed: bool,
     generation: u64,
     output_limit: ?u32,
 };
 
 pub const source = rsql.Read(.{
-    .sql = "SELECT catalog_etag AS etag,catalog_generation AS generation,catalog_fetched_at AS fetched_at FROM store WHERE slot=1 AND catalog_generation IS NOT NULL",
+    .sql = "SELECT catalog_etag AS etag,catalog_generation AS generation,catalog_fetched_at AS fetched_at,catalog_scope AS scope,catalog_origin AS origin FROM store WHERE slot=1 AND catalog_generation IS NOT NULL",
     .Args = struct {},
     .Row = Source,
     .cardinality = .optional,
 });
 
+pub fn coversSql(comptime alias: []const u8, comptime provider: []const u8) []const u8 {
+    return "(" ++ alias ++ ".catalog_generation IS NOT NULL AND (" ++ alias ++ ".catalog_scope IS NULL OR @same(" ++ alias ++ ".catalog_scope," ++ provider ++ ")))";
+}
+
+const exact_join = " ON fact.provider=?1 AND fact.model_id=?2 AND fact.generation=source.catalog_generation";
 pub const fact = rsql.Read(.{
-    .sql = "SELECT fact.context_window,fact.efforts,fact.openai_listed,fact.generation,fact.output_limit FROM model_fact fact JOIN store source ON source.catalog_generation=fact.generation WHERE source.slot=1 AND fact.model_id=?1",
-    .Args = struct { id: []const u8 },
+    .sql = "SELECT fact.context_window,fact.efforts,fact.generation,fact.output_limit FROM store source JOIN provider_model_fact fact" ++ exact_join ++
+        " WHERE source.slot=1 AND " ++ coversSql("source", "?1"),
+    .Args = catalog.Key,
     .Row = Fact,
     .cardinality = .optional,
 });
 
-pub const openai_ids = rsql.Read(.{
-    .sql = "SELECT fact.model_id FROM model_fact fact JOIN store source ON source.catalog_generation=fact.generation WHERE source.slot=1 AND fact.openai_listed=1 ORDER BY fact.model_id",
-    .Args = struct {},
-    .Row = struct { model_id: Bounded(256) },
-    .cardinality = .each,
-});
-
-fn selectionSql(comptime columns: []const u8, comptime model: ?[]const u8) []const u8 {
-    return "SELECT " ++ columns ++ " FROM store source LEFT JOIN model_fact fact " ++
-        "ON fact.generation=source.catalog_generation" ++
-        (if (model) |id| " AND fact.model_id=" ++ id else "") ++ " WHERE source.slot=1 AND source.catalog_generation IS NOT NULL";
-}
-const selection_columns = "fact.model_id,fact.context_window,fact.efforts,fact.openai_listed,fact.output_limit";
-
-pub fn contextWindowSql(comptime model: []const u8, comptime shipped: []const u8, comptime unlisted: []const u8) []const u8 {
-    return "coalesce((" ++ selectionSql("coalesce(fact.context_window," ++ unlisted ++ ")", model) ++ ")," ++ shipped ++ ")";
-}
-pub fn outputLimitSql(comptime model: []const u8, comptime shipped: []const u8, comptime unlisted: []const u8) []const u8 {
-    return "coalesce((" ++ selectionSql("coalesce(fact.output_limit," ++ unlisted ++ ")", model) ++ ")," ++ shipped ++ ")";
-}
 const SelectionRow = struct {
-    model_id: ?Bounded(256),
+    provider: Bounded(catalog.max_provider_bytes),
+    model_id: ?Bounded(catalog.max_model_bytes),
+    saved: bool,
     context_window: ?u32,
-    efforts: ?u8,
-    openai_listed: ?bool,
     output_limit: ?u32,
+    efforts: ?u8,
+};
 
-    fn entry(self: *const SelectionRow, id: []const u8) catalog.Entry {
-        return .{
-            .id = id,
-            .context_window = self.context_window,
-            .output_limit = self.output_limit,
-            .efforts = .{ .bits = .{ .mask = @intCast(self.efforts.?) } },
-            .openai_listed = self.openai_listed.?,
+fn resolveFacts(row: anytype, provider: []const u8, id: ?[]const u8, single: *[1]catalog.Entry) []const catalog.Entry {
+    if (!row.saved) {
+        const shipped = catalog.forProvider(catalog.shipped, provider);
+        single[0] = (catalog.find(shipped, id orelse return shipped) orelse return &.{}).*;
+    } else {
+        const efforts = row.efforts orelse return &.{};
+        single[0] = .{
+            .provider = provider,
+            .id = id.?,
+            .context_window = row.context_window,
+            .output_limit = row.output_limit,
+            .efforts = .{ .bits = .{ .mask = @intCast(efforts) } },
         };
     }
-};
-const selected = rsql.Read(.{
-    .sql = selectionSql(selection_columns, null) ++ " ORDER BY fact.model_id",
-    .Args = struct {},
-    .Row = SelectionRow,
-    .cardinality = .each,
-});
+    return single;
+}
+
 const selected_model = rsql.Read(.{
     .loop_debt = true,
-    .sql = selectionSql(selection_columns, "?1"),
-    .Args = struct { id: []const u8 },
-    .Row = SelectionRow,
+    .sql = "SELECT " ++ coversSql("source", "?1") ++ " AS saved,fact.context_window,fact.output_limit,fact.efforts " ++
+        "FROM store source LEFT JOIN provider_model_fact fact" ++ exact_join ++ " WHERE source.slot=1",
+    .Args = catalog.Key,
+    .Row = struct { saved: bool, context_window: ?u32, output_limit: ?u32, efforts: ?u8 },
     .cardinality = .optional,
 });
 
 pub const Model = struct {
-    row: ?SelectionRow = null,
+    row: selected_model.Result = null,
+    key: catalog.Key = undefined,
     entry: [1]catalog.Entry = undefined,
 
-    pub fn read(self: *Model, a: anytype, id: []const u8) void {
-        a.read(selected_model, .{ .id = id }, &self.row);
+    pub fn read(self: *Model, a: anytype, provider: ?[]const u8, id: []const u8) void {
+        self.row = null;
+        self.key = .{ .provider = provider orelse return, .id = id };
+        a.read(selected_model, self.key, &self.row);
     }
 
     pub fn facts(self: *Model) []const catalog.Entry {
-        const row = if (self.row) |*row| row else return catalog.shipped;
-        const id = if (row.model_id) |*id| id.slice() else return &.{};
-        self.entry[0] = row.entry(id);
-        return &self.entry;
+        const row = if (self.row) |*row| row else return &.{};
+        return resolveFacts(row, self.key.provider, self.key.id, &self.entry);
     }
 };
 
+const page_size = @import("../../model_list.zig").max_live_models;
+const Requests = rsql.RowListOf(struct {
+    provider: rsql.RowText(catalog.max_provider_bytes),
+    model_id: ?rsql.RowText(catalog.max_model_bytes),
+}, page_size);
+
+const selected = rsql.Read(.{
+    .sql = "SELECT k.provider,coalesce(k.model_id,whole.model_id) AS model_id,source.catalog_generation IS NOT NULL AS saved," ++
+        "coalesce(exact.context_window,whole.context_window) AS context_window,coalesce(exact.output_limit,whole.output_limit) AS output_limit,coalesce(exact.efforts,whole.efforts) AS efforts " ++
+        "FROM @rows(?1) k LEFT JOIN store source ON source.slot=1 AND " ++ coversSql("source", "k.provider") ++
+        " LEFT JOIN provider_model_fact exact ON exact.provider=k.provider AND exact.model_id=k.model_id AND exact.generation=source.catalog_generation" ++
+        " LEFT JOIN provider_model_fact whole ON whole.provider=CASE WHEN k.model_id IS NULL THEN k.provider ELSE NULL END AND whole.generation=source.catalog_generation",
+    .Args = Requests,
+    .Row = SelectionRow,
+    .cardinality = .each,
+});
+
 const Selection = struct {
-    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
     entries: std.ArrayList(catalog.Entry) = .empty,
-    saved: bool = false,
     failed: bool = false,
 
     pub fn visit(self: *Selection, row: *const SelectionRow) bool {
-        self.saved = true;
-        const id = if (row.model_id) |*id| id.slice() else return true;
-        const owned = self.allocator.dupe(u8, id) catch {
-            self.failed = true;
-            return false;
-        };
-        self.entries.append(self.allocator, row.entry(owned)) catch {
-            self.allocator.free(owned);
+        self.append(row) catch {
             self.failed = true;
             return false;
         };
         return true;
     }
 
-    fn deinit(self: *Selection) void {
-        for (self.entries.items) |entry| self.allocator.free(entry.id);
-        self.entries.deinit(self.allocator);
+    fn append(self: *Selection, row: *const SelectionRow) !void {
+        var single: [1]catalog.Entry = undefined;
+        const facts = resolveFacts(row, row.provider.slice(), if (row.model_id) |*id| id.slice() else null, &single);
+        if (!row.saved) return self.entries.appendSlice(self.arena, facts);
+        if (facts.len == 0) return;
+        var entry = facts[0];
+        const last = self.entries.getLastOrNull();
+        entry.provider = if (last != null and std.mem.eql(u8, last.?.provider, entry.provider))
+            last.?.provider
+        else
+            try self.arena.dupe(u8, entry.provider);
+        entry.id = try self.arena.dupe(u8, entry.id);
+        try self.entries.append(self.arena, entry);
+    }
+
+    fn lessThan(_: void, left: catalog.Entry, right: catalog.Entry) bool {
+        return catalog.Key.lessThan({}, left.key(), right.key());
     }
 };
 
-pub fn readSelected(a: anytype, arena: std.mem.Allocator) ![]const catalog.Entry {
-    var selection: Selection = .{ .allocator = arena };
-    errdefer selection.deinit();
-    a.readEach(selected, .{}, std.math.maxInt(u64), &selection);
-    try a.run();
-    if (selection.failed) return error.OutOfMemory;
-    if (!selection.saved) return catalog.shipped;
-    return selection.entries.toOwnedSlice(arena);
+fn requestPage(bytes: []u8, need: catalog.Selection, start: usize, count: usize) Requests {
+    var requests: Requests.Slice = .init(bytes);
+    for (start..start + count) |index| {
+        if (index < need.providers.len) {
+            requests.add(.{ .provider = .{ .bytes = need.providers[index] }, .model_id = null });
+        } else {
+            const key = need.keys[index - need.providers.len];
+            requests.add(.{ .provider = .{ .bytes = key.provider }, .model_id = .{ .bytes = key.id } });
+        }
+    }
+    return requests.args();
+}
+
+pub fn readSelected(a: anytype, arena: std.mem.Allocator, need: catalog.Selection) ![]const catalog.Entry {
+    var single: [Requests.bufferBytes(1)]u8 = undefined;
+    const count = need.providers.len + need.keys.len;
+    const bytes = if (count == 1) &single else try std.heap.page_allocator.alloc(u8, Requests.bufferBytes(@min(count, page_size)));
+    defer if (count != 1) std.heap.page_allocator.free(bytes);
+    var selection: Selection = .{ .arena = arena };
+    var offset: usize = 0;
+    var limit: usize = page_size;
+    while (offset < count) {
+        const n = @min(count - offset, limit);
+        const page = requestPage(bytes, need, offset, n);
+        if (!try a.readFits(selected, page)) {
+            if (n == 1) return error.StatementFailed;
+            limit = n / 2;
+            continue;
+        }
+        a.readEach(selected, page, std.math.maxInt(u64), &selection);
+        try a.run();
+        if (selection.failed) return error.OutOfMemory;
+        offset += n;
+    }
+    const entries = selection.entries.items;
+    std.mem.sortUnstable(catalog.Entry, entries, {}, Selection.lessThan);
+    return entries;
 }
 
 const existing = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT model_id FROM model_fact",
+    .sql = "SELECT provider,model_id FROM provider_model_fact",
     .Args = struct {},
-    .Row = struct { model_id: Bounded(256) },
+    .Row = struct { provider: Bounded(catalog.max_provider_bytes), model_id: Bounded(catalog.max_model_bytes) },
     .cardinality = .each,
 });
-const FactArgs = struct { id: []const u8, context_window: ?u32, efforts: u8, openai_listed: bool, generation: u64, output_limit: ?u32 };
+const FactArgs = struct { provider: []const u8, id: []const u8, generation: u64, context_window: ?u32, output_limit: ?u32, efforts: u8 };
 const insert_fact = rsql.Write(.{
-    .sql = "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation,output_limit) VALUES(?1,?2,?3,?4,?5,?6)",
+    .sql = "INSERT INTO provider_model_fact(provider,model_id,generation,context_window,output_limit,efforts) VALUES(?1,?2,?3,?4,?5,?6)",
     .Args = FactArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 const update_fact = rsql.Write(.{
-    .sql = "UPDATE model_fact SET context_window=?2,efforts=?3,openai_listed=?4,generation=?5,output_limit=?6 WHERE model_id=?1",
+    .sql = "UPDATE provider_model_fact SET generation=?3,context_window=?4,output_limit=?5,efforts=?6 WHERE provider=?1 AND model_id=?2",
     .Args = FactArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
-const SourceArgs = struct { etag: ?[]const u8, generation: u64 };
+const SourceArgs = struct { etag: ?[]const u8, generation: u64, origin: ?[]const u8 };
 const update_source = rsql.Write(.{
-    .sql = "UPDATE store SET catalog_etag=?1,catalog_generation=?2,catalog_fetched_at=@now WHERE slot=1",
+    .sql = "UPDATE store SET catalog_etag=?1,catalog_generation=?2,catalog_origin=?3,catalog_scope=NULL,catalog_fetched_at=@now WHERE slot=1",
     .Args = SourceArgs,
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
 pub const save_statements = .{ source, existing, insert_fact, update_fact, update_source };
 
+const KeyContext = struct {
+    pub fn hash(_: KeyContext, key: catalog.Key) u64 {
+        return std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, key.provider), key.id);
+    }
+
+    pub fn eql(_: KeyContext, a: catalog.Key, b: catalog.Key) bool {
+        return std.mem.eql(u8, a.provider, b.provider) and std.mem.eql(u8, a.id, b.id);
+    }
+};
+
 const Existing = struct {
-    ids: std.StringHashMap(bool),
+    keys: std.HashMapUnmanaged(catalog.Key, bool, KeyContext, std.hash_map.default_max_load_percentage) = .{},
 
     pub fn visit(self: *Existing, row: *const existing.Row) bool {
-        if (self.ids.getPtr(row.model_id.slice())) |found| found.* = true;
+        if (self.keys.getPtr(.{ .provider = row.provider.slice(), .id = row.model_id.slice() })) |found| found.* = true;
         return true;
     }
 };
@@ -181,19 +235,19 @@ pub const Save = struct {
         return .host;
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { entries: []const catalog.Entry, etag: ?[]const u8 };
+    pub const Input = struct { entries: []const catalog.Entry, etag: ?[]const u8, origin: ?[]const u8 = null };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.none;
     pub const Guards = error{};
     pub const Declined = error{};
 
     input: Input,
-    known: Existing = .{ .ids = .init(std.heap.page_allocator) },
+    known: Existing = .{},
     previous: ?Source = null,
 
     pub fn step(t: *Save, r: *transition.Round(Save), ran: ?rounds.At) !transition.Next(Save) {
         if (ran == null) {
-            for (t.input.entries) |entry| try t.known.ids.put(entry.id, false);
+            for (t.input.entries) |entry| try t.known.keys.put(std.heap.page_allocator, entry.key(), false);
             r.read(source, .{}, &t.previous);
             r.readEach(existing, .{}, std.math.maxInt(u64), &t.known);
             return .{ .round = .facts };
@@ -203,20 +257,20 @@ pub const Save = struct {
         const page = if (r.batchesContent()) t.input.entries[0..@min(t.input.entries.len, capacity)] else t.input.entries;
         for (page) |entry| {
             const args: FactArgs = .{
+                .provider = entry.provider,
                 .id = entry.id,
-                .context_window = entry.context_window,
-                .efforts = @intCast(entry.efforts.bits.mask),
-                .openai_listed = entry.openai_listed,
                 .generation = generation,
+                .context_window = entry.context_window,
                 .output_limit = entry.output_limit,
+                .efforts = @intCast(entry.efforts.bits.mask),
             };
-            const old = t.known.ids.getPtr(entry.id).?;
+            const old = t.known.keys.getPtr(entry.key()).?;
             if (old.*) r.write(update_fact, args) else r.write(insert_fact, args);
             old.* = true;
         }
         t.input.entries = t.input.entries[page.len..];
         if (r.batchesContent() and page.len + 2 > capacity) return .{ .round = .entries };
-        const args: SourceArgs = .{ .etag = t.input.etag, .generation = generation };
+        const args: SourceArgs = .{ .etag = t.input.etag, .generation = generation, .origin = t.input.origin };
         r.write(update_source, args);
         return .commit;
     }
@@ -224,6 +278,6 @@ pub const Save = struct {
     pub fn committed(_: *const Save) Result {}
 
     pub fn deinit(t: *Save) void {
-        t.known.ids.deinit();
+        t.known.keys.deinit(std.heap.page_allocator);
     }
 };

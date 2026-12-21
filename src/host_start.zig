@@ -402,6 +402,7 @@ pub const SavedConnectionDetail = struct {
     label: []const u8,
     base_url: []const u8,
     request_path: ?protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
+    catalog_provider: served_connection.CatalogProvider = .{},
     dialect: ?protocol.Codec,
     revision: SavedRevision,
     credential: SavedCredentialKind,
@@ -431,6 +432,7 @@ pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: ser
             .label = label,
             .request_path = if (format) |endpoint| try .from(endpoint.requestPath()) else null,
             .dialect = if (format) |endpoint| endpoint.dialect else null,
+            .catalog_provider = try .from(entry.value.models.catalog_provider orelse ""),
             .base_url = try allocator.dupe(u8, entry.value.base_url),
             .revision = revision,
             .credential = .fromAccess(entry.value.access()),
@@ -461,13 +463,20 @@ pub const ConnectionPatch = struct {
     base_url: ?[]const u8 = null,
     credential: ?CredentialEdit = null,
     dialect: ?protocol.Codec = null,
+    catalog_provider: union(enum) { keep, clear, set: []const u8 } = .keep,
 };
 
 const anthropic_preset = @embedFile("connection_presets/anthropic.json");
 
 pub const ConnectionChange = union(enum) {
     anthropic: []const u8,
-    add: struct { label: []const u8, base_url: []const u8, credential: CredentialEdit, dialect: protocol.Codec },
+    add: struct {
+        label: []const u8,
+        base_url: []const u8,
+        credential: CredentialEdit,
+        dialect: protocol.Codec,
+        catalog_provider: ?[]const u8 = null,
+    },
     edit: struct { expected: SavedRevision, patch: ConnectionPatch },
     remove: SavedRevision,
 };
@@ -715,6 +724,13 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
             const slot = &list.array.items[i];
             slot.object = try slot.object.clone(gpa);
             if (patch.dialect) |dialect| try putDialect(gpa, slot, dialect, failure);
+            if (patch.catalog_provider != .keep) {
+                const models = slot.object.getPtr("models").?;
+                models.object = try models.object.clone(gpa);
+                if (patch.catalog_provider == .clear) {
+                    remove(models, "catalog_provider");
+                } else try put(gpa, models, "catalog_provider", .{ .string = patch.catalog_provider.set });
+            }
             break :edit slot;
         } else add: {
             try list.array.append(try jsonValue(gpa, .{
@@ -723,10 +739,13 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
                 .headers = &[_]std.json.Value{},
                 .refusals = &[_]std.json.Value{},
                 .assign = &[_]std.json.Value{},
-                .models = .{ .list = switch (served_connection.codecFamily(patch.dialect.?)) {
-                    .responses, .chat_completions => "openai",
-                    .messages => "anthropic",
-                } },
+                .models = .{
+                    .list = switch (served_connection.codecFamily(patch.dialect.?)) {
+                        .responses, .chat_completions => "openai",
+                        .messages => "anthropic",
+                    },
+                    .catalog_provider = change.add.catalog_provider,
+                },
             }, failure));
             break :add &list.array.items[list.array.items.len - 1];
         };
@@ -1152,8 +1171,17 @@ test "a saved sign-in endpoint resolves back to exactly the admitted URL" {
 
 fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, endpoint: []const u8, key_file: []const u8, failure: *start_report.Failure) !void {
     var list: std.json.Value = .{ .array = if (lookup(document.*, "connections")) |existing| try existing.array.clone() else .init(gpa) };
-    if (connectionIndex(list.array.items, "openai")) |index| _ = list.array.orderedRemove(index);
-    try list.array.append(try parse(gpa, try openAiConnectionText(gpa, endpoint, key_file), failure));
+    var next = try parse(gpa, try openAiConnectionText(gpa, endpoint, key_file), failure);
+    if (connectionIndex(list.array.items, "openai")) |index| {
+        const prior = list.array.orderedRemove(index);
+        var models = prior.object.get("models").?;
+        if (std.mem.eql(u8, models.object.get("list").?.string, "chatgpt_plan")) {
+            models.object = try models.object.clone(gpa);
+            try put(gpa, &models, "list", .{ .string = "openai" });
+        }
+        try put(gpa, &next, "models", models);
+    }
+    try list.array.append(next);
     try replaceConnectionList(gpa, document, list);
 }
 
@@ -2359,7 +2387,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     var failure: start_report.Failure = undefined;
     const alpha = served_connection.Name.parse("alpha").?;
     const beta = served_connection.Name.parse("beta").?;
-    const add: ConnectionChange = .{ .add = .{ .label = "Beta", .base_url = "http://localhost:42069/v1", .credential = .keyless, .dialect = .@"open-responses/1" } };
+    const add: ConnectionChange = .{ .add = .{ .label = "Beta", .base_url = "http://localhost:42069/v1", .credential = .keyless, .dialect = .@"open-responses/1", .catalog_provider = "wafer.ai" } };
     const raw_alpha =
         \\[{
         \\ "name":"alpha", "label":"Alpha", "base_url":"https://example.test/v1",
@@ -2367,7 +2395,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
         \\ "formats":[{"family":"responses","dialect":"openai-responses/3","path":"/custom","web_search":true}],
         \\ "headers":[{"name":"x-team","from":{"kind":"literal","value":"ops"}}],
         \\ "refusals":[{"status":403,"body_contains":"denied","means":"refused_for_access"}],
-        \\ "assign":[], "models":{"list":"openai","allow":["sample"]}
+        \\ "assign":[], "models":{"list":"openai","allow":["sample","family-*"],"catalog_provider":"other"}
         \\}]
     ;
     try savedEdit(init, dir, "connections", raw_alpha, &failure);
@@ -2376,6 +2404,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     var alpha_detail = (try inspectSavedConnection(init, dir, alpha, gpa, &failure)).?;
     defer alpha_detail.deinit(gpa);
     try std.testing.expectEqual(alpha_revision, alpha_detail.revision);
+    try std.testing.expectEqualStrings("other", alpha_detail.catalog_provider.slice());
     try std.testing.expectEqualStrings("/custom", alpha_detail.request_path.?.slice());
     const added = try editSavedConnection(init, dir, beta, add, &failure);
     try std.testing.expectEqual(.committed, std.meta.activeTag(added));
@@ -2403,6 +2432,23 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     var expected = (try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
     try put(arena.allocator(), &expected, "label", .{ .string = "Alpha renamed" });
     try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[0]);
+    try std.testing.expectEqualStrings("wafer.ai", settings.connections.entries[1].value.models.catalog_provider.?);
+
+    const mapped = try editSavedConnection(init, dir, alpha, .{ .edit = .{
+        .expected = edited.committed.expected.entry,
+        .patch = .{ .catalog_provider = .{ .set = "wafer.ai" } },
+    } }, &failure);
+    var remapped = (try inspectSavedConnection(init, dir, alpha, gpa, &failure)).?;
+    defer remapped.deinit(gpa);
+    try std.testing.expectEqual(mapped.committed.expected.entry, remapped.revision);
+    try std.testing.expectEqualStrings("wafer.ai", remapped.catalog_provider.slice());
+    _ = try editSavedConnection(init, dir, alpha, .{ .edit = .{
+        .expected = remapped.revision,
+        .patch = .{ .catalog_provider = .clear },
+    } }, &failure);
+    remove(&expected, "models.catalog_provider");
+    const cleared = try saved(init, arena.allocator(), dir, settings, &failure);
+    try expectJsonEqual(expected, lookup(cleared, "connections").?.array.items[0]);
 
     const cli_alpha = try std.mem.replaceOwned(u8, arena.allocator(), raw_alpha, "Alpha", "CLI Alpha");
     try savedEdit(init, dir, "connections", cli_alpha, &failure);
@@ -4341,6 +4387,27 @@ test "inspectConnection reports the key source the Host will use" {
     try std.testing.expect(from_open.servedKey() == null);
     try std.testing.expectEqual(Readiness.configured, from_open.readiness);
     try std.testing.expectEqual(false, from_open.key_source != null);
+}
+
+test "guided key setup preserves catalog and access rules and converts ChatGPT plan discovery" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failure: start_report.Failure = undefined;
+    for ([_][]const u8{ "catalog", "openai", "anthropic", "chatgpt_plan" }) |list| {
+        var document = try parse(a, "{}", &failure);
+        try putOpenAiConnection(a, &document, openai_endpoint, "/keys/old", &failure);
+        const prior = &lookup(document, "connections").?.array.items[0];
+        const models = try jsonValue(a, .{ .list = list, .allow = .{ "sample", "family-*" }, .catalog_provider = "wafer.ai" }, &failure);
+        try put(a, prior, "models", models);
+        try putOpenAiConnection(a, &document, "https://proxy.example/v1/responses", "/keys/new", &failure);
+        const replaced = lookup(document, "connections").?.array.items[0];
+        const expected = if (std.mem.eql(u8, list, "chatgpt_plan")) "openai" else list;
+        try std.testing.expectEqualStrings(expected, lookup(replaced, "models.list").?.string);
+        try std.testing.expectEqualStrings("wafer.ai", lookup(replaced, "models.catalog_provider").?.string);
+        try expectJsonEqual(models.object.get("allow").?, lookup(replaced, "models.allow").?);
+        try std.testing.expectEqualStrings("https://proxy.example/v1", lookup(replaced, "base_url").?.string);
+    }
 }
 
 test "the guided launch assignment keeps every sibling connection beside the confirmed openai pair" {

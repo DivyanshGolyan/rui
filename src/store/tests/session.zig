@@ -349,7 +349,7 @@ test "L1 a Host-wide write on a lane other than lane 0 fences the Host and saves
             try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             if (storage.lanes().len < 2) return;
-            const entries = [_]model_catalog.Entry{.{ .id = "host-wide-lane", .context_window = 1, .efforts = .{}, .openai_listed = true }};
+            const entries = [_]model_catalog.Entry{.{ .id = "host-wide-lane", .context_window = 1, .efforts = .{}, .provider = "openai" }};
             const save = struct {
                 fn run(lane: *store_core.Lane, saved: []const model_catalog.Entry) !void {
                     return transition.apply(lane, model_facts_domain.Save, .{ .entries = saved, .etag = @as(?[]const u8, "\"lane\"") }, .{});
@@ -359,7 +359,7 @@ test "L1 a Host-wide write on a lane other than lane 0 fences the Host and saves
             try std.testing.expect(storage.isFenced());
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
-            const rows = try store_testing.tableRows(&storage, arena.allocator(), "model_fact");
+            const rows = try store_testing.tableRows(&storage, arena.allocator(), "provider_model_fact");
             try std.testing.expectEqual(@as(usize, 0), rows.rows.len);
         }
     }.run);

@@ -87,6 +87,7 @@ Semantic JSON trades roughly five input traversals for fixed storage and indepen
 ## Supported model IDs
 
 There is no catalog default effort or per-Adapter context cap.
+Offline help shows the built-in default connection. The CLI warns about an ID missing from all bundled catalogs, but does not assign another provider’s limits to it. The Host uses the selected connection’s facts.
 Inclusion claims neither account entitlement nor cross-model continuation qualification.
 Missing or unreadable future defaults do not stop a Host serving saved work.
 See [model request compaction](model-io.md#model-requests-continuation-and-compaction) for threshold policy.

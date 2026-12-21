@@ -1,5 +1,6 @@
 const std = @import("std");
 const grant = @import("oauth/grant.zig");
+const catalog = @import("model_catalog.zig");
 const provider_name = @import("provider_name.zig");
 const endpoint_value = @import("endpoint_value.zig");
 const url = @import("url");
@@ -156,9 +157,16 @@ pub const RefusalRule = struct {
     };
 };
 
+pub const CatalogProvider = @import("bounded.zig").Bounded(catalog.max_provider_bytes);
+
 pub const Models = struct {
     list: List,
     allow: ?[]const []const u8,
+    catalog_provider: ?[]const u8 = null,
+
+    pub fn literalId(pattern: []const u8) bool {
+        return catalog.Key.validModelSyntax(pattern) and std.mem.indexOfScalar(u8, pattern, '*') == null;
+    }
 
     pub const List = enum {
         catalog,
@@ -238,6 +246,7 @@ pub const Refusal = struct {
         invalid_label,
         invalid_text,
         invalid_pattern,
+        invalid_catalog_provider,
         invalid_value,
         invalid_url,
         cleartext_not_loopback,
@@ -268,6 +277,7 @@ pub const Refusal = struct {
                 .invalid_label => "must be 1 to 40 bytes of text without control characters",
                 .invalid_text => "must be non-empty printable text",
                 .invalid_pattern => "must not be empty",
+                .invalid_catalog_provider => std.fmt.comptimePrint("must be a models.dev provider ID of 1 to {d} visible ASCII characters", .{catalog.max_provider_bytes}),
                 .invalid_value => "must be an HTTP status from 400 to 599",
                 .invalid_url => "must be an absolute https:// URL with no query, user name or fragment",
                 .cleartext_not_loopback => "is http:// to another machine; use https://, or http:// to localhost, 127.0.0.1 or [::1]",
@@ -293,6 +303,9 @@ pub const HostField = *const fn (name: []const u8) bool;
 
 pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
     if (baseProblem(c.base_url, c.cleartext())) |problem| return problem;
+    if (c.models.catalog_provider) |provider| {
+        if (!catalog.Key.validProvider(provider)) return refusal(.invalid_catalog_provider, "models.catalog_provider");
+    }
     const base = std.mem.trimEnd(u8, c.base_url, "/");
     switch (c.credential) {
         .oauth => |oauth| {
@@ -775,11 +788,12 @@ const Parser = struct {
 
     fn models(self: *Parser, value: std.json.Value) Error!Models {
         const map = try self.objectOf(value, "models");
-        try self.only(map, &.{ "list", "allow" });
+        try self.only(map, &.{ "list", "allow", "catalog_provider" });
         const list_text = try self.stringOf(try self.required(map, "list"), "list");
         const list = std.meta.stringToEnum(Models.List, list_text) orelse return self.refuse(.unknown_value, "list");
         const allow: ?[]const []const u8 = if (map.get("allow")) |allow_value| try self.listOf([]const u8, allow_value, "allow", pattern) else null;
-        return .{ .list = list, .allow = allow };
+        const provider = if (map.get("catalog_provider")) |id| try self.stringOf(id, "models.catalog_provider") else null;
+        return .{ .list = list, .allow = allow, .catalog_provider = provider };
     }
 };
 
@@ -834,10 +848,36 @@ test "the base document parses to the values it spells" {
     try std.testing.expectEqualStrings("https://gateway.example/v1", connection.base_url);
     try std.testing.expectEqual(Models.List.openai, connection.models.list);
     try std.testing.expect(connection.models.allow == null);
+    try std.testing.expect(connection.models.catalog_provider == null);
     try std.testing.expectEqual(Key.Placement.bearer, keyOf(connection).placement);
     try std.testing.expect(std.meta.activeTag(keyOf(connection).source) == .saved);
     try std.testing.expectEqual(Codec.@"openai-responses/3", connection.formats[0].dialect);
     try std.testing.expect(connection.formats[0].path == null);
+}
+
+test "catalog provider IDs parse independently of live listing and model restrictions" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const models =
+        \\{"list":"openai","catalog_provider":"wafer.ai","allow":["one","family-*"]}
+    ;
+    const text = try std.mem.replaceOwned(u8, a, base_document, "{\"list\": \"openai\"}", models);
+    const value = try testOk(a, text);
+    try std.testing.expectEqualStrings("wafer.ai", value.models.catalog_provider.?);
+    try std.testing.expectEqual(Models.List.openai, value.models.list);
+    try std.testing.expect(allows(&value, "one"));
+    try std.testing.expect(allows(&value, "family-two"));
+    try std.testing.expect(!allows(&value, "two"));
+    const over_limit: [catalog.max_provider_bytes + 1]u8 = @splat('x');
+    const limit = over_limit[0..catalog.max_provider_bytes];
+    const longest = try testOk(a, try std.mem.replaceOwned(u8, a, text, "wafer.ai", limit));
+    try std.testing.expectEqualStrings(limit, longest.models.catalog_provider.?);
+    for ([_][]const u8{ "", "two words", "é", &over_limit }) |invalid| {
+        const found = refusedBy(try parse(a, try std.mem.replaceOwned(u8, a, text, "wafer.ai", invalid), noHostFields)).?;
+        try std.testing.expectEqual(Refusal.Reason.invalid_catalog_provider, found.reason);
+        try std.testing.expectEqualStrings("models.catalog_provider", found.field);
+    }
 }
 
 test "parse refuses each malformed field with its reason and field" {
@@ -860,6 +900,7 @@ test "parse refuses each malformed field with its reason and field" {
         .{ .from = "\"family\": \"responses\"", .to = "\"family\": \"chat\"", .reason = .unknown_value, .field = "family" },
         .{ .from = "\"openai-responses/3\"", .to = "\"openai-responses/9\"", .reason = .unknown_value, .field = "dialect" },
         .{ .from = "\"list\": \"openai\"", .to = "\"list\": \"gateway\"", .reason = .unknown_value, .field = "list" },
+        .{ .from = "\"list\": \"openai\"", .to = "\"list\": \"openai\", \"catalog_provider\": null", .reason = .wrong_type, .field = "models.catalog_provider" },
         .{ .from = "\"models\": {\"list\": \"openai\"}", .to = "\"models\": {\"list\": \"openai\", \"allow\": [\"\"]}", .reason = .invalid_pattern, .field = "pattern" },
         .{ .from = "\"refusals\": []", .to = "\"refusals\": [{\"status\": 200, \"body_contains\": \"x\", \"means\": \"key_rejected\"}]", .reason = .invalid_value, .field = "status" },
         .{ .from = "\"refusals\": []", .to = "\"refusals\": [{\"status\": 403, \"body_contains\": \"x\", \"means\": \"nope\"}]", .reason = .unknown_value, .field = "means" },

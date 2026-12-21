@@ -12,6 +12,7 @@ pub const indexes = catalog.indexes;
 pub const mysqlCanForceIndex = @import("schema.zig").mysqlCanForceIndex;
 pub const stamp_columns = catalog.stamp_columns;
 pub const max_served = @import("../provider_route.zig").max_served;
+pub const max_provider_bytes = @import("../model_catalog.zig").max_provider_bytes;
 
 pub const Blob = row_value.Blob;
 pub const isBlob = row_value.isBlob;

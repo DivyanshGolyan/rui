@@ -59,7 +59,7 @@ test "a Run entered by hand commits what apply commits and releases its lane ent
             defer storage.close() catch unreachable;
             const lane = storage.testingLane();
             const Save = model_facts_domain.Save;
-            const by_hand = [_]model_catalog.Entry{.{ .id = "unit-by-hand", .context_window = 100, .efforts = .{}, .openai_listed = true }};
+            const by_hand = [_]model_catalog.Entry{.{ .id = "unit-by-hand", .context_window = 100, .efforts = .{}, .provider = "openai" }};
             var by_hand_save: Save = .{ .input = .{ .entries = &by_hand, .etag = "\"hand\"" } };
             var entered: transition.Run(Save) = undefined;
             try entered.enter(lane, &by_hand_save, .{});
@@ -75,15 +75,15 @@ test "a Run entered by hand commits what apply commits and releases its lane ent
             };
             try outcome;
             try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact("unit-by-hand")).?.context_window);
+            try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact(.{ .provider = "openai", .id = "unit-by-hand" })).?.context_window);
 
             var second = try store_core.enter(lane, .none);
             second.release();
 
-            const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after", .context_window = 200, .efforts = .{}, .openai_listed = true }};
+            const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after", .context_window = 200, .efforts = .{}, .provider = "openai" }};
             try transition.apply(lane, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
             try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact("apply-after")).?.context_window);
+            try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact(.{ .provider = "openai", .id = "apply-after" })).?.context_window);
         }
     }.run);
 }
@@ -99,7 +99,7 @@ test "applySet with one item commits what apply commits" {
             defer storage.close() catch unreachable;
             const lane = storage.testingLane();
             const Save = model_facts_domain.Save;
-            const by_set = [_]model_catalog.Entry{.{ .id = "unit-by-set", .context_window = 300, .efforts = .{}, .openai_listed = true }};
+            const by_set = [_]model_catalog.Entry{.{ .id = "unit-by-set", .context_window = 300, .efforts = .{}, .provider = "openai" }};
             const inputs = [_]Save.Input{.{ .entries = &by_set, .etag = "\"set\"" }};
             var saves: [1]Save = undefined;
             var runs: [1]transition.Run(Save) = undefined;
@@ -107,12 +107,12 @@ test "applySet with one item commits what apply commits" {
             storage.applySet(Save, &.{lane}, &inputs, &saves, &runs, .{}, &answers);
             try answers[0];
             try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 300), (try storage.modelFact("unit-by-set")).?.context_window);
+            try std.testing.expectEqual(@as(?u32, 300), (try storage.modelFact(.{ .provider = "openai", .id = "unit-by-set" })).?.context_window);
 
-            const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after-set", .context_window = 400, .efforts = .{}, .openai_listed = true }};
+            const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after-set", .context_window = 400, .efforts = .{}, .provider = "openai" }};
             try transition.apply(lane, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
             try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 400), (try storage.modelFact("apply-after-set")).?.context_window);
+            try std.testing.expectEqual(@as(?u32, 400), (try storage.modelFact(.{ .provider = "openai", .id = "apply-after-set" })).?.context_window);
         }
     }.run);
 }
@@ -293,7 +293,7 @@ test "driveSet drives a Run on a Store lane to the commit apply makes" {
             defer storage.close() catch unreachable;
             const lane = storage.testingLane();
             const Save = model_facts_domain.Save;
-            const by_set = [_]model_catalog.Entry{.{ .id = "run-by-set", .context_window = 100, .efforts = .{}, .openai_listed = true }};
+            const by_set = [_]model_catalog.Entry{.{ .id = "run-by-set", .context_window = 100, .efforts = .{}, .provider = "openai" }};
             var set_save: Save = .{ .input = .{ .entries = &by_set, .etag = "\"set\"" } };
             var entered: transition.Run(Save) = undefined;
             try entered.enter(lane, &set_save, .{});
@@ -302,15 +302,15 @@ test "driveSet drives a Run on a Store lane to the commit apply makes" {
             engine.driveSet(&members);
             _ = try entered.leave(entered.outcome);
             try std.testing.expectEqual(@as(u64, 1), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact("run-by-set")).?.context_window);
+            try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact(.{ .provider = "openai", .id = "run-by-set" })).?.context_window);
 
             var second = try store_core.enter(lane, .none);
             second.release();
 
-            const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after-set", .context_window = 200, .efforts = .{}, .openai_listed = true }};
+            const by_apply = [_]model_catalog.Entry{.{ .id = "apply-after-set", .context_window = 200, .efforts = .{}, .provider = "openai" }};
             try transition.apply(lane, Save, .{ .entries = &by_apply, .etag = "\"apply\"" }, .{});
             try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact("apply-after-set")).?.context_window);
+            try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact(.{ .provider = "openai", .id = "apply-after-set" })).?.context_window);
         }
     }.run);
 }

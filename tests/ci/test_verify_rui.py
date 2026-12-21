@@ -139,6 +139,7 @@ class VerifyRuiTest(unittest.TestCase):
                     state["serving"] = False
                     launch(run, restartable=restartable, processes=host_processes(real_spawn))
                 expected = ["/candidate/rui", "host", "serve", "--store", str(run.store), "--set", "providers={}",
+                            "--set", "models.catalogUrl=http://127.0.0.1:1/api.json",
                             "--set", "providers.codex.endpoint=http://127.0.0.1:1234/responses",
                             "--set", "providers.codex.unauthenticated=true"]
                 if not restartable:

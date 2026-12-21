@@ -7,6 +7,16 @@ pub fn parse(scratch: std.mem.Allocator, body: []const u8) Error![]catalog.Entry
     return parseRecords(false, scratch, body);
 }
 
+pub fn deinit(scratch: std.mem.Allocator, entries: []catalog.Entry) void {
+    for (entries) |entry| releaseEntry(scratch, entry);
+    scratch.free(entries);
+}
+
+fn releaseEntry(scratch: std.mem.Allocator, entry: catalog.Entry) void {
+    scratch.free(entry.id);
+    scratch.free(entry.provider);
+}
+
 pub const Generated = struct {
     model: catalog.Entry,
     kind: ?[]const u8 = null,
@@ -20,7 +30,7 @@ pub const Generated = struct {
     }
 
     pub fn deinit(self: Generated, scratch: std.mem.Allocator) void {
-        scratch.free(self.model.id);
+        releaseEntry(scratch, self.model);
         releaseMetadata(true, scratch, self);
     }
 };
@@ -47,35 +57,33 @@ fn releaseMetadata(comptime generation: bool, scratch: std.mem.Allocator, record
 fn parseRecords(comptime generation: bool, scratch: std.mem.Allocator, body: []const u8) Error![]Record(generation) {
     var parser: Parser = .{ .scanner = .initCompleteInput(scratch, body), .scratch = scratch };
     defer parser.scanner.deinit();
-    var models: std.StringHashMap(Record(generation)) = .init(scratch);
-    defer models.deinit();
-    errdefer {
-        var keys = models.keyIterator();
-        while (keys.next()) |key| scratch.free(key.*);
-        var values = models.valueIterator();
-        while (values.next()) |value| releaseMetadata(generation, scratch, value.*);
-    }
-    var providers: std.StringHashMap(void) = .init(scratch);
+    var providers: std.StringHashMap(std.StringHashMap(Record(generation))) = .init(scratch);
     defer {
-        var names = providers.keyIterator();
-        while (names.next()) |name| scratch.free(name.*);
+        var groups = providers.iterator();
+        while (groups.next()) |group| {
+            group.value_ptr.deinit();
+            scratch.free(group.key_ptr.*);
+        }
         providers.deinit();
     }
-    var owners: std.StringHashMap([]const u8) = .init(scratch);
-    defer owners.deinit();
+    errdefer {
+        var groups = providers.valueIterator();
+        while (groups.next()) |models| {
+            var records = models.valueIterator();
+            while (records.next()) |record| {
+                releaseEntry(scratch, entryOf(generation, record).*);
+                releaseMetadata(generation, scratch, record.*);
+            }
+        }
+    }
+    var count: usize = 0;
     try parser.expect(.object_begin);
-    var openai_seen = false;
     while (try parser.key()) |provider| {
         defer parser.release(provider);
-        const openai = std.mem.eql(u8, text(provider), "openai");
-        openai_seen = openai_seen or openai;
-        const interned = try providers.getOrPut(text(provider));
-        if (!interned.found_existing) interned.key_ptr.* = scratch.dupe(u8, text(provider)) catch |err| {
-            providers.removeByPtr(interned.key_ptr);
-            return err;
-        };
-        const name = interned.key_ptr.*;
+        const name = text(provider);
+        if (!catalog.Key.validProvider(name)) return error.InvalidCatalog;
         try parser.expect(.object_begin);
+        var found_models = false;
         while (try parser.key()) |member| {
             defer parser.release(member);
             if (!std.mem.eql(u8, text(member), "models")) {
@@ -83,53 +91,51 @@ fn parseRecords(comptime generation: bool, scratch: std.mem.Allocator, body: []c
                 continue;
             }
             try parser.expect(.object_begin);
+            found_models = true;
+            const owner = try providers.getOrPut(name);
+            if (!owner.found_existing) {
+                owner.key_ptr.* = scratch.dupe(u8, name) catch |err| {
+                    providers.removeByPtr(owner.key_ptr);
+                    return err;
+                };
+                owner.value_ptr.* = .init(scratch);
+            }
+            const models = owner.value_ptr;
             while (try parser.key()) |id_token| {
                 defer parser.release(id_token);
                 const id = text(id_token);
-                if (!catalog.validModelSyntax(id)) {
+                if (!catalog.Key.validModelSyntax(id) or models.contains(id)) {
                     try parser.skip();
                     continue;
                 }
-                const previous = models.getPtr(id);
-                if (previous) |kept| {
-                    const listed = entryOf(generation, kept).openai_listed;
-                    const wins = !listed and (openai or std.mem.order(u8, name, owners.get(id).?) == .lt);
-                    if (!wins) {
-                        try parser.skip();
-                        continue;
-                    }
-                }
+                try models.ensureUnusedCapacity(1);
                 var record = try parser.model(generation);
                 errdefer releaseMetadata(generation, scratch, record);
                 const entry = entryOf(generation, &record);
-                if (previous) |kept| {
-                    entry.id = entryOf(generation, kept).id;
-                    entry.openai_listed = openai;
-                    releaseMetadata(generation, scratch, kept.*);
-                    kept.* = record;
-                    owners.getPtr(id).?.* = name;
-                } else {
-                    try models.ensureUnusedCapacity(1);
-                    try owners.ensureUnusedCapacity(1);
-                    const owned = try scratch.dupe(u8, id);
-                    entry.id = owned;
-                    entry.openai_listed = openai;
-                    models.putAssumeCapacityNoClobber(owned, record);
-                    owners.putAssumeCapacityNoClobber(owned, name);
-                }
+                entry.provider = try scratch.dupe(u8, name);
+                errdefer scratch.free(entry.provider);
+                entry.id = try scratch.dupe(u8, id);
+                models.putAssumeCapacityNoClobber(entry.id, record);
+                count += 1;
             }
         }
+        if (!found_models) return error.InvalidCatalog;
     }
     try parser.expect(.end_of_document);
-    if (!openai_seen) return error.InvalidCatalog;
-    const entries = try scratch.alloc(Record(generation), models.count());
-    var values = models.valueIterator();
-    for (entries) |*entry| entry.* = values.next().?.*;
+    if (providers.count() == 0) return error.InvalidCatalog;
+    const entries = try scratch.alloc(Record(generation), count);
+    var groups = providers.valueIterator();
+    var at: usize = 0;
+    while (groups.next()) |models| {
+        var records = models.valueIterator();
+        for (entries[at..][0..models.count()]) |*entry| entry.* = records.next().?.*;
+        at += models.count();
+    }
     std.mem.sortUnstable(Record(generation), entries, {}, struct {
         fn lessThan(_: void, a: Record(generation), b: Record(generation)) bool {
-            const left = if (generation) a.model.id else a.id;
-            const right = if (generation) b.model.id else b.id;
-            return std.mem.order(u8, left, right) == .lt;
+            const left = if (generation) a.model else a;
+            const right = if (generation) b.model else b;
+            return catalog.Key.lessThan({}, left.key(), right.key());
         }
     }.lessThan);
     return entries;
@@ -185,7 +191,7 @@ const Parser = struct {
 
     fn model(self: *Parser, comptime generation: bool) Error!Record(generation) {
         try self.expect(.object_begin);
-        const empty: catalog.Entry = .{ .id = "", .context_window = null, .efforts = .{}, .openai_listed = false };
+        const empty: catalog.Entry = .{ .provider = "", .id = "", .context_window = null, .efforts = .{} };
         var record: Record(generation) = if (generation) .{ .model = empty } else empty;
         errdefer releaseMetadata(generation, self.scratch, record);
         const entry = entryOf(generation, &record);
@@ -371,21 +377,34 @@ test "models dev output limit parses beside context, and a value that is not a u
     try std.testing.expectEqual(@as(?u32, null), entries[2].output_limit);
 }
 
-test "models dev openai wins otherwise the provider first by name wins, whatever the order, and output is sorted" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const entries = try parse(arena.allocator(),
-        \\{"later":{"models":{"z":{"limit":{"context":4}},"a":{"limit":{"context":5}}}},
-        \\"openai":{"models":{"z":{"limit":{"context":3}}}},
-        \\"earlier":{"models":{"z":{"limit":{"context":1}},"a":{"limit":{"context":2}}}}}
-    );
-    try std.testing.expectEqual(@as(usize, 2), entries.len);
-    try std.testing.expectEqualStrings("a", entries[0].id);
-    try std.testing.expectEqual(@as(?u32, 2), entries[0].context_window);
-    try std.testing.expect(!entries[0].openai_listed);
-    try std.testing.expectEqualStrings("z", entries[1].id);
-    try std.testing.expectEqual(@as(?u32, 3), entries[1].context_window);
-    try std.testing.expect(entries[1].openai_listed);
+test "models dev preserves each provider's limits and efforts in byte order after releasing the input" {
+    const scratch = std.testing.allocator;
+    const entries = blk: {
+        const body = try scratch.dupe(u8,
+            \\{"wafer.ai":{"models":{"c":{"limit":{"context":4,"output":2}}}},
+            \\"a/b":{"models":{"c":{"limit":{"context":3}}}},
+            \\"openai":{"models":{"c":{"limit":{"context":8,"output":6},"reasoning_options":[{"type":"effort","values":["low"]}]}}},
+            \\"a":{"models":{"c":{"limit":{"context":1},"reasoning_options":[{"type":"effort","values":["high"]}]},"b/c":{"limit":{"context":2}}}}}
+        );
+        defer scratch.free(body);
+        break :blk try parse(scratch, body);
+    };
+    defer deinit(scratch, entries);
+    const expected = [_]struct { []const u8, []const u8, u32, ?u32, catalog.Efforts }{
+        .{ "a", "b/c", 2, null, .{} },
+        .{ "a", "c", 1, null, .initOne(.high) },
+        .{ "a/b", "c", 3, null, .{} },
+        .{ "openai", "c", 8, 6, .initOne(.low) },
+        .{ "wafer.ai", "c", 4, 2, .{} },
+    };
+    try std.testing.expectEqual(expected.len, entries.len);
+    for (entries, expected) |entry, want| {
+        try std.testing.expectEqualStrings(want[0], entry.provider);
+        try std.testing.expectEqualStrings(want[1], entry.id);
+        try std.testing.expectEqual(@as(?u32, want[2]), entry.context_window);
+        try std.testing.expectEqual(want[3], entry.output_limit);
+        try std.testing.expectEqual(want[4], entry.efforts);
+    }
 }
 
 test "models dev unions listed efforts drops unknowns and ignores other options" {
@@ -406,7 +425,7 @@ test "models dev context requires a u32 integer and invalid ids are skipped" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const entries = try parse(arena.allocator(),
-        \\{"ignored":{"nested":[{"huge":1e9999}]},"openai":{"models":{
+        \\{"openai":{"ignored":{"nested":[{"huge":1e9999}]},"models":{
         \\"missing":{},"string":{"limit":{"context":"12"}},"fraction":{"limit":{"context":1.5}},
         \\"exponent":{"limit":{"context":1e3}},"overflow":{"limit":{"context":4294967296}},
         \\"negative":{"limit":{"context":-1}},"null":{"limit":{"context":null}},
@@ -425,51 +444,56 @@ test "models dev context requires a u32 integer and invalid ids are skipped" {
     }
 }
 
-test "models dev rejects malformed input and missing openai without partial results" {
+test "models dev requires a models object from every provider and rejects malformed input atomically" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_][]const u8{
-        "",                                "[]",                                                           "{}",                           "{\"other\":{\"models\":{}}}",
-        "{\"openai\":{}} trailing",        "{\"openai\":{\"models\":{\"m\":{}}}",                          "{\"openai\":{\"models\":[]}}", "{\"openai\":{\"models\":{\"m\":{\"unknown\":}}}}",
-        "{\"openai\":{\"unknown\":[1,]}}", "{\"openai\":{\"models\":{\"m\":{\"limit\":{\"context\":}}}}}",
+        "",
+        "[]",
+        "{}",
+        "{\"other\":{}}",
+        "{\"ok\":{\"models\":{}},\"bad\":{}}",
+        "{\"openai\":{}} trailing",
+        "{\"openai\":{\"models\":{\"m\":{}}}",
+        "{\"openai\":{\"models\":[]}}",
+        "{\"openai\":{\"models\":{\"m\":{\"unknown\":}}}}",
+        "{\"openai\":{\"unknown\":[1,]}}",
+        "{\"openai\":{\"models\":{\"m\":{\"limit\":{\"context\":}}}}}",
+        "{\"ok\":{\"models\":{\"m\":{}}},\"bad name\":{\"models\":{}}}",
+        "{\"\":{\"models\":{}}}",
     }) |body| try std.testing.expectError(error.InvalidCatalog, parse(arena.allocator(), body));
-    try std.testing.expectEqual(@as(usize, 0), (try parse(arena.allocator(), "{\"openai\":{\"models\":{}}}")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parse(arena.allocator(), "{\"other\":{\"models\":{}}}")).len);
 }
 
-test "models dev owns escaped ids and releases temporary tokens and failed parses" {
+test "models dev owns escaped keys and keeps the first record of an exact pair" {
     const allocator = std.testing.allocator;
     const entries = try parse(allocator,
-        \\{"opena\u0069":{"mo\u0064els":{"a\/b":{"l\u0069mit":{"con\u0074ext":42},
+        \\{"wafer\u002eai":{"mo\u0064els":{"a\/b":{"l\u0069mit":{"con\u0074ext":42},
         \\"reasoning_op\u0074ions":[{"t\u0079pe":"ef\u0066ort","val\u0075es":["h\u0069gh"]}]},
-        \\"a/b":{"limit":{"context":99}},"bad id":["metadata skipped unread"]}}}
+        \\"a/b":{"limit":{"context":99}},"bad id":["metadata skipped unread"]}},"wafer.ai":{"models":{"a/b":{}}}}
     );
-    defer allocator.free(entries);
-    defer for (entries) |entry| allocator.free(entry.id);
+    defer deinit(allocator, entries);
     try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqualStrings("wafer.ai", entries[0].provider);
     try std.testing.expectEqualStrings("a/b", entries[0].id);
     try std.testing.expectEqual(@as(?u32, 42), entries[0].context_window);
     try std.testing.expectEqual(catalog.Efforts.init(.{ .high = true }), entries[0].efforts);
-    try std.testing.expect(entries[0].openai_listed);
     try std.testing.expectError(error.InvalidCatalog, parse(allocator,
         \\{"openai":{"models":{"a\/b":{},"a/b":{"unread":[1,]}}}}
     ));
     try std.testing.expectError(error.InvalidCatalog, parse(allocator,
-        \\{"other":{"models":{"a\/b":{}}}}
+        \\{"other":{"models":{"a\/b":{}}},"next":{"models":null}}
     ));
 }
 
-test "models dev generation keeps chat metadata under the same provider precedence" {
+test "models dev generation and runtime agree on every owner and retain different modalities for one ID" {
     const body =
-        \\{"earlier":{"models":{
-        \\  "overridden":{"type":"image","family":"old","modalities":{"input":["text"],"output":["image"]}},
-        \\  "first":{"type":"embedding","family":"embed","modalities":{"input":["text"],"output":["text"]}}
-        \\}},"openai":{"models":{
-        \\  "overridden":{"type":"chat","family":"gpt","limit":{"context":42},"modalities":{"input":["text","image"],"output":["text"]}},
+        \\{"second":{"models":{
+        \\  "shared":{"type":"image","family":"pictures","modalities":{"input":["text"],"output":["image"]}}
+        \\}},"first":{"models":{
+        \\  "shared":{"type":"chat","family":"gpt","limit":{"context":42,"output":6},"modalities":{"input":["text","image"],"output":["text"]}},
         \\  "escaped":{"type":"ima\u0067e","type":"cha\u0074","family":"old","family":"a\/b",
         \\    "modalities":{"input":["image"],"output":["text"]},"modalities":{"input":["text"],"output":["text"]}}
-        \\}},"later":{"models":{
-        \\  "first":{"type":"chat","modalities":{"input":["text"],"output":["text"]}},
-        \\  "overridden":{"type":"video","modalities":{"input":["text"],"output":["video"]}}
         \\}}}
     ;
     const scratch = std.testing.allocator;
@@ -481,20 +505,23 @@ test "models dev generation keeps chat metadata under the same provider preceden
     try std.testing.expectEqualStrings("chat", records[0].kind.?);
     try std.testing.expectEqualStrings("a/b", records[0].family.?);
     try std.testing.expect(records[0].canChat());
-    try std.testing.expectEqualStrings("first", records[1].model.id);
-    try std.testing.expectEqualStrings("embedding", records[1].kind.?);
-    try std.testing.expect(!records[1].model.openai_listed and !records[1].canChat());
-    try std.testing.expectEqualStrings("overridden", records[2].model.id);
-    try std.testing.expectEqualStrings("gpt", records[2].family.?);
-    try std.testing.expect(records[2].model.openai_listed and records[2].canChat());
+    try std.testing.expectEqualStrings("first", records[1].model.provider);
+    try std.testing.expectEqualStrings("shared", records[1].model.id);
+    try std.testing.expectEqualStrings("gpt", records[1].family.?);
+    try std.testing.expect(records[1].input_image.? and records[1].canChat());
+    try std.testing.expectEqualStrings("second", records[2].model.provider);
+    try std.testing.expectEqualStrings("shared", records[2].model.id);
+    try std.testing.expectEqualStrings("pictures", records[2].family.?);
+    try std.testing.expect(!records[2].input_image.? and !records[2].canChat());
     const runtime = try parse(scratch, body);
-    defer scratch.free(runtime);
-    defer for (runtime) |entry| scratch.free(entry.id);
+    defer deinit(scratch, runtime);
+    try std.testing.expectEqual(records.len, runtime.len);
     for (runtime, records) |entry, record| {
+        try std.testing.expectEqualStrings(entry.provider, record.model.provider);
         try std.testing.expectEqualStrings(entry.id, record.model.id);
         try std.testing.expectEqual(entry.context_window, record.model.context_window);
+        try std.testing.expectEqual(entry.output_limit, record.model.output_limit);
         try std.testing.expectEqual(entry.efforts, record.model.efforts);
-        try std.testing.expectEqual(entry.openai_listed, record.model.openai_listed);
     }
 }
 
@@ -531,10 +558,9 @@ test "models dev generation classifies every text modality combination and relea
         \\{"openai":{"models":{"m":{"type":"image","family":"f"}}}}
         \\trailing
         ,
-        \\{"other":{"models":{"m":{"type":"image","family":"f"}}}}
+        \\{"other":{"models":{"m":{"type":"image","family":"f"}}},"bad":{"models":[]}}
     }) |body| try std.testing.expectError(error.InvalidCatalog, parseForGeneration(scratch, body));
     const runtime = try parse(scratch, "{\"openai\":{\"models\":{\"m\":{\"type\":[],\"family\":null,\"modalities\":42}}}}");
-    defer scratch.free(runtime);
-    defer for (runtime) |entry| scratch.free(entry.id);
+    defer deinit(scratch, runtime);
     try std.testing.expectEqual(@as(usize, 1), runtime.len);
 }

@@ -6300,13 +6300,13 @@ test "runtime catalog model list client accepts a reply larger than its shipped 
     var body: std.Io.Writer.Allocating = .init(allocator);
     defer body.deinit();
     try body.writer.writeAll(protocol.model_list_reply.head);
-    try body.writer.writeAll("[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[");
+    try body.writer.writeAll("[{\"connection\":\"codex\",\"source\":\"catalog\",\"catalog_provider\":\"openai\",\"models\":[");
     for (0..count) |index| {
         var digits_buffer: [20]u8 = undefined;
         const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
         try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
         try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
-        try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
+        try body.writer.print("{s}\",\"known\":true,\"refused\":[],\"context_window\":null,\"efforts\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
     try body.writer.writeAll(protocol.model_list_reply.tail);
@@ -6344,7 +6344,7 @@ test "runtime catalog model list client accepts a reply larger than its shipped 
     var menu = try @import("model_picker.zig").read(allocator, try protocol_reply.modelListProviders(received));
     defer menu.deinit(allocator);
     try std.testing.expectEqual(count, menu.entries.len);
-    for (menu.entries) |entry| try std.testing.expect(entry.known);
+    for (menu.entries) |entry| try std.testing.expect(entry.offers[0].known);
 }
 
 test "runtime catalog refresh completion accepts a reply larger than its shipped snapshot bound" {
@@ -6353,13 +6353,13 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
     var body: std.Io.Writer.Allocating = .init(allocator);
     defer body.deinit();
     try body.writer.writeAll(protocol.model_refresh_reply.head);
-    try body.writer.writeAll("[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[");
+    try body.writer.writeAll("[{\"connection\":\"codex\",\"source\":\"catalog\",\"catalog_provider\":\"openai\",\"models\":[");
     for (0..count) |index| {
         var digits_buffer: [20]u8 = undefined;
         const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
         try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
         try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
-        try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
+        try body.writer.print("{s}\",\"known\":true,\"refused\":[],\"context_window\":null,\"efforts\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
     try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\",\"cause\":\"none\"}");
@@ -6399,7 +6399,7 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
     defer parsed.menu.deinit(allocator);
     try std.testing.expectEqual(protocol.ModelRefreshStatus.succeeded, parsed.status);
     try std.testing.expectEqual(count, parsed.menu.entries.len);
-    for (parsed.menu.entries) |entry| try std.testing.expect(entry.known);
+    for (parsed.menu.entries) |entry| try std.testing.expect(entry.offers[0].known);
 }
 
 test "model refresh reader rejects a short body and respects its deadline" {
