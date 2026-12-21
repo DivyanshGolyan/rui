@@ -354,6 +354,45 @@ test "compaction choice follows creation reset and real connection switches" {
     };
 }
 
+test "model-only compaction changes follow plan defaults and saved choice" {
+    const models = [_]struct { id: []const u8, expanded: bool }{
+        .{ .id = "gpt-6.1-sol", .expanded = true },
+        .{ .id = "gpt-6.1-terra", .expanded = true },
+        .{ .id = "gpt-6.2-sol", .expanded = true },
+        .{ .id = "gpt-6-sol", .expanded = false },
+        .{ .id = "gpt-6.3-astra", .expanded = false },
+    };
+    const tools = try input.ToolsField.of(&.{});
+    const omitted = choice(.omitted, "");
+    for ([_]Provider{ .codex, .chatgpt, .openai }) |provider| for (models, 0..) |before, i| for (models, 0..) |after, j| {
+        const plan = provider != .openai;
+        const changes = plan and i != j and (before.expanded or after.expanded);
+        const previous: []const u8 = if (plan and before.expanded) "450000" else "244800";
+        const selected: []const u8 = if (plan and after.expanded) "450000" else "244800";
+        for ([_]?bool{ null, false, true }) |prior| for ([_]input.FieldState{ .omitted, .value, .explicit_null }) |state| {
+            const compact = tokenField(state, previous);
+            const result = resolve(capability.default_facts, .{
+                .creating = false,
+                .direct_provider = provider,
+                .previous_model = before.id,
+                .model = after.id,
+                .tool_capabilities = text_capabilities,
+                .tools = &tools,
+                .loaded_tools = &tools,
+                .permission_mode = &omitted,
+                .reasoning_effort = &omitted,
+                .compaction_trigger = &compact,
+                .compaction_default_derived = prior,
+            });
+            const derived = state == .explicit_null or (state == .omitted and prior == true and changes);
+            const provenance: ?bool = if (state == .omitted) prior else state == .explicit_null;
+            try std.testing.expectEqual(provenance, result.compaction_default_derived);
+            try std.testing.expectEqual(if (derived) input.FieldState.value else state, result.compaction_trigger.state);
+            try std.testing.expectEqualStrings(if (derived) selected else previous, result.compaction_trigger.value.slice());
+        };
+    };
+}
+
 fn updateFieldCases() !void {
     const states = [_]input.FieldState{ .omitted, .value, .explicit_null };
     for (states) |tools_state| for (states) |loaded_state| for (states) |permission_state| for (states) |effort_state| for (states) |compact_state| {
