@@ -312,6 +312,7 @@ fn release(db: *Store, round: *Round) void {
 pub fn deliverWaiting(db: *Store, work: *Work, keys: []const ready.Key, faults: core.Faults) !void {
     var expected: [ready.credit]?protocol.Address = @splat(null);
     _ = try readHeads(db, keys, expected[0..keys.len]);
+    if (db.commitGeneration() != db.settledGeneration()) try wait(db);
     if (try work.receive(db, keys, expected[0..keys.len], 0, null, null, faults)) try wait(db);
     if (work.count != 0) {
         try work.forget(db);

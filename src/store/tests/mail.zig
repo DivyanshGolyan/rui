@@ -1716,9 +1716,17 @@ fn provenHeadCase(case: *testing.Case, with_empty_key: bool) !void {
     if (with_empty_key) _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = other })});
     try expectPending(&storage);
     try releaseProof(&storage, &stalls[1]);
+    holdSync(&storage, &stalls[2]);
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    const parked = try expectParked(&storage, .forget);
+    try std.testing.expectEqual(@as(u64, 1), try count(&storage, "SELECT count(*) FROM session_received", .{}));
+    if (with_empty_key) try std.testing.expectEqual(@as(usize, 1), std.mem.count(ready.Outcome, parked.work.outcomes[0..parked.pass.count], &.{.empty}));
+    try expectUndelivered(&storage, if (with_empty_key) 2 else 1);
+    try releaseProof(&storage, &stalls[2]);
     _ = try storage.pollCapturedForTesting(null, .{});
     try drainParked(&storage);
     try expectDelivered(&storage, if (with_empty_key) 2 else 1);
+    try std.testing.expectEqual(@as(u64, if (with_empty_key) 2 else 1), try count(&storage, "SELECT count(*) FROM session_received", .{}));
 }
 
 test "Session mail receives only the proven head" {
