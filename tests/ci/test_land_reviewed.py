@@ -1,10 +1,10 @@
 from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import patch
 
 import land_reviewed
 from pr_timeline import REPO
+from test_merge_review import summary
 
 HEAD = "e" * 40
 NEXT = "f" * 40
@@ -26,9 +26,8 @@ class LandReviewedTest(unittest.TestCase):
         self.writes = []
         self.current = HEAD
         self.open = True
-        review = patch.object(land_reviewed, "pr_refusal", return_value=None)
-        self.refuse = review.start()
-        self.addCleanup(review.stop)
+        self.comments = [summary(HEAD)]
+        self.review_reads = 0
 
     def api(self, method, path, fields=()):
         if method == "PUT":
@@ -40,12 +39,21 @@ class LandReviewedTest(unittest.TestCase):
             return {"merged": True}
         if method == "POST":
             self.assertEqual(path, "graphql")
+            if "reviewThreads" in dict(fields)["query"]:
+                pr = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": NEXT,
+                      "reviewThreads": {"totalCount": 0, "nodes": []}, "timelineItems": {"nodes": []}}
+                return {"data": {"repository": {"pullRequest": pr}}}
             self.assertIn("disablePullRequestAutoMerge", dict(fields)["query"])
             self.writes.append(dict(fields)["id"])
             return {"data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}}
         self.assertEqual(method, "GET")
         if path.endswith("pulls/7"):
             return self.pr
+        if "/issues/7/comments?" in path:
+            self.review_reads += 1
+            return self.comments
+        if "/pulls/7/reviews?" in path:
+            return []
         if "/actions/workflows/check.yml/runs?" in path:
             self.assertIn("head_sha=" + HEAD, path)
             return {"total_count": len(self.runs), "workflow_runs": self.runs}
@@ -60,12 +68,12 @@ class LandReviewedTest(unittest.TestCase):
         self.fail(path)
 
     def test_an_event_after_the_checks_rechecks_review_and_merges_the_exact_head_once(self):
-        self.refuse.return_value = "no review"
-        self.assertEqual(land_reviewed.attempt(self.api, 7), "no review")
+        self.comments.clear()
+        self.assertIn("no completed review", land_reviewed.attempt(self.api, 7))
         self.assertEqual(self.writes, [])
-        self.refuse.return_value = None
+        self.comments.append(summary(HEAD))
         self.assertIn("merged", land_reviewed.attempt(self.api, 7))
-        self.refuse.assert_called_with(7, api=self.api, expected_head=HEAD)
+        self.assertEqual(self.review_reads, 2)
         with self.assertRaises(subprocess.CalledProcessError):
             land_reviewed.attempt(self.api, 7)
         self.assertEqual(self.writes, [{"sha": HEAD, "merge_method": "squash"}])
@@ -150,7 +158,7 @@ class LandReviewedTest(unittest.TestCase):
         self.assertEqual(self.writes, [])
         self.assertIn("disabled", land_reviewed.attempt(self.api, 7))
         self.assertEqual(self.writes, ["PR_7"])
-        self.refuse.assert_not_called()
+        self.assertEqual(self.review_reads, 0)
 
     def test_a_retargeted_pr_lands_only_when_it_holds_each_merged_parents_final_head(self):
         commits = {"c1": [{"number": 7, "merged_at": None, "head": {"sha": "h7"}},
