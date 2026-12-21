@@ -305,3 +305,42 @@ test "a function-local alias refers to what its path names" {
         try testing.expectEqual(row.hit, accessOf(refs, item, body) != null);
     }
 }
+
+const receiver_source =
+    \\pub const Input = struct { flag: bool };
+    \\pub const Worker = struct {
+    \\    n: u8,
+    \\    pub fn consume(self: Worker, input: Input) void { _ = self; _ = input; }
+    \\    pub fn make(input: Input) Worker { _ = input; return .{ .n = 0 }; }
+    \\    pub fn feed(self: Worker, v: anytype) bool { _ = self; return v.flag; }
+    \\};
+    \\pub const default_worker: Worker = .{ .n = 1 };
+    \\pub fn body(input: Input) void {
+    \\    {STMT}
+    \\}
+    \\
+;
+
+const ReceiverRow = struct { stmt: []const u8, holder: []const u8 };
+
+const receiver_rows = [_]ReceiverRow{
+    .{ .stmt = "const w = default_worker; w.consume(.{ .flag = true });", .holder = "body" },
+    .{ .stmt = "const T = Worker; _ = T.make(.{ .flag = true });", .holder = "body" },
+    .{ .stmt = "default_worker.consume(.{ .flag = true });", .holder = "body" },
+    .{ .stmt = "const w = default_worker; _ = w.feed(input);", .holder = "Worker.feed" },
+};
+
+test "a receiver is passed as self when it is a value, and not when it names a type or a namespace" {
+    for (receiver_rows) |row| {
+        errdefer std.debug.print("statement: {s}\n", .{row.stmt});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text: []const u8 = try std.mem.replaceOwned(u8, a, receiver_source, "{STMT}", row.stmt);
+        const loaded: Fixture.Loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = text }}, "src/main.zig");
+        const refs: []const References.Reference = try References.collect(a, &loaded.sources, &loaded.items);
+        const item: ItemId = loaded.item("src/main.zig", "Input.flag");
+        const holder: ItemId = loaded.item("src/main.zig", row.holder);
+        try testing.expect(accessOf(refs, item, holder) != null);
+    }
+}

@@ -3,6 +3,7 @@ const Ast = std.zig.Ast;
 const Items = @import("Items.zig");
 const Sources = @import("Sources.zig");
 const syntax = @import("ItemSyntax.zig");
+const Values = @import("Values.zig");
 const ItemId = Items.ItemId;
 const FileId = Sources.FileId;
 
@@ -10,6 +11,19 @@ const max_hops = 16;
 
 pub fn resolvePath(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?ItemId {
     return resolveNode(items, sources, scope, file, node, 0);
+}
+
+pub fn isValueReceiver(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, base: Ast.Node.Index) bool {
+    const found = resolvePath(items, sources, scope, file, base) orelse return true;
+    return holdsValue(items, sources, found);
+}
+
+fn holdsValue(items: *const Items.Items, sources: *const Sources, found: ItemId) bool {
+    return switch (items.get(found).kind) {
+        .field => true,
+        .constant => Values.declType(items, sources, found).container != null,
+        .type, .namespace, .function, .alias => false,
+    };
 }
 
 pub const LocalAlias = struct { name: []const u8, token: Ast.TokenIndex, last: Ast.TokenIndex, init: Ast.Node.Index };
