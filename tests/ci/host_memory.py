@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import contextlib
+import json
 import os
 import re
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Callable, Iterator, NamedTuple
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/integration"))
 import host_process
+import host_history
 import loop_cost
 import settings_fixture
 import os_semantics
@@ -28,8 +30,8 @@ def budget(name):
 RUNS = 7
 RAMP_RUNS = 5
 HEADLINE_AGENTS = budget("headline_agents")
+WAITING_BUDGET = budget("waiting")
 HEADLINE_BUDGET = budget("headline")
-BUSY_BUDGET = budget("busy_headline")
 PER_AGENT_BUDGET = budget("per_agent")
 RAMP_FROM, RAMP_TO = 100, HEADLINE_AGENTS
 SLOPE_AGENTS = RAMP_TO - RAMP_FROM
@@ -66,9 +68,10 @@ class Verdict(NamedTuple):
 class Readings(NamedTuple):
     rows: dict
     ramps: list | str
+    history: list | str | None = None
 
 
-def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET, busy_budget=BUSY_BUDGET):
+def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAITING_BUDGET, headline_budget=HEADLINE_BUDGET):
     if isinstance(ramps, str):
         return Verdict(None, False, f"Host memory gate failed: per-agent cost not measured: {ramps}")
     if len(ramps) < MIN_RAMP_RUNS:
@@ -81,17 +84,17 @@ def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, headline_budget=HEA
     cost = (f"an agent waiting on the model costs {per_agent:,} bytes (median of {len(ramps)}), "
             f"{'within' if median * 1024 <= SLOPE_AGENTS * budget else 'past'} the {budget:,}-byte budget, "
             f"and {HEADLINE_AGENTS:,} waiting agents take {total:,} bytes, "
-            f"{'within' if total <= headline_budget else 'past'} the {headline_budget:,}-byte headline budget.")
-    within = median * 1024 <= SLOPE_AGENTS * budget and total <= headline_budget
+            f"{'within' if total <= waiting_budget else 'past'} the {waiting_budget:,}-byte waiting budget.")
+    within = median * 1024 <= SLOPE_AGENTS * budget and total <= waiting_budget
     if isinstance(mixed, str):
         cost += f" The peak private memory on the mixed workload was not measured: {mixed}."
         within = False
     else:
         mixed_total = statistics.median_high(mixed) * 1024
         cost += (f" At {HEADLINE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
-                 f"{mixed_total:,} bytes, {'within' if mixed_total <= busy_budget else 'past'} "
-                 f"the {busy_budget:,}-byte busy budget.")
-        within = within and mixed_total <= busy_budget
+                 f"{mixed_total:,} bytes, {'within' if mixed_total <= headline_budget else 'past'} "
+                 f"the {headline_budget:,}-byte headline budget.")
+        within = within and mixed_total <= headline_budget
     return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}")
 
 
@@ -202,12 +205,10 @@ def model_listing(binary, root, store):
 
 @contextlib.contextmanager
 def mcp_listing(binary, root, store):
-    silent = socket.socket()
-    try:
+    with socket.socket() as silent, host_process.short_interface_directory() as runtime:
         silent.bind(("127.0.0.1", 0))
         silent.listen(1)
         silent.settimeout(10)
-        runtime = Path(tempfile.mkdtemp(dir=root))
         document = {"store": {"sqlite": {"dir": str(store)}},
                     "interface": {"dir": str(runtime), "lifetime": "stdin"},
                     "providers": {"openai": {"endpoint": "https://127.0.0.1:1/v1/responses", "key": {"value": "sk-synthetic"}}},
@@ -223,8 +224,6 @@ def mcp_listing(binary, root, store):
                 yield host.pid
         finally:
             host_process.stop_process(host)
-    finally:
-        silent.close()
 
 
 def held_scenario(name, metric, open_host):
@@ -311,7 +310,7 @@ def measure(binary: Path) -> Readings:
     finally:
         os.close(descriptor)
     rows = {}
-    with tempfile.TemporaryDirectory(prefix="rui-host-memory-", dir="/tmp") as temporary:
+    with tempfile.TemporaryDirectory(prefix="rui-host-memory-") as temporary:
         root = host_process.canonical_fixture_root(temporary)
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", root / "key.pem",
                         "-out", root / "cert.pem", "-days", "1", "-subj", "/CN=localhost",
@@ -325,7 +324,22 @@ def measure(binary: Path) -> Readings:
             except (Exception, SystemExit) as error:
                 rows[scenario.name] = reason(error)
         ramps = ramp_runs(binary, root)
-    return Readings(rows, ramps)
+    return Readings(rows, ramps, history_runs(binary))
+
+
+def history_runs(binary):
+    trials = []
+    for index in range(3):
+        try:
+            result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("busy_host.py"), binary],
+                                    text=True, stdout=subprocess.PIPE)
+            if result.returncode == 2 and result.stdout:
+                return f"trial {index + 1}: {json.loads(result.stdout)['invalid']}"
+            result.check_returncode()
+            trials.append(host_history.metrics(json.loads(result.stdout)))
+        except (Exception, SystemExit) as error:
+            return f"trial {index + 1}: {reason(error)}"
+    return trials
 
 
 def reason(error):
@@ -360,6 +374,17 @@ def summary(version, machine, readings, judged):
                        ramps if isinstance(ramps, str) else [ramp.at_to for ramp in ramps])]
     for scenario in SCENARIOS[1:]:
         lines.append(table_row(scenario.name, scenario.metric, readings.rows.get(scenario.name, "not run")))
+    if readings.history is not None:
+        lines.extend(["", "**Long-lived Host, seven model calls held until drain** (diagnostic, KiB). "
+                      "Each run follows one Host. Growth is paired within a run. The transfer peak is sampled "
+                      "separately from the quiet readings. Swapped or pressure-affected trials are invalid. "
+                      "This workload has not been shown to cover sustained memory in normal use.", "",
+                      "| Stage | Metric | Runs | Median | Range |", "| --- | --- | --- | --- | --- |"])
+        if isinstance(readings.history, str):
+            lines.append(table_row("Long-lived Host", "Private_Dirty", readings.history))
+        else:
+            for name in readings.history[0]:
+                lines.append(table_row(name, "Private_Dirty", [trial[name] for trial in readings.history]))
     lines.append("")
     if verdict_measured(judged):
         deltas = [ramp.delta * 1024 // SLOPE_AGENTS for ramp in ramps]

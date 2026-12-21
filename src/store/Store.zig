@@ -148,6 +148,8 @@ pub const MailState = struct {
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
     generation: ?u64 = null,
+    notice_pending: std.atomic.Value(bool) = .init(true),
+    results_waiting: bool = false,
 };
 
 pub const Store = struct {
@@ -453,7 +455,7 @@ pub const Store = struct {
     }
 
     pub fn readOpenAiModelIds(self: *Store, allocator: std.mem.Allocator) ![][]const u8 {
-        return self.queue().run(readOpenAiModelIdsHeld, self.bind(), .{allocator});
+        return self.queue().runSettled(readOpenAiModelIdsHeld, self.bind(), .{allocator});
     }
 
     fn readOpenAiModelIdsHeld(lane: *Lane, allocator: std.mem.Allocator) ![][]const u8 {
@@ -803,6 +805,7 @@ pub const Store = struct {
     }
 
     fn peerCommitted(self: *Store) void {
+        self.mailState().notice_pending.store(true, .release);
         if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
     }
 
@@ -854,9 +857,43 @@ pub const Store = struct {
         _ = try self.durableTicket();
     }
 
+    const SettleAsk = struct {
+        proofs: [Queue.set_max]Queue.Proof = undefined,
+        count: usize = 0,
+    };
+
     pub fn settle(self: *Store) error{StoreFenced}!void {
-        if (!self.queue().owned()) return self.queue().run(settleAllHeld, self.bind(), .{CommitCause.settle});
-        return settleAllHeld(self.bind(), .settle);
+        if (self.queue().owned()) return settleAllHeld(self.bind(), .settle);
+        const asked = self.queue().runBody(requestAllHeld, self.bind(), .{CommitCause.settle});
+        return waitAsked(self, &asked);
+    }
+
+    fn requestAllHeld(first: *Lane, cause: CommitCause) SettleAsk {
+        const self = first.host;
+        var asked: SettleAsk = .{};
+        for (self.lanes()) |*lane| {
+            const proof = requestObservation(lane, cause, null);
+            asked.proofs[asked.count] = proof;
+            asked.count += 1;
+            const fenced = switch (proof) {
+                .settled => |settlement| settlement != .durable,
+                .pending => false,
+            };
+            if (fenced and self.isFenced()) break;
+        }
+        return asked;
+    }
+
+    fn waitAsked(self: *Store, asked: *const SettleAsk) error{StoreFenced}!void {
+        var failure = false;
+        for (asked.proofs[0..asked.count], self.lanes()[0..asked.count]) |proof, *lane| {
+            const settlement = switch (proof) {
+                .settled => |settled| settled,
+                .pending => |serial| waitObservation(lane, serial),
+            };
+            if (settlement != .durable) failure = true;
+        }
+        if (failure) return error.StoreFenced;
     }
 
     fn settleDeferred(lane: *Lane) error{StoreFenced}!void {
@@ -887,13 +924,29 @@ pub const Store = struct {
         if (self.ticketState(known) != .durable) return error.StoreFenced;
     }
 
-    fn settleForObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
+    fn requestObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Proof {
         const self = lane.host;
         rewindLost(lane);
-        if (lane.redoPending() and self.queue().defers()) return .failed;
-        if (self.isFenced()) return if (lane.engine == .mysql) .committed_but_fenced else .failed;
-        const ticket = requestDurable(lane, cause, follow) orelse return .failed;
-        return if (lane.syncer.wait(ticket.serial)) .durable else .failed;
+        if (lane.redoPending() and self.queue().defers()) return .{ .settled = .failed };
+        if (self.isFenced()) return .{ .settled = if (lane.engine == .mysql) .committed_but_fenced else .failed };
+        const ticket = requestDurable(lane, cause, follow) orelse return .{ .settled = .failed };
+        if (lane.syncer.durable(ticket.serial)) return .{ .settled = .durable };
+        return .{ .pending = ticket.serial };
+    }
+
+    fn waitObservation(lane: *Lane, serial: Serial) Queue.Settlement {
+        lane.host.queue().noteWait();
+        return switch (lane.syncer.waitState(serial)) {
+            .durable => .durable,
+            .given_up, .pending => .failed,
+        };
+    }
+
+    fn settleForObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Settlement {
+        return switch (requestObservation(lane, cause, follow)) {
+            .settled => |settlement| settlement,
+            .pending => |serial| waitObservation(lane, serial),
+        };
     }
 
     pub fn redoPending(self: *const Store) bool {
@@ -909,7 +962,7 @@ pub const Store = struct {
     }
 
     pub fn redoLost(self: *Store) error{StoreFenced}!LostLanes {
-        return self.queue().run(finishRedoHeld, self.bind(), .{});
+        return self.queue().runSettled(finishRedoHeld, self.bind(), .{});
     }
 
     fn finishRedoHeld(lane: *Lane) error{StoreFenced}!LostLanes {
@@ -929,7 +982,7 @@ pub const Store = struct {
     pub fn notePass(self: *Store, reactor: anytype) void {
         if (!metrics_enabled or self.kind() != .mysql) return;
         const model_completions = if (reactor) |r| r.finishedModelCount() else 0;
-        self.queue().run(notePassHeld, self.bind(), .{model_completions}) catch {};
+        self.queue().runSettled(notePassHeld, self.bind(), .{model_completions}) catch {};
     }
 
     fn notePassHeld(lane: *Lane, model_completions: usize) error{}!void {
@@ -946,11 +999,11 @@ pub const Store = struct {
     }
 
     pub fn closeGroup(self: *Store) error{StoreFenced}!void {
-        return self.queue().run(closeAllHeld, self.bind(), .{CommitCause.explicit_close});
+        return self.queue().runSettled(closeAllHeld, self.bind(), .{CommitCause.explicit_close});
     }
 
     pub fn closePass(self: *Store, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
-        return self.queue().run(closePassHeld, self.bind(), .{reason});
+        return self.queue().runSettled(closePassHeld, self.bind(), .{reason});
     }
 
     fn closePassHeld(lane: *Lane, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
@@ -1093,7 +1146,7 @@ pub const Store = struct {
 
     fn invalidateReadiness(lane: *Lane) void {
         lane.survey.kept = .none;
-        lane.shard.forgetEmptyMail();
+        lane.forgetEmptyMail();
         lane.ready.distrust();
     }
 
@@ -1210,8 +1263,9 @@ pub const Store = struct {
 
     pub fn readSkills(self: *Store, allocator: std.mem.Allocator, session: []const u8) !*SkillsState {
         const out = try allocator.create(SkillsState);
+        errdefer allocator.destroy(out);
         out.* = .{ .workspace = .{ .len = 0 } };
-        try self.queue().run(readSkillsHeld, self.bindToRef(session), .{ allocator, session, out });
+        try self.queue().runSettled(readSkillsHeld, self.bindToRef(session), .{ allocator, session, out });
         return out;
     }
 
@@ -1870,7 +1924,7 @@ pub const Store = struct {
 
     pub fn readSessionReportStep(self: *Store, session_ref: []const u8, profile: cli_value.ReportProfile, visitor: anytype, pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
         var watched: session_report_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-        return self.queue().run(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld, self.bindToRef(session_ref), .{ session_ref, profile, &watched, pressure, token });
+        return self.queue().runSettled(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld, self.bindToRef(session_ref), .{ session_ref, profile, &watched, pressure, token });
     }
 
     fn SessionReportHeld(comptime Visitor: type) type {
@@ -1900,7 +1954,7 @@ pub const Store = struct {
     pub const RetryDeadlineRead = struct { generation: u64, next: ?u64 };
 
     pub fn publishRetryCrossings(self: *Store, from: u64, now: u64) !RetryDeadlineRead {
-        return self.queue().run(publishRetryCrossingsHeld, self.bind(), .{ from, now });
+        return self.queue().runSettled(publishRetryCrossingsHeld, self.bind(), .{ from, now });
     }
 
     fn publishRetryCrossingsHeld(lane: *Lane, from: u64, now: u64) !RetryDeadlineRead {
@@ -1920,7 +1974,7 @@ pub const Store = struct {
     pub fn readSessionList(self: *Store, request: *const session_list.ListSessions, visitor: anytype, pages: *session_list_read.Scratch) !void {
         try request.validate();
         var watched: session_list_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-        try self.queue().run(SessionListHeld(@TypeOf(visitor)).readSessionListHeld, self.bind(), .{ request, pages, &watched });
+        try self.queue().runSettled(SessionListHeld(@TypeOf(visitor)).readSessionListHeld, self.bind(), .{ request, pages, &watched });
     }
 
     fn SessionListHeld(comptime Visitor: type) type {
@@ -2064,6 +2118,14 @@ pub const Store = struct {
                 return @fieldParentPtr("resumable", resumable);
             }
 
+            fn beginLane(item: *Queue.SetItem) bool {
+                const slot = slotOf(item);
+                if (slot.index == 0) if (slot.shared.faults.admission_timing) |timing| {
+                    timing.acquired_ns = Faults.AdmissionTiming.now(Lane.fromContext(item.context).host.io);
+                };
+                return admitModelLaneHeld(item);
+            }
+
             fn admitModelLaneHeld(item: *Queue.SetItem) bool {
                 const slot = slotOf(item);
                 const shared = slot.shared;
@@ -2090,56 +2152,40 @@ pub const Store = struct {
                     slot.entry.release();
                     return false;
                 }
-                const run = lane.oldestAdmissionPicks(shared.kind, shared.skip, slot.picks[0..most]);
-                if (run.len == 0) {
+                slot.starting = lane.requestStarting(shared.start);
+                const members = model_admission_domain.AdmitModel.Input.cohort(lane, shared.kind, shared.skip, if (slot.index == 0) shared.preparation else null, if (slot.starting) |*value| value else null, slot.picks[0..most], &slot.inputs, &slot.contexts);
+                if (members.len == 0) {
                     slot.entry.release();
                     return false;
                 }
-                slot.width = run.len;
-                shared.left -|= run.len;
-                slot.starting = if (shared.start) |chosen| if (lane.engine.batches()) T.Starting{ .start = chosen, .selector = lane.host.storedSelector() } else null else null;
-                for (run, 0..) |pick, i| {
-                    const prepared: ?*const model_admission_domain.AdmissionPreparation = if (i == 0 and slot.index == 0 and shared.skip == null) shared.preparation else null;
-                    slot.inputs[i] = T.input(lane, shared.kind, pick.session, i, prepared, &slot.contexts[i]);
-                }
-                slot.inputs[0].starting = if (slot.starting) |*value| value else null;
-                const options: Group.Options = .{
-                    .credit = most,
-                    .stop_on_first_deferred = slot.inputs[0].preparation != null,
-                    .faults = shared.faults,
-                    .before_commit = if (shared.faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
-                };
-                slot.resumable.start(&slot.entry, slot.inputs[0..run.len], slot.answers[0..run.len], options);
+                slot.width = members.len;
+                shared.left -|= members.len;
+                slot.resumable.start(&slot.entry, members, slot.answers[0..members.len], model_admission_domain.AdmitModel.Input.options(members, shared.faults));
                 return true;
             }
 
             fn finishLane(item: *Queue.SetItem) void {
                 const slot = slotOf(item);
+                defer if (slot.shared.faults.admission_timing) |timing| {
+                    timing.released_ns = Faults.AdmissionTiming.now(Lane.fromContext(item.context).host.io);
+                };
                 if (!item.began) return;
-                const lane = Lane.fromContext(item.context);
                 slot.resumable.deinit();
                 var admissions: ModelAdmissions = .{ .out = slot.admitted[0..] };
                 var stale: T.Stale = .{};
                 var result: anyerror!usize = 0;
                 if (slot.resumable.outcome) |selected| {
-                    if (T.oldestDeferred(slot.answers[0..slot.width], selected) and slot.shared.skip == null) slot.fallback = true;
-                    result = T.gather(slot.answers[0..slot.width], selected, &admissions, &stale);
+                    if (model_admission_domain.AdmitModel.Input.oldestDeferred(slot.answers[0..slot.width], selected) and slot.shared.skip == null) slot.fallback = true;
+                    result = model_admission_domain.AdmitModel.Input.gather(slot.inputs[0..slot.width], slot.answers[0..slot.width], selected, &admissions, &stale);
                 } else |err| {
                     result = err;
                 }
                 if (result) |_| {
-                    if (lane.ready.trusted() and stale.indices.len != 0) {
-                        var reader: ReadAccess = .open(&slot.entry);
-                        for (stale.indices.slice()) |i| lane.destination().refreshModel(&reader, slot.inputs[i].session, stale.stopped.isSet(i), lane.host.servedSet()) catch |err| {
-                            lane.ready.distrust();
-                            result = err;
-                            break;
-                        };
-                        reader.deinit();
-                    }
-                    if (result) |_| {
+                    if (refreshStaleModels(&slot.entry, &stale)) |_| {
                         if (admissions.len == 0) slot.fallback = true;
-                    } else |_| {}
+                    } else |err| {
+                        result = err;
+                    }
                 } else |_| {}
                 slot.result = slot.entry.finish(error{}, result);
                 slot.n = admissions.len;
@@ -2181,6 +2227,7 @@ pub const Store = struct {
         };
         errdefer preparation.deinit();
         if (selected.select.target != null) return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
+        if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         var order: TurnOrder = .{};
         if (self.lanes().len == 1) {
             order.lanes[0] = 0;
@@ -2190,7 +2237,6 @@ pub const Store = struct {
         }
         if (order.len == 0) return 0;
         std.debug.assert(start == null or self.lanes().len == 1);
-        if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         var shared: Shared = .{
             .kind = admission_kind,
             .faults = faults,
@@ -2215,7 +2261,7 @@ pub const Store = struct {
             set[n] = .{
                 .context = lane,
                 .run = &slot.resumable,
-                .begin = &Slot.admitModelLaneHeld,
+                .begin = &Slot.beginLane,
                 .end = &Slot.finishLane,
                 .rerun = &Slot.redoLane,
                 .after = &Slot.stamp,
@@ -2224,22 +2270,22 @@ pub const Store = struct {
                 .awaitAnswer = member.awaitAnswer,
             };
         }
-        if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(self.io);
         self.queue().writeSet(set[0..count], Lane.driveSet);
-        if (faults.admission_timing) |timing| timing.released_ns = Faults.AdmissionTiming.now(self.io);
         completion = .{ .accepted = null };
         var failure: ?anyerror = null;
         var flagged: ?*Lane = null;
         for (slots[0..count], set[0..count]) |*slot, done| {
-            if (done.completion == .rejected) {
+            const rejected = done.completion == .rejected;
+            if (rejected) {
                 var lost: ModelAdmissions = .{ .out = slot.admitted[0..slot.n], .len = slot.n };
                 discardAdmissions(&lost, start);
-                failure = failure orelse error.StoreFenced;
-                continue;
+            } else {
+                for (slot.admitted[0..slot.n]) |admission| batch.add(admission);
             }
-            for (slot.admitted[0..slot.n]) |admission| batch.add(admission);
-            if (done.completion.lost()) failure = failure orelse error.StoreFenced;
-            if (slot.result) |_| {} else |err| failure = failure orelse err;
+            if (slot.result) |_| {
+                if (done.completion.lost()) failure = failure orelse error.StoreFenced;
+            } else |err| failure = failure orelse err;
+            if (rejected) continue;
             if (slot.fallback and flagged == null) flagged = Lane.fromContext(done.context);
         }
         if (failure) |err| return err;
@@ -2344,7 +2390,7 @@ pub const Store = struct {
 
     fn markTurnServed(self: *Store, lane: *Lane) error{StoreFenced}!void {
         if (self.lanes().len == 1) return;
-        return self.queue().run(markTurnServedHeld, lane, .{});
+        return self.queue().runSettled(markTurnServedHeld, lane, .{});
     }
 
     fn markTurnServedHeld(lane: *Lane) error{}!void {
@@ -2400,10 +2446,9 @@ pub const Store = struct {
     }
 
     fn admitModelsHeld(lane: *Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, work: model_admission_domain.AdmitModel.Work) !model_admission_domain.AdmitModel.Pass {
-        const self = lane.host;
         const entry = try enter(lane, .none);
         defer entry.release();
-        var starting: ?model_admission_domain.AdmitModel.Starting = if (start) |chosen| if (lane.engine.batches()) .{ .start = chosen, .selector = self.storedSelector() } else null else null;
+        var starting = lane.requestStarting(start);
         const outcome = admitPicked(&entry, admission_kind, faults, if (starting) |*value| value else null, preparation, batch, work);
         return entry.finish(error{FloorPreparationRequired}, outcome) catch |err| {
             if (err != error.FloorPreparationRequired) return err;
@@ -2449,31 +2494,26 @@ pub const Store = struct {
                 if (work.select.target == null and !entry.lane.homes(&session)) return .{ .next = .{ .select = .{ .target = session, .skip = work.select.skip } } };
                 inputs[0] = T.input(entry.lane, admission_kind, session, 0, if (work.select.skip == null) preparation else null, &contexts[0]);
                 inputs[0].offer = work.select.offer;
+                inputs[0].starting = starting;
                 break :width 1;
-            } else width: {
-                const run = entry.lane.oldestAdmissionPicks(admission_kind, work.select.skip, picks[0..@min(batch.out.len, picks.len)]);
-                var count: usize = 0;
-                for (run) |pick| {
-                    const slot = if (count == 0 and work.select.skip == null) preparation else null;
-                    inputs[count] = T.input(entry.lane, admission_kind, pick.session, count, slot, &contexts[count]);
-                    count += 1;
-                }
-                if (count == 0) return .{ .done = 0 };
-                break :width count;
-            };
-            inputs[0].starting = starting;
+            } else model_admission_domain.AdmitModel.Input.cohort(entry.lane, admission_kind, work.select.skip, preparation, starting, picks[0..@min(batch.out.len, picks.len)], &inputs, &contexts).len;
+            if (width == 0) return .{ .done = 0 };
             var stale: T.Stale = .{};
             const pass = try T.admit(entry, inputs[0..width], preparation, faults, batch, &stale);
-            if (ready.trusted() and stale.indices.len != 0) {
-                var reader = ReadAccess.open(entry);
-                defer reader.deinit();
-                errdefer ready.distrust();
-                for (stale.indices.slice()) |i| try entry.lane.destination().refreshModel(&reader, inputs[i].session, stale.stopped.isSet(i), store.servedSet());
-            }
+            try refreshStaleModels(entry, &stale);
             if (pass == .next or pass.done != 0 or preparation.pending() or cold or work.select.target != null) return pass;
             if (refreshed) ready.distrust();
             refreshed = true;
         }
+    }
+
+    fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
+        const ready = &entry.lane.ready;
+        if (!ready.trusted() or stale.len == 0) return;
+        var reader = ReadAccess.open(entry);
+        defer reader.deinit();
+        errdefer ready.distrust();
+        for (stale.sessions[0..stale.len], 0..) |session, i| try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
     }
 
     fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
@@ -3051,7 +3091,7 @@ pub const Store = struct {
     }
 
     pub fn dispatchWork(self: *Store, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
-        return self.queue().run(surveyLanesHeld, self.bind(), .{ paused, capacity });
+        return self.queue().runSettled(surveyLanesHeld, self.bind(), .{ paused, capacity });
     }
 
     fn surveyLanesHeld(lane: *Lane, paused: bool, capacity: action_domain.Capacity) !DispatchWork {
@@ -3623,7 +3663,7 @@ pub const Store = struct {
     }
 
     pub fn durableTicketWithTiming(self: *Store, timed: bool) error{StoreFenced}!TicketSet {
-        return self.queue().run(ticketsHeld, self.bind(), .{timed});
+        return self.queue().runSettled(ticketsHeld, self.bind(), .{timed});
     }
 
     fn ticketsHeld(first: *Lane, timed: bool) error{StoreFenced}!TicketSet {
@@ -3642,7 +3682,7 @@ pub const Store = struct {
     }
 
     pub fn durableTicketFor(self: *Store, session: *const change_ring.Id, timed: bool) error{StoreFenced}!Ticket {
-        return self.queue().run(durableTicketHeld, self.bindTo(session), .{timed});
+        return self.queue().runSettled(durableTicketHeld, self.bindTo(session), .{timed});
     }
 
     fn durableTicketHeld(lane: *Lane, timed: bool) error{StoreFenced}!Ticket {
@@ -4133,7 +4173,7 @@ pub const Lane = struct {
     outbox: change_ring.Outbox = .{},
     survey: Survey = .{},
     staged: u64 = 0,
-    const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch };
+    const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
 
     pub fn current(lane: *const Lane) bool {
         _ = lane.host.lockChanges();
@@ -4157,6 +4197,11 @@ pub const Lane = struct {
             .core, .action => lane.ready.coreWorkReady(),
             .retry => true,
         };
+    }
+
+    pub fn requestStarting(lane: *Lane, start: ?historical_domain.RequestStart) ?model_admission_domain.AdmitModel.Starting {
+        const chosen = start orelse return null;
+        return if (lane.engine.batches()) .{ .start = chosen, .selector = lane.host.storedSelector() } else null;
     }
 
     pub fn oldestAdmissionPicks(lane: *Lane, kind: ModelAdmissionKind, skip: ?change_ring.Id, picks: []ready_set.Pick) []ready_set.Pick {
@@ -4249,9 +4294,13 @@ pub const Lane = struct {
         return false;
     }
 
-    fn settleBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Settlement {
+    fn requestBatch(context: *anyopaque, follow: ?*anyopaque) Queue.Proof {
         const lane = fromContext(context);
-        return Store.settleForObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
+        return Store.requestObservation(lane, .queue_observation, @ptrCast(@alignCast(follow)));
+    }
+
+    fn waitBatch(context: *anyopaque, serial: u64) Queue.Settlement {
+        return Store.waitObservation(fromContext(context), serial);
     }
 
     pub fn driveSet(set: []Queue.SetItem) void {
@@ -4269,11 +4318,23 @@ pub const Lane = struct {
             };
             count += 1;
         }
-        if (count != 0) engine_api.driveSet(members[0..count]);
+        if (count == 0) return;
+        if (comptime !metrics_enabled) {
+            engine_api.driveSet(members[0..count]);
+            return;
+        }
+        const lane: *Lane = for (set) |item| {
+            if (item.began) break fromContext(item.context);
+        } else unreachable;
+        const io: std.Io = lane.host.io;
+        const started: std.Io.Timestamp = std.Io.Clock.awake.now(io);
+        engine_api.driveSet(members[0..count]);
+        lane.noteSet(count, @intCast(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
     }
 
     pub fn forgetEmptyMail(lane: *Lane) void {
         lane.shard.forgetEmptyMail();
+        lane.host.peerCommitted();
     }
 
     pub fn emptyMail(lane: *Lane) ?*std.EnumSet(Shard.MailIndex) {
@@ -4345,6 +4406,14 @@ pub const Lane = struct {
 
     pub fn noteCohort(lane: *Lane, name: []const u8, members: usize, before: mysql_metrics.Sample) void {
         if (lane.engine == .mysql) lane.engine.mysql.noteCohort(name, members, before);
+    }
+
+    pub fn noteSet(lane: *Lane, width: usize, wall_ns: u64) void {
+        if (lane.engine == .mysql) lane.engine.mysql.noteSet(width, wall_ns);
+    }
+
+    pub fn notePages(lane: *Lane, joined: usize, fallbacks: usize) void {
+        if (lane.engine == .mysql) lane.engine.mysql.notePages(joined, fallbacks);
     }
 
     fn landGroupTickets(lane: *Lane, cut: Syncer.Cut) void {
@@ -4972,6 +5041,7 @@ pub const BatchExecutor = struct {
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
         const lane = executor.lane;
+        lane.forgetEmptyMail();
         const rolled_back = lane.engine == .mysql and lane.engine.mysql.rolledBackGroup();
         _ = @errorName(lane.classify(err));
         if (rolled_back) return;

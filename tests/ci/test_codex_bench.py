@@ -2,7 +2,7 @@ import asyncio
 import unittest
 from pathlib import Path
 
-from codex_bench import Adapter
+from codex_bench import Adapter, generator_budget
 
 
 class LedgerTest(unittest.TestCase):
@@ -61,3 +61,13 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ExceptionGroup) as caught:
                     await adapter.serve(reader, None)
                 self.assertIsInstance(caught.exception.exceptions[0], error)
+
+
+class CpuTest(unittest.TestCase):
+    def test_logical_budget_and_physical_separation(self):
+        siblings = {cpu: cpu % 16 for cpu in range(32)}
+        self.assertEqual(generator_budget('0-9', '12-15,28-31', siblings), 8)
+        self.assertEqual(generator_budget('0-11', '14,15', siblings), 2)
+        for cpus in ('14,30', '16,17', '14,15,32', '14,15,9-8'):
+            with self.subTest(cpus=cpus), self.assertRaises(ValueError):
+                generator_budget('0-9', cpus, siblings)

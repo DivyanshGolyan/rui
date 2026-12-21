@@ -1,30 +1,56 @@
 # Memory
 
-The README promises that 1,000 agents run in 8.5 MB.
-This page says what that number measures and what it leaves out.
+The README says 1,000 agents run in 13 MB.
+This page says what that measures and what it leaves out.
 
 ## What every release measures
 
-Each release's notes carry a **Host memory** table, measured on the released Linux x86-64 executable on a GitHub-hosted Ubuntu runner by [the memory gate](../tests/ci/host_memory.py).
-A release is not published if 1,000 agents waiting on the model take more than 8,500,000 bytes, or if each waiting agent costs more than 4,096 bytes.
-It is also not published if the Host's private memory peaks above 13,000,000 bytes while 1,000 agents run the mixed workload (model replies, Bash, history reads and skills) of the performance bench.
-Memory is Linux private memory (`Private_Dirty` in `/proc/PID/smaps_rollup`): pages only this Host holds, without shared program code.
-Rui 0.105.8 measured 7.45 MB for 1,000 waiting agents, 5.03 MB for 100, and 2.53 MB for an empty Host; each added agent cost about 2,700 bytes.
+Each release runs 1,000 agents for 90 seconds on a GitHub-hosted Linux runner and samples the Host's memory once a second.
+The agents work the whole time.
+Each one runs turn after turn: it streams an answer from a fake model, then runs a Bash command, reads its history or invokes a skill, and calls the model again.
+If the peak is above 13,000,000 bytes, the release is not published.
+Rui 0.177.8 peaked at 11.2 MB.
+
+The same gate also holds 1,000 agents waiting on the model.
+They must take less than 8,500,000 bytes, and each one less than 4,096 bytes.
+Rui 0.177.8 took 8.3 MB for 1,000 waiting agents, 5.9 MB for 100, and 2.7 MB with none.
+
+Memory is `Private_Dirty` from `/proc/PID/smaps_rollup`: the pages only the Host process holds.
+[host_memory.py](../tests/ci/host_memory.py) is the gate and [mixed_workload.py](../tests/ci/mixed_workload.py) is the workload.
+Each release's notes carry the **Host memory** table.
+
+## More agents, and MySQL
+
+On 20 December 2026 one desktop machine (Ryzen 9950X) ran the same workload on `main` at a776720.
+
+| Store | Agents | Peak Host memory | Tool overhead, p99 |
+| --- | ---: | ---: | ---: |
+| SQLite | 1,000 | 12.0 MB | 40 ms |
+| SQLite | 2,000 | 15.7 MB | 88 ms |
+| MySQL | 1,000 | 9.1 MB | 74 ms |
+| MySQL | 1,500 | 11.0 MB | 180 ms |
+
+Every call the workload owed was made and checked against the Store.
+Tool overhead is the time the Host adds to a tool call beyond the tool's own run time.
+On SQLite, 1,000 more agents cost about 4 MB.
+The Host takes less memory with MySQL because the page cache lives in the MySQL server.
+One Host stops gaining throughput near 230 model calls a second on SQLite, between 2,000 and 3,000 of these agents.
+On MySQL over one connection it stops near 150 calls a second, about 1,800 agents.
+MySQL 8.4 ran on 4 cores with a 6 GB buffer pool, durable commits and 0.15 ms of added network delay each way.
 
 ## What the number leaves out
 
-- **Waiting, not working.** The agents are waiting on a model's answer.
-  A running Bash command, a streaming answer, a model or MCP listing and other work in flight hold more memory while they run.
-- **One Host only.** Bash commands, MCP servers and the terminal UI are separate processes.
+- **Other processes.** Bash commands, MCP servers, the MySQL server and the terminal UI are separate processes.
   An open terminal UI added 9 to 12 MB on macOS on 26 November 2026 (rui 0.97.1), depending on window size.
-- **Linux accounting.** macOS reports physical footprint, which also charges system libraries' writable data and relocated constants to the process.
-  On 26 November 2026 (rui 0.97.1, Apple M1 Pro), Activity Monitor showed a Host with 100 waiting agents at about 6 MB, and an idle Host with a real Store and settings at about 7.6 MB.
-- **Warm caches.** A Host that has done work keeps SQLite prepared statements and pages, up to fixed limits, so it settles above a fresh one.
-  [#2813](https://github.com/DivyanshGolyan/rui/issues/2813) records a macOS Host at about 10 MiB after use.
+- **Other workloads.** The fake model's answers are up to 2 KB and Bash output up to 16 KB.
+  Listing models or MCP tools holds 2 to 4 MB more while the list loads.
+- **macOS.** macOS reports physical footprint, which also counts system libraries' writable data.
+  On 26 November 2026 (rui 0.97.1, Apple M1 Pro), Activity Monitor showed a Host with 100 waiting agents at about 6 MB.
 
 ## Comparison with other harnesses
 
-[Rui: a hundred agents in 6 MB](https://divyanshgolyan.com/posts/hundred-agents/) compares 100 waiting agents across harnesses on one Mac on 26 November 2026, counting physical footprint at rui 0.97.1.
+The comparisons hold agents waiting on the model, the state every harness here can be put in.
+[The hundred-agents post](https://divyanshgolyan.com/posts/hundred-agents/) compares 100 waiting agents across harnesses on one Mac on 26 November 2026, counting physical footprint at rui 0.97.1.
 Rui's Host took 6 MB; the next lightest, Codex app-server, took 168 MB.
 The post describes its method in full.
 

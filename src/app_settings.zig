@@ -138,7 +138,7 @@ version: []const u8 = "",
 upgrade_buffer: [upgrade_status.max_line_bytes]u8 = undefined,
 profile_buffer: [160]u8 = undefined,
 profile_text: []const u8 = "unavailable",
-profile_enabled: ?bool = null,
+profile_mode: ?profile.Mode = null,
 
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
@@ -316,30 +316,38 @@ pub fn show(self: *Self) !void {
     if (self.backend) |backend| if (backend.check_updates) |check| check(backend.context);
 }
 
+const profile_labels = [_][]const u8{ "Off", "Timings", "Timings + memory" };
+
 fn readProfile(self: *Self) void {
     self.profile_text = "unavailable";
-    self.profile_enabled = null;
+    self.profile_mode = null;
     self.failures.set(.profiling, null);
     const local = (self.backend orelse return).profiling orelse return;
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&path);
     const status = profile.status(local.io, local.home, fixed.allocator()) catch return;
-    const mode: []const u8 = if (!status.enabled) "off" else if (status.local_writer == .failed) "recording incomplete" else if (status.local_writer == .inactive) "on (inactive here)" else switch (status.host) {
-        .pending => "on (Host pending)",
-        .partial => "on (client only)",
-        .observed => "on (Host observed)",
-        .mixed => "on (partial Host timings)",
+    const mode = status.mode();
+    self.profile_mode = mode;
+    const detail: []const u8 = if (mode == .off) "" else if (status.local_writer == .failed) " (recording incomplete)" else if (status.local_writer == .inactive) " (inactive here)" else switch (status.host) {
+        .pending => " (Host pending)",
+        .partial => " (client only)",
+        .observed => " (Host observed)",
+        .mixed => " (partial Host timings)",
     };
-    self.profile_enabled = status.enabled;
     const size = @import("byte_size.zig");
     var used: [size.max_text_bytes]u8 = undefined;
     var limit: [size.max_text_bytes]u8 = undefined;
-    self.profile_text = std.fmt.bufPrint(&self.profile_buffer, "{s} · {s} / {s} · rui profile status", .{ mode, size.text(status.used_bytes, &used), size.text(status.limit_bytes, &limit) }) catch unreachable;
+    self.profile_text = std.fmt.bufPrint(&self.profile_buffer, "{s}{s} · {s} / {s} · rui profile status", .{
+        profile_labels[@backingInt(mode)],
+        detail,
+        size.text(status.used_bytes, &used),
+        size.text(status.limit_bytes, &limit),
+    }) catch unreachable;
 }
 
-fn setProfile(self: *Self, enabled: bool) void {
+fn setProfile(self: *Self, mode: profile.Mode) void {
     const local = self.backend.?.profiling.?;
-    const result = if (enabled) profile.enable(local.io, local.home, null) else profile.disable(local.io, local.home);
+    const result = profile.setMode(local.io, local.home, mode);
     self.readProfile();
     result catch self.failures.set(.profiling, " · change failed");
 }
@@ -463,7 +471,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     if (row == .memory) return;
     if (row == .profiling) {
         self.readProfile();
-        if (self.profile_enabled) |enabled| self.panel.openChoice(&.{ "Off", "On · record local timings" }, @intFromBool(enabled));
+        if (self.profile_mode) |mode| self.panel.openChoice(&profile_labels, @backingInt(mode));
         return ctx.consumeAndRedraw();
     }
     if (row == .mcp) {
@@ -529,7 +537,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
     const self: *Self = @ptrCast(@alignCast(raw));
     const row: Row = @fromBackingInt(@intCast(field));
     if (row == .profiling) {
-        self.setProfile(choice == 1);
+        self.setProfile(@fromBackingInt(@intCast(choice)));
         return ctx.consumeAndRedraw();
     }
     try self.save(ctx, row, switch (row) {
@@ -1997,15 +2005,27 @@ test "App settings Profiling applies explicit choices locally without saving cha
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try page.show();
     page.select(.profiling);
-    try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), "off"));
-    for ([_]bool{ true, false }) |enabled| {
+    try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), "Off ·"));
+    try profile.enableMemory(std.testing.io, home);
+    const modes = [_]profile.Mode{ .timings_memory, .timings, .off, .timings, .timings_memory };
+    for (modes[0 .. modes.len - 1], modes[1..]) |before, after| {
         try press(&page, &ctx, vaxis.Key.enter);
-        try std.testing.expect(page.hasChoice());
-        try press(&page, &ctx, if (enabled) vaxis.Key.down else vaxis.Key.up);
+        const choice = page.panel.cursor.choice.?;
+        try std.testing.expectEqual(@as(usize, @backingInt(before)), choice.selected);
+        try std.testing.expectEqualStrings("Off", choice.list.labels[0]);
+        try std.testing.expectEqualStrings("Timings", choice.list.labels[1]);
+        try std.testing.expectEqualStrings("Timings + memory", choice.list.labels[2]);
+        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), choice.list.labels[choice.selected]));
+        try press(&page, &ctx, if (@backingInt(after) > @backingInt(before)) vaxis.Key.down else vaxis.Key.up);
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(!page.hasChoice());
-        try std.testing.expectEqual(enabled, (try profile.status(std.testing.io, home, arena.allocator())).enabled);
-        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), if (enabled) "on" else "off"));
+        try std.testing.expectEqual(after, (try profile.status(std.testing.io, home, arena.allocator())).mode());
+        const prefix: []const u8 = switch (after) {
+            .off => "Off ·",
+            .timings => "Timings (",
+            .timings_memory => "Timings + memory (",
+        };
+        try std.testing.expect(std.mem.startsWith(u8, page.value(.profiling), prefix));
         try std.testing.expectEqual(0, fixture.save_calls);
     }
 }
