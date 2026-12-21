@@ -2,9 +2,9 @@ const std = @import("std");
 const index_list = @import("index_list.zig");
 const Reserved = @import("os").reserved.Reserved;
 
-pub fn Table(comptime Slot: type) type {
-    const Kind = std.meta.Tag(Slot);
-    comptime std.debug.assert(@backingInt(@as(Kind, .free)) == 0);
+pub fn Table(comptime Slot: type, comptime Shelf: type, comptime shelfOf: fn (*const Slot) Shelf) type {
+    comptime std.debug.assert(@backingInt(@as(std.meta.Tag(Slot), .free)) == 0);
+    comptime std.debug.assert(@backingInt(@as(Shelf, .free)) == 0);
     return struct {
         const Self = @This();
 
@@ -22,7 +22,7 @@ pub fn Table(comptime Slot: type) type {
         const List = struct { ends: index_list.Ends = .{}, count: usize = 0 };
 
         region: Reserved(Entry) = .empty,
-        lists: std.EnumArray(Kind, List) = .initFill(.{}),
+        lists: std.EnumArray(Shelf, List) = .initFill(.{}),
         occupied: usize = 0,
 
         pub fn reserve(calls: usize) !Self {
@@ -61,44 +61,50 @@ pub fn Table(comptime Slot: type) type {
 
         pub fn set(self: *Self, slot: *Slot, value: Slot) void {
             const index = self.indexOf(slot);
-            const from = std.meta.activeTag(slot.*);
-            const to = std.meta.activeTag(value);
-            if (from != to) self.unlink(index, from);
+            const from = shelfOf(slot);
+            const to = shelfOf(&value);
             slot.* = value;
-            if (from != to) self.link(index, to);
+            self.relink(index, from, to);
+        }
+
+        pub fn update(self: *Self, slot: *Slot, context: anytype, comptime apply: fn (@TypeOf(context), *Slot) void) void {
+            const index = self.indexOf(slot);
+            const from = shelfOf(slot);
+            apply(context, slot);
+            self.relink(index, from, shelfOf(slot));
         }
 
         pub fn requeue(self: *Self, slot: *Slot) void {
             const index = self.indexOf(slot);
-            const kind = std.meta.activeTag(slot.*);
-            std.debug.assert(kind != .free);
-            self.unlink(index, kind);
-            self.link(index, kind);
+            const shelf = shelfOf(slot);
+            std.debug.assert(shelf != .free);
+            self.unlink(index, shelf);
+            self.link(index, shelf);
         }
 
-        pub fn count(self: *const Self, kind: Kind) usize {
-            return self.lists.get(kind).count;
+        pub fn count(self: *const Self, shelf: Shelf) usize {
+            return self.lists.get(shelf).count;
         }
 
-        pub fn first(self: *Self, kind: Kind) ?*Slot {
-            const head = self.lists.get(kind).ends.first.index() orelse return null;
+        pub fn first(self: *Self, shelf: Shelf) ?*Slot {
+            const head = self.lists.get(shelf).ends.first.index() orelse return null;
             const slot = &self.entries()[head].slot;
-            std.debug.assert(std.meta.activeTag(slot.*) == kind);
+            std.debug.assert(shelfOf(slot) == shelf);
             return slot;
         }
 
-        pub fn each(self: *Self, kind: Kind) Iterator {
-            return .{ .table = self, .kind = kind, .next_place = self.lists.get(kind).ends.first };
+        pub fn each(self: *Self, shelf: Shelf) Iterator {
+            return .{ .table = self, .shelf = shelf, .next_place = self.lists.get(shelf).ends.first };
         }
 
         pub const Iterator = struct {
             table: *Self,
-            kind: Kind,
+            shelf: Shelf,
             next_place: index_list.Place,
 
             pub fn next(self: *Iterator) ?*Slot {
                 const entry = &self.table.entries()[self.next_place.index() orelse return null];
-                if (std.meta.activeTag(entry.slot) != self.kind) {
+                if (shelfOf(&entry.slot) != self.shelf) {
                     self.next_place = .none;
                     return null;
                 }
@@ -107,61 +113,86 @@ pub fn Table(comptime Slot: type) type {
             }
         };
 
-        fn link(self: *Self, index: usize, kind: Kind) void {
-            if (kind == .free) {
+        fn relink(self: *Self, index: usize, from: Shelf, to: Shelf) void {
+            if (from == to) return;
+            self.unlink(index, from);
+            self.link(index, to);
+        }
+
+        fn link(self: *Self, index: usize, shelf: Shelf) void {
+            if (shelf == .free) {
                 self.occupied -= 1;
                 return;
             }
-            const list = self.lists.getPtr(kind);
+            const list = self.lists.getPtr(shelf);
             Links.append(&list.ends, self.entries(), index);
             list.count += 1;
         }
 
-        fn unlink(self: *Self, index: usize, kind: Kind) void {
-            if (kind == .free) {
+        fn unlink(self: *Self, index: usize, shelf: Shelf) void {
+            if (shelf == .free) {
                 self.occupied += 1;
                 return;
             }
-            const list = self.lists.getPtr(kind);
+            const list = self.lists.getPtr(shelf);
             Links.remove(&list.ends, self.entries(), index);
             list.count -= 1;
         }
     };
 }
 
-const TestSlot = union(enum) { free, red: u8, blue: u8 };
+const TestSlot = union(enum) { free, red: struct { waiting: bool = false }, blue: u8 };
 
-fn expectWalk(table: *Table(TestSlot), kind: std.meta.Tag(TestSlot), expected: []const usize) !void {
-    var walk = table.each(kind);
-    for (expected) |index| try std.testing.expectEqual(table.at(index), walk.next().?);
-    try std.testing.expect(walk.next() == null);
-    try std.testing.expectEqual(expected.len, table.count(kind));
+const TestShelf = enum { free, red, waiting, blue };
+
+fn testShelf(slot: *const TestSlot) TestShelf {
+    return switch (slot.*) {
+        .free => .free,
+        .red => |red| if (red.waiting) .waiting else .red,
+        .blue => .blue,
+    };
 }
 
-test "each kind's list holds exactly its slots, oldest first, through every change" {
-    var entries: [5]Table(TestSlot).Entry = @splat(.{});
-    var table: Table(TestSlot) = .of(&entries);
+const TestTable = Table(TestSlot, TestShelf, testShelf);
+
+fn setWaiting(waiting: bool, slot: *TestSlot) void {
+    slot.red.waiting = waiting;
+}
+
+fn expectWalk(table: *TestTable, shelf: TestShelf, expected: []const usize) !void {
+    var walk = table.each(shelf);
+    for (expected) |index| try std.testing.expectEqual(table.at(index), walk.next().?);
+    try std.testing.expect(walk.next() == null);
+    try std.testing.expectEqual(expected.len, table.count(shelf));
+}
+
+test "each shelf's list holds exactly its slots, oldest first, through every change" {
+    var entries: [5]TestTable.Entry = @splat(.{});
+    var table: TestTable = .of(&entries);
     var prng: std.Random.DefaultPrng = .init(0x51075);
     const random = prng.random();
     var order: [5]u64 = @splat(0);
     var clock: u64 = 0;
     for (0..4_000) |_| {
         const index = random.uintLessThan(usize, entries.len);
-        const value: TestSlot = switch (random.uintLessThan(u8, 3)) {
+        const slot = table.at(index);
+        const before = testShelf(slot);
+        if (slot.* == .red and random.boolean()) {
+            table.update(slot, random.boolean(), setWaiting);
+        } else table.set(slot, switch (random.uintLessThan(u8, 3)) {
             0 => .free,
-            1 => .{ .red = @intCast(index) },
+            1 => .{ .red = .{ .waiting = random.boolean() } },
             else => .{ .blue = @intCast(index) },
-        };
-        if (std.meta.activeTag(table.at(index).*) != std.meta.activeTag(value)) {
+        });
+        if (testShelf(slot) != before) {
             clock += 1;
             order[index] = clock;
         }
-        table.set(table.at(index), value);
         var occupied: usize = 0;
-        inline for (.{ .red, .blue }) |kind| {
+        inline for (.{ .red, .waiting, .blue }) |shelf| {
             var expected: [5]usize = undefined;
             var len: usize = 0;
-            for (entries, 0..) |entry, i| if (std.meta.activeTag(entry.slot) == kind) {
+            for (entries, 0..) |entry, i| if (testShelf(&entry.slot) == shelf) {
                 expected[len] = i;
                 len += 1;
             };
@@ -170,44 +201,59 @@ test "each kind's list holds exactly its slots, oldest first, through every chan
                     return by[a] < by[b];
                 }
             }.lessThan);
-            try expectWalk(&table, kind, expected[0..len]);
+            try expectWalk(&table, shelf, expected[0..len]);
             occupied += len;
         }
         try std.testing.expectEqual(occupied, table.occupied);
     }
 }
 
-test "a walk survives freeing the slot it visits and stops at a slot that changed kind ahead of it" {
-    var entries: [3]Table(TestSlot).Entry = @splat(.{});
-    var table: Table(TestSlot) = .of(&entries);
-    for (0..3) |i| table.set(table.at(i), .{ .red = @intCast(i) });
+test "a walk survives freeing the slot it visits and stops at a slot that changed shelf ahead of it" {
+    var entries: [3]TestTable.Entry = @splat(.{});
+    var table: TestTable = .of(&entries);
+    for (0..3) |i| table.set(table.at(i), .{ .red = .{} });
     var walk = table.each(.red);
     const visited = walk.next().?;
     table.set(visited, .free);
     try std.testing.expectEqual(table.at(1), walk.next().?);
-    table.set(table.at(2), .{ .blue = 2 });
+    table.update(table.at(2), true, setWaiting);
     try std.testing.expect(walk.next() == null);
     try expectWalk(&table, .red, &.{1});
-    try expectWalk(&table, .blue, &.{2});
+    try expectWalk(&table, .waiting, &.{2});
+}
+
+test "a walk that updates the slot it visits reaches every other one" {
+    var entries: [3]TestTable.Entry = @splat(.{});
+    var table: TestTable = .of(&entries);
+    for (0..3) |i| table.set(table.at(i), .{ .red = .{ .waiting = true } });
+    var walk = table.each(.waiting);
+    for (0..3) |i| {
+        const visited = walk.next().?;
+        try std.testing.expectEqual(table.at(i), visited);
+        table.update(visited, false, setWaiting);
+    }
+    try std.testing.expect(walk.next() == null);
+    try expectWalk(&table, .waiting, &.{});
+    try expectWalk(&table, .red, &.{ 0, 1, 2 });
 }
 
 test "extending keeps every slot and list in place" {
-    var table: Table(TestSlot) = try .reserve(4);
+    var table: TestTable = try .reserve(4);
     defer table.deinit();
     try table.grow(2);
-    table.set(table.at(1), .{ .red = 1 });
+    table.set(table.at(1), .{ .red = .{} });
     const second = table.at(1);
     try table.grow(4);
     try std.testing.expectEqual(second, table.at(1));
-    table.set(table.at(3), .{ .red = 3 });
+    table.set(table.at(3), .{ .red = .{} });
     try expectWalk(&table, .red, &.{ 1, 3 });
 }
 
 test "zeroed entries are free slots on no list" {
-    var entries: [3]Table(TestSlot).Entry = undefined;
+    var entries: [3]TestTable.Entry = undefined;
     @memset(std.mem.asBytes(&entries), 0);
-    var table: Table(TestSlot) = .of(&entries);
+    var table: TestTable = .of(&entries);
     try std.testing.expect(table.first(.red) == null and table.occupied == 0);
-    table.set(table.at(2), .{ .red = 2 });
+    table.set(table.at(2), .{ .red = .{} });
     try std.testing.expectEqual(table.at(2), table.first(.red).?);
 }
