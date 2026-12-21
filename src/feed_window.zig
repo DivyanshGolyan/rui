@@ -786,6 +786,15 @@ pub const Window = struct {
         self.revision +%= 1;
     }
 
+    pub fn beginScan(self: *Window, read: @import("feed_reads.zig").Read) bool {
+        switch (read) {
+            .opening => self.last_scanned_step = null,
+            .scan => {},
+            .fill_above, .fill_below, .permission, .hint => return false,
+        }
+        return true;
+    }
+
     pub fn observeTail(self: *Window, incoming: ?StepRange, detached: bool) void {
         const previous = self.last_scanned_step;
         self.last_scanned_step = if (incoming) |range| .from(range.last) else null;
@@ -860,6 +869,14 @@ pub const Window = struct {
     fn rememberGroup(self: *Window, range: StepRange) Error!void {
         const first = Key.from(range.first);
         if (!self.tools.groupOpen(first)) self.tools.groups.put(self.tools.allocator, first, {}) catch return error.WindowFull;
+    }
+
+    pub fn pageMembers(self: *const Window, read: @import("feed_reads.zig").Read) ?StepRange {
+        return switch (read) {
+            .fill_above => self.moreMembers(true),
+            .fill_below => self.moreMembers(false),
+            .opening, .scan, .permission, .hint => null,
+        };
     }
 
     pub fn moreMembers(self: *const Window, backward: bool) ?StepRange {
