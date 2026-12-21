@@ -428,6 +428,7 @@ class KittyGraphics:
 
 
 class ScreenCapture:
+    cell_pixels = CELL_PIXELS
 
     def __init__(self, columns=80, rows=24, *, reply=None, background=None, foreground=None, color_scheme="dark"):
         if color_scheme not in ("dark", "light"):

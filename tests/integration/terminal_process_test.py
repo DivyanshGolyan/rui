@@ -114,7 +114,6 @@ class TerminalProcessTest(unittest.TestCase):
         import re
         import tty
         from human_cli_fixture import resize_live
-        from terminal_process import register_capture
         from terminal_screen import FENCE_BASE, RESIZE_RESET, SETTLED_PREFIX
 
         for drawn, accepted in ((b"w" * 120, True), (b"narrow", False)):
@@ -125,7 +124,6 @@ class TerminalProcessTest(unittest.TestCase):
                 tty.setraw(slave)
                 capture = ScreenCapture(80, 24, reply=lambda data: None)
                 self.addCleanup(capture.free)
-                register_capture(master, capture)
                 os.write(slave, RESIZE_RESET + b"\x1b[?2026h\x1b[H" + drawn + b"\x1b[?2026l")
 
                 def settle():

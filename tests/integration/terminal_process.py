@@ -135,11 +135,10 @@ def read_into(master, feed):
 
 
 def resize_live(master, capture, columns, rows, *, pump=None, signal_process=None, on_silent=None, timeout=15):
-    from terminal_screen import CELL_PIXELS
     pump = pump or read_into(master, capture.feed)
     generation, reset = capture.generation, capture.reset_generation
-    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack(
-        "HHHH", rows, columns, columns * CELL_PIXELS[0], rows * CELL_PIXELS[1]))
+    width, height = capture.cell_pixels
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, columns * width, rows * height))
     capture.resize(columns, rows)
     if signal_process is not None:
         signal_process.send_signal(signal.SIGWINCH)

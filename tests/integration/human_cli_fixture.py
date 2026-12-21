@@ -203,7 +203,7 @@ def resize_live(master, columns, rows, *, capture=None, feed=None, signal_proces
         master, capture, columns, rows, signal_process=signal_process, timeout=timeout,
         pump=terminal_process_module.read_into(master, feed or capture.feed),
         on_silent=lambda: print(terminal_stall_evidence(master), file=sys.stderr, flush=True))
-    settled = settled_frame(master, timeout=timeout)
+    settled = settled_frame(master, timeout=timeout, capture=capture, feed=feed)
     drawn = max(cell_width(line.rstrip()) for line in settled.split("\n"))
     assert columns <= before or drawn > before, ("settled frame still drawn at the old width", before, columns, settled)
     return settled
@@ -247,10 +247,11 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None, caller=None):
 _fences = itertools.count(1)
 
 
-def settled_frame(master, keys=b"", timeout=15, *, output=None):
+def settled_frame(master, keys=b"", timeout=15, *, output=None, capture=None, feed=None):
     from terminal_screen import FENCES, fence_key
     assert not keys.endswith(b"\x1b"), "a bare Esc joins the fence as Alt; send terminal_screen.ESCAPE"
-    capture = terminal_capture(master)
+    capture = capture or terminal_capture(master)
+    feed = feed or capture.feed
     fence = next(_fences) % FENCES
     os.write(master, keys + fence_key(fence))
     deadline = time.monotonic() + timeout
@@ -265,7 +266,7 @@ def settled_frame(master, keys=b"", timeout=15, *, output=None):
         assert chunk, ("terminal closed before the TUI settled", keys)
         if output is not None:
             output.extend(chunk)
-        capture.feed(chunk)
+        feed(chunk)
     return capture.settled_frame
 
 
