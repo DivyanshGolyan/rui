@@ -47,11 +47,19 @@ runs:
       if: ${{ steps.requirements.outputs.node == 'true' }}
       with:
         node-version: '22'
+        cache: npm
+        cache-dependency-path: |
+          clients/ts/package-lock.json
+          tests/integration/mcp_sdk/package-lock.json
     - name: Install the TypeScript client's dependencies
       if: ${{ steps.requirements.outputs.node == 'true' }}
       shell: bash
       working-directory: clients/ts
       run: npm ci --ignore-scripts --no-audit --no-fund
+    - name: Install the real MCP SDK fixture
+      if: ${{ steps.requirements.outputs.mcp_sdk == 'true' }}
+      shell: bash
+      run: python3 tests/integration/mcp_sdk/prepare.py
     - name: Install the selected Python fixture dependencies
       if: ${{ steps.requirements.outputs.python == 'true' }}
       shell: bash

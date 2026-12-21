@@ -84,3 +84,28 @@ class SettingsRefusalTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class RealMcpSdkFixtureTest(unittest.TestCase):
+    def test_acceptance_never_installs_the_sdk_and_names_the_preparation_step(self):
+        import os
+        import tempfile
+        from mcp_sdk import prepare
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = Path(directory) / "bin"
+            bin_dir.mkdir()
+            npm_calls = Path(directory) / "npm-calls"
+            for name, body in (("node", "exit 1"), ("npm", f'echo "$@" >> "{npm_calls}"; exit 1')):
+                tool = bin_dir / name
+                tool.write_text(f"#!/bin/sh\n{body}\n")
+                tool.chmod(0o755)
+            unprepared = {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            with self.assertRaisesRegex(AssertionError, r"mcp_sdk/prepare\.py"):
+                prepare.available(True, unprepared)
+            self.assertFalse(prepare.available(False, unprepared))
+            self.assertFalse(npm_calls.exists())
+            no_node = {"PATH": str(Path(directory) / "empty")}
+            with self.assertRaisesRegex(AssertionError, "requires Node"):
+                prepare.available(True, no_node)
+            self.assertFalse(prepare.available(False, no_node))
