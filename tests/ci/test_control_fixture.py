@@ -32,9 +32,9 @@ class SilentHostTest(unittest.TestCase):
                     control_fixture.raw_request(path, "/v1/message", b"{}")
             finally:
                 listener.close()
-        header, waits = str(raised.exception).split("\n", 1)
-        self.assertEqual(header, f"Host {os.getpid()} gave no answer to /v1/message; where it waits:")
-        self.assertTrue(waits.strip(), waits)
+        header, report = str(raised.exception).split("\n", 1)
+        self.assertEqual(header, f"Host {os.getpid()} gave no answer to /v1/message")
+        self.assertIn(f"Host {os.getpid()} waits:\n", report)
 
 
 class StreamingDisconnectTest(unittest.TestCase):
