@@ -40,7 +40,7 @@ Instruction, skill and AGENTS.md text are public; a private or inconsistent entr
 What a screen draws is decided in the view, never by what Activity holds.
 The optional `view` on `activity_page` defaults to `raw` for transcript readers. The `grouped` and `expanded` views accept the full set of kinds (including boundary aggregates) or the conversation kinds (without aggregates).
 Both views omit inspection details. `grouped` reports consecutive published Tool Results, hosted calls and received peer Messages as one `steps` row when two or more are adjacent. `expanded` returns the individual entries for paging into the run. Open calls remain in the boundary facts.
-A range carries the first position, ordinal and time, plus `last_position`, `last_ordinal`, `last_at` and `count`. The first address is always the older one. Times can go backward.
+A range carries the first position, ordinal and time, plus `last_position`, `last_ordinal`, `last_at` and `count`. The first address is always the older one. Results at the same publication position share its timestamp and have consecutive ordinals starting at one. Times can go backward between publications. An ordinal-zero step occupies its position alone.
 The page limit counts each range once. Continue forward from the last address of the last row and backward from its first address, keeping the captured `end`. A cursor inside a run cuts it at that cursor.
 The terminal combines adjacent ranges when a row between them draws nothing or a new publication extends the run.
 Admission, stop and every terminal outcome claim the existing Session sequence in their owning transaction; there is no copied log or second frontier.
