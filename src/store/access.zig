@@ -1254,7 +1254,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn receiveCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!void {
-            errdefer if (a.peer_mail) store_core.noticeMail(a.lane);
+            errdefer if (a.peer_mail) a.lane.forgetEmptyMail();
             switch (writes.shape) {
                 .plain => {
                     a.receivePass(null);

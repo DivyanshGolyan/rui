@@ -4079,7 +4079,7 @@ pub const Lane = struct {
 
     pub fn forgetEmptyMail(lane: *Lane) void {
         lane.shard.forgetEmptyMail();
-        noticeMail(lane);
+        lane.host.peerCommitted();
     }
 
     pub fn emptyMail(lane: *Lane) ?*std.EnumSet(Shard.MailIndex) {
@@ -4786,7 +4786,7 @@ pub const BatchExecutor = struct {
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
         const lane = executor.lane;
-        noticeMail(lane);
+        lane.forgetEmptyMail();
         const rolled_back = lane.engine == .mysql and lane.engine.mysql.rolledBackGroup();
         _ = @errorName(lane.classify(err));
         if (rolled_back) return;
@@ -4965,10 +4965,6 @@ pub const Announcement = union(enum) {
     message: struct { callback: Store.MessageCommitted, admission: Store.MessageAdmission },
     creation: struct { callback: Store.CreationCommitted, session: []const u8 },
 };
-
-pub fn noticeMail(lane: *Lane) void {
-    lane.host.peerCommitted();
-}
 
 pub fn announce(lane: *Lane, announcement: Announcement) void {
     const values = &lane.shard.transaction;
