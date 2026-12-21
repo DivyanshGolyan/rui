@@ -16,6 +16,7 @@ const content_string = @import("../../content_string.zig");
 const command_reply = @import("../../command_reply.zig");
 const core_tools = @import("../../core_tools.zig");
 const mail_seat = @import("../mail_seat.zig");
+const poll = @import("test_poll");
 const wire_request = @import("../../wire_request.zig");
 const Key = ready.Key;
 const count = testing.queryU64;
@@ -1132,8 +1133,8 @@ test "Session mail retries a held child result whose binder failed once, with no
 const Ref = @FieldType(command_reply.AcceptedConfiguration, "session");
 const Binding = @typeInfo(@TypeOf(Store.startAgent)).@"fn".param_types[1].?;
 const Kind = enum { configure, message, start_agent };
-const wait_rounds = 120_000;
-const rounds_per_thread = 120;
+const wait_limit: std.Io.Duration = .fromSeconds(60);
+const rounds_per_thread = 200;
 
 fn childSpec(parent: []const u8) !wire_request.Configuration {
     var spec = try fixtures.testingAgentSpec(&.{}, "bypass");
@@ -1289,21 +1290,27 @@ fn allSet(flags: []const *std.atomic.Value(bool)) bool {
     return true;
 }
 
-fn awaitQueued(storage: *Store) !void {
-    for (0..wait_rounds) |_| {
-        if (mail_seat.queuedForTesting(storage)) return;
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    return error.TimedOut;
+fn seatQueued(storage: *Store) bool {
+    return mail_seat.queuedForTesting(&storage.mailState().seat, storage.io);
 }
 
-fn awaitDone(storage: ?*Store, flags: []const *std.atomic.Value(bool)) !void {
-    for (0..wait_rounds) |_| {
-        if (allSet(flags)) return;
-        if (storage) |db| _ = try db.pollCapturedForTesting(null, .{});
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+fn awaitQueued(storage: *Store) !void {
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), storage, seatQueued);
+}
+
+const DoneWait = struct {
+    storage: ?*Store,
+    flags: []const *std.atomic.Value(bool),
+
+    fn ready(self: DoneWait) !bool {
+        if (allSet(self.flags)) return true;
+        if (self.storage) |db| _ = try db.pollCapturedForTesting(null, .{});
+        return false;
     }
-    return error.TimedOut;
+};
+
+fn awaitDone(storage: ?*Store, flags: []const *std.atomic.Value(bool)) !void {
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, wait_limit), DoneWait{ .storage = storage, .flags = flags }, DoneWait.ready);
 }
 
 fn expectCreated(storage: *Store, creator: *Creator, sessions: u64) !void {
@@ -1373,8 +1380,9 @@ test "mail seat: a parked owner leaves a creating command queued until its next 
             _ = try testing.configureTestSession(&storage, "parked-unrelated");
             try storage.settle();
             try std.testing.expect(!creator.done.load(.acquire));
-            try std.testing.expect(mail_seat.queuedForTesting(&storage));
-            try awaitDone(&storage, &.{&creator.done});
+            try std.testing.expect(seatQueued(&storage));
+            _ = try storage.pollCapturedForTesting(null, .{});
+            try awaitDone(null, &.{&creator.done});
             thread.join();
             try storage.settle();
             ownership.end();
@@ -1404,7 +1412,7 @@ test "mail seat: owner exit answers a queued creating command before the deferra
             ownership.end();
             try awaitDone(null, &.{&creator.done});
             thread.join();
-            try std.testing.expectEqual(@as(std.Thread.Id, 0), storage.mailState().driver.load(.monotonic));
+            try std.testing.expectEqual(@as(std.Thread.Id, 0), storage.mailState().seat.driver.load(.monotonic));
             try storage.settle();
             try expectCreated(&storage, &creator, before + 1);
         }
@@ -1462,7 +1470,7 @@ test "mail seat: a replayed create answers its first Session and joiners share o
     }.run);
 }
 
-test "mail seat: two threads without an owner each finish 120 creates" {
+test "mail seat: two threads without an owner each finish 200 creates" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1485,29 +1493,35 @@ test "mail seat: two threads without an owner each finish 120 creates" {
     }.run);
 }
 
-const seat_rounds = 2_000;
+const Serving = struct {
+    seat: *mail_seat.Seat,
+    io: std.Io,
+    ran: *std.atomic.Value(bool),
 
-const Pair = struct {
-    storage: *Store,
-    counter: *std.atomic.Value(u64),
-    arrived: *std.atomic.Value(u64),
-    done: std.atomic.Value(bool) = .init(false),
+    fn run(self: *Serving) void {
+        mail_seat.serve(self.seat, self.io, null, mark, .{self.ran});
+    }
 
-    fn run(self: *Pair) void {
-        for (0..seat_rounds) |round| {
-            _ = mail_seat.serve(self.storage, bump, .{self.counter});
-            _ = self.arrived.fetchAdd(1, .acq_rel);
-            while (self.arrived.load(.acquire) < 2 * (round + 1)) std.Thread.yield() catch {};
-        }
-        self.done.store(true, .release);
+    fn mark(ran: *std.atomic.Value(bool)) void {
+        ran.store(true, .release);
     }
 };
 
-fn bump(counter: *std.atomic.Value(u64)) void {
-    _ = counter.fetchAdd(1, .monotonic);
+const Marker = struct {
+    request: mail_seat.Request = .{ .run = run },
+    ran: std.atomic.Value(bool) = .init(false),
+
+    fn run(request: *mail_seat.Request) void {
+        const self: *Marker = @fieldParentPtr("request", request);
+        self.ran.store(true, .release);
+    }
+};
+
+fn seatFree(seat: *mail_seat.Seat) bool {
+    return seat.driver.load(.acquire) == 0;
 }
 
-test "mail seat: two threads without an owner meet 2000 times, each handing off one request per round" {
+test "mail seat: a request queued during the driver's re-check window is run by that driver" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1515,16 +1529,23 @@ test "mail seat: two threads without an owner meet 2000 times, each handing off 
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var counter = std.atomic.Value(u64).init(0);
-            var arrived = std.atomic.Value(u64).init(0);
-            var left: Pair = .{ .storage = &storage, .counter = &counter, .arrived = &arrived };
-            var right: Pair = .{ .storage = &storage, .counter = &counter, .arrived = &arrived };
-            const left_thread = try std.Thread.spawn(.{}, Pair.run, .{&left});
-            const right_thread = try std.Thread.spawn(.{}, Pair.run, .{&right});
-            try awaitDone(null, &.{ &left.done, &right.done });
-            left_thread.join();
-            right_thread.join();
-            try std.testing.expectEqual(@as(u64, 2 * seat_rounds), counter.load(.acquire));
+            const io = std.testing.io;
+            const seat = &storage.mailState().seat;
+            var pause: mail_seat.Pause = .{};
+            seat.pause = &pause;
+            defer seat.pause = null;
+            var first_ran = std.atomic.Value(bool).init(false);
+            var serving: Serving = .{ .seat = seat, .io = io, .ran = &first_ran };
+            const thread = try std.Thread.spawn(.{}, Serving.run, .{&serving});
+            defer thread.join();
+            defer pause.release.set(io);
+            try poll.waitUntil(io, poll.after(io, wait_limit), &pause.reached, poll.isSet);
+            var late: Marker = .{};
+            mail_seat.enqueueForTesting(seat, io, &late.request);
+            pause.release.set(io);
+            try poll.waitUntil(io, poll.after(io, wait_limit), &late.ran, poll.isSet);
+            try poll.waitUntil(io, poll.after(io, wait_limit), seat, seatFree);
+            try std.testing.expect(first_ran.load(.acquire));
         }
     }.run);
 }

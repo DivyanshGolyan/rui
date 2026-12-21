@@ -1,6 +1,5 @@
 const std = @import("std");
-const core = @import("Store.zig");
-const Store = core.Store;
+const builtin = @import("builtin");
 
 pub const Request = struct {
     run: *const fn (*Request) void,
@@ -14,85 +13,116 @@ pub const Requests = struct {
     tail: ?*Request = null,
 };
 
+pub const Pause = struct {
+    reached: std.atomic.Value(bool) = .init(false),
+    release: std.Io.Event = .unset,
+};
+
+pub const Announce = struct {
+    context: *anyopaque,
+    run: *const fn (*anyopaque) void,
+};
+
+pub const Seat = struct {
+    driver: std.atomic.Value(std.Thread.Id) = .init(0),
+    requests: Requests = .{},
+    pause: if (builtin.is_test) ?*Pause else void = if (builtin.is_test) null else {},
+};
+
 pub const Ownership = struct {
-    db: *Store,
+    seat: *Seat,
+    io: std.Io,
 
     pub fn end(self: Ownership) void {
-        const state = self.db.mailState();
-        state.driver.store(0, .release);
-        driveSeat(self.db, state, std.Thread.getCurrentId());
+        self.seat.driver.store(0, .release);
+        driveSeat(self.seat, self.io, std.Thread.getCurrentId());
     }
 };
 
-pub fn acquire(db: *Store) Ownership {
-    const state = db.mailState();
+pub fn acquire(seat: *Seat, io: std.Io) Ownership {
     const me = std.Thread.getCurrentId();
-    std.debug.assert(state.driver.load(.monotonic) != me);
-    acquireSpin(state, me);
-    return .{ .db = db };
+    std.debug.assert(seat.driver.load(.monotonic) != me);
+    acquireSpin(seat, me);
+    return .{ .seat = seat, .io = io };
 }
 
-pub fn serve(db: *Store, comptime body: anytype, args: anytype) ReturnOf(body) {
-    const state = db.mailState();
+pub fn serve(
+    seat: *Seat,
+    io: std.Io,
+    announce: ?Announce,
+    comptime body: anytype,
+    args: anytype,
+) ReturnOf(body) {
     const me = std.Thread.getCurrentId();
-    if (state.driver.load(.monotonic) == me) return @call(.auto, body, args);
+    if (seat.driver.load(.monotonic) == me) return @call(.auto, body, args);
     const Call = CallOf(body, @TypeOf(args));
     var call: Call = .{ .request = .{ .run = Call.run }, .args = args };
-    enqueue(db, state, &call.request);
-    db.peerCommitted();
-    driveSeat(db, state, me);
-    call.request.done.waitUncancelable(db.io);
+    enqueue(seat, io, &call.request);
+    if (announce) |wake| wake.run(wake.context);
+    driveSeat(seat, io, me);
+    call.request.done.waitUncancelable(io);
     return call.result;
 }
 
-pub fn runQueued(db: *Store, state: *core.MailState) bool {
+pub fn runQueued(seat: *Seat, io: std.Io) bool {
     var ran = false;
-    while (pop(db, state)) |request| {
+    while (pop(seat, io)) |request| {
         request.run(request);
-        request.done.set(db.io);
+        request.done.set(io);
         ran = true;
     }
     return ran;
 }
 
-pub fn queuedForTesting(db: *Store) bool {
-    return queued(db, db.mailState());
+pub fn queuedForTesting(seat: *Seat, io: std.Io) bool {
+    comptime std.debug.assert(builtin.is_test);
+    return queued(seat, io);
 }
 
-fn driveSeat(db: *Store, state: *core.MailState, me: std.Thread.Id) void {
-    while (state.driver.cmpxchgStrong(0, me, .acquire, .monotonic) == null) {
-        _ = runQueued(db, state);
-        state.driver.store(0, .release);
-        // A request appended after the last pop but before the release must not be stranded.
-        if (!queued(db, state)) return;
+pub fn enqueueForTesting(seat: *Seat, io: std.Io, request: *Request) void {
+    comptime std.debug.assert(builtin.is_test);
+    enqueue(seat, io, request);
+}
+
+fn driveSeat(seat: *Seat, io: std.Io, me: std.Thread.Id) void {
+    while (seat.driver.cmpxchgStrong(0, me, .acquire, .monotonic) == null) {
+        _ = runQueued(seat, io);
+        seat.driver.store(0, .release);
+        if (comptime builtin.is_test) {
+            if (seat.pause) |pause| {
+                pause.reached.store(true, .release);
+                pause.release.waitUncancelable(io);
+            }
+        }
+        if (!queued(seat, io)) return;
     }
 }
 
-fn acquireSpin(state: *core.MailState, me: std.Thread.Id) void {
-    while (state.driver.cmpxchgStrong(0, me, .acquire, .monotonic) != null) std.Thread.yield() catch {};
+fn acquireSpin(seat: *Seat, me: std.Thread.Id) void {
+    while (seat.driver.cmpxchgStrong(0, me, .acquire, .monotonic) != null) std.Thread.yield() catch {};
 }
 
-fn enqueue(db: *Store, state: *core.MailState, request: *Request) void {
-    state.requests.lock.lockUncancelable(db.io);
-    defer state.requests.lock.unlock(db.io);
+fn enqueue(seat: *Seat, io: std.Io, request: *Request) void {
+    seat.requests.lock.lockUncancelable(io);
+    defer seat.requests.lock.unlock(io);
     request.next = null;
-    if (state.requests.tail) |tail| tail.next = request else state.requests.head = request;
-    state.requests.tail = request;
+    if (seat.requests.tail) |tail| tail.next = request else seat.requests.head = request;
+    seat.requests.tail = request;
 }
 
-fn pop(db: *Store, state: *core.MailState) ?*Request {
-    state.requests.lock.lockUncancelable(db.io);
-    defer state.requests.lock.unlock(db.io);
-    const request = state.requests.head orelse return null;
-    state.requests.head = request.next;
-    if (state.requests.head == null) state.requests.tail = null;
+fn pop(seat: *Seat, io: std.Io) ?*Request {
+    seat.requests.lock.lockUncancelable(io);
+    defer seat.requests.lock.unlock(io);
+    const request = seat.requests.head orelse return null;
+    seat.requests.head = request.next;
+    if (seat.requests.head == null) seat.requests.tail = null;
     return request;
 }
 
-fn queued(db: *Store, state: *core.MailState) bool {
-    state.requests.lock.lockUncancelable(db.io);
-    defer state.requests.lock.unlock(db.io);
-    return state.requests.head != null;
+fn queued(seat: *Seat, io: std.Io) bool {
+    seat.requests.lock.lockUncancelable(io);
+    defer seat.requests.lock.unlock(io);
+    return seat.requests.head != null;
 }
 
 fn ReturnOf(comptime body: anytype) type {

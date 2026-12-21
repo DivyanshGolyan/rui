@@ -27,12 +27,17 @@ pub const driver: @FieldType(Store, "mail") = .{
 };
 
 fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
-    return mail_seat.serve(db, pollBody, .{ db, bind, prepared, faults });
+    return mail_seat.serve(&db.mailState().seat, db.io, null, pollBody, .{ db, bind, prepared, faults });
+}
+
+fn announce(context: *anyopaque) void {
+    const db: *Store = @ptrCast(@alignCast(context));
+    db.peerCommitted();
 }
 
 fn pollBody(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
     const self = db.mailState();
-    const ran = mail_seat.runQueued(db, self);
+    const ran = mail_seat.runQueued(&self.seat, db.io);
     const idle = self.cursor == null and self.held == null;
     const pairs = self.pairs.pending();
     const waiting = self.results_waiting or pairs.blocked;
@@ -368,7 +373,8 @@ fn Producer(comptime T: type) type {
             const submission = submissionFor(T, input, &buffer);
             const lane = try destination(db, input, submission);
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
-            return mail_seat.serve(db, drive, .{ db, lane, pending, input, faults });
+            const seat = &db.mailState().seat;
+            return mail_seat.serve(seat, db.io, .{ .context = db, .run = announce }, drive, .{ db, lane, pending, input, faults });
         }
 
         fn drive(db: *Store, lane: *Lane, pending: Submission, input: T.Input, faults: core.Faults) !T.Result {

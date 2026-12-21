@@ -144,8 +144,7 @@ const mysql_metrics = @import("engine/mysql_metrics.zig");
 pub const metrics_enabled = mysql_metrics.enabled;
 
 pub const MailState = struct {
-    driver: std.atomic.Value(std.Thread.Id) = .init(0),
-    requests: mail_seat.Requests = .{},
+    seat: mail_seat.Seat = .{},
     pairs: mail_ready.Ready,
     cursor: ?mail_ready.Key = null,
     held: ?change_ring.Id = null,
@@ -248,7 +247,7 @@ pub const Store = struct {
     }
 
     pub fn mailOwnership(self: *Store) mail_seat.Ownership {
-        return mail_seat.acquire(self);
+        return mail_seat.acquire(&self.mailState().seat, self.io);
     }
 
     pub fn testingAccessPasses(self: *const Store) *u64 {
