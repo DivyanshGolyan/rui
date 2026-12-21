@@ -349,6 +349,38 @@ fn ActivityPage(comptime forward: bool) type {
 const activity_forward = ActivityPage(true);
 const activity_backward = ActivityPage(false);
 
+const PublicationArgs = struct { session: []const u8, lower: u64, upper: u64 };
+
+fn Publications(comptime forward: bool) type {
+    return rsql.Read(.{
+        .sql = "WITH messages(position,ordinal,steps,at) AS (SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_user) " ++
+            "WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.source_kind=1 AND e.session_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+            "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT e.session_position,1,(SELECT count(*) FROM model_output_item c @index(model_output_compaction_anchor) WHERE c.operation_id=e.source_operation_id AND c.item_kind=3)," ++
+            "coalesce(b.background_at,nullif(a.resolved_at,0),nullif(op.resolved_at,0)) FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+            "LEFT JOIN model_call op ON op.operation_id=e.source_operation_id " ++
+            "LEFT JOIN action_operation a @index(action_operation_acceptance) ON a.session_ref=e.session_ref AND a.acceptance_position=e.session_position AND a.background_position IS NULL " ++
+            "LEFT JOIN action_operation b @index(action_operation_background) ON b.session_ref=e.session_ref AND b.background_position=e.session_position " ++
+            "WHERE e.session_ref=?1 AND e.entry_kind=7 AND e.session_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT i.session_position,0,1,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
+            "WHERE i.session_ref=?1 AND i.item_kind=5 AND i.session_position BETWEEN ?2 AND ?3 " ++
+            "), events(position,ordinal,steps,at) AS (SELECT admission_position,0,CASE WHEN source_kind=2 THEN 1 ELSE 0 END,admitted_at FROM admission @index(admission_activity) " ++
+            "WHERE session_ref=?1 AND source_kind IN (1,2,5) AND admission_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT outcome_position,0,0,NULL FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_code<>'" ++ TurnOutcome.completed_code ++ "' AND outcome_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT stop_position,0,0,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT position,0,0,NULL FROM session_inbox @index(session_inbox_feed) WHERE target_ref=?1 AND kind='ending' AND position BETWEEN ?2 AND ?3 " ++
+            ") SELECT position,ordinal,steps,at FROM messages UNION ALL SELECT position,ordinal,steps,at FROM events " ++
+            "UNION ALL SELECT change_position,0,0,NULL FROM session_revision @index(session_revision_change) WHERE session_ref=?1 AND changed_fields%2=1 AND change_position BETWEEN ?2 AND ?3" ++ (if (forward) " ORDER BY 1,2" else " ORDER BY 1 DESC,2 DESC"),
+        .Args = PublicationArgs,
+        .Row = activity_window.Publication,
+        .cardinality = .each,
+        .compound = true,
+    });
+}
+const publications_forward = Publications(true);
+const publications_backward = Publications(false);
+
 pub const unpositioned_admission = "admission @index(admission_activity) WHERE session_ref=?1 AND source_kind IN (" ++ source_kinds ++ ") AND admission_position IS NULL";
 const source_kinds = kinds: {
     var list: []const u8 = "";
@@ -987,6 +1019,7 @@ pub const ActivityQuery = struct {
         .session = .{ .always, error.CorruptStore, .{.{ page_session, error.SessionReadFailed }} ++ report_domain.work_failures },
         .rows = .{ .paged, error.CorruptStore, read_failures },
         .earlier = .{ .branch, error.CorruptStore, read_failures },
+        .publications = .{ .paged, error.CorruptStore, .{ .{ publications_forward, error.ActivityReadFailed }, .{ publications_backward, error.ActivityReadFailed } } },
         .work = .{ .paged, error.CorruptStore, report_domain.report_failures },
         .reasoning = .{ .paged, error.CorruptStore, read_failures },
         .items = .{ .paged, error.CorruptStore, read_failures },
@@ -1006,6 +1039,7 @@ pub const ActivityQuery = struct {
         window: activity_window.Window = undefined,
         lower: u64 = 0,
         rows: Collected(ActivityPageRow, capacity) = .{},
+        projection: activity_window.Projection = undefined,
         at: [capacity]ItemAt = undefined,
         missing: missing_assistant_entry.Result = null,
         calls: CallRows = undefined,
@@ -1043,12 +1077,17 @@ pub const ActivityQuery = struct {
             .session => return t.queueRows(r),
             .rows => {
                 if (request.ordinal != null and try t.cursor(r)) return .{ .round = .rows };
+                if (request.view != .raw) {
+                    s.projection = .start(s.window, request, page);
+                    return t.queuePublications(r);
+                }
                 if (s.lower > 1 and s.rows.len <= request.limit) {
                     s.rows.len = 0;
                     t.backward(r, 0);
                     return .{ .round = .earlier };
                 }
             },
+            .publications => if (try s.projection.advance()) return t.queuePublications(r),
             .earlier, .work => {},
             .reasoning => return t.merge(r),
             .items => {
@@ -1067,6 +1106,10 @@ pub const ActivityQuery = struct {
         try s.work.advance();
         if (s.work.queue(r)) return .{ .round = .work };
         page.work.work = try s.work.work(s.session.created_at.get(), std.math.cast(u64, try store_core.readUnixMilliseconds(t.io)) orelse return error.IntegerOutOfRange);
+        if (request.view != .raw) {
+            for (s.projection.ordinary[0..page.count], s.at[0..page.count]) |address, *item| item.* = .{ .position = address.position, .ordinal = address.ordinal };
+            return t.hydrate(r, if (page.more) s.projection.last.? else null);
+        }
         for (s.rows.slice(), s.at[0..s.rows.len]) |row, *item| item.* = .{ .position = row.position.get(), .ordinal = row.ordinal };
         const start = s.window.start;
         if (s.session.has_reasoning and request.kinds.contains(.reasoning)) {
@@ -1084,6 +1127,17 @@ pub const ActivityQuery = struct {
             return t.merge(r);
         }
         return t.queueItems(r, s.rows.len);
+    }
+
+    fn queuePublications(t: *ActivityQuery, r: *Round) Next {
+        const s = t.scratch;
+        const band = s.projection.band;
+        const args: PublicationArgs = .{ .session = t.request.session.slice(), .lower = band.lower, .upper = band.upper };
+        switch (s.window.direction) {
+            .forward => r.readEach(publications_forward, args, s.projection.width, &s.projection),
+            .backward => r.readEach(publications_backward, args, s.projection.width, &s.projection),
+        }
+        return .{ .round = .publications };
     }
 
     fn cursor(t: *ActivityQuery, r: *Round) !bool {
@@ -1104,7 +1158,7 @@ pub const ActivityQuery = struct {
         if (s.guard != null) return error.CorruptStore;
         t.page.end = s.window.end;
         const start = s.window.start;
-        if (!request.kinds.eql(.initOne(.reasoning))) switch (s.window.direction) {
+        if (request.view == .raw and !request.kinds.eql(.initOne(.reasoning))) switch (s.window.direction) {
             .forward => r.readEach(activity_forward, .{ .session = session, .end = t.page.end, .position = start.position, .ordinal = start.ordinal, .kinds = activityKinds(request.kinds) }, request.limit + 1, &s.rows),
             .backward => {
                 if (request.kinds.eql(.full)) s.lower = start.position -| (2 * t.page.items.len);
@@ -1135,10 +1189,17 @@ pub const ActivityQuery = struct {
         const s = t.scratch;
         const page = t.page;
         const request = t.request;
-        const session = request.session.slice();
         page.count = @min(count, request.limit);
         page.more = count > request.limit;
-        const tail = s.window.tail(if (page.more) .{ .position = s.at[page.count - 1].position, .ordinal = s.at[page.count - 1].ordinal } else null);
+        return t.hydrate(r, if (page.more) .{ .position = s.at[page.count - 1].position, .ordinal = s.at[page.count - 1].ordinal } else null);
+    }
+
+    fn hydrate(t: *ActivityQuery, r: *Round, boundary: ?activity_facts.Search.Cursor) !Next {
+        const s = t.scratch;
+        const page = t.page;
+        const request = t.request;
+        const session = request.session.slice();
+        const tail = s.window.tail(boundary);
         page.aggregates = .{ .as_of = tail.aggregates_at };
         s.calls = .{ .activity = &page.aggregates.?.call_activity, .args = .{ .session = session, .position = tail.aggregates_at, .ordinal = tail.aggregates_ordinal } };
         if (tail.assistants) |range| r.read(missing_assistant_entry, .{ .session = session, .lower = range.lower, .upper = range.upper }, &s.missing);

@@ -909,6 +909,21 @@ test "live tool activity survives completed Turns and split result pages" {
             try std.testing.expect(!finished.more);
             try std.testing.expectEqual(finished.end, finished.aggregates.?.as_of);
             try std.testing.expectEqual(@as(u64, 0), finished.aggregates.?.call_activity.total);
+            var grouped = request;
+            grouped.view = .grouped;
+            grouped.limit = 1;
+            const remaining = try store_core.activityPageForTesting(&storage, grouped);
+            try std.testing.expectEqual(11, remaining.row(0).steps.count);
+            try std.testing.expectEqual(split_last.ordinal + 1, remaining.row(0).steps.first.ordinal);
+            try std.testing.expectEqual(calls.len, remaining.row(0).steps.last.ordinal);
+            try std.testing.expectEqual(0, remaining.aggregates.?.call_activity.total);
+            grouped.end = split_last.position - 1;
+            grouped.position = 0;
+            grouped.ordinal = null;
+            grouped.direction = .backward;
+            const partial = try store_core.activityPageForTesting(&storage, grouped);
+            try std.testing.expectEqual(calls.len, partial.aggregates.?.call_activity.total);
+            try std.testing.expectEqual(partial.count, partial.rowCount());
             request.position = 0;
             request.ordinal = null;
             request.direction = .backward;
@@ -1475,7 +1490,7 @@ test "a sparse backward Activity page still reaches the previous visible positio
 
 test "an Activity page keeps its rounds and bounds its work as history grows" {
     try store_testing.forEachEngine(struct {
-        const Cost = struct { rounds: [2]u16, work: [2]u64 };
+        const Cost = struct { rounds: [5]u16, work: [5]u64 };
         const Stats = store_testing.HistoryStats;
 
         fn run(case: *store_testing.Case) !void {
@@ -1487,7 +1502,14 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
             };
             for (std.enums.values(Stats), small, large) |stats, a, b| {
                 try std.testing.expectEqual(a.rounds, b.rounds);
-                for (a.work, b.work, [_][]const u8{ "backward", "forward" }) |before, after, direction| try bound.check(case, stats, direction, before, after);
+                const grouped: store_testing.WorkBound = switch (case.engine) {
+                    .sqlite => .{ .ceiling = 8_000, .allowance = 2_500 },
+                    .mysql => .{ .ceiling = 800, .allowance = 300 },
+                };
+                for (a.work, b.work, [_][]const u8{ "backward", "forward", "grouped backward", "grouped forward", "expanded" }, 0..) |before, after, direction, i| {
+                    const limit = if (i == 2 or i == 3) grouped else bound;
+                    try limit.check(case, stats, direction, before, after);
+                }
             }
         }
 
@@ -1538,8 +1560,16 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
                 const warm = try store_core.activityPageForTesting(&storage, opening);
                 var forward: protocol.ActivityPage = .{ .end = warm.end, .position = tail - 1 };
                 try forward.session.set(session.slice());
-                _ = try store_core.activityPageForTesting(&storage, forward);
-                for ([_]protocol.ActivityPage{ opening, forward }, 0..) |request, i| {
+                var grouped = opening;
+                grouped.view = .grouped;
+                grouped.limit = 3;
+                var next = forward;
+                next.view = .grouped;
+                next.limit = 3;
+                var expanded = forward;
+                expanded.view = .expanded;
+                for ([_]protocol.ActivityPage{ opening, forward, grouped, next, expanded }, 0..) |request, i| {
+                    _ = try store_core.activityPageForTesting(&storage, request);
                     var work: store_testing.ReadWork = .{};
                     try work.begin(engine, &storage);
                     defer work.cancel();
@@ -1548,7 +1578,11 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
                     sample.rounds[i] = rounds.taken();
                     sample.work[i] = try work.finish();
                     try std.testing.expect(page.more);
-                    if (i == 1) try std.testing.expectEqual(tail, page.items[0].position);
+                    if (request.direction == .forward) try std.testing.expectEqual(tail, page.items[0].position);
+                    if (request.view == .grouped) {
+                        try std.testing.expectEqual(2, page.count);
+                        for (page.groups) |range| if (range) |steps| try std.testing.expectEqual(20, steps.count);
+                    }
                 }
             }
             return cost;
@@ -1627,6 +1661,34 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
             const taken = counter.taken();
             try std.testing.expect(page.count == 1 and page.items[0].position > first and page.more);
             try std.testing.expect(page.aggregates == null);
+            try store_testing.exec(&storage, "UPDATE turn SET outcome_code='completed',outcome_content_id=?1 WHERE turn_id>1000", .{content});
+            const end = start + history * 3 - 1;
+            var folded: protocol.ActivityPage = .{ .view = .grouped, .limit = 1, .kinds = @import("../../activity_read.zig").conversation, .end = end };
+            try folded.session.set(session.slice());
+            for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |dir| {
+                folded.direction = dir;
+                folded.position = if (dir == .forward) start - 1 else 0;
+                var work: store_testing.ReadWork = .{};
+                try work.begin(engine, &storage);
+                defer work.cancel();
+                const rounds = TwinRounds.start(&storage);
+                const result = try store_core.activityPageForTesting(&storage, folded);
+                const n = rounds.taken();
+                const units = try work.finish();
+                const bound: u64 = switch (engine.engine) {
+                    .sqlite => 2_000 + 130 * history,
+                    .mysql => 200 + 14 * history,
+                };
+                try std.testing.expect(n <= 20);
+                try std.testing.expect(units > 0 and units <= bound);
+                try std.testing.expectEqual(1, result.rowCount());
+                try std.testing.expectEqual(0, result.count);
+                const range = result.row(0).steps;
+                try std.testing.expectEqual(start + 1, range.first.position);
+                try std.testing.expectEqual(end - 1, range.last.position);
+                try std.testing.expectEqual(history, range.count);
+                try std.testing.expectEqual(dir == .backward, result.more);
+            }
             return taken;
         }
     }.run);
@@ -2453,6 +2515,77 @@ test "approval mail binds the parent decision across reopen and relay" {
             try deny.key.set("approval-after-relay");
             try std.testing.expectEqual(.action_not_pending, storage.decidePermission(&deny, .{}).rejected.code);
             try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND frame_content_id IS NOT NULL", .{}));
+        }
+    }.run);
+}
+
+test "grouped Activity returns one range per run and reads its details in either direction" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "range-config");
+            try submitTestMessage(&storage, &tmp, "range-input", "range-input", session.slice(), "propose");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, binding, "range-calls");
+            var stop = try completeSessionStop("range-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            const publication = try store_testing.queryU64(&storage, "SELECT max(acceptance_position) FROM action_operation", .{});
+            try store_testing.exec(&storage, "UPDATE action_operation SET resolved_at=CASE WHEN acceptance_position=?1 THEN 100 ELSE 200 END", .{publication});
+            for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
+                var request: protocol.ActivityPage = .{ .view = .grouped, .direction = direction, .limit = 1 };
+                try request.session.set(session.slice());
+                var seen: usize = 0;
+                var saw_stop = false;
+                var saw_input = false;
+                for (0..12) |_| {
+                    const page = try store_core.activityPageForTesting(&storage, request);
+                    try std.testing.expectEqual(1, page.rowCount());
+                    const row = page.row(0);
+                    switch (row) {
+                        .steps => |steps| {
+                            try std.testing.expectEqual(0, page.count);
+                            try std.testing.expectEqual(2, steps.count);
+                            try std.testing.expectEqual(publication, steps.first.position);
+                            try std.testing.expectEqual(publication, steps.last.position);
+                            try std.testing.expectEqual(1, steps.first.ordinal);
+                            try std.testing.expectEqual(2, steps.last.ordinal);
+                            try std.testing.expectEqual(100, steps.first_at);
+                            try std.testing.expectEqual(100, steps.last_at);
+                            var open = request;
+                            open.view = .expanded;
+                            for (0..2) |index| {
+                                const detail = try store_core.activityPageForTesting(&storage, open);
+                                try std.testing.expectEqual(1, detail.count);
+                                const item = detail.items[0];
+                                try std.testing.expect(item.value == .tool_result);
+                                try std.testing.expectEqual(publication, item.position);
+                                try std.testing.expectEqual(if (direction == .forward) index + 1 else 2 - index, item.ordinal);
+                                open.position = item.position;
+                                open.ordinal = item.ordinal;
+                            }
+                            seen += 1;
+                        },
+                        .item => |item| switch (item.value) {
+                            .stop => saw_stop = true,
+                            .user => saw_input = true,
+                            .admission, .turn_ended => {},
+                            else => return error.UnexpectedRow,
+                        },
+                    }
+                    if (!page.more) break;
+                    const next = row.boundary(direction);
+                    request.end = page.end;
+                    request.position = next.position;
+                    request.ordinal = next.ordinal;
+                } else return error.NoProgress;
+                try std.testing.expect(saw_input and saw_stop);
+                try std.testing.expectEqual(1, seen);
+            }
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

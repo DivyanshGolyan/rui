@@ -310,6 +310,18 @@ pub const PageWork = struct {
     }
 };
 
+pub const StepRange = struct {
+    first: Search.Cursor,
+    last: Search.Cursor,
+    first_at: u64,
+    last_at: u64,
+    count: u64,
+
+    pub fn boundary(self: StepRange, direction: @FieldType(activity_read.ActivityPage, "direction")) Search.Cursor {
+        return if (direction == .forward) self.last else self.first;
+    }
+};
+
 pub const Page = struct {
     token: ?change_ring.SessionToken = null,
     not_modified: bool = false,
@@ -317,9 +329,35 @@ pub const Page = struct {
     direction: @FieldType(activity_read.ActivityPage, "direction") = .forward,
     items: [activity_read.ActivityPage.items]Item = undefined,
     count: usize = 0,
+    groups: [activity_read.ActivityPage.items]?StepRange = @splat(null),
     more: bool = false,
     aggregates: ?Aggregates = null,
     work: PageWork = .{},
+
+    pub const Row = union(enum) {
+        item: *const Item,
+        steps: StepRange,
+
+        pub fn boundary(self: Row, direction: @FieldType(Page, "direction")) Search.Cursor {
+            return switch (self) {
+                .item => |item| .{ .position = item.position, .ordinal = item.ordinal },
+                .steps => |range| range.boundary(direction),
+            };
+        }
+    };
+
+    pub fn rowCount(self: *const Page) usize {
+        var n = self.count;
+        for (self.groups) |range| n += @intFromBool(range != null);
+        return n;
+    }
+
+    pub fn row(self: *const Page, index: usize) Row {
+        if (self.groups[index]) |range| return .{ .steps = range };
+        var slot = index;
+        for (self.groups[0..index]) |range| slot -= @intFromBool(range != null);
+        return .{ .item = &self.items[slot] };
+    }
 };
 
 pub const Search = struct {
