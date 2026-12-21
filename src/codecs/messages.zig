@@ -14,15 +14,25 @@ pub const manifest: codec_abi.Manifest = .{
     },
 };
 
-pub const RequestHeader = enum(u8) { accept, @"anthropic-version" };
+pub const RequestHeader = enum(u8) { accept, @"anthropic-version", @"anthropic-beta" };
 
 pub const anthropic_version = "2023-06-01";
+const thinking_binding_beta = "thinking-binding-controls-2026-08-01";
+
+const thinking_disabled = ",\"thinking\":{\"type\":\"disabled\"}";
+const adaptive_dropping_blocks_whose_prefix_changed = ",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}";
+
+fn thinkingMember(effort: ?codec_abi.Effort, replayed: bool) ?[]const u8 {
+    if (effort) |value| return if (value == .none) thinking_disabled else adaptive_dropping_blocks_whose_prefix_changed;
+    return if (replayed) adaptive_dropping_blocks_whose_prefix_changed else null;
+}
 
 pub fn requestHeaders(settings: *const codec_abi.Settings, out: *codec_abi.Headers) void {
     _ = settings;
     out.clear();
     out.add(RequestHeader.accept, "text/event-stream");
     out.add(RequestHeader.@"anthropic-version", anthropic_version);
+    out.add(RequestHeader.@"anthropic-beta", thinking_binding_beta);
 }
 
 const max_id_bytes = 128;
@@ -47,7 +57,7 @@ fn Buffer(comptime capacity_bytes: usize) type {
     };
 }
 
-pub const Stop = enum(u8) { none, end_turn, tool_use, refusal, max_tokens, model_context_window_exceeded, pause_turn, other };
+pub const Stop = enum(u8) { none, end_turn, tool_use, refusal, max_tokens, model_context_window_exceeded, pause_turn, schema_enforcement_failed, other };
 
 pub const Stream = struct {
     operation: codec_abi.Operation,
@@ -122,6 +132,7 @@ pub const Carry = struct {
     block: enum(u8) { first, comma } = .first,
     tools_open: bool = false,
     part_comma: bool = false,
+    thinking: bool = false,
 };
 
 const Open = enum(u8) { none, user, assistant };
@@ -174,6 +185,7 @@ pub const Encoder = struct {
                         self.ensure(.assistant, out);
                         out.literal("{");
                         self.item = .reasoning;
+                        self.carry.thinking = true;
                     },
                     .message => self.item = .message,
                     .function_call => {
@@ -326,7 +338,7 @@ pub const Encoder = struct {
                     self.carry.tools_open = false;
                 }
                 const schema = header.has(0);
-                if (self.effort) |effort| out.literal(if (effort == .none) ",\"thinking\":{\"type\":\"disabled\"}" else ",\"thinking\":{\"type\":\"adaptive\"}");
+                if (thinkingMember(self.effort, self.carry.thinking)) |member| out.literal(member);
                 const effort_config: ?codec_abi.Effort = if (self.effort) |effort| if (effort == .none) null else effort else null;
                 if (effort_config) |effort| {
                     if (schema) {
@@ -852,20 +864,10 @@ fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!v
     const stop_member = try required(scan, .delta_stop_reason);
     if (stop_member.kind != .string) return reasonError(.expected_json_string);
     const word = stop_member.decoded() orelse "";
-    const stop: Stop = if (std.mem.eql(u8, word, "end_turn"))
-        .end_turn
-    else if (std.mem.eql(u8, word, "tool_use"))
-        .tool_use
-    else if (std.mem.eql(u8, word, "refusal"))
-        .refusal
-    else if (std.mem.eql(u8, word, "max_tokens"))
-        .max_tokens
-    else if (std.mem.eql(u8, word, "model_context_window_exceeded"))
-        .model_context_window_exceeded
-    else if (std.mem.eql(u8, word, "pause_turn"))
-        .pause_turn
-    else
-        .other;
+    const stop: Stop = switch (std.meta.stringToEnum(Stop, word) orelse .other) {
+        .none => .other,
+        else => |known| known,
+    };
     var details: @FieldType(Stream, "details") = .{};
     if (stop == .refusal) {
         details.category = try detailCopy(Buffer(max_category_bytes), data, scan, .stop_details_category);
@@ -1007,6 +1009,13 @@ fn completed(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Ve
     }
     if (std.mem.eql(u8, word, "max_tokens")) return failure(.incomplete_provider_output);
     if (std.mem.eql(u8, word, "model_context_window_exceeded")) return failure(.context_overflow);
+    if (std.mem.eql(u8, word, "schema_enforcement_failed")) {
+        return .{ .failed = .{
+            .reason = .reported_provider_failure,
+            .refusal = null,
+            .report = .{ .code = report(stop.range), .message = null },
+        } };
+    }
     if (!std.mem.eql(u8, word, "end_turn") and !std.mem.eql(u8, word, "tool_use")) return failure(.unsupported_response_status);
     const id = try contents(scan, .id);
     if (id.length == 0) return reasonError(.empty_provider_identity);
@@ -1327,7 +1336,71 @@ test "MSG-13 a whole request encodes to its exact Messages body" {
         "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"42\"}]}," ++
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}]," ++
         "\"tools\":[{\"name\":\"lookup\",\"description\":\"Look up\",\"input_schema\":{\"type\":\"object\"}}]," ++
-        "\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":\"high\",\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}}}");
+        "\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"high\",\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}}}");
+}
+
+test "the request headers ask for the stream, the API version and thinking binding controls" {
+    var headers: codec_abi.Headers = .{ .count = 0 };
+    requestHeaders(&.{ .effort = null, .session_affinity = @splat(0), .model_length = 0 }, &headers);
+    const expected = [_][2][]const u8{
+        .{ "accept", "text/event-stream" },
+        .{ "anthropic-version", "2023-06-01" },
+        .{ "anthropic-beta", "thinking-binding-controls-2026-08-01" },
+    };
+    try std.testing.expectEqual(expected.len, headers.count);
+    for (expected, 0..) |entry, index| {
+        try std.testing.expectEqualStrings(entry[0], @tagName(@as(RequestHeader, @fromBackingInt(headers.name(index)))));
+        try std.testing.expectEqualStrings(entry[1], headers.value(index));
+    }
+}
+
+test "the thinking member follows the effort, and at the model's default follows a replayed thinking block" {
+    const adaptive = ",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}";
+    const disabled = ",\"thinking\":{\"type\":\"disabled\"}";
+    const reasoning_open = step(.{ .output_open = .{ .kind = .reasoning, .phase = .unphased, .omit_reasoning_text = false } }, 0, no_strings);
+    const histories = [_][]const Step{
+        &.{},
+        &.{
+            reasoning_open,
+            step(.{ .output_part = .{ .array = .content, .kind = .reasoning_text } }, 0b1, .{ "think", "", "" }),
+            step(.output_close, 0b1, .{ "\"type\":\"thinking\",\"signature\":\"sig\"", "", "" }),
+        },
+        &.{ reasoning_open, step(.output_close, 0b1, .{ "\"type\":\"redacted_thinking\",\"data\":\"X\"", "", "" }) },
+    };
+    const efforts = [_]?codec_abi.Effort{ null, .none, .low, .high };
+    const expected = [efforts.len][histories.len]?[]const u8{
+        .{ null, adaptive, adaptive },
+        .{ disabled, disabled, disabled },
+        .{ adaptive, adaptive, adaptive },
+        .{ adaptive, adaptive, adaptive },
+    };
+    for (efforts, expected) |effort, row| {
+        for (histories, row) |history, member| {
+            var buffer: [4096]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            var first: Encoder = .{ .carry = initial(null) };
+            try encodeSteps(&first, &.{
+                step(settingsItem(1), 0b1, .{ "m", "", "" }),
+                step(.{ .operation = effort }, 0, no_strings),
+                step(.history_start, 0, no_strings),
+                step(.{ .message = .user }, 0b1, .{ "hi", "", "" }),
+            }, &out);
+            try encodeSteps(&first, history, &out);
+            var resumed: Encoder = .{ .carry = first.carry, .effort = first.effort, .effort_seen = first.effort_seen };
+            var rest_buffer: [4096]u8 = undefined;
+            var rest: std.Io.Writer = .fixed(&rest_buffer);
+            try encodeSteps(&resumed, &.{
+                step(.tools_start, 0, no_strings),
+                step(.text_format, 0, no_strings),
+            }, &rest);
+            const written = rest.buffered();
+            if (member) |bytes| {
+                try std.testing.expect(std.mem.startsWith(u8, written, "]}]" ++ ",\"thinking\":"));
+                try std.testing.expect(std.mem.startsWith(u8, written[3..], bytes));
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, "\"thinking\":{"));
+            } else try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, written, "\"thinking\":"));
+        }
+    }
 }
 
 test "MSG-14 a redacted thinking block replays whole, ahead of its tool call in one assistant message" {

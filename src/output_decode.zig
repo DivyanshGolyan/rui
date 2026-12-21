@@ -2632,7 +2632,14 @@ test "MSG-4 the stop reasons that end without an answer name their failure" {
         "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}",
         "{\"type\":\"message_stop\"}",
     }), 64 * 1024, .assistant_response));
-    for ([_][]const u8{ "pause_turn", "stop_sequence" }) |stop_reason| {
+    try std.testing.expectError(error.TemporaryProviderFailure, validateTestingWire(&tmp, messages_codec, messagesStream(&.{
+        messages_start,
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"schema_enforcement_failed\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}",
+        "{\"type\":\"message_stop\"}",
+    }), 64 * 1024, .assistant_response));
+    try std.testing.expectEqual(@as(?transport_policy.Refusal, null), testingProviderFailure().refusal);
+    try expectReport("schema_enforcement_failed", &testingProviderFailure().report);
+    for ([_][]const u8{ "pause_turn", "stop_sequence", "none", "other" }) |stop_reason| {
         var delta_buffer: [256]u8 = undefined;
         const delta = try std.fmt.bufPrint(&delta_buffer, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\",\"stop_sequence\":null}},\"usage\":{{\"output_tokens\":1}}}}", .{stop_reason});
         const stream = try std.fmt.allocPrint(std.testing.allocator, "data: {s}\n\ndata: {s}\n\ndata: {{\"type\":\"message_stop\"}}\n\n", .{ messages_start, delta });
