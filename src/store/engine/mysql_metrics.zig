@@ -57,6 +57,8 @@ pub const Sets = extern struct {
     shared_lane_ns: u64 = 0,
     page_joined: u64 = 0,
     page_fallbacks: u64 = 0,
+    admit_joined: u64 = 0,
+    admit_fallbacks: u64 = 0,
 
     pub fn drove(self: *Sets, width: usize, wall_ns: u64) void {
         const at = @min(width, set_buckets - 1);
@@ -98,7 +100,7 @@ pub fn homeSpread(touched: *const change_ring.Touched) Homes {
 }
 
 pub const Counters = extern struct {
-    version: u64 = 8,
+    version: u64 = 9,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -449,9 +451,9 @@ test "MySQL metrics add the wait a transition spends on the wire to its slot and
     try std.testing.expectEqual(7, sampled.wait_ns);
 }
 
-test "MySQL metrics lay out version 8 as the counted words of its fields" {
+test "MySQL metrics lay out version 9 as the counted words of its fields" {
     const transition_words = name_bytes / 8 + 3 + 2 * width_buckets + 1;
-    const words = 7 + 66 + std.enums.values(Cause).len + 3 + std.enums.values(Width).len * width_buckets + transition_slots * transition_words + 7 + 3 + hold_buckets + 2 * set_buckets + 5;
+    const words = 7 + 66 + std.enums.values(Cause).len + 3 + std.enums.values(Width).len * width_buckets + transition_slots * transition_words + 7 + 3 + hold_buckets + 2 * set_buckets + 7;
     try std.testing.expectEqual(transition_words * 8, @sizeOf(Transition));
     try std.testing.expectEqual(words * 8, @sizeOf(Counters));
 }

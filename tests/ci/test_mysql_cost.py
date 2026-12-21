@@ -353,8 +353,8 @@ class LaneWireCostTest(unittest.TestCase):
         words = [rounds, 10 * rounds, commits, inline, calls, query_ms * 1_000_000, *groups, commits, *[0] * 17]
         words += [0] * 57 + slot_words + [0] * 7
         words += [index, lanes, wait_ms * 1_000_000, *hold_counts]
-        if version == 8:
-            words += sets or [0] * 39
+        if version in (8, 9):
+            words += sets or [0] * (41 if version == 9 else 39)
         return struct.pack(f'=Q{len(words)}Q', version, *words)
 
     @staticmethod
@@ -452,6 +452,41 @@ class LaneWireCostTest(unittest.TestCase):
         self.assertEqual((cost['sets']['shared_waits'], cost['sets']['shared_wait_ms'], cost['sets']['shared_lane_ms']), (1, 4.0, 8.0))
         self.assertEqual((cost['sets']['page_joined'], cost['sets']['page_fallbacks']), (5, 1))
 
+    def test_set_counters_report_admission_joins_and_fallbacks_in_version_9(self):
+        import tempfile
+        from pathlib import Path
+        widths = [0] * 17
+        widths[2] = 3
+        wall = [0] * 17
+        wall[2] = 2_000_000
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_lanes(root, [self.lane(0, 1, version=9)])
+            before = mysql_cost.read_wire(root, 77)
+            self.write_lanes(root, [self.lane(0, 1, groups=[0, 2], rounds=3, query_ms=1, version=9,
+                                              sets=[*widths, *wall, 1, 4_000_000, 8_000_000, 5, 1, 2, 3])])
+            cost = mysql_cost.wire_delta(before, mysql_cost.read_wire(root, 77), 2, 2)
+        sets = cost['sets']
+        self.assertEqual((sets['admit_joined'], sets['admit_fallbacks']), (2, 3))
+        self.assertEqual((sets['page_joined'], sets['page_fallbacks']), (5, 1))
+        self.assertEqual((sets['shared_waits'], sets['shared_wait_ms'], sets['shared_lane_ms']), (1, 4.0, 8.0))
+
+    def test_a_version_8_set_block_has_no_admission_counts(self):
+        import tempfile
+        from pathlib import Path
+        widths = [0] * 17
+        wall = [0] * 17
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.write_lanes(root, [self.lane(0, 1)])
+            before = mysql_cost.read_wire(root, 77)
+            self.write_lanes(root, [self.lane(0, 1, groups=[0, 2], rounds=3, query_ms=1,
+                                              sets=[*widths, *wall, 1, 4_000_000, 8_000_000, 5, 1])])
+            cost = mysql_cost.wire_delta(before, mysql_cost.read_wire(root, 77), 2, 2)
+        self.assertNotIn('admit_joined', cost['sets'])
+        self.assertNotIn('admit_fallbacks', cost['sets'])
+        self.assertEqual((cost['sets']['page_joined'], cost['sets']['page_fallbacks']), (5, 1))
+
     def test_a_version_7_parent_and_a_version_8_head_are_both_read(self):
         import tempfile
         from pathlib import Path
@@ -489,7 +524,7 @@ class LaneWireCostTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing'):
                 mysql_cost.read_wire(root, 77)
 
-    def test_lane_file_must_be_v7_or_v8_and_embed_its_own_index_and_the_lane_count(self):
+    def test_lane_file_must_be_v7_v8_or_v9_and_embed_its_own_index_and_the_lane_count(self):
         import struct
         import tempfile
         from pathlib import Path

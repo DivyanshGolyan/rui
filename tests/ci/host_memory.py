@@ -68,7 +68,7 @@ class Verdict(NamedTuple):
 class Readings(NamedTuple):
     rows: dict
     ramps: list | str
-    history: list | str | None = None
+    history: tuple[host_history.Workload, list] | str | None = None
 
 
 def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAITING_BUDGET, headline_budget=HEADLINE_BUDGET):
@@ -139,8 +139,9 @@ def served(endpoint, args, **options):
         endpoint.server_close()
 
 
-def codex_args(binary, root, store, endpoint, capacity):
-    return [binary, "host", "serve", "--store", store, "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--test-call-ceiling", str(capacity),
+def codex_args(binary, root, store, endpoint, capacity=None):
+    ceiling = [] if capacity is None else ["--test-call-ceiling", str(capacity)]
+    return [binary, "host", "serve", "--store", store, "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", *ceiling,
             "--set", "providers={}",
                 "--set", "providers.codex.endpoint=" + str(f"https://localhost:{endpoint.server_address[1]}/responses"),
                 "--set", "providers.codex.unauthenticated=true",
@@ -327,19 +328,22 @@ def measure(binary: Path) -> Readings:
     return Readings(rows, ramps, history_runs(binary))
 
 
-def history_runs(binary):
+def history_runs(binary, mode="early"):
     trials = []
     for index in range(3):
         try:
-            result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("busy_host.py"), binary],
+            result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("busy_host.py"), binary, "--mode", mode],
                                     text=True, stdout=subprocess.PIPE)
             if result.returncode == 2 and result.stdout:
                 return f"trial {index + 1}: {json.loads(result.stdout)['invalid']}"
             result.check_returncode()
-            trials.append(host_history.metrics(json.loads(result.stdout)))
+            trials.append(json.loads(result.stdout))
         except (Exception, SystemExit) as error:
             return f"trial {index + 1}: {reason(error)}"
-    return trials
+    try:
+        return host_history.comparable(trials, mode)
+    except (ValueError, KeyError, TypeError) as error:
+        return reason(error)
 
 
 def reason(error):
@@ -378,13 +382,17 @@ def summary(version, machine, readings, judged):
         lines.extend(["", "**Long-lived Host, seven model calls held until drain** (diagnostic, KiB). "
                       "Each run follows one Host. Growth is paired within a run. The transfer peak is sampled "
                       "separately from the quiet readings. Swapped or pressure-affected trials are invalid. "
-                      "This workload has not been shown to cover sustained memory in normal use.", "",
+                      "This workload has not been shown to cover sustained memory in normal use."])
+        if not isinstance(readings.history, str):
+            workload, trials = readings.history
+            lines.append(workload.label())
+        lines.extend(["",
                       "| Stage | Metric | Runs | Median | Range |", "| --- | --- | --- | --- | --- |"])
         if isinstance(readings.history, str):
             lines.append(table_row("Long-lived Host", "Private_Dirty", readings.history))
         else:
-            for name in readings.history[0]:
-                lines.append(table_row(name, "Private_Dirty", [trial[name] for trial in readings.history]))
+            for name in trials[0]:
+                lines.append(table_row(name, "Private_Dirty", [trial[name] for trial in trials]))
     lines.append("")
     if verdict_measured(judged):
         deltas = [ramp.delta * 1024 // SLOPE_AGENTS for ramp in ramps]

@@ -76,6 +76,9 @@ func TestRunFixedPlan(t *testing.T) {
 		t.Fatalf("got %d call rows and %d user rows, want 12 and 6", len(calls), len(users))
 	}
 	for _, c := range calls {
+		if c.DoneOutcome != "flushed" || c.DoneFlushedNs < c.SentNs || c.DoneFlushedNs < c.DoneDueNs || c.DueNs >= c.DoneDueNs {
+			t.Errorf("wrong terminal events %+v", c)
+		}
 		if c.SentNs < c.DueNs {
 			t.Errorf("agent %d turn %d call %d: sent_ns %d before due_ns %d", c.Agent, c.Turn, c.Call, c.SentNs, c.DueNs)
 		}
@@ -478,15 +481,18 @@ func handshake(t *testing.T, s *session, dir, fault string, agents int) *fakeHos
 }
 
 type callOut struct {
-	Agent      int     `json:"agent"`
-	Turn       int     `json:"turn"`
-	Call       int     `json:"call"`
-	ResponseID string  `json:"response_id"`
-	Kind       *string `json:"kind"`
-	Proof      string  `json:"proof"`
-	ArgsNs     *int64  `json:"args_ns"`
-	DueNs      int64   `json:"due_ns"`
-	SentNs     int64   `json:"sent_ns"`
+	Agent         int     `json:"agent"`
+	Turn          int     `json:"turn"`
+	Call          int     `json:"call"`
+	ResponseID    string  `json:"response_id"`
+	Kind          *string `json:"kind"`
+	Proof         string  `json:"proof"`
+	ArgsNs        *int64  `json:"args_ns"`
+	DueNs         int64   `json:"due_ns"`
+	SentNs        int64   `json:"sent_ns"`
+	DoneDueNs     int64   `json:"done_due_ns"`
+	DoneFlushedNs int64   `json:"done_flushed_ns"`
+	DoneOutcome   string  `json:"done_outcome"`
 }
 
 type userOut struct {

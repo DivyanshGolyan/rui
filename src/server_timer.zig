@@ -1,4 +1,5 @@
 const std = @import("std");
+const hosted_calls = @import("hosted_calls.zig");
 const action_attempt = @import("action_attempt.zig");
 const result_fault = @import("result_fault.zig");
 const store = @import("store.zig");
@@ -70,28 +71,18 @@ const Active = struct {
 };
 
 pub const Calls = struct {
-    entries: []?*Active = &.{},
+    tracked: hosted_calls.Table(Active, .first_free) = .{},
 
     pub fn any(self: *const Calls) bool {
-        for (self.entries) |entry| if (entry != null) return true;
-        return false;
+        return self.tracked.any();
     }
 
     pub fn contains(self: *const Calls, action: u64) bool {
-        for (self.entries) |entry| if (entry) |active| {
-            if (active.attempt.binding.action_id == action) return true;
-        };
-        return false;
+        return self.tracked.contains(action);
     }
 
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, allocator: std.mem.Allocator, io: std.Io, call: store.ReadyAction) Admission {
-        if (self.entries.len == 0) {
-            self.entries = allocator.alloc(?*Active, parts.custody.capacity()) catch return .retry_later;
-            @memset(self.entries, null);
-        }
-        const entry = for (self.entries) |*slot| {
-            if (slot.* == null) break slot;
-        } else return .retry_later;
+        self.tracked.reserveOne(allocator) catch return .retry_later;
         const active = allocator.create(Active) catch return .retry_later;
         var installed = false;
         active.attempt = switch (action_attempt.admit(parts, call, timeout_ms, labels)) {
@@ -111,32 +102,30 @@ pub const Calls = struct {
             }
             return .admitted;
         };
-        entry.* = active;
+        self.tracked.install(active);
         installed = true;
         return .admitted;
     }
 
     pub fn service(self: *Calls, allocator: std.mem.Allocator, lifecycle: *const Lifecycle, clock: anytype, controls: u64) bool {
-        var progress = false;
-        for (self.entries) |*entry| if (entry.*) |active| {
-            if (!lifecycle.launchAllowed()) break;
-            switch (active.advance(clock, controls)) {
-                .waiting => {},
-                .published => progress = true,
-                .closed => {
-                    active.destroy(allocator);
-                    entry.* = null;
-                    progress = true;
-                },
-            }
-        };
-        return progress;
+        return self.tracked.service(allocator, .{ .allocator = allocator, .lifecycle = lifecycle, .clock = clock, .controls = controls }, step);
+    }
+
+    fn step(active: *Active, context: anytype) hosted_calls.Step {
+        if (!context.lifecycle.launchAllowed()) return .halt;
+        switch (active.advance(context.clock, context.controls)) {
+            .waiting => return .waiting,
+            .published => return .progressed,
+            .closed => {
+                active.destroy(context.allocator);
+                return .retired;
+            },
+        }
     }
 
     pub fn shutdown(self: *Calls, allocator: std.mem.Allocator) void {
-        for (self.entries) |entry| if (entry) |active| active.destroy(allocator);
-        allocator.free(self.entries);
-        self.entries = &.{};
+        for (self.tracked.entries.items) |entry| entry.active.destroy(allocator);
+        self.tracked.deinit(allocator);
     }
 };
 
@@ -294,7 +283,7 @@ test "recurring timer keeps foreground values held, wakes through background inp
     var fixture: TestFixture = undefined;
     try fixture.open();
     defer fixture.close();
-    const interval = &fixture.calls.entries[0].?.interval;
+    const interval = &fixture.calls.tracked.entries.items[0].active.interval;
     const first_due = interval.next_due_ns;
     const before_first_due = first_due - 1;
     try std.testing.expect(!fixture.advance(before_first_due));
@@ -330,7 +319,7 @@ test "recurring timer preserves its budget and its publications across ordinary 
         try fixture.open();
         defer fixture.close();
         try fixture.background();
-        const interval = &fixture.calls.entries[0].?.interval;
+        const interval = &fixture.calls.tracked.entries.items[0].active.interval;
         try std.testing.expect(fixture.advance(interval.next_due_ns));
         switch (ending) {
             .expire => {
@@ -356,7 +345,7 @@ test "recurring timer drops a tick at full backlog and resumes on a later interv
     try fixture.open();
     defer fixture.close();
     try fixture.background();
-    const interval = &fixture.calls.entries[0].?.interval;
+    const interval = &fixture.calls.tracked.entries.items[0].active.interval;
     const capacity = TestFixture.testing.action_value_backlog_limit;
     for (0..capacity) |_| try std.testing.expect(fixture.advance(interval.next_due_ns));
     const full_due = interval.next_due_ns;
@@ -369,6 +358,20 @@ test "recurring timer drops a tick at full backlog and resumes on a later interv
     try std.testing.expect(fixture.advance(interval.next_due_ns));
     var key: [32]u8 = undefined;
     try fixture.expectValue(capacity, try std.fmt.bufPrint(&key, "timer/{d}", .{capacity + 2}));
+}
+
+test "a timer retries after a failed reservation without taking custody or starting its Action" {
+    var fixture: TestFixture = undefined;
+    const selected = try fixture.select();
+    defer fixture.close();
+    var failing: std.testing.FailingAllocator = .init(TestFixture.allocator, .{ .fail_index = 0 });
+    try std.testing.expectEqual(Admission.retry_later, fixture.calls.admit(fixture.parts(), failing.allocator(), TestFixture.io, selected));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(!fixture.calls.any());
+    try std.testing.expectEqual(0, fixture.custody.occupied());
+    try std.testing.expectEqual(Admission.admitted, fixture.calls.admit(fixture.parts(), TestFixture.allocator, TestFixture.io, selected));
+    try std.testing.expect(fixture.calls.contains(fixture.id));
+    try std.testing.expectEqual(1, fixture.custody.occupied());
 }
 
 test "a timer whose start the Host suppresses stays unsettled, and a Store fault in its start fences dispatch at timer start" {

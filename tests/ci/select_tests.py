@@ -1203,7 +1203,8 @@ DIRECT, GRAPH, BROAD = 0, 1, 2
 EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    "deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
-                   "host-memory": ("tests/ci/host_memory.py", "tests/ci/busy_host.py", "tests/ci/host_history.py",
+                   "host-memory": ("src/codecs/fixtures/image-input/pixel.png",
+                                   "tests/ci/host_memory.py", "tests/ci/busy_host.py", "tests/ci/host_history.py",
                                    I + "h2_fixture.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
                                    "tests/ci/bash_timing.py", "tests/ci/mysql_cost.py", LOADGEN_ROOT + "*"),
                    "host-process-test": (I + "host_process.py",)}
