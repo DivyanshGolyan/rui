@@ -30,8 +30,8 @@ def budget(name):
 RUNS = 7
 RAMP_RUNS = 5
 HEADLINE_AGENTS = budget("headline_agents")
+WAITING_BUDGET = budget("waiting")
 HEADLINE_BUDGET = budget("headline")
-BUSY_BUDGET = budget("busy_headline")
 PER_AGENT_BUDGET = budget("per_agent")
 RAMP_FROM, RAMP_TO = 100, HEADLINE_AGENTS
 SLOPE_AGENTS = RAMP_TO - RAMP_FROM
@@ -71,7 +71,7 @@ class Readings(NamedTuple):
     history: list | str | None = None
 
 
-def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, headline_budget=HEADLINE_BUDGET, busy_budget=BUSY_BUDGET):
+def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAITING_BUDGET, headline_budget=HEADLINE_BUDGET):
     if isinstance(ramps, str):
         return Verdict(None, False, f"Host memory gate failed: per-agent cost not measured: {ramps}")
     if len(ramps) < MIN_RAMP_RUNS:
@@ -84,17 +84,17 @@ def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, headline_budget=HEA
     cost = (f"an agent waiting on the model costs {per_agent:,} bytes (median of {len(ramps)}), "
             f"{'within' if median * 1024 <= SLOPE_AGENTS * budget else 'past'} the {budget:,}-byte budget, "
             f"and {HEADLINE_AGENTS:,} waiting agents take {total:,} bytes, "
-            f"{'within' if total <= headline_budget else 'past'} the {headline_budget:,}-byte headline budget.")
-    within = median * 1024 <= SLOPE_AGENTS * budget and total <= headline_budget
+            f"{'within' if total <= waiting_budget else 'past'} the {waiting_budget:,}-byte waiting budget.")
+    within = median * 1024 <= SLOPE_AGENTS * budget and total <= waiting_budget
     if isinstance(mixed, str):
         cost += f" The peak private memory on the mixed workload was not measured: {mixed}."
         within = False
     else:
         mixed_total = statistics.median_high(mixed) * 1024
         cost += (f" At {HEADLINE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
-                 f"{mixed_total:,} bytes, {'within' if mixed_total <= busy_budget else 'past'} "
-                 f"the {busy_budget:,}-byte busy budget.")
-        within = within and mixed_total <= busy_budget
+                 f"{mixed_total:,} bytes, {'within' if mixed_total <= headline_budget else 'past'} "
+                 f"the {headline_budget:,}-byte headline budget.")
+        within = within and mixed_total <= headline_budget
     return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}")
 
 

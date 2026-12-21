@@ -47,8 +47,8 @@ The model describes these, at the sync commit below:
 | `HostCommitsGroup` | `Store.closeGroup`, reached from `requestDurable` (an outside thread's settle, or a handoff without a ticket), `Store.close`, and the loop's pass end (`closePass`) once `groupEnd` in `src/execution_turn.zig` closes (a pass that made no progress, an ending Host, a redo, or `max_group_passes` passes; until then the group spans passes); a loop durability ticket waits for it (`durableTicketHeld`, `Syncer.askHeld`/`landAsked`) |
 | `HostResends` | `Store.recoverRerun` and the replay in `queue.zig` `drain`, whose second `finish` is offered no group facts, so it never holds |
 | `HostCommitted`, `HostFenceFailed` | `Mysql.zig` `committed`; `stepFence` (error 1048 on the fence, or 3141 from the guard after it when the fence matched no row) in `sendPass` and `stepCommit` |
-| `HostLosesConnection` | `Mysql.zig` `lost`, which takes its failure and rerunnable from `mysql_commit.lost` (`committing` picks CommitOutcomeUnknown, `armed` picks rerunnable); `Mysql.zig` `defersFence` (`mysql_commit.defers`) and `rewinds` (`mysql_commit.rewinds`); `Store.zig` `armRerun`, `recoverRerun`, `fence` (mode "recover" when armed, "rewind" otherwise) |
-| `Redo` (in `Decide`) | `Store.rewindLost` with `Mysql.zig` `rewind` (reconnect unless `replaced`, then `rerunAfter`), and the loop's `redoLostPass` and `Store.finishRedo` in `src/server_execution.zig`: the group's Accesses are written again from the Store |
+| `HostLosesConnection` | `Mysql.zig` `lost`, which takes its failure and rerunnable from `mysql_commit.lost` (`committing` picks CommitOutcomeUnknown, `armed` picks rerunnable); `Mysql.zig` `defersFence` (`mysql_commit.defers`) and `rewinds` (`mysql_commit.rewinds`); `Store.zig` `armRerun`, `recoverRerun`, `fence` (mode "recover" when armed, "rewind" otherwise); with more than one lane, a loss after the COMMIT answer sets `mysql_commit.Tail` to `lost` and `Mysql.zig` `settleLostTail` proves the save by reconnecting |
+| `Redo` (in `Decide`) | `Store.rewindLost` with `Mysql.zig` `rewind` (reconnect unless `replaced`, then `rerunAfter`), and the loop's `redoLostPass` in `src/server_execution.zig`, which takes `Store.redoLost`'s lane mask and releases only those lanes' slots (`releaseLost`): the group's Accesses are written again from the Store |
 | `HostReclaimReads`, `HostReclaimsLock`, `HostLockTimesOut`, `HostLosesReclaim` | `Mysql.zig` `reconnect`; `settleLostCommit`, which decides saved, not saved or ownership lost with `mysql_commit.settle`; `recover`, which decides with `mysql_commit.recover` and `rerunAfter`; `mysql_open.zig` `reclaim` (IS_USED_LOCK and epoch, KILL, `GET_LOCK(db,10)`, epoch and commit_seq) |
 | `ServerEndsSession`, `ServerForgetsLock` | The MySQL server: a session outlives its client until KILL or a timeout; user locks free when the session ends |
 | `HostCloses` | `Mysql.zig` close via `mysql_open.releaseLock` |
@@ -77,7 +77,7 @@ The same race breaks `RefusedMeansNotSaved` there: the rerun's row guard refuses
 
 ## Several lanes
 
-`tests/formal/mysql_lanes/MysqlLanes.tla` adds the lane dimension the planned Store lanes need: each lane is its own MySQL connection with its own `GET_LOCK` and its own `store_lane.commit_seq`, the epoch stays on `store`, and ids come from one Host counter. A unit leaves as two messages, its writes in an open transaction and then the fence with COMMIT; a lane whose COMMIT did not land settles, rewinds and redoes alone. It leaves out groups, row guards and rerun, which this model covers for one lane. `Lanes.cfg` checks two Hosts with two lanes each, one loss or crash, and five sessions. A deeper run (two losses, six sessions, 12.5 million states, about 10 minutes on four workers) also held when the model was written.
+`tests/formal/mysql_lanes/MysqlLanes.tla` adds the lane dimension the planned Store lanes need: each lane is its own MySQL connection with its own `GET_LOCK` and its own `store_lane.commit_seq`, the epoch stays on `store`, and ids come from one Host counter. A unit leaves as two messages, its writes in an open transaction and then the fence with COMMIT; a lane whose COMMIT did not land settles, rewinds and redoes alone. It leaves out groups, row guards and rerun, which this model covers for one lane. `Lanes.cfg` checks two Hosts with two lanes each, one loss or crash, and five sessions. `LanesTwoLosses.cfg` checks two losses, so a lane can lose its COMMIT answer, settle it saved and then lose again, or two lanes can be lost at once (the lost-lane mask `Store.redoLost` returns); it keeps one unit on Host A to fit one worker (2.9 million states, about 5 minutes).
 
 | Invariant | Rule | Guard that keeps it (mutation switch) |
 | --- | --- | --- |
@@ -86,4 +86,10 @@ The same race breaks `RefusedMeansNotSaved` there: the rerun's row guard refuses
 | `RedoOnlyUnsaved` | A lost lane redoes a unit only while it is unsaved. | The lane's reconnect waits for its own `GET_LOCK` (`BreakLaneLock`). |
 | `NoIdTwice` | Two saved rows never share an id. | A lost lane rewinds alone while other lanes keep committing, so its reload never lowers the shared counter: `max(counter, max(mark, ceiling) + 1)` (`BreakMonotone`). |
 
-No code implements lanes yet. Each PR that builds them maps its functions onto these actions here.
+| Action | Code |
+| --- | --- |
+| `LaneLoses` | `Mysql.zig` `lost`; after the COMMIT answer on a multi-lane Store, `mysql_commit.Tail.on(.lost_after_answer)` |
+| `LaneReclaimReads`, `LaneReclaimsLock` | `Mysql.zig` `settleLostTail` and `reconnectUnsaved` (the lane's own `GET_LOCK` and `commit_seq`) |
+| A lane's redo | `Store.redoLost` returns the lost lanes; `server_execution.zig` `releaseLost` drops only slots whose Session is homed there |
+
+Each PR that builds lanes maps its functions onto these actions here.

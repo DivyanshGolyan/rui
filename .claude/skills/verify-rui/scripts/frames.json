@@ -2856,9 +2856,9 @@
         {"keys": ["End", "Enter"]},
         {"wait": "Profiling"},
         {"keys": ["Down", "Down", "Down", "Down", "Down", "Enter"]},
-        {"wait": "On · record"}
+        {"wait": "Timings + memory"}
       ],
-      "expect": ["Profiling", "Off", "On · record"],
+      "expect": ["Profiling", "Off", "Timings", "Timings + memory"],
       "absent": ["change failed", "What shall we work on?"],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -5741,18 +5741,19 @@
       "needs": ["start"],
       "steps": [
         {
-          "wait": "\u00d7 Rui couldn't read the provider's reply."
+          "wait": "(ExpectedJsonString)."
         }
       ],
       "expect": [
-        "\u00d7 Rui couldn't read the provider's reply.",
-        "HTTP 200. The provider answered the model",
-        "request. \u29c9 \u00b7 ctrl+r retries"
+        "\u00d7 Rui couldn't read the provider's reply",
+        "(ExpectedJsonString). HTTP 200.",
+        "\u29c9 \u00b7",
+        "ctrl+r retries"
       ],
       "expect_viewport": {
         "46x30": {
           "expect_regex": [
-            "\u00d7 Rui couldn't read the provider's reply\\. *\\n +HTTP 200\\. The provider answered the model *\\n +request\\. \u29c9 \u00b7 ctrl\\+r retries *$"
+            "\u00d7 Rui couldn't read the provider's reply *\\n +\\(ExpectedJsonString\\)\\. HTTP 200\\. The\\s+provider answered the model request\\.\\s+\u29c9 \\s*\u00b7\\s+ctrl\\+r retries *$"
           ]
         }
       },

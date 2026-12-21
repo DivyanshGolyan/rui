@@ -1,3 +1,4 @@
+import { DECODER_CAUSES, DECODER_REASONS } from "../src/turn-endings.ts";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -13,7 +14,7 @@ const operation = "9007199254740993";
 const selector: DiagnosticSelector = { kind: "model", operation, attempt: "1" };
 const answer = { cause: { kind: "http", detail: null, http: "401" }, status: null, effect: "answered", declaration: null };
 const evidence = { primary: answer, renewal: { ...answer, cause: { kind: "credential", detail: "renewal", http: null }, status: "503" }, cleanup: null, capture: "inapplicable", dropped: "0" };
-const row = { owner: "model", id: operation, occurrence: "1", observed_at: "1700000000", retry_due_ms: null, claimed: true, settled: true, evidence };
+const row = { owner: "model", id: operation, occurrence: "1", observed_at: "1700000000", retry_due_ms: null, claimed: true, settled: true, evidence, decoder_reason: null };
 const page = { version: WIRE_VERSION, type: "diagnostics", rows: [row], next: null };
 
 function sessionFor(value: unknown) {
@@ -27,6 +28,34 @@ function sessionFor(value: unknown) {
 test("diagnostics preserve decimal identity and distinct exchange effects and strip extra fields", async () => {
 	const session = sessionFor({ ...page, rows: [{ ...row, private: "sentinel", evidence: { ...evidence, headers: "sentinel" } }] });
 	assert.deepEqual(await session.diagnostics(selector), page);
+});
+
+const rejected = {
+	...row, claimed: false, decoder_reason: "IncompleteProviderOutput",
+	evidence: { ...evidence, renewal: null, primary: { ...answer, cause: { kind: "provider", detail: "malformed_output", http: null }, status: "200" } },
+};
+
+test("diagnostics validate every generated decoder cause", async () => {
+	assert.equal(DECODER_CAUSES.UnsupportedNormalizedLayout, "malformed_output");
+	assert.equal(DECODER_CAUSES.UnsupportedOutputSchema, "unsupported_output");
+	for (const decoder_reason of DECODER_REASONS) {
+		const primary = rejected.evidence.primary;
+		for (const detail of ["malformed_output", "unsupported_output"]) {
+			const candidate = { ...rejected, decoder_reason, evidence: { ...rejected.evidence, primary: { ...primary, cause: { ...primary.cause, detail } } } };
+			const result = sessionFor({ ...page, rows: [candidate] }).diagnostics(selector);
+			if (detail === DECODER_CAUSES[decoder_reason]) assert.deepEqual((await result).rows, [candidate]);
+			else await assert.rejects(result, RuiRequestError);
+		}
+	}
+});
+
+test("only a final model reply with matching evidence can carry a decoder reason", async () => {
+	const result = await sessionFor({ ...page, rows: [{ ...rejected, raw: "sentinel" }] }).diagnostics(selector);
+	assert.deepEqual(result.rows, [rejected]);
+	for (const patch of [
+		{ decoder_reason: "secret" }, { decoder_reason: "UnsupportedItemType" }, { claimed: true }, { evidence: null },
+		{ retry_due_ms: "5" }, { evidence }, { evidence: { ...rejected.evidence, primary: { ...rejected.evidence.primary, status: "500" } } },
+	]) await assert.rejects(sessionFor({ ...page, rows: [{ ...rejected, ...patch }] }).diagnostics(selector), RuiRequestError);
 });
 
 test("diagnostics reject a wrong subject, contradictory delivery and arbitrary cause text", async () => {
@@ -53,6 +82,10 @@ test("Activity keeps only safe local terminal evidence for the matching operatio
 	assert.equal(entry.kind, "turn_ended");
 	assert.deepEqual(entry.diagnostic, row);
 	assert.deepEqual(entry.timerSource, timer);
+	const failed = await read({ turn_ended: { ...ending, diagnostic: rejected } });
+	assert.equal(failed.kind, "turn_ended");
+	assert.deepEqual(failed.diagnostic, rejected);
+	await assert.rejects(read({ turn_ended: { ...ending, diagnostic: { ...rejected, decoder_reason: "sentinel" } } }), RuiRequestError);
 	for (const patch of [{ session: "d8mv7p" }, { operation: "3" }, { ending: "done" }, { timer_source: { ...timer, ordinal: "0" } }, { diagnostic: { ...row, settled: false } }]) {
 		await assert.rejects(read({ turn_ended: { ...ending, ...patch } }), RuiRequestError);
 	}

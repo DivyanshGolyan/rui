@@ -1,4 +1,4 @@
-data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"r8-m"}}
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"r8-m","status":"in_progress","role":"assistant","phase":"commentary","content":[]}}
 
 data: {"type":"response.output_text.delta","sequence_number":0,"output_index":0,"item_id":"r8-m","content_index":0,"delta":"Revi","logprobs":[]}
 
@@ -218,7 +218,7 @@ data: {"type":"response.output_text.delta","sequence_number":428,"output_index":
 
 data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"r8-m","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Reviewed the module and updated the failing case; the assertion now covers the boundary path. Reviewed the module and updated the failing case; the assertion now covers the boundary path. Reviewed the module and updated the failing case; the assertion now covers the boundary path. Reviewed the module and updated the failing case; the assertion now covers the boundary path. Reviewed the module and updated the failing case; the ","annotations":[]}]}}
 
-data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"r8-c"}}
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"r8-c","status":"in_progress","name":"bash","call_id":"r8-call","arguments":""}}
 
 data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"r8-c","status":"completed","name":"bash","call_id":"r8-call","arguments":"{\"cmd\":\"sleep 5.0 && printf '%016384d' 0\",\"timeout_ms\":null,\"description\":\"Generate test output\"}"}}
 

@@ -24,6 +24,12 @@ pub const Syncer = struct {
     wal: std.posix.fd_t = -1,
     thread: ?std.Thread = null,
     testing_fault: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
+    testing_stall: if (builtin.is_test) ?*Stall else void = if (builtin.is_test) null else {},
+
+    pub const Stall = struct {
+        waiting: std.Io.Event = .unset,
+        open: std.Io.Event = .unset,
+    };
 
     const Shared = struct {
         watched: [cohort_max]Watched = @splat(.{}),
@@ -100,17 +106,33 @@ pub const Syncer = struct {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
         shared.given_up = .{ .after = self.done.raw, .through = shared.requested };
+        self.synced.broadcast(self.io);
     }
 
     pub fn state(self: *Syncer, ticket: Serial) State {
         return self.stateWithTiming(ticket, null);
     }
 
+    fn givenUp(shared: *const Shared, ticket: Serial) bool {
+        return ticket > shared.given_up.after and ticket <= shared.given_up.through;
+    }
+
+    pub fn waitState(self: *Syncer, ticket: Serial) State {
+        const shared = self.shared.lock(self.io);
+        defer self.shared.unlock(self.io);
+        while (true) {
+            if (givenUp(shared, ticket)) return .given_up;
+            if (self.durable(ticket)) return .durable;
+            if (shared.failed) return .pending;
+            if (builtin.is_test) if (self.testing_stall) |stall| stall.waiting.set(self.io);
+            self.shared.wait(self.io, &self.synced);
+        }
+    }
+
     pub fn stateWithTiming(self: *Syncer, ticket: Serial, publication: ?*?timing.Publication) State {
         const shared = self.shared.lock(self.io);
         defer self.shared.unlock(self.io);
-        const given_up = shared.given_up;
-        if (ticket > given_up.after and ticket <= given_up.through) return .given_up;
+        if (givenUp(shared, ticket)) return .given_up;
         const done = self.durable(ticket);
         if (publication) |out| out.* = if (done) published(shared, ticket) else blk: {
             watch(shared, ticket, self.done.raw);
@@ -197,6 +219,7 @@ pub const Syncer = struct {
                 if (shared.failed or shared.requested == self.done.raw) return;
                 break :blk .{ shared.requested, shared.requested_generation };
             };
+            if (builtin.is_test) if (self.testing_stall) |stall| stall.open.waitUncancelable(self.io);
             const synced = if (builtin.is_test and self.testing_fault.load(.acquire)) error.SyncFailed else os.syncData(self.wal);
             if (synced) {
                 self.land(ticket, generation);
@@ -596,4 +619,80 @@ test "L1 S3b a sibling landing its own group between an ask and its landing does
     try std.testing.expect(held.durable(ticket));
     try std.testing.expectEqual(@as(u64, 7), held_recorder.generations.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), held_recorder.landings.load(.acquire));
+}
+
+const poll = @import("test_poll");
+
+const Waiter = struct {
+    syncer: *Syncer,
+    ticket: Serial,
+    state: Syncer.State = .pending,
+    started: std.atomic.Value(bool) = .init(false),
+    returned: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Waiter) void {
+        self.started.store(true, .release);
+        self.state = self.syncer.waitState(self.ticket);
+        self.returned.store(true, .release);
+    }
+};
+
+fn awaitReturn(returned: *const std.atomic.Value(bool)) bool {
+    poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), returned, poll.isSet) catch return false;
+    return true;
+}
+
+test "waitState returns durable once the helper thread lands a ticket a thread is waiting on" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    try syncer.start(try tempWal(&tmp));
+    defer syncer.stop();
+    const ticket = syncer.ask(0, 4);
+    var waiter: Waiter = .{ .syncer = &syncer, .ticket = ticket };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    const woke = awaitReturn(&waiter.returned);
+    if (!woke) syncer.fail(error.Unblocked);
+    thread.join();
+    try std.testing.expect(woke);
+    try std.testing.expectEqual(Syncer.State.durable, waiter.state);
+}
+
+test "waitState returns given_up when another thread gives up the ticket while it waits, and keeps saying so after it lands" {
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    const ticket = syncer.askHeld();
+    var waiter: Waiter = .{ .syncer = &syncer, .ticket = ticket };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &waiter.started, poll.isSet);
+    syncer.giveUpAsked();
+    const woke = awaitReturn(&waiter.returned);
+    if (!woke) syncer.fail(error.Unblocked);
+    thread.join();
+    try std.testing.expect(woke);
+    try std.testing.expectEqual(Syncer.State.given_up, waiter.state);
+    syncer.landGroup(syncer.capture(), null);
+    try std.testing.expect(syncer.durable(ticket));
+    try std.testing.expectEqual(Syncer.State.given_up, syncer.waitState(ticket));
+}
+
+test "waitState returns pending when the syncer fails before a waited ticket lands" {
+    var recorder: Recorder = .{};
+    var syncer: Syncer = .init(std.testing.io, recorder.landed());
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[1]);
+    // POSIX: fsync on a pipe fails with EINVAL.
+    try syncer.start(fds[0]);
+    defer syncer.stop();
+    const ticket = syncer.ask(0, 1);
+    var waiter: Waiter = .{ .syncer = &syncer, .ticket = ticket };
+    const thread = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    const woke = awaitReturn(&waiter.returned);
+    if (!woke) syncer.giveUpAsked();
+    thread.join();
+    try std.testing.expect(woke);
+    try std.testing.expectEqual(Syncer.State.pending, waiter.state);
+    try std.testing.expect(!syncer.durable(ticket));
 }
