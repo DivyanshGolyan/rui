@@ -207,15 +207,11 @@ fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRollback
     var undo = Undo.start(host, s, fault);
     while (try undo.advance(host)) host.awaitAnswer();
 }
-/// First half of `executeFinish`. A closing set calls it on every lane before
-/// any COMMIT is sent, so the COMMITs can be waited on together.
 pub fn beginFinish(host: anytype, plan: FinishPlan) void {
     if (plan.result == .hold) return;
     host.apply(plan.before);
 }
 
-/// Second half of `executeFinish`: `outcome` is what the COMMIT returned and is
-/// read only for a `.commit` plan.
 pub fn endFinish(host: anytype, plan: FinishPlan, outcome: anyerror!void) bool {
     if (plan.result == .hold) {
         host.apply(plan.then);

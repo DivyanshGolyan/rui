@@ -1066,10 +1066,6 @@ pub const Store = struct {
         if (std.mem.indexOfScalar(bool, closed[0..all.len], false) != null) return error.StoreFenced;
     }
 
-    /// Closes the open commit group of every lane in `lanes` as one set. Each
-    /// lane's `before` state is applied first, then all COMMITs are sent before
-    /// any is waited on, so the MySQL commit waits overlap. `ok[i]` is false when
-    /// lane `i`'s group did not commit; a lane with no outlived group is ok.
     fn closeGroups(set: []const *Lane, cause: CommitCause, follow: ?*PreflightRead, ok: []bool) void {
         comptime std.debug.assert(@sizeOf([compiled_lanes]GroupCommit) <= 40 * 1024);
         std.debug.assert(set.len <= compiled_lanes and ok.len == set.len);
