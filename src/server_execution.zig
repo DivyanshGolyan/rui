@@ -2566,7 +2566,7 @@ fn advanceBash(run: *Run, workspace: *Workspace) bool {
             made_progress = serviceBashGathering(run, slot, workspace, &checks, &pending) or made_progress;
         }
     }
-    flushBashSettlements(run, &pending);
+    flushBashSettlements(run, pending.take());
     return checks.answer() or made_progress;
 }
 
@@ -3366,47 +3366,57 @@ const BashSettlePending = struct {
     entries: [store_module.max_lanes]BashSettleEntry = undefined,
     len: usize = 0,
     lanes: std.bit_set.IntegerBitSet(store_module.max_lanes) = .empty,
+
+    fn push(self: *BashSettlePending, slot_index: usize, lane: u8, item: action_attempt.ResultItem, arena: std.heap.ArenaAllocator) void {
+        for (self.entries[0..self.len]) |other| std.debug.assert(other.slot != slot_index);
+        std.debug.assert(!self.lanes.isSet(lane));
+        self.entries[self.len] = .{ .slot = slot_index, .item = item, .arena = arena };
+        self.lanes.set(lane);
+        self.len += 1;
+    }
+
+    fn take(self: *BashSettlePending) []BashSettleEntry {
+        const entries = self.entries[0..self.len];
+        self.len = 0;
+        self.lanes = .empty;
+        return entries;
+    }
+
+    fn takeBefore(self: *BashSettlePending, lane: u8) []BashSettleEntry {
+        return if (self.lanes.isSet(lane)) self.take() else self.entries[0..0];
+    }
 };
 
 noinline fn completeBash(run: *Run, initial: *ExecutionSlot, pending: *BashSettlePending) void {
-    var slot = initial;
-    if (pending.lanes.isSet(bashLane(run, slot.bash.attempt.binding))) {
-        const index = run.slots.indexOf(slot);
-        flushBashSettlements(run, pending);
-        slot = run.slots.at(index);
-    }
+    const index = run.slots.indexOf(initial);
+    const lane = bashLane(run, initial.bash.attempt.binding);
+    flushBashSettlements(run, pending.takeBefore(lane));
+    const slot = run.slots.at(index);
     const active = &slot.bash;
     const binding = active.attempt.binding;
-    const lane = bashLane(run, binding);
     run.shared.probes.traceAction("bash_retired", binding);
     const profile = tool_record.Runner.bash.resultProfile(true);
     const result = toolResults(run).create(binding.action_id, profile) catch |err| {
         _ = failBash(run, slot, "Bash result allocation", err);
         return;
     };
-    var queued = false;
-    defer if (!queued) result.destroy();
-    const entry = &pending.entries[pending.len];
-    entry.arena = .init(run.shared.allocator);
-    defer if (!queued) entry.arena.deinit();
-    const materialized = materializeBashResult(run, slot, result) orelse return;
-    const reached = reachedAgentsMd(run, entry.arena.allocator(), active.execution.session.slice(), &active.execution.named);
+    const materialized = materializeBashResult(run, slot, result) orelse {
+        result.destroy();
+        return;
+    };
+    var reached_memory: std.heap.ArenaAllocator = .init(run.shared.allocator);
+    const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &active.execution.named);
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
     if (!active.attempt.claimDelivery()) {
         result.settleRetention(false);
         run.shared.probes.traceAction("bash_result_returned", binding);
         closeBashDelivery(run, slot);
+        reached_memory.deinit();
+        result.destroy();
         return;
     }
-    const index = run.slots.indexOf(slot);
-    for (pending.entries[0..pending.len]) |other| std.debug.assert(other.slot != index);
-    std.debug.assert(!pending.lanes.isSet(lane));
-    entry.slot = index;
-    entry.item = .{ .binding = binding, .code = materialized.code, .evidence = bashResultEvidence(materialized.code), .value = materialized.value, .agents_md = reached, .retained = result };
-    queued = true;
-    pending.lanes.set(lane);
-    pending.len += 1;
+    pending.push(index, lane, .{ .binding = binding, .code = materialized.code, .evidence = bashResultEvidence(materialized.code), .value = materialized.value, .agents_md = reached, .retained = result }, reached_memory);
 }
 
 const BashSettleTrace = struct {
@@ -3425,16 +3435,16 @@ const BashSettleTrace = struct {
 
 var bash_settle_trace: if (@import("builtin").is_test) BashSettleTrace else void = if (@import("builtin").is_test) .{} else {};
 
-fn flushBashSettlements(run: *Run, pending: *BashSettlePending) void {
-    const count = pending.len;
+fn flushBashSettlements(run: *Run, entries: []BashSettleEntry) void {
+    const count = entries.len;
     if (count == 0) return;
-    if (comptime @import("builtin").is_test) bash_settle_trace.record(pending.entries[0..count]);
+    if (comptime @import("builtin").is_test) bash_settle_trace.record(entries);
     var items: [store_module.max_lanes]action_attempt.ResultItem = undefined;
     var delivered: [store_module.max_lanes]action_attempt.Delivered = undefined;
-    for (pending.entries[0..count], items[0..count]) |*entry, *item| item.* = entry.item;
+    for (entries, items[0..count]) |*entry, *item| item.* = entry.item;
     const parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
     action_attempt.settleResults(parts, bash_labels.result, items[0..count], delivered[0..count]);
-    for (pending.entries[0..count], delivered[0..count]) |*entry, outcome| {
+    for (entries, delivered[0..count]) |*entry, outcome| {
         const binding = entry.item.binding;
         run.shared.probes.traceAction("bash_result_returned", binding);
         switch (outcome) {
@@ -3446,7 +3456,6 @@ fn flushBashSettlements(run: *Run, pending: *BashSettlePending) void {
         entry.item.retained.destroy();
         entry.arena.deinit();
     }
-    pending.* = .{};
 }
 
 fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Named) []const store_module.AgentsMdCandidate {
@@ -6659,7 +6668,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         fn run(self: *@This()) void {
             var pending: BashSettlePending = .{};
             completeBash(self.state, self.slot, &pending);
-            flushBashSettlements(self.state, &pending);
+            flushBashSettlements(self.state, pending.take());
         }
     };
     for ([_]enum { delivered, lost, fenced }{ .delivered, .lost, .fenced }) |outcome| {
