@@ -1254,6 +1254,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn receiveCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) Error!void {
+            errdefer if (a.peer_mail) a.lane.forgetEmptyMail();
             switch (writes.shape) {
                 .plain => {
                     a.receivePass(null);
@@ -1393,7 +1394,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                 a.mail = null;
             };
             if (sent.commits) {
-                if (a.failure) |err| if (err == error.CommitOutcomeUnknown) a.lane.shard.forgetEmptyMail();
+                if (a.failure) |err| if (err == error.CommitOutcomeUnknown) a.lane.forgetEmptyMail();
                 a.failure = pass_plan.afterSettle(Error, a.failure, a.lane.engine.settleCommit());
             }
             if (a.failure) |err| return err;
