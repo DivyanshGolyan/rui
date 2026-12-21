@@ -77,7 +77,27 @@ pub const ActivityPage = struct {
         const Reasoning = struct { operation: JsonString(20), part: JsonEnum(Fact.ReasoningPart), content: JsonAvailableContent };
         const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20), tools: ?struct { sha256: JsonString(64), count: JsonString(20) } };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
-        const Steps = struct { last_position: JsonString(20), last_ordinal: JsonString(20), last_at: JsonString(20), count: JsonString(20) };
+        const Steps = struct {
+            last_position: JsonString(20),
+            last_ordinal: JsonString(20),
+            last_at: JsonString(20),
+            count: JsonString(20),
+
+            fn decode(self: @This(), first: activity_facts.Search.Cursor, at: u64) !activity_facts.StepRange {
+                const last: activity_facts.Search.Cursor = .{ .position = try id(self.last_position, false), .ordinal = try id(self.last_ordinal, true) };
+                const count = try id(self.count, false);
+                const last_at = try id(self.last_at, false);
+                if (count < 2 or last.position < first.position) return error.InvalidActivityPage;
+                if (last.position == first.position) {
+                    if (first.ordinal == 0 or last.ordinal -| first.ordinal != count - 1 or at != last_at) return error.InvalidActivityPage;
+                } else {
+                    const minimum = 1 + @max(1, last.ordinal);
+                    const adjacent_single = first.ordinal == 0 and last.position == first.position + 1;
+                    if (count < minimum or (adjacent_single and count != minimum)) return error.InvalidActivityPage;
+                }
+                return .{ .first = first, .last = last, .first_at = at, .last_at = last_at, .count = count };
+            }
+        };
         const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { steps: Steps, admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation, call: JsonString(20), input: JsonAvailableContent, diagnostic: ?@import("diagnostic_wire.zig").WireRow }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
@@ -111,21 +131,14 @@ pub const ActivityPage = struct {
         for (wire.items.values[0..wire.items.count], 0..) |item, index| {
             const first: activity_facts.Search.Cursor = .{ .position = try id(item.position, false), .ordinal = try id(item.ordinal, true) };
             const at = try id(item.at, false);
-            const last: activity_facts.Search.Cursor = if (item.value == .steps) .{
-                .position = try id(item.value.steps.last_position, false),
-                .ordinal = try id(item.value.steps.last_ordinal, true),
-            } else first;
+            const range = if (item.value == .steps) try item.value.steps.decode(first, at) else null;
+            const last = if (range) |steps| steps.last else first;
             const after = first.position > position or (ordinal != null and first.position == position and first.ordinal > ordinal.?);
             const before = last.position < position or (ordinal != null and last.position == position and last.ordinal < ordinal.?);
             if (last.position > page.facts.end or (position != 0 and !(if (cursor.direction == .forward) after else before))) return error.InvalidActivityPage;
-            if (item.value == .steps) {
-                const steps = item.value.steps;
-                const count = try id(steps.count, false);
-                if (cursor.view != .grouped or count < 2 or last.position < first.position or
-                    (last.position > first.position and count <= last.ordinal) or
-                    (last.position == first.position and (first.ordinal == 0 or last.ordinal -| first.ordinal != count - 1))) return error.InvalidActivityPage;
-                const range: activity_facts.StepRange = .{ .first = first, .last = last, .first_at = at, .last_at = try id(steps.last_at, false), .count = count };
-                page.facts.groups[index] = range;
+            if (range) |steps| {
+                if (cursor.view != .grouped) return error.InvalidActivityPage;
+                page.facts.groups[index] = steps;
                 const boundary = ActivityRow.at(&page.facts, index).boundary(cursor.direction);
                 position = boundary.position;
                 ordinal = boundary.ordinal;
@@ -2558,12 +2571,29 @@ test "a grouped Activity reply continues outside its last range and rejects over
         inside.position = 4;
         try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), inside));
         for ([_]activity_facts.StepRange{
+            .{ .first = range.first, .last = .{ .position = 3, .ordinal = 2 }, .first_at = 1, .last_at = 1, .count = 2 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 0 }, .first_at = 2, .last_at = 1, .count = 2 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 2 }, .first_at = 2, .last_at = 1, .count = 3 },
+            .{ .first = range.first, .last = .{ .position = 4, .ordinal = 0 }, .first_at = 2, .last_at = 1, .count = 5 },
+        }) |valid| {
+            facts.groups[0] = valid;
+            facts.aggregates = .{ .as_of = if (direction == .forward) valid.last.position else facts.end };
+            out = .fixed(&buffer);
+            try activity_reply.writePage(&out, &facts);
+            const page = try ActivityPage.parse(out.buffered(), cursor);
+            try std.testing.expectEqualDeep(valid, ActivityRow.at(&page.facts, 0).steps);
+        }
+        for ([_]activity_facts.StepRange{
             .{ .first = range.first, .last = range.last, .first_at = 1, .last_at = 2, .count = 1 },
             .{ .first = .{ .position = 3, .ordinal = 0 }, .last = range.last, .first_at = 1, .last_at = 2, .count = 2 },
             .{ .first = range.last, .last = range.first, .first_at = 1, .last_at = 2, .count = 3 },
             .{ .first = range.first, .last = range.first, .first_at = 1, .last_at = 2, .count = 2 },
+            .{ .first = range.first, .last = .{ .position = 3, .ordinal = 2 }, .first_at = 1, .last_at = 2, .count = 2 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 0 }, .first_at = 2, .last_at = 1, .count = 3 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 2 }, .first_at = 2, .last_at = 1, .count = 4 },
         }) |invalid| {
             facts.groups[0] = invalid;
+            facts.aggregates = .{ .as_of = if (direction == .forward) invalid.last.position else facts.end };
             out = .fixed(&buffer);
             try activity_reply.writePage(&out, &facts);
             try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), cursor));
