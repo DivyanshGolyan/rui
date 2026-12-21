@@ -2,7 +2,6 @@ const std = @import("std");
 const watch = @import("github_pr_watch.zig");
 const workflow = @import("github_workflow_attempt.zig");
 const poll = @import("github_workflow_poll.zig");
-const baseline = @import("github_watch_baseline.zig");
 const Read = poll.Read;
 const State = poll.State;
 const WirePull = poll.WirePull;
@@ -279,13 +278,9 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
 }
 
-fn checkpointRoundTrip(state: *const State, restored: *State) !void {
-    var bytes: [256]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&bytes);
-    try baseline.saveWorkflow(state, &writer);
-    var reader: std.Io.Reader = .fixed(writer.buffered());
-    try baseline.loadWorkflow(restored, &reader);
-    try std.testing.expectError(error.EndOfStream, reader.takeByte());
+fn checkpointRoundTrip(a: std.mem.Allocator, state: *const State, restored: *State) !void {
+    const bytes = try std.json.Stringify.valueAlloc(a, state.checkpoint(), .{});
+    try restored.restore(try std.json.parseFromSliceLeaky(@TypeOf(state.checkpoint()), a, bytes, .{}));
 }
 
 test "PRW-ACTIONS contradictory matching list or exact replies revoke prior corroboration" {
@@ -308,7 +303,7 @@ test "PRW-ACTIONS contradictory matching list or exact replies revoke prior corr
 
         const restored = try a.create(State);
         restored.init();
-        try checkpointRoundTrip(state, restored);
+        try checkpointRoundTrip(a, state, restored);
         fixture.rollup_response = null;
         fixture.calls = @splat(0);
         const attributed = try sample(a, &fixture, watched, head, pull, restored, tracker);
@@ -325,7 +320,7 @@ test "PRW-ACTIONS contradictory matching list or exact replies revoke prior corr
         try std.testing.expectEqual(@as(usize, 0), contradicted.exact.len);
 
         fixture.calls = @splat(0);
-        try checkpointRoundTrip(restored, state);
+        try checkpointRoundTrip(a, restored, state);
         fixture.runs = poll_test_second;
         fixture.exact_response = poll_test_exact;
         const withheld = try sample(a, &fixture, watched, head, pull, state, tracker);
@@ -370,27 +365,9 @@ test "PRW-ACTIONS checkpoint resumes exact-attempt rotation" {
 
     const restored = try a.create(State);
     restored.init();
-    try checkpointRoundTrip(state, restored);
+    try checkpointRoundTrip(a, state, restored);
     fixture.runs = comptime rotationTestRuns("2");
     _ = try sample(a, &fixture, watched, head, pull, restored, tracker);
     try std.testing.expectEqual(@as(usize, exact_limit), fixture.calls[3]);
     try std.testing.expectEqual([exact_limit]workflow.RunId{ @fromBackingInt(104), @fromBackingInt(101), @fromBackingInt(102) }, exact_runs);
-}
-
-test "PRW-ACTIONS checkpoint preserves the workflow record bytes" {
-    const a = std.testing.allocator;
-    const state = try a.create(State);
-    defer a.destroy(state);
-    state.init();
-    const expected = "\x01" ++ (@as([20]u8, @splat(17))) ++
-        "\xef\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00" ++
-        "f\x00\x00\x00\x00\x00\x00\x00" ++ (@as([32]u8, @splat(8))) ++ "\x01" ++
-        "g\x00\x00\x00\x00\x00\x00\x00" ++ (@as([32]u8, @splat(7))) ++ "\x02";
-    var reader: std.Io.Reader = .fixed(expected);
-    try baseline.loadWorkflow(state, &reader);
-    try std.testing.expectError(error.EndOfStream, reader.takeByte());
-    var bytes: [expected.len]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&bytes);
-    try baseline.saveWorkflow(state, &writer);
-    try std.testing.expectEqualSlices(u8, expected, writer.buffered());
 }

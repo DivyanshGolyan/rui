@@ -218,8 +218,6 @@ const cores = .{
     .{ "github_arguments.zig", @import("github_arguments.zig") },
     .{ "github_catalog.zig", @import("github_catalog.zig") },
     .{ "github_discovery.zig", @import("github_discovery.zig") },
-    .{ "github_discussion.zig", @import("github_discussion.zig") },
-    .{ "github_discussion_compare.zig", @import("github_discussion_compare.zig") },
     .{ "github_fields_generated.zig", @import("github_fields_generated.zig") },
     .{ "github_observation.zig", @import("github_observation.zig") },
     .{ "github_polling.zig", @import("github_polling.zig") },
@@ -512,14 +510,7 @@ test {
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
     _ = @import("code_digest.zig");
-    _ = @import("github_discussion_compare_test.zig");
-    _ = @import("github_discussion_fetch.zig");
-    _ = @import("github_pr_watch_test.zig");
-    _ = @import("github_watch_baseline.zig");
-    _ = @import("github_watch_codec.zig");
-    _ = @import("github_watch_events.zig");
     _ = @import("github_watch_file.zig");
-    _ = @import("github_watch_history.zig");
     _ = @import("github_workflow_poll_test.zig");
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");

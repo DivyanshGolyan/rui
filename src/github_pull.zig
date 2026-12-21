@@ -344,6 +344,38 @@ test "GitHub pull review threads track resolution by root comment for an anchore
     try std.testing.expectEqual(2, (try threads(a, Fixture{ .response = body }, pr_target, null)).len);
 }
 
+test "GitHub pull review threads follow every page and reject a truncated or stuck listing" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const Client = struct {
+        ids: []const u64,
+        cursors: []const Text,
+        calls: usize = 0,
+
+        pub fn graphql(self: *@This(), arena: Allocator, request: transport.GraphqlRequest) !transport.Response {
+            const sent = request.review_threads.cursor;
+            if (self.calls == 0) {
+                try std.testing.expect(sent == null);
+            } else try std.testing.expectEqualStrings(self.cursors[(self.calls - 1) % self.cursors.len], sent.?);
+            const id = self.ids[self.calls % self.ids.len];
+            const cursor = self.cursors[self.calls % self.cursors.len];
+            self.calls += 1;
+            return .{ .status = 200, .body = try std.fmt.allocPrint(arena,
+                \\{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":{},"endCursor":"{s}"}},"nodes":[
+                \\{{"id":"t{d}","isResolved":false,"comments":{{"nodes":[{{"databaseId":{d}}}]}}}}]}}}}}}}}}}
+            , .{ cursor.len != 0, cursor, id, id }) };
+        }
+    };
+    var whole: Client = .{ .ids = &.{ 1, 2 }, .cursors = &.{ "next", "" } };
+    try std.testing.expectEqual(2, (try threads(a, &whole, pr_target, null)).len);
+    var stuck: Client = .{ .ids = &.{1}, .cursors = &.{"same"} };
+    try std.testing.expectError(invalid, threads(a, &stuck, pr_target, null));
+    var endless: Client = .{ .ids = &.{1}, .cursors = &.{ "a", "b" } };
+    try std.testing.expectError(error.IncompleteObservation, threads(a, &endless, pr_target, null));
+    try std.testing.expectEqual(watch.observation_page_limit, endless.calls);
+}
+
 const Entry = struct {
     id: i64,
     commit_id: Text,
