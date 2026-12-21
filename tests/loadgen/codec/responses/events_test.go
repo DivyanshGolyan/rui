@@ -19,7 +19,7 @@ type golden struct {
 	EventLength []int  `json:"event_lengths"`
 }
 
-func TestEventsMatchPython(t *testing.T) {
+func TestResponsesWireFixtures(t *testing.T) {
 	for _, name := range []string{"answer-128", "bash-430", "skill-256"} {
 		t.Run(name, func(t *testing.T) {
 			meta, err := os.ReadFile(filepath.Join("testdata", name+".json"))

@@ -1606,12 +1606,12 @@ const NativeTurn = struct {
     }
 
     pub fn redoLostPass(self: *NativeTurn) bool {
-        releaseSlots(self.run, self.workspace, .redo);
-        self.workspace.turn_state = .{ .capacity_was_full = self.run.custody.capacity() == 0 };
-        self.run.shared.store.finishRedo() catch |err| {
+        const lost = self.run.shared.store.redoLost() catch |err| {
             self.run.shared.lifecycle.fenceDispatch("lost Store connection", err);
             return false;
         };
+        releaseLost(self.run, self.workspace, lost);
+        self.workspace.turn_state = .{ .capacity_was_full = self.run.custody.capacity() == 0 };
         return true;
     }
 
@@ -3808,18 +3808,44 @@ const StorePages = struct {
     store: *store_module.Store,
     probes: *server_host.Probes,
 
-    fn proceed(self: StorePages, binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) model_adapter.PreparationProgress {
-        self.probes.traceOperation("model_page_start", binding);
-        self.store.readRequestPage(&preparation.page) catch |err| return .{ .failed = err };
-        self.probes.traceOperation("model_page_end", binding);
-        return preparation.proceed();
+    pub fn proceedSet(self: StorePages, rounds: []LaneRound) void {
+        std.debug.assert(rounds.len <= store_module.max_lanes);
+        var request_pages: [store_module.max_lanes]*store_module.RequestPage = undefined;
+        var results: [store_module.max_lanes]anyerror!void = undefined;
+        var which: [store_module.max_lanes]*LaneRound = undefined;
+        var count: usize = 0;
+        for (rounds) |*round| {
+            if (std.meta.activeTag(round.progress) != .read) continue;
+            self.probes.traceOperation("model_page_start", round.owner.binding);
+            request_pages[count] = &round.preparation.page;
+            which[count] = round;
+            count += 1;
+        }
+        if (count == 0) return;
+        self.store.readRequestPageSet(request_pages[0..count], results[0..count]);
+        for (which[0..count], results[0..count]) |round, result| {
+            if (result) |_| {
+                self.probes.traceOperation("model_page_end", round.owner.binding);
+                round.progress = round.preparation.proceed();
+            } else |err| {
+                round.progress = .{ .failed = err };
+            }
+        }
     }
 };
 
 fn readLanePages(page_source: anytype, rounds: []LaneRound) void {
-    for (rounds) |*round| {
-        if (std.meta.activeTag(round.progress) != .read) continue;
-        round.progress = page_source.proceed(round.owner.binding, round.preparation);
+    const Source = switch (@typeInfo(@TypeOf(page_source))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(page_source),
+    };
+    if (comptime @hasDecl(Source, "proceedSet")) {
+        page_source.proceedSet(rounds);
+    } else {
+        for (rounds) |*round| {
+            if (std.meta.activeTag(round.progress) != .read) continue;
+            round.progress = page_source.proceed(round.owner.binding, round.preparation);
+        }
     }
 }
 
@@ -4766,7 +4792,7 @@ noinline fn rejectOutputSchema(
     var detail: [512]u8 = undefined;
     const diagnostic = rejection.format(&detail);
     const capture = retainFailedResponse(run, rejected, answered.retention(rejection.code, diagnostic, http_status));
-    const record = answered.rejection(rejection.code, diagnostic, .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, http_status, capture));
+    const record = answered.rejection(rejection.code, diagnostic, .empty).withEvidence(answered.outputEvidence(output_decode.failureCause(rejection.reason), http_status, capture));
     settleFailure(run, answered.owner.token, answered.owner.binding, record, .ordinary);
 }
 
@@ -4859,6 +4885,26 @@ fn releaseSlots(run: *Run, workspace: *Workspace, why: enum { shutdown, redo }) 
         releaseSlot(run, workspace, &entry.slot, release);
     }
     if (dropped != 0) reportDroppedStreams(run, release, dropped);
+}
+
+fn slotHome(run: *Run, slot: *const ExecutionSlot) ?u8 {
+    const binding = slotBinding(slot) orelse return null;
+    return switch (binding) {
+        .model => |model| run.shared.store.homeOf(&model.session),
+        .action => |action| run.shared.store.homeOf(&action.session),
+    };
+}
+
+fn releaseLost(run: *Run, workspace: *Workspace, lost: store_module.LostLanes) void {
+    workspace.model_admission.deinit();
+    var dropped: usize = 0;
+    for (run.slots.entries()) |*entry| {
+        const home = slotHome(run, &entry.slot) orelse continue;
+        if (!lost.isSet(home)) continue;
+        if (slotReleaseFor(&entry.slot, .redo) == .drop_transfer) dropped += 1;
+        releaseSlot(run, workspace, &entry.slot, .redo);
+    }
+    if (dropped != 0) reportDroppedStreams(run, .redo, dropped);
 }
 
 fn reportDroppedStreams(run: *Run, why: Release, dropped: usize) void {
@@ -8068,6 +8114,117 @@ test "model preparation rounds drive each lane's pages through the page source" 
     }
 }
 
+test "store pages proceedSet drives real preparations like a one-page reference" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    const Case = struct { stale: ?usize };
+    const cases = [_]Case{ .{ .stale = null }, .{ .stale = 1 } };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        var storage: store_module.Store = undefined;
+        try testing.testingSqliteStore(&storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        const first_session = try testing.configureTestSession(&storage, "lane-zero");
+        try testing.submitTestMessage(&storage, &tmp, "lane-zero-task", "lane-zero-task", first_session.slice(), "work");
+        const second_session = try testing.configureTestSession(&storage, "lane-one");
+        try testing.submitTestMessage(&storage, &tmp, "lane-one-task", "lane-one-task", second_session.slice(), "work");
+        const third_session = try testing.configureTestSession(&storage, "lane-two");
+        try testing.submitTestMessage(&storage, &tmp, "lane-two-task", "lane-two-task", third_session.slice(), "work");
+        var permits: [3]store_module.DispatchPermit = undefined;
+        for (&permits) |*permit| permit.* = (try storage.admitNextModelAttempt(.{})).?.permit;
+
+        var host = Fixture{
+            .io = io,
+            .allocator = std.testing.allocator,
+            .lease = undefined,
+            .store = &storage,
+        };
+        var host_parts: TestParts = undefined;
+        host_parts.attach(&host, undefined);
+        var records: [3]execution.CustodyRecord = @splat(.{});
+        var execution_state: execution_owner.Execution = undefined;
+        execution_state.init(&records, null, &host_parts.lifecycle, &host.scratch_used, null);
+        const shared = testing_parts.sharedOf(&host);
+        const store_pages: StorePages = .{ .store = shared.store, .probes = shared.probes };
+
+        var tokens: [3]execution.CustodyToken = undefined;
+        var attached: [3]store_module.AttemptBinding = undefined;
+        var preparations: [3]model_adapter.Preparation = undefined;
+        var references: [3]model_adapter.Preparation = undefined;
+        var retained: [3]?named_scratch.Owner = @splat(null);
+        var reference_retained: [3]?named_scratch.Owner = @splat(null);
+        for (0..3) |lane| {
+            tokens[lane] = execution_state.custody.reserve().?;
+            attached[lane] = try execution_state.custody.attach(tokens[lane], &permits[lane]);
+            preparations[lane].page.open(attached[lane]);
+            try preparations[lane].init(io, root, .{ .used = &host.scratch_used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained[lane]);
+            references[lane].page.open(attached[lane]);
+            try references[lane].init(io, root, .{ .used = &host.scratch_used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &reference_retained[lane]);
+        }
+        defer for (&preparations) |*preparation| {
+            if (preparation.state.active) preparation.cancel();
+        };
+        defer for (&references) |*reference| {
+            if (reference.state.active) reference.cancel();
+        };
+
+        var rounds: [3]LaneRound = undefined;
+        for (0..3) |lane| {
+            const progress: model_adapter.PreparationProgress = if (lane == 2)
+                .pending
+            else
+                preparations[lane].advance(model_adapter.preparation_byte_allowance, model_adapter.preparation_item_allowance);
+            rounds[lane] = .{
+                .preparation = &preparations[lane],
+                .slot = undefined,
+                .owner = .{ .token = tokens[lane], .binding = attached[lane] },
+                .progress = progress,
+            };
+        }
+        for (0..2) |lane| try std.testing.expect(std.meta.activeTag(rounds[lane].progress) == .read);
+        try std.testing.expect(std.meta.activeTag(rounds[2].progress) == .pending);
+        if (case.stale) |lane| preparations[lane].page.binding.turn_id += 1;
+        const stages = [_]@TypeOf(preparations[0].state.stage){ preparations[0].state.stage, preparations[1].state.stage, preparations[2].state.stage };
+
+        var passes: usize = 0;
+        while (pagesNeeded(rounds[0..])) : (passes += 1) {
+            try std.testing.expect(passes < 1024);
+            store_pages.proceedSet(rounds[0..]);
+        }
+
+        try std.testing.expect(std.meta.activeTag(rounds[2].progress) == .pending);
+        try std.testing.expectEqual(stages[2], preparations[2].state.stage);
+        try std.testing.expect(preparations[2].state.active);
+        if (case.stale) |stale| {
+            try std.testing.expect(std.meta.activeTag(rounds[stale].progress) == .failed);
+            try std.testing.expect(rounds[stale].progress.failed == error.StaleAttemptBinding);
+            try std.testing.expectEqual(stages[stale], preparations[stale].state.stage);
+            try std.testing.expect(preparations[stale].state.active);
+            try std.testing.expect(preparations[stale].page.read != null);
+        }
+        for (0..2) |lane| {
+            if (case.stale == lane) continue;
+            var reference_progress = references[lane].advance(model_adapter.preparation_byte_allowance, model_adapter.preparation_item_allowance);
+            while (std.meta.activeTag(reference_progress) == .read) {
+                try storage.readRequestPage(&references[lane].page);
+                reference_progress = references[lane].proceed();
+            }
+            try std.testing.expectEqual(std.meta.activeTag(reference_progress), std.meta.activeTag(rounds[lane].progress));
+            try std.testing.expectEqual(references[lane].state.stage, preparations[lane].state.stage);
+            try std.testing.expectEqual(references[lane].state.active, preparations[lane].state.active);
+        }
+
+        for (0..3) |lane| {
+            try execution_state.custody.detach(tokens[lane]);
+            try execution_state.custody.cleanupComplete(tokens[lane]);
+        }
+        try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+    }
+}
+
 test "retained named scratch blocks its slot until the same owner reclaims" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9522,7 +9679,7 @@ test "pending compound overflow advances round robin while another completion se
 }
 
 test "pending compound overflow cancellation fence and shutdown release partial floor owners" {
-    for ([_]enum { stop_cursor, stop_ready, fence, redo, shutdown }{ .stop_cursor, .stop_ready, .fence, .redo, .shutdown }) |mode| {
+    for ([_]enum { stop_cursor, stop_ready, fence, redo, lost_all, shutdown }{ .stop_cursor, .stop_ready, .fence, .redo, .lost_all, .shutdown }) |mode| {
         const mapped = try pages.Mapped(PendingOverflowFixture).map();
         defer mapped.unmap();
         const fixture = mapped.value;
@@ -9551,6 +9708,7 @@ test "pending compound overflow cancellation fence and shutdown release partial 
                 try std.testing.expect(advancePendingFailure(&fixture.run));
             },
             .redo => releaseSlots(&fixture.run, fixture.work.value, .redo),
+            .lost_all => releaseLost(&fixture.run, fixture.work.value, store_module.LostLanes.full),
             .shutdown => shutdownExecution(&fixture.run, fixture.work.value),
         }
         try fixture.expectReleased();
@@ -9560,6 +9718,23 @@ test "pending compound overflow cancellation fence and shutdown release partial 
         try fixture.expectReleased();
         try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND last_failure_code IS NULL", .{owner.binding.operation_id}));
     }
+}
+
+test "a loss on no lane keeps every slot and its state" {
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const owner = try fixture.admit(0, "pending-lost-none", true);
+    try fixture.stage(0, owner);
+    const changes = fixture.run.slot_changes;
+    releaseLost(&fixture.run, fixture.work.value, store_module.LostLanes.empty);
+    try std.testing.expectEqual(changes, fixture.run.slot_changes);
+    try std.testing.expectEqual(@as(usize, 1), fixture.run.slots.count(.model_failure_preparing));
+    try std.testing.expect(!fixture.work.value.model_admission.pending());
+    try std.testing.expect(!fixture.storage.isFenced());
 }
 
 test "pending compound overflow sent through immediate failure fences without a history scan" {

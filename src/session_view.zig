@@ -1887,6 +1887,19 @@ test "error copy renders only safe facts and includes a command only for a scope
     try legacy.error_copy.?.write(&out);
     try std.testing.expectEqualStrings("Provider refused the request.", out.buffered());
     out.end = 0;
+    try ended.code.set("malformed_provider_output");
+    ended.diagnostic = .{ .subject = .{ .model = .{ .operation = 9, .attempt = 1 } }, .observed_at = 86400, .evidence = .{ .primary = .{ .cause = .{ .provider = .malformed_output }, .effect = .answered, .status = 200 } } };
+    for ([_]?@import("diagnostic_read.zig").DecoderReason{ null, .IncompleteProviderOutput }) |reason| {
+        ended.diagnostic.?.decoder_reason = reason;
+        const rendered = try renderWith(reads, undefined, null, item, false, &sink, false, "", .{ .viewport = .unicode }, .none, false, null);
+        const expected = if (reason == null) "Rui couldn't read the provider's reply. HTTP 200." else "Rui couldn't read the provider's reply (IncompleteProviderOutput). HTTP 200.";
+        try std.testing.expect(std.mem.indexOf(u8, row_text.visible(out.buffered()), expected) != null);
+        out.end = 0;
+        try rendered.error_copy.?.write(&out);
+        try std.testing.expect(std.mem.startsWith(u8, out.buffered(), expected));
+        try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "private-") == null);
+        out.end = 0;
+    }
     ended.timer_update = true;
     ended.chatgpt = true;
     try ended.code.set(failure_class.authentication_backend_failed);

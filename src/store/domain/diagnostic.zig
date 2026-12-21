@@ -23,6 +23,21 @@ pub fn settledEvidence(payload: ?Payload, paired: bool, claim: ?Payload) ?Eviden
     return value;
 }
 
+const Row = @import("../../diagnostic_read.zig").Row;
+pub const Rejection = rsql.Blob(160);
+
+pub const rejection_sql = "CASE WHEN f.edge=2 AND f.retry_due_ms IS NULL AND f.occurrence=o.attempt_ordinal AND c.edge IS NULL " ++
+    "AND o.resolution_code IN ('malformed_provider_output','unsupported_provider_output','unsupported_output_schema','contradictory_provider_output') THEN " ++
+    @import("content.zig").Field.boundedBytes("o.resolution_content_id", Rejection.blob_capacity, "private=0 AND form=0") ++ " END AS rejection";
+
+pub fn withRejection(row: Row, rejection: ?Rejection) Row {
+    const saved = rejection orelse return row;
+    const reason = @import("../../output_rejection.zig").parseReason(saved.slice()) orelse return row;
+    var result = row;
+    if (row.accepts(reason)) result.decoder_reason = reason;
+    return result;
+}
+
 pub const interrupted: Evidence = .{ .primary = .{ .cause = .interrupted, .effect = .possible } };
 pub const columns = "INSERT INTO failure_fact(session_ref,session_created_seq,owner_kind,owner_id,occurrence,edge,observed_at,retry_due_ms,facts_v1) ";
 
