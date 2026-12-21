@@ -14,12 +14,7 @@ Open every PR with `python3 tests/ci/open_pr.py open` (see its `--help`).
 Codex reviews a draft only on request and a ready PR on each push.
 Once Codex is clean on the published head, run `python3 tests/ci/open_pr.py ready`; selected CI then runs once on that head, and the PR merges when it is green.
 Two PRs may open ready with `open_pr.py open --ready`, so CI runs beside review: a fix for a red `main`, and a PR other open PRs are waiting on.
-An earlier review thread stays open until its author resolves it; after a fix push, resolve each thread that the fix answered.
-Keep clean Codex evidence through unchanged semantics as permitted below; a production or operational change invalidates it and needs `@codex review` again.
-A fix whose diff since Codex's clean review changes only test files or blocks (`tests/**/test_*.py`, integration fixtures and their data, `*_test.zig`/test-only Zig roots, or `test "..."` blocks in source) merges once `admission` is green, without another Codex review.
-Documentation-only edits that preserve the reviewed contract also reuse the clean review, with the semantic comparison recorded in the PR.
-A pure revert of the one merged PR that broke `main` also merges on green `admission` without another Codex review.
-Any other non-test change, including CI, build, release or other operational scripts (the rest of `tests/ci/`, workflows and `build.zig`), needs Codex clean on the new head again.
+After a push, a base change, a review finding or a Codex usage limit, follow [Review evidence](#review-evidence).
 Performance changes include A/B numbers.
 
 Screens show the PR head only, with no before capture (Divyansh, 2026-12-02). A UI PR names its states on one line, `Screens: state-a, state-b`, chosen from the [feature map](../../.claude/skills/verify-rui/features/README.md); `plan` refuses a UI PR without that line or `No screen change:`.
@@ -44,12 +39,16 @@ A PR that merely trails `main` merges as it is.
 
 ## Review evidence
 
-Codex is the review ([Review](../../CODING_STANDARDS.md#review)).
-Whenever Codex answers a review request with a usage-limit error, the [pr-reviewer agent](../../.claude/agents/pr-reviewer.md) gives each PR one review, once per PR and not per push: start it with the PR number, then post its verdict with `python3 tests/ci/open_pr.py review` (see its `--help`).
-Fix each finding at its class and post `open_pr.py review --reviewer MODEL --fixed`. There is no second review, and the gate is per PR, not per head.
-A clean verdict or `--fixed` marks the draft ready and arms squash auto-merge on a PR based on `main`, so it merges once `admission` is green with no further step.
-A revert or fix-forward PR for a red `main` needs that one review too; run it as soon as the PR is open, since the review is short.
-The merge hook ([review_before_merge.py](../../.claude/hooks/review_before_merge.py)) refuses a merge without a clean latest review; it lets a merge through with a warning when GitHub cannot be read.
+A clean review covers a change, not a directory. Changing what runs, what passes or what counts as evidence needs [fresh review](../../CODING_STANDARDS.md#review). A one-line test that accepts a new result changes what passes.
+
+1. Start from the latest completed Codex summary for this PR. A receipt alone cannot clear findings. After pushing a fix, run `python3 tests/ci/open_pr.py resolve THREAD_ID…` from its published head for the threads it answered. For a ready PR into `main`, this wakes the merge workflow. Retry the same command after an interruption. If you resolve on GitHub instead, dispatch the workflow on `main` afterward.
+2. Check the full change from the reviewed commit to the candidate with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. The same head qualifies. A later head qualifies only if it descends from the reviewed commit, has the identical Git tree and shares its merge base with `main`. This proves history-only changes. Even a prose edit or an added test needs review while the checker cannot prove equivalence across different trees.
+3. After a retarget or forced base update, post a new `@codex review` comment. The gate needs an unedited maintainer request after that event and before the bot’s answer. A late answer alone still leaves the old base in doubt.
+4. If proof fails, request fresh review. If GitHub is unreadable, restore access and check again. A clean review still needs successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
+
+**Codex usage limit.** Only a failed Codex summary for the reviewed commit and the bot’s usage-limit notice open this path. Run the [pr-reviewer agent](../../.claude/agents/pr-reviewer.md) once for the PR and post the verdict with `python3 tests/ci/open_pr.py review` (see `--help`). If it found issues, fix the class of each finding and post `open_pr.py review --reviewer MODEL --fixed` on the corrected head. The first verdict links the failed summary revision and notice. If the bot replaces its summary, the gate verifies the original in GitHub’s edit history. A clean verdict or correction marks the draft ready. Later pushes follow the same comparison above.
+
+[Merge reviewed PRs](../../.github/workflows/arm-reviewed.yml) checks ready owner PRs into `main` on review updates, completed checks and pushes to `main`. It asks GitHub to squash the verified SHA once. It disables an existing auto-merge request and stops that attempt. Dispatch the workflow to check again after a missed event or a read failure. For a manual merge, use `gh pr merge N --squash --match-head-commit SHA` with the full candidate SHA. These checks govern the workflow and [agent hook](../../.claude/hooks/review_before_merge.py). Direct merges on GitHub, including the [manual macOS exception](#publish-and-merge), and generated PRs are outside this automation.
 
 ## Concurrent PRs
 
@@ -65,11 +64,8 @@ PRs sharing source, API or operational ownership stack on that dependency, inclu
 Documentation-only overlap needs no stacking when the owners compare the changed sections, confirm there is no semantic dependency or contradictory contract, and record that comparison before publication and merge.
 Keep sole-writer worktrees and actual source/API dependency order; a textual non-conflict does not establish semantic independence.
 Land a stack in order; only its front PR takes `origin/main`. When a PR lands, GitHub deletes its branch and retargets the next PR to `main`.
-That next PR merges as it is, with no push, when its head contains its parent's final head (`git merge-base --is-ancestor PARENT_HEAD CHILD_HEAD`) and GitHub reports no conflict; its earlier green `admission` and clean Codex review still apply.
-Otherwise it first merges its parent's final head, or `origin/main` on a conflict, and waits for the new head's CI.
-The ancestry check matters because squash merging gives the parent new commits on `main`: a stacked PR missing the parent's last fix merges cleanly yet brings back what that fix removed.
-Arm auto-merge only on a PR whose base is `main`; on a stacked PR it would merge into the parent's branch.
-After each merge, [Arm reviewed PRs](../../.github/workflows/arm-reviewed.yml) arms every ready PR into `main` whose latest review is clean and that holds the final head of each merged PR sharing its commits, so a reviewed stacked PR is armed once GitHub retargets it and a stale one is left for its owner.
+Before landing the child, check that its head includes each merged parent’s final head (`git merge-base --is-ancestor PARENT_HEAD CHILD_HEAD`). Otherwise merge the missing head into it, or `origin/main` on a conflict, and wait for the new head’s CI. A squash gives `main` new commits, so a clean merge can still undo a parent’s last fix.
+After retargeting, follow [Review evidence](#review-evidence). Green admission on the same head still counts.
 
 ## CI failures
 
@@ -79,7 +75,7 @@ A red whose failing file or fixture is outside the PR's diff is first reproduced
 
 `main` is red while an open `main-red` issue says so. PR CI runs as usual while it is red: a PR that a red target fails reads that issue rather than fixing it.
 PRs run a fast tier, so a break can reach `main`; [scheduled promotion](../verification/release.md#scheduled-promotion) finds it and files one `main-red` issue per cause.
-The thread that authored the named commit's PR owns the fix and starts it promptly: a fix-forward PR with `Fixes #N`, or a pure revert of that one PR, which merges on green `admission` without another Codex review.
+The thread that authored the named commit's PR owns the fix and starts it promptly: a fix-forward PR with `Fixes #N`, or a pure revert of that one PR. Both follow [Review evidence](#review-evidence).
 The owner writes `Owner: <thread title>` on the issue when it starts, so no other thread assumes the red is unowned.
 `open_pr.py open` refuses a second fix for a red another open PR claims (a `Fix main` title, or `Fixes #N` for an open `main-red` issue) until that PR has gone 30 minutes without an update; review or help the first fix instead, or pass `--separate-red REASON` for a different red.
 If that thread has ended, or the issue is bot-filed, the coordinating agent hands it to the thread that owns the failing fixture.

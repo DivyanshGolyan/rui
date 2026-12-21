@@ -73,14 +73,14 @@ class ReviewBeforeMergeTest(unittest.TestCase):
                 (merge_call("Bash", command="gh pr merge 2310; gh pr merge 5 && echo done"), [2310, 5]),
                 (merge_call("Bash", command="gh api -X PUT repos/DivyanshGolyan/rui/pulls/2288/merge"), [2288])):
             with self.subTest(payload=payload):
-                self.assertEqual(self.hook.merged_prs(payload), numbers)
+                self.assertEqual([n for n, _ in self.hook.merged_prs(payload)], numbers)
 
     def test_a_merge_without_a_number_resolves_the_branch_pr(self):
         for command in ("gh pr merge --squash --auto", "gh pr merge", "gh pr merge --squash --delete-branch", "gh pr merge fix/x"):
             with self.subTest(command=command):
                 asked = []
                 view = lambda argv: asked.append(argv) or "2310\n"
-                self.assertEqual(self.hook.merged_prs(merge_call("Bash", command=command), view), [2310])
+                self.assertEqual(self.hook.merged_prs(merge_call("Bash", command=command), view), [(2310, None)])
                 self.assertIn("--repo", asked[0])
 
     def test_other_calls_and_other_repositories_are_ignored(self):
@@ -92,19 +92,35 @@ class ReviewBeforeMergeTest(unittest.TestCase):
             with self.subTest(payload=payload):
                 self.assertEqual(self.hook.merged_prs(payload), [])
 
-    def test_an_unreviewed_pr_is_refused_and_a_reviewed_one_passes(self):
-        merge = merge_call("mcp__github__merge_pull_request", owner="DivyanshGolyan", repo="rui", pullNumber=2302)
-        code, message = self.hook.judge(merge, lambda number: f"PR #{number} has no completed review. open_pr.py review")
-        self.assertEqual(code, 2)
-        self.assertIn("open_pr.py review", message)
-        self.assertEqual(self.hook.judge(merge, lambda number: None), (0, ""))
+    def test_each_merge_must_pin_its_own_reviewed_head(self):
+        sha = "c" * 40
+        rui = dict(owner="DivyanshGolyan", repo="rui", pullNumber=2302, sha=sha)
+        for payload in (merge_call("mcp__github__merge_pull_request", **rui),
+                        merge_call("Bash", command=f"gh pr merge 2302 --squash --match-head-commit {sha}"),
+                        merge_call("Bash", command=f"gh pr merge --match-head-commit={sha} 2302"),
+                        merge_call("Bash", command=f"gh api -X PUT repos/DivyanshGolyan/rui/pulls/2302/merge -f sha={sha}")):
+            with self.subTest(payload=payload):
+                calls = []
+                self.assertEqual(self.hook.judge(payload, lambda n, h: calls.append((n, h))), (0, ""))
+                self.assertEqual(calls, [(2302, sha)])
+                code, message = self.hook.judge(payload, lambda n, h: "PR #2302 has no completed review.")
+                self.assertEqual(code, 2)
+                self.assertIn("no completed review", message)
+        for payload in (merge_call("mcp__github__enable_pr_auto_merge", **rui),
+                        merge_call("Bash", command=f"gh pr merge 2302 --auto --match-head-commit {sha}"),
+                        merge_call("Bash", command=f"gh pr merge 2302 --auto=true --match-head-commit {sha}"),
+                        merge_call("Bash", command="gh pr merge 2302"),
+                        merge_call("Bash", command=f"gh pr merge 2302 --match-head-commit {sha}; gh pr merge 2303")):
+            self.assertEqual(self.hook.judge(payload, lambda n, h: None)[0], 2)
+        self.assertEqual(self.hook.judge(merge_call("Bash", command="gh pr merge 2302 --disable-auto"), self.fail), (0, ""))
 
-    def test_an_unreadable_review_record_does_not_block(self):
-        def offline(number):
+    def test_an_unreadable_review_record_blocks_the_merge(self):
+        def offline(number, head):
             raise subprocess.CalledProcessError(1, ["gh"], stderr="offline")
-        code, message = self.hook.judge(merge_call("Bash", command="gh pr merge 2302"), offline)
-        self.assertEqual(code, 0)
-        self.assertIn("not blocking", message)
+        merge = merge_call("Bash", command="gh pr merge 2302 --match-head-commit " + "b" * 40)
+        code, message = self.hook.judge(merge, offline)
+        self.assertEqual(code, 2)
+        self.assertIn("could not verify", message)
 
 
 def load_ready_hook():
