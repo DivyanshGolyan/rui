@@ -3861,6 +3861,9 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
                         else => {
                             job.request.feed_read = feed.read;
                             job.request.feed_page = feed.page;
+                            if (feed.read == .fill_above or feed.read == .fill_below) {
+                                job.request.members = self.screen.feed.moreMembers(feed.read == .fill_above);
+                            }
                             job.request.tiles = self.screen.feed.pageTiles(feed.page, job.request.tiles);
                             try self.launch(job, feedReader(feed.page));
                         },
@@ -4379,7 +4382,24 @@ fn foldOpen(self: *Self, hit: feed_window.FoldHit) void {
 }
 
 fn toggleGroup(self: *Self, key: feed_window.Key) void {
-    self.screen.feed.toggleGroup(key) catch {
+    const window = &self.screen.feed;
+    switch (window.stepsAt(key)) {
+        .collapsed => |range| {
+            _ = self.asks.update(.{ .opened = .{ .target = .{ .group = range }, .asked = self.pageAsked() } });
+            return;
+        },
+        .member => |range| {
+            window.collapse(range, &self.screen.anchor) catch {
+                self.notice.update(.{ .post = Say.attention("Could not close this group.") });
+                return;
+            };
+            self.reading.fills = .{};
+            self.observeFeed();
+            return;
+        },
+        .single, .ordinary => {},
+    }
+    window.toggleGroup(key) catch {
         self.notice.update(.{ .post = Say.attention("Not enough memory to open this group.") });
         return;
     };
@@ -4463,6 +4483,9 @@ fn observeFeed(self: *Self) void {
 }
 
 fn observeFeedAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) void {
+    if (self.screen.view == .feed and self.app_content.size.width != 0 and !self.app_content.selectionHeld()) {
+        self.screen.feed.retainViewport(&self.screen.anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation());
+    }
     self.reading.fills = self.reading.fills.observe(self.feedStateAt(now_ns));
 }
 
@@ -4708,7 +4731,10 @@ fn settleReader(self: *Self) !void {
         .show => |show| {
             switch (show.shows) {
                 .none => {},
-                .tool => if (opened) |shown| try self.showTool(shown.target.tool.key, shown.target.tool.open, shown.target.tool.parts),
+                .tool => if (opened) |shown| switch (shown.target) {
+                    .tool => |one| try self.showTool(one.key, one.open, one.parts),
+                    .group => |range| try self.showMembers(range),
+                },
                 .recalled => try self.showRecalled(),
                 .staged => try self.showStaged(),
                 .images => try self.showRefreshedRows(request.row_refresh.?),
@@ -4919,11 +4945,48 @@ fn pinIfGone(self: *Self, key: feed_window.Key) void {
 }
 
 fn stagedEntry(row: *const reads.RenderedRow, document: *viewport.Document, targets: *[16]feed_window.MessageTarget) feed_window.Entry {
-    return .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .images = row.residentImages(), .pieces = row.pieces, .head_lines = row.head_lines };
+    return .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .messages = rowTargets(row, document, targets), .message_key = row.message_key, .has_source = row.has_source, .ended_turn = row.ended_turn, .error_copy = row.error_copy, .at = row.at, .joins_group = row.joins_group, .steps = row.steps, .images = row.residentImages(), .pieces = row.pieces, .head_lines = row.head_lines };
 }
 
 fn rowTargets(row: *const reads.RenderedRow, document: *const viewport.Document, targets: *[16]feed_window.MessageTarget) []const feed_window.MessageTarget {
     return feed_window.markTargets(document, row.collapsed_targets[0..row.collapsed_count], targets);
+}
+
+fn stagedEntries(self: *Self, temporary: std.mem.Allocator, rows: []const reads.RenderedRow) ![]feed_window.Entry {
+    const document = try temporary.create(viewport.Document);
+    const entries = try temporary.alloc(feed_window.Entry, rows.len);
+    for (rows, entries, 0..) |*row, *entry, i| {
+        try self.stagedRow(row, document);
+        entry.* = stagedEntry(row, document, try temporary.create([16]feed_window.MessageTarget));
+        if (i + 1 < rows.len) {
+            entry.text.bytes = try temporary.dupe(u8, entry.text.bytes);
+            entry.text.styles = try temporary.dupe(viewport.RetainedStyle, entry.text.styles);
+        }
+    }
+    return entries;
+}
+
+fn showMembers(self: *Self, range: feed_window.StepRange) !void {
+    if (self.app_content.selectionHeld()) return;
+    var arena = std.heap.ArenaAllocator.init(self.init.gpa);
+    defer arena.deinit();
+    const rows = self.job.result.shownRows();
+    const entries = try self.stagedEntries(arena.allocator(), rows);
+    const window = &self.screen.feed;
+    const anchor = &self.screen.anchor;
+    const before = anchor.*;
+    self.holdPlace(2);
+    const taken = window.showMembers(range, entries) orelse {
+        anchor.* = before;
+        return;
+    };
+    self.pinIfGone(.from(range.first));
+    for (rows[0..taken]) |*row| {
+        self.showImageFailure(row);
+        if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, row.key);
+    }
+    self.reading.fills = .{};
+    self.observeFeed();
 }
 
 fn showRefreshedRows(self: *Self, refresh: feed_window.Window.RowRefresh) !void {
@@ -4939,16 +5002,7 @@ fn showRefreshedRows(self: *Self, refresh: feed_window.Window.RowRefresh) !void 
     var arena = std.heap.ArenaAllocator.init(self.init.gpa);
     defer arena.deinit();
     const temporary = arena.allocator();
-    const document = try temporary.create(viewport.Document);
-    const entries = try temporary.alloc(feed_window.Entry, rows.len);
-    for (rows, entries, 0..) |*row, *entry, i| {
-        try self.stagedRow(row, document);
-        entry.* = stagedEntry(row, document, try temporary.create([16]feed_window.MessageTarget));
-        if (i + 1 < rows.len) {
-            entry.text.bytes = try temporary.dupe(u8, entry.text.bytes);
-            entry.text.styles = try temporary.dupe(viewport.RetainedStyle, entry.text.styles);
-        }
-    }
+    const entries = try self.stagedEntries(temporary, rows);
     while (true) {
         window.refreshRows(index, refresh, entries, &self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()) catch {
             if (!self.makeFeedRoom(.{ .replace = refresh.key.item() })) return window.stopRowRefresh(index, refresh, .full);
@@ -4992,6 +5046,7 @@ fn makeFeedRoom(self: *Self, need: feed_window.Window.Room) bool {
 
 fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     const window = &self.screen.feed;
+    if (window.extendGroup(entry, backward, &self.screen.anchor) catch false) return true;
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
@@ -11037,8 +11092,8 @@ test "SessionFrontend feed keeps following when full rows leave no room inside t
     for (dense, 0..) |*byte, index| byte.* = if (index % 100 == 99) '\n' else "abc"[index / 30_000];
     try fixture.page(.opening, &.{ .{ .key = 10, .text = dense[0..30_000] }, .{ .key = 11, .text = "between\n" }, .{ .key = 12, .text = dense[30_000..60_000] } }, true, true);
     try std.testing.expectEqual(@as(usize, 3), window.count);
+    held.size.height = 1000;
     _ = try held.shown();
-    held.screen.height = 500;
     try fixture.page(.scan, &.{.{ .key = 13, .text = dense[60_000..] }}, false, true);
     try std.testing.expect(held.screen.anchor.following() and window.at_end and !window.at_start);
     try std.testing.expectEqual(@as(u64, 11), window.entries[0].key.position);

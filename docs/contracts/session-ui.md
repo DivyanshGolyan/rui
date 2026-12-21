@@ -123,15 +123,15 @@ The interface preserves the shell's previous screen; conversation output enters 
 This is accepted for one library-owned renderer.
 There is no history mode, frozen transcript or seam listing.
 Sending invalidates a page requested before it.
-The three-screen fill margin is a loading target, not a promise at arbitrary terminal sizes.
+The feed prefetches about one screen above and below the viewport.
 When the window fills, an explicit scroll can evict rows at the opposite edge even if the viewport still has room.
 Inspection and Action pages remain separate bounded documents.
 There is no Message page: every message and tool output opens in place in the feed, and a search hit lands on its row there (or the row before an item the feed shows no row for).
 
 A turn still working folds its finished steps like a finished one.
 A step heading too wide for its row drops the duration and wraps under its text, and its rows are one target: the pointer on any of them lights them all, as it does for any wrapped heading.
-A step group's count and duration are derived at draw time, never stored.
-Copying across a closed group copies its hidden text.
+The Host returns the range, count and first and last times of adjacent steps. The feed draws the count and duration and fetches pages of steps when the group opens.
+Drag copy and Alt-drag quote include visible step details. Both skip closed groups and generated step counters.
 Opening tool output, or a long sent message's whole text, changes neither the Store, model-facing text nor the wire protocol.
 A collapsed message opens in place under the same open set as tool rows, and ends in a mark that closes it; a row past the feed's row limit reads whole in pieces as it scrolls.
 Row text is a function of its Activity row and the open facts.

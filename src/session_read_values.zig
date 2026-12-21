@@ -26,6 +26,7 @@ pub const RenderedRow = struct {
     queue_terminal: bool = false,
     at: u64 = 0,
     joins_group: bool = false,
+    steps: feed_window.Steps = .ordinary,
     images: RowImages = .{},
     pieces: u32 = 1,
     head_lines: u2 = 0,
@@ -101,6 +102,7 @@ pub const Files = struct {
 };
 
 pub const Target = union(enum) {
+    group: feed_window.StepRange,
     tool: struct { key: Key, open: bool, parts: @import("tool_fold.zig").Parts = .{} },
 };
 

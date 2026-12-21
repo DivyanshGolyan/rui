@@ -289,6 +289,7 @@ pub fn permission(raw: *anyopaque, task: *Task) !void {
 fn pageCursor(job: *const Job, plan: FeedPolicy.Page) protocol_reply.ActivityCursor {
     var cursor: protocol_reply.ActivityCursor = .{
         .direction = if (plan.direction == .backward) .backward else .forward,
+        .view = if (job.request.members != null) .expanded else if (job.request.target != null or job.request.row_refresh != null or job.request.reveal != null or plan.limit == 1) .raw else .grouped,
         .limit = plan.limit,
         .kinds = if (plan.kinds == .all) .full else activity_read.conversation,
         .end = if (plan.kinds == .all and plan.continuing) job.request.cursor.end else null,
@@ -457,27 +458,47 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     const holds_queue = page.facts.work.work.state.holdsQueue();
     var offset: u64 = 0;
     var stopped: ?Key = null;
-    var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = !page.kinds.contains(.skill) };
+    var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = page.view != .raw or !page.kinds.contains(.skill) };
     var failures: @import("timer_failures.zig").Page = .{};
-    for (0..page.facts.count) |index| {
-        const item = page.facts.items[feed_scan.readingIndex(page.facts.direction, page.facts.count, index)];
-        const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
+    const count = page.facts.rowCount();
+    var clipped = false;
+    for (0..count) |index| {
+        const fact = page.facts.row(feed_scan.readingIndex(page.facts.direction, count, index));
+        const key = Key.from(fact.boundary(.backward));
+        if (job.request.members) |range| {
+            if (key.order(.from(range.first)) == .lt or key.order(.from(range.last)) == .gt) {
+                clipped = true;
+                continue;
+            }
+        }
         if (job.result.low == null) job.result.low = key;
-        job.result.high = key;
-        const previous_failure = failures.observe(&item);
-        var row = try scanItem(job, task, reads, &captures, holds_queue, &item, offset, toggled) orelse continue;
+        job.result.high = .from(fact.boundary(.forward));
+        const item = switch (fact) {
+            .steps => |range| {
+                try job.env.files.inspection.writePositionalAll(task.io, "\n", offset);
+                const summary: RenderedRow = .{ .key = key, .offset = offset, .length = 1, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } };
+                placeRow(&job.result, key, summary, FeedScan.place(plan, key, 1, 1), &stopped);
+                offset += 1;
+                continue;
+            },
+            .item => |item| item,
+        };
+        const previous_failure = failures.observe(item);
+        var row = try scanItem(job, task, reads, &captures, holds_queue, item, offset, toggled) orelse continue;
+        if (row.joins_group and page.view == .grouped) row.steps = .single;
         if (row.error_copy) |*copy| copy.previous_failure = previous_failure;
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
         }
+        if (job.request.members) |range| row.steps = .{ .member = range };
         offset = row.offset + row.length;
         const placement = FeedScan.place(plan, key, row.pieces, row.length);
         placeRow(&job.result, key, row, placement, &stopped);
         if (placement.ends_page) break;
     }
     job.result.output_length = offset;
-    closePage(&job.result, plan, &page, stopped);
+    closePage(&job.result, plan, &page, stopped, clipped);
 }
 
 fn placeRow(result: *@FieldType(Job, "result"), key: Key, row: RenderedRow, placement: FeedScan.Placement, stopped: *?Key) void {
@@ -505,6 +526,7 @@ pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     const wanted = room.cache.neighbour(drawn, edge.piece, plan.direction == .forward) orelse return scanPast(job, task);
     const row = try room.cache.copy(task.io, room.file, wanted, job.env.files.inspection, 0);
     job.result.rows[0] = row;
+    if (job.request.members) |range| job.result.rows[0].steps = .{ .member = range };
     job.result.row_count = 1;
     job.result.low = row.key;
     job.result.high = row.key;
@@ -570,8 +592,8 @@ pub fn refreshRows(raw: *anyopaque, task: *Task) !void {
     job.result.output_length = offset;
 }
 
-fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage, stopped: ?Key) void {
-    const edges = FeedScan.edges(plan, page.facts.more, stopped != null);
+fn closePage(result: *@FieldType(Job, "result"), plan: FeedPolicy.Page, page: *const protocol_reply.ActivityPage, stopped: ?Key, clipped: bool) void {
+    const edges = FeedScan.edges(plan, page.facts.more or clipped, stopped != null);
     result.at_start = edges.at_start;
     result.at_end = edges.at_end;
     if (result.at_end) result.high = if (page.facts.end == 0) null else .{ .position = page.facts.end, .ordinal = std.math.maxInt(u64) };
@@ -790,7 +812,18 @@ const ImageSink = struct {
 
 pub fn tool(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
-    const key = job.request.target.?.tool.key;
+    const key = switch (job.request.target.?) {
+        .tool => |one| one.key,
+        .group => |range| {
+            const head = Key.from(range.first);
+            const before: Key = if (head.ordinal <= 1) .{ .position = head.position - 1, .ordinal = std.math.maxInt(u64) } else .{ .position = head.position, .ordinal = head.ordinal - 1 };
+            job.request.members = range;
+            job.request.feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = before, .from = before };
+            try scan(raw, task);
+            if (job.result.row_count == 0 or job.result.rows[0].key.order(head) != .eq) return error.ToolRowMissing;
+            return;
+        },
+    };
     var from: Key = .{ .position = key.position - 1, .ordinal = std.math.maxInt(u64) };
     while (true) {
         job.request.feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = from, .from = from };
