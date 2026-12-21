@@ -466,7 +466,6 @@ pub const Lifecycle = struct {
         return error.Fence;
     }
 
-    // The fence is already recorded on the lifecycle, and the Host loop is exiting with no caller to return error.Fence to.
     pub fn finishParkedMailOnExit(self: *Lifecycle, store: *store_module.Store) void {
         store.finishParkedMail() catch |err| {
             self.mailRoundFailed(err) catch {};

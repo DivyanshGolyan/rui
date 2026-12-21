@@ -46,7 +46,6 @@ const wire_request = @import("wire_request.zig");
 const retry_policy = @import("retry_policy.zig");
 const transport_policy = @import("transport_policy.zig");
 const store_module = @import("store.zig");
-const store_core = @import("store/Store.zig");
 const store_slice = @import("store_slice.zig");
 const admission_rule = @import("admission_rule.zig");
 const stderr = @import("stderr.zig");
@@ -7279,7 +7278,7 @@ test "Session mail owner exit reports a failed parked round through the delivery
     try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
     stall.open.set(io);
     try storage.settle();
-    store_core.fence(&storage, error.TestStoreFenced) catch {};
+    store_module.fenceForTesting(&storage, error.TestStoreFenced);
     dispatch.shared.lifecycle.finishParkedMailOnExit(dispatch.shared.store);
     try std.testing.expect(!host.lifecycle.launchAllowed());
     try std.testing.expect(storage.mailState().parked == null);

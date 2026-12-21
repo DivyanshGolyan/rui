@@ -2199,3 +2199,7 @@ pub fn settleModelFailureWithTimings(storage: *Store, binding: AttemptBinding, f
     defer storage.modelTimingSource().* = original;
     return storage.settleModelAttemptFailure(binding, failure, disposition, faults);
 }
+
+pub fn fenceForTesting(storage: *Store, err: anyerror) void {
+    store_core.fence(storage, err) catch {};
+}
