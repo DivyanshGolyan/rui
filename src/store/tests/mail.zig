@@ -113,6 +113,11 @@ fn forget(storage: *Store, tokens: []const mail.DeliveryToken) !void {
     try transition.apply(storage.testingLane(), mail.Forget, tokens, .{});
 }
 
+fn drainMail(storage: *Store) !void {
+    for (0..8) |_| if (!try storage.pollCapturedForTesting(null, .{})) return;
+    return error.TestUnexpectedResult;
+}
+
 test "Session mail replays a lost token and forgets only the exact address before a sparse successor" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -358,17 +363,23 @@ test "Session mail retries a blocked pair after an unrelated commit with no new 
             defer deferral.end();
             _ = try post(storage.testingLane(), &.{.{ .pair = .{ .from = sender, .to = live }, .kind = .reply, .value = .{ .small = .clear } }});
             try storage.settle();
-            _ = try storage.pollCapturedForTesting(null, .{});
+            try drainMail(&storage);
             try storage.settle();
+            try drainMail(&storage);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
+            try drainMail(&storage);
+            const before = storage.testingAccessPasses().*;
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+            try std.testing.expectEqual(before, storage.testingAccessPasses().*);
             _ = try testing.configureTestSession(&storage, "unrelated");
+            try storage.settle();
             const passes = storage.testingAccessPasses().*;
             _ = try storage.pollCapturedForTesting(null, .{});
             try std.testing.expect(passes != storage.testingAccessPasses().*);
+            try drainMail(&storage);
             try storage.settle();
+            try drainMail(&storage);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
         }
     }.run);
 }
