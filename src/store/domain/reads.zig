@@ -351,13 +351,16 @@ const activity_backward = ActivityPage(false);
 
 const PublicationArgs = struct { session: []const u8, lower: u64, upper: u64 };
 
+const published_calls = "(SELECT c.call_ordinal+1 FROM model_output_item c WHERE c.operation_id=e.source_operation_id " ++
+    "AND c.call_ordinal IS NOT NULL ORDER BY c.operation_id DESC,c.call_ordinal DESC LIMIT 1)";
+
 fn Publications(comptime forward: bool) type {
     return rsql.Read(.{
         .sql = "WITH messages(position,ordinal,steps,at) AS (SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_user) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.source_kind=1 AND e.session_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT e.session_position,1,(SELECT count(*) FROM model_output_item c @index(model_output_compaction_anchor) WHERE c.operation_id=e.source_operation_id AND c.item_kind=3)," ++
+            "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++
             "coalesce(b.background_at,nullif(a.resolved_at,0),nullif(op.resolved_at,0)) FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
             "LEFT JOIN model_call op ON op.operation_id=e.source_operation_id " ++
             "LEFT JOIN action_operation a @index(action_operation_acceptance) ON a.session_ref=e.session_ref AND a.acceptance_position=e.session_position AND a.background_position IS NULL " ++

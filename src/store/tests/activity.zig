@@ -2589,3 +2589,52 @@ test "grouped Activity returns one range per run and reads its details in either
         }
     }.run);
 }
+
+test "grouped Activity batch work stays bounded when one publication has many ordinals" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            for ([_]u64{ 10, 10_000 }) |calls| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "batch-config");
+                const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
+                const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+                    "SELECT 1001,1001,?1,1,1,?2,0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?1),?3", .{ session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
+                const digests = try std.testing.allocator.alloc([32]u8, calls);
+                defer std.testing.allocator.free(digests);
+                for (digests, 0..) |*digest, index| std.mem.writeInt(u256, digest, index, .little);
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                    "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
+                    sequence_to_first_argument ++
+                    "SELECT 1001,value-1,?2,?3+value,3,1,substr(?5,32*(value-1)+1,32),0,?4,0,value-1,?4,10000+value,?4,zeroblob(120),'unknown_tool',?4,?3+?1+value FROM sequence", .{ calls, session.slice(), start, content, store_testing.Blob{ .bytes = std.mem.sliceAsBytes(digests) } });
+                const end = start + 2 * calls;
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1001,?1,1001,1001,1001,'cancelled',?2,1)", .{ session.slice(), end + 1 });
+                try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + 2, session.slice() });
+                try store_testing.reloadIdentities(&storage);
+                var folded: protocol.ActivityPage = .{ .view = .grouped, .limit = 1, .kinds = @import("../../activity_read.zig").conversation, .end = end };
+                try folded.session.set(session.slice());
+                for ([_]u64{ end - 1, end }) |from| {
+                    folded.position = from;
+                    var work: store_testing.ReadWork = .{};
+                    try work.begin(engine, &storage);
+                    defer work.cancel();
+                    const page = try store_core.activityPageForTesting(&storage, folded);
+                    const units = try work.finish();
+                    const ceiling: u64 = switch (engine.engine) {
+                        .sqlite => 2_000,
+                        .mysql => 120,
+                    };
+                    try std.testing.expect(units > 0 and units <= ceiling);
+                    if (from == end) try std.testing.expectEqual(0, page.rowCount()) else {
+                        try std.testing.expectEqual(1, page.rowCount());
+                        try std.testing.expectEqual(calls, page.row(0).steps.count);
+                    }
+                }
+            }
+        }
+    }.run);
+}
