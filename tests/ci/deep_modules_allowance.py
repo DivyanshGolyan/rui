@@ -20,6 +20,7 @@ RULE_FILES = {
     "Shell.zig": ("shell-state", "core-read"),
     "ShellDecision.zig": ("shell-decision", "shell-root"),
 }
+SHARED_RULE_FILES = ("References.zig", "Names.zig")
 CIRCLES = ("tangle", "module-cycle")
 MEASURED = ("shell-decision", "shell-root")
 REASONED = ("shell-root",)
@@ -141,8 +142,9 @@ def code(source):
 
 
 def rewritten_rules(root, base):
+    everything = {lint for owned in RULE_FILES.values() for lint in owned}
     lints = set()
-    for name, owned in RULE_FILES.items():
+    for name, owned in [*RULE_FILES.items(), *((shared, everything) for shared in SHARED_RULE_FILES)]:
         path = f"{RULES}/{name}"
         before = git(root, "show", f"{base}:{path}") if git(root, "ls-tree", "--name-only", base, "--", path) else ""
         after = (root / path).read_text() if (root / path).is_file() else ""
