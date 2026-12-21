@@ -144,7 +144,7 @@ pub fn capture(self: *Self, arena: std.mem.Allocator, view: View) !Snapshot {
             .provider = name,
             .list = list,
             .policy = self.providers.get(name).?.policy,
-            .catalog_provider = routes.catalogProvider(name.slice()),
+            .catalog_provider = routes.binding(name.slice()).provider,
             .protocols = routes.protocols(name.slice()),
             .refresh = refresh.observe(refresh.generation),
         };

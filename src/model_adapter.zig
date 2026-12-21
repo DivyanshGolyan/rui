@@ -1126,7 +1126,7 @@ pub const Preparation = struct {
 
     fn loadSettings(self: *Preparation) !void {
         try self.page.settings(&self.settings);
-        self.state.image_capability = model_catalog.imageCapability(self.state.routes.catalogProvider(self.settings.provider.slice()), self.settings.model.slice());
+        self.state.image_capability = model_catalog.imageCapability(self.state.routes.binding(self.settings.provider.slice()).provider, self.settings.model.slice());
         if (self.page.compound_inputs.?) {
             self.state.memos = null;
             self.writer.encoded_limit = max_ordered_request_bytes;
@@ -1136,7 +1136,7 @@ pub const Preparation = struct {
         const codec = self.settings.codec;
         const routes = &self.state.routes;
         const name = self.settings.provider.slice();
-        if (!routes.protocols(name).servesSaved(codec) or (codec.clientClock() and !routes.allowsModel(name, self.settings.model.slice()))) return error.IncompatibleConnection;
+        if (!routes.protocols(name).servesSaved(codec) or (codec.clientClock() and !routes.binding(name).allowsModel(self.settings.model.slice()))) return error.IncompatibleConnection;
         self.page.expectTools(if (codecs.declaresTools(codec)) .declared else .all);
         self.carry = codecs.initialCarry(codec, effortOf(self.settings.starting_effort));
         self.encoder = codecs.resumeFrom(self.carry);
@@ -1291,7 +1291,7 @@ pub const Preparation = struct {
 
     fn admitImage(self: *Preparation, media: anytype) !void {
         if (self.state.image_capability == .unsupported) return error.ModelImageUnsupported;
-        if (self.state.routes.imageCostRule(self.settings.provider.slice(), self.settings.model.slice()) == .astra_auto and
+        if (self.state.routes.binding(self.settings.provider.slice()).imageCostRule(self.settings.model.slice()) == .astra_auto and
             @import("input_media.zig").astraAuto(media.width, media.height) == .impossible)
             return error.OrderedInputLimit;
         if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;

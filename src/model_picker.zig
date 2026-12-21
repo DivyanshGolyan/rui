@@ -7,6 +7,7 @@ const catalog = @import("model_catalog.zig");
 const product_defaults = @import("product_defaults.zig");
 const model_capability = @import("model_capability.zig");
 const model_list = @import("model_list.zig");
+const model_effort = @import("model_effort.zig");
 const connection = @import("connection.zig");
 const provider_name = @import("provider_name.zig");
 const provider_route = @import("provider_route.zig");
@@ -87,6 +88,48 @@ pub const Menu = struct {
         return .{ .menu = self, .lead = if (default) |id| self.find(id) else null };
     }
 };
+
+pub const Snapshot = struct {
+    menu: ?*const Menu = null,
+    revision: u64 = 0,
+    ready: bool = true,
+    limited: connection_names.NameSet = .{},
+
+    pub fn offer(self: *const Snapshot, provider: connection.Name, id: []const u8) ?Offer {
+        return (self.menu orelse &fallback).offer(provider, id);
+    }
+
+    pub fn efforts(self: *const Snapshot, provider: ?connection.Name, id: []const u8) catalog.Efforts {
+        if (provider) |name| if (self.offer(name, id)) |item| return item.efforts;
+        var unlisted: catalog.Efforts = .full;
+        unlisted.remove(.persistent);
+        return unlisted;
+    }
+};
+
+fn builtInOffers(comptime fact: catalog.Entry) [provider_route.built_in_names.len]Offer {
+    var offers: [provider_route.built_in_names.len]Offer = undefined;
+    const chat = catalog.canChat(fact.provider, fact.id);
+    for (provider_route.built_in_names, &offers) |name, *offer| {
+        offer.* = .{
+            .provider = name,
+            .known = true,
+            .catalogued = true,
+            .context_window = fact.context_window,
+            .efforts = model_effort.offered(&.{fact}, .ofProvider(provider_route.builtInOf(name).?), fact.id),
+            .chat = chat,
+        };
+    }
+    return offers;
+}
+
+const fallback_entries = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var entries: [model_capability.default_facts.len]Entry = undefined;
+    for (model_capability.default_facts, &entries) |fact, *entry| entry.* = .{ .id = fact.id, .offers = &builtInOffers(fact) };
+    break :blk entries;
+};
+pub const fallback: Menu = .{ .entries = &fallback_entries };
 
 pub const Shown = struct {
     menu: *const Menu,
@@ -291,7 +334,7 @@ pub fn read(gpa: std.mem.Allocator, providers: []const u8) error{ OutOfMemory, I
         if (menu.sources.get(provider) != null) return error.InvalidModelList;
         menu.sources.set(provider, list.source.value) catch return error.InvalidModelList;
         const owner = if (list.catalog_provider) |key| key.slice else null;
-        if (owner) |key| if (!catalog.validProvider(key)) return error.InvalidModelList;
+        if (owner) |key| if (!catalog.Key.validProvider(key)) return error.InvalidModelList;
         const facts = catalog.forProvider(catalog.shipped, owner);
         for (list.models) |*model| {
             listed[index] = .{ .id = model.id.slice, .offer = try model.offer(provider, owner, facts) };

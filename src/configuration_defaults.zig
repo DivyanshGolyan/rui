@@ -69,7 +69,7 @@ fn switchesCompactionDefault(request: Request) bool {
 }
 
 fn compactionTrigger(facts: []const catalog.Entry, direct: ?Provider, model: []const u8) u64 {
-    const model_trigger = capability.contextWindow(facts, model) * product.compaction_trigger_percent / 100;
+    const model_trigger = capability.limits(facts, model).context_window * product.compaction_trigger_percent / 100;
     const provider = direct orelse return model_trigger;
     if (planWindow(provider, model)) |window| return @min(model_trigger, window * product.compaction_trigger_percent / 100);
     const provider_trigger = for (product.provider_compaction_triggers) |entry| {

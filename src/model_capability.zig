@@ -8,12 +8,12 @@ const connection = @import("connection.zig");
 
 pub const max_model_bytes = catalog.max_model_bytes;
 pub const ReasoningEffort = catalog.ReasoningEffort;
-pub const validModelSyntax = catalog.validModelSyntax;
+pub const validModelSyntax = catalog.Key.validModelSyntax;
 
 pub const default_facts = blk: {
     @setEvalBranchQuota(10000);
     const name = connection.Name.parse(product_defaults.provider).?;
-    break :blk catalog.forProvider(catalog.shipped, provider_route.Binding.builtIn(name).provider);
+    break :blk catalog.forProvider(catalog.shipped, provider_route.builtInOf(name).?.facts().catalog_provider);
 };
 pub const default_ids: []const []const u8 = &ids;
 const ids = blk: {
@@ -105,14 +105,21 @@ pub fn startEffort(facts: []const catalog.Entry, codec: ?provider_name.Codec, sa
     return if (admitsReasoningEffort(facts, codec, model, effort)) effort else null;
 }
 
-pub fn contextWindow(facts: []const catalog.Entry, model: []const u8) u64 {
-    const row = catalog.find(facts, model) orelse return product_defaults.unlisted_context_window;
-    return row.context_window orelse product_defaults.unlisted_context_window;
-}
+pub const Limits = struct {
+    context_window: u64,
+    output_limit: u32,
 
-pub fn outputLimit(facts: []const catalog.Entry, model: []const u8) u32 {
-    const row = catalog.find(facts, model) orelse return product_defaults.unlisted_output_limit;
-    return row.output_limit orelse product_defaults.unlisted_output_limit;
+    pub fn fromCatalog(window: ?u64, output: ?u32) Limits {
+        return .{
+            .context_window = window orelse product_defaults.unlisted_context_window,
+            .output_limit = output orelse product_defaults.unlisted_output_limit,
+        };
+    }
+};
+
+pub fn limits(facts: []const catalog.Entry, model: []const u8) Limits {
+    const row = catalog.find(facts, model) orelse return .fromCatalog(null, null);
+    return .fromCatalog(if (row.context_window) |window| window else null, row.output_limit);
 }
 
 pub fn compactionPolicy(model: []const u8, compacts: bool, trigger_override: ?u64, reservation_override: ?u64) CompactionPolicy {
@@ -296,7 +303,7 @@ test "selected facts alone own capability effort context and help" {
     for (facts) |row| {
         try std.testing.expect(supportsModel(facts, row.id));
         try std.testing.expectEqual(row.efforts.count() == 0, admitsReasoningEffort(facts, null, row.id, null));
-        try std.testing.expectEqual(@as(u64, row.context_window orelse product_defaults.unlisted_context_window), contextWindow(facts, row.id));
+        try std.testing.expectEqual(@as(u64, row.context_window orelse product_defaults.unlisted_context_window), limits(facts, row.id).context_window);
         for (catalog_efforts) |effort| {
             try std.testing.expectEqual(row.efforts.contains(effort), admitsReasoningEffort(facts, null, row.id, effort));
             try std.testing.expectEqual(if (row.efforts.contains(effort)) @as(?ReasoningEffort, effort) else null, startEffort(facts, null, effort, row.id));
@@ -305,7 +312,7 @@ test "selected facts alone own capability effort context and help" {
     for ([_][]const catalog.Entry{ facts, &.{} }) |selected| {
         try std.testing.expect(!supportsModel(selected, "gpt-5.5"));
         try std.testing.expect(admitsReasoningEffort(selected, null, "gpt-5.5", null));
-        try std.testing.expectEqual(product_defaults.unlisted_context_window, contextWindow(selected, "gpt-5.5"));
+        try std.testing.expectEqual(product_defaults.unlisted_context_window, limits(selected, "gpt-5.5").context_window);
         for (catalog_efforts) |effort| {
             try std.testing.expect(admitsReasoningEffort(selected, null, "gpt-5.5", effort));
             try std.testing.expectEqual(@as(?ReasoningEffort, effort), startEffort(selected, null, effort, "gpt-5.5"));
@@ -329,8 +336,8 @@ test "selected facts alone own capability effort context and help" {
 test "an unlisted model runs with the default context window and output limit" {
     const listed: []const catalog.Entry = &.{.{ .id = "gpt-6-luna", .context_window = 123, .output_limit = 456, .efforts = .{}, .provider = "openai" }};
     for ([_][]const catalog.Entry{ listed, &.{} }) |selected| {
-        try std.testing.expectEqual(product_defaults.unlisted_context_window, contextWindow(selected, "gpt-5.5"));
-        try std.testing.expectEqual(product_defaults.unlisted_output_limit, outputLimit(selected, "gpt-5.5"));
+        try std.testing.expectEqual(product_defaults.unlisted_context_window, limits(selected, "gpt-5.5").context_window);
+        try std.testing.expectEqual(product_defaults.unlisted_output_limit, limits(selected, "gpt-5.5").output_limit);
     }
-    try std.testing.expectEqual(@as(u32, 456), outputLimit(listed, "gpt-6-luna"));
+    try std.testing.expectEqual(@as(u32, 456), limits(listed, "gpt-6-luna").output_limit);
 }
