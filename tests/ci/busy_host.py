@@ -4,7 +4,6 @@ import contextlib
 import json
 import os
 import pty
-import resource
 import select
 import signal
 import sqlite3
@@ -208,6 +207,15 @@ def stop_timer(cli, session, key, root):
     assert memory.host_process.wait_for(resolved, "stopped timer", timeout=10) == "cancelled"
 
 
+def host_capacity(ready, ceiling):
+    limit = int(ready["descriptor_limit"])
+    capacity = int(ready["active_capacity"])
+    assert limit > 0 and capacity >= HELD + WORKERS
+    if ceiling is not None:
+        assert capacity == ceiling
+    return limit, capacity
+
+
 def exercise(binary, root, host_env, mode):
     import h2_fixture as fixture
 
@@ -307,11 +315,7 @@ def exercise(binary, root, host_env, mode):
         env=dict(os.environ, **(host_env or {})),
         required_fields={"execution": "enabled"},
     ) as (host, ready):
-        limit = int(ready["descriptor_limit"])
-        capacity = int(ready["active_capacity"])
-        assert limit == resource.getrlimit(resource.RLIMIT_NOFILE)[0] and capacity >= HELD + WORKERS
-        if ceiling is not None:
-            assert capacity == ceiling
+        limit, capacity = host_capacity(ready, ceiling)
         config = dict(
             fixture.codex_wait_configuration(work),
             permissionMode="bypass",

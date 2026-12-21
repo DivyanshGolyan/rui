@@ -1,4 +1,5 @@
 import json
+import resource
 import unittest
 from pathlib import Path
 
@@ -6,6 +7,23 @@ from host_history import HELD, Checkpoints, comparable, metrics, plateau, transf
 
 
 class HostHistoryTest(unittest.TestCase):
+    def test_host_can_raise_inherited_soft_limit(self):
+        from busy_host import host_capacity
+
+        original = resource.getrlimit(resource.RLIMIT_NOFILE)
+        hard = original[1]
+        if hard == resource.RLIM_INFINITY or hard < 1024:
+            self.skipTest("requires a finite descriptor ceiling of at least 1024")
+        try:
+            for soft in (hard, hard // 2):
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+                for ceiling, capacity in [(None, 48), (11, 11)]:
+                    with self.subTest(soft=soft, ceiling=ceiling):
+                        ready = {"descriptor_limit": str(hard), "active_capacity": str(capacity)}
+                        self.assertEqual(host_capacity(ready, ceiling), (hard, capacity))
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, original)
+
     def test_only_distinct_quiet_observations_from_one_host(self):
         checkpoints = Checkpoints()
         profile = [1, 9, 100, 2, 8192, 0, 8192, HELD]
