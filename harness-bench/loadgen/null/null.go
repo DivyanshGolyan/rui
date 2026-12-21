@@ -16,12 +16,14 @@ const fillerLine = "Rui preamble filler text for load measurement. "
 
 const (
 	ready = `{"type":"ready"}`
-	usage = "usage: loadgen null --socket PATH --url URL --ca FILE [--preamble-bytes N] [--fault NAME[=AGENT]]"
+	usage = "usage: loadgen null --socket PATH --url URL --ca FILE [--preamble-bytes N] [--settle] [--work-dir DIR] [--fault NAME[=AGENT]]"
 )
 
 type options struct {
 	socket, url, ca string
 	preambleBytes   int
+	settle          bool
+	workDir         string
 	fault           fault
 }
 
@@ -29,6 +31,8 @@ type config struct {
 	url      string
 	client   *http.Client
 	preamble string
+	settle   bool
+	workDir  string
 	fault    fault
 	stderr   io.Writer
 }
@@ -55,7 +59,9 @@ func parseArgs(args []string) (options, error) {
 	fs.StringVar(&o.url, "url", "", "model URL, HTTP/2 over TLS")
 	fs.StringVar(&o.ca, "ca", "", "PEM file of the CA that signs the model certificate")
 	fs.IntVar(&o.preambleBytes, "preamble-bytes", 50000, "developer text bytes in each request")
-	fs.StringVar(&faultText, "fault", "", "test fault: skip-result-id, early-result, retry, stall-reader=AGENT, drop-agent=AGENT")
+	fs.BoolVar(&o.settle, "settle", false, "send settled after each turn")
+	fs.StringVar(&o.workDir, "work-dir", "", "directory holding agent-N, for the read and edit tools")
+	fs.StringVar(&faultText, "fault", "", "test fault: skip-result-id, early-result, retry, stall-reader=AGENT, drop-agent=AGENT, settle-failed, no-settle")
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -101,6 +107,8 @@ func run(o options, stdout, stderr io.Writer) error {
 		url:      o.url,
 		client:   client,
 		preamble: fillerText(o.preambleBytes),
+		settle:   o.settle,
+		workDir:  o.workDir,
 		fault:    o.fault,
 		stderr:   &lockedWriter{w: stderr},
 	})

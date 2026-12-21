@@ -122,6 +122,10 @@ func newDriver(planDir, harness, out string, cpus int, stdout, stderr io.Writer)
 		result:  -1,
 		phase:   "idle",
 		byID:    map[string]*callRow{},
+		byTurn:  map[[2]int]*userRow{},
+	}
+	if plan.Header.Mode == "levels" {
+		d.lv = newLevelRun(len(plan.Agents))
 	}
 	d.srv = &http.Server{
 		Handler: http.HandlerFunc(d.serveCall),

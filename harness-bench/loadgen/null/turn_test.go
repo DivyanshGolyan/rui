@@ -8,7 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +28,7 @@ func TestShellFor(t *testing.T) {
 	tests := []struct {
 		name       string
 		args       string
+		wantToken  string
 		wantSleep  time.Duration
 		wantOutput int
 		wantErr    bool
@@ -40,16 +44,20 @@ func TestShellFor(t *testing.T) {
 		{name: "fractional sleep and output", args: argsFor("sleep 12.5 && printf '%0256d' 0"), wantSleep: 12500 * time.Millisecond, wantOutput: 256},
 		{name: "output not at the start", args: argsFor("echo printf '%01024d' 0")},
 		{name: "zero width is not a size", args: argsFor("printf '%00d' 0")},
+		{name: "token and output", args: argsFor(`printf '%s\n' P-1; printf '%08d' 0`), wantToken: "P-1", wantOutput: 8},
+		{name: "quoted token after a sleep", args: argsFor(`sleep 1 && printf '%s\n' 'a b'; printf '%08d' 0`), wantSleep: time.Second, wantToken: "a b", wantOutput: 8},
+		{name: "the plan's waiting shell command", args: argsFor(`sleep 5 && { printf '%s\n' P-2; printf '%08d' 0; }`), wantSleep: 5 * time.Second, wantToken: "P-2", wantOutput: 8},
+		{name: "token not at the start", args: argsFor(`echo printf '%s\n' P-1;`)},
 		{name: "not JSON", args: `{`, wantErr: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			sleep, output, err := shellFor(tc.args)
+			sleep, token, output, err := shellFor(tc.args)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("shellFor(%s) error %v, want error %v", tc.args, err, tc.wantErr)
 			}
-			if sleep != tc.wantSleep || output != tc.wantOutput {
-				t.Fatalf("shellFor(%s) = %v, %d, want %v, %d", tc.args, sleep, output, tc.wantSleep, tc.wantOutput)
+			if sleep != tc.wantSleep || token != tc.wantToken || output != tc.wantOutput {
+				t.Fatalf("shellFor(%s) = %v, %q, %d, want %v, %q, %d", tc.args, sleep, token, output, tc.wantSleep, tc.wantToken, tc.wantOutput)
 			}
 		})
 	}
@@ -133,7 +141,7 @@ func TestPlayCumulativeRequests(t *testing.T) {
 		want = append(want,
 			fmt.Sprintf("assistant: step %d", n),
 			fmt.Sprintf("function_call: Bash r%d-call %s", n, argsFor(cmd)),
-			fmt.Sprintf("function_call_output: r%d-call %s", n, outputFor(512)),
+			fmt.Sprintf("function_call_output: r%d-call %s", n, outputFor("", 512)),
 		)
 		wants = append(wants, slices.Clone(want))
 		want = append(want, fmt.Sprintf("assistant: answer %d", n+1))
@@ -155,6 +163,37 @@ func TestPlayCumulativeRequests(t *testing.T) {
 		}
 		if k > 0 && len(body) <= len(got[k-1]) {
 			t.Fatalf("request %d is %d bytes, not larger than request %d at %d bytes", k, len(body), k-1, len(got[k-1]))
+		}
+	}
+}
+
+func TestRunTool(t *testing.T) {
+	work := t.TempDir()
+	dir := filepath.Join(work, "agent-2")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("one one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &session{cfg: config{workDir: work}}
+	a := &agent{id: 2, ctx: t.Context()}
+	steps := []struct {
+		name, tool, args, want, err string
+	}{
+		{"read", "read", `{"path":"f.txt"}`, "one one\n", ""},
+		{"edit once", "edit", `{"path":"f.txt","old":"one","new":"two"}`, "ok", ""},
+		{"read the edit", "read", `{"path":"f.txt"}`, "two one\n", ""},
+		{"edit what is not there", "edit", `{"path":"f.txt","old":"three","new":"x"}`, "", "does not hold"},
+		{"edit nothing", "edit", `{"path":"f.txt","old":"","new":"x"}`, "", "does not hold"},
+		{"outside", "read", `{"path":"../f.txt"}`, "", "leaves the agent's directory"},
+		{"missing", "read", `{"path":"g.txt"}`, "", "no such file"},
+		{"shell", "bash", `{"cmd":"printf '%s\\n' P-9; printf '%03d' 0"}`, bashOutput + "P-9\n000", ""},
+	}
+	for _, step := range steps {
+		got, err := s.runTool(a, &call{Name: step.tool, Arguments: step.args})
+		if got != step.want || (err == nil) != (step.err == "") || (err != nil && !strings.Contains(err.Error(), step.err)) {
+			t.Fatalf("%s: %q, %v; want %q, %q", step.name, got, err, step.want, step.err)
 		}
 	}
 }

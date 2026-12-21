@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -121,7 +122,7 @@ func answer(w wire, verdict func(agent, turn int) string) string {
 
 func dial(t *testing.T, sock string) Client {
 	t.Helper()
-	c, err := DialLine(sock)
+	c, err := DialLine(sock, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,11 +149,11 @@ func waitEnded(t *testing.T, log *hostLog) {
 	}
 }
 
-func TestPrepareKeepsAtMost32OpensUnanswered(t *testing.T) {
+func TestOpenKeepsAtMost32OpensUnanswered(t *testing.T) {
 	sock, log := fakeHost(t, openWindow+1, nil, 0)
 	c := dial(t, sock)
-	if err := c.Prepare(100); err != nil {
-		t.Fatalf("Prepare: %v", err)
+	if err := c.Open(0, 100); err != nil {
+		t.Fatalf("Open: %v", err)
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -174,8 +175,8 @@ func TestPrepareKeepsAtMost32OpensUnanswered(t *testing.T) {
 func TestAnswersInAnyOrder(t *testing.T) {
 	sock, log := fakeHost(t, 3, nil, 0)
 	c := dial(t, sock)
-	if err := c.Prepare(3); err != nil {
-		t.Fatalf("Prepare: %v", err)
+	if err := c.Open(0, 3); err != nil {
+		t.Fatalf("Open: %v", err)
 	}
 	outs := make(chan Outcome, 3)
 	for a := 0; a < 3; a++ {
@@ -213,8 +214,8 @@ func TestErrorAnswerFailsOnlyThatMessage(t *testing.T) {
 	}
 	sock, log := fakeHost(t, 2, verdict, 0)
 	c := dial(t, sock)
-	if err := c.Prepare(2); err != nil {
-		t.Fatalf("Prepare: %v", err)
+	if err := c.Open(0, 2); err != nil {
+		t.Fatalf("Open: %v", err)
 	}
 	outs := make(chan Outcome, 2)
 	c.Submit(0, 0, "first", func(o Outcome) { outs <- o })
@@ -239,8 +240,8 @@ func TestErrorAnswerFailsOnlyThatMessage(t *testing.T) {
 func TestHostClosingSocketFailsPendingSubmits(t *testing.T) {
 	sock, log := fakeHost(t, 2, nil, 2)
 	c := dial(t, sock)
-	if err := c.Prepare(2); err != nil {
-		t.Fatalf("Prepare: %v", err)
+	if err := c.Open(0, 2); err != nil {
+		t.Fatalf("Open: %v", err)
 	}
 	outs := make(chan Outcome, 3)
 	c.Submit(0, 0, "first", func(o Outcome) { outs <- o })
@@ -258,4 +259,107 @@ func TestHostClosingSocketFailsPendingSubmits(t *testing.T) {
 		t.Errorf("Close after a lost socket returned nil, want the failure")
 	}
 	waitEnded(t, log)
+}
+
+func scriptedHost(t *testing.T, afterSubmit ...string) string {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "users.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		ln.Close()
+	})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			var w wire
+			if json.Unmarshal(sc.Bytes(), &w) != nil {
+				return
+			}
+			switch w.Type {
+			case "open":
+				conn.Write([]byte(answer(w, nil)))
+			case "submit":
+				for _, line := range afterSubmit {
+					conn.Write([]byte(line + "\n"))
+				}
+				if len(afterSubmit) == 0 {
+					return
+				}
+			}
+		}
+		<-done
+	}()
+	return sock
+}
+
+func TestSettled(t *testing.T) {
+	const (
+		accepted = `{"type":"accepted","agent":0,"turn":0}`
+		done     = `{"type":"settled","agent":0,"turn":0,"status":"done"}`
+	)
+	long := `{"type":"settled","agent":0,"turn":0,"status":"done","reason":"` + strings.Repeat("x", maxLineBytes-70) + `"}`
+	tests := []struct {
+		name  string
+		lines []string
+		errs  []string
+	}{
+		{"done", []string{accepted, done}, []string{""}},
+		{"a line of nearly 1 MiB", []string{accepted, long}, []string{""}},
+		{"failed", []string{accepted, `{"type":"settled","agent":0,"turn":0,"status":"failed","reason":"boom"}`},
+			[]string{"harness settled turn 0 of agent 0 as failed: boom"}},
+		{"before accepted", []string{done}, []string{"harness settled turn 0 of agent 0 before accepting it"}},
+		{"twice", []string{accepted, done, done}, []string{"", "harness settled turn 0 of agent 0 twice"}},
+		{"never submitted", []string{accepted, `{"type":"settled","agent":0,"turn":7,"status":"done"}`},
+			[]string{"harness settled turn 7 of agent 0, which was not submitted"}},
+		{"unknown status", []string{accepted, `{"type":"settled","agent":0,"turn":0}`},
+			[]string{`harness settled turn 0 of agent 0 with unknown status ""`}},
+		{"socket lost while unsettled", []string{accepted, "not json"}, []string{"turn 0 of agent 0 never settled"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := make(chan Settlement, 8)
+			c, err := DialLine(scriptedHost(t, tt.lines...), func(s Settlement) { got <- s })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if err := c.Open(0, 1); err != nil {
+				t.Fatal(err)
+			}
+			c.Submit(0, 0, "go", func(Outcome) {})
+			for _, want := range tt.errs {
+				select {
+				case s := <-got:
+					if s.Agent != 0 || (want == "") != (s.Err == "") || !strings.Contains(s.Err, want) {
+						t.Fatalf("settlement %+v, want error %q", s, want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("no settlement within 5 s")
+				}
+			}
+		})
+	}
+}
+
+func TestSettledIsUnknownWithoutSettlement(t *testing.T) {
+	c := dial(t, scriptedHost(t, `{"type":"settled","agent":0,"turn":0,"status":"done"}`))
+	defer c.Close()
+	if err := c.Open(0, 1); err != nil {
+		t.Fatal(err)
+	}
+	outs := make(chan Outcome, 1)
+	c.Submit(0, 0, "go", func(o Outcome) { outs <- o })
+	if o := recvOutcome(t, outs); !strings.Contains(o.Err, "unknown line type") {
+		t.Fatalf("outcome %+v, want the settled line refused", o)
+	}
 }

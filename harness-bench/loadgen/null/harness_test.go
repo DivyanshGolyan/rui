@@ -163,6 +163,7 @@ type hostMsg struct {
 	Agent  int    `json:"agent"`
 	Turn   int    `json:"turn"`
 	Reason string `json:"reason"`
+	Status string `json:"status"`
 }
 
 type nullProc struct {
@@ -251,6 +252,15 @@ func (p *nullProc) next() hostMsg {
 		p.t.Fatal("no line from host within 5s")
 	}
 	return hostMsg{}
+}
+
+func (p *nullProc) silent() {
+	p.t.Helper()
+	select {
+	case m := <-p.lines:
+		p.t.Fatalf("got %+v, want no more lines", m)
+	default:
+	}
 }
 
 func (p *nullProc) openAll(n int) {

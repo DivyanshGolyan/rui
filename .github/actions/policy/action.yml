@@ -5,7 +5,7 @@ inputs:
     description: JSON list of policy self-checks whose inputs are unchanged
     required: true
   loadgen:
-    description: Run the harness-bench/loadgen Go vet and tests when that tree changed (Go is preinstalled on the runner)
+    description: Run the harness-bench Go vet, Go tests and Python tests when that tree changed (Go is preinstalled on the runner)
     default: 'false'
   verified-results:
     description: Allow the trusted Promote policy job to reuse verified policy results

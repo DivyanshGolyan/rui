@@ -104,7 +104,7 @@ func TestStreamFlushError(t *testing.T) {
 			d.stream(ctx, w, "resp-1", sse, recv, tc.step, &tm, 0)
 			event := (<-d.events).(replyDone)
 			got := event.ev
-			if tm.DueNs != dueAt(recv, tc.step, sse.Len(), sse.Len()-2) || tm.DoneDueNs != dueAt(recv, tc.step, sse.Len(), sse.Len()-1) {
+			if tm.DueNs != dueAt(recv, tc.step, sse.Len(), sse.Len()-2, false) || tm.DoneDueNs != dueAt(recv, tc.step, sse.Len(), sse.Len()-1, false) {
 				t.Fatalf("wrong event deadlines %+v", tm)
 			}
 			if tc.wantSent {
@@ -156,7 +156,10 @@ func TestBlockedTrailerKeepsCompletion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			header := core.Header{Mode: tc.mode, TurnTimeoutNs: tc.timeout, DrainNs: 30}
-			d := &driver{plan: &core.Plan{Header: header}, endNs: 50}
+			d := &driver{plan: &core.Plan{Header: header}}
+			if tc.mode == "timed" {
+				d.drainAfter(50)
+			}
 			tm := timing{SentNs: 20, DoneDueNs: 25, DoneOutcome: "skipped"}
 			w := &flakyFlusher{}
 			stream := responses.NewStream(responses.Reply{ResponseID: "r1", Text: "ok"})

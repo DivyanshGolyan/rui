@@ -113,7 +113,7 @@ func parseTool(raw json.RawMessage) (Tool, error) {
 	if f.Name == "" {
 		return Tool{}, errors.New("name is empty")
 	}
-	noValue := func(string) (string, error) { return "", nil }
+	noValue := func(string, bool) (string, error) { return "", nil }
 	if _, err := expand(f.Arguments, noValue); err != nil {
 		return Tool{}, err
 	}
@@ -131,18 +131,24 @@ func (t Tool) Render(a *Action) (string, error) {
 	if a == nil {
 		return "", errors.New("no action to render")
 	}
-	return expand(t.Arguments, func(key string) (string, error) {
-		raw, err := actionValue(a, key)
+	return expand(t.Arguments, func(key string, raw bool) (string, error) {
+		value, err := actionValue(a, key)
 		if err != nil {
 			return "", err
 		}
-		return canonicalJSON(raw)
+		if raw {
+			return unquotedJSON(key, value)
+		}
+		return canonicalJSON(value)
 	})
 }
 
 func (t Tool) check(a *Action) error {
-	_, err := expand(t.Arguments, func(key string) (string, error) {
-		_, err := actionValue(a, key)
+	_, err := expand(t.Arguments, func(key string, raw bool) (string, error) {
+		value, err := actionValue(a, key)
+		if err == nil && raw {
+			_, err = unquotedJSON(key, value)
+		}
 		return "", err
 	})
 	return err
@@ -156,7 +162,7 @@ func actionValue(a *Action, key string) (json.RawMessage, error) {
 	return raw, nil
 }
 
-func expand(template string, lookup func(key string) (string, error)) (string, error) {
+func expand(template string, lookup func(key string, raw bool) (string, error)) (string, error) {
 	var out strings.Builder
 	for {
 		i := strings.Index(template, "${")
@@ -170,11 +176,11 @@ func expand(template string, lookup func(key string) (string, error)) (string, e
 		if j < 0 {
 			return "", errors.New("unclosed ${ in arguments")
 		}
-		key := rest[:j]
+		key, raw := strings.CutSuffix(rest[:j], "|raw")
 		if !validKey(key) {
-			return "", fmt.Errorf("${%s} is not a key name", key)
+			return "", fmt.Errorf("${%s} is not a key name", rest[:j])
 		}
-		v, err := lookup(key)
+		v, err := lookup(key, raw)
 		if err != nil {
 			return "", err
 		}
@@ -209,4 +215,16 @@ func canonicalJSON(raw json.RawMessage) (string, error) {
 		return "", err
 	}
 	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+func unquotedJSON(key string, raw json.RawMessage) (string, error) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", fmt.Errorf("${%s|raw} needs a string", key)
+	}
+	quoted, err := canonicalJSON(raw)
+	if err != nil {
+		return "", err
+	}
+	return quoted[1 : len(quoted)-1], nil
 }

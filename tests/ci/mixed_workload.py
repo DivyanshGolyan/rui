@@ -1,11 +1,12 @@
-import collections
-import hashlib
-import json
-import math
 import random
-import statistics
+import sys
 from pathlib import Path
 from typing import NamedTuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'harness-bench'))
+
+from bench.ledger import NS, distribution, reduce, report_kind  # noqa: E402
+from bench.plan import json_line, write_plan  # noqa: E402
 
 WARMUP = 60
 SECONDS = 90
@@ -13,7 +14,6 @@ PACE = {'mixed': 1, 'mixed-2x': 2}
 PACE.update({f'{name}-trace': speed for name, speed in PACE.items()})
 ISOLATED = 'isolated-trace'
 TIMED = (*PACE, ISOLATED)
-NS = 10 ** 9
 CUTOFF_REPLY_BYTES = 128
 REPLY_LINE = 'Reviewed the module and updated the failing case; the assertion now covers the boundary path. '
 DRAIN_S = 120
@@ -90,14 +90,6 @@ def action_kind(tool):
     return 'shell' if tool == 'bash' else tool
 
 
-def report_kind(row):
-    if row['kind'] is None:
-        return 'answer'
-    if row['kind'] == 'shell':
-        return 'bash_wait' if row['sleep_ns'] > 0 else 'bash'
-    return row['kind']
-
-
 def plan(agents, profile):
     if profile == ISOLATED:
         if agents != agents_for(profile):
@@ -154,65 +146,6 @@ def action_of(call):
     return {'kind': call.tool, 'sleep_ns': 0, 'output_bytes': call.output_bytes}
 
 
-def json_line(value):
-    return (json.dumps(value, separators=(',', ':')) + '\n').encode()
-
-
-def write_plan(directory, header, rows):
-    directory = Path(directory)
-    plan_bytes = json_line(header)
-    digest = hashlib.sha256(plan_bytes)
-    (directory / 'plan.json').write_bytes(plan_bytes)
-    with (directory / 'steps.ndjson').open('wb') as steps:
-        for row in rows:
-            line = json_line(row)
-            digest.update(line)
-            steps.write(line)
-    return digest.hexdigest()
-
-
-def reduce(run, calls):
-    begin, end = run['begin_ns'], run['end_ns']
-    rows = list(calls)
-    by_place = {(row['agent'], row['turn'], row['call']): row for row in rows}
-    window = [row for row in rows if begin <= row['sent_ns'] < end]
-    if not window:
-        raise ValueError('empty window')
-    pairs, missing = [], []
-    for row in window:
-        if row['kind'] is None:
-            continue
-        follow = by_place.get((row['agent'], row['turn'], row['call'] + 1))
-        if follow is None:
-            missing.append(row['response_id'])
-        else:
-            pairs.append((row, follow))
-    if missing:
-        unfinished = {'follow_ups': sorted(missing, key=lambda r: int(r[1:]))}
-        raise ValueError(f'unfinished mixed workload: {unfinished}')
-    overlaps = collections.Counter()
-    gaps = collections.defaultdict(list)
-    bash_overhead = []
-    for row, follow in pairs:
-        kind = report_kind(row)
-        gap = follow['received_ns'] - row['sent_ns']
-        if gap < 0:
-            overlaps[kind] += 1
-            continue
-        gaps[kind].append(gap / 1e6)
-        if kind in ('bash', 'bash_wait'):
-            bash_overhead.append((gap - row['sleep_ns']) / 1e6)
-    count = len(window)
-    span = end - begin
-    seconds = span // NS if span % NS == 0 else span / NS
-    counts = collections.Counter(report_kind(row) for row in window)
-    return {'flush_overlaps': dict(overlaps), 'seconds': seconds, 'agents': len({row['agent'] for row in window}),
-            'calls': count, 'calls_per_s': count / seconds, 'responses': dict(counts),
-            'provider_late_ms': distribution([(row['sent_ns'] - row['due_ns']) / 1e6 for row in window]),
-            'turnaround_ms': {kind: distribution(values) for kind, values in gaps.items()},
-            'bash_overhead_ms': distribution(bash_overhead) if bash_overhead else None}
-
-
 def outcomes(calls):
     return {row['response_id']: 'tool_proposals\tsucceeded' if row['kind'] is not None else 'answer\t-' for row in calls}
 
@@ -240,9 +173,3 @@ def trace_view(run, calls):
         if row['kind'] is not None and follow is not None:
             view.followups[response_id] = follow['response_id'], follow['received_ns'] / NS
     return view
-
-
-def distribution(values):
-    ordered = sorted(values)
-    return {'n': len(values), 'p50': statistics.median(values),
-            **{f'p{q}': ordered[math.ceil(len(values) * q / 100) - 1] for q in (95, 99)}}

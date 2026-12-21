@@ -25,12 +25,23 @@ type Header struct {
 	DrainNs          int64  `json:"drain_ns"`
 	CutoffReplyBytes int    `json:"cutoff_reply_bytes"`
 	ReplyLine        string `json:"reply_line"`
+	Trailer          string `json:"trailer"`
+
+	HistoryTurnsParallel int `json:"history_turns_parallel"`
+
+	Levels      []int `json:"levels"`
+	SettleNs    int64 `json:"settle_ns"`
+	MinCalls    int   `json:"min_calls"`
+	MaxWindowNs int64 `json:"max_window_ns"`
+
+	Seed json.RawMessage `json:"seed"`
 }
 
 type Action struct {
 	Kind        string
 	SleepNs     int64
 	OutputBytes int
+	Proof       string
 	Fields      map[string]json.RawMessage
 }
 
@@ -42,6 +53,7 @@ type Step struct {
 	FinishNs          int64
 	EventsPerS        float64
 	HasFinish         bool
+	History           bool
 	ReplyBytes        int
 	Action            *Action
 }
@@ -52,8 +64,12 @@ type Plan struct {
 	Digest string
 }
 
-var headerKeys = []string{"version", "profile", "agents", "mode", "warmup_ns", "window_ns",
+var headerKeys = []string{"version", "profile", "agents", "mode", "window_ns",
 	"turn_timeout_ns", "drain_ns", "cutoff_reply_bytes", "reply_line"}
+
+var v2HeaderKeys = []string{"trailer", "history_turns_parallel"}
+
+var levelHeaderKeys = []string{"levels", "settle_ns", "min_calls", "max_window_ns"}
 
 var rowKeys = []string{"agent", "turn", "call", "first_ns", "reply_bytes", "action"}
 
@@ -68,6 +84,7 @@ type rawRow struct {
 	EventsPerS *float64        `json:"events_per_s"`
 	ReplyBytes *int            `json:"reply_bytes"`
 	Action     json.RawMessage `json:"action"`
+	History    *bool           `json:"history"`
 }
 
 func LoadPlan(dir string) (*Plan, error) {
@@ -77,6 +94,9 @@ func LoadPlan(dir string) (*Plan, error) {
 	}
 	var hdr Header
 	if err := decodeObject(planBytes, &hdr, headerKeys...); err != nil {
+		return nil, fmt.Errorf("plan.json: %w", err)
+	}
+	if err := hdr.checkKeys(planBytes); err != nil {
 		return nil, fmt.Errorf("plan.json: %w", err)
 	}
 	if err := hdr.check(); err != nil {
@@ -90,7 +110,7 @@ func LoadPlan(dir string) (*Plan, error) {
 
 	sum := sha256.New()
 	sum.Write(planBytes)
-	b := &builder{count: hdr.Agents, prompts: map[string]bool{}}
+	b := &builder{count: hdr.Agents, v2: hdr.Version == 2, levels: hdr.Mode == "levels", prompts: map[string]bool{}, proofs: map[string]bool{}}
 	r := bufio.NewReader(io.TeeReader(f, sum))
 	for n := 1; ; n++ {
 		line, err := r.ReadBytes('\n')
@@ -115,6 +135,18 @@ func LoadPlan(dir string) (*Plan, error) {
 	return &Plan{Header: hdr, Agents: b.agents, Digest: hex.EncodeToString(sum.Sum(nil))}, nil
 }
 
+func (p *Plan) HistoryTurns() int {
+	n := 0
+	for _, rows := range p.Agents {
+		for _, s := range rows {
+			if s.History {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 func decodeObject(data []byte, v any, required ...string) error {
 	var keys map[string]json.RawMessage
 	if err := json.Unmarshal(data, &keys); err != nil {
@@ -133,10 +165,47 @@ func decodeObject(data []byte, v any, required ...string) error {
 	return dec.Decode(v)
 }
 
+func (h Header) checkKeys(data []byte) error {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+	for _, k := range v2HeaderKeys {
+		_, ok := keys[k]
+		switch {
+		case h.Version == 1 && ok:
+			return fmt.Errorf("key %q needs version 2", k)
+		case h.Version == 2 && !ok:
+			return fmt.Errorf("missing key %q", k)
+		}
+	}
+	levels := h.Mode == "levels"
+	for _, k := range levelHeaderKeys {
+		_, ok := keys[k]
+		switch {
+		case !levels && ok:
+			return fmt.Errorf("key %q needs mode levels", k)
+		case levels && !ok:
+			return fmt.Errorf("missing key %q", k)
+		}
+	}
+	switch _, ok := keys["warmup_ns"]; {
+	case levels && ok:
+		return errors.New(`mode levels has no key "warmup_ns"`)
+	case !levels && !ok:
+		return errors.New(`missing key "warmup_ns"`)
+	}
+	return nil
+}
+
 func (h Header) check() error {
 	switch {
-	case h.Version != 1:
-		return fmt.Errorf("version %d is not 1", h.Version)
+	case h.Version != 1 && h.Version != 2:
+		return fmt.Errorf("version %d is not 1 or 2", h.Version)
+	case h.Version == 2 && h.Trailer != "immediate":
+		return fmt.Errorf("trailer %q is not immediate", h.Trailer)
+	case h.Version == 2 && h.HistoryTurnsParallel < 1:
+		return errors.New("history_turns_parallel must be at least 1")
 	case h.Profile == "":
 		return errors.New("profile is empty")
 	case h.Agents < 1:
@@ -155,20 +224,51 @@ func (h Header) check() error {
 		if h.WarmupNs != 0 || h.WindowNs != 0 || h.CutoffReplyBytes != 0 {
 			return errors.New("fixed plans need warmup_ns, window_ns and cutoff_reply_bytes 0")
 		}
+	case "levels":
+		return h.checkLevels()
 	case "timed":
+		if h.Version == 2 {
+			return errors.New("version 2 plans are levels or fixed, not timed")
+		}
 		if h.WindowNs <= 0 || h.CutoffReplyBytes <= 0 {
 			return errors.New("timed plans need window_ns and cutoff_reply_bytes above 0")
 		}
 	default:
-		return fmt.Errorf("mode %q is not timed or fixed", h.Mode)
+		return fmt.Errorf("mode %q is not timed, fixed or levels", h.Mode)
+	}
+	return nil
+}
+
+func (h Header) checkLevels() error {
+	switch {
+	case h.Version != 2:
+		return errors.New("mode levels needs version 2")
+	case h.WindowNs <= 0 || h.CutoffReplyBytes <= 0:
+		return errors.New("levels plans need window_ns and cutoff_reply_bytes above 0")
+	case h.MaxWindowNs < h.WindowNs:
+		return errors.New("max_window_ns must be at least window_ns")
+	case h.SettleNs < 0 || h.MinCalls < 0:
+		return errors.New("settle_ns and min_calls must not be negative")
+	case len(h.Levels) == 0 || h.Levels[len(h.Levels)-1] != h.Agents:
+		return errors.New("levels must end with agents")
+	}
+	last := 0
+	for _, n := range h.Levels {
+		if n <= last {
+			return errors.New("levels must be positive and increasing")
+		}
+		last = n
 	}
 	return nil
 }
 
 type builder struct {
 	count   int
+	v2      bool
+	levels  bool
 	agents  [][]Step
 	prompts map[string]bool
+	proofs  map[string]bool
 }
 
 func (b *builder) add(data []byte) error {
@@ -188,19 +288,34 @@ func (b *builder) add(data []byte) error {
 	case s.ReplyBytes < 0:
 		return errors.New("reply_bytes must not be negative")
 	}
+	if err := b.history(&s, data); err != nil {
+		return err
+	}
 	if err := timing(&s, &r); err != nil {
 		return err
+	}
+	if b.levels && !s.History && !s.HasFinish {
+		return errors.New("a levels plan needs finish_ns on every row after the history")
 	}
 	action, err := parseAction(r.Action)
 	if err != nil {
 		return err
 	}
 	s.Action = action
+	if err := b.proof(action); err != nil {
+		return err
+	}
+	if s.History {
+		if s.Call != 0 || s.Action != nil {
+			return errors.New("a history turn is a single call with action null")
+		}
+	}
 	newAgent, err := b.order(s)
 	if err != nil {
 		return err
 	}
-	if err := offset(&s, &r, newAgent); err != nil {
+	firstTimed := !s.History && (newAgent || b.last().History)
+	if err := offset(&s, &r, firstTimed); err != nil {
 		return err
 	}
 	if err := b.prompt(&s, &r); err != nil {
@@ -214,6 +329,52 @@ func (b *builder) add(data []byte) error {
 	return nil
 }
 
+func (b *builder) history(s *Step, data []byte) error {
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+	raw, ok := keys["history"]
+	if !ok {
+		return nil
+	}
+	if !b.v2 {
+		return errors.New(`key "history" needs version 2`)
+	}
+	return json.Unmarshal(raw, &s.History)
+}
+
+func (b *builder) last() Step {
+	rows := b.agents[len(b.agents)-1]
+	return rows[len(rows)-1]
+}
+
+func (b *builder) proof(a *Action) error {
+	if !b.v2 || a == nil {
+		return nil
+	}
+	if _, ok := a.Fields["proof"]; !ok {
+		if a.Kind == "shell" || a.Kind == "read" {
+			return fmt.Errorf("a %s action needs a proof", a.Kind)
+		}
+		return nil
+	}
+	if err := decodeField(a.Fields, "proof", &a.Proof); err != nil {
+		return err
+	}
+	if a.Proof == "" {
+		return errors.New("action proof is empty")
+	}
+	if a.Kind == "read" {
+		return nil
+	}
+	if b.proofs[a.Proof] {
+		return fmt.Errorf("duplicate proof %q", a.Proof)
+	}
+	b.proofs[a.Proof] = true
+	return nil
+}
+
 func (b *builder) order(s Step) (bool, error) {
 	if len(b.agents) == 0 {
 		if s.Agent != 0 || s.Turn != 0 || s.Call != 0 {
@@ -224,8 +385,7 @@ func (b *builder) order(s Step) (bool, error) {
 	if s.Agent >= b.count {
 		return false, fmt.Errorf("agent %d is beyond the %d agents in plan.json", s.Agent, b.count)
 	}
-	rows := b.agents[len(b.agents)-1]
-	last := rows[len(rows)-1]
+	last := b.last()
 	if s.Agent == last.Agent {
 		return false, b.orderInAgent(s, last)
 	}
@@ -235,6 +395,9 @@ func (b *builder) order(s Step) (bool, error) {
 	if last.Action != nil {
 		return false, fmt.Errorf("agent %d ends with a tool call, not a final answer", last.Agent)
 	}
+	if last.History {
+		return false, fmt.Errorf("agent %d has no turn after its history", last.Agent)
+	}
 	if s.Turn != 0 || s.Call != 0 {
 		return false, fmt.Errorf("out of order: agent %d must start at turn 0 call 0", s.Agent)
 	}
@@ -242,6 +405,9 @@ func (b *builder) order(s Step) (bool, error) {
 }
 
 func (b *builder) orderInAgent(s, last Step) error {
+	if s.History && !last.History {
+		return fmt.Errorf("agent %d turn %d: history turns come first", s.Agent, s.Turn)
+	}
 	nextTurn := s.Turn == last.Turn+1 && s.Call == 0
 	if last.Action == nil {
 		if nextTurn {
@@ -263,11 +429,11 @@ func outOfOrder(s, last Step) error {
 		s.Agent, s.Turn, s.Call, last.Agent, last.Turn, last.Call)
 }
 
-func offset(s *Step, r *rawRow, newAgent bool) error {
+func offset(s *Step, r *rawRow, firstTimed bool) error {
 	switch {
-	case newAgent && r.OffsetNs == nil:
+	case firstTimed && r.OffsetNs == nil:
 		return errors.New("offset_ns is required on an agent's first row")
-	case !newAgent && r.OffsetNs != nil:
+	case !firstTimed && r.OffsetNs != nil:
 		return errors.New("offset_ns is only allowed on an agent's first row")
 	case r.OffsetNs != nil && *r.OffsetNs < 0:
 		return errors.New("offset_ns must not be negative")
@@ -303,6 +469,8 @@ func (b *builder) finish() error {
 	for _, rows := range b.agents {
 		if last := rows[len(rows)-1]; last.Action != nil {
 			return fmt.Errorf("steps.ndjson: agent %d ends with a tool call, not a final answer", last.Agent)
+		} else if last.History {
+			return fmt.Errorf("steps.ndjson: agent %d has no turn after its history", last.Agent)
 		}
 	}
 	return nil

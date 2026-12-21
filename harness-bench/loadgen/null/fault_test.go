@@ -3,6 +3,8 @@ package null
 import (
 	"testing"
 	"time"
+
+	"harnessbench/loadgen/codec/responses"
 )
 
 func TestParseFault(t *testing.T) {
@@ -148,5 +150,49 @@ func TestDropAgent(t *testing.T) {
 	}
 	if got := len(requestsFor(reqs, 1)); got != 0 {
 		t.Fatalf("dropped agent 1 made %d requests, want 0", got)
+	}
+}
+
+func TestSettledLines(t *testing.T) {
+	tests := []struct {
+		name   string
+		extra  []string
+		status string
+		reason string
+	}{
+		{name: "without --settle"},
+		{name: "done", extra: []string{"--settle"}, status: "done"},
+		{name: "settle-failed", extra: []string{"--settle", "--fault", "settle-failed"}, status: "failed", reason: "settle-failed fault"},
+		{name: "no-settle", extra: []string{"--settle", "--fault", "no-settle"}},
+		{name: "a failed turn", extra: []string{"--settle"}, status: "failed", reason: "tool read needs --work-dir"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := toolThenAnswer("true")
+			if tc.name == "a failed turn" {
+				answer = func(_ responses.Evidence, id string) responses.Reply {
+					return responses.Reply{ResponseID: id, ToolName: "read", Arguments: `{"path":"f"}`}
+				}
+			}
+			m := newFakeModel(t, answer, nil)
+			p := startNull(t, m, tc.extra...)
+			p.openAll(1)
+			p.submit(0, 0, "agent 0")
+			if got := p.next(); got.Type != "accepted" {
+				t.Fatalf("got %+v, want accepted", got)
+			}
+			if tc.status != "" {
+				if got := p.next(); got.Type != "settled" || got.Status != tc.status || got.Reason != tc.reason {
+					t.Fatalf("got %+v, want settled %s %q", got, tc.status, tc.reason)
+				}
+			} else {
+				m.waitRequests(2, 10*time.Second)
+				time.Sleep(200 * time.Millisecond)
+				p.silent()
+			}
+			if code := p.finish(); code != 0 {
+				t.Fatalf("exit %d, want 0", code)
+			}
+		})
 	}
 }

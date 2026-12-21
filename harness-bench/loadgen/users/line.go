@@ -14,11 +14,13 @@ import (
 
 const openWindow = 32
 
+const maxLineBytes = 1 << 20
+
 const closeWait = 5 * time.Second
 
 var errClosed = errors.New("client closed before the harness answered")
 
-func DialLine(socket string) (Client, error) {
+func DialLine(socket string, settled func(Settlement)) (Client, error) {
 	conn, err := net.Dial("unix", socket)
 	if err != nil {
 		return nil, err
@@ -27,6 +29,8 @@ func DialLine(socket string) (Client, error) {
 		conn:    conn,
 		opening: map[int]bool{},
 		pending: map[key]*waiting{},
+		settled: settled,
+		turns:   map[key]turnState{},
 		wdone:   make(chan struct{}),
 		rdone:   make(chan struct{}),
 	}
@@ -37,6 +41,13 @@ func DialLine(socket string) (Client, error) {
 }
 
 type key struct{ agent, turn int }
+
+type turnState int
+
+const (
+	turnUnsettled turnState = iota + 1
+	turnSettled
+)
 
 type waiting struct {
 	out  Outcome
@@ -60,6 +71,9 @@ type line struct {
 	stopping bool
 	err      error
 
+	settled func(Settlement)
+	turns   map[key]turnState
+
 	wdone, rdone chan struct{}
 }
 
@@ -77,6 +91,7 @@ type submitMsg struct {
 
 type message struct {
 	Type   string `json:"type"`
+	Status string `json:"status"`
 	Agent  int    `json:"agent"`
 	Turn   int    `json:"turn"`
 	Reason string `json:"reason"`
@@ -90,10 +105,10 @@ func encode(v any) []byte {
 	return append(b, '\n')
 }
 
-func (c *line) Prepare(agents int) error {
+func (c *line) Open(from, to int) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for i := 0; i < agents; i++ {
+	for i := from; i < to; i++ {
 		for len(c.opening) >= openWindow && c.err == nil {
 			c.cond.Wait()
 		}
@@ -185,12 +200,21 @@ func (c *line) write() {
 func (c *line) read() {
 	defer close(c.rdone)
 	sc := bufio.NewScanner(c.conn)
+	sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes+1)
 	for sc.Scan() {
 		now := clock.Now()
 		var m message
 		if err := json.Unmarshal(sc.Bytes(), &m); err != nil {
 			c.fail(fmt.Errorf("harness sent a bad line: %w", err))
 			return
+		}
+		if m.Type == "settled" && c.settled != nil {
+			err := c.settle(m, now)
+			if err != nil {
+				c.fail(err)
+				return
+			}
+			continue
 		}
 		if err := c.answer(m, now); err != nil {
 			c.fail(err)
@@ -229,6 +253,9 @@ func (c *line) answer(m message, now int64) error {
 				w.out.Err = "rejected"
 			}
 		}
+		if m.Type == "accepted" && c.settled != nil {
+			c.turns[k] = turnUnsettled
+		}
 		go w.done(w.out)
 	default:
 		return fmt.Errorf("harness sent unknown line type %q", m.Type)
@@ -236,11 +263,54 @@ func (c *line) answer(m message, now int64) error {
 	return nil
 }
 
+func (c *line) settle(m message, now int64) error {
+	k := key{m.Agent, m.Turn}
+	s := Settlement{Agent: m.Agent, Turn: m.Turn, At: now}
+	c.mu.Lock()
+	_, submitting := c.pending[k]
+	state := c.turns[k]
+	var violation error
+	switch {
+	case submitting:
+		violation = fmt.Errorf("harness settled turn %d of agent %d before accepting it", m.Turn, m.Agent)
+	case state == turnSettled:
+		violation = fmt.Errorf("harness settled turn %d of agent %d twice", m.Turn, m.Agent)
+	case state != turnUnsettled:
+		violation = fmt.Errorf("harness settled turn %d of agent %d, which was not submitted", m.Turn, m.Agent)
+	case m.Status == "failed":
+		violation = fmt.Errorf("harness settled turn %d of agent %d as failed: %s", m.Turn, m.Agent, m.Reason)
+	case m.Status != "done":
+		violation = fmt.Errorf("harness settled turn %d of agent %d with unknown status %q", m.Turn, m.Agent, m.Status)
+	default:
+		c.turns[k] = turnSettled
+	}
+	c.mu.Unlock()
+	if violation != nil {
+		s.Err = violation.Error()
+	}
+	c.settled(s)
+	return violation
+}
+
 func (c *line) fail(err error) {
+	for _, s := range c.close(err) {
+		c.settled(s)
+	}
+}
+
+func (c *line) close(err error) (lost []Settlement) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.err != nil {
-		return
+		return nil
+	}
+	if !c.stopping {
+		for k, state := range c.turns {
+			if state == turnUnsettled {
+				lost = append(lost, Settlement{Agent: k.agent, Turn: k.turn,
+					Err: fmt.Sprintf("turn %d of agent %d never settled: %v", k.turn, k.agent, err)})
+			}
+		}
 	}
 	c.err = err
 	c.queue = nil
@@ -251,4 +321,5 @@ func (c *line) fail(err error) {
 	}
 	c.cond.Broadcast()
 	c.conn.Close()
+	return lost
 }

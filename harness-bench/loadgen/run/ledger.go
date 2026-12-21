@@ -38,9 +38,11 @@ type callRow struct {
 	SleepNs    int64   `json:"sleep_ns"`
 	Cutoff     bool    `json:"cutoff"`
 	Proof      string  `json:"proof"`
+	History    bool    `json:"history,omitempty"`
 	ArgsNs     *int64  `json:"args_ns,omitempty"`
 	timing
 	dispatchNs int64
+	nextNs     int64
 }
 
 type userRow struct {
@@ -50,6 +52,8 @@ type userRow struct {
 	ReadyNs     int64 `json:"ready_ns"`
 	SubmittedNs int64 `json:"submitted_ns"`
 	AcceptedNs  int64 `json:"accepted_ns"`
+	SettledNs   int64 `json:"settled_ns,omitempty"`
+	History     bool  `json:"history,omitempty"`
 }
 
 type parameters struct {
@@ -73,10 +77,13 @@ type runFile struct {
 	AuxCalls      int        `json:"aux_calls"`
 	Failure       *failedOut `json:"failure"`
 	Health        *healthOut `json:"health"`
+
+	Levels []measuredMsg `json:"levels,omitempty"`
 }
 
 type failure struct {
 	Phase      string `json:"phase"`
+	Level      *int   `json:"level,omitempty"`
 	Agent      *int   `json:"agent,omitempty"`
 	Turn       *int   `json:"turn,omitempty"`
 	Call       *int   `json:"call,omitempty"`
