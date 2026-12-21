@@ -374,15 +374,19 @@ fn Producer(comptime T: type) type {
             const lane = try destination(db, input, submission);
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             const seat = &db.mailState().seat;
-            return mail_seat.serve(seat, db.io, .{ .context = db, .run = announce }, drive, .{ db, lane, pending, input, faults });
+            const observed = !db.queue().defers();
+            return mail_seat.serve(seat, db.io, .{ .context = db, .run = announce }, drive, .{ db, lane, pending, input, faults, observed });
         }
 
-        fn drive(db: *Store, lane: *Lane, pending: Submission, input: T.Input, faults: core.Faults) !T.Result {
+        fn drive(db: *Store, lane: *Lane, pending: Submission, input: T.Input, faults: core.Faults, observed: bool) !T.Result {
             var plan: ?commands.CreatePlan = null;
             const outcome = try db.queue().write(reserve, lane, .{ pending, input, &plan, faults });
             const fresh = outcome == .posted;
             const address = switch (outcome) {
-                .immediate => |answer| return answer,
+                .immediate => |answer| {
+                    if (observed) try db.settle();
+                    return answer;
+                },
                 .joined, .posted => |address| address,
             };
             try db.settle();
