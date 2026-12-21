@@ -609,6 +609,17 @@ pub const Settled = struct { lane: usize, failure: ?Failure };
 
 pub fn awaitAny(lanes: []const *Mysql) Settled {
     std.debug.assert(lanes.len > 0 and lanes.len <= wire.Connection.max_awaited);
+    if (metrics.enabled) {
+        const io: std.Io = lanes[0].state.io;
+        const before: u64 = awakeNs(io);
+        const settled: Settled = awaitLanes(lanes);
+        lanes[0].state.counters.sets.waitedTogether(lanes.len, awakeNs(io) -| before);
+        return settled;
+    }
+    return awaitLanes(lanes);
+}
+
+fn awaitLanes(lanes: []const *Mysql) Settled {
     var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
     for (lanes, connections[0..lanes.len]) |lane, *connection| connection.* = &lane.state.connection;
     while (true) {
@@ -1165,6 +1176,17 @@ pub fn noteCohort(self: *Mysql, name: []const u8, members: usize, before: metric
     if (metrics.enabled) {
         const after = self.metricSample();
         self.state.counters.ranCohort(name, members, after.trips - before.trips, after.wait_ns - before.wait_ns);
+    }
+}
+
+pub fn noteSet(self: *Mysql, width: usize, wall_ns: u64) void {
+    if (metrics.enabled) self.state.counters.sets.drove(width, wall_ns);
+}
+
+pub fn notePages(self: *Mysql, joined: usize, fallbacks: usize) void {
+    if (metrics.enabled) {
+        self.state.counters.sets.page_joined += joined;
+        self.state.counters.sets.page_fallbacks += fallbacks;
     }
 }
 

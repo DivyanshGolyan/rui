@@ -4041,7 +4041,18 @@ pub const Lane = struct {
             };
             count += 1;
         }
-        if (count != 0) engine_api.driveSet(members[0..count]);
+        if (count == 0) return;
+        if (comptime !metrics_enabled) {
+            engine_api.driveSet(members[0..count]);
+            return;
+        }
+        const lane: *Lane = for (set) |item| {
+            if (item.began) break fromContext(item.context);
+        } else unreachable;
+        const io: std.Io = lane.host.io;
+        const started: std.Io.Timestamp = std.Io.Clock.awake.now(io);
+        engine_api.driveSet(members[0..count]);
+        lane.noteSet(count, @intCast(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
     }
 
     pub fn forgetEmptyMail(lane: *Lane) void {
@@ -4117,6 +4128,14 @@ pub const Lane = struct {
 
     pub fn noteCohort(lane: *Lane, name: []const u8, members: usize, before: mysql_metrics.Sample) void {
         if (lane.engine == .mysql) lane.engine.mysql.noteCohort(name, members, before);
+    }
+
+    pub fn noteSet(lane: *Lane, width: usize, wall_ns: u64) void {
+        if (lane.engine == .mysql) lane.engine.mysql.noteSet(width, wall_ns);
+    }
+
+    pub fn notePages(lane: *Lane, joined: usize, fallbacks: usize) void {
+        if (lane.engine == .mysql) lane.engine.mysql.notePages(joined, fallbacks);
     }
 
     fn landGroupTickets(lane: *Lane, cut: Syncer.Cut) void {

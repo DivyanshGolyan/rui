@@ -1194,6 +1194,7 @@ pub noinline fn readPageSet(self: *Store, pages: []const *RequestPage, results: 
         };
         result.* = readPage(self, page);
     }
+    self.bind().notePages(n, pages.len - n);
     if (n == 0) return;
     self.runReadSet(set[0..n]);
     for (slots[0..n], set[0..n]) |*slot, *done| {

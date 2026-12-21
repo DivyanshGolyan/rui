@@ -7,12 +7,13 @@ _V2_CAUSES = (
 )
 _PASS_CAUSES = ('pass_idle', 'pass_cap', 'pass_ending', 'pass_redo')
 _V3_CAUSES = tuple('pass_idle' if name == 'pass_end' else name for name in _V2_CAUSES) + _PASS_CAUSES[1:]
-_LANE_VERSION = 7
+_LANE_VERSION = 8
 _CAUSES_BY_VERSION = {1: (), 2: _V2_CAUSES, 3: _V3_CAUSES, 4: _V3_CAUSES, 5: _V3_CAUSES, 6: _V3_CAUSES,
                       _LANE_VERSION: _V3_CAUSES}
 WIDTHS = ('model_completion', 'model_admission', 'bash_admission')
 _BUCKETS = 18
 _HOLD_BUCKETS = 32
+_SET_BUCKETS = 17
 _SLOTS = 64
 _NAME_WORDS = 7
 _SLOT_WORDS_BY_VERSION = {4: _NAME_WORDS + 3 + _BUCKETS, 5: _NAME_WORDS + 3 + 2 * _BUCKETS,
@@ -21,7 +22,8 @@ _WAIT_WORDS_BY_VERSION = {_LANE_VERSION: 1}
 _PASS_WORDS_BY_VERSION = {version: 3 + len(WIDTHS) * _BUCKETS + _SLOTS * words for version, words in _SLOT_WORDS_BY_VERSION.items()}
 _HOMES = ('changed', 'everything', 'no_session', 'one_session', 'many_one_home2', 'span_home2', 'span_home4')
 _HOMES_WORDS_BY_VERSION = {6: len(_HOMES), _LANE_VERSION: len(_HOMES)}
-_TRAILER_WORDS = 3 + _HOLD_BUCKETS
+_SETS_WORDS = 2 * _SET_BUCKETS + 5
+_TRAILER_WORDS = 3 + _HOLD_BUCKETS + _SETS_WORDS
 _TRAILER_WORDS_BY_VERSION = {_LANE_VERSION: _TRAILER_WORDS}
 
 
@@ -144,7 +146,7 @@ def read_wire(directory, pid):
     wire = []
     for lane in range(lanes):
         version, words = _unpack(files[lane].read_bytes())
-        lane_id, lane_count, *_ = words[-_TRAILER_WORDS:]
+        lane_id, lane_count, *_ = words[-_TRAILER_WORDS_BY_VERSION[_LANE_VERSION]:]
         if version != _LANE_VERSION or lane_id != lane or lane_count != lanes:
             raise ValueError('Unexpected MySQL lane counters')
         wire.append(words)
@@ -240,12 +242,20 @@ def _homes_delta(values):
 
 
 def _trailer_delta(before, after):
-    _, _, wait_before, *holds_before = before
-    _, _, wait_after, *holds_after = after
+    _, _, wait_before, *rest_before = before
+    _, _, wait_after, *rest_after = after
+    holds_before, sets_before = rest_before[:_HOLD_BUCKETS], rest_before[_HOLD_BUCKETS:]
+    holds_after, sets_after = rest_after[:_HOLD_BUCKETS], rest_after[_HOLD_BUCKETS:]
     holds = [end - start for start, end in zip(holds_before, holds_after, strict=True)]
-    if wait_after < wait_before or min(holds) < 0:
+    sets = [end - start for start, end in zip(sets_before, sets_after, strict=True)]
+    if wait_after < wait_before or min(holds + sets) < 0:
         raise ValueError('MySQL wait counters reset during benchmark')
-    return {'wait_ms': (wait_after - wait_before) / 1_000_000, 'holds': holds}
+    widths, wall_ns = sets[:_SET_BUCKETS], sets[_SET_BUCKETS:2 * _SET_BUCKETS]
+    shared_waits, shared_wait_ns, shared_lane_ns, joined, fallbacks = sets[2 * _SET_BUCKETS:]
+    return {'wait_ms': (wait_after - wait_before) / 1_000_000, 'holds': holds,
+            'sets': {'widths': widths, 'wall_ms': [ns / 1_000_000 for ns in wall_ns], 'shared_waits': shared_waits,
+                     'shared_wait_ms': shared_wait_ns / 1_000_000, 'shared_lane_ms': shared_lane_ns / 1_000_000,
+                     'page_joined': joined, 'page_fallbacks': fallbacks}}
 
 
 def _blocks(words, version):
