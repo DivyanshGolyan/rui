@@ -6,6 +6,7 @@ const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const protocol = @import("protocol.zig");
 const activity_facts = @import("activity_facts.zig");
+const FeedRole = @import("activity_window.zig").FeedRole;
 const content_value = @import("content_value.zig");
 const input_media = @import("input_media.zig");
 const draft_image_store = @import("draft_image_store.zig");
@@ -645,7 +646,7 @@ fn watchedAdmission(page: *const activity_facts.Page, watched: ?[36]u8) ?@import
 
 fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.Captures, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    if (!FeedScan.considers(activity_facts.FeedRole.of(&item.value) != .hidden, toggled, key)) return null;
+    if (!FeedScan.considers(FeedRole.of(&item.value) != .hidden, toggled, key)) return null;
     var row = rowOf(item.*, key, offset, job.env.session);
     const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{

@@ -97,7 +97,7 @@ pub const Item = struct {
             };
         }
 
-        fn representative(self: Origin) SourceKind {
+        pub fn representative(self: Origin) SourceKind {
             return switch (self) {
                 .person => .person,
                 .peer => .peer,
@@ -310,62 +310,12 @@ pub const PageWork = struct {
     }
 };
 
-pub const FeedRole = enum {
-    hidden,
-    watched,
-    row,
-    step,
-
-    pub const setting: session_settings.SessionField = .provider;
-    pub const published_tool: FeedRole = .step;
-
-    pub fn input(source: SourceKind, delivered: bool) FeedRole {
-        if (!source.personFacing()) return .hidden;
-        if (delivered) return if (source == .person) .row else .hidden;
-        return switch (source) {
-            .person => .watched,
-            .peer => .step,
-            else => .row,
-        };
-    }
-
-    pub fn ending(finished: bool) FeedRole {
-        return if (finished) .hidden else .row;
-    }
-
-    fn tool(sign: ToolPresentation.Sign) FeedRole {
-        return switch (sign) {
-            .finished, .sent, .failed, .stopped => published_tool,
-            .needs_you, .active => .row,
-        };
-    }
-
-    pub fn of(value: *const Item.Value) FeedRole {
-        return switch (value.*) {
-            .admission, .received, .user => |*message| input(message.origin.representative(), value.* == .user),
-            .tool_result => |*result| tool(result.presentation.sign),
-            .hosted_call => |*hosted| tool(hosted.presentation.sign),
-            .turn_ended => |*ended| ending(ended.ending.sign() == .finished),
-            .session_changed => |*change| if (change.field == setting) .row else .hidden,
-            .assistant, .stop => .row,
-            inline else => |_, kind| blk: {
-                comptime std.debug.assert(activity_read.roleOf(kind) == .detail);
-                break :blk .hidden;
-            },
-        };
-    }
-};
-
 pub const StepRange = struct {
     first: Search.Cursor,
     last: Search.Cursor,
     first_at: u64,
     last_at: u64,
     count: u64,
-
-    pub fn boundary(self: StepRange, direction: @FieldType(activity_read.ActivityPage, "direction")) Search.Cursor {
-        return if (direction == .forward) self.last else self.first;
-    }
 };
 
 pub const Page = struct {
@@ -379,31 +329,6 @@ pub const Page = struct {
     more: bool = false,
     aggregates: ?Aggregates = null,
     work: PageWork = .{},
-
-    pub const Row = union(enum) {
-        item: *const Item,
-        steps: StepRange,
-
-        pub fn boundary(self: Row, direction: @FieldType(Page, "direction")) Search.Cursor {
-            return switch (self) {
-                .item => |item| .{ .position = item.position, .ordinal = item.ordinal },
-                .steps => |range| range.boundary(direction),
-            };
-        }
-    };
-
-    pub fn rowCount(self: *const Page) usize {
-        var n = self.count;
-        for (self.groups) |range| n += @intFromBool(range != null);
-        return n;
-    }
-
-    pub fn row(self: *const Page, index: usize) Row {
-        if (self.groups[index]) |range| return .{ .steps = range };
-        var slot = index;
-        for (self.groups[0..index]) |range| slot -= @intFromBool(range != null);
-        return .{ .item = &self.items[slot] };
-    }
 };
 
 pub const Search = struct {

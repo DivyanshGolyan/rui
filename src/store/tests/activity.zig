@@ -1,3 +1,5 @@
+const activity_window = @import("../../activity_window.zig");
+const ActivityRow = activity_window.Row;
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
@@ -913,9 +915,9 @@ test "live tool activity survives completed Turns and split result pages" {
             grouped.view = .grouped;
             grouped.limit = 1;
             const remaining = try store_core.activityPageForTesting(&storage, grouped);
-            try std.testing.expectEqual(11, remaining.row(0).steps.count);
-            try std.testing.expectEqual(split_last.ordinal + 1, remaining.row(0).steps.first.ordinal);
-            try std.testing.expectEqual(calls.len, remaining.row(0).steps.last.ordinal);
+            try std.testing.expectEqual(11, ActivityRow.at(&remaining, 0).steps.count);
+            try std.testing.expectEqual(split_last.ordinal + 1, ActivityRow.at(&remaining, 0).steps.first.ordinal);
+            try std.testing.expectEqual(calls.len, ActivityRow.at(&remaining, 0).steps.last.ordinal);
             try std.testing.expectEqual(0, remaining.aggregates.?.call_activity.total);
             grouped.end = split_last.position - 1;
             grouped.position = 0;
@@ -923,7 +925,7 @@ test "live tool activity survives completed Turns and split result pages" {
             grouped.direction = .backward;
             const partial = try store_core.activityPageForTesting(&storage, grouped);
             try std.testing.expectEqual(calls.len, partial.aggregates.?.call_activity.total);
-            try std.testing.expectEqual(partial.count, partial.rowCount());
+            try std.testing.expectEqual(partial.count, ActivityRow.count(&partial));
             request.position = 0;
             request.ordinal = null;
             request.direction = .backward;
@@ -1682,9 +1684,9 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
                 };
                 try std.testing.expect(n <= 20);
                 try std.testing.expect(units > 0 and units <= bound);
-                try std.testing.expectEqual(1, result.rowCount());
+                try std.testing.expectEqual(1, ActivityRow.count(&result));
                 try std.testing.expectEqual(0, result.count);
-                const range = result.row(0).steps;
+                const range = ActivityRow.at(&result, 0).steps;
                 try std.testing.expectEqual(start + 1, range.first.position);
                 try std.testing.expectEqual(end - 1, range.last.position);
                 try std.testing.expectEqual(history, range.count);
@@ -2534,7 +2536,7 @@ noinline fn expectFeedParity(storage: *Store, session: []const u8) !void {
         var expected: [protocol.ActivityPage.items]Expected = undefined;
         var len: usize = 0;
         for (raw.items[0..raw.count]) |*item| {
-            const role = facts.FeedRole.of(&item.value);
+            const role = activity_window.FeedRole.of(&item.value);
             if (role == .hidden) continue;
             expected[len] = .{ .key = .{ .position = item.position, .ordinal = item.ordinal }, .at = item.at, .kind = item.value, .step = role == .step };
             len += 1;
@@ -2544,9 +2546,9 @@ noinline fn expectFeedParity(storage: *Store, session: []const u8) !void {
             const page = try store_core.activityPageForTesting(storage, request);
             try std.testing.expect(!page.more);
             var i: usize = 0;
-            for (0..page.rowCount()) |row_index| {
+            for (0..ActivityRow.count(&page)) |row_index| {
                 try std.testing.expect(i < len);
-                const row = page.row(row_index);
+                const row = ActivityRow.at(&page, row_index);
                 const start = i;
                 i += 1;
                 if (view == .grouped and expected[start].step) {
@@ -2640,11 +2642,11 @@ test "grouped Activity applies child endings between steps before limiting eithe
                         .position = if (direction == .forward) start - 1 else 0,
                         .limit = 1,
                     });
-                    try std.testing.expectEqual(1, page.rowCount());
+                    try std.testing.expectEqual(1, ActivityRow.count(&page));
                     if (completed) {
-                        try std.testing.expectEqual(2, page.row(0).steps.count);
+                        try std.testing.expectEqual(2, ActivityRow.at(&page, 0).steps.count);
                     } else {
-                        try std.testing.expect(page.more and page.row(0) == .item);
+                        try std.testing.expect(page.more and ActivityRow.at(&page, 0) == .item);
                     }
                 }
                 try expectFeedParity(&storage, target);
@@ -2680,8 +2682,8 @@ test "grouped Activity returns one range per run and reads its details in either
                 var saw_input = false;
                 for (0..12) |_| {
                     const page = try store_core.activityPageForTesting(&storage, request);
-                    try std.testing.expectEqual(1, page.rowCount());
-                    const row = page.row(0);
+                    try std.testing.expectEqual(1, ActivityRow.count(&page));
+                    const row = ActivityRow.at(&page, 0);
                     switch (row) {
                         .steps => |steps| {
                             try std.testing.expectEqual(0, page.count);
@@ -2766,9 +2768,9 @@ test "grouped Activity batch work stays bounded when one publication has many or
                         .mysql => 120,
                     };
                     try std.testing.expect(units > 0 and units <= ceiling);
-                    if (from == end) try std.testing.expectEqual(0, page.rowCount()) else {
-                        try std.testing.expectEqual(1, page.rowCount());
-                        try std.testing.expectEqual(calls, page.row(0).steps.count);
+                    if (from == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
+                        try std.testing.expectEqual(1, ActivityRow.count(&page));
+                        try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);
                     }
                 }
             }
@@ -2801,12 +2803,12 @@ test "grouped Activity charges only the requested details of a settled batch" {
             var request: protocol.ActivityPage = .{ .view = .grouped, .end = end, .position = end - 1 };
             try request.session.set(session.slice());
             const summary = try readBounded(&storage, engine, request);
-            try std.testing.expectEqual(calls.len, summary.row(0).steps.count);
+            try std.testing.expectEqual(calls.len, ActivityRow.at(&summary, 0).steps.count);
             try std.testing.expectEqual(0, summary.count);
             request.kinds = @import("../../activity_read.zig").conversation;
             request.position = end;
             request.ordinal = calls.len;
-            try std.testing.expectEqual(0, (try readBounded(&storage, engine, request)).rowCount());
+            try std.testing.expectEqual(0, ActivityRow.count(&try readBounded(&storage, engine, request)));
             for ([_]u64{ 0, calls.len + 1 }) |invalid| {
                 request.ordinal = invalid;
                 try std.testing.expectError(error.InvalidCursor, store_core.activityPageForTesting(&storage, request));
