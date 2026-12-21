@@ -351,6 +351,12 @@ fn copyTemplate(tmp: *std.testing.TmpDir, io: std.Io, database: []const u8, sele
 
 pub const Engine = enum { sqlite, mysql };
 
+pub const SyncStall = @import("syncer.zig").Syncer.Stall;
+
+pub fn holdSyncForTesting(storage: *Store, stall: *SyncStall) void {
+    for (storage.lanes()) |*lane| lane.syncer.testing_stall = stall;
+}
+
 pub const Case = struct {
     engine: Engine,
     rerun: bool = false,

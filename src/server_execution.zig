@@ -7193,6 +7193,59 @@ test "message_agent live delivery drains the older pair head and the pump resume
     try std.testing.expect(host.lifecycle.launchAllowed());
 }
 
+test "parked Session mail is delivered by the Host loop's next poll after its proof wakes the dispatch wait" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const target = try configureSkillTarget(&storage, &tmp);
+    const caller = try store_module.testingConfigurePeerSender(&storage, "park-sender");
+    const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
+        .{ .id = target.slice(), .text = "parked" },
+    });
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    host.lifecycle.connectDispatchWake(&storage);
+    defer storage.commitWake().store(null, .release);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    _ = try storage.sendAgentMessage(first, target.slice(), .{});
+    const admitted = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
+    try std.testing.expectEqual(.admitted, runMessageAgent(&dispatch, &admitted));
+
+    var stall: testing.SyncStall = .{};
+    defer stall.open.set(io);
+    testing.holdSyncForTesting(&storage, &stall);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    const delivered = "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1";
+
+    host.lifecycle.resetDispatchWake();
+    try std.testing.expect(!try native.pollMail());
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
+    try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
+
+    stall.open.set(io);
+    host.lifecycle.awaitDispatchWake(5000);
+    try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
+    try std.testing.expect(try native.pollMail());
+    for (0..16) |_| {
+        if (try testing.queryU64(&storage, delivered, .{}) == 1) break;
+        host.lifecycle.resetDispatchWake();
+        if (try native.pollMail()) continue;
+        host.lifecycle.awaitDispatchWake(5000);
+        try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
+    }
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, delivered, .{}));
+    try std.testing.expect(storage.mailState().parked == null);
+}
+
 test "Session mail reconciles a committed Stop after a later bind fails and the receipt replays" {
     const testing = store_module.testing;
     const failBind = struct {
