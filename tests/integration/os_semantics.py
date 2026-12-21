@@ -337,6 +337,25 @@ def describe_processes(pids):
                           capture_output=True, text=True).stdout
 
 
+def mount_table():
+    try:
+        return os.fsdecode(pathlib.Path("/proc/self/mountinfo").read_bytes())
+    except FileNotFoundError:
+        return None
+
+
+def filesystem_type(mountinfo, path):
+    path, best, found = pathlib.Path(path), -1, None
+    for line in mountinfo.split("\n"):
+        mount, separator, filesystem = line.partition(" - ")
+        if not separator:
+            continue
+        point = pathlib.Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), mount.split(" ")[4]))
+        if path.is_relative_to(point) and len(point.parts) >= best:
+            best, found = len(point.parts), filesystem.split(" ")[0]
+    return found
+
+
 def process_environment(pid, *, env):
     if _module.PROC_FS:
         return pathlib.Path(f"/proc/{pid}/environ").read_bytes().decode()

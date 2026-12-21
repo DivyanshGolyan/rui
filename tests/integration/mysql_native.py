@@ -3,6 +3,9 @@ r"""Run one isolated native MySQL 8.4 for a test or benchmark command.
 Every server process is a child of this command, so ending the Slurm job ends them.
   python3 tests/integration/mysql_native.py install ROOT
   srun -N1 -n1 -c4 --mem=5G -t 00:30:00 --cpu-bind=cores \
+    python3 tests/integration/mysql_native.py run --root ROOT -- COMMAND
+A benchmark that needs real commits puts the data on a normal disk (ext4 or xfs):
+  srun -N1 -n1 -c4 --mem=5G -t 00:30:00 --cpu-bind=cores \
     python3 tests/integration/mysql_native.py run --root ROOT --work DIR -- COMMAND
 """
 
@@ -25,6 +28,8 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
+import os_semantics
+
 MYSQL_VERSION = "8.4.13"
 MYSQL_TOP = f"mysql-{MYSQL_VERSION}-linux-glibc2.28-x86_64-minimal"
 MYSQL_URL = f"https://cdn.mysql.com/Downloads/MySQL-8.4/{MYSQL_TOP}.tar.xz"
@@ -36,6 +41,7 @@ SOCKET_PATH_MAX = 107
 PASSWORD = re.compile(r"[A-Za-z0-9_.-]+")
 READY_TRIES = 300
 STOP_WAIT_S = 120
+RAM_SCRATCH = Path("/dev/shm")
 
 
 class InstallError(RuntimeError):
@@ -186,6 +192,12 @@ def _libaio(basedir):
     link.symlink_to(target)
 
 
+def check_work(work, mountinfo):
+    if mountinfo is not None and os_semantics.filesystem_type(mountinfo, Path(work).resolve()) == "btrfs":
+        raise RuntimeError(f"work folder {work} is on Btrfs; omit --work to use RAM, "
+                           "or pass a folder on ext4 or xfs")
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -235,6 +247,7 @@ def server(basedir, work, *, password, cpus=None, flags=()):
     if not (basedir / "bin" / "mysqld").exists():
         raise RuntimeError(f"{basedir}/bin/mysqld is missing; run install first")
     check_password(password)
+    check_work(work, os_semantics.mount_table())
     work = Path(work)
     work.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="mysql-", dir=work))
@@ -288,16 +301,24 @@ def _run(parser, args):
     return code if code >= 0 else 128 - code
 
 
-def main(argv=None):
+def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest="action", required=True)
     actions.add_parser("install", help="download, verify and unpack MySQL").add_argument("root")
     run = actions.add_parser("run", help="run COMMAND against a fresh isolated server")
     run.add_argument("--root", required=True)
-    run.add_argument("--work", required=True)
+    run.add_argument("--work", default=str(RAM_SCRATCH),
+                     help="folder that holds the database (default: %(default)s, RAM). Tests use the default, "
+                          "whose data counts towards the job's memory; a benchmark that needs real commits "
+                          "passes a folder on a normal disk")
     run.add_argument("--cpus")
     run.add_argument("--flag", action="append", default=[], help="extra mysqld option, as --flag=--name=value")
     run.add_argument("command", nargs=argparse.REMAINDER)
+    return parser
+
+
+def main(argv=None):
+    parser = argument_parser()
     args = parser.parse_args(argv)
     try:
         if args.action == "install":

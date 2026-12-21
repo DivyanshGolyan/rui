@@ -156,6 +156,37 @@ class UrlTest(unittest.TestCase):
             mysql_native.mysql_url("a/b", 3307, self.CA)
 
 
+def mount_line(point, fstype):
+    return f"36 35 0:30 / {point} rw,noatime shared:1 - {fstype} /dev/nvme0n1 rw\n"
+
+
+class WorkFolderTest(unittest.TestCase):
+    def test_refuses_btrfs_and_names_the_folder(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:
+            root = Path(tmp).resolve()
+            (root / "btrfs").mkdir()
+            (root / "link").symlink_to(root / "btrfs")
+            mounts = mount_line("/", "ext4") + mount_line(root / "btrfs", "btrfs")
+            for name, mountinfo, refused in (
+                ("btrfs", mounts, True),
+                ("link/work", mounts, True),
+                ("btrfs/new/work", mounts, True),
+                ("work", mounts, False),
+                ("btrfs", None, False),
+            ):
+                work = root / name
+                with self.subTest(work=name, mountinfo=mountinfo is not None):
+                    if refused:
+                        with self.assertRaisesRegex(RuntimeError, f"{work} is on Btrfs; omit --work"):
+                            mysql_native.check_work(work, mountinfo)
+                    else:
+                        mysql_native.check_work(work, mountinfo)
+
+    def test_run_without_work_uses_ram(self):
+        args = mysql_native.argument_parser().parse_args(["run", "--root", "root", "--", "true"])
+        self.assertEqual(str(mysql_native.RAM_SCRATCH), args.work)
+
+
 class HelperTest(unittest.TestCase):
     def test_server_takes_no_latency_or_benchmark_options_by_default(self):
         params = inspect.signature(mysql_native.server).parameters
