@@ -17,6 +17,9 @@ const change_ring = @import("../change_ring.zig");
 const historical_domain = @import("domain/historical.zig");
 const os = @import("os");
 const dialect = @import("mysql_dialect_check.zig");
+const action_domain = @import("domain/action.zig");
+const ActionSettlement = action_domain.ActionSettlement;
+const action_set = @import("tests/action.zig");
 pub var mutex: std.Io.Mutex = .init;
 var root: wire.Connection = undefined;
 var opened = false;
@@ -1306,6 +1309,151 @@ test "store.mysql applySet commits one per-Session write per lane and reruns onl
     try answers[1];
     try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
     try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+    try std.testing.expect(!storage.isFenced());
+}
+
+const SettleLanes = struct {
+    sessions: [2]protocol.Bounded(protocol.max_session_bytes),
+    actions: [2]action_domain.ActionAttemptBinding,
+};
+
+fn admitSettleLanes(storage: *Store, tmp: *std.testing.TmpDir, comptime label: []const u8) !SettleLanes {
+    const first = try testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, label ++ "-lane-a");
+    const second = try testing.configureTestSessionHomedOn(storage, 1, store_core.compiled_lanes, label ++ "-lane-b");
+    const a = try action_set.admitSetBash(storage, tmp, first.slice(), label ++ "-a");
+    const b = try action_set.admitSetBash(storage, tmp, second.slice(), label ++ "-b");
+    return .{ .sessions = .{ first, second }, .actions = .{ a, b } };
+}
+
+fn settleLaneItem(binding: action_domain.ActionAttemptBinding, text: []const u8) Store.ActionSettleItem {
+    return .{ .binding = binding, .code = .succeeded, .result = .{ .value = .{ .text = text } }, .faults = .{} };
+}
+
+test "store.mysql settle set commits both lanes and answers each Session's result" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-commit");
+    try std.testing.expect(storage.bindTo(&lanes.actions[0].session).index != storage.bindTo(&lanes.actions[1].session).index);
+
+    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
+    var results: [2]anyerror!ActionSettlement = undefined;
+    storage.settleActionAttemptSet(&items, &results);
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
+    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
+    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql settle set reruns only the lane that lost its connection and stores its result and capture once" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-drop");
+    const state_a = engineOf(storage.bindTo(&lanes.actions[0].session)).mysql.state;
+    const state_b = engineOf(storage.bindTo(&lanes.actions[1].session)).mysql.state;
+    const before_a = state_a.testing_shape.reconnects;
+    const before_b = state_b.testing_shape.reconnects;
+    state_b.testing_drop = .before_commit;
+
+    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
+    items[0].result.agents_md = &action_set.set_agents_md;
+    items[1].result.agents_md = &action_set.set_agents_md;
+    var results: [2]anyerror!ActionSettlement = undefined;
+    storage.settleActionAttemptSet(&items, &results);
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
+    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
+    try std.testing.expectEqual(@as(u64, 1), try action_set.sessionCaptures(&storage, lanes.sessions[0].slice()));
+    try std.testing.expectEqual(@as(u64, 1), try action_set.sessionCaptures(&storage, lanes.sessions[1].slice()));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql settle set answers a stopped lane with its stop text when that lane also loses its connection" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-stop");
+    try action_set.stopSessionForTesting(&storage, "settle-set-stop-stop", lanes.sessions[1].slice());
+    const state_a = engineOf(storage.bindTo(&lanes.actions[0].session)).mysql.state;
+    const state_b = engineOf(storage.bindTo(&lanes.actions[1].session)).mysql.state;
+    const before_a = state_a.testing_shape.reconnects;
+    const before_b = state_b.testing_shape.reconnects;
+    state_b.testing_drop = .before_commit;
+
+    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
+    var results: [2]anyerror!ActionSettlement = undefined;
+    storage.settleActionAttemptSet(&items, &results);
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
+    try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, (try results[1]).outcome);
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
+    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "cancelled", "Cancelled by Session stop.");
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql settle set refuses one lane's enter and leaves that lane settleable" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-refuse");
+    const lane_b = storage.bindTo(&lanes.actions[1].session);
+    lane_b.loss.rewind_pending = true;
+
+    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
+    var results: [2]anyerror!ActionSettlement = undefined;
+    storage.settleActionAttemptSet(&items, &results);
+    lane_b.loss.rewind_pending = false;
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
+    try std.testing.expectError(error.StoreFenced, results[1]);
+    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
+    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1", .{lanes.actions[1].action_id}));
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(lanes.actions[1], .succeeded, "Lane B result.", .{})).outcome);
+    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
+}
+
+test "store.mysql settle set answers StoreFenced when a lane's commit is durable but its answer is lost" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-lost");
+    const state_b = engineOf(storage.bindTo(&lanes.actions[1].session)).mysql.state;
+    const before_b = state_b.testing_shape.reconnects;
+    state_b.testing_drop = .after_commit_answer;
+
+    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
+    var results: [2]anyerror!ActionSettlement = undefined;
+    storage.settleActionAttemptSet(&items, &results);
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
+    try std.testing.expectError(error.StoreFenced, results[1]);
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
+    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
     try std.testing.expect(!storage.isFenced());
 }
 

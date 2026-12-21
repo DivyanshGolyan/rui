@@ -234,9 +234,9 @@ test "earlier Action settlement remains authoritative after Session stop" {
 const set_bash_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}";
 const set_bash_decoded = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}";
 const set_part_texts = [_][]const u8{ "Set part one.", "Set part two." };
-const set_agents_md = [_]agents_md_domain.Candidate{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }};
+pub const set_agents_md = [_]agents_md_domain.Candidate{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }};
 
-fn admitSetBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, comptime label: []const u8) !action_domain.ActionAttemptBinding {
+pub fn admitSetBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, comptime label: []const u8) !action_domain.ActionAttemptBinding {
     try submitTestMessage(storage, tmp, label ++ "-message", label ++ "-message", session, "run");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleCallsForTesting(storage, tmp, model, label ++ "-metadata", &.{.{
@@ -250,12 +250,12 @@ fn admitSetBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, 
     return (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
 }
 
-fn stopSessionForTesting(storage: *Store, key: []const u8, session: []const u8) !void {
+pub fn stopSessionForTesting(storage: *Store, key: []const u8, session: []const u8) !void {
     var stop = try completeSessionStop(key, session);
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
 }
 
-fn expectResolution(storage: *Store, action_id: u64, code: []const u8, text: []const u8) !void {
+pub fn expectResolution(storage: *Store, action_id: u64, code: []const u8, text: []const u8) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id " ++
         "WHERE a.action_id=?1 AND a.resolution_code=?2 AND c.digest=?3", .{ action_id, code, store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
 }
@@ -273,7 +273,7 @@ fn expectPartRows(storage: *Store, action_id: u64, texts: []const []const u8) !v
     }
 }
 
-fn sessionCaptures(storage: *Store, session: []const u8) !u64 {
+pub fn sessionCaptures(storage: *Store, session: []const u8) !u64 {
     return store_testing.queryU64(storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{session});
 }
 
