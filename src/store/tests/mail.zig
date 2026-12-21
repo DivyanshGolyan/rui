@@ -161,6 +161,10 @@ const fault_parks = [_]Park{
     .{ .index = 1, .stage = .forget },
     .{ .index = 2, .stage = .finish },
 };
+const redone_parks = [_]Park{
+    .{ .index = 0, .stage = .forget },
+    .{ .index = 1, .stage = .deliver },
+};
 const ParkFault = enum { lost, redone };
 
 fn holdSync(storage: *Store, stall: *Stall) void {
@@ -236,11 +240,14 @@ fn reachPark(storage: *Store, stalls: *[3]Stall, index: usize, stage: RoundStage
     return expectParked(storage, stage);
 }
 
-/// Parks the round at `.deliver`: the select proof is pending on a sentinel commit.
 fn reachDeliver(storage: *Store, stalls: *[3]Stall) !*mail_round.Round {
-    _ = try reachPark(storage, stalls, 0, .discover);
-    try releaseProof(storage, &stalls[0]);
-    _ = try installedNamed(storage, "sentinel");
+    _ = try testing.configureTestSession(storage, "sentinel");
+    holdSync(storage, &stalls[0]);
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    _ = try expectParked(storage, .discover);
+    stalls[0].open.set(std.testing.io);
+    try storage.settle();
+    _ = try testing.configureTestSession(storage, "second");
     holdSync(storage, &stalls[1]);
     try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
     return expectParked(storage, .deliver);
@@ -1813,7 +1820,7 @@ test "Session mail redelivers after a parked proof is redone, exactly once" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .mysql or case.rerun) return;
-            for (fault_parks) |park| try faultAt(case, park, .redone);
+            for (redone_parks) |park| try faultAt(case, park, .redone);
         }
     }.run);
 }
