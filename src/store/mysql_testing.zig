@@ -1560,7 +1560,8 @@ test "store.mysql write set closes every lane's commit group as one set" {
         defer deferral.end();
         for (lanes, 0..) |*lane, i| try insertHeldOn(&storage, lane, 9450 + @as(u64, i));
     }
-    const ids = [_]u64{ 9400, 9401 };
+    var ids: [store_core.compiled_lanes]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = 9400 + @as(u64, i);
     var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
     SetInsert.items(lanes, &ids, &set);
     storage.queue().writeSet(&set, SetInsert.drive);
@@ -1591,7 +1592,8 @@ test "store.mysql write set loses only the lane that dropped its connection befo
     const before_a = state_a.testing_shape.reconnects;
     const before_b = state_b.testing_shape.reconnects;
     state_b.testing_drop = .before_commit;
-    const ids = [_]u64{ 9410, 9411 };
+    var ids: [store_core.compiled_lanes]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = 9410 + @as(u64, i);
     var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
     SetInsert.items(lanes, &ids, &set);
     storage.queue().writeSet(&set, SetInsert.drive);
@@ -1600,10 +1602,11 @@ test "store.mysql write set loses only the lane that dropped its connection befo
     try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
     try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
     for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
-    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9460)}));
-    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9461)}));
-    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{ids[0]}));
-    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{ids[1]}));
+    for (ids, 0..) |id, i| {
+        const saved: u64 = if (i == 1) 0 else 1;
+        try std.testing.expectEqual(saved, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{9460 + @as(u64, i)}));
+        try std.testing.expectEqual(saved, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
+    }
     try std.testing.expect(storage.redoPending());
     try std.testing.expect(!storage.isFenced());
 }
