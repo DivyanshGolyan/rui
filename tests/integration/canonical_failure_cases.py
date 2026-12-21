@@ -855,7 +855,7 @@ def proxy_swap_cases(state):
 
 def proxy_disarm_cases(state):
     from types import SimpleNamespace
-    path = state / "proxy-disarm.sock"
+    path = state / "disarm.sock"
 
     class Backend(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
         daemon_threads = True
