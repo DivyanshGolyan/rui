@@ -291,7 +291,7 @@ const Run = struct {
     }
 };
 
-const SlotTable = @import("slot_table.zig").Table(ExecutionSlot);
+const SlotTable = @import("slot_table.zig").Table(ExecutionSlot, Shelf, shelfOf);
 
 comptime {
     const per_call = @sizeOf(execution.CustodyRecord) + @sizeOf(SlotTable.Entry) + @sizeOf(model_adapter.HistoryMemos.Entry) + @sizeOf(turn_states_module.TurnStates.Entry);
@@ -789,6 +789,42 @@ pub const ExecutionSlot = union(enum) {
     named_scratch: NamedScratchSlot,
 };
 
+const Shelf = enum { free, model_preparing, model_authenticating, model_refreshing, model_failure_preparing, launching, provider, bash_preparing, bash, bash_prepared_cleanup, named_scratch };
+
+fn shelfOf(slot: *const ExecutionSlot) Shelf {
+    return switch (slot.*) {
+        .free => .free,
+        .model_preparing => .model_preparing,
+        .model_authenticating => .model_authenticating,
+        .model_refreshing => .model_refreshing,
+        .model_failure_preparing => .model_failure_preparing,
+        .provider => |*active| if (active.awaiting_sync != null) .launching else .provider,
+        .bash_preparing => .bash_preparing,
+        .bash => .bash,
+        .bash_prepared_cleanup => .bash_prepared_cleanup,
+        .named_scratch => .named_scratch,
+    };
+}
+
+test "a slot's shelf is its tag, except that a provider call waiting for a sync is launching" {
+    const ticket: store_module.Ticket = .{ .lane = 0, .serial = undefined };
+    const cases = [_]struct { slot: ExecutionSlot, shelf: Shelf }{
+        .{ .slot = .free, .shelf = .free },
+        .{ .slot = .{ .model_preparing = undefined }, .shelf = .model_preparing },
+        .{ .slot = .{ .model_authenticating = undefined }, .shelf = .model_authenticating },
+        .{ .slot = .{ .model_refreshing = undefined }, .shelf = .model_refreshing },
+        .{ .slot = .{ .model_failure_preparing = undefined }, .shelf = .model_failure_preparing },
+        .{ .slot = .{ .provider = .{ .owner = .{} } }, .shelf = .provider },
+        .{ .slot = .{ .provider = .{ .owner = .{}, .awaiting_sync = ticket } }, .shelf = .launching },
+        .{ .slot = .{ .bash_preparing = undefined }, .shelf = .bash_preparing },
+        .{ .slot = .{ .bash = undefined }, .shelf = .bash },
+        .{ .slot = .{ .bash_prepared_cleanup = undefined }, .shelf = .bash_prepared_cleanup },
+        .{ .slot = .{ .named_scratch = undefined }, .shelf = .named_scratch },
+    };
+    comptime std.debug.assert(cases.len == std.meta.fieldNames(ExecutionSlot).len + 1);
+    for (cases) |case| try std.testing.expectEqual(case.shelf, shelfOf(&case.slot));
+}
+
 const SlotCustody = enum { free, attached, detached };
 
 fn slotCustody(slot: *const ExecutionSlot) SlotCustody {
@@ -944,6 +980,8 @@ test "execution slots change only through attachSlot and moveSlot" {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, code, "run.slots" ++ ".set("));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, code, "slot.*" ++ " = "));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, code, "run.slot_changes" ++ " +%= 1;"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, code, "run.slots" ++ ".update("));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, code, "provider.awaiting_sync" ++ " = "));
     inline for (comptime std.meta.fieldNames(ExecutionSlot)) |arm| {
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, code, " = ." ++ arm ++ ";"));
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, code, " = .{ ." ++ arm ++ " ="));
@@ -1661,7 +1699,7 @@ const NativeTurn = struct {
     }
 
     pub fn hasTransport(self: *const NativeTurn) bool {
-        if (self.run.slots.count(.provider) != 0) return true;
+        if (self.run.slots.count(.launching) + self.run.slots.count(.provider) != 0) return true;
         const reactor = self.reactor orelse return false;
         return reactor.hasConnections() or reactor.listingPending();
     }
@@ -2377,7 +2415,7 @@ const ControlScan = struct {
 
 fn reconcileControlsSince(run: *Run, workspace: *Workspace) void {
     var scan: ControlScan = .{ .run = run, .workspace = workspace, .since = run.controls_through };
-    inline for (.{ .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .provider, .bash_preparing, .bash }) |kind| {
+    inline for (.{ .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .launching, .provider, .bash_preparing, .bash }) |kind| {
         var walk = run.slots.each(kind);
         while (walk.next()) |slot| {
             if (scan.fenced) return;
@@ -2467,7 +2505,7 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
 
 fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
     const active: *const NativeTurn = @ptrCast(@alignCast(context));
-    inline for (.{ .provider, .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing }) |kind| {
+    inline for (.{ .launching, .provider, .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing }) |kind| {
         var walk = active.run.slots.each(kind);
         while (walk.next()) |slot| if (slotBinding(slot).?.model.operation_id == operation_id) return true;
     }
@@ -4201,7 +4239,7 @@ fn launchPreparedRequest(
     };
     switch (parkedLaunch(run, ticket, "dispatch handoff", null)) {
         .wait => {
-            active.awaiting_sync = ticket;
+            setLaunchTicket(run, slot, ticket);
             run.shared.probes.traceOperation("model_parked", binding);
         },
         .launch => handOffRequest(run, reactor, slot, ticket),
@@ -4212,14 +4250,22 @@ fn launchPreparedRequest(
     }
 }
 
+fn setLaunchTicket(run: *Run, slot: *ExecutionSlot, awaited: ?store_module.Ticket) void {
+    run.slots.update(slot, awaited, struct {
+        fn apply(ticket: ?store_module.Ticket, changed: *ExecutionSlot) void {
+            changed.provider.awaiting_sync = ticket;
+        }
+    }.apply);
+}
+
 fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     var moved = false;
-    var walk = run.slots.each(.provider);
+    var walk = run.slots.each(.launching);
     while (walk.next()) |slot| {
-        const ticket = slot.provider.awaiting_sync orelse continue;
+        const ticket = slot.provider.awaiting_sync.?;
         const next = parkedLaunch(run, ticket, "dispatch handoff", null);
         if (next == .wait) continue;
-        slot.provider.awaiting_sync = null;
+        setLaunchTicket(run, slot, null);
         moved = true;
         if (next == .launch) {
             handOffRequest(run, reactor.?, slot, ticket);
@@ -9818,6 +9864,44 @@ const PendingOverflowFixture = struct {
         try std.testing.expect(!self.storage.isFenced());
     }
 };
+
+test "durable launches visit only the calls waiting for a sync" {
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const owners = [_]AttemptOwner{ try fixture.admit(0, "walk-launched", false), try fixture.admit(1, "walk-parked", false) };
+    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
+    var reactor: provider.Reactor = undefined;
+    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 2, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    defer reactor.deinit();
+    defer shutdownExecution(&fixture.run, fixture.work.value);
+    for (owners, 0..) |owner, index| {
+        var name: [32]u8 = undefined;
+        const file = try fixture.tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "walk-request-{d}", .{index}), .{ .read = true });
+        const request: provider.PreparedRequest = .{ .file = file, .length = 0, .charged = 0, .structured_output = false, .provider = provider_route.nameOf(.codex), .codec = .@"openai-responses/2", .headers = .{ .count = 0 } };
+        var retained: ?named_scratch.Owner = null;
+        var transfer: provider.Transfer = undefined;
+        try transfer.start(&reactor, &request, owner.binding, .{}, &retained);
+        moveSlot(&fixture.run, fixture.run.slots.at(index), .provider, .{ .owner = owner, .transfer = transfer });
+    }
+    const parked = fixture.run.slots.at(1);
+    const ticket = launchTicket(&fixture.run, &owners[1].binding.session, "test", false).?;
+    try std.testing.expectEqual(store_module.TicketState.durable, fixture.storage.ticketStateWithTiming(ticket, null));
+    setLaunchTicket(&fixture.run, parked, ticket);
+    try std.testing.expectEqual(@as(usize, 1), fixture.run.slots.count(.launching));
+    try std.testing.expectEqual(@as(usize, 1), fixture.run.slots.count(.provider));
+    try std.testing.expect(advanceDurableLaunches(&fixture.run, &reactor));
+    try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.count(.launching));
+    var walk = fixture.run.slots.each(.provider);
+    try std.testing.expectEqual(fixture.run.slots.at(0), walk.next().?);
+    try std.testing.expectEqual(parked, walk.next().?);
+    try std.testing.expect(walk.next() == null);
+    try std.testing.expect(!advanceDurableLaunches(&fixture.run, &reactor));
+}
 
 test "pending compound overflow advances round robin while another completion settles" {
     var phase: []const u8 = "stage pending failures";
