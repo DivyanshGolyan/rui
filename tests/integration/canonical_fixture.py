@@ -7,6 +7,7 @@ import socket
 import socketserver
 import subprocess
 import threading
+import types
 
 import host_process
 import model_fixture as fixture
@@ -32,15 +33,11 @@ def announced(result):
 
 
 class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
-    def __init__(self, host, route, rewrite=None, *, before_forward=None, match_record=None):
+    def __init__(self, host, route=None, rewrite=None, *, before_forward=None, match_record=None):
         self.path = pathlib.Path(host.rui_ready_fields["socket"])
         self.backend = self.path.with_name("=" + self.path.name[1:])
-        self.route = route
-        self.rewrite = rewrite
-        self.before_forward = before_forward
-        self.match_record = match_record
-        self.exchanges = []
-        self.mutations = []
+        self.rule_lock = threading.Lock()
+        self.arm(route, rewrite, before_forward=before_forward, match_record=match_record)
         self.lines = set()
         self.lines_lock = threading.Lock()
         staging = self.path.with_name("~" + self.path.name[1:])
@@ -61,6 +58,21 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
             raise
         self.thread = threading.Thread(target=self.serve_forever)
         self.thread.start()
+
+    def arm(self, route, rewrite=None, *, before_forward=None, match_record=None):
+        with self.rule_lock:
+            self.route, self.rewrite = route, rewrite
+            self.before_forward, self.match_record = before_forward, match_record
+            self.exchanges, self.mutations = [], []
+            return types.SimpleNamespace(exchanges=self.exchanges, mutations=self.mutations)
+
+    def disarm(self):
+        self.arm(None)
+
+    def rule(self):
+        with self.rule_lock:
+            return types.SimpleNamespace(route=self.route, rewrite=self.rewrite, before_forward=self.before_forward,
+                match_record=self.match_record, exchanges=self.exchanges, mutations=self.mutations)
 
     def close(self, *, after_restore=None):
         restored = self.path.with_suffix(".canonical-restore")
@@ -122,6 +134,7 @@ class Exchange(socketserver.BaseRequestHandler):
             assert part, "truncated request head"
             data += part
         head, body = data.split(b"\r\n\r\n", 1)
+        rule = self.server.rule()
         fields = dict(line.split(b": ", 1) for line in head.split(b"\r\n")[1:])
         if b"Upgrade" in fields:
             return self.splice(head + b"\r\n\r\n" + body)
@@ -133,9 +146,9 @@ class Exchange(socketserver.BaseRequestHandler):
         route = head.split(b" ")[1].decode()
         record = body[int(fields.get(b"X-Rui-Environment-Bytes", b"0")):]
         if route in ("/v1/message", "/v1/control/permission-decision"):
-            self.server.mutations.append((route, record))
-        if route == self.server.route and self.server.before_forward is not None:
-            if not self.server.before_forward(record):
+            rule.mutations.append((route, record))
+        if route == rule.route and rule.before_forward is not None:
+            if not rule.before_forward(record):
                 return
         with os_semantics.unix_stream() as backend:
             backend.settimeout(15)
@@ -147,15 +160,15 @@ class Exchange(socketserver.BaseRequestHandler):
                 if not part:
                     break
                 response += part
-        selected = route == self.server.route
-        if selected and self.server.match_record is not None:
+        selected = route == rule.route
+        if selected and rule.match_record is not None:
             requested = json.loads(record)
             selected = all(requested.get(field) == value
-                for field, value in self.server.match_record.items())
+                for field, value in rule.match_record.items())
         if selected:
-            self.server.exchanges.append((record, response))
-            if self.server.rewrite is not None:
-                response = self.server.rewrite(response)
+            rule.exchanges.append((record, response))
+            if rule.rewrite is not None:
+                response = rule.rewrite(response)
             else:
                 response = (b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n"
                     b"X-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\nConnection: close\r\nContent-Length: "

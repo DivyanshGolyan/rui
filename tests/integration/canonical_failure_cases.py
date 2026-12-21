@@ -851,6 +851,117 @@ def proxy_swap_cases(state):
         host.server_close()
         path.unlink(missing_ok=True)
     print("reply proxy swap: install and restore always leave a listener at the Host path", flush=True)
+    proxy_disarm_cases(state)
+
+
+def proxy_disarm_cases(state):
+    from types import SimpleNamespace
+    path = state / "proxy-disarm.sock"
+
+    class Backend(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
+        daemon_threads = True
+
+    class Answer(socketserver.BaseRequestHandler):
+        def handle(self):
+            data = b""
+            while b"\r\n\r\n" not in data:
+                part = self.request.recv(4096)
+                if not part:
+                    return
+                data += part
+            head, body = data.split(b"\r\n\r\n", 1)
+            if b"Upgrade:" in head:
+                self.request.sendall(b"HTTP/1.1 101 Switching Protocols\r\n\r\n" + body)
+                while part := self.request.recv(4096):
+                    self.request.sendall(part)
+                return
+            length = int(re.search(rb"Content-Length: (\d+)", head)[1])
+            while len(body) < length:
+                body += self.request.recv(length - len(body))
+            self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+
+    def post(client, route):
+        client.connect(str(path))
+        client.sendall(f"POST {route} HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}".encode())
+
+    def answer(client):
+        client.settimeout(15)
+        reply = b""
+        while part := client.recv(4096):
+            reply += part
+        return reply
+
+    def echo(line, text):
+        line.sendall(text)
+        received = b""
+        while len(received) < len(text):
+            part = line.recv(4096)
+            assert part, ("upgraded line was cut", received)
+            received += part
+        assert received == text, received
+
+    backend = Backend(str(path), Answer)
+    backend_thread = threading.Thread(target=backend.serve_forever)
+    backend_thread.start()
+    host_inode = os.stat(path).st_ino
+    entered, release, accept_waiting, accept_release = (threading.Event() for _ in range(4))
+    gate_calls = []
+
+    def gate(record):
+        gate_calls.append(record)
+        entered.set()
+        return release.wait(15)
+
+    proxy = ReplyProxy(SimpleNamespace(rui_ready_fields={"socket": str(path)}))
+    try:
+        hold_accept = False
+        accept = proxy.get_request
+
+        def held_accept():
+            if hold_accept:
+                accept_waiting.set()
+                assert accept_release.wait(15), "accept was never released"
+            return accept()
+
+        proxy.get_request = held_accept
+        selected = proxy.arm("/v1/held", lambda response: response, before_forward=gate)
+        with os_semantics.unix_stream() as line, os_semantics.unix_stream() as inflight, \
+                os_semantics.unix_stream() as queued:
+            line.settimeout(15)
+            line.connect(str(path))
+            line.sendall(b"GET /v1/events HTTP/1.1\r\nUpgrade: rui\r\nContent-Length: 0\r\n\r\n")
+            status = b""
+            while b"\r\n\r\n" not in status:
+                part = line.recv(4096)
+                assert part, status
+                status += part
+            assert status.startswith(b"HTTP/1.1 101 "), status
+            echo(line, b"first")
+            post(inflight, "/v1/held")
+            assert entered.wait(15), "selected request never reached its gate"
+            hold_accept = True
+            post(queued, "/v1/held")
+            assert accept_waiting.wait(15), "queued request never reached accept"
+            proxy.disarm()
+            release.set()
+            assert answer(inflight).endswith(b"\r\n\r\nok"), "an in-flight request lost the rule it acquired"
+            accept_release.set()
+            assert answer(queued).endswith(b"\r\n\r\nok"), "a request queued across disarm was lost"
+            assert len(gate_calls) == 1 and len(selected.exchanges) == 1, (gate_calls, selected.exchanges)
+            assert proxy.exchanges == [] and proxy.route is None, "disarm left a rule selecting requests"
+            echo(line, b"second")
+    finally:
+        release.set()
+        accept_release.set()
+        proxy.close()
+        restored = os.stat(path).st_ino
+        backend.shutdown()
+        backend.server_close()
+        backend_thread.join(timeout=5)
+        path.unlink(missing_ok=True)
+    assert restored == host_inode and not proxy.backend.exists(), "closing the proxy did not restore the Host socket"
+    assert not proxy.thread.is_alive() and not backend_thread.is_alive(), "a proxy worker did not join"
+    print("reply proxy disarm: a gate ends without cutting a live line or dropping a queued request", flush=True)
 
 
 def main(selected="all"):
