@@ -29,6 +29,10 @@ const testingContentReference = shared_fixtures.testingContentReference;
 const testingHostToolRecords = shared_fixtures.testingHostToolRecords;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 const testingSessionReportWithProfile = shared_fixtures.testingSessionReportWithProfile;
+const transition = @import("../transition.zig");
+const InputCapture = @import("../../InputCapture.zig");
+const content_parts = @import("../domain/content_parts.zig");
+const agents_md_domain = @import("../domain/agents_md.zig");
 
 const expectActionEvidence = store_testing.expectActionEvidence;
 
@@ -223,6 +227,308 @@ test "earlier Action settlement remains authoritative after Session stop" {
                 (try store_testing.observeCommandForTesting(&storage, "settlement-first-later")).kind.message.?.queue.?.state == .queued,
             );
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1 AND outcome_code='cancelled'", .{allocated_session_0.slice()}));
+        }
+    }.run);
+}
+
+const set_bash_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}";
+const set_bash_decoded = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms\":null}";
+const set_part_texts = [_][]const u8{ "Set part one.", "Set part two." };
+const set_agents_md = [_]agents_md_domain.Candidate{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }};
+
+fn admitSetBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, comptime label: []const u8) !action_domain.ActionAttemptBinding {
+    try submitTestMessage(storage, tmp, label ++ "-message", label ++ "-message", session, "run");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleCallsForTesting(storage, tmp, model, label ++ "-metadata", &.{.{
+        .item_id = label ++ "-item",
+        .name = "bash",
+        .encoded_call_id = label ++ "-call",
+        .decoded_call_id = label ++ "-call",
+        .encoded_arguments = set_bash_arguments,
+        .decoded_arguments = set_bash_decoded,
+    }});
+    return (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+}
+
+fn stopSessionForTesting(storage: *Store, key: []const u8, session: []const u8) !void {
+    var stop = try completeSessionStop(key, session);
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+}
+
+fn expectResolution(storage: *Store, action_id: u64, code: []const u8, text: []const u8) !void {
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id " ++
+        "WHERE a.action_id=?1 AND a.resolution_code=?2 AND c.digest=?3", .{ action_id, code, store_testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
+}
+
+fn expectPartRows(storage: *Store, action_id: u64, texts: []const []const u8) !void {
+    try std.testing.expectEqual(@as(u64, texts.len), try store_testing.queryU64(storage, "SELECT count(*) FROM content_part p JOIN action_operation a ON a.resolution_content_id=p.content_id " ++
+        "WHERE a.action_id=?1", .{action_id}));
+    for (texts, 0..) |text, ordinal| {
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM content_part p JOIN action_operation a ON a.resolution_content_id=p.content_id " ++
+            "JOIN content c ON c.content_id=p.part_content_id WHERE a.action_id=?1 AND p.ordinal=?2 AND c.digest=?3", .{
+            action_id,
+            @as(u64, @intCast(ordinal)),
+            store_testing.Blob{ .bytes = &protocol.contentDigest(text) },
+        }));
+    }
+}
+
+fn sessionCaptures(storage: *Store, session: []const u8) !u64 {
+    return store_testing.queryU64(storage, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{session});
+}
+
+fn openCapture(tmp: *std.testing.TmpDir, comptime name: []const u8, used: *std.atomic.Value(u64), capture: *InputCapture) !void {
+    const spool = try tmp.dir.createFile(std.testing.io, name ++ "-spool", .{ .read = true });
+    errdefer spool.close(std.testing.io);
+    const index = try tmp.dir.createFile(std.testing.io, name ++ "-index", .{ .read = true });
+    errdefer index.close(std.testing.io);
+    try tmp.dir.deleteFile(std.testing.io, name ++ "-spool");
+    try tmp.dir.deleteFile(std.testing.io, name ++ "-index");
+    capture.init(std.testing.io, spool, index, .{ .used = used, .limit = 4 * 1024 * 1024 });
+}
+
+fn appendTextParts(capture: *InputCapture, texts: []const []const u8) !void {
+    for (texts) |text| {
+        try capture.begin(.text, text.len);
+        var at: usize = 0;
+        while (at < text.len) {
+            var allowance = text.len - at;
+            at += try capture.append(text[at..], &allowance, false);
+        }
+        try capture.end();
+    }
+}
+
+test "stopped action attempt through transition keeps the caller's saving and stores the stop text" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "stopped-saving-config");
+            const action = try admitSetBash(&storage, &tmp, session.slice(), "stopped-saving");
+            try stopSessionForTesting(&storage, "stopped-saving-stop", session.slice());
+
+            var saving: content_parts.Saving = try .init(.{ .text = .{ .slice = "Caller result." } });
+            const reference = saving.reference;
+            const source = saving.source;
+            var stopped: content_parts.Saving = undefined;
+            var captures: agents_md_domain.Saving = .{ .candidates = &.{} };
+            const settled = try transition.apply(storage.testingLane(), action_domain.SettleAttempt, .{
+                .binding = action,
+                .code = .succeeded,
+                .result = "The tool finished.",
+                .saving = &saving,
+                .stopped = &stopped,
+                .captures = &captures,
+                .io = std.testing.io,
+            }, .{});
+            try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, settled.outcome);
+            try std.testing.expect(!settled.kept);
+            try std.testing.expect(std.meta.eql(reference, saving.reference));
+            try std.testing.expect(std.meta.eql(source, saving.source));
+            try expectResolution(&storage, action.action_id, "cancelled", "Cancelled by Session stop.");
+        }
+    }.run);
+}
+
+test "one-item action settlement set matches the single path" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const single_session = try store_testing.configureTestSession(&storage, "set-one-single-config");
+            const single = try admitSetBash(&storage, &tmp, single_session.slice(), "set-one-single");
+            const batch_session = try store_testing.configureTestSession(&storage, "set-one-batch-config");
+            const batch = try admitSetBash(&storage, &tmp, batch_session.slice(), "set-one-batch");
+
+            const text = "Bash result for one item.";
+            const single_settled = try storage.settleActionAttemptResult(single, .succeeded, .{ .value = .{ .text = text } }, .{});
+            var items = [_]Store.ActionSettleItem{.{ .binding = batch, .code = .succeeded, .result = .{ .value = .{ .text = text } }, .faults = .{} }};
+            var results: [1]anyerror!ActionSettlement = undefined;
+            storage.settleActionAttemptSet(&items, &results);
+            try std.testing.expectEqual(single_settled, try results[0]);
+            try expectResolution(&storage, single.action_id, "succeeded", text);
+            try expectResolution(&storage, batch.action_id, "succeeded", text);
+        }
+    }.run);
+}
+
+test "one-item action settlement set matches the single path for parts and AGENTS.md captures" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const single_session = try store_testing.configureTestSession(&storage, "set-parts-single-config");
+            const single = try admitSetBash(&storage, &tmp, single_session.slice(), "set-parts-single");
+            const batch_session = try store_testing.configureTestSession(&storage, "set-parts-batch-config");
+            const batch = try admitSetBash(&storage, &tmp, batch_session.slice(), "set-parts-batch");
+
+            var used: std.atomic.Value(u64) = .init(0);
+            var single_capture: InputCapture = undefined;
+            try openCapture(&tmp, "set-parts-single", &used, &single_capture);
+            defer single_capture.close();
+            try appendTextParts(&single_capture, &set_part_texts);
+            var batch_capture: InputCapture = undefined;
+            try openCapture(&tmp, "set-parts-batch", &used, &batch_capture);
+            defer batch_capture.close();
+            try appendTextParts(&batch_capture, &set_part_texts);
+
+            const single_settled = try storage.settleActionAttemptResult(single, .succeeded, .{ .value = .{ .parts = try single_capture.seal() }, .agents_md = &set_agents_md }, .{});
+            var items = [_]Store.ActionSettleItem{.{ .binding = batch, .code = .succeeded, .result = .{ .value = .{ .parts = try batch_capture.seal() }, .agents_md = &set_agents_md }, .faults = .{} }};
+            var results: [1]anyerror!ActionSettlement = undefined;
+            storage.settleActionAttemptSet(&items, &results);
+            try std.testing.expectEqual(single_settled, try results[0]);
+            try expectPartRows(&storage, single.action_id, &set_part_texts);
+            try expectPartRows(&storage, batch.action_id, &set_part_texts);
+            try std.testing.expectEqual(@as(u64, 1), try sessionCaptures(&storage, single_session.slice()));
+            try std.testing.expectEqual(@as(u64, 1), try sessionCaptures(&storage, batch_session.slice()));
+        }
+    }.run);
+}
+
+test "action settlement set refuses empty text before entering the attempt" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "set-empty-one-config");
+            const action = try admitSetBash(&storage, &tmp, session.slice(), "set-empty-one");
+
+            var items = [_]Store.ActionSettleItem{.{ .binding = action, .code = .succeeded, .result = .{ .value = .{ .text = "" } }, .faults = .{} }};
+            var results: [1]anyerror!ActionSettlement = undefined;
+            storage.settleActionAttemptSet(&items, &results);
+            try std.testing.expectError(error.InvalidActionResult, results[0]);
+            try std.testing.expectEqual(
+                ActionSettlement.Outcome.effect,
+                (try storage.settleActionAttempt(action, .succeeded, "Still open.", .{})).outcome,
+            );
+            try expectResolution(&storage, action.action_id, "succeeded", "Still open.");
+        }
+    }.run);
+}
+
+test "action settlement set with an empty item commits the other item" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (storage.lanes().len < 2) return;
+            const count: u8 = @intCast(storage.lanes().len);
+            const bad_session = try store_testing.configureTestSessionHomedOn(&storage, 0, count, "set-empty-bad");
+            const good_session = try store_testing.configureTestSessionHomedOn(&storage, 1, count, "set-empty-good");
+            const bad = try admitSetBash(&storage, &tmp, bad_session.slice(), "set-empty-bad");
+            const good = try admitSetBash(&storage, &tmp, good_session.slice(), "set-empty-good");
+
+            var items = [_]Store.ActionSettleItem{
+                .{ .binding = bad, .code = .succeeded, .result = .{ .value = .{ .text = "" } }, .faults = .{} },
+                .{ .binding = good, .code = .succeeded, .result = .{ .value = .{ .text = "Good Bash result." } }, .faults = .{} },
+            };
+            var results: [2]anyerror!ActionSettlement = undefined;
+            storage.settleActionAttemptSet(&items, &results);
+            try std.testing.expectError(error.InvalidActionResult, results[0]);
+            try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
+            try expectResolution(&storage, good.action_id, "succeeded", "Good Bash result.");
+            try std.testing.expectEqual(
+                ActionSettlement.Outcome.effect,
+                (try storage.settleActionAttempt(bad, .succeeded, "Recovered Bash result.", .{})).outcome,
+            );
+        }
+    }.run);
+}
+
+test "stale binding in an action settlement set fails that item and leaves the lane usable" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const stale_session = try store_testing.configureTestSession(&storage, "set-stale-one-config");
+            const stale = try admitSetBash(&storage, &tmp, stale_session.slice(), "set-stale-one");
+            _ = try storage.settleActionAttempt(stale, .succeeded, "First Bash result.", .{});
+
+            var items = [_]Store.ActionSettleItem{.{ .binding = stale, .code = .succeeded, .result = .{ .value = .{ .text = "Late Bash result." } }, .faults = .{} }};
+            var results: [1]anyerror!ActionSettlement = undefined;
+            storage.settleActionAttemptSet(&items, &results);
+            try std.testing.expectError(error.StaleActionAttemptBinding, results[0]);
+            try expectResolution(&storage, stale.action_id, "succeeded", "First Bash result.");
+
+            const following_session = try store_testing.configureTestSession(&storage, "set-stale-one-following-config");
+            const following = try admitSetBash(&storage, &tmp, following_session.slice(), "set-stale-one-following");
+            try std.testing.expectEqual(
+                ActionSettlement.Outcome.effect,
+                (try storage.settleActionAttempt(following, .succeeded, "Following Bash result.", .{})).outcome,
+            );
+            try expectResolution(&storage, following.action_id, "succeeded", "Following Bash result.");
+        }
+    }.run);
+}
+
+test "stale binding among live items in an action settlement set commits the live items" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreLanes(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            if (storage.lanes().len < 2) return;
+            const count: u8 = @intCast(storage.lanes().len);
+            const stale_session = try store_testing.configureTestSessionHomedOn(&storage, 0, count, "set-stale-many-stale");
+            const live_session = try store_testing.configureTestSessionHomedOn(&storage, 1, count, "set-stale-many-live");
+            const stale = try admitSetBash(&storage, &tmp, stale_session.slice(), "set-stale-many-stale");
+            const live = try admitSetBash(&storage, &tmp, live_session.slice(), "set-stale-many-live");
+            _ = try storage.settleActionAttempt(stale, .succeeded, "First Bash result.", .{});
+
+            var items = [_]Store.ActionSettleItem{
+                .{ .binding = stale, .code = .succeeded, .result = .{ .value = .{ .text = "Late Bash result." } }, .faults = .{} },
+                .{ .binding = live, .code = .succeeded, .result = .{ .value = .{ .text = "Live Bash result." } }, .faults = .{} },
+            };
+            var results: [2]anyerror!ActionSettlement = undefined;
+            storage.settleActionAttemptSet(&items, &results);
+            try std.testing.expectError(error.StaleActionAttemptBinding, results[0]);
+            try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
+            try expectResolution(&storage, live.action_id, "succeeded", "Live Bash result.");
+            try expectResolution(&storage, stale.action_id, "succeeded", "First Bash result.");
+        }
+    }.run);
+}
+
+test "stopped action in an action settlement set settles as a session stop with the stop text" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "set-stop-one-config");
+            const action = try admitSetBash(&storage, &tmp, session.slice(), "set-stop-one");
+            try stopSessionForTesting(&storage, "set-stop-one-stop", session.slice());
+
+            var items = [_]Store.ActionSettleItem{.{ .binding = action, .code = .succeeded, .result = .{ .value = .{ .text = "The tool finished." } }, .faults = .{} }};
+            var results: [1]anyerror!ActionSettlement = undefined;
+            storage.settleActionAttemptSet(&items, &results);
+            const settled = try results[0];
+            try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, settled.outcome);
+            try std.testing.expect(!settled.kept);
+            try expectResolution(&storage, action.action_id, "cancelled", "Cancelled by Session stop.");
         }
     }.run);
 }
