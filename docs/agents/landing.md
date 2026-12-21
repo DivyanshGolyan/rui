@@ -14,7 +14,7 @@ Open every PR with `python3 tests/ci/open_pr.py open` (see its `--help`).
 Codex reviews a draft only on request and a ready PR on each push.
 Once Codex is clean on the published head, run `python3 tests/ci/open_pr.py ready`; selected CI then runs once on that head, and the PR merges when it is green.
 Two PRs may open ready with `open_pr.py open --ready`, so CI runs beside review: a fix for a red `main`, and a PR other open PRs are waiting on.
-After a push, a base change or a Codex usage limit, follow [Review evidence](#review-evidence).
+After a push, a base change, a review finding or a Codex usage limit, follow [Review evidence](#review-evidence).
 Performance changes include A/B numbers.
 
 Screens show the PR head only, with no before capture (Divyansh, 2026-12-02). A UI PR names its states on one line, `Screens: state-a, state-b`, chosen from the [feature map](../../.claude/skills/verify-rui/features/README.md); `plan` refuses a UI PR without that line or `No screen change:`.
@@ -41,7 +41,7 @@ A PR that merely trails `main` merges as it is.
 
 A clean review covers a change, not a directory. Changing what runs, what passes or what counts as evidence needs [fresh review](../../CODING_STANDARDS.md#review). A one-line test that accepts a new result changes what passes.
 
-1. Start from the latest completed Codex summary for this PR. A receipt alone cannot clear findings. After a fix, resolve each thread the fix answered.
+1. Start from the latest completed Codex summary for this PR. A receipt alone cannot clear findings. After pushing a fix, run `python3 tests/ci/open_pr.py resolve THREAD_ID…` from its published head for the threads it answered. For a ready PR into `main`, this wakes the merge workflow. Retry the same command after an interruption. If you resolve on GitHub instead, dispatch the workflow on `main` afterward.
 2. Check the full change from the reviewed commit to the candidate with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. The same head qualifies. A later head qualifies only if it descends from the reviewed commit, has the identical Git tree and shares its merge base with `main`. This proves history-only changes. Even a prose edit or an added test needs review while the checker cannot prove equivalence across different trees.
 3. After a retarget or forced base update, post a new `@codex review` comment. The gate needs an unedited maintainer request after that event and before the bot’s answer. A late answer alone still leaves the old base in doubt.
 4. If proof fails, request fresh review. If GitHub is unreadable, restore access and check again. A clean review still needs successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).

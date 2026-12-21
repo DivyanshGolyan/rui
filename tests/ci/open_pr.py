@@ -9,6 +9,7 @@ current-head admission and the evidence in docs/agents/landing.md#review-evidenc
 
   open_pr.py open --title TITLE --body-file FILE [--base main] [--ready] [--separate-red REASON]
   open_pr.py ready
+  open_pr.py resolve THREAD_ID [THREAD_ID ...]
   open_pr.py review [--pr N] --reviewer MODEL (--head SHA [--findings FILE] | --fixed)
 
 `open` refuses a second fix for the same red main while the first fix PR is active: a PR claims
@@ -28,7 +29,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from conflict_alert import gh, github, pages
-from merge_review import interim_evidence
+from merge_review import interim_evidence, pull_context
 from pr_overlap import branch_changes, origin_repo, overlaps, report
 from pr_shape import CLOSING, ready_refusal as shape_ready_refusal, screens_required, visible_lines
 
@@ -106,6 +107,29 @@ def land_clean(repo, pr, run=None, refuse=None):
     if base != "main":
         return f"PR #{number} is ready on {base}; check review coverage when GitHub retargets it to main."
     return f"PR #{number} is ready. The reviewed-merge workflow checks the current head after admission."
+
+
+def resolve(api, repo, pr, head, ids):
+    if not pr or pr["head"]["sha"] != head:
+        raise ValueError("Resolve from the published head of this branch’s open PR.")
+    current = pull_context(pr["number"], repo, api)
+    if current["state"] != "OPEN" or current["headRefOid"] != head:
+        raise ValueError("PR changed before resolving threads.")
+    threads = current["reviewThreads"]
+    known = {t["id"]: t["isResolved"] for t in threads["nodes"]}
+    if len(known) != threads["totalCount"] or not set(ids) <= known.keys():
+        raise ValueError("Could not confirm every thread on this PR.")
+    query = """mutation($id:ID!) {
+      resolveReviewThread(input:{threadId:$id}) { thread { id isResolved } }
+    }"""
+    for thread in dict.fromkeys(ids):
+        if known[thread]:
+            continue
+        result = api("POST", "graphql", [("query", query), ("id", thread)])
+        if result.get("errors") or result["data"]["resolveReviewThread"]["thread"] != {"id": thread, "isResolved": True}:
+            raise ValueError(f"Could not confirm resolution of {thread}.")
+    if not current["isDraft"] and current["baseRefName"] == "main":
+        api("POST", f"repos/{repo}/actions/workflows/arm-reviewed.yml/dispatches", [("ref", "main")])
 
 
 def post_review(api, repo, pr, args, verify=interim_evidence, land=land_clean):
@@ -203,6 +227,8 @@ def main():
     opening.add_argument("--separate-red", metavar="REASON",
                          help="open beside another active red-main fix because this PR fixes a different red")
     commands.add_parser("ready", help="mark this branch's draft ready to run its full selected suite")
+    resolving = commands.add_parser("resolve", help="resolve the named review threads and recheck landing")
+    resolving.add_argument("threads", nargs="+", metavar="THREAD_ID")
     review = commands.add_parser("review", help="post the pr-reviewer agent's verdict on a PR (default: this branch's)")
     review.add_argument("--pr", type=int)
     review.add_argument("--reviewer", required=True, help="the model that ran the review, as the verdict should name it")
@@ -251,6 +277,10 @@ def main():
         else:
             found = github("GET", f"repos/{repo}/pulls?state=open&head={quote(f'{owner}:{branch}', safe=':/')}")
             pr = found[0] if found else None
+        if args.command == "resolve":
+            resolve(github, repo, pr, head, args.threads)
+            print(f"Resolved the named threads on PR #{pr['number']}.")
+            return 0
         if args.command == "review":
             if pr is None:
                 print("This branch has no open PR; pass --pr N.", file=sys.stderr)

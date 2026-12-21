@@ -11,7 +11,7 @@ query($owner:String!, $name:String!) {
   repository(owner:$owner, name:$name) {
     pullRequest(number:NUMBER) {
       state isDraft headRefOid baseRefName baseRefOid
-      reviewThreads(first:100) { totalCount nodes { isResolved } }
+      reviewThreads(first:100) { totalCount nodes { id isResolved } }
       timelineItems(last:1, itemTypes:[BASE_REF_CHANGED_EVENT, BASE_REF_FORCE_PUSHED_EVENT]) {
         nodes { ... on BaseRefChangedEvent { createdAt } ... on BaseRefForcePushedEvent { createdAt } }
       }
@@ -165,6 +165,15 @@ def requested_on_base(comments, changed, answered):
     return False
 
 
+def pull_context(number, repo, api):
+    owner, name = repo.split("/")
+    query = CONTEXT.replace("NUMBER", str(int(number)))
+    result = api("POST", "graphql", [("query", query), ("owner", owner), ("name", name)])
+    if result.get("errors"):
+        raise ValueError("could not verify the current PR and its review threads")
+    return result["data"]["repository"]["pullRequest"]
+
+
 def checked(number, repo, api, expected_head):
     comments, outcomes, ignored = record(number, repo, api)
     if reason := refusal(number, outcomes, ignored):
@@ -180,12 +189,7 @@ def checked(number, repo, api, expected_head):
         if not proof:
             return f"PR #{number} needs a verified Codex usage-limit response and its interim review."
         answered = instant(proof["failed_at"])
-    owner, name = repo.split("/")
-    query = CONTEXT.replace("NUMBER", str(int(number)))
-    result = api("POST", "graphql", [("query", query), ("owner", owner), ("name", name)])
-    if result.get("errors"):
-        raise ValueError("could not verify the current PR and its review threads")
-    pr = result["data"]["repository"]["pullRequest"]
+    pr = pull_context(number, repo, api)
     if pr["state"] != "OPEN" or pr["isDraft"] is not False or pr["baseRefName"] != "main":
         return f"PR #{number} must be open and ready against main."
     head, base = pr["headRefOid"], pr["baseRefOid"]

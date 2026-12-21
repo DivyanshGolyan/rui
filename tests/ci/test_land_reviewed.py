@@ -3,6 +3,7 @@ import subprocess
 import unittest
 
 import land_reviewed
+import open_pr
 from pr_timeline import REPO
 from test_merge_review import summary
 
@@ -28,6 +29,8 @@ class LandReviewedTest(unittest.TestCase):
         self.open = True
         self.comments = [summary(HEAD)]
         self.review_reads = 0
+        self.threads = []
+        self.wakeups = []
 
     def api(self, method, path, fields=()):
         if method == "PUT":
@@ -38,10 +41,19 @@ class LandReviewedTest(unittest.TestCase):
             self.open = False
             return {"merged": True}
         if method == "POST":
+            if path == f"repos/{REPO}/actions/workflows/arm-reviewed.yml/dispatches":
+                self.assertEqual(dict(fields), {"ref": "main"})
+                self.wakeups.append(land_reviewed.attempt(self.api, 7))
+                return None
             self.assertEqual(path, "graphql")
+            if "resolveReviewThread" in dict(fields)["query"]:
+                thread = next(t for t in self.threads if t["id"] == dict(fields)["id"])
+                self.assertIs(thread["isResolved"], False)
+                thread["isResolved"] = True
+                return {"data": {"resolveReviewThread": {"thread": thread}}}
             if "reviewThreads" in dict(fields)["query"]:
                 pr = {"state": "OPEN", "isDraft": False, "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": NEXT,
-                      "reviewThreads": {"totalCount": 0, "nodes": []}, "timelineItems": {"nodes": []}}
+                      "reviewThreads": {"totalCount": len(self.threads), "nodes": self.threads}, "timelineItems": {"nodes": []}}
                 return {"data": {"repository": {"pullRequest": pr}}}
             self.assertIn("disablePullRequestAutoMerge", dict(fields)["query"])
             self.writes.append(dict(fields)["id"])
@@ -76,6 +88,59 @@ class LandReviewedTest(unittest.TestCase):
         self.assertEqual(self.review_reads, 2)
         with self.assertRaises(subprocess.CalledProcessError):
             land_reviewed.attempt(self.api, 7)
+        self.assertEqual(self.writes, [{"sha": HEAD, "merge_method": "squash"}])
+
+    def test_resolving_last_wakes_main_after_the_clean_review_and_admission(self):
+        self.threads = [{"id": "first", "isResolved": False}, {"id": "last", "isResolved": False}]
+        self.assertIn("unresolved", land_reviewed.attempt(self.api, 7))
+        open_pr.resolve(self.api, REPO, self.pr, HEAD, ["first"])
+        self.assertEqual(self.writes, [])
+        open_pr.resolve(self.api, REPO, self.pr, HEAD, ["first", "last"])
+        self.assertIn("merged", self.wakeups[-1])
+        self.assertEqual(self.writes, [{"sha": HEAD, "merge_method": "squash"}])
+
+    def test_resolving_first_still_waits_for_the_final_check_or_review(self):
+        for pending in ("admission", "review"):
+            with self.subTest(pending=pending):
+                self.setUp()
+                self.threads = [{"id": "last", "isResolved": False}]
+                if pending == "admission":
+                    self.run["status"] = "in_progress"
+                else:
+                    self.comments.clear()
+                open_pr.resolve(self.api, REPO, self.pr, HEAD, ["last"])
+                self.assertIn(pending, self.wakeups[-1])
+                self.assertEqual(self.writes, [])
+                self.comments = [summary(HEAD)]
+                self.run["status"] = "completed"
+                self.assertIn("merged", land_reviewed.attempt(self.api, 7))
+
+    def test_resolving_checks_all_ids_and_the_published_head_before_any_writes(self):
+        self.threads = [{"id": "here", "isResolved": False}]
+        for head, ids in ((NEXT, ["here"]), (HEAD, ["here", "elsewhere"])):
+            with self.assertRaises(ValueError):
+                open_pr.resolve(self.api, REPO, self.pr, head, ids)
+        self.assertEqual(self.threads, [{"id": "here", "isResolved": False}])
+        self.assertEqual(self.wakeups, [])
+
+    def test_retry_after_a_partial_resolution_or_dispatch_failure_skips_resolved_threads(self):
+        def interrupted(method, path, fields=()):
+            if path.endswith("/dispatches") or (stop_early and dict(fields).get("id") == "last"):
+                raise subprocess.CalledProcessError(1, ["gh"])
+            return self.api(method, path, fields)
+
+        stop_early = True
+        ids = ["first", "last"]
+        self.threads = [{"id": name, "isResolved": False} for name in ids]
+        with self.assertRaises(subprocess.CalledProcessError):
+            open_pr.resolve(interrupted, REPO, self.pr, HEAD, ids)
+        self.assertEqual([t["isResolved"] for t in self.threads], [True, False])
+        stop_early = False
+        with self.assertRaises(subprocess.CalledProcessError):
+            open_pr.resolve(interrupted, REPO, self.pr, HEAD, ids)
+        self.assertTrue(all(t["isResolved"] for t in self.threads))
+        self.assertEqual(self.writes, [])
+        open_pr.resolve(self.api, REPO, self.pr, HEAD, ids)
         self.assertEqual(self.writes, [{"sha": HEAD, "merge_method": "squash"}])
 
     def test_a_moved_head_never_inherits_the_merge(self):
