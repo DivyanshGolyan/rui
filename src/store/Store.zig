@@ -418,9 +418,7 @@ pub const Store = struct {
         var set: [Queue.set_max]Queue.SetItem = undefined;
         for (runs, set_lanes, inputs, ts, set[0..n]) |*run, lane, *input, *t, *slot| slot.* = run.setItem(lane, t, input, faults);
         self.queue().writeSet(set[0..n], Lane.driveSet);
-        for (runs, set[0..n], answers) |*run, slot, *answer| {
-            answer.* = if (slot.completion.lost()) Queue.lostAnswer(transition.Run(T).Answer, run.answer) else run.answer;
-        }
+        for (runs, set[0..n], answers) |*run, slot, *answer| answer.* = run.setAnswer(slot);
     }
 
     pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator, need: model_catalog.Selection) ![]const model_catalog.Entry {
@@ -2951,8 +2949,62 @@ pub const Store = struct {
             .text => |text| text,
             .parts => &.{},
         };
+        var stopped: content_parts.Saving = undefined;
         var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
-        return transition.apply(lane, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io, .claimant = result.claimant, .evidence = result.evidence }, faults);
+        return transition.apply(lane, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .stopped = &stopped, .captures = &captures, .io = self.io, .claimant = result.claimant, .evidence = result.evidence }, faults);
+    }
+
+    pub const ActionSettleItem = struct {
+        binding: ActionAttemptBinding,
+        code: ActionResolutionCode,
+        result: AttemptResult,
+        faults: Faults,
+    };
+
+    pub fn settleActionAttemptSet(self: *Store, items: []const ActionSettleItem, results: []anyerror!ActionSettlement) void {
+        const Settle = action_domain.SettleAttempt;
+        const Slot = struct {
+            run: transition.Run(Settle),
+            t: Settle,
+            saving: content_parts.Saving,
+            stopped: content_parts.Saving,
+            captures: agents_md_domain.Saving,
+            input: Settle.Input,
+            at: usize,
+        };
+        comptime std.debug.assert(@sizeOf(Slot) <= 32 * 1024);
+        std.debug.assert(items.len >= 1 and items.len <= self.lanes().len and results.len == items.len);
+        var slots: [compiled_lanes]Slot = undefined;
+        var set: [compiled_lanes]Queue.SetItem = undefined;
+        var n: usize = 0;
+        for (items, results, 0..) |item, *result, at| {
+            const slot = &slots[n];
+            item.result.value.save(&slot.saving) catch |err| {
+                result.* = err;
+                continue;
+            };
+            slot.at = at;
+            slot.captures = .{ .candidates = item.result.agents_md };
+            slot.input = .{
+                .binding = item.binding,
+                .code = item.code,
+                .evidence = item.result.evidence,
+                .result = switch (item.result.value) {
+                    .text => |text| text,
+                    .parts => &.{},
+                },
+                .saving = &slot.saving,
+                .stopped = &slot.stopped,
+                .captures = &slot.captures,
+                .io = self.io,
+                .claimant = item.result.claimant,
+            };
+            set[n] = slot.run.setItem(self.bindTo(&item.binding.session), &slot.t, &slot.input, item.faults);
+            n += 1;
+        }
+        if (n == 0) return;
+        self.queue().writeSet(set[0..n], Lane.driveSet);
+        for (slots[0..n], set[0..n]) |*slot, done| results[slot.at] = slot.run.setAnswer(done);
     }
 
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
@@ -3958,10 +4010,7 @@ pub const Store = struct {
         }
         if (n == 0) return;
         self.queue().writeSet(set[0..n], Lane.driveSet);
-        for (slots[0..n], set[0..n]) |*slot, done| {
-            const Answer = transition.Run(Settle).Answer;
-            results[slot.at] = if (done.completion.lost()) Queue.lostAnswer(Answer, slot.run.answer) else slot.run.answer;
-        }
+        for (slots[0..n], set[0..n]) |*slot, done| results[slot.at] = slot.run.setAnswer(done);
     }
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?action_domain.BashReservation) !?ActionAttemptAdmission {
