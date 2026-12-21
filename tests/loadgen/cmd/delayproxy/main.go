@@ -68,9 +68,7 @@ func pipe(dst, src net.Conn, oneway time.Duration) {
 	chunks := make(chan chunk, 4096)
 	go read(src, oneway, chunks)
 	for ch := range chunks {
-		for time.Now().Before(ch.at) {
-			runtime.Gosched()
-		}
+		waitUntil(ch.at)
 		if _, err := dst.Write(ch.data); err != nil {
 			src.Close()
 			dst.Close()
@@ -81,6 +79,22 @@ func pipe(dst, src net.Conn, oneway time.Duration) {
 	}
 	if t, ok := dst.(*net.TCPConn); ok {
 		t.CloseWrite()
+	}
+}
+
+const spinWindow = 200 * time.Microsecond
+
+func waitUntil(t time.Time) {
+	for {
+		remaining := time.Until(t)
+		if remaining <= 0 {
+			return
+		}
+		if remaining > spinWindow {
+			time.Sleep(remaining - spinWindow)
+			continue
+		}
+		runtime.Gosched()
 	}
 }
 

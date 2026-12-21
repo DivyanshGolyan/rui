@@ -17,9 +17,8 @@ def proxied_url(url, proxy_port):
     parts = urlsplit(url)
     if parts.scheme != "mysql" or parts.port is None:
         raise ValueError(f"expected a mysql:// url with a port: {url}")
-    userinfo, at, hostport = parts.netloc.rpartition("@")
-    host = hostport.rpartition(":")[0]
-    return urlunsplit((parts.scheme, f"{userinfo}{at}{host}:{proxy_port}", parts.path, parts.query,
+    userinfo, at, _ = parts.netloc.rpartition("@")
+    return urlunsplit((parts.scheme, f"{userinfo}{at}127.0.0.1:{proxy_port}", parts.path, parts.query,
                        parts.fragment))
 
 

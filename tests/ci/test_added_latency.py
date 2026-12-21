@@ -24,10 +24,12 @@ class ProxyArgvTest(unittest.TestCase):
 class ProxiedUrlTest(unittest.TestCase):
     CA = "/work/mysql-x/mysql-abc/certs/server.crt"
 
-    def test_only_the_port_changes_and_ssl_ca_survives(self):
-        url = f"mysql://root:abc123@127.0.0.1:3307/?ssl-ca={self.CA}"
-        self.assertEqual(f"mysql://root:abc123@127.0.0.1:4000/?ssl-ca={self.CA}",
-                         added_latency.proxied_url(url, 4000))
+    def test_credentials_path_and_ssl_ca_survive_for_local_and_remote_upstreams(self):
+        for upstream in ("127.0.0.1:3307", "db.internal:3306"):
+            with self.subTest(upstream=upstream):
+                url = f"mysql://root:pw@{upstream}/?ssl-ca={self.CA}"
+                self.assertEqual(f"mysql://root:pw@127.0.0.1:4000/?ssl-ca={self.CA}",
+                                 added_latency.proxied_url(url, 4000))
 
     def test_quoted_ca_path_is_kept_verbatim(self):
         url = "mysql://root:abc123@127.0.0.1:3307/?ssl-ca=/work/my%20dir/server.crt"
