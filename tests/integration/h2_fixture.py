@@ -58,6 +58,7 @@ class Endpoint(socketserver.ThreadingTCPServer):
         self.held = threading.Event()
         self.flow_probe = flow_probe
         self.named_answers = named_answers
+        self.script_headers = []
         self.script = script
         self.flow_release = threading.Event()
         self.flow_ping_acked = threading.Event()
@@ -265,7 +266,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         if payload is not None:
                             conn.send_headers(event.stream_id, [
                                 (":status", "200"), ("content-type", "text/event-stream"),
-                                ("content-length", str(len(payload))),
+                                ("content-length", str(len(payload))), *self.server.script_headers,
                             ])
                             outgoing_bodies[event.stream_id] = payload
                         continue
@@ -392,11 +393,11 @@ class StreamHandler(socketserver.BaseRequestHandler):
                 sock.settimeout(0.05)
 
 
-def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, **fields):
+def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, environment=b"", profile=None, **fields):
     if deadline is not None:
         deadline = min(deadline, time.monotonic() + timeout)
     identity = store if isinstance(store, str) else str(store.resolve())
-    payload = json.dumps({"version": host_process.WIRE_VERSION, "kind": kind, "store": identity,
+    payload = environment + json.dumps({"version": host_process.WIRE_VERSION, "kind": kind, "store": identity,
                           **fields}, separators=(",", ":")).encode()
     with os_semantics.unix_stream() as connection:
         def set_timeout():
@@ -410,12 +411,15 @@ def closed_host_request(socket_path, store, kind, *, timeout=15, deadline=None, 
         connection.sendall(
             f"POST /v1/{kind.replace('_', '-')} HTTP/1.1\r\n".encode()
             + b"Content-Type: application/json\r\nX-Rui-Wire-Version: " + host_process.WIRE_VERSION.encode() + b"\r\n"
-            + (b"X-Rui-Environment-Bytes: 0\r\n" if kind == "message" else b"")
+            + (f"X-Rui-Environment-Bytes: {len(environment)}\r\n".encode() if kind == "message" else b"")
+            + (b"X-Rui-Profile: 1\r\nX-Rui-Memory: 1\r\n" if profile is not None else b"")
             + f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
         )
         head, body = control.read_http_response(connection, timeout=timeout, deadline=deadline)
         assert b" 200 " in head, (head, body)
         headers = dict(line.lower().split(b":", 1) for line in head.split(b"\r\n")[1:])
+        if profile is not None:
+            profile.extend(map(int, headers[b"x-rui-memory"].split(b",")))
         assert len(body) == int(headers[b"content-length"]), "truncated Host response"
         expected_type = b"text/plain" if kind == "read_result" else b"application/json"
         assert headers[b"content-type"].strip().startswith(expected_type), head

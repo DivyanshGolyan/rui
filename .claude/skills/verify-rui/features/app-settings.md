@@ -12,7 +12,7 @@ On Overview press End then Enter, or click **Settings** beside a wide chat. From
 
 Run `$V frames FULLSHA --only settings,settings-profiling,settings-field-hover,mouse-settings,settings-key-hides-hover,keys,settings-connections,settings-connections-signed-in,settings-connections-signed-in-open,settings-connections-check,settings-connections-restart`.
 
-The `settings-profiling` frame opens the Off and On choices without changing the recording setting.
+The `settings-profiling` frame opens the Off, Timings and Timings + memory choices without changing the recording setting.
 
 Frame states: `settings`, `settings-profiling`, `settings-field-hover`, `mouse-settings`, `settings-key-hides-hover`, `keys`, `settings-mcp`, `settings-mcp-target`, `settings-mcp-http`, `settings-mcp-stdio`, `settings-connections`, `settings-connections-signed-in`, `settings-connections-signed-in-open`, `settings-connections-check`, `settings-connections-restart`, `settings-connections-anthropic`, `settings-connections-editor`, `settings-connections-editor-choices`, `settings-connections-editor-formats`, `settings-connections-saved`, `settings-connections-edit`, `settings-connections-remove`, `settings-connections-removed`, `settings-connections-reauth`, `settings-connections-sign-out`, `settings-connections-signed-out`, `panels-settings`
 

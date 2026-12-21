@@ -98,7 +98,7 @@ const Ctx = struct {
                     if (!item.takesSelf() or !argsAre(tree, call.ast.params, sig.names[1..])) return null;
                     return .{ .forwarder = .{ .target = target, .fields = try cx.arena.dupe(ItemId, &.{field}) } };
                 }
-                if (Names.resolvePath(cx.items, cx.sources, item.parent orelse return null, item.file, base) == null) return null;
+                if (Names.isValueReceiver(cx.items, cx.sources, item.parent orelse return null, item.file, base)) return null;
                 if (!argsAre(tree, call.ast.params, sig.names)) return null;
                 return .{ .forwarder = .{ .target = target, .fields = &.{} } };
             },

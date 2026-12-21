@@ -3488,7 +3488,7 @@ fn admitNewAttempt(
     const start = if (run.lane_count > 1) null else run.requestStart(preparation) orelse if (!engaged and startedModel(run, lane_zero) != null) openedStart(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..width] };
-    const admitted = run.shared.store.admitModelBatch(kind, faults, start, pending, &batch) catch |err| {
+    const admitted = run.shared.store.admitModelSet(kind, faults, start, pending, &batch) catch |err| {
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
         lanes.settle(run, batch.items(), preparation, .retire);

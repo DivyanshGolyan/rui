@@ -257,3 +257,90 @@ test "a tuple struct's field type is still a use" {
     const thing = loaded.item("src/main.zig", "Thing");
     try testing.expect(hasRef(refs, thing));
 }
+
+const alias_main_source =
+    \\const ns = @import("other.zig");
+    \\pub fn body(thing: ns.Thing, y: u8) void {
+    \\    {STMT}
+    \\}
+    \\
+;
+
+const alias_other_source =
+    \\pub const Thing = struct {
+    \\    pub const Inner = struct {};
+    \\    pub fn method() void {}
+    \\    pub fn count() u8 { return 1; }
+    \\};
+    \\
+;
+
+const AliasRow = struct { stmt: []const u8, item: []const u8, hit: bool };
+
+const alias_rows = [_]AliasRow{
+    .{ .stmt = "const T = ns.Thing; _ = T;", .item = "Thing", .hit = true },
+    .{ .stmt = "const T = ns.Thing; T.method();", .item = "Thing.method", .hit = true },
+    .{ .stmt = "const T = ns.Thing; var v: T.Inner = undefined; _ = &v;", .item = "Thing.Inner", .hit = true },
+    .{ .stmt = "const T = ns.Thing; const U = T; U.method();", .item = "Thing.method", .hit = true },
+    .{ .stmt = "{ const T = ns.Thing; _ = T; } T.method();", .item = "Thing.method", .hit = false },
+    .{ .stmt = "const m = @import(\"other.zig\").Thing; m.method();", .item = "Thing.method", .hit = true },
+    .{ .stmt = "const n = thing.count(); _ = n.method;", .item = "Thing.method", .hit = false },
+    .{ .stmt = "const x: u8 = ns.Thing; _ = x.method;", .item = "Thing.method", .hit = false },
+};
+
+test "a function-local alias refers to what its path names" {
+    for (alias_rows) |row| {
+        errdefer std.debug.print("statement: {s}\n", .{row.stmt});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text = try std.mem.replaceOwned(u8, a, alias_main_source, "{STMT}", row.stmt);
+        const loaded = try Fixture.load(a, &.{
+            .{ .path = "src/main.zig", .text = text },
+            .{ .path = "src/other.zig", .text = alias_other_source },
+        }, "src/main.zig");
+        const refs = try References.collect(a, &loaded.sources, &loaded.items);
+        const item = loaded.item("src/other.zig", row.item);
+        const body = loaded.item("src/main.zig", "body");
+        try testing.expectEqual(row.hit, accessOf(refs, item, body) != null);
+    }
+}
+
+const receiver_source =
+    \\pub const Input = struct { flag: bool };
+    \\pub const Worker = struct {
+    \\    n: u8,
+    \\    pub fn consume(self: Worker, input: Input) void { _ = self; _ = input; }
+    \\    pub fn make(input: Input) Worker { _ = input; return .{ .n = 0 }; }
+    \\    pub fn feed(self: Worker, v: anytype) bool { _ = self; return v.flag; }
+    \\};
+    \\pub const default_worker: Worker = .{ .n = 1 };
+    \\pub fn body(input: Input) void {
+    \\    {STMT}
+    \\}
+    \\
+;
+
+const ReceiverRow = struct { stmt: []const u8, holder: []const u8 };
+
+const receiver_rows = [_]ReceiverRow{
+    .{ .stmt = "const w = default_worker; w.consume(.{ .flag = true });", .holder = "body" },
+    .{ .stmt = "const T = Worker; _ = T.make(.{ .flag = true });", .holder = "body" },
+    .{ .stmt = "default_worker.consume(.{ .flag = true });", .holder = "body" },
+    .{ .stmt = "const w = default_worker; _ = w.feed(input);", .holder = "Worker.feed" },
+};
+
+test "a receiver is passed as self when it is a value, and not when it names a type or a namespace" {
+    for (receiver_rows) |row| {
+        errdefer std.debug.print("statement: {s}\n", .{row.stmt});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text: []const u8 = try std.mem.replaceOwned(u8, a, receiver_source, "{STMT}", row.stmt);
+        const loaded: Fixture.Loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = text }}, "src/main.zig");
+        const refs: []const References.Reference = try References.collect(a, &loaded.sources, &loaded.items);
+        const item: ItemId = loaded.item("src/main.zig", "Input.flag");
+        const holder: ItemId = loaded.item("src/main.zig", row.holder);
+        try testing.expect(accessOf(refs, item, holder) != null);
+    }
+}
