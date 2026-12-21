@@ -30,9 +30,10 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     self.mutex.lockUncancelable(db.io);
     defer self.mutex.unlock(db.io);
     const idle = self.cursor == null and self.held == null;
-    const waiting = self.results_waiting or self.pairs.anyBlocked();
+    const pairs = self.pairs.pending();
+    const waiting = self.results_waiting or pairs.blocked;
     const start = idle and (self.notice_pending.swap(false, .acquire) or (waiting and self.generation != db.commitGeneration()));
-    if (!start and idle and !self.pairs.anyQueued()) return false;
+    if (!start and idle and !pairs.queued) return false;
     errdefer if (start) self.notice_pending.store(true, .release);
     if (db.commitGeneration() != db.settledGeneration()) try db.settle();
     var remaining: usize = ready.credit;

@@ -62,12 +62,10 @@ pub const Ready = struct {
         self.members.deinit(allocator);
     }
 
-    pub fn anyQueued(self: *const Ready) bool {
-        return self.queued != 0;
-    }
+    pub const Pending = struct { queued: bool, blocked: bool };
 
-    pub fn anyBlocked(self: *const Ready) bool {
-        return self.blocked != 0;
+    pub fn pending(self: *const Ready) Pending {
+        return .{ .queued = self.queued != 0, .blocked = self.blocked != 0 };
     }
 
     pub fn notice(self: *Ready, allocator: std.mem.Allocator, key: Key) !void {
@@ -190,32 +188,32 @@ test "Session mail parks a blocked pair, rotates senders and retains notices dur
         const a = keyFor(0);
         const b: Key = .{ .sender = "other0".*, .target = a.target };
         const c = keyFor(1);
-        try std.testing.expect(!ready.anyBlocked());
+        try std.testing.expect(!ready.pending().blocked);
         for ([_]Key{ a, b, c }) |key| try ready.notice(std.testing.allocator, key);
-        try std.testing.expect(ready.anyQueued());
+        try std.testing.expect(ready.pending().queued);
         const first = ready.poll();
         try std.testing.expectEqualSlices(Key, &.{ a, c }, first.by_lane[0].slice());
-        try std.testing.expect(ready.anyQueued());
+        try std.testing.expect(ready.pending().queued);
         ready.finish(c, .empty);
         ready.finish(a, .blocked);
-        try std.testing.expect(ready.anyBlocked());
+        try std.testing.expect(ready.pending().blocked);
         const second = ready.poll();
         try std.testing.expectEqualSlices(Key, &.{b}, second.by_lane[0].slice());
-        try std.testing.expect(!ready.anyQueued());
-        try std.testing.expect(ready.anyBlocked());
+        try std.testing.expect(!ready.pending().queued);
+        try std.testing.expect(ready.pending().blocked);
         try ready.notice(std.testing.allocator, b);
-        try std.testing.expect(!ready.anyQueued());
+        try std.testing.expect(!ready.pending().queued);
         ready.finish(b, stale);
-        try std.testing.expect(ready.anyQueued());
+        try std.testing.expect(ready.pending().queued);
         try std.testing.expectEqual(1, ready.poll().count);
         ready.finish(b, .empty);
         try std.testing.expectEqual(0, ready.poll().count);
-        try std.testing.expect(!ready.anyQueued());
-        try std.testing.expect(ready.anyBlocked());
+        try std.testing.expect(!ready.pending().queued);
+        try std.testing.expect(ready.pending().blocked);
         try ready.notice(std.testing.allocator, a);
-        try std.testing.expect(!ready.anyBlocked());
-        try std.testing.expect(ready.anyQueued());
+        try std.testing.expect(!ready.pending().blocked);
+        try std.testing.expect(ready.pending().queued);
         try std.testing.expectEqual(a, ready.poll().by_lane[0].keys[0]);
-        try std.testing.expect(!ready.anyQueued());
+        try std.testing.expect(!ready.pending().queued);
     }
 }
