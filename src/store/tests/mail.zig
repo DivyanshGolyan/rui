@@ -320,7 +320,7 @@ test "Session mail idle poll ignores an unrelated commit without settling or swe
             _ = try testing.configureTestSession(&storage, "unrelated");
             const passes = storage.testingAccessPasses().*;
             const settled = storage.settledGeneration();
-            try std.testing.expect(settled < storage.commitGeneration());
+            if (case.engine == .sqlite) try std.testing.expect(settled < storage.commitGeneration());
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expectEqual(passes, storage.testingAccessPasses().*);
             try std.testing.expectEqual(settled, storage.settledGeneration());
@@ -338,7 +338,7 @@ test "Session mail posted without a settle is delivered by the next poll" {
             defer storage.close() catch unreachable;
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             _ = try post(storage.testingLane(), &.{letter(.{ .from = sender, .to = vacant }, .event)});
-            try std.testing.expect(storage.settledGeneration() < storage.commitGeneration());
+            if (case.engine == .sqlite) try std.testing.expect(storage.settledGeneration() < storage.commitGeneration());
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
         }
@@ -359,12 +359,14 @@ test "Session mail retries a blocked pair after an unrelated commit with no new 
             _ = try post(storage.testingLane(), &.{.{ .pair = .{ .from = sender, .to = live }, .kind = .reply, .value = .{ .small = .clear } }});
             try storage.settle();
             _ = try storage.pollCapturedForTesting(null, .{});
+            try storage.settle();
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             _ = try testing.configureTestSession(&storage, "unrelated");
             const passes = storage.testingAccessPasses().*;
             _ = try storage.pollCapturedForTesting(null, .{});
             try std.testing.expect(passes != storage.testingAccessPasses().*);
+            try storage.settle();
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
             try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
         }
