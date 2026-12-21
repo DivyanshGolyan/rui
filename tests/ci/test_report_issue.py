@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 import report_issue
+import steps
 
 STAMP = "2026-10-29T13:44:55.1234567Z "
 NOW = datetime(2026, 11, 22, 12, tzinfo=timezone.utc)
@@ -217,6 +218,13 @@ class CauseTest(unittest.TestCase):
             ("an error printed by a step that did not fail to compile", logged(missing, "Build Summary: 3/3 steps succeeded"), []),
             ("a dependency's error is not a repository source",
              logged("zig-pkg/vaxis/src/main.zig:1:1: error: x", "error: 1 compilation errors"), []),
+            ("a cached build file is not a repository source",
+             logged(".zig-cache/o/abc/build.zig:1:1: error: x", "error: 1 compilation errors"), []),
+            ("an absolute path is not a repository source",
+             logged("/opt/zig/lib/std/mem.zig:1:1: error: x", "error: 1 compilation errors"), []),
+            ("a build file outside the top-level folders",
+             compile_step("screen-emulator/build.zig:12:5: error: no module named ghostty"),
+             ["zig compile error: screen-emulator/build.zig: no module named ghostty"]),
         )
         for name, log, expected in rows:
             with self.subTest(name):
@@ -228,9 +236,9 @@ class CauseTest(unittest.TestCase):
     def test_each_failed_step_group_names_its_fixture_raising_line(self):
         script = "tests/integration/previous_release_upgrade.py"
 
-        def group(name, *output, failed=True):
-            return [f"##[group]{name}: python3 -B {script} . .", *output, "##[endgroup]",
-                    *([f"##[error]{name} failed (exit 1)"] if failed else [])]
+        def group(name, *output, failed=True, command=f"python3 -B {script} . ."):
+            return [steps.logged(steps.group_line(name, command)), *output, steps.logged(steps.END_GROUP),
+                    *([steps.logged(steps.failed_line(name, 1))] if failed else [])]
 
         def raised(line, error):
             return ["Traceback (most recent call last):",
@@ -251,12 +259,26 @@ class CauseTest(unittest.TestCase):
         self.assertEqual(causes[1].detail.splitlines()[:2], ["step: plain-start-upgrade", "step: running-upgrade"])
         rows = (
             ("no traceback", logged(*group("current-upgrade", "exit early")), [f"{script}: exit without a parsed traceback"]),
-            ("a step that runs no fixture", logged("##[group]notice: zig build notice", "boom", "##[endgroup]",
-                                                   "##[error]notice failed (exit 1)"), []),
+            ("a step that runs no fixture", logged(*group("notice", "boom", command="zig build notice")), []),
         )
         for name, log, expected in rows:
             with self.subTest(name):
                 self.assertEqual([cause.signature for cause in report_issue.failure_causes(log, self.cases)], expected)
+
+    def test_step_groups_match_what_steps_py_prints(self):
+        script = "tests/integration/previous_release_upgrade.py"
+        failing = (f"printf '%s\\n' 'Traceback (most recent call last):' "
+                   f"'  File \"/w/{script}\", line 9, in main' '    if supported:' "
+                   f"\"UnboundLocalError: cannot access local variable 'supported'\"; exit 3 # {script}")
+        printed = subprocess.run([sys.executable, str(Path(steps.__file__)), "passing=true", f"running-upgrade={failing}"],
+                                 capture_output=True, text=True, env={k: v for k, v in os.environ.items()
+                                                                      if k not in ("RUNNER_TEMP", "GITHUB_STEP_SUMMARY")})
+        self.assertEqual(printed.returncode, 1)
+        log = logged(*(steps.logged(line) for line in printed.stdout.splitlines()))
+        [group] = report_issue.STEP_GROUP.finditer(report_issue.untimed(log))
+        self.assertEqual((group["name"], group["command"]), ("running-upgrade", failing))
+        [cause] = report_issue.failure_causes(log, self.cases)
+        self.assertEqual((cause.signature, cause.steps), (f"{script}: if supported: raised UnboundLocalError", ["running-upgrade"]))
 
     def test_zig_binary_identity_stays_with_each_failed_root(self):
         [h2] = report_issue.failure_causes(ZIG_CRASH, self.cases)
