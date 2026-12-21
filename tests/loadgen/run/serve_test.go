@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"rui/tests/loadgen/clock"
 	"rui/tests/loadgen/codec/responses"
@@ -17,6 +18,7 @@ var errFlush = errors.New("flush failed")
 const cancelled = "stream cancelled by the harness"
 
 type flakyFlusher struct {
+	deadline  time.Time
 	header    http.Header
 	body      bytes.Buffer
 	pending   []byte
@@ -25,6 +27,11 @@ type flakyFlusher struct {
 	failFlush func(pending []byte, flush int) bool
 	cancelOn  []byte
 	cancel    context.CancelFunc
+}
+
+func (w *flakyFlusher) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
 }
 
 func (w *flakyFlusher) Header() http.Header { return w.header }
@@ -89,7 +96,7 @@ func TestStreamFlushError(t *testing.T) {
 			if tc.preCancel {
 				cancel()
 			}
-			d := &driver{stop: make(chan struct{}), events: make(chan any, 3)}
+			d := &driver{plan: &core.Plan{Header: core.Header{TurnTimeoutNs: int64(5 * time.Second)}}, stop: make(chan struct{}), events: make(chan any, 3)}
 			w := &flakyFlusher{header: http.Header{}, failWrite: tc.failWrite, failFlush: tc.failFlush, cancelOn: tc.cancelOn, cancel: cancel}
 			sse := responses.NewStream(responses.Reply{ResponseID: "resp-1", Text: responses.Text("abc ", 200)})
 			var tm timing
@@ -133,6 +140,40 @@ func TestStreamFlushError(t *testing.T) {
 			}
 			if lost.Reason != tc.wantReason {
 				t.Fatalf("Lost reason = %q, want %q", lost.Reason, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestBlockedTrailerKeepsCompletion(t *testing.T) {
+	for _, mode := range []string{"fixed", "timed"} {
+		t.Run(mode, func(t *testing.T) {
+			budget := int64(100 * time.Millisecond)
+			header := core.Header{Mode: mode, TurnTimeoutNs: budget, DrainNs: budget}
+			if mode == "timed" {
+				header.TurnTimeoutNs = int64(time.Minute)
+			}
+			start := clock.Now()
+			d := &driver{plan: &core.Plan{Header: header}, endNs: start, stop: make(chan struct{}), events: make(chan any, 2)}
+			w := &flakyFlusher{}
+			blocked := false
+			w.failFlush = func(p []byte, _ int) bool {
+				if !bytes.Contains(p, []byte("[DONE]")) {
+					return false
+				}
+				if w.deadline.IsZero() || time.Until(w.deadline) > time.Second {
+					t.Fatalf("unbounded deadline %v", w.deadline)
+				}
+				blocked = true
+				<-time.After(time.Until(w.deadline))
+				return true
+			}
+			var tm timing
+			d.stream(context.Background(), w, "r1", responses.NewStream(responses.Reply{ResponseID: "r1", Text: "ok"}), start, core.Step{}, &tm, 0)
+			sent := (<-d.events).(replyDone).ev.(core.Sent)
+			trailer := (<-d.events).(trailerDone)
+			if !blocked || trailer.t.DoneOutcome != "failed" || trailer.t.DoneFlushedNs != 0 || sent.Now != tm.SentNs || sent.Now >= start+budget {
+				t.Fatalf("blocked=%v sent=%+v timing=%+v", blocked, sent, tm)
 			}
 		})
 	}

@@ -133,12 +133,29 @@ func (s *replyWriter) writeReply() core.Event {
 }
 
 func (s *replyWriter) writeDone() {
+	h := s.d.plan.Header
+	deadline := s.recv + h.TurnTimeoutNs
+	if h.Mode == "timed" {
+		deadline = min(deadline, s.d.endNs+h.DrainNs)
+	}
+	if s.t.DoneDueNs >= deadline {
+		return
+	}
 	if s.d.waitUntil(s.ctx, s.timer, s.t.DoneDueNs) != "" {
 		if s.ctx.Err() != nil {
 			s.t.DoneOutcome = "cancelled"
 		}
 		return
 	}
+	remaining := time.Duration(deadline - clock.Now())
+	if remaining <= 0 {
+		return
+	}
+	if err := s.rc.SetWriteDeadline(time.Now().Add(remaining)); err != nil {
+		s.t.DoneOutcome = "failed"
+		return
+	}
+	defer s.rc.SetWriteDeadline(time.Time{})
 	if s.write(s.n-1, s.n) != "" {
 		s.t.DoneOutcome = "failed"
 		return

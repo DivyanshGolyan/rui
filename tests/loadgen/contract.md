@@ -22,10 +22,12 @@ Write `[DONE]` separately at `done_due_ns` (event `E - 1`). Record its
 | Outcome | Meaning |
 | --- | --- |
 | `flushed` | Both write and flush succeeded. Only this outcome has `done_flushed_ns`. |
-| `skipped` | No attempt because the reply was lost or the runner stopped before the trailer. |
+| `skipped` | No attempt because the reply was lost or the runner stopped, or no time remained for the trailer. |
 | `cancelled` | The request context was cancelled before the trailer write. |
 | `failed` | The trailer write or flush returned an error. |
 
+The trailer must fit within the original request timeout and, for a timed
+run, the drain deadline. A blocked trailer flush that times out is `failed`.
 The trailer never moves `sent_ns` or revokes a sent reply. The generator
 waits for trailer outcomes before reporting a successful drain. Client
 completion is a separate observation. A provider flush cannot prove that
