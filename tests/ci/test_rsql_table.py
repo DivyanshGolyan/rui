@@ -1,7 +1,7 @@
 import re
 import unittest
 
-from rsql_table import render, slot, table_error, unsound_keys
+from rsql_table import keys_hold, render, slot, table_error, unsound_keys
 
 
 
@@ -15,6 +15,28 @@ class RsqlTableTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             slot("z1")
         self.assertEqual(slot("x1"), ".{ .exact = 1 }")
+
+    def test_the_tables_keys_hold_only_for_the_builds_checker_and_schema(self):
+        def table(checker="c0de1f", fixture_checker="c0de1f", schema='    pub const key = "5c";\n'):
+            return ('pub const entries = struct {\n'
+                    f'    pub const @"select \\x22": rsql.TableEntry = .{{ .key = .{{ .checker = "{checker}", .tables = &.{{}} }} }};\n'
+                    '};\n\npub const fixtures = struct {\n'
+                    f'    pub const @"fixture": rsql.FixtureEntry = .{{ .key = .{{ .checker = "{fixture_checker}", .tables = &.{{}} }} }};\n'
+                    f'}};\n\npub const schema = struct {{\n{schema}}};\n')
+
+        cases = (
+            ("same keys", table(), True),
+            ("an entry's checker differs", table(checker="beef1f"), False),
+            ("a fixture's checker differs", table(fixture_checker="beef1f"), False),
+            ("checker without a value digest", table(checker="c0de"), False),
+            ("schema differs", table(schema='    pub const key = "6c";\n'), False),
+            ("schema key missing", table(schema=""), False),
+            ("an entry's key missing", table().replace('.key = .{ .checker = "c0de1f", ', "", 1), False),
+            ("no entries", 'pub const schema = struct {\n    pub const key = "5c";\n};\n', False),
+        )
+        for name, text, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(keys_hold(text, "c0de", "5c"), expected)
 
     def test_ci_84_statement_table_comparison(self):
         def table(inputs, statements, fixtures):

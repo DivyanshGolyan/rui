@@ -107,7 +107,7 @@ Four rules govern each Store format step, so a database team applies few stateme
 
 The target after v1 is zero rebuilds.
 
-No PR regenerates the Store statement table (`store/rsql_table.zig`): each entry carries its own key, and `.github/workflows/statement-table.yml` regenerates the table after a merge to main.
+No PR regenerates the Store statement table (`store/rsql_table.zig`): each entry carries its own key, and `.github/workflows/statement-table.yml` regenerates the table after a merge to main that changes its checker or schema key, and daily for the rest.
 A stale entry only makes its statement compile at comptime speed rather than failing, and no release waits on it.
 
 ## Store durability
