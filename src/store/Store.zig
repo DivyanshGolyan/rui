@@ -453,7 +453,7 @@ pub const Store = struct {
     }
 
     pub fn readOpenAiModelIds(self: *Store, allocator: std.mem.Allocator) ![][]const u8 {
-        return self.queue().run(readOpenAiModelIdsHeld, self.bind(), .{allocator});
+        return self.queue().runSettled(readOpenAiModelIdsHeld, self.bind(), .{allocator});
     }
 
     fn readOpenAiModelIdsHeld(lane: *Lane, allocator: std.mem.Allocator) ![][]const u8 {
@@ -1260,8 +1260,9 @@ pub const Store = struct {
 
     pub fn readSkills(self: *Store, allocator: std.mem.Allocator, session: []const u8) !*SkillsState {
         const out = try allocator.create(SkillsState);
+        errdefer allocator.destroy(out);
         out.* = .{ .workspace = .{ .len = 0 } };
-        try self.queue().run(readSkillsHeld, self.bindToRef(session), .{ allocator, session, out });
+        try self.queue().runSettled(readSkillsHeld, self.bindToRef(session), .{ allocator, session, out });
         return out;
     }
 
@@ -1920,7 +1921,7 @@ pub const Store = struct {
 
     pub fn readSessionReportStep(self: *Store, session_ref: []const u8, profile: cli_value.ReportProfile, visitor: anytype, pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
         var watched: session_report_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-        return self.queue().run(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld, self.bindToRef(session_ref), .{ session_ref, profile, &watched, pressure, token });
+        return self.queue().runSettled(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld,self.bindToRef(session_ref), .{ session_ref, profile, &watched, pressure, token });
     }
 
     fn SessionReportHeld(comptime Visitor: type) type {
@@ -1970,7 +1971,7 @@ pub const Store = struct {
     pub fn readSessionList(self: *Store, request: *const session_list.ListSessions, visitor: anytype, pages: *session_list_read.Scratch) !void {
         try request.validate();
         var watched: session_list_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-        try self.queue().run(SessionListHeld(@TypeOf(visitor)).readSessionListHeld, self.bind(), .{ request, pages, &watched });
+        try self.queue().runSettled(SessionListHeld(@TypeOf(visitor)).readSessionListHeld,self.bind(), .{ request, pages, &watched });
     }
 
     fn SessionListHeld(comptime Visitor: type) type {
