@@ -313,6 +313,7 @@ const cores = .{
     .{ "message_observation.zig", @import("message_observation.zig") },
     .{ "message_operands.zig", @import("message_operands.zig") },
     .{ "message_reveal.zig", @import("message_reveal.zig") },
+    .{ "model_binding.zig", @import("model_binding.zig") },
     .{ "model_capability.zig", @import("model_capability.zig") },
     .{ "model_catalog.zig", @import("model_catalog.zig") },
     .{ "model_catalog_snapshot.zig", @import("model_catalog_snapshot.zig") },

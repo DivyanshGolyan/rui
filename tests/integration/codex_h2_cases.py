@@ -726,6 +726,8 @@ def saved_catalog_run():
         for _ in range(2):
             snapshot = ask(mode="snapshot")
             assert snapshot["catalog_status"] == "pending", snapshot
+            selected = ask(mode="resolve", connection=poll["connection"], model=offline)
+            assert selected["catalog_status"] == "pending", selected
             assert ask(**poll)["status"] == expected_status
         stale = ask(**{**poll, "instance": "00" * 16})
         assert stale["status"] == "stale_instance" and stale["connections"] == []
@@ -798,6 +800,14 @@ def saved_catalog_run():
         live_first = expected("live", [unknown_model(other), saved_model, openai_shared, unknown_model(live)],
                               [known_model(other), unknown_model(saved), gateway_shared, unknown_model(live)])
         await_list(live_first, "live lists replace saved membership and retain each provider's facts")
+
+        for name, row, owner in (("openai", known_model(offline), "openai"),
+                                 ("gateway", unknown_model(offline), "another-provider")):
+            exact = ask(mode="resolve", connection=name, model=offline)
+            assert exact["catalog_status"] == "validated", exact
+            assert exact["connections"] == [{"connection": name, "source": "live", "catalog_provider": owner,
+                                             "models": [row]}], exact
+        assert ask(mode="snapshot")["connections"] == live_first, "resolving a hidden selection changed discovery"
 
         cursor = change_catalog(body({live: {}}), '"catalog-v2"')
         for _ in range(8):

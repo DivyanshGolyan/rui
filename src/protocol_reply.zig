@@ -350,8 +350,7 @@ pub fn modelRefresh(gpa: std.mem.Allocator, body: []const u8, expected: ?ModelRe
         if (status == .accepted) return error.InvalidResponse;
     } else if (status != .accepted) return error.InvalidResponse;
     const catalog_status = std.meta.stringToEnum(model_list.CatalogStatus, wire.catalog_status) orelse return error.InvalidResponse;
-    var menu = try model_picker.read(gpa, body[head.len..end]);
-    menu.catalog_status = catalog_status;
+    const menu = try model_picker.read(gpa, catalog_status, body[head.len..end]);
     return .{ .ticket = ticket, .status = status, .cause = cause, .menu = menu };
 }
 
@@ -361,9 +360,7 @@ pub fn modelList(gpa: std.mem.Allocator, body: []const u8) error{ InvalidModelLi
     for (std.enums.values(model_list.CatalogStatus)) |status| {
         const suffix = reply.suffix(status);
         if (!std.mem.endsWith(u8, body[reply.head.len..], suffix)) continue;
-        var menu = try model_picker.read(gpa, body[reply.head.len .. body.len - suffix.len]);
-        menu.catalog_status = status;
-        return menu;
+        return model_picker.read(gpa, status, body[reply.head.len .. body.len - suffix.len]);
     }
     return error.InvalidModelList;
 }

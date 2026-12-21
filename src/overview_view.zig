@@ -849,8 +849,10 @@ const Models = struct {
             .refreshed => |result| {
                 const reply = result.reply;
                 const effect = self.refresh.complete(result.work, result.at_ns, result.host, if (reply) |value| .{ .received = .{ .ticket = value.ticket, .status = value.status, .cause = value.cause } } else .failed);
-                if (reply) |value| if (effect == .install and !result.left) {
-                    installs = value.menu;
+                if (reply) |value| if (!result.left) switch (effect) {
+                    .install => installs = value.menu,
+                    .status_only => self.menu.catalog_refreshing = self.menu.catalog_refreshing or value.menu.catalog_refreshing,
+                    .ignore, .expired => {},
                 };
             },
             .release => {
@@ -1117,6 +1119,53 @@ test "a usable model menu stays ready while a shared catalog refresh is checked"
         try std.testing.expectEqual(status == .pending, state.ask(.snapshot));
         try std.testing.expect(state.ready());
         try std.testing.expect(!state.ask(.snapshot));
+    }
+}
+
+test "an explicit check follows the shared catalog past a successful or failed live reply" {
+    const name = connection.Name.parse("work").?;
+    const ticket: Refresh.Ticket = .{ .instance = @splat(1), .generation = 4 };
+    for ([_]struct { succeeded: bool, catalog_pending: bool }{
+        .{ .succeeded = false, .catalog_pending = true },
+        .{ .succeeded = true, .catalog_pending = true },
+        .{ .succeeded = false, .catalog_pending = false },
+    }) |case| {
+        const succeeded = case.succeeded;
+        var state: Models = .{ .read = .read, .menu = .{ .entries = true } };
+        state.refresh.move(name);
+        const begin = state.refresh.opportunity(0, false).work;
+        state.apply(.{ .refreshed = .{
+            .work = begin,
+            .at_ns = 1,
+            .host = ticket.instance,
+            .left = false,
+            .reply = .{ .ticket = ticket, .status = .accepted, .cause = .none, .menu = .{ .catalog_refreshing = true } },
+        } });
+        try std.testing.expect(state.ready() and state.menu.entries);
+        try std.testing.expectEqual(0, state.revision);
+        const now = state.refresh.waiting.?.due;
+        const observe = state.refresh.opportunity(now, false).work;
+        state.apply(.{ .refreshed = .{
+            .work = observe,
+            .at_ns = now,
+            .host = ticket.instance,
+            .left = false,
+            .reply = .{
+                .ticket = ticket,
+                .status = if (succeeded) .succeeded else .failed,
+                .cause = if (succeeded) .none else .unauthorized,
+                .menu = .{ .entries = succeeded, .catalog_refreshing = case.catalog_pending },
+            },
+        } });
+        const expected: Refresh.Check = if (succeeded) .{ .done = .reachable } else .{ .done = .{ .failed = .unauthorized } };
+        try std.testing.expectEqualDeep(expected, state.refresh.check(name));
+        try std.testing.expectEqual(@intFromBool(succeeded), state.revision);
+        try std.testing.expect(state.ask(.snapshot));
+        try std.testing.expect(state.ready() and state.menu.entries);
+        state.apply(.{ .answered = .{ .read = .{ .menu = .{} }, .left = false } });
+        try std.testing.expect(!state.menu.entries);
+        try std.testing.expect(!state.ask(.snapshot));
+        try std.testing.expectEqualDeep(expected, state.refresh.check(name));
     }
 }
 

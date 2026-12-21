@@ -13,17 +13,20 @@ import (
 )
 
 type timing struct {
-	RequestBytes int    `json:"request_bytes"`
-	ReplyBytes   int    `json:"reply_bytes"`
-	HTTP         string `json:"http"`
-	HeadersNs    int64  `json:"headers_ns"`
-	ReceivedNs   int64  `json:"received_ns"`
-	FirstDueNs   int64  `json:"first_due_ns"`
-	FirstNs      int64  `json:"first_ns"`
-	DueNs        int64  `json:"due_ns"`
-	SentNs       int64  `json:"sent_ns"`
-	SelfLateNs   int64  `json:"self_late_ns"`
-	BlockedNs    int64  `json:"blocked_ns"`
+	RequestBytes  int    `json:"request_bytes"`
+	ReplyBytes    int    `json:"reply_bytes"`
+	HTTP          string `json:"http"`
+	HeadersNs     int64  `json:"headers_ns"`
+	ReceivedNs    int64  `json:"received_ns"`
+	FirstDueNs    int64  `json:"first_due_ns"`
+	FirstNs       int64  `json:"first_ns"`
+	DueNs         int64  `json:"due_ns"`
+	SentNs        int64  `json:"sent_ns,omitempty"`
+	DoneDueNs     int64  `json:"done_due_ns"`
+	DoneOutcome   string `json:"done_outcome"`
+	DoneFlushedNs int64  `json:"done_flushed_ns,omitempty"`
+	SelfLateNs    int64  `json:"self_late_ns"`
+	BlockedNs     int64  `json:"blocked_ns"`
 }
 
 type callRow struct {

@@ -744,6 +744,15 @@ fn firstReady(self: *const Self) bool {
     return draft.ready(if (served) |*names| names else null);
 }
 
+pub fn modelTarget(self: *const Self) ?@import("model_picker.zig").Target {
+    if (self.prospective) |*draft| return draft.target();
+    if (self.panel.statusPage() != null or self.app_info.standaloneOpen()) {
+        if (self.app_info.modelTarget()) |target| return target;
+    }
+    const provider = self.line.connectionName() orelse return null;
+    return .init(provider.*, self.line.route().model);
+}
+
 fn currentModels(self: *const Self) ModelChoice.Snapshot {
     return if (self.lender.models) |read_models| read_models(self.lender.context) else .{};
 }
@@ -752,7 +761,7 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
         const known = self.knownServed();
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels().efforts(draft.route.connection, draft.route.model.slice())) });
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels()) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = self.panel.currentUnknown() });
 }
@@ -851,7 +860,7 @@ pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
         .copied = self.notice.showsPanelCopy(now_ms),
         .draft = if (self.prospective) |*creation| draft: {
             const known = self.knownServed();
-            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels().efforts(creation.route.connection, creation.route.model.slice()));
+            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels());
         } else null,
         .save = self.infoSaveState(),
         .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,

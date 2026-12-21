@@ -730,9 +730,10 @@ def openai_journey():
             assert configured["answer"]["status"] == "accepted", configured
             sessions[provider] = configured["answer"]["session"]
             settings = fixture.command("session", "inspect", "--store", store, "--session", sessions[provider])["session"]
-            expected_trigger = str(compaction_trigger(provider, "gpt-6.1-sol"))
+            owner = "openai" if provider == "codex" else None
+            expected_trigger = str(compaction_trigger(provider, "gpt-6.1-sol", catalog_provider=owner))
             assert settings["compaction_trigger"] == settings["compaction_trigger_override"] == expected_trigger, settings
-            assert settings["reasoning_effort"] == settings["reasoning_effort_override"] == start_effort("gpt-6.1-sol"), settings
+            assert settings["reasoning_effort"] == settings["reasoning_effort_override"] == start_effort("gpt-6.1-sol", catalog_provider=owner), settings
             fixture.message(state, store, f"same-{provider}", sessions[provider], "same turn")
             fixture.wait_for(lambda: fixture.completed_observation(store, f"same-{provider}"), f"{provider} answer")
             assert fixture.read_result(store, f"same-{provider}") == b"same answer"

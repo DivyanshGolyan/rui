@@ -263,7 +263,7 @@ test "explicit compaction thresholds and frozen retry survive reopen" {
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
                 var configure = try completeConfiguration("config", "", workspace, model);
-                const expected: ?u64 = model_capability.contextWindow(model_capability.default_facts, model) * product_defaults.compaction_trigger_percent / 100;
+                const expected: ?u64 = model_capability.limits(model_capability.default_facts, model).context_window * product_defaults.compaction_trigger_percent / 100;
                 var threshold: [20]u8 = undefined;
                 try configure.configuration.compaction_trigger.value.set(try std.fmt.bufPrint(&threshold, "{d}", .{expected.?}));
                 const created_session_0_reply = try storage.configure(&configure, .{});
