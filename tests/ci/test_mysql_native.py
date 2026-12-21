@@ -114,9 +114,9 @@ class ArgvTest(unittest.TestCase):
         self.assertEqual(["--initialize-insecure"], argv[-1:])
         self.assertNotIn("taskset", argv)
 
-    def test_client_argv_carries_defaults_file_not_password(self):
+    def test_client_argv_reads_only_the_private_option_file(self):
         argv = mysql_native.client_argv(self.BASE, Path("/work/client.cnf"))
-        self.assertEqual([f"{self.BASE}/bin/mysql", "--defaults-extra-file=/work/client.cnf", "-N"], argv)
+        self.assertEqual([f"{self.BASE}/bin/mysql", "--defaults-file=/work/client.cnf", "--no-login-paths", "-N"], argv)
         self.assertFalse(any(arg.startswith("-p") or "abc123" in arg for arg in argv))
 
     def test_client_cnf_is_private_and_holds_credentials(self):

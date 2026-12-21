@@ -84,7 +84,7 @@ def mysqld_argv(basedir, datadir, *, sock, port, tmp, log, certs, cpus=None, fla
 
 
 def client_argv(basedir, defaults_file):
-    return [f"{basedir}/bin/mysql", f"--defaults-extra-file={defaults_file}", "-N"]
+    return [f"{basedir}/bin/mysql", f"--defaults-file={defaults_file}", "--no-login-paths", "-N"]
 
 
 def client_cnf(path, sock, password=None):
