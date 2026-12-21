@@ -1720,19 +1720,13 @@ test "Session mail marks delivery only after the receive proof is durable and fi
     try expectDelivered(&storage, 1);
 }
 
-/// What the head of the parked key is when `.deliver` is reached, and what happens before the round resumes.
 const Head = enum {
-    /// The proven head is received once.
     proven,
-    /// The key is empty at select, then a letter is posted while parked.
     empty_then_posted,
-    /// The proven head is received and forgotten by another path, with a newer letter behind it.
     taken_with_successor,
-    /// The proven head is received and forgotten by another path, with nothing behind it.
     taken_alone,
 };
 
-/// Receives and forgets the head of `pair` through the test helpers, as another path would.
 fn takeHead(storage: *Store, pair: protocol.Pair) !void {
     const keys = [_]Key{Key.of(pair)};
     var hook: Hook = .{};
@@ -1786,7 +1780,6 @@ fn provenHeadCase(case: *testing.Case, head: Head) !void {
             try takeHead(&storage, pair);
             try expectPending(&storage);
             try releaseProof(&storage, &stalls[1]);
-            // The round resumes at `.deliver`, finds the head changed, and records a retry without receiving.
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
             try expectReceivedThrough(&storage, sent[0].id);

@@ -84,8 +84,6 @@ pub const Work = struct {
             set: core.TicketSet,
         };
 
-        /// Takes the head proof for a completed read: the heads are read first,
-        /// then the ticket that makes them durable. The only head-proof ticket.
         pub fn prove(self: *const Reads, db: *Store) !Proof {
             return .{ .expected = self.addresses(), .set = try db.durableTicket() };
         }
@@ -188,10 +186,13 @@ fn step(db: *Store, round: *Round, park: bool) !bool {
 }
 
 fn enterStage(db: *Store, round: *Round, next: Stage, prove: bool) !void {
-    if (prove) {
-        round.set = try db.durableTicket();
-        round.proving = true;
-    }
+    if (prove) return parkOn(round, next, try db.durableTicket());
+    round.stage = next;
+}
+
+fn parkOn(round: *Round, next: Stage, set: core.TicketSet) void {
+    round.set = set;
+    round.proving = true;
     round.stage = next;
 }
 
@@ -230,11 +231,7 @@ fn select(db: *Store, round: *Round) !void {
     if (!try readLanes(db, &round.pass, &reads)) return enterStage(db, round, .finish, round.drained);
     const proof = try reads.prove(db);
     round.expected = proof.expected;
-    round.set = proof.set;
-    round.proving = true;
-    round.stage = .deliver;
-    if (db.ticketSetState(&round.set) != .durable) return;
-    round.proving = false;
+    if (db.ticketSetState(&proof.set) != .durable) return parkOn(round, .deliver, proof.set);
     try applyPass(db, round, &reads, &round.expected);
 }
 
