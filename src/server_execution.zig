@@ -7235,9 +7235,10 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     host.lifecycle.awaitDispatchWake(5000);
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     for (0..16) |_| {
-        if (try testing.queryU64(&storage, delivered, .{}) == 1) break;
+        if (storage.mailState().parked == null) break;
         host.lifecycle.resetDispatchWake();
         if (try native.pollMail()) continue;
+        if (storage.mailState().parked == null) break;
         host.lifecycle.awaitDispatchWake(5000);
         try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     }
