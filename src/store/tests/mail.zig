@@ -353,9 +353,9 @@ test "Session mail retries a blocked pair after an unrelated commit with no new 
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            const live = try installed(&storage);
             const deferral = storage.queue().deferOnThisThread();
             defer deferral.end();
-            const live = try installed(&storage);
             _ = try post(storage.testingLane(), &.{.{ .pair = .{ .from = sender, .to = live }, .kind = .reply, .value = .{ .small = .clear } }});
             try storage.settle();
             _ = try storage.pollCapturedForTesting(null, .{});
