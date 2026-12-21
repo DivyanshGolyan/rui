@@ -25,6 +25,13 @@ Revisions add no provider capabilities.
 
 Configuration carries no sender, so any client that reaches the Store may relabel any Session, as it may already reconfigure it.
 
+The CLI, `start_agent` and presets take their effort words from `model_catalog.ReasoningEffort`.
+The agent schema describes syntax across all possible children. A direct `spec.effort` requests that effort or fails creation if unsupported. A null value selects the default, like CLI `--reasoning-effort default`.
+Only an omitted effort consults `spec.preferences.reasoning_effort`. An incompatible preference falls back to the normal creation default.
+
+After merging preset and caller fields and resolving inheritance, the child's selected connection supplies its catalog and available protocols.
+`provider_route.Protocols.creation` selects the creation codec. The codec defines the wire representation and reports what it can encode.
+The Store uses `model_capability.admitsReasoningEffort` to check the selected model and codec. On updates `model_effort.Selection.canChangeTo` also protects session-fixed choices.
 Catalog effort support is source metadata, not account entitlement or live backend qualification.
 The pinned `openai-responses/2` codec cannot encode a return to unspecified effort (D165).
 There is no per-Message effort override, automatic downgrade or model substitution.

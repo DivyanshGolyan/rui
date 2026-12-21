@@ -4289,7 +4289,8 @@
               "medium",
               "high",
               "xhigh",
-              "max"
+              "max",
+              "persistent"
             ]
           },
           "label": {
@@ -4321,7 +4322,8 @@
                   "medium",
                   "high",
                   "xhigh",
-                  "max"
+                  "max",
+                  "persistent"
                 ]
               },
               "permission_mode": {
