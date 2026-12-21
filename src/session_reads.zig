@@ -322,12 +322,8 @@ pub fn reveal(raw: *anyopaque, task: *Task) !void {
     const key = job.request.reveal.?;
     const paths = try requests.resolveActivityRoute(job.env.store, job.env.session, .{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 1 });
     const reads = client.SessionReads.bound(requests, &paths, job.env.session);
-    if (try landAt(job, task, reads, key, .result) != .call) return;
-    _ = try landAt(job, task, reads, (try resultOf(reads, key)) orelse key, .row);
+    try landAt(job, task, reads, key);
 }
-
-const Landing = enum { landed, near, call };
-const CallLands = enum { result, row };
 
 fn exactCursor(previous: *const protocol.ActivityFacts) protocol_reply.ActivityCursor {
     if (previous.count == 0) return .{ .position = 0, .limit = 1 };
@@ -376,36 +372,56 @@ fn stepAt(reads: client.SessionReads, key: Key, exact: *const protocol.ActivityF
     return if (range.count > 1) range else null;
 }
 
-fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key, call: CallLands) !Landing {
+fn landAt(job: *Job, task: *Task, reads: client.SessionReads, key: Key) !void {
     const previous = switch (try reads.activityPage(.{ .position = key.position, .ordinal = key.ordinal, .direction = .backward, .limit = 8 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    const exact = switch (try reads.activityPage(exactCursor(&previous.facts))) {
+    var exact = switch (try reads.activityPage(exactCursor(&previous.facts))) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    if (try isCall(&exact.facts, key) and call == .result) return .call;
-    job.request.members = try stepAt(reads, key, &exact.facts);
-    const start = if (job.request.members != null) beforeItem(key) else pageStart(&previous.facts);
-    const plan: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
+    const call = try isCall(&exact.facts, key);
+    if (call) {
+        if (try resultOf(reads, &exact.facts.items[0].value.call, exact.facts.end)) |result| exact.facts.items[0] = result;
+    }
+    const item = &exact.facts.items[0];
+    const target: Key = .{ .position = item.position, .ordinal = item.ordinal };
+    job.request.members = try stepAt(reads, target, &exact.facts);
+    const start = if (call or job.request.members != null) beforeItem(target) else pageStart(&previous.facts);
+    const plan: FeedPolicy.Page = if (item.value == .call)
+        .{ .direction = .backward, .kinds = .visible, .started_from = key, .from = key }
+    else
+        .{ .direction = .forward, .kinds = .visible, .started_from = start, .from = start };
     job.request.feed_page = plan;
     try scanAt(job, task, reads, plan);
-    job.result.landed = nearest(job.result.shownRows(), key);
-    job.result.near = job.result.landed == null or job.result.landed.?.order(key) != .eq;
-    return if (job.result.near) .near else .landed;
+    job.result.landed = nearest(job.result.shownRows(), target);
+    job.result.near = job.result.landed == null or job.result.landed.?.order(target) != .eq;
 }
 
-fn resultOf(reads: client.SessionReads, call: Key) !?Key {
-    const after = switch (try reads.activityPage(.{ .position = call.position, .ordinal = call.ordinal, .kinds = .initMany(&.{.tool_result}) })) {
+fn resultOf(reads: client.SessionReads, call: *const protocol.ActivityItem.Call, end: u64) !?protocol.ActivityItem {
+    const after = switch (try reads.activityPage(.{ .end = end, .position = call.position, .kinds = .initOne(.tool_result), .limit = 1 })) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    for (after.facts.items[0..after.facts.count]) |item| switch (item.value) {
-        .tool_result => |result| if (result.call == call.position) return .{ .position = item.position, .ordinal = item.ordinal },
-        else => {},
+    if (after.facts.count == 0) return null;
+    const first = &after.facts.items[0];
+    if (first.value.tool_result.call == call.position) return first.*;
+    if (first.value.tool_result.call > call.position or call.call_ordinal == 0) return null;
+    const result = switch (try reads.activityPage(.{
+        .view = .expanded,
+        .kinds = activity_read.conversation,
+        .end = first.position,
+        .position = first.position,
+        .ordinal = call.call_ordinal,
+        .limit = 1,
+    })) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
     };
-    return null;
+    if (result.facts.count == 0) return null;
+    const row = &result.facts.items[0];
+    return if (row.value == .tool_result and row.value.tool_result.call == call.position) row.* else null;
 }
 
 pub fn scan(raw: *anyopaque, task: *Task) !void {
@@ -1528,7 +1544,7 @@ const FakeHost = struct {
 
     const PageFault = enum { cancel, instance, generation, end };
     const ImageStage = enum { list, first, second };
-    const Tail = struct { value: protocol.ActivityItem.Value, excluded_at: ?u64 = null, applied_at: ?u64 = null };
+    const Tail = struct { value: protocol.ActivityItem.Value, batch_size: u64 = 1, excluded_at: ?u64 = null, applied_at: ?u64 = null };
     const text = "please wait\nfor the build";
 
     fn content() content_value.Reference {
@@ -1553,12 +1569,22 @@ const FakeHost = struct {
 
     const Row = struct { position: u64, ordinal: u64 = 0 };
 
-    fn step(row: Row, end: u64, direction: @FieldType(protocol.ActivityFacts, "direction")) ?Row {
-        const following: Row = switch (direction) {
-            .forward => .{ .position = row.position + 1 },
-            .backward => if (row.position <= 1) return null else .{ .position = row.position - 1 },
+    fn edge(self: *const FakeHost, position: u64, direction: @FieldType(protocol.ActivityFacts, "direction")) Row {
+        if (position <= self.history) return .{ .position = position };
+        const tail = self.tail[position - self.history - 1];
+        if (tail.value != .tool_result) return .{ .position = position };
+        return .{ .position = position, .ordinal = if (direction == .forward) 1 else tail.batch_size };
+    }
+
+    fn step(self: *const FakeHost, row: Row, end: u64, direction: @FieldType(protocol.ActivityFacts, "direction")) ?Row {
+        if (row.ordinal != 0) {
+            if (direction == .backward and row.ordinal > 1) return .{ .position = row.position, .ordinal = row.ordinal - 1 };
+            if (direction == .forward and row.ordinal < self.edge(row.position, .backward).ordinal) return .{ .position = row.position, .ordinal = row.ordinal + 1 };
+        }
+        return switch (direction) {
+            .forward => if (row.position < end) self.edge(row.position + 1, direction) else null,
+            .backward => if (row.position > 1) self.edge(row.position - 1, direction) else null,
         };
-        return if (following.position <= end) following else null;
     }
 
     fn item(self: *const FakeHost, row: Row, end: u64) protocol.ActivityItem {
@@ -1583,20 +1609,21 @@ const FakeHost = struct {
             value.admission.state = .applied;
             value.admission.turn = 1;
         };
-        return .{ .position = position, .ordinal = if (value == .tool_result) 1 else row.ordinal, .at = 1, .value = value };
+        if (value == .tool_result and row.ordinal > 1) value.tool_result.call += row.ordinal - 1;
+        return .{ .position = position, .ordinal = if (value == .tool_result) @max(row.ordinal, 1) else row.ordinal, .at = 1, .value = value };
     }
 
     fn page(self: *const FakeHost, end: u64, position: u64, ordinal: ?u64, direction: @FieldType(protocol.ActivityFacts, "direction"), view: protocol.ActivityPage.View, kinds: protocol.ActivityPage.Kinds, limit: u8) protocol.ActivityFacts {
         var facts: protocol.ActivityFacts = .{ .end = end, .direction = direction };
         var next: ?Row = if (ordinal) |at| first: {
             if (position != 0 and position <= end) {
-                const current = self.item(.{ .position = position }, end).ordinal;
-                if (if (direction == .forward) current > at else current < at) break :first .{ .position = position };
+                const current = self.edge(position, direction);
+                if (if (direction == .forward) current.ordinal > at else current.ordinal < at) break :first current;
             }
-            break :first step(.{ .position = position, .ordinal = at }, end, direction);
+            break :first self.step(.{ .position = position, .ordinal = at }, end, direction);
         } else switch (direction) {
-            .forward => step(.{ .position = position }, end, direction),
-            .backward => if (position != 0) step(.{ .position = position }, end, direction) else if (end >= 1) .{ .position = end } else null,
+            .forward => self.step(.{ .position = position }, end, direction),
+            .backward => if (position != 0) self.step(.{ .position = position }, end, direction) else if (end >= 1) self.edge(end, direction) else null,
         };
         while (next) |row| {
             const value = self.item(row, end);
@@ -1604,12 +1631,12 @@ const FakeHost = struct {
                 if (facts.rowCount() == limit) break;
                 if (view == .grouped and activity_facts.FeedRole.of(&value.value) == .step) {
                     var range = feed_window.Steps.one(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
-                    var after = step(row, end, direction);
+                    var after = self.step(row, end, direction);
                     while (after) |other| {
                         const neighbor = self.item(other, end);
                         switch (activity_facts.FeedRole.of(&neighbor.value)) {
                             .hidden => {
-                                after = step(other, end, direction);
+                                after = self.step(other, end, direction);
                                 continue;
                             },
                             .step => {},
@@ -1617,7 +1644,7 @@ const FakeHost = struct {
                         }
                         const one = feed_window.Steps.one(.{ .position = neighbor.position, .ordinal = neighbor.ordinal }, neighbor.at);
                         range = if (direction == .forward) feed_window.Steps.join(range, one) else feed_window.Steps.join(one, range);
-                        after = step(other, end, direction);
+                        after = self.step(other, end, direction);
                     }
                     if (range.count > 1) {
                         facts.groups[facts.rowCount()] = range;
@@ -1628,7 +1655,7 @@ const FakeHost = struct {
                 facts.items[facts.count] = value;
                 facts.count += 1;
             }
-            next = step(row, end, direction);
+            next = self.step(row, end, direction);
         }
         facts.more = next != null;
         const boundary = activity_facts.Aggregates.position(end, direction == .forward, facts.more, if (facts.rowCount() == 0) null else facts.row(facts.rowCount() - 1).boundary(direction).position);
@@ -3252,6 +3279,26 @@ test "Activity reveal of a call lands on the tool row of the result that answers
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
     var action: Action = .{};
     try host.withHost(&action);
+}
+
+test "Activity reveal seeks a result after the first page of a folded tool batch" {
+    const size = 5 * protocol.ActivityPage.items + 1;
+    const line = try protocol.ToolLine.plain("Check step");
+    const tail = try std.testing.allocator.alloc(FakeHost.Tail, size + 1);
+    defer std.testing.allocator.free(tail);
+    for (tail[0..size], 0..) |*entry, ordinal| {
+        entry.* = .{ .value = .{ .call = .{ .position = ordinal + 1, .operation = 1, .turn = 1, .call_ordinal = ordinal, .action = ordinal + 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } } };
+    }
+    tail[size] = .{ .batch_size = size, .value = .{ .tool_result = .{ .content = .{ .value = .{ .text = FakeHost.content() } }, .presentation = .{ .line = line, .code = .succeeded, .sign = .finished, .publication_position = tail.len }, .call = 1, .input = .unavailable } } };
+    for ([_]u64{ 1, 16, 17, 41, size }) |position| {
+        var host: FakeHost = .{ .history = 0, .tail = tail, .end = tail.len };
+        var job: Job = .{ .request = .{ .reveal = .{ .position = position } } };
+        try host.readWith(&job, reveal);
+        try std.testing.expect(!job.result.near);
+        try std.testing.expectEqual(Key{ .position = tail.len, .ordinal = position }, job.result.landed.?);
+        try std.testing.expectEqual(size, job.result.shownRows()[0].steps.member.count);
+        try std.testing.expect(host.pages <= 8);
+    }
 }
 
 test "session_reads row caps never split UTF-8 scalars or presentation controls" {
