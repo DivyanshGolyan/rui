@@ -1484,3 +1484,41 @@ test "mail seat: two threads without an owner each finish 120 creates" {
         }
     }.run);
 }
+
+const seat_rounds = 20_000;
+
+const Bumps = struct {
+    storage: *Store,
+    counter: *std.atomic.Value(u64),
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Bumps) void {
+        for (0..seat_rounds) |_| _ = mail_seat.serve(self.storage, bump, .{self.counter});
+        self.done.store(true, .release);
+    }
+};
+
+fn bump(counter: *std.atomic.Value(u64)) void {
+    _ = counter.fetchAdd(1, .monotonic);
+}
+
+test "mail seat: two threads without an owner hand off trivial requests without stranding one" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var counter = std.atomic.Value(u64).init(0);
+            var left: Bumps = .{ .storage = &storage, .counter = &counter };
+            var right: Bumps = .{ .storage = &storage, .counter = &counter };
+            const left_thread = try std.Thread.spawn(.{}, Bumps.run, .{&left});
+            const right_thread = try std.Thread.spawn(.{}, Bumps.run, .{&right});
+            try awaitDone(null, &.{ &left.done, &right.done });
+            left_thread.join();
+            right_thread.join();
+            try std.testing.expectEqual(@as(u64, 2 * seat_rounds), counter.load(.acquire));
+        }
+    }.run);
+}
