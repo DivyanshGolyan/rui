@@ -3,6 +3,8 @@ const activity_read = @import("activity_read.zig");
 const activity_facts = @import("activity_facts.zig");
 
 const Cursor = activity_facts.Search.Cursor;
+const StepRange = activity_facts.StepRange;
+const Page = activity_facts.Page;
 
 pub const Window = struct {
     end: u64,
@@ -134,4 +136,262 @@ test "an activity page checks assistant entries between its cursor and its last 
         try std.testing.expectEqual(case.at, got.aggregates_at);
         try std.testing.expectEqual(case.at_ordinal, got.aggregates_ordinal);
     }
+}
+
+pub const FeedRole = enum {
+    hidden,
+    watched,
+    row,
+    step,
+
+    pub const setting: @import("session_settings.zig").SessionField = .provider;
+    pub const published_tool: FeedRole = .step;
+
+    pub fn input(source: @import("source_kind.zig").SourceKind, delivered: bool) FeedRole {
+        if (!source.personFacing()) return .hidden;
+        if (delivered) return if (source == .person) .row else .hidden;
+        return switch (source) {
+            .person => .watched,
+            .peer => .step,
+            else => .row,
+        };
+    }
+
+    pub fn ending(finished: bool) FeedRole {
+        return if (finished) .hidden else .row;
+    }
+
+    fn tool(sign: @import("tool_presentation.zig").ToolPresentation.Sign) FeedRole {
+        return switch (sign) {
+            .finished, .sent, .failed, .stopped => published_tool,
+            .needs_you, .active => .row,
+        };
+    }
+
+    pub fn of(value: *const activity_facts.Item.Value) FeedRole {
+        return switch (value.*) {
+            .admission, .received, .user => |*message| input(message.origin.representative(), value.* == .user),
+            .tool_result => |*result| tool(result.presentation.sign),
+            .hosted_call => |*hosted| tool(hosted.presentation.sign),
+            .turn_ended => |*ended| ending(ended.ending.sign() == .finished),
+            .session_changed => |*change| if (change.field == setting) .row else .hidden,
+            .assistant, .stop => .row,
+            inline else => |_, kind| blk: {
+                comptime std.debug.assert(activity_read.roleOf(kind) == .detail);
+                break :blk .hidden;
+            },
+        };
+    }
+};
+
+pub const Row = union(enum) {
+    item: *const activity_facts.Item,
+    steps: StepRange,
+
+    pub fn boundary(self: Row, direction: Window.Direction) Cursor {
+        return switch (self) {
+            .item => |item| .{ .position = item.position, .ordinal = item.ordinal },
+            .steps => |range| if (direction == .forward) range.last else range.first,
+        };
+    }
+
+    pub fn count(page: *const Page) usize {
+        var n = page.count;
+        for (page.groups) |range| n += @intFromBool(range != null);
+        return n;
+    }
+
+    pub fn at(page: *const Page, index: usize) Row {
+        if (page.groups[index]) |range| return .{ .steps = range };
+        var slot = index;
+        for (page.groups[0..index]) |range| slot -= @intFromBool(range != null);
+        return .{ .item = &page.items[slot] };
+    }
+};
+
+pub const Publication = struct {
+    position: u64,
+    ordinal: u64,
+    steps: u64,
+    at: ?u64,
+
+    fn clip(self: Publication, window: Window) ?Publication {
+        if (self.position != window.start.position) return self;
+        const cursor = window.start.ordinal;
+        const last = self.ordinal + (self.steps -| 1);
+        var result = self;
+        switch (window.direction) {
+            .forward => {
+                if (cursor >= last) return null;
+                if (cursor >= self.ordinal) {
+                    result.ordinal = cursor + 1;
+                    result.steps = last - cursor;
+                }
+            },
+            .backward => {
+                if (cursor <= self.ordinal) return null;
+                if (cursor <= last) result.steps = cursor - self.ordinal;
+            },
+        }
+        return result;
+    }
+};
+
+pub const Projection = struct {
+    const Request = activity_read.ActivityPage;
+    const initial_width = 128;
+    pub const max_width = 4096;
+
+    page: *Page,
+    window: Window,
+    request: *const Request,
+    band: Window.Range,
+    width: u64 = initial_width,
+    pending: ?StepRange = null,
+    ordinary: [Request.items]Address = undefined,
+    last: ?Cursor = null,
+
+    const Address = struct { key: Cursor, publication_at: ?u64 };
+    const Selection = struct { items: []const Address, continuation: ?Cursor };
+
+    pub fn selection(self: *const Projection) Selection {
+        return .{ .items = self.ordinary[0..self.page.count], .continuation = if (self.page.more) self.last.? else null };
+    }
+
+    pub fn start(window: Window, request: *const Request, page: *Page) Projection {
+        return .{ .window = window, .request = request, .page = page, .band = switch (window.direction) {
+            .forward => .{ .lower = window.start.position, .upper = @min(window.end, window.start.position + initial_width - 1) },
+            .backward => .{ .lower = window.start.position -| (initial_width - 1), .upper = window.start.position },
+        } };
+    }
+
+    pub fn visit(self: *Projection, publication: Publication) error{CorruptStore}!bool {
+        const fact = publication.clip(self.window) orelse return true;
+        const page = self.page;
+        if (fact.steps == 0 or self.request.view == .expanded) {
+            self.flush();
+            const count = @max(fact.steps, 1);
+            for (0..count) |offset| {
+                if (Row.count(page) == self.request.limit) return self.more();
+                const ordinal = fact.ordinal + if (self.window.direction == .forward) offset else count - 1 - offset;
+                self.item(.{ .position = fact.position, .ordinal = ordinal }, fact.at);
+            }
+            self.width = initial_width;
+            return true;
+        }
+        if (self.pending == null and Row.count(page) == self.request.limit) return self.more();
+        const at = fact.at orelse return error.CorruptStore;
+        const range: StepRange = .{
+            .first = .{ .position = fact.position, .ordinal = fact.ordinal },
+            .last = .{ .position = fact.position, .ordinal = fact.ordinal + fact.steps - 1 },
+            .first_at = at,
+            .last_at = at,
+            .count = fact.steps,
+        };
+        if (self.pending) |*group| {
+            const first, const last = if (self.window.direction == .forward) .{ group.*, range } else .{ range, group.* };
+            group.* = .{ .first = first.first, .first_at = first.first_at, .last = last.last, .last_at = last.last_at, .count = first.count + last.count };
+        } else self.pending = range;
+        return true;
+    }
+
+    pub fn advance(self: *Projection) bool {
+        if (self.page.more) return false;
+        self.width = @min(self.width * 4, max_width);
+        switch (self.window.direction) {
+            .forward => if (self.band.upper < self.window.end) {
+                self.band.lower = self.band.upper + 1;
+                self.band.upper = @min(self.window.end, self.band.upper + self.width);
+                return true;
+            },
+            .backward => if (self.band.lower > 1) {
+                self.band.upper = self.band.lower - 1;
+                self.band.lower -|= self.width;
+                return true;
+            },
+        }
+        self.flush();
+        return false;
+    }
+
+    fn more(self: *Projection) bool {
+        self.page.more = true;
+        return false;
+    }
+
+    fn item(self: *Projection, address: Cursor, at: ?u64) void {
+        const page = self.page;
+        self.ordinary[page.count] = .{ .key = address, .publication_at = if (address.ordinal == 0) null else at };
+        page.count += 1;
+        self.last = address;
+    }
+
+    fn flush(self: *Projection) void {
+        const page = self.page;
+        const range = self.pending orelse return;
+        self.pending = null;
+        if (range.count == 1) return self.item(range.first, range.first_at);
+        page.groups[Row.count(page)] = range;
+        self.last = (Row{ .steps = range }).boundary(page.direction);
+    }
+};
+
+test "grouped Activity keeps one range across read boundaries and excludes the cursor inside a batch" {
+    const Request = activity_read.ActivityPage;
+    const page = try std.testing.allocator.create(Page);
+    defer std.testing.allocator.destroy(page);
+    const last = 5 * Projection.initial_width + 1;
+    for ([_]Window.Direction{ .forward, .backward }) |direction| {
+        const request: Request = .{ .direction = direction, .limit = 1, .view = .grouped, .position = if (direction == .forward) 1 else last, .ordinal = 2 };
+        const window = try Window.of(&request, last + 1);
+        var view = Projection.start(window, &request, page);
+        page.* = .{ .end = last, .direction = direction };
+        const facts = [_]Publication{
+            .{ .position = 1, .ordinal = 1, .steps = 3, .at = 300 },
+            .{ .position = last, .ordinal = 1, .steps = 3, .at = 200 },
+        };
+        const index: usize = @intFromBool(direction == .backward);
+        try std.testing.expect(try view.visit(facts[index]));
+        try std.testing.expect(view.advance());
+        try std.testing.expect(view.advance());
+        try std.testing.expect(try view.visit(facts[1 - index]));
+        try std.testing.expect(!view.advance());
+        try std.testing.expectEqual(1, Row.count(page));
+        try std.testing.expectEqual(0, page.count);
+        try std.testing.expectEqualDeep(StepRange{
+            .first = .{ .position = 1, .ordinal = if (direction == .forward) 3 else 1 },
+            .last = .{ .position = last, .ordinal = if (direction == .forward) 3 else 1 },
+            .first_at = 300,
+            .last_at = 200,
+            .count = 4,
+        }, Row.at(page, 0).steps);
+        try std.testing.expect(!page.more);
+    }
+}
+
+test "grouped Activity loads only singletons and continues beyond the whole final range" {
+    const page = try std.testing.allocator.create(Page);
+    defer std.testing.allocator.destroy(page);
+    const request: activity_read.ActivityPage = .{ .view = .grouped, .limit = 3 };
+    const window = try Window.of(&request, 7);
+    page.* = .{ .end = window.end };
+    var projection = Projection.start(window, &request, page);
+    try std.testing.expect(try projection.visit(.{ .position = 1, .ordinal = 1, .steps = 1, .at = 10 }));
+    try std.testing.expect(try projection.visit(.{ .position = 2, .ordinal = 0, .steps = 0, .at = null }));
+    try std.testing.expect(try projection.visit(.{ .position = 3, .ordinal = 0, .steps = 1, .at = 20 }));
+    try std.testing.expect(try projection.visit(.{ .position = 5, .ordinal = 1, .steps = 10000, .at = 30 }));
+    try std.testing.expect(!try projection.visit(.{ .position = 6, .ordinal = 0, .steps = 0, .at = null }));
+    try std.testing.expect(!projection.advance());
+    const selection = projection.selection();
+    try std.testing.expectEqual(2, selection.items.len);
+    try std.testing.expectEqual(Cursor{ .position = 1, .ordinal = 1 }, selection.items[0].key);
+    try std.testing.expectEqual(10, selection.items[0].publication_at.?);
+    try std.testing.expectEqual(Cursor{ .position = 2, .ordinal = 0 }, selection.items[1].key);
+    try std.testing.expectEqual(null, selection.items[1].publication_at);
+    try std.testing.expectEqual(Cursor{ .position = 5, .ordinal = 10000 }, selection.continuation.?);
+    try std.testing.expectEqual(10001, Row.at(page, 2).steps.count);
+
+    page.* = .{ .end = window.end };
+    projection = Projection.start(window, &request, page);
+    try std.testing.expectError(error.CorruptStore, projection.visit(.{ .position = 3, .ordinal = 1, .steps = 2, .at = null }));
 }

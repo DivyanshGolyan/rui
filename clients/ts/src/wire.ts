@@ -591,7 +591,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** The models each served connection offers. */
+        /** List discovered models or resolve a single connection and model without discovery. */
         post: operations["modelList"];
         delete?: never;
         options?: never;
@@ -1031,7 +1031,7 @@ export interface components {
             end: components["schemas"]["Decimal"];
             /** @enum {string} */
             direction: "forward" | "backward";
-            items: components["schemas"]["ActivityItem"][];
+            items: components["schemas"]["ActivityRow"][];
             more: boolean;
             aggregates: components["schemas"]["Aggregates"] | null;
             work: components["schemas"]["PageWork"];
@@ -1060,7 +1060,22 @@ export interface components {
             /** @description Each at most once, in the order the enum lists them. */
             kinds: ("admission" | "user" | "assistant" | "call" | "tool_result" | "hosted_call" | "turn_ended" | "stop" | "received" | "approval_requested" | "session_changed" | "compacted" | "model_call" | "instruction" | "skill" | "agents_md" | "reasoning")[];
             limit: components["schemas"]["Decimal"];
+            /** @enum {string} */
+            view?: "raw" | "grouped" | "expanded";
             since?: string | null;
+        };
+        ActivityRow: components["schemas"]["ActivityItem"] | {
+            position: components["schemas"]["Decimal"];
+            ordinal: components["schemas"]["Decimal"];
+            at: components["schemas"]["Decimal"];
+            value: {
+                steps: {
+                    last_position: components["schemas"]["Decimal"];
+                    last_ordinal: components["schemas"]["Decimal"];
+                    last_at: components["schemas"]["Decimal"];
+                    count: components["schemas"]["Decimal"];
+                };
+            };
         };
         ActivitySearchFactsCursor: {
             position: components["schemas"]["Decimal"];
@@ -1111,13 +1126,13 @@ export interface components {
             compactAt?: number | null;
             outputReservation?: number | null;
             /** @enum {string|null} */
-            effort?: null | "none" | "low" | "medium" | "high" | "xhigh" | "max";
+            effort?: null | "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
             label?: string | null;
             compactionInstructions?: string | null;
             metadata?: Record<string, never> | null;
             preferences?: {
                 /** @enum {string} */
-                reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max";
+                reasoning_effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
                 /** @enum {string} */
                 permission_mode?: "ask" | "bypass";
             };
@@ -2488,6 +2503,8 @@ export interface components {
             /** @constant */
             type: "model_list";
             connections: components["schemas"]["ModelListEntry"][];
+            /** @enum {string} */
+            catalog_status: "idle" | "pending" | "validated" | "failed";
         } | {
             version: components["schemas"]["WireVersion"];
             /** @constant */
@@ -2499,12 +2516,21 @@ export interface components {
             status: "accepted" | "pending" | "succeeded" | "unlisted" | "failed" | "superseded" | "unknown" | "stale_instance";
             /** @enum {string} */
             cause: "none" | "no_answer" | "unauthorized" | "not_found" | "refused" | "unreadable";
+            /** @enum {string} */
+            catalog_status: "idle" | "pending" | "validated" | "failed";
         };
         ModelListRequest: {
             version: components["schemas"]["WireVersion"];
             /** @constant */
             kind: "model_list";
             store: string;
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "model_list";
+            store: string;
+            /** @constant */
+            mode: "snapshot";
         } | {
             version: components["schemas"]["WireVersion"];
             /** @constant */
@@ -2523,6 +2549,15 @@ export interface components {
             connection: string;
             instance: string;
             generation: components["schemas"]["Decimal"];
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "model_list";
+            store: string;
+            /** @constant */
+            mode: "resolve";
+            connection: string;
+            model: string;
         };
         NamedPeer: {
             session: string;

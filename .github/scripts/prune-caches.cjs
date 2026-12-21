@@ -70,7 +70,7 @@ module.exports = async function pruneCaches({github, context, core}) {
   }
 };
 
-const BASELINES = ['build/Linux-X64/baseline', 'build/macOS-ARM64/baseline'];
+const BASELINES = ['build/Linux-X64/baseline', 'build/macOS-ARM64/baseline', 'compiler/Linux-ARM64'];
 
 function toolIdentity(key) {
   const match = /^rui-(?:build-v[2345]|runner-v[234])-(?:Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-([a-f0-9]{64})-/.exec(key);
@@ -96,7 +96,7 @@ function mainGroup(key) {
   if (reordered) return `build/${reordered[1]}/${reordered[2]}`;
   const runner = /^rui-runner-v[234]-(Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-[a-f0-9]{64}-([a-f0-9]{16})-[a-f0-9]{64}$/.exec(key);
   if (runner) return `runner/${runner[1]}/${runner[2]}`;
-  const compiler = /^rui-compiler-(Linux-X64|macOS-ARM64)-0\.17\.[0-9]+$/.exec(key);
+  const compiler = /^rui-compiler-(Linux-X64|Linux-ARM64|macOS-ARM64)-0\.17\.[0-9]+$/.exec(key);
   if (compiler) return `compiler/${compiler[1]}`;
   if (/^rui-packages-v1-[a-f0-9]{64}$/.test(key)) return 'packages';
   return null;

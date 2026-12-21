@@ -1640,6 +1640,8 @@ class SelectionTest(unittest.TestCase):
             self.assertTrue(covers("settings-integration", targets), (path, targets))
         for target in ("settings-integration", "check", "check-full"):
             self.assertTrue(setup_requirements([target])["node"], target)
+            self.assertTrue(setup_requirements([target])["mcp_sdk"], target)
+            self.assertFalse(setup_requirements([target], compile_only=True)["mcp_sdk"], target)
 
     def test_creation_parity_helper_selects_both_engine_fixtures_and_screen(self):
         for fixture in ("empty-creation.ts", "preferences-bridge.ts"):
@@ -1649,9 +1651,9 @@ class SelectionTest(unittest.TestCase):
             self.assertTrue(setup_requirements(targets)["node"], fixture)
 
     def test_setup_installs_fixture_packages_for_any_target(self):
-        self.assertEqual(setup_requirements([]), {"node": False, "python": False, "screen": False, "tmux": False})
-        self.assertEqual(setup_requirements(["test-logic"]), {"node": False, "python": True, "screen": False, "tmux": False})
-        self.assertEqual(setup_requirements(["ts-client"]), {"node": True, "python": True, "screen": False, "tmux": False})
+        self.assertEqual(setup_requirements([]), {"mcp_sdk": False, "node": False, "python": False, "screen": False, "tmux": False})
+        self.assertEqual(setup_requirements(["test-logic"]), {"mcp_sdk": False, "node": False, "python": True, "screen": False, "tmux": False})
+        self.assertEqual(setup_requirements(["ts-client"]), {"mcp_sdk": False, "node": True, "python": True, "screen": False, "tmux": False})
         imported = set()
         for fixture in (Path(__file__).parents[1] / "integration").glob("*.py"):
             imported |= set(re.findall(r"(?m)^\s*(?:import|from) (h2)\b", fixture.read_text()))
@@ -1672,7 +1674,7 @@ class SelectionTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     expected = str(part not in ("compiled", "compiled-unit")).lower()
                     self.assertEqual(dict(line.split("=") for line in output.read_text().splitlines()),
-                                     {"node": expected, "python": expected, "screen": "true", "tmux": expected})
+                                     {"mcp_sdk": expected, "node": expected, "python": expected, "screen": "true", "tmux": expected})
 
     def test_screen_package_is_fetched_only_for_steps_that_run_the_observer(self):
         for targets in ([], ["test-logic"], ["installer-integration"], ["ts-client"]):
@@ -1919,7 +1921,9 @@ fi
                     stock = re.search(r'(?ms)^  stock_maker_arm:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     self.assertEqual(stock.count("publish-caches: 'false'"), 1)
                     self.assertIn("publish-maker: 'true'", stock)
-                    self.assertNotIn("save-only:", stock)
+                    self.assertIn("github.ref == 'refs/heads/main'", stock)
+                    self.assertEqual(stock.count("publish-compiler: 'true'"), 1)
+                    self.assertEqual(stock.count("save-only: 'true'"), 1)
                     workflow = workflow.replace(stock, stock.replace("publish-caches: 'false'", ''), 1)
                 self.assertNotIn('publish-caches', workflow, f'{path.name} native checks must keep publishing')
         self.assertNotIn('actions/cache', Path('.github/actions/setup/action.yml').read_text())

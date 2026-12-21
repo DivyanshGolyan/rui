@@ -40,9 +40,11 @@ pub const ActivityPage = struct {
     position: u64 = 0,
     ordinal: ?u64 = null,
     direction: enum { forward, backward } = .forward,
+    view: View = .raw,
     kinds: Kinds = .full,
     limit: u8 = items,
 
+    pub const View = enum { raw, grouped, expanded };
     pub const Kinds = std.enums.EnumSet(Kind);
     pub const items = 16;
 
@@ -50,6 +52,7 @@ pub const ActivityPage = struct {
         if (self.position > std.math.maxInt(i64) or (self.ordinal != null and
             (self.position == 0 or self.ordinal.? > std.math.maxInt(i64)))) return error.InvalidCursor;
         if (self.end) |end| if (end > std.math.maxInt(i64) or self.position > end) return error.InvalidCursor;
+        if (self.view != .raw and !self.kinds.eql(.full) and !self.kinds.eql(conversation)) return error.InvalidCursor;
         if (self.kinds.count() == 0 or self.limit == 0 or self.limit > items) return error.InvalidCursor;
     }
 };

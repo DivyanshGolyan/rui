@@ -328,6 +328,9 @@ class Mysql:
             "SELECT IFNULL(SUM(SUM_TIMER_WAIT),0) FROM performance_schema.events_statements_summary_by_digest "
             f"WHERE SCHEMA_NAME='{self.database}' AND DIGEST_TEXT='COMMIT';")) / 1e9
 
+    def commit_seq(self) -> int:
+        return int(self.sql(f"SELECT IFNULL(SUM(commit_seq),0) FROM {self.database}.store_lane;"))
+
     def top(self, count=15):
         rows = self.sql(
             "SELECT COUNT_STAR, ROUND(SUM_CPU_TIME/1e9,1), LEFT(DIGEST_TEXT,160) "
@@ -577,6 +580,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
                     raise ValueError("Host CPU affinity does not match requested allocation")
                 base["stages"] = mysql_cost.snapshot(mysql)
                 base["commit_ms"] = mysql.commit_ms()
+            base["commit_seq"] = mysql.commit_seq() if mysql else None
             base["threads"] = thread_cpu_s(host.pid)
             base["server"] = mysql.totals() if mysql else None
             base["digests"] = mysql.digests() if mysql else None
@@ -653,7 +657,8 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             if timed:
                 run['workload_digests'] = sorted(workload, key=lambda d: -d['elapsed_ms'])[:30]
             run["off_list"] = off_list(workload)
-            run["commits"] = commits(workload)
+            run["commits"] = mysql.commit_seq() - before["commit_seq"]
+            run["commit_digests"] = commits(workload)
             run["plumbing"] = plumbing(workload)
             if mysql_metrics_dir is not None:
                 cost = mysql_cost.wire_delta(before["wire"], wire_after, run["calls"], run["commits"])

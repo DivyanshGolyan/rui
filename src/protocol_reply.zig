@@ -2,6 +2,7 @@ const std = @import("std");
 const hex_value = @import("hex_value.zig");
 const first_line = @import("first_line.zig");
 const activity_facts = @import("activity_facts.zig");
+const ActivityRow = @import("activity_window.zig").Row;
 const model_catalog = @import("model_catalog.zig");
 const protocol = @import("protocol.zig");
 const retry_policy = @import("retry_policy.zig");
@@ -36,10 +37,11 @@ pub const ActivityCursor = struct {
     position: u64 = 0,
     ordinal: ?u64 = null,
     direction: @FieldType(protocol.ActivityPage, "direction") = .forward,
+    view: protocol.ActivityPage.View = .raw,
     kinds: protocol.ActivityPage.Kinds = .full,
     limit: u8 = protocol.ActivityPage.items,
     pub fn validate(self: ActivityCursor) !void {
-        try (protocol.ActivityPage{ .end = self.end, .position = self.position, .ordinal = self.ordinal, .direction = self.direction, .kinds = self.kinds, .limit = self.limit }).validate();
+        try (protocol.ActivityPage{ .end = self.end, .position = self.position, .ordinal = self.ordinal, .direction = self.direction, .view = self.view, .kinds = self.kinds, .limit = self.limit }).validate();
     }
 };
 pub const ActivityPageReply = union(enum) { page: ActivityPage, failure: ReadFailure };
@@ -47,14 +49,15 @@ pub const ActivityPrefixReply = union(enum) { line: []const u8, failure: ReadFai
 
 pub const ActivityPage = struct {
     facts: protocol.ActivityFacts,
+    view: protocol.ActivityPage.View = .raw,
     kinds: protocol.ActivityPage.Kinds = .full,
     limit: u8 = protocol.ActivityPage.items,
 
     pub fn continuation(self: *const ActivityPage) ?ActivityCursor {
         const facts = &self.facts;
         if (!facts.more) return null;
-        const last = facts.items[facts.count - 1];
-        return .{ .end = facts.end, .position = last.position, .ordinal = last.ordinal, .direction = facts.direction, .kinds = self.kinds, .limit = self.limit };
+        const last = ActivityRow.at(facts, ActivityRow.count(facts) - 1).boundary(facts.direction);
+        return .{ .end = facts.end, .position = last.position, .ordinal = last.ordinal, .direction = facts.direction, .view = self.view, .kinds = self.kinds, .limit = self.limit };
     }
 
     pub fn parse(bytes: []const u8, cursor: ActivityCursor) !ActivityPage {
@@ -74,7 +77,28 @@ pub const ActivityPage = struct {
         const Reasoning = struct { operation: JsonString(20), part: JsonEnum(Fact.ReasoningPart), content: JsonAvailableContent };
         const ModelCall = struct { operation: JsonString(20), model: JsonString(protocol.max_model_bytes), served_model: ?JsonString(protocol.max_model_bytes), input_tokens: ?JsonString(20), output_tokens: ?JsonString(20), cached_tokens: ?JsonString(20), latency_ms: ?JsonString(20), first_event_ms: ?JsonString(20), status: JsonString(protocol.max_code_bytes), attempts: JsonString(20), tools: ?struct { sha256: JsonString(64), count: JsonString(20) } };
         const Stop = struct { key: JsonString(protocol.max_key_bytes), turn: ?JsonString(20), cutoff: JsonString(20), completion: JsonEnum(@FieldType(Fact.Stop, "completion")) };
-        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation, call: JsonString(20), input: JsonAvailableContent, diagnostic: ?@import("diagnostic_wire.zig").WireRow }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
+        const Steps = struct {
+            last_position: JsonString(20),
+            last_ordinal: JsonString(20),
+            last_at: JsonString(20),
+            count: JsonString(20),
+
+            fn decode(self: @This(), first: activity_facts.Search.Cursor, at: u64) !activity_facts.StepRange {
+                const last: activity_facts.Search.Cursor = .{ .position = try id(self.last_position, false), .ordinal = try id(self.last_ordinal, true) };
+                const count = try id(self.count, false);
+                const last_at = try id(self.last_at, false);
+                if (count < 2 or last.position < first.position) return error.InvalidActivityPage;
+                if (last.position == first.position) {
+                    if (first.ordinal == 0 or last.ordinal -| first.ordinal != count - 1 or at != last_at) return error.InvalidActivityPage;
+                } else {
+                    const minimum = 1 + @max(1, last.ordinal);
+                    const adjacent_single = first.ordinal == 0 and last.position == first.position + 1;
+                    if (count < minimum or (adjacent_single and count != minimum)) return error.InvalidActivityPage;
+                }
+                return .{ .first = first, .last = last, .first_at = at, .last_at = last_at, .count = count };
+            }
+        };
+        const Item = struct { position: JsonString(20), ordinal: JsonString(20), at: JsonString(20), value: union(enum) { steps: Steps, admission: Message, user: Message, assistant: struct { content: JsonAvailableContent, final: bool }, call: Call, tool_result: struct { content: JsonAvailableContent, presentation: JsonToolPresentation, call: JsonString(20), input: JsonAvailableContent, diagnostic: ?@import("diagnostic_wire.zig").WireRow }, hosted_call: struct { presentation: JsonToolPresentation, action: HostedAction }, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd, reasoning: Reasoning } };
         const Items = JsonArray(Item, 16);
         const CallEntry = struct { operation: JsonString(20), ordinal: JsonString(20), presentation: JsonToolPresentation };
         const Calls = JsonArray(CallEntry, protocol.CallActivity.max_entries);
@@ -95,26 +119,43 @@ pub const ActivityPage = struct {
                 .direction = cursor.direction,
                 .token = SessionToken.parse(wire.since.slice()) catch return error.InvalidActivityPage,
                 .not_modified = true,
-            }, .kinds = cursor.kinds, .limit = cursor.limit };
+            }, .view = cursor.view, .kinds = cursor.kinds, .limit = cursor.limit };
         }
         const wire = std.json.parseFromSliceLeaky(Wire, fixed.allocator(), bytes, .{}) catch return error.InvalidActivityPage;
-        var page: ActivityPage = .{ .facts = .{ .token = if (wire.since) |token| SessionToken.parse(token.slice()) catch return error.InvalidActivityPage else null, .end = try id(wire.end, true), .direction = wire.direction.value, .more = wire.more, .count = wire.items.count }, .kinds = cursor.kinds, .limit = cursor.limit };
+        var page: ActivityPage = .{ .facts = .{ .token = if (wire.since) |token| SessionToken.parse(token.slice()) catch return error.InvalidActivityPage else null, .end = try id(wire.end, true), .direction = wire.direction.value, .more = wire.more }, .view = cursor.view, .kinds = cursor.kinds, .limit = cursor.limit };
         if (!wire.version.eql(protocol.wire_version) or !wire.type.eql("activity_page") or page.facts.direction != cursor.direction or
             (cursor.end != null and cursor.end.? != page.facts.end) or cursor.position > page.facts.end or
             wire.items.count > cursor.limit or (wire.more and wire.items.count != cursor.limit)) return error.InvalidActivityPage;
         var position = cursor.position;
         var ordinal = cursor.ordinal;
-        for (wire.items.values[0..wire.items.count], page.facts.items[0..wire.items.count]) |item, *fact| {
-            fact.* = .{ .position = try id(item.position, false), .ordinal = try id(item.ordinal, true), .at = try id(item.at, false), .value = undefined };
-            const after = fact.position > position or (ordinal != null and fact.position == position and fact.ordinal > ordinal.?);
-            const before = fact.position < position or (ordinal != null and fact.position == position and fact.ordinal < ordinal.?);
-            if (fact.position > page.facts.end or (position != 0 and !(if (cursor.direction == .forward) after else before)) or
-                (switch (item.value) {
-                    .approval_requested => fact.ordinal > 1,
-                    .session_changed, .reasoning => false,
-                    else => (item.value == .tool_result) != (fact.ordinal != 0),
-                }) or !cursor.kinds.contains(std.meta.stringToEnum(protocol.ActivityItem.Kind, @tagName(item.value)).?)) return error.InvalidActivityPage;
+        for (wire.items.values[0..wire.items.count], 0..) |item, index| {
+            const first: activity_facts.Search.Cursor = .{ .position = try id(item.position, false), .ordinal = try id(item.ordinal, true) };
+            const at = try id(item.at, false);
+            const range = if (item.value == .steps) try item.value.steps.decode(first, at) else null;
+            const last = if (range) |steps| steps.last else first;
+            const after = first.position > position or (ordinal != null and first.position == position and first.ordinal > ordinal.?);
+            const before = last.position < position or (ordinal != null and last.position == position and last.ordinal < ordinal.?);
+            if (last.position > page.facts.end or (position != 0 and !(if (cursor.direction == .forward) after else before))) return error.InvalidActivityPage;
+            if (range) |steps| {
+                if (cursor.view != .grouped) return error.InvalidActivityPage;
+                page.facts.groups[index] = steps;
+                const boundary = ActivityRow.at(&page.facts, index).boundary(cursor.direction);
+                position = boundary.position;
+                ordinal = boundary.ordinal;
+                continue;
+            }
+            const fact = &page.facts.items[page.facts.count];
+            page.facts.count += 1;
+            fact.* = .{ .position = first.position, .ordinal = first.ordinal, .at = at, .value = undefined };
+            const item_kind = std.meta.stringToEnum(protocol.ActivityItem.Kind, @tagName(item.value)).?;
+            if (!cursor.kinds.contains(item_kind) or (cursor.view != .raw and @import("activity_read.zig").roleOf(item_kind) != .conversation)) return error.InvalidActivityPage;
+            if (switch (item.value) {
+                .approval_requested => fact.ordinal > 1,
+                .session_changed, .reasoning => false,
+                else => (item.value == .tool_result) != (fact.ordinal != 0),
+            }) return error.InvalidActivityPage;
             switch (item.value) {
+                .steps => unreachable,
                 inline .admission, .user, .received => |message, kind| {
                     const value: Fact.Message = .{ .admission = try id(message.admission, false), .key = message.key.value, .turn = if (message.turn) |turn| try id(turn, false) else null, .state = message.state.value, .content = message.content.value, .admitted_at = try id(message.admitted_at, false), .origin = try message.origin.origin() };
                     if ((value.state == .applied) != (value.turn != null) or (kind == .user and value.state != .applied)) return error.InvalidActivityPage;
@@ -233,7 +274,7 @@ pub const ActivityPage = struct {
         }
         if ((wire.aggregates != null) != cursor.kinds.eql(.full)) return error.InvalidActivityPage;
         if (wire.aggregates) |wire_aggregates| {
-            const last = if (page.facts.direction == .forward and page.facts.more) page.facts.items[page.facts.count - 1] else null;
+            const last = if (page.facts.direction == .forward and page.facts.more) ActivityRow.at(&page.facts, ActivityRow.count(&page.facts) - 1).boundary(.forward) else null;
             const as_of = try id(wire_aggregates.as_of, true);
             if (as_of != activity_facts.Aggregates.position(page.facts.end, page.facts.direction == .forward, page.facts.more, if (last) |item| item.position else null)) return error.InvalidActivityPage;
             const boundary_ordinal: ?u64 = if (last) |item| item.ordinal else null;
@@ -335,7 +376,7 @@ pub fn modelRefresh(gpa: std.mem.Allocator, body: []const u8, expected: ?ModelRe
     if (end < head.len) return error.InvalidResponse;
     var tail: [512]u8 = undefined;
     const encoded = std.fmt.bufPrint(&tail, "{{{s}", .{body[end + 1 ..]}) catch return error.InvalidResponse;
-    const Wire = struct { instance: []const u8, generation: []const u8, status: []const u8, cause: []const u8 };
+    const Wire = struct { instance: []const u8, generation: []const u8, status: []const u8, cause: []const u8, catalog_status: []const u8 };
     var scratch: [2048]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&scratch);
     const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), encoded, .{}) catch return error.InvalidResponse;
@@ -349,15 +390,20 @@ pub fn modelRefresh(gpa: std.mem.Allocator, body: []const u8, expected: ?ModelRe
         if (!std.mem.eql(u8, &ticket.instance, &want.instance) and status != .stale_instance) return error.InvalidResponse;
         if (status == .accepted) return error.InvalidResponse;
     } else if (status != .accepted) return error.InvalidResponse;
-    const menu = try model_picker.read(gpa, body[head.len..end]);
+    const catalog_status = std.meta.stringToEnum(model_list.CatalogStatus, wire.catalog_status) orelse return error.InvalidResponse;
+    const menu = try model_picker.read(gpa, catalog_status, body[head.len..end]);
     return .{ .ticket = ticket, .status = status, .cause = cause, .menu = menu };
 }
 
-pub fn modelListProviders(body: []const u8) error{InvalidModelList}![]const u8 {
+pub fn modelList(gpa: std.mem.Allocator, body: []const u8) error{ InvalidModelList, OutOfMemory }!model_picker.Menu {
     const reply = protocol.model_list_reply;
-    if (!std.mem.startsWith(u8, body, reply.head) or !std.mem.endsWith(u8, body, reply.tail) or body.len < reply.head.len + reply.tail.len)
-        return error.InvalidModelList;
-    return body[reply.head.len .. body.len - reply.tail.len];
+    if (!std.mem.startsWith(u8, body, reply.head)) return error.InvalidModelList;
+    for (std.enums.values(model_list.CatalogStatus)) |status| {
+        const suffix = reply.suffix(status);
+        if (!std.mem.endsWith(u8, body[reply.head.len..], suffix)) continue;
+        return model_picker.read(gpa, status, body[reply.head.len .. body.len - suffix.len]);
+    }
+    return error.InvalidModelList;
 }
 
 test "a model list reply reads as what the Host writes" {
@@ -369,15 +415,16 @@ test "a model list reply reads as what the Host writes" {
         .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .catalog },
         .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-6-luna\nunlisted-model\n" } } },
     }, model_list.unrefused);
-    try out.writeAll(protocol.model_list_reply.tail);
-    var menu = try model_picker.read(std.testing.allocator, try modelListProviders(out.buffered()));
+    try out.writeAll(protocol.model_list_reply.suffix(.pending));
+    var menu = try modelList(std.testing.allocator, out.buffered());
     defer menu.deinit(std.testing.allocator);
+    try std.testing.expectEqual(.pending, menu.catalog_status);
     try std.testing.expectEqual(@import("model_capability.zig").default_ids.len + 1, menu.entries.len);
     try std.testing.expectEqual(@as(?model_list.Source, .catalog), menu.sources.get(provider_route.nameOf(.codex)));
     try std.testing.expectEqual(@as(?model_list.Source, .live), menu.sources.get(provider_route.nameOf(.openai)));
     try std.testing.expectEqualStrings("unlisted-model", menu.entries[menu.others].id);
-    for ([_][]const u8{ "", protocol.model_list_reply.head, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"connections\":[]}" }) |body|
-        try std.testing.expectError(error.InvalidModelList, modelListProviders(body));
+    for ([_][]const u8{ "", protocol.model_list_reply.head, protocol.model_list_reply.head ++ "[]}", protocol.model_list_reply.head ++ "[],\"catalog_status\":\"unlisted\"}", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"connections\":[]}" }) |body|
+        try std.testing.expectError(error.InvalidModelList, modelList(std.testing.allocator, body));
 }
 
 pub const HostInfoFacts = @FieldType(HostStatus, "ready");
@@ -2498,6 +2545,62 @@ test "canonical presentation typed ingress owns escaped labels and closed facts"
     }
 }
 
+test "a grouped Activity reply continues outside its last range and rejects overlaps and raw readers" {
+    const range: activity_facts.StepRange = .{ .first = .{ .position = 3, .ordinal = 1 }, .last = .{ .position = 7, .ordinal = 3 }, .first_at = 200, .last_at = 100, .count = 6 };
+    var facts: protocol.ActivityFacts = .{ .end = 9, .more = true, .work = .{ .revision = 1, .work = .{ .state = .{ .idle = .{ .since = 1 } } } } };
+    try facts.work.workspace.set("/work");
+    var buffer: [4096]u8 = undefined;
+    for ([_]@FieldType(ActivityCursor, "direction"){ .forward, .backward }) |direction| {
+        const cursor: ActivityCursor = .{ .view = .grouped, .limit = 1, .direction = direction };
+        facts.direction = direction;
+        facts.groups[0] = range;
+        facts.aggregates = .{ .as_of = if (direction == .forward) range.last.position else facts.end };
+        var out = std.Io.Writer.fixed(&buffer);
+        try activity_reply.writePage(&out, &facts);
+        const decoded = try ActivityPage.parse(out.buffered(), cursor);
+        try std.testing.expectEqual(0, decoded.facts.count);
+        try std.testing.expectEqualDeep(range, ActivityRow.at(&decoded.facts, 0).steps);
+        const next = decoded.continuation().?;
+        try std.testing.expectEqual(protocol.ActivityPage.View.grouped, next.view);
+        const expected = if (direction == .forward) range.last else range.first;
+        try std.testing.expectEqual(expected.position, next.position);
+        try std.testing.expectEqual(expected.ordinal, next.ordinal.?);
+        try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), next));
+        try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), .{ .direction = direction, .limit = 1 }));
+        var inside = cursor;
+        inside.position = 4;
+        try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), inside));
+        for ([_]activity_facts.StepRange{
+            .{ .first = range.first, .last = .{ .position = 3, .ordinal = 2 }, .first_at = 1, .last_at = 1, .count = 2 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 0 }, .first_at = 2, .last_at = 1, .count = 2 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 2 }, .first_at = 2, .last_at = 1, .count = 3 },
+            .{ .first = range.first, .last = .{ .position = 4, .ordinal = 0 }, .first_at = 2, .last_at = 1, .count = 5 },
+        }) |valid| {
+            facts.groups[0] = valid;
+            facts.aggregates = .{ .as_of = if (direction == .forward) valid.last.position else facts.end };
+            out = .fixed(&buffer);
+            try activity_reply.writePage(&out, &facts);
+            const page = try ActivityPage.parse(out.buffered(), cursor);
+            try std.testing.expectEqualDeep(valid, ActivityRow.at(&page.facts, 0).steps);
+        }
+        for ([_]activity_facts.StepRange{
+            .{ .first = range.first, .last = range.last, .first_at = 1, .last_at = 2, .count = 1 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = range.last, .first_at = 1, .last_at = 2, .count = 2 },
+            .{ .first = range.last, .last = range.first, .first_at = 1, .last_at = 2, .count = 3 },
+            .{ .first = range.first, .last = range.first, .first_at = 1, .last_at = 2, .count = 2 },
+            .{ .first = range.first, .last = .{ .position = 3, .ordinal = 2 }, .first_at = 1, .last_at = 2, .count = 2 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 0 }, .first_at = 2, .last_at = 1, .count = 3 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = .{ .position = 4, .ordinal = 2 }, .first_at = 2, .last_at = 1, .count = 4 },
+        }) |invalid| {
+            facts.groups[0] = invalid;
+            facts.aggregates = .{ .as_of = if (direction == .forward) invalid.last.position else facts.end };
+            out = .fixed(&buffer);
+            try activity_reply.writePage(&out, &facts);
+            try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), cursor));
+        }
+    }
+}
+
 test "activity page preserves its work" {
     var facts: protocol.ActivityFacts = .{ .end = 4, .aggregates = .{ .as_of = 4 }, .work = .{
         .revision = 1,
@@ -2594,6 +2697,9 @@ test "an instruction row carries a Turn and a revision together, or neither" {
             continue;
         }
         const parsed = try ActivityPage.parse(out.buffered(), .{});
+        for ([_]protocol.ActivityPage.View{ .grouped, .expanded }) |view| {
+            try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), .{ .view = view }));
+        }
         const instruction = parsed.facts.items[0].value.instruction;
         try std.testing.expectEqual(row.turn, instruction.turn);
         try std.testing.expectEqual(row.revision, instruction.revision);
@@ -5607,17 +5713,21 @@ test "model refresh validates ticket status and model data as one reply" {
     const allocator = std.testing.allocator;
     const ticket: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };
     for ([_]protocol.ModelRefreshStatus{ .pending, .succeeded, .unlisted, .failed, .superseded, .unknown, .stale_instance }) |status| {
-        const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "no_answer" else "none" });
+        const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\",\"catalog_status\":\"failed\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "no_answer" else "none" });
         defer allocator.free(body);
         var reply = try modelRefresh(allocator, body, ticket);
         defer reply.menu.deinit(allocator);
         try std.testing.expectEqual(status, reply.status);
+        try std.testing.expectEqual(.failed, reply.menu.catalog_status);
         try std.testing.expectEqual(if (status == .failed) protocol.ModelRefreshCause.no_answer else .none, reply.cause);
-        const swapped = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "none" else "refused" });
+        const swapped = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\",\"catalog_status\":\"failed\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "none" else "refused" });
         defer allocator.free(swapped);
         try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, swapped, ticket));
     }
-    const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\",\"cause\":\"none\"}";
+    const prefix = protocol.model_refresh_reply.head ++ "[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"unlisted\",\"cause\":\"none\"";
+    try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, prefix ++ "}", ticket));
+    try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, prefix ++ ",\"catalog_status\":\"succeeded\"}", ticket));
+    const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\",\"cause\":\"none\",\"catalog_status\":\"idle\"}";
     try std.testing.expectError(error.InvalidModelList, modelRefresh(allocator, invalid, ticket));
     try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, invalid[0 .. invalid.len - 1], ticket));
 }

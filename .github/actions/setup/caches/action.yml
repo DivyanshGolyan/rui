@@ -16,6 +16,9 @@ inputs:
   publish-caches:
     description: Allow the later save-only invocation to publish these restored keys
     default: 'false'
+  publish-compiler:
+    description: Allow the later save-only invocation to publish the compiler key; empty follows publish-caches
+    default: ''
   save-only:
     description: Save the keys captured by setup; run with always() after compilation
     default: 'false'
@@ -191,6 +194,7 @@ runs:
       shell: bash
       env:
         PUBLISH: ${{ inputs.publish-caches }}
+        COMPILER_PUBLISH: ${{ inputs.publish-compiler || inputs.publish-caches }}
         COMPILER_KEY: ${{ steps.compiler-cache.outputs.cache-primary-key }}
         COMPILER_HIT: ${{ steps.compiler-cache.outputs.cache-hit }}
         BUILD_KEY: ${{ steps.build-cache.outputs.cache-primary-key }}
@@ -205,7 +209,9 @@ runs:
           key_var=${cache}_KEY
           hit_var=${cache}_HIT
           key=${!key_var}
-          if [ "$PUBLISH" != true ] || [ "${!hit_var}" = true ]; then key=; fi
+          publish=$PUBLISH
+          if [ "$cache" = COMPILER ]; then publish=$COMPILER_PUBLISH; fi
+          if [ "$publish" != true ] || [ "${!hit_var}" = true ]; then key=; fi
           echo "RUI_CACHE_${cache}_KEY=$key" >> "$GITHUB_ENV"
         done
     - name: Select publication keys from completed work

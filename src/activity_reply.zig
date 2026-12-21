@@ -1,6 +1,7 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const activity_facts = @import("activity_facts.zig");
+const ActivityRow = @import("activity_window.zig").Row;
 const activity_read = @import("activity_read.zig");
 const change_ring = @import("change_ring.zig");
 const skill_reference = @import("skill_reference.zig");
@@ -172,11 +173,24 @@ pub const PageWorkJson = struct {
     }
 };
 
+pub const RowJson = struct {
+    pub const openapi_name = "ActivityRow";
+    pub const steps = .{ "{\"position\":\"", H.decimal, "\",\"ordinal\":\"", H.decimal, "\",\"at\":\"", H.decimal, "\",\"value\":{\"steps\":{\"last_position\":\"", H.decimal, "\",\"last_ordinal\":\"", H.decimal, "\",\"last_at\":\"", H.decimal, "\",\"count\":\"", H.decimal, "\"}}}" };
+    pub const max_json_bytes = @max(ItemJson.max_json_bytes, shapeBytes(steps));
+
+    fn write(row: ActivityRow, out: *std.Io.Writer) !void {
+        switch (row) {
+            .item => |item| try (ItemJson{ .item = item }).writeJson(out),
+            .steps => |range| try writeShape(out, steps, .{ range.first.position, range.first.ordinal, range.first_at, range.last.position, range.last.ordinal, range.last_at, range.count }),
+        }
+    }
+};
+
 pub const page_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"activity_page\",\"end\":\"", H.decimal, "\",\"direction\":\"", H{ .tag = @FieldType(activity_read.ActivityPage, "direction") }, "\",\"items\":[" };
     pub const tail = .{ "],\"more\":", H.boolean, ",\"aggregates\":", H{ .optional_json = AggregatesJson }, ",\"work\":", H{ .json = PageWorkJson }, ",\"delta\":\"full\",\"since\":", H{ .optional_string = change_ring.SessionToken.max_bytes }, "}" };
     pub const unchanged = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"activity_page\",\"delta\":\"not_modified\",\"since\":", H{ .string = change_ring.SessionToken.max_bytes }, "}" };
-    pub const max_bytes = shapeBytes(head) + jsonListBytes(@typeInfo(@FieldType(Page, "items")).array.len, ItemJson.max_json_bytes) + shapeBytes(tail);
+    pub const max_bytes = shapeBytes(head) + jsonListBytes(activity_read.ActivityPage.items, RowJson.max_json_bytes) + shapeBytes(tail);
 };
 
 pub fn writePage(out: *std.Io.Writer, page: *const Page) !void {
@@ -188,9 +202,9 @@ pub fn writePage(out: *std.Io.Writer, page: *const Page) !void {
 
 pub fn writeFullPage(out: *std.Io.Writer, page: *const Page, token: ?[]const u8) !void {
     try writeShape(out, page_reply.head, .{ page.end, page.direction });
-    for (page.items[0..page.count], 0..) |*item, index| {
+    for (0..ActivityRow.count(page)) |index| {
         if (index != 0) try out.writeByte(',');
-        try (ItemJson{ .item = item }).writeJson(out);
+        try RowJson.write(ActivityRow.at(page, index), out);
     }
     try writeShape(out, page_reply.tail, .{ page.more, if (page.aggregates) |*aggregates| AggregatesJson{ .value = aggregates } else null, PageWorkJson{ .value = &page.work }, token });
 }

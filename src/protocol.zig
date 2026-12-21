@@ -871,7 +871,8 @@ fn RequestOf(comptime Custody: type) type {
         skill_suggestions: ReadSkillSuggestions,
         model_list: struct {
             store: Bounded(max_store_bytes) = .{},
-            mode: enum { list, refresh, observe } = .list,
+            mode: enum { list, snapshot, refresh, observe, resolve } = .list,
+            model: ?Bounded(max_model_bytes) = null,
             connection: ?@import("connection.zig").Name = null,
             instance: ?InstanceId = null,
             generation: ?u64 = null,
@@ -1362,7 +1363,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseModelList(self: *Parser, out: *@FieldType(Request, "model_list"), members: *Members) !void {
-            const Field = enum { mode, connection, instance, generation };
+            const Field = enum { mode, connection, model, instance, generation };
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .mode => {
@@ -1375,6 +1376,12 @@ fn ParserOf(comptime Custody: type) type {
                     try self.readSmallString(&value);
                     out.connection = @import("connection.zig").Name.parse(value.slice()) orelse return error.InvalidIdentity;
                 },
+                .model => {
+                    var value: Bounded(max_model_bytes) = .{};
+                    try self.readSmallString(&value);
+                    if (!model_capability.validModelSyntax(value.slice())) return error.InvalidIdentity;
+                    out.model = value;
+                },
                 .instance => {
                     var value: Bounded(32) = .{};
                     try self.readSmallString(&value);
@@ -1382,9 +1389,10 @@ fn ParserOf(comptime Custody: type) type {
                 },
                 .generation => out.generation = try self.readCanonicalU64(),
             };
+            if ((out.mode == .resolve) != (out.model != null)) return error.InvalidIdentity;
             switch (out.mode) {
-                .list => if (out.connection != null or out.instance != null or out.generation != null) return error.UnexpectedField,
-                .refresh => if (out.connection == null or out.instance != null or out.generation != null) return error.InvalidIdentity,
+                .list, .snapshot => if (out.connection != null or out.instance != null or out.generation != null) return error.UnexpectedField,
+                .refresh, .resolve => if (out.connection == null or out.instance != null or out.generation != null) return error.InvalidIdentity,
                 .observe => if (out.connection == null or out.instance == null or out.generation == null or out.generation.? == 0) return error.InvalidIdentity,
             }
         }
@@ -2003,7 +2011,7 @@ fn ParserOf(comptime Custody: type) type {
         }
 
         fn parseActivityPage(self: *Parser, out: *ActivityPage, members: *Members) !void {
-            const Field = enum { session, end, position, ordinal, direction, kinds, limit, since };
+            const Field = enum { session, end, position, ordinal, direction, kinds, limit, view, since };
             var seen: std.enums.EnumSet(Field) = .empty;
             while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
                 .session => try self.readSmallString(&out.session),
@@ -2014,6 +2022,11 @@ fn ParserOf(comptime Custody: type) type {
                 .position => out.position = try self.readCanonicalU64(),
                 .ordinal => if (!try self.readNull()) {
                     out.ordinal = try self.readCanonicalU64();
+                },
+                .view => {
+                    var view: Bounded(8) = .{};
+                    try self.readSmallString(&view);
+                    out.view = std.meta.stringToEnum(ActivityPage.View, view.slice()) orelse return error.InvalidCursor;
                 },
                 .direction => {
                     var direction: Bounded(8) = .{};
@@ -2606,7 +2619,9 @@ pub const skill_suggestions_reply = struct {
     pub const max_bytes = shapeBytes(head) + jsonListBytes(24, shapeBytes(entry)) + tail.len;
 };
 pub const model_list_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, "}" };
+pub const model_snapshot_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"snapshot\"}" };
 pub const model_refresh_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"refresh\",\"connection\":", Hole{ .string = @import("connection.zig").max_name_bytes }, "}" };
+pub const model_resolve_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"resolve\",\"connection\":", Hole{ .string = @import("connection.zig").max_name_bytes }, ",\"model\":", Hole{ .string = max_model_bytes }, "}" };
 pub const model_observe_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"observe\",\"connection\":", Hole{ .string = @import("connection.zig").max_name_bytes }, ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\"}" };
 
 pub const mcp_manage = struct {
@@ -2689,9 +2704,10 @@ pub const activity_search_request = struct {
 pub const max_activity_search_request_bytes = shapeBytes(activity_search_request.all);
 pub const activity_page_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"activity_page\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"end\":", Hole.optional_id, ",\"position\":\"", Hole.decimal, "\",\"ordinal\":", Hole.optional_id, ",\"direction\":\"", Hole{ .tag = @FieldType(ActivityPage, "direction") }, "\",\"kinds\":", Hole{ .tag_set = ActivityItem.Kind }, ",\"limit\":\"", Hole.decimal, "\"" };
+    pub const view = .{ ",\"view\":\"", Hole{ .tag = ActivityPage.View }, "\"" };
     pub const since = .{ ",\"since\":", Hole{ .optional_string = change_ring.SessionToken.max_bytes } };
     pub const tail = .{"}"};
-    pub const all = head ++ since ++ tail;
+    pub const all = head ++ view ++ since ++ tail;
 };
 pub const OwnerJson = struct {
     owner: content_value.Owner,
@@ -2919,7 +2935,7 @@ pub const max_observe_command_request_bytes = shapeBytes(observe_command_request
 pub const max_host_info_request_bytes = shapeBytes(host_info_request);
 pub const max_host_stop_request_bytes = @max(shapeBytes(host_stop_request), shapeBytes(host_drain_request));
 pub const max_host_pause_request_bytes = shapeBytes(host_pause_request);
-pub const max_model_list_request_bytes = maxShapeBytes(.{ model_list_request, model_refresh_request, model_observe_request });
+pub const max_model_list_request_bytes = maxShapeBytes(.{ model_list_request, model_snapshot_request, model_refresh_request, model_observe_request, model_resolve_request });
 pub const max_tools_reload_request_bytes = tools_reload_request.max_bytes;
 pub const max_tools_status_request_bytes = shapeBytes(tools_status_request);
 pub const max_read_result_request_bytes = shapeBytes(read_result_request);
@@ -2931,14 +2947,15 @@ pub const max_activity_page_request_bytes = shapeBytes(activity_page_request.all
 pub const max_activity_content_request_bytes = shapeBytes(activity_content_request.all);
 pub const max_session_search_request_bytes = maxShapeBytes(.{ session_search_request.all, session_search_request.head ++ session_search_request.continuation });
 pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, diagnostics_request.max_bytes, max_session_search_request_bytes, maxShapeBytes(.{
-    observe_command_request.all,  host_info_request,                 host_stop_request,
-    host_drain_request,           host_pause_request,                read_result_request,
-    list_sessions_request.all,    read_action_request.all,           read_action_arguments_request,
-    read_action_call_id_request,  activity_search_request.all,       activity_page_request.all,
-    activity_content_request.all, skill_suggestions_session_request, skill_suggestions_workspace_request,
-    model_list_request,           model_refresh_request,             model_observe_request,
-    public_parts_request,         public_part_content_request.all,   tools_reload_request.all,
-    tools_reload_request.named,   tools_status_request,
+    observe_command_request.all,     host_info_request,                 host_stop_request,
+    host_drain_request,              host_pause_request,                read_result_request,
+    list_sessions_request.all,       read_action_request.all,           read_action_arguments_request,
+    read_action_call_id_request,     activity_search_request.all,       activity_page_request.all,
+    activity_content_request.all,    skill_suggestions_session_request, skill_suggestions_workspace_request,
+    model_list_request,              model_snapshot_request,            model_refresh_request,
+    model_observe_request,           model_resolve_request,             public_parts_request,
+    public_part_content_request.all, tools_reload_request.all,          tools_reload_request.named,
+    tools_status_request,
 }));
 
 pub fn jsonListBytes(count: usize, comptime item_bytes: usize) usize {
@@ -3257,18 +3274,25 @@ pub const max_host_info_response_bytes: usize = host_info_reply.max_bytes;
 
 pub const model_list_reply = struct {
     pub const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"model_list\",\"connections\":";
-    pub const tail = "}";
+    const field = ",\"catalog_status\":\"";
+    pub const tail = .{ field, Hole{ .tag = model_list.CatalogStatus }, "\"}" };
     pub const max_bytes = maxBytes(@import("model_catalog.zig").shipped);
 
+    pub fn suffix(status: model_list.CatalogStatus) []const u8 {
+        return switch (status) {
+            inline else => |value| field ++ @tagName(value) ++ "\"}",
+        };
+    }
+
     pub fn maxBytes(facts: []const @import("model_catalog.zig").Entry) usize {
-        return head.len + model_list.providersBytes(facts) + tail.len;
+        return head.len + model_list.providersBytes(facts) + shapeBytes(tail);
     }
 };
 pub const ModelRefreshStatus = @import("model_observation.zig").Status;
 pub const ModelRefreshCause = @import("model_observation.zig").Cause;
 pub const model_refresh_reply = struct {
     pub const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":";
-    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\",\"cause\":\"", Hole{ .tag = ModelRefreshCause }, "\"}" };
+    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\",\"cause\":\"", Hole{ .tag = ModelRefreshCause }, "\"" } ++ model_list_reply.tail;
     pub fn maxBytes(facts: []const @import("model_catalog.zig").Entry) usize {
         return head.len + model_list.providersBytes(facts) + shapeBytes(tail);
     }
@@ -3434,7 +3458,11 @@ test "fixed JSON buffers preserve control bytes and enforce capacity" {
 }
 
 test "an activity page names its kinds once each, in order, and a limit from 1 to 16" {
-    const cases = [_]struct { body: []const u8, failure: ?anyerror = null }{
+    const cases = [_]struct { body: []const u8, view: ActivityPage.View = .raw, failure: ?anyerror = null }{
+        .{ .body = "[\"admission\",\"user\",\"assistant\",\"tool_result\",\"hosted_call\",\"turn_ended\",\"stop\",\"received\",\"session_changed\"],\"limit\":\"1\",\"view\":\"grouped\"", .view = .grouped },
+        .{ .body = "[\"admission\",\"user\",\"assistant\",\"tool_result\",\"hosted_call\",\"turn_ended\",\"stop\",\"received\",\"session_changed\"],\"limit\":\"1\",\"view\":\"expanded\"", .view = .expanded },
+        .{ .body = "[\"admission\"],\"limit\":\"1\",\"view\":\"grouped\"", .failure = error.InvalidCursor },
+        .{ .body = "[\"user\"],\"limit\":\"1\",\"view\":\"fold\"", .failure = error.InvalidCursor },
         .{ .body = "[\"admission\"],\"limit\":\"1\"" },
         .{ .body = "[\"admission\",\"received\"],\"limit\":\"16\"" },
         .{ .body = "[\"received\",\"approval_requested\"],\"limit\":\"1\"" },
@@ -3456,6 +3484,7 @@ test "an activity page names its kinds once each, in order, and a limit from 1 t
         } else {
             const request = try parseForTest(&parser);
             try std.testing.expect(request == .activity_page);
+            try std.testing.expectEqual(case.view, request.activity_page.view);
         }
     }
 }
@@ -4539,6 +4568,12 @@ test "model list refresh and observation require unambiguous selectors" {
     const cases = [_]struct { suffix: []const u8, failure: ?anyerror = null }{
         .{ .suffix = "}" },
         .{ .suffix = ",\"mode\":\"refresh\",\"connection\":\"alpha\"}" },
+        .{ .suffix = ",\"mode\":\"resolve\",\"connection\":\"alpha\",\"model\":\"x\"}" },
+        .{ .suffix = ",\"mode\":\"resolve\",\"connection\":\"alpha\"}", .failure = error.InvalidIdentity },
+        .{ .suffix = ",\"mode\":\"resolve\",\"model\":\"x\"}", .failure = error.InvalidIdentity },
+        .{ .suffix = ",\"mode\":\"resolve\",\"connection\":\"alpha\",\"model\":\"a b\"}", .failure = error.InvalidIdentity },
+        .{ .suffix = ",\"mode\":\"list\",\"model\":\"x\"}", .failure = error.InvalidIdentity },
+        .{ .suffix = ",\"mode\":\"resolve\",\"connection\":\"alpha\",\"model\":\"x\",\"generation\":\"3\"}", .failure = error.InvalidIdentity },
         .{ .suffix = ",\"mode\":\"observe\",\"connection\":\"alpha\",\"instance\":\"abababababababababababababababab\",\"generation\":\"1\"}" },
         .{ .suffix = ",\"mode\":\"refresh\"}", .failure = error.InvalidIdentity },
         .{ .suffix = ",\"mode\":\"observe\",\"connection\":\"alpha\"}", .failure = error.InvalidIdentity },

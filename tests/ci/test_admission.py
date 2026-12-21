@@ -526,6 +526,42 @@ class AdmissionTest(unittest.TestCase):
         self.assertNotIn('needs.linux.result', text)
         self.assertIn('${{ github.event.pull_request.draft }}', text)
 
+    def test_early_deep_modules_only_releases_other_targets_after_success(self):
+        worker = job(CHECK.read_text(), 'pr_linux')
+        name = 'Run deep-modules before the separate PR build'
+        script = step_script(worker, name)
+        self.assertLess(worker.index('zig build link-table-check'), worker.index(name))
+        self.assertLess(worker.index(name), worker.index('Start MySQL 8.4'))
+        gate = worker.split(f'- name: {name}\n', 1)[1].split('\n      - ', 1)[0]
+        condition = re.search(r'(?m)^        if: \$\{\{ (.*) \}\}$', gate)[1]
+        for event, fused, outstanding in product(('pull_request', 'workflow_dispatch'), (True, False), (True, False)):
+            targets = ['deep-modules-test'] + (['deep-modules'] if outstanding else [])
+            plan = dict(pr_fused=json.dumps(fused), targets=json.dumps(targets))
+            expression = translate(condition.replace('github.event_name', repr(event)), 'plan', plan, {}, {})
+            self.assertEqual(eval(expression, {'__builtins__': {}}), event == 'pull_request' and not fused and outstanding)
+        selected = worker.split('id: selected\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn('TARGETS: ${{ steps.deep_modules.outputs.remaining || needs.plan.outputs.targets }}', selected)
+        self.assertIn("steps.deep_modules.outputs.remaining != '[]'", selected)
+        for status, rest in product((0, 1), ([], ['deep-modules-test', 'test-store', 'transport-h2-integration'])):
+            with self.subTest(status=status, rest=rest), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / 'output'
+                output.touch()
+                env = dict(os.environ, GITHUB_OUTPUT=str(output), TARGETS=json.dumps(['deep-modules', *rest]),
+                           QUARANTINE='admission')
+                runner = f'python3() {{ echo "$@"; return {status}; }}\n'
+                result = subprocess.run(['bash', '-c', runner + script], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, '-B tests/ci/run_selected.py ["deep-modules"] --in-place --quarantine admission\n')
+                if status:
+                    self.assertEqual(output.read_text(), '')
+                else:
+                    self.assertEqual(json.loads(output.read_text().removeprefix('remaining=')), rest)
+                    gate_script = step_script(worker, 'Require successful policy checks before testing')
+                    failed = subprocess.run(['bash', '-euc', gate_script], env=dict(POLICY='failure'),
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertEqual(failed.stdout.strip(), '::error::Policy checks: failure')
+
     def test_both_linux_pr_acceptance_paths_apply_the_quarantine_plan(self):
         worker = job(CHECK.read_text(), 'pr_linux')
         for name in (

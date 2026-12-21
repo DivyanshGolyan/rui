@@ -68,6 +68,16 @@ pub const EffortChoices = struct {
         self.len += 1;
     }
 
+    pub fn replace(self: *EffortChoices, next: EffortChoices) bool {
+        if (self.current == next.current and self.len == next.len) {
+            for (self.slice(), next.slice()) |before, after| {
+                if (!std.mem.eql(u8, before, after)) break;
+            } else return false;
+        }
+        self.* = next;
+        return true;
+    }
+
     pub fn slice(self: *const EffortChoices) []const []const u8 {
         return self.labels[0..self.len];
     }

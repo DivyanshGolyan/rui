@@ -189,6 +189,16 @@ test("feed camelCases only row keys, preserving nested wire values and content r
 	assert.equal("call_ordinal" in entries[2], false);
 });
 
+test("raw Activity rejects a step range before yielding an entry", async () => {
+	const link: Link = { exchange: async (_path, body) => {
+		assert.equal(JSON.parse(body("store")).view, undefined);
+		return Buffer.from(JSON.stringify({ delta: "full", more: false, end: "9", items: [
+			{ position: "2", ordinal: "0", at: "1", value: { steps: { last_position: "8", last_ordinal: "0", last_at: "5", count: "4" } } },
+		] }));
+	} };
+	await assert.rejects(listActivity(link, "k7m2qx").next(), /step range for a raw Activity request/u);
+});
+
 for (const follow of [false, true]) {
 	test(`${follow ? "following" : "bounded"} pagination never reuses a token while pages remain unread`, async () => {
 		const requests: Schemas["ActivityPageRequest"][] = [];

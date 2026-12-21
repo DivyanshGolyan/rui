@@ -38,6 +38,11 @@ Session activity is a separate projection, not Conversation repurposed as an inv
 The `session_changed` row for `instructions` stays beside the `instruction` row: configuring the text and giving it to a Turn are two facts at two positions.
 Instruction, skill and AGENTS.md text are public; a private or inconsistent entry fences like assistant text.
 What a screen draws is decided in the view, never by what Activity holds.
+The optional `view` on `activity_page` defaults to `raw` for transcript readers. The `grouped` and `expanded` views accept the full set of kinds (including boundary aggregates) or the conversation kinds (without aggregates).
+Both views omit inspection details. `grouped` reports consecutive published Tool Results, hosted calls and received peer Messages as one `steps` row when two or more are adjacent. `expanded` returns the individual entries for paging into the run. Open calls remain in the boundary facts.
+A range carries the first position, ordinal and time, plus `last_position`, `last_ordinal`, `last_at` and `count`. The first address is always the older one. Results at the same publication position share its timestamp and have consecutive ordinals starting at one. Times can go backward between publications. An ordinal-zero step occupies its position alone.
+The page limit counts each range once. Continue forward from the last address of the last row and backward from its first address, keeping the captured `end`. A cursor inside a run cuts it at that cursor.
+The terminal combines adjacent ranges when a row between them draws nothing or a new publication extends the run.
 Admission, stop and every terminal outcome claim the existing Session sequence in their owning transaction; there is no copied log or second frontier.
 A Turn outcome's provenance is its terminal Turn's causing model Operation.
 Full, Current and exact Action inspection keep independent authorities.
@@ -68,6 +73,13 @@ A plan's GET borrows a lease from the Host's one sign-in worker only when no mod
 A model-list reply never waits for the network, and the Host retains no fact snapshot between requests.
 A connection's `catalog_provider` identifies the models.dev source of its facts, or is null when there is no mapping. The same model ID may have a different `known`, `context_window`, `efforts` and refusal list on each connection.
 A successful live list, including an empty list, controls membership. A catalog lookup for a live list selects the listed keys only. Fallback reads select the matching provider ranges. One reply uses one saved generation.
+`mode: "resolve"` with `connection` and `model` reads just that pair, without starting discovery, refreshing the catalog or changing picker membership. The `model_list` response uses the connection’s current `source` and reports the requested model’s facts even when that ID is absent from discovery. A filtered ID has no row. An unknown allowed ID gets its normal unlisted efforts.
+
+`catalog_status` on `model_list` and `model_refresh` describes the Host's shared check, not a connection ticket.
+It is `idle` before the first check, `pending` while queued or running, `validated` after saving a complete response or revalidating that generation, and `failed` after an unsuccessful check.
+A refresh request starts or joins that check before it returns `accepted` with `catalog_status` set to `pending`. `mode: "snapshot"` returns the current menu and shared status without requesting live discovery or a catalog check. Observing a ticket also requests no work. The ticket can report `unlisted` while the check is still pending.
+The Host checks at startup and on explicit refresh. A picker read, `list_models` call or child model lookup can start a check after 24 hours without a successful validation. When a check fails, automatic retries wait at least one minute and still respect the last successful check. There is no idle timer.
+
 Batches share one queued write transaction with source publication last. The primary key is `(provider, model_id)` and separately committed batches would overwrite old facts before publication.
 
 ### Search Session history

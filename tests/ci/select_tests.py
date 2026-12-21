@@ -684,8 +684,9 @@ SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integra
 def setup_requirements(targets, *, compile_only=False):
     screen = bool(SCREEN_TARGETS.intersection(targets))
     if compile_only:
-        return {"node": False, "python": False, "screen": screen, "tmux": False}
-    return {"node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
+        return {"mcp_sdk": False, "node": False, "python": False, "screen": screen, "tmux": False}
+    mcp_sdk = bool({"settings-integration", "check", "check-full"}.intersection(targets))
+    return {"mcp_sdk": mcp_sdk, "node": mcp_sdk or "ts-client" in targets, "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
 
 
 ISOLATED_EXECUTION_TARGETS = {"check", "check-full", "admission-debug-integration", "test-full",

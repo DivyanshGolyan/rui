@@ -5,6 +5,8 @@ const connection = @import("connection.zig");
 const provider_route = @import("provider_route.zig");
 const model_effort = @import("model_effort.zig");
 
+pub const Read = enum { list, snapshot };
+pub const CatalogStatus = @import("model_observation.zig").CatalogStatus;
 pub const Source = @import("model_observation.zig").Source;
 
 pub const max_live_models = 512;
@@ -124,13 +126,14 @@ pub const List = union(Source) {
 pub const Entry = struct {
     provider: connection.Name,
     list: List,
+    exact: ?[]const u8 = null,
     catalog_provider: ?[]const u8,
     policy: ?*const connection.Connection = null,
     protocols: provider_route.Protocols = .{},
     refresh: @import("model_observation.zig").Observation = .unknown,
 
     fn manual(self: Entry) []const []const u8 {
-        if (self.list == .live or self.catalog_provider != null) return &.{};
+        if (self.exact != null or self.list == .live or self.catalog_provider != null) return &.{};
         const policy = self.policy orelse return &.{};
         return policy.models.allow orelse &.{};
     }
@@ -192,7 +195,7 @@ pub fn writeModels(out: *std.Io.Writer, facts: []const catalog.Entry, entry: Ent
 
 pub const Iterator = struct {
     policy: ?*const connection.Connection,
-    live: ?std.mem.TokenIterator(u8, .scalar),
+    candidates: ?std.mem.TokenIterator(u8, .scalar),
     facts: []const catalog.Entry,
     manual: []const []const u8,
     at: usize = 0,
@@ -200,7 +203,7 @@ pub const Iterator = struct {
     pub fn init(entry: Entry, facts: []const catalog.Entry) Iterator {
         return .{
             .policy = entry.policy,
-            .live = if (entry.list == .live) entry.list.live.iterator() else null,
+            .candidates = if (entry.exact) |id| (Ids{ .bytes = id }).iterator() else if (entry.list == .live) entry.list.live.iterator() else null,
             .facts = catalog.forProvider(facts, entry.catalog_provider),
             .manual = entry.manual(),
         };
@@ -215,7 +218,7 @@ pub const Iterator = struct {
     }
 
     fn nextUnfiltered(self: *Iterator) ?[]const u8 {
-        if (self.live) |*live| return live.next();
+        if (self.candidates) |*ids| return ids.next();
         if (self.at < self.facts.len) {
             defer self.at += 1;
             return self.facts[self.at].id;
