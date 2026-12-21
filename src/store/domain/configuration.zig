@@ -1195,11 +1195,12 @@ fn afterDeclaration(a: anytype, request: *const Request, reads: *ConfigurationRe
     const provider = if (choice == .chosen) choice.chosen.provider else next.provider;
     reads.step = .{ .validating = undefined };
     const v = &reads.step.validating;
+    const binding = request.served.binding(provider.slice());
     v.tool_capabilities = .{
-        .catalog_provider = request.served.catalogProvider(provider.slice()),
+        .catalog_provider = binding.provider,
         .tool_result_images = toolResultImages(request.served, provider),
         .can_read_images = @import("../../os/read_image_file.zig").available,
-        .web_search = request.served.runsTool(provider.slice(), "web_search"),
+        .web_search = binding.runsTool("web_search"),
     };
     var offer = configuration_defaults.selectionToRead(creating, configuration.tools, configuration.model.value.slice(), v.tool_capabilities);
     if (tool_defs.requiredRead(next.codec)) |record| {
@@ -1341,7 +1342,7 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
     if (request.session.len == 0) if (request.initial_skills) |captured| if (captured.* == .unavailable) return .{ .rejected = .skills_unavailable };
 
     if (!request.served.protocols(next.provider.slice()).servesSaved(next.codec)) return .{ .rejected = .connection_wire_differs };
-    if (!request.served.allowsModel(next.provider.slice(), next.model.slice())) return .{ .rejected = .model_not_allowed };
+    if (!request.served.binding(next.provider.slice()).allowsModel(next.model.slice())) return .{ .rejected = .model_not_allowed };
 
     reads.validated.content_actions = content_actions;
     return .{ .ready = &reads.validated };

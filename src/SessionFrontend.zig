@@ -744,6 +744,15 @@ fn firstReady(self: *const Self) bool {
     return draft.ready(if (served) |*names| names else null);
 }
 
+pub fn modelTarget(self: *const Self) ?@import("model_picker.zig").Target {
+    if (self.prospective) |*draft| return draft.target();
+    if (self.panel.statusPage() != null or self.app_info.standaloneOpen()) {
+        if (self.app_info.modelTarget()) |target| return target;
+    }
+    const provider = self.line.connectionName() orelse return null;
+    return .init(provider.*, self.line.route().model);
+}
+
 fn currentModels(self: *const Self) ModelChoice.Snapshot {
     return if (self.lender.models) |read_models| read_models(self.lender.context) else .{};
 }
@@ -752,7 +761,7 @@ fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
         const known = self.knownServed();
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels().efforts(draft.route.connection, draft.route.model.slice())) });
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels()) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = self.panel.currentUnknown() });
 }
@@ -851,7 +860,7 @@ pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
         .copied = self.notice.showsPanelCopy(now_ms),
         .draft = if (self.prospective) |*creation| draft: {
             const known = self.knownServed();
-            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels().efforts(creation.route.connection, creation.route.model.slice()));
+            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels());
         } else null,
         .save = self.infoSaveState(),
         .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,
@@ -11139,16 +11148,15 @@ test "SessionFrontend Page Up reaches both sides of folded runs under entry and 
     for ([_]struct { last: usize, tool: []const u8, one_run: bool = false }{
         .{ .last = 101, .tool = "tool\n" },
         .{ .last = 102, .tool = "tool\n" },
-        .{ .last = 102, .tool = wide },
-        .{ .last = 1025, .tool = "tool\n", .one_run = true },
-        .{ .last = 1025, .tool = wide, .one_run = true },
+        .{ .last = feed_window.entry_capacity + 160, .tool = "tool\n", .one_run = true },
+        .{ .last = feed_window.byte_capacity / wide.len + 160, .tool = wide, .one_run = true },
     }) |case| {
         const fixture = try FeedFixture.create();
         defer fixture.destroy();
         const held = fixture.held;
         try fixture.beginScroll();
         defer held.root.endSwitch();
-        var rows: [1027]FeedFixture.Row = undefined;
+        var rows: [feed_window.entry_capacity + 162]FeedFixture.Row = undefined;
         rows[0] = .{ .key = 1, .text = "Earlier answer\n" };
         var n: usize = 1;
         for ([_]usize{ 85, 130, 154, 16, 9, 10, case.last }, folded_messages) |count, text| {

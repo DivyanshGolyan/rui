@@ -4,6 +4,8 @@ const diagnostic = @import("diagnostic.zig");
 const presentation = @import("failure_presentation.zig");
 const Item = activity.Item;
 
+pub const boundaries = @import("activity_read.zig").ActivityPage.Kinds.initMany(&.{ .turn_ended, .stop, .session_changed });
+
 pub const Page = struct {
     previous: ?Failure = null,
 
@@ -16,8 +18,9 @@ pub const Page = struct {
                 const prior = previous orelse return null;
                 return if (current.follows(prior)) prior.position else null;
             },
-            .stop, .session_changed => self.previous = null,
-            else => {},
+            else => if (boundaries.contains(item.value)) {
+                self.previous = null;
+            },
         }
         return null;
     }

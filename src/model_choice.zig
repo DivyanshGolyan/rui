@@ -9,8 +9,6 @@ const List = @import("widgets/List.zig");
 const picker = @import("model_picker.zig");
 const picker_view = @import("model_picker_view.zig");
 const catalog = @import("model_catalog.zig");
-const capability = @import("model_capability.zig");
-const model_effort = @import("model_effort.zig");
 const Editor = @import("DraftEditor.zig");
 const keymap = @import("keymap.zig");
 const keypress = @import("keypress.zig");
@@ -23,23 +21,7 @@ const lit = @import("widgets/lit.zig");
 const Self = @This();
 const RowInset = @import("widgets/RowInset.zig");
 
-pub const Snapshot = struct {
-    menu: ?*const picker.Menu = null,
-    revision: u64 = 0,
-    ready: bool = true,
-    limited: connection_names.NameSet = .{},
-
-    pub fn offer(self: *const Snapshot, provider: connection.Name, id: []const u8) ?picker.Offer {
-        return (self.menu orelse &fallback).offer(provider, id);
-    }
-
-    pub fn efforts(self: *const Snapshot, provider: ?connection.Name, id: []const u8) catalog.Efforts {
-        if (provider) |name| if (self.offer(name, id)) |item| return item.efforts;
-        var unlisted: catalog.Efforts = .full;
-        unlisted.remove(.persistent);
-        return unlisted;
-    }
-};
+pub const Snapshot = picker.Snapshot;
 pub const Source = struct {
     context: *anyopaque,
     read: *const fn (*anyopaque) Snapshot,
@@ -56,35 +38,11 @@ pub const Props = struct {
     quiet: vaxis.Style = .{ .dim = true },
 };
 
-fn builtInOffers(comptime fact: catalog.Entry) [provider_route.built_in_names.len]picker.Offer {
-    var offers: [provider_route.built_in_names.len]picker.Offer = undefined;
-    const chat = catalog.canChat(fact.provider, fact.id);
-    for (provider_route.built_in_names, &offers) |name, *offer| {
-        offer.* = .{
-            .provider = name,
-            .known = true,
-            .catalogued = true,
-            .context_window = fact.context_window,
-            .efforts = model_effort.offered(&.{fact}, .ofProvider(provider_route.builtInOf(name).?), fact.id),
-            .chat = chat,
-        };
-    }
-    return offers;
-}
-
-const fallback_entries = blk: {
-    @setEvalBranchQuota(1_000_000);
-    var entries: [capability.default_facts.len]picker.Entry = undefined;
-    for (capability.default_facts, &entries) |fact, *entry| entry.* = .{ .id = fact.id, .offers = &builtInOffers(fact) };
-    break :blk entries;
-};
-const fallback: picker.Menu = .{ .entries = &fallback_entries };
-
 props: Props = .{},
 state: step.State = .{},
 source: ?Source = null,
 revision: u64 = 0,
-menu: *const picker.Menu = &fallback,
+menu: *const picker.Menu = &picker.fallback,
 filter_drawn: bool = false,
 scroll: usize = 0,
 query_bytes: [catalog.max_model_bytes]u8 = undefined,
@@ -135,7 +93,7 @@ fn held(self: *const Self) step.Held {
     return .{
         .menu = self.menu,
         .revision = self.revision,
-        .fallback = self.menu == &fallback,
+        .fallback = self.menu == &picker.fallback,
         .focused = self.state.focus.selected() != null,
         .kept = self.kept_bytes[0..self.kept_len],
     };
@@ -148,7 +106,7 @@ pub fn open(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, c
 fn openWith(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, current: []const u8, accept_typed: bool) void {
     self.retireFrame();
     self.source = null;
-    self.menu = menu orelse &fallback;
+    self.menu = menu orelse &picker.fallback;
     self.editor = .initLocked(&self.query_bytes, .line_refusals_release);
     self.pasting = false;
     self.scroll = 0;
@@ -175,7 +133,7 @@ pub fn validate(self: *Self) bool {
     if (!self.state.active) return false;
     if (self.source) |source| {
         const snapshot = source.read(source.context);
-        const menu = snapshot.menu orelse &fallback;
+        const menu = snapshot.menu orelse &picker.fallback;
         const read: step.Read = .{ .menu = menu, .released = snapshot.menu == null, .revision = snapshot.revision };
         switch (step.settle(self.held(), read, self.context())) {
             .keep => {},
@@ -374,7 +332,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const targets = try ctx.arena.alloc(Hover.Rect, shown.len);
     for (targets, 0..) |*target, y| target.* = .{ .row = @intCast(y), .width = size.width };
     self.hover.targets = targets;
-    const limited = if (self.menu == &fallback) connection_names.NameSet{} else if (self.source) |source| source.read(source.context).limited else connection_names.NameSet{};
+    const limited = if (self.menu == &picker.fallback) connection_names.NameSet{} else if (self.source) |source| source.read(source.context).limited else connection_names.NameSet{};
     for (shown, 0..) |at, y| {
         const entry = self.menu.entries[at];
         const picked = self.row(entry).?;
@@ -669,7 +627,7 @@ test "SUI-246 Model choice lights the row Enter picks from the moment it opens, 
 }
 
 test "Model choice orders and draws shared IDs using the active connection's facts" {
-    var menu = try picker.read(std.testing.allocator,
+    var menu = try picker.read(std.testing.allocator, .idle,
         \\[{"connection":"codex","source":"live","catalog_provider":"one","models":[
         \\{"id":"alpha","known":true,"refused":[],"context_window":32000,"efforts":["low"]},
         \\{"id":"beta","known":false,"refused":[],"context_window":null,"efforts":[]}]},
@@ -1463,7 +1421,7 @@ test "SUI-186 a model on a limited connection says so and names another connecti
         try std.testing.expectEqual(is_limited, std.mem.indexOf(u8, rows[1], "limit reached on work") != null);
         try std.testing.expect(std.mem.indexOf(u8, rows[1], "try") == null);
     };
-    var limits: Limits = .{ .menu = &fallback, .limited = connection_names.NameSet.of(&.{work}) };
+    var limits: Limits = .{ .menu = &picker.fallback, .limited = connection_names.NameSet.of(&.{work}) };
     var choice: Self = .{};
     choice.openSource(.{ .context = &limits, .read = Limits.read }, work, "");
     const drawn = try choice.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 4 }, .cell_size = .{} });

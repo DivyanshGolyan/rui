@@ -363,13 +363,13 @@ fn adjacentSteps(reads: client.SessionReads, end: u64, key: Key, direction: @Fie
     if (page.facts.rowCount() == 0) return null;
     return switch (page.facts.row(0)) {
         .steps => |range| range,
-        .item => |one| if (View.isStep(&one.value)) feed_window.Steps.one(.{ .position = one.position, .ordinal = one.ordinal }, one.at) else null,
+        .item => |one| if (activity_facts.FeedRole.of(&one.value) == .step) feed_window.Steps.one(.{ .position = one.position, .ordinal = one.ordinal }, one.at) else null,
     };
 }
 
 fn stepAt(reads: client.SessionReads, key: Key, exact: *const protocol.ActivityFacts) !?feed_window.StepRange {
     const hit = &exact.items[0];
-    if (!View.isStep(&hit.value)) return null;
+    if (activity_facts.FeedRole.of(&hit.value) != .step) return null;
     var range = feed_window.Steps.one(key, hit.at);
     if (try adjacentSteps(reads, exact.end, key, .backward)) |previous| range = feed_window.Steps.join(previous, range);
     if (try adjacentSteps(reads, exact.end, key, .forward)) |next| range = feed_window.Steps.join(range, next);
@@ -466,6 +466,21 @@ fn readAccepted(requests: client.Requests, paths: *const @import("platform.zig")
     };
 }
 
+fn previousFailure(reads: client.SessionReads, view: protocol.ActivityPage.View, prior: ?u64, position: u64) !?u64 {
+    const previous = prior orelse return null;
+    if (view == .raw or previous + 1 == position) return previous;
+    const between = switch (try reads.activityPage(.{
+        .position = previous,
+        .end = position - 1,
+        .kinds = @import("timer_failures.zig").boundaries,
+        .limit = 1,
+    })) {
+        .page => |page| page,
+        .failure => |failure| return reads.failRead(failure),
+    };
+    return if (between.facts.count == 0) previous else null;
+}
+
 fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.Page) !void {
     const page = switch (try reads.activityPage(pageCursor(job, plan))) {
         .page => |page| page,
@@ -505,7 +520,7 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         };
         const previous_failure = failures.observe(item);
         var row = try scanItem(job, task, reads, &captures, holds_queue, item, offset, toggled) orelse continue;
-        if (row.error_copy) |*copy| copy.previous_failure = previous_failure;
+        if (row.error_copy) |*copy| copy.previous_failure = try previousFailure(reads, page.view, previous_failure, item.position);
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
@@ -701,7 +716,7 @@ fn watchedAdmission(page: *const activity_facts.Page, watched: ?[36]u8) ?@import
 
 fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.Captures, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    if (!FeedScan.considers(shownItem(item), toggled, key)) return null;
+    if (!FeedScan.considers(activity_facts.FeedRole.of(&item.value) != .hidden, toggled, key)) return null;
     var row = rowOf(item.*, key, offset, job.env.session);
     const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{
@@ -736,13 +751,6 @@ fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *
         .tool_result => |result| if (open) try collectImages(job, task, reads, result.content, row),
         else => {},
     }
-}
-
-fn shownItem(item: *const activity_facts.Item) bool {
-    return switch (item.value) {
-        .admission, .received, .user => |message| View.visibleMessage(message),
-        else => true,
-    };
 }
 
 fn messageContent(item: *const activity_facts.Item) content_value.Available {
@@ -1592,14 +1600,21 @@ const FakeHost = struct {
         };
         while (next) |row| {
             const value = self.item(row, end);
-            if (kinds.contains(std.meta.activeTag(value.value))) {
+            if (kinds.contains(std.meta.activeTag(value.value)) and (view == .raw or activity_facts.FeedRole.of(&value.value) != .hidden)) {
                 if (facts.rowCount() == limit) break;
-                if (view == .grouped and View.isStep(&value.value)) {
+                if (view == .grouped and activity_facts.FeedRole.of(&value.value) == .step) {
                     var range = feed_window.Steps.one(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
                     var after = step(row, end, direction);
                     while (after) |other| {
                         const neighbor = self.item(other, end);
-                        if (!View.isStep(&neighbor.value)) break;
+                        switch (activity_facts.FeedRole.of(&neighbor.value)) {
+                            .hidden => {
+                                after = step(other, end, direction);
+                                continue;
+                            },
+                            .step => {},
+                            else => break,
+                        }
                         const one = feed_window.Steps.one(.{ .position = neighbor.position, .ordinal = neighbor.ordinal }, neighbor.at);
                         range = if (direction == .forward) feed_window.Steps.join(range, one) else feed_window.Steps.join(one, range);
                         after = step(other, end, direction);
@@ -3682,7 +3697,7 @@ test "session_reads native queued personal bands preserve peer presentation and 
 }
 
 test "session_reads hides every background Action admission without fetching content" {
-    for ([_]bool{ false, true }) |held| {
+    for ([_]protocol.ActivityPage.View{ .raw, .grouped }) |view| for ([_]bool{ false, true }) |held| {
         for ([_]protocol.ActivityItem.Kind{ .received, .user }) |kind| for (std.enums.values(@FieldType(protocol.ActivityItem.Message, "state"))) |state| {
             if (kind == .user and state != .applied) continue;
             var background = FakeHost.message(7).admission;
@@ -3696,16 +3711,16 @@ test "session_reads hides every background Action admission without fetching con
             };
             const tail = [_]FakeHost.Tail{.{ .value = value }};
             var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .held = held, .refuse_content = true };
-            var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 } } };
+            var job: Job = .{ .request = .{ .opening = true, .feed_page = .{ .direction = .backward, .kinds = .all, .view = view, .started_from = null, .from = null }, .line_read = .{ .revision = 1, .end = 1 } } };
             try host.read(&job);
             try std.testing.expectEqual(@as(usize, 0), host.contents);
             try std.testing.expectEqual(@as(usize, 0), job.result.row_count);
             try std.testing.expectEqual(@as(u64, 0), job.result.queued.count);
             try std.testing.expect(job.result.queued_line == null);
-            try std.testing.expectEqualDeep(@as(?Key, .{ .position = 1 }), job.result.low);
+            try std.testing.expectEqualDeep(@as(?Key, if (view == .raw) .{ .position = 1 } else null), job.result.low);
             try std.testing.expectEqual(@as(u64, 1), job.result.cursor.position);
         };
-    }
+    };
 }
 
 test "session_reads queued summary ignores background Actions among person and peer Messages" {
@@ -3764,10 +3779,17 @@ test "session_reads advances through pages containing only hidden background Act
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 21, .held = true };
     var job: Job = .{ .request = .{ .line_read = .{ .revision = 1, .end = 21 } } };
     try host.read(&job);
+    try std.testing.expectEqual(@as(u64, 21), job.result.cursor.position);
+    try std.testing.expect(job.result.at_end and job.result.row_count == 0);
+    try std.testing.expectEqual(1, host.pages);
+    job.result = .{};
+    job.request.feed_page = .{ .direction = .forward, .kinds = .all, .view = .raw, .started_from = null, .from = null };
+    try host.read(&job);
     try std.testing.expectEqual(@as(usize, 0), job.result.row_count);
     try std.testing.expectEqual(@as(u64, 16), job.result.cursor.position);
     try std.testing.expect(!job.result.at_end);
     job.request.cursor = job.result.cursor;
+    job.request.feed_page = null;
     job.result = .{};
     try host.read(&job);
     try std.testing.expectEqual(@as(u64, 21), job.result.cursor.position);
@@ -4075,6 +4097,12 @@ test "a sparse tail reaches the feed before visible history through backward Act
     var host: FakeHost = .{ .history = 315, .history_users = true, .tail = &tail, .end = 331, .held = true };
     var job: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 331 } } };
     try host.read(&job);
+    try std.testing.expectEqual(16, job.result.row_count);
+    try std.testing.expectEqual(315, job.result.shownRows()[15].key.position);
+    try std.testing.expectEqual(1, host.pages);
+    job.result = .{};
+    job.request.feed_page = .{ .direction = .backward, .kinds = .all, .view = .raw, .started_from = null, .from = null };
+    try host.read(&job);
     try std.testing.expectEqual(0, job.result.row_count);
     try std.testing.expect(!job.result.at_start and job.result.at_end);
     try std.testing.expectEqual(316, job.result.low.?.position);
@@ -4247,7 +4275,7 @@ test "captured commands reuse Activity facts across direction, filtered pages an
             for ([_]u8{ 1, 16 }) |limit| {
                 var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{ input, "hidden", input, "hidden" } };
                 const edge: ?Key = if (backward and limit == 1) .{ .position = 4 } else null;
-                var job: Job = .{ .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
+                var job: Job = .{ .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .view = if (filtered) .grouped else .raw, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
                 try host.read(&job);
                 const expected: usize = if (limit == 1) 1 else 2;
                 try std.testing.expectEqual(expected, job.result.row_count);
@@ -4336,7 +4364,7 @@ test "captured commands continue through filtered and split pages and discard in
         for ([_]bool{ false, true }) |backward| {
             for ([_]u8{ 1, 16 }) |limit| {
                 const edge: ?Key = if (backward and !filtered) .{ .position = @as(u64, limit) + 1 } else null;
-                var job: Job = .{ .env = .{ .init = imageInit(std.testing.io) }, .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
+                var job: Job = .{ .env = .{ .init = imageInit(std.testing.io) }, .request = .{ .line_read = .{ .revision = 1, .end = tail.len }, .feed_page = .{ .direction = if (backward) .backward else .forward, .view = if (filtered) .grouped else .raw, .kinds = if (filtered) .visible else .all, .limit = limit, .started_from = edge, .from = edge } } };
                 var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len, .content_texts = &.{input} };
                 try host.read(&job);
                 try std.testing.expectEqual(1, job.result.row_count);
@@ -4381,7 +4409,7 @@ test "captured commands account for omitted source without binding a clipped lab
             if (expanded) try tools.set(.{ .position = 1 }, .{ .open = true });
             job.request.expansions = tools.read();
             try host.read(&job);
-            try std.testing.expectEqual(1, host.pages);
+            try std.testing.expectEqual(2, host.pages);
             var targets = std.mem.splitSequence(u8, host.shown, TerminalText.link_open);
             _ = targets.next();
             var count: usize = 0;
@@ -4413,8 +4441,14 @@ test "captured commands skip filtered gaps without a possible reference" {
 }
 
 test "timer failures in a backward Activity scan retain consecutive links and split on hidden success" {
-    var tail: [4]FakeHost.Tail = undefined;
+    var tail: [6]FakeHost.Tail = undefined;
     for (&tail, 1..) |*row, turn| {
+        if (turn == 5) {
+            var background = FakeHost.message(turn).admission;
+            background.origin = .{ .action = 19 };
+            row.* = .{ .value = .{ .received = background } };
+            continue;
+        }
         row.* = .{ .value = .{ .turn_ended = if (turn == 3) .{
             .session = try .from("k7m2qx"),
             .turn = turn,
@@ -4430,15 +4464,16 @@ test "timer failures in a backward Activity scan retain consecutive links and sp
             .code = try .from("provider_failure"),
             .content = null,
             .timer_update = true,
-            .timer_source = .{ .action_id = 9, .ordinal = if (turn == 4) 3 else turn, .settings_revision = 1 },
+            .timer_source = .{ .action_id = 9, .ordinal = if (turn == 6) 4 else if (turn == 4) 3 else turn, .settings_revision = 1 },
             .diagnostic = .{ .subject = .{ .model = .{ .operation = turn, .attempt = 1 } }, .observed_at = 42, .evidence = .{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded } } },
         } } };
     }
     var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
     var job: Job = .{ .env = .{ .session = "k7m2qx" }, .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = tail.len } } };
     try host.read(&job);
-    try std.testing.expectEqual(3, job.result.row_count);
-    for (job.result.rows[0..3], [_]?u64{ null, 1, null }) |row, expected| {
+    try std.testing.expectEqual(4, job.result.row_count);
+    try std.testing.expectEqual(3, host.pages);
+    for (job.result.rows[0..4], [_]?u64{ null, 1, null, 4 }) |row, expected| {
         try std.testing.expectEqual(expected, row.error_copy.?.previous_failure);
     }
 }

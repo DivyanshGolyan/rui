@@ -1786,7 +1786,7 @@
     "/v1/model-list": {
       "post": {
         "operationId": "modelList",
-        "summary": "The models each served connection offers.",
+        "summary": "List discovered models or resolve a single connection and model without discovery.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WireVersion"
@@ -11453,6 +11453,44 @@
               "connection",
               "instance",
               "generation"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "$ref": "#/components/schemas/WireVersion"
+              },
+              "kind": {
+                "const": "model_list"
+              },
+              "store": {
+                "type": "string",
+                "maxLength": 492,
+                "x-rui-max-bytes": 492
+              },
+              "mode": {
+                "const": "resolve"
+              },
+              "connection": {
+                "type": "string",
+                "maxLength": 16,
+                "x-rui-max-bytes": 16
+              },
+              "model": {
+                "type": "string",
+                "maxLength": 256,
+                "x-rui-max-bytes": 256
+              }
+            },
+            "required": [
+              "version",
+              "kind",
+              "store",
+              "mode",
+              "connection",
+              "model"
             ],
             "additionalProperties": false
           }

@@ -591,7 +591,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** The models each served connection offers. */
+        /** List discovered models or resolve a single connection and model without discovery. */
         post: operations["modelList"];
         delete?: never;
         options?: never;
@@ -2549,6 +2549,15 @@ export interface components {
             connection: string;
             instance: string;
             generation: components["schemas"]["Decimal"];
+        } | {
+            version: components["schemas"]["WireVersion"];
+            /** @constant */
+            kind: "model_list";
+            store: string;
+            /** @constant */
+            mode: "resolve";
+            connection: string;
+            model: string;
         };
         NamedPeer: {
             session: string;

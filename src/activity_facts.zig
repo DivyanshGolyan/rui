@@ -310,6 +310,52 @@ pub const PageWork = struct {
     }
 };
 
+pub const FeedRole = enum {
+    hidden,
+    watched,
+    row,
+    step,
+
+    pub const setting: session_settings.SessionField = .provider;
+    pub const published_tool: FeedRole = .step;
+
+    pub fn input(source: SourceKind, delivered: bool) FeedRole {
+        if (!source.personFacing()) return .hidden;
+        if (delivered) return if (source == .person) .row else .hidden;
+        return switch (source) {
+            .person => .watched,
+            .peer => .step,
+            else => .row,
+        };
+    }
+
+    pub fn ending(finished: bool) FeedRole {
+        return if (finished) .hidden else .row;
+    }
+
+    fn tool(sign: ToolPresentation.Sign) FeedRole {
+        return switch (sign) {
+            .finished, .sent, .failed, .stopped => published_tool,
+            .needs_you, .active => .row,
+        };
+    }
+
+    pub fn of(value: *const Item.Value) FeedRole {
+        return switch (value.*) {
+            .admission, .received, .user => |*message| input(message.origin.representative(), value.* == .user),
+            .tool_result => |*result| tool(result.presentation.sign),
+            .hosted_call => |*hosted| tool(hosted.presentation.sign),
+            .turn_ended => |*ended| ending(ended.ending.sign() == .finished),
+            .session_changed => |*change| if (change.field == setting) .row else .hidden,
+            .assistant, .stop => .row,
+            inline else => |_, kind| blk: {
+                comptime std.debug.assert(activity_read.roleOf(kind) == .detail);
+                break :blk .hidden;
+            },
+        };
+    }
+};
+
 pub const StepRange = struct {
     first: Search.Cursor,
     last: Search.Cursor,

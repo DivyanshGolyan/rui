@@ -218,7 +218,7 @@ pub fn catalogProviderFunction(context: ?*c.sqlite3_context, argc: c_int, argv: 
     const text = c.sqlite3_value_text(argv[0]);
     const length = c.sqlite3_value_bytes(argv[0]);
     if (text == null or length < 0) return c.sqlite3_result_null(context);
-    const provider = served.catalogProvider(text[0..@intCast(length)]) orelse return c.sqlite3_result_null(context);
+    const provider = served.binding(text[0..@intCast(length)]).provider orelse return c.sqlite3_result_null(context);
     c.sqlite3_result_text64(context, provider.ptr, provider.len, transient.destructor, c.SQLITE_UTF8);
 }
 

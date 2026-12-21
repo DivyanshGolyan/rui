@@ -1,13 +1,13 @@
 const std = @import("std");
-const protocol = @import("protocol.zig");
-const Observation = @import("model_observation.zig").Observation;
+const model_observation = @import("model_observation.zig");
+const Observation = model_observation.Observation;
 
-pub const Ending = union(enum) { listed, failed: protocol.ModelRefreshCause };
+pub const Ending = union(enum) { listed, failed: model_observation.Cause };
 
 pub const Refresh = struct {
     generation: u64 = 0,
     phase: Phase = .idle,
-    cause: protocol.ModelRefreshCause = .none,
+    cause: model_observation.Cause = .none,
 
     const Phase = enum { idle, queued, running, succeeded, unlisted, failed };
 
@@ -77,6 +77,98 @@ pub const Refresh = struct {
         };
     }
 };
+
+pub const Catalog = struct {
+    pub const Reason = enum { startup, use, manual };
+    pub const Result = enum { validated, failed };
+    const fresh_seconds = 24 * 60 * 60;
+    const retry_seconds = 60;
+
+    phase: enum { idle, queued, running, validated, failed } = .idle,
+    check_after: i64 = 0,
+
+    pub fn status(self: Catalog) model_observation.CatalogStatus {
+        return switch (self.phase) {
+            .queued, .running => .pending,
+            .idle => .idle,
+            .validated => .validated,
+            .failed => .failed,
+        };
+    }
+
+    const Event = union(enum) { ask: Reason, start, end: Result };
+
+    fn move(self: *Catalog, event: Event, now: i64) bool {
+        switch (event) {
+            .ask => |reason| {
+                if (self.status() == .pending or (reason == .use and now < self.check_after)) return false;
+                self.phase = .queued;
+            },
+            .start => {
+                if (self.phase != .queued) return false;
+                self.phase = .running;
+            },
+            .end => |result| {
+                std.debug.assert(self.phase == .running);
+                switch (result) {
+                    .validated => {
+                        self.phase = .validated;
+                        self.check_after = now +| fresh_seconds;
+                    },
+                    .failed => {
+                        self.phase = .failed;
+                        self.check_after = @max(self.check_after, now +| retry_seconds);
+                    },
+                }
+            },
+        }
+        return true;
+    }
+
+    pub fn ask(self: *Catalog, reason: Reason, now: i64) bool {
+        return self.move(.{ .ask = reason }, now);
+    }
+
+    pub fn start(self: *Catalog) bool {
+        return self.move(.start, 0);
+    }
+
+    pub fn finish(self: *Catalog, result: Result, now: i64) void {
+        _ = self.move(.{ .end = result }, now);
+    }
+};
+
+test "one catalog validation covers a day of use but not a manual check" {
+    var catalog_check: Catalog = .{};
+    try std.testing.expectEqual(.idle, catalog_check.status());
+    try std.testing.expect(catalog_check.ask(.use, 1));
+    try std.testing.expectEqual(.pending, catalog_check.status());
+    try std.testing.expect(!catalog_check.ask(.manual, 2));
+    try std.testing.expect(catalog_check.start());
+    try std.testing.expect(!catalog_check.start());
+    try std.testing.expect(!catalog_check.ask(.use, 3));
+    try std.testing.expectEqual(.pending, catalog_check.status());
+    catalog_check.finish(.validated, 10);
+    try std.testing.expectEqual(.validated, catalog_check.status());
+    const stale = 10 + 24 * 60 * 60;
+    try std.testing.expect(!catalog_check.ask(.use, stale - 1));
+    try std.testing.expect(catalog_check.ask(.use, stale));
+    try std.testing.expect(catalog_check.start());
+    catalog_check.finish(.failed, stale);
+    try std.testing.expectEqual(.failed, catalog_check.status());
+    try std.testing.expect(!catalog_check.ask(.use, stale + 59));
+    try std.testing.expect(catalog_check.ask(.use, stale + 60));
+    try std.testing.expect(catalog_check.start());
+    catalog_check.finish(.failed, stale + 61);
+    try std.testing.expect(catalog_check.ask(.manual, stale + 61));
+    try std.testing.expect(catalog_check.start());
+    catalog_check.finish(.validated, stale + 62);
+    try std.testing.expect(catalog_check.ask(.manual, stale + 62));
+    try std.testing.expect(catalog_check.start());
+    catalog_check.finish(.failed, stale + 63);
+    try std.testing.expect(!catalog_check.ask(.use, stale + 600));
+    try std.testing.expect(catalog_check.ask(.startup, stale + 600));
+}
 
 fn at(phase: Refresh.Phase, generation: u64) Refresh {
     return .{ .generation = generation, .phase = phase, .cause = if (phase == .failed) .refused else .none };
