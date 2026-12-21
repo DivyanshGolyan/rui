@@ -411,9 +411,7 @@ pub const Store = struct {
         var set: [Queue.set_max]Queue.SetItem = undefined;
         for (runs, set_lanes, inputs, ts, set[0..n]) |*run, lane, *input, *t, *slot| slot.* = run.setItem(lane, t, input, faults);
         self.queue().writeSet(set[0..n], Lane.driveSet);
-        for (runs, set[0..n], answers) |*run, slot, *answer| {
-            answer.* = if (slot.completion.lost()) Queue.lostAnswer(transition.Run(T).Answer, run.answer) else run.answer;
-        }
+        for (runs, set[0..n], answers) |*run, slot, *answer| answer.* = run.setAnswer(slot);
     }
 
     pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
@@ -2947,10 +2945,7 @@ pub const Store = struct {
         }
         if (n == 0) return;
         self.queue().writeSet(set[0..n], Lane.driveSet);
-        for (slots[0..n], set[0..n]) |*slot, done| {
-            const Answer = transition.Run(Settle).Answer;
-            results[slot.at] = if (done.completion.lost()) Queue.lostAnswer(Answer, slot.run.answer) else slot.run.answer;
-        }
+        for (slots[0..n], set[0..n]) |*slot, done| results[slot.at] = slot.run.setAnswer(done);
     }
 
     pub fn handActionToServer(self: *Store, binding: ActionAttemptBinding, handle: action_task_domain.Handle, faults: Faults) !void {
@@ -3956,10 +3951,7 @@ pub const Store = struct {
         }
         if (n == 0) return;
         self.queue().writeSet(set[0..n], Lane.driveSet);
-        for (slots[0..n], set[0..n]) |*slot, done| {
-            const Answer = transition.Run(Settle).Answer;
-            results[slot.at] = if (done.completion.lost()) Queue.lostAnswer(Answer, slot.run.answer) else slot.run.answer;
-        }
+        for (slots[0..n], set[0..n]) |*slot, done| results[slot.at] = slot.run.setAnswer(done);
     }
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?action_domain.BashReservation) !?ActionAttemptAdmission {
