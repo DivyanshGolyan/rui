@@ -17,7 +17,7 @@ fn openai(id: []const u8) runtime_catalog.Key {
     return .{ .provider = "openai", .id = id };
 }
 
-test "model fact selections page wide live keys without changing provider or generation" {
+test "other providers cost no catalog result space and wide live keys page within one generation" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -38,8 +38,20 @@ test "model fact selections page wide live keys without changing provider or gen
                 key.* = .{ .provider = provider, .id = id };
                 entries[i + 1] = .{ .provider = provider, .id = id, .context_window = @intCast(i + 10), .efforts = .{} };
             }
-            entries[0] = .{ .provider = "a", .id = keys[0].id, .context_window = 3, .efforts = .{} };
-            try storage.saveModelFacts(entries, null, null);
+            entries[0] = .{ .provider = "a", .id = keys[0].id, .context_window = 3, .output_limit = 1, .efforts = .init(.{ .high = true }) };
+            var bytes: [4096]u8 = undefined;
+            var room: std.heap.FixedBufferAllocator = .init(&bytes);
+            var baseline: ?usize = null;
+            for ([_]usize{ 1, entries.len }) |n| {
+                try storage.saveModelFacts(entries[0..n], null, null);
+                room.reset();
+                const read = TwinRounds.start(&storage);
+                const selected = try storage.readModelCatalog(room.allocator(), .{ .providers = &.{"a"} });
+                try std.testing.expectEqual(1, read.taken());
+                try std.testing.expectEqualDeep(@as([]const runtime_catalog.Entry, entries[0..1]), selected);
+                if (baseline) |used| try std.testing.expectEqual(used, room.end_index);
+                baseline = room.end_index;
+            }
             const picked = try storage.readModelCatalog(a, .{ .providers = &.{"a"}, .keys = keys });
             try std.testing.expectEqualDeep(@as([]const runtime_catalog.Entry, entries), picked);
         }

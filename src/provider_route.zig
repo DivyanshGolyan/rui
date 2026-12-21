@@ -158,10 +158,11 @@ pub const Binding = struct {
     direct: ?Provider = null,
 
     pub fn builtIn(name: connection.Name) Binding {
-        const provider = builtInOf(name) orelse return .{};
-        return switch (provider) {
-            .codex, .openai, .chatgpt => .{ .provider = "openai", .direct = provider },
-        };
+        return adapter(builtInOf(name) orelse return .{});
+    }
+
+    fn adapter(provider: Provider) Binding {
+        return .{ .provider = provider.facts().catalog_provider, .direct = provider };
     }
 
     fn configured(policy: *const connection.Connection) Binding {
@@ -173,11 +174,11 @@ pub const Binding = struct {
 
     fn firstParty(policy: *const connection.Connection) Binding {
         if (official(policy.base_url, provider_name.api_host)) {
-            return .{ .provider = "openai", .direct = if (policy.credential == .oauth) .chatgpt else .openai };
+            return adapter(if (policy.credential == .oauth) .chatgpt else .openai);
         }
         if (official(policy.base_url, provider_name.anthropic_host)) return .{ .provider = "anthropic" };
         if (policy.credential == .@"openai-device" and official(policy.base_url, provider_name.managed_host)) {
-            return .{ .provider = "openai", .direct = .codex };
+            return adapter(.codex);
         }
         return .{};
     }
