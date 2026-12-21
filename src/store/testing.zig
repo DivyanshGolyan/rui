@@ -513,8 +513,12 @@ pub const TestingStoreOptions = struct {
 pub const openLiveMysql = mysql_testing.openLive;
 
 pub fn interruptMysqlGroup(storage: *Store) !void {
-    try storage.queue().write(mysql_testing.insertHeld, storage.testingLane(), .{9000500});
-    const engine = &engineOf(storage.testingLane()).mysql;
+    try interruptMysqlGroupOn(storage, storage.testingLane(), 9000500);
+}
+
+pub fn interruptMysqlGroupOn(storage: *Store, lane: *store_core.Lane, id: u64) !void {
+    try storage.queue().write(mysql_testing.insertHeld, lane, .{id});
+    const engine = &engineOf(lane).mysql;
     try std.testing.expect(engine.inTransaction());
     try std.testing.expectEqual(.done, @import("os").socket.shutdown(engine.state.connection.fd, std.c.SHUT.RDWR));
 }

@@ -875,9 +875,27 @@ pub const Store = struct {
 
     fn requestAllHeld(first: *Lane, cause: CommitCause) SettleAsk {
         const self = first.host;
+        var refs: [compiled_lanes]*Lane = undefined;
+        const all = self.laneRefs(&refs);
+        var blocked: [compiled_lanes]?Queue.Proof = undefined;
+        var open_lanes: [compiled_lanes]*Lane = undefined;
+        var open_count: usize = 0;
+        for (all, 0..) |lane, i| {
+            blocked[i] = blockedProof(lane);
+            if (blocked[i] != null) continue;
+            open_lanes[open_count] = lane;
+            open_count += 1;
+        }
+        var closed: [compiled_lanes]bool = undefined;
+        closeGroups(open_lanes[0..open_count], cause, null, closed[0..open_count]);
         var asked: SettleAsk = .{};
-        for (self.lanes()) |*lane| {
-            const proof = requestObservation(lane, cause, null);
+        var next: usize = 0;
+        for (all, blocked[0..all.len]) |lane, pre| {
+            const proof = if (pre) |known| known else blk: {
+                const ticket = requestTicket(lane, closed[next]);
+                next += 1;
+                break :blk proofOf(lane, ticket);
+            };
             asked.proofs[asked.count] = proof;
             asked.count += 1;
             const fenced = switch (proof) {
@@ -930,13 +948,22 @@ pub const Store = struct {
     }
 
     fn requestObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Proof {
+        if (blockedProof(lane)) |blocked| return blocked;
+        return proofOf(lane, requestDurable(lane, cause, follow));
+    }
+
+    fn blockedProof(lane: *Lane) ?Queue.Proof {
         const self = lane.host;
         rewindLost(lane);
         if (lane.redoPending() and self.queue().defers()) return .{ .settled = .failed };
         if (self.isFenced()) return .{ .settled = if (lane.engine == .mysql) .committed_but_fenced else .failed };
-        const ticket = requestDurable(lane, cause, follow) orelse return .{ .settled = .failed };
-        if (lane.syncer.durable(ticket.serial)) return .{ .settled = .durable };
-        return .{ .pending = ticket.serial };
+        return null;
+    }
+
+    fn proofOf(lane: *Lane, ticket: ?Ticket) Queue.Proof {
+        const known = ticket orelse return .{ .settled = .failed };
+        if (lane.syncer.durable(known.serial)) return .{ .settled = .durable };
+        return .{ .pending = known.serial };
     }
 
     fn waitObservation(lane: *Lane, serial: Serial) Queue.Settlement {
@@ -1024,32 +1051,96 @@ pub const Store = struct {
         }
     }
 
-    fn closeAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
-        const self = first.host;
-        var failure: ?error{StoreFenced} = null;
-        for (self.lanes()) |*lane| {
-            closeGroupHeld(lane, cause, null) catch |err| {
-                if (failure == null) failure = err;
-                if (self.isFenced()) break;
-            };
-        }
-        if (failure) |err| return err;
+    fn laneRefs(self: *Store, buf: *[compiled_lanes]*Lane) []*Lane {
+        const slots = self.lanes();
+        for (slots, buf[0..slots.len]) |*lane, *slot| slot.* = lane;
+        return buf[0..slots.len];
     }
 
-    fn closeGroupHeld(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
-        const self = lane.host;
-        std.debug.assert(self.queue().owned());
-        rewindLost(lane);
-        if (!write_batch.outlived(lane.shard.batch)) return;
-        var executor: BatchExecutor = .{ .lane = lane, .follow = follow };
-        if (executor.finishGroup(null, cause)) return;
-        rewindLost(lane);
-        return error.StoreFenced;
+    fn closeAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
+        const self = first.host;
+        var refs: [compiled_lanes]*Lane = undefined;
+        const all = self.laneRefs(&refs);
+        var closed: [compiled_lanes]bool = undefined;
+        closeGroups(all, cause, null, closed[0..all.len]);
+        if (std.mem.indexOfScalar(bool, closed[0..all.len], false) != null) return error.StoreFenced;
+    }
+
+    /// Closes the open commit group of every lane in `lanes` as one set. Each
+    /// lane's `before` state is applied first, then all COMMITs are sent before
+    /// any is waited on, so the MySQL commit waits overlap. `ok[i]` is false when
+    /// lane `i`'s group did not commit; a lane with no outlived group is ok.
+    fn closeGroups(set: []const *Lane, cause: CommitCause, follow: ?*PreflightRead, ok: []bool) void {
+        comptime std.debug.assert(@sizeOf([compiled_lanes]GroupCommit) <= 40 * 1024);
+        std.debug.assert(set.len <= compiled_lanes and ok.len == set.len);
+        std.debug.assert(follow == null or set.len == 1);
+        if (set.len == 0) return;
+        var executors: [compiled_lanes]BatchExecutor = undefined;
+        var plans: [compiled_lanes]?write_batch.FinishPlan = @splat(null);
+        var cuts: [compiled_lanes]?Syncer.Cut = @splat(null);
+        var outcomes: [compiled_lanes]anyerror!void = undefined;
+        for (set, ok, 0..) |lane, *done, i| {
+            std.debug.assert(lane.host.queue().owned());
+            rewindLost(lane);
+            done.* = true;
+            outcomes[i] = {};
+            if (!write_batch.outlived(lane.shard.batch)) continue;
+            executors[i] = .{ .lane = lane, .follow = follow };
+            const plan: write_batch.FinishPlan = write_batch.finish(lane.shard.batch, null);
+            if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(null, cause);
+            cuts[i] = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
+            plans[i] = plan;
+            write_batch.beginFinish(&executors[i], plan);
+        }
+        var closing: [compiled_lanes]GroupCommit = undefined;
+        var members: [compiled_lanes]engine_api.Member = undefined;
+        var in_set: [compiled_lanes]bool = @splat(false);
+        var member_count: usize = 0;
+        var lead: ?*Lane = null;
+        for (set, 0..) |lane, i| {
+            const plan = plans[i] orelse continue;
+            if (plan.result != .commit) continue;
+            if (lane.engine != .mysql) {
+                outcomes[i] = executors[i].finishCommit();
+                continue;
+            }
+            closing[i].start(lane, follow) catch |err| {
+                outcomes[i] = err;
+                continue;
+            };
+            members[member_count] = engine_api.Member.of(GroupCommit, &closing[i], &lane.engine);
+            member_count += 1;
+            in_set[i] = true;
+            lead = lead orelse lane;
+        }
+        if (lead) |first| Lane.driveMembers(first, members[0..member_count]);
+        for (0..set.len) |i| if (in_set[i]) {
+            if (closing[i].executor.failure) |err| {
+                outcomes[i] = err;
+            } else {
+                outcomes[i] = {};
+            }
+        };
+        for (set, 0..) |lane, i| {
+            const plan = plans[i] orelse continue;
+            const finished = write_batch.endFinish(&executors[i], plan, outcomes[i]);
+            if (finished) if (cuts[i]) |cut| lane.landGroupTickets(cut);
+            if (plan.result != .hold) executors[i].endTransaction();
+            lane.releaseBulkMemory(.batch_finished);
+            ok[i] = finished;
+            if (!finished) rewindLost(lane);
+        }
     }
 
     fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
+        var closed: [1]bool = undefined;
+        closeGroups(&.{lane}, cause, follow, &closed);
+        return requestTicket(lane, closed[0]);
+    }
+
+    fn requestTicket(lane: *Lane, closed: bool) ?Ticket {
         const self = lane.host;
-        closeGroupHeld(lane, cause, follow) catch if (self.isFenced() or lane.engine.batches()) return null;
+        if (!closed and (self.isFenced() or lane.engine.batches())) return null;
         const serial = lane.syncer.request(&lane.engine, self.commitGeneration()) orelse return null;
         return ticketOf(lane, serial);
     }
@@ -4320,29 +4411,33 @@ pub const Lane = struct {
         comptime std.debug.assert(Queue.set_max <= engine_api.max_awaited);
         var members: [Queue.set_max]engine_api.Member = undefined;
         var count: usize = 0;
+        var lead: ?*Lane = null;
         for (set) |item| {
             if (!item.began) continue;
+            const lane: *Lane = fromContext(item.context);
             members[count] = .{
                 .context = item.run,
                 .advance = item.advance,
                 .answered = item.answered,
                 .awaitAnswer = item.awaitAnswer,
-                .lane = &fromContext(item.context).engine,
+                .lane = &lane.engine,
             };
+            lead = lead orelse lane;
             count += 1;
         }
         if (count == 0) return;
+        driveMembers(lead orelse unreachable, members[0..count]);
+    }
+
+    fn driveMembers(lead: *Lane, members: []const engine_api.Member) void {
         if (comptime !metrics_enabled) {
-            engine_api.driveSet(members[0..count]);
+            engine_api.driveSet(members);
             return;
         }
-        const lane: *Lane = for (set) |item| {
-            if (item.began) break fromContext(item.context);
-        } else unreachable;
-        const io: std.Io = lane.host.io;
+        const io: std.Io = lead.host.io;
         const started: std.Io.Timestamp = std.Io.Clock.awake.now(io);
-        engine_api.driveSet(members[0..count]);
-        lane.noteSet(count, @intCast(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
+        engine_api.driveSet(members);
+        lead.noteSet(members.len, @intCast(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
     }
 
     pub fn forgetEmptyMail(lane: *Lane) void {
@@ -5087,6 +5182,15 @@ pub const GroupCommit = struct {
             closing.executor.failure = err;
         };
         closing.delay.hold();
+    }
+
+    pub fn settled(closing: *GroupCommit) bool {
+        if (closing.delay.pending() or !closing.answered()) {
+            if (@import("builtin").is_test) transition.Delay.note(GroupCommit);
+            return false;
+        }
+        closing.receive() catch {};
+        return true;
     }
 
     pub fn advance(closing: *GroupCommit) transition.Progress(EngineFailure!void) {
