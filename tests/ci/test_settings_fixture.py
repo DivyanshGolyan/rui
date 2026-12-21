@@ -1,11 +1,14 @@
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
+from mcp_sdk import prepare  # noqa: E402
 import settings_fixture  # noqa: E402
 
 
@@ -82,16 +85,8 @@ class SettingsRefusalTest(unittest.TestCase):
                 settings_fixture.refusal(SimpleNamespace(returncode=0))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-
 class RealMcpSdkFixtureTest(unittest.TestCase):
     def test_acceptance_never_installs_the_sdk_and_names_the_preparation_step(self):
-        import os
-        import tempfile
-        from mcp_sdk import prepare
         with tempfile.TemporaryDirectory() as directory:
             bin_dir = Path(directory) / "bin"
             bin_dir.mkdir()
@@ -109,3 +104,7 @@ class RealMcpSdkFixtureTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "requires Node"):
                 prepare.available(True, no_node)
             self.assertFalse(prepare.available(False, no_node))
+
+
+if __name__ == "__main__":
+    unittest.main()

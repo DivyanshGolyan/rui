@@ -47,10 +47,6 @@ runs:
       if: ${{ steps.requirements.outputs.node == 'true' }}
       with:
         node-version: '22'
-        cache: npm
-        cache-dependency-path: |
-          clients/ts/package-lock.json
-          tests/integration/mcp_sdk/package-lock.json
     - name: Install the TypeScript client's dependencies
       if: ${{ steps.requirements.outputs.node == 'true' }}
       shell: bash
