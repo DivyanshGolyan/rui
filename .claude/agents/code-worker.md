@@ -1,9 +1,8 @@
 ---
-name: haiku-worker
+name: code-worker
 description: Implements one small, fully briefed unit of Rui work (code, tests, docs) and reports what it changed and verified. Use for every code-writing delegate.
-model: haiku
+model: claude-sonnet-5-5
 effort: high
-autoCompactWindow: 100000
 tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 
