@@ -312,34 +312,6 @@ fn nodeItem(i: usize) ItemId {
 
 const Here = struct { holder: ItemId, scope: ItemId, locals: *const Infer.Locals };
 
-const max_hops = 16;
-
-const LocalAlias = struct { name: []const u8, token: Ast.TokenIndex, last: Ast.TokenIndex, init: Ast.Node.Index };
-
-fn localAliases(arena: Allocator, ast: *const Ast) Allocator.Error![]const LocalAlias {
-    var found: std.ArrayList(LocalAlias) = .empty;
-    for (0..ast.nodes.len) |i| {
-        const block = nodeAt(i);
-        var buffer: [2]Ast.Node.Index = undefined;
-        const statements = ast.blockStatements(&buffer, block) orelse continue;
-        for (statements) |statement| {
-            const decl = ast.fullVarDecl(statement) orelse continue;
-            if (ast.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.type_node.unwrap() != null) continue;
-            const init = decl.ast.init_node.unwrap() orelse continue;
-            if (!syntax.isAlias(ast, init)) continue;
-            const name = decl.ast.mut_token + 1;
-            try found.append(arena, .{ .name = ast.tokenSlice(name), .token = name, .last = ast.lastToken(block), .init = init });
-        }
-    }
-    return found.items;
-}
-
-fn rootOf(ast: *const Ast, node: Ast.Node.Index) Ast.Node.Index {
-    var current = node;
-    while (ast.nodeTag(current) == .field_access) current = ast.nodeData(current).node_and_token[0];
-    return current;
-}
-
 const Pass = struct {
     arena: Allocator,
     items: *const Items.Items,
@@ -357,10 +329,8 @@ const Pass = struct {
     expected: std.AutoHashMapUnmanaged(Ast.Node.Index, TypeRef) = .empty,
     member_names: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     in_tests: ?InTests = null,
-    aliases: []const LocalAlias = &.{},
 
     fn run(self: *Pass, refs: *std.ArrayList(Reference)) Allocator.Error!void {
-        self.aliases = try localAliases(self.arena, self.ast);
         try self.markMemberNames();
         try self.markAccess();
         for (0..max_rounds) |_| {
@@ -484,35 +454,7 @@ const Pass = struct {
     fn receiverOffset(self: *const Pass, at: Here, fn_expr: Ast.Node.Index, callee: ItemId) usize {
         if (self.ast.nodeTag(fn_expr) != .field_access or !self.items.get(callee).takesSelf()) return 0;
         const base = self.ast.nodeData(fn_expr).node_and_token[0];
-        return if (self.resolveRef(at.scope, base, 0) == null) 1 else 0;
-    }
-
-    fn localAlias(self: *const Pass, token: Ast.TokenIndex, name: []const u8) ?LocalAlias {
-        var best: ?LocalAlias = null;
-        for (self.aliases) |alias| {
-            if (alias.token >= token or token > alias.last or !std.mem.eql(u8, alias.name, name)) continue;
-            if (best == null or alias.token > best.?.token) best = alias;
-        }
-        return best;
-    }
-
-    fn resolveRef(self: *const Pass, scope: ItemId, node: Ast.Node.Index, hops: u32) ?ItemId {
-        const root = rootOf(self.ast, node);
-        const alias = if (self.ast.nodeTag(root) == .identifier)
-            self.localAlias(self.ast.nodeMainToken(root), self.ast.tokenSlice(self.ast.nodeMainToken(root)))
-        else
-            null;
-        const found = alias orelse return Names.resolvePath(self.items, self.sources, scope, self.file, node);
-        if (hops >= max_hops) return null;
-        switch (self.ast.nodeTag(node)) {
-            .identifier => return self.resolveRef(scope, found.init, hops + 1),
-            .field_access => {
-                const base, const name = self.ast.nodeData(node).node_and_token;
-                const owner = self.resolveRef(scope, base, hops) orelse return null;
-                return Names.member(self.items, self.sources, owner, self.ast.tokenSlice(name));
-            },
-            else => return null,
-        }
+        return if (Names.resolvePath(self.items, self.sources, at.scope, self.file, base) == null) 1 else 0;
     }
 
     fn expectFields(self: *Pass, at: Here, node: Ast.Node.Index) Allocator.Error!bool {
@@ -561,7 +503,7 @@ const Pass = struct {
             switch (self.ast.nodeTag(node)) {
                 .identifier => {
                     if (self.member_names.contains(node)) continue;
-                    if (self.resolveRef(at.scope, node, 0)) |item| {
+                    if (Names.resolvePath(self.items, self.sources, at.scope, self.file, node)) |item| {
                         try self.add(refs, at, item, self.ast.nodeMainToken(node), .copy);
                     }
                 },
@@ -587,7 +529,7 @@ const Pass = struct {
 
     fn fieldUse(self: *Pass, refs: *std.ArrayList(Reference), at: Here, node: Ast.Node.Index) Allocator.Error!void {
         const base, const name = self.ast.nodeData(node).node_and_token;
-        if (self.resolveRef(at.scope, node, 0)) |item| {
+        if (Names.resolvePath(self.items, self.sources, at.scope, self.file, node)) |item| {
             return self.add(refs, at, item, name, .copy);
         }
         self.stats.receivers += 1;

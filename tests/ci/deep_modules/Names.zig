@@ -2,6 +2,7 @@ const std = @import("std");
 const Ast = std.zig.Ast;
 const Items = @import("Items.zig");
 const Sources = @import("Sources.zig");
+const syntax = @import("ItemSyntax.zig");
 const ItemId = Items.ItemId;
 const FileId = Sources.FileId;
 
@@ -11,38 +12,75 @@ pub fn resolvePath(items: *const Items.Items, sources: *const Sources, scope: It
     return resolveNode(items, sources, scope, file, node, 0);
 }
 
+pub const LocalAlias = struct { name: []const u8, token: Ast.TokenIndex, last: Ast.TokenIndex, init: Ast.Node.Index };
+
+pub fn localAliases(arena: Allocator, ast: *const Ast) Allocator.Error![]const LocalAlias {
+    var found: std.ArrayList(LocalAlias) = .empty;
+    for (0..ast.nodes.len) |i| {
+        const block: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        var buffer: [2]Ast.Node.Index = undefined;
+        const statements = ast.blockStatements(&buffer, block) orelse continue;
+        for (statements) |statement| {
+            const decl = ast.fullVarDecl(statement) orelse continue;
+            if (ast.tokenTag(decl.ast.mut_token) != .keyword_const or decl.ast.type_node.unwrap() != null) continue;
+            const init = decl.ast.init_node.unwrap() orelse continue;
+            if (!syntax.isAlias(ast, init)) continue;
+            try found.append(arena, .{ .name = ast.tokenSlice(decl.ast.mut_token + 1), .token = decl.ast.mut_token, .last = ast.lastToken(block), .init = init });
+        }
+    }
+    return found.items;
+}
+
+pub fn localAliasTarget(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, decl: Ast.TokenIndex) ?ItemId {
+    for (items.local_aliases[@backingInt(file)]) |alias| {
+        if (alias.token == decl) return resolveNode(items, sources, scope, file, alias.init, 0);
+    }
+    return null;
+}
+
+fn localAliasAt(items: *const Items.Items, file: FileId, use: Ast.TokenIndex, name: []const u8) ?LocalAlias {
+    var best: ?LocalAlias = null;
+    for (items.local_aliases[@backingInt(file)]) |alias| {
+        if (alias.token >= use or use > alias.last or !std.mem.eql(u8, alias.name, name)) continue;
+        if (best == null or alias.token > best.?.token) best = alias;
+    }
+    return best;
+}
+
 pub fn resolveToLastAlias(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?ItemId {
-    var found = resolveOneHop(items, sources, scope, file, node) orelse return null;
+    var found = resolveOneHop(items, sources, scope, file, node, 0) orelse return null;
     var hops: u32 = 0;
     while (items.get(found).kind == .alias and hops < max_hops) : (hops += 1) {
         const alias = items.get(found);
         const value = alias.alias_of orelse return found;
-        found = resolveOneHop(items, sources, alias.parent orelse return found, alias.file, value) orelse return found;
+        found = resolveOneHop(items, sources, alias.parent orelse return found, alias.file, value, 0) orelse return found;
     }
     return found;
 }
 
-fn resolveOneHop(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?ItemId {
+fn resolveOneHop(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index, hops: u32) ?ItemId {
     const ast = &sources.files[@backingInt(file)].ast;
     return switch (ast.nodeTag(node)) {
-        .identifier => lookupName(items, scope, ast.tokenSlice(ast.nodeMainToken(node))),
+        .identifier => {
+            const token = ast.nodeMainToken(node);
+            if (localAliasAt(items, file, token, ast.tokenSlice(token))) |alias| {
+                if (hops >= max_hops) return null;
+                return resolveOneHop(items, sources, scope, file, alias.init, hops + 1);
+            }
+            return lookupName(items, scope, ast.tokenSlice(token));
+        },
         .field_access => {
             const base_node, const name_token = ast.nodeData(node).node_and_token;
-            const base = resolveNode(items, sources, scope, file, base_node, 0) orelse return null;
+            const base = resolveNode(items, sources, scope, file, base_node, hops) orelse return null;
             return Items.lookup(items, base, ast.tokenSlice(name_token));
         },
-        else => resolveNode(items, sources, scope, file, node, 0),
+        else => resolveNode(items, sources, scope, file, node, hops),
     };
 }
 
 pub fn chaseAlias(items: *const Items.Items, sources: *const Sources, item: ItemId) ?ItemId {
     if (items.get(item).kind != .alias) return item;
     return resolveAlias(items, sources, item, 0);
-}
-
-pub fn member(items: *const Items.Items, sources: *const Sources, owner: ItemId, name: []const u8) ?ItemId {
-    const found = Items.lookup(items, owner, name) orelse return null;
-    return settle(items, sources, found, 0);
 }
 
 fn resolveAlias(items: *const Items.Items, sources: *const Sources, alias: ItemId, hops: u32) ?ItemId {
@@ -62,7 +100,12 @@ fn resolveNode(items: *const Items.Items, sources: *const Sources, scope: ItemId
     const ast = &sources.files[@backingInt(file)].ast;
     switch (ast.nodeTag(node)) {
         .identifier => {
-            const found = lookupName(items, scope, ast.tokenSlice(ast.nodeMainToken(node))) orelse return null;
+            const token = ast.nodeMainToken(node);
+            if (localAliasAt(items, file, token, ast.tokenSlice(token))) |alias| {
+                if (hops >= max_hops) return null;
+                return resolveNode(items, sources, scope, file, alias.init, hops + 1);
+            }
+            const found = lookupName(items, scope, ast.tokenSlice(token)) orelse return null;
             return settle(items, sources, found, hops);
         },
         .field_access => {
@@ -135,6 +178,16 @@ fn pathOf(arena: Allocator, items: *const Items.Items, id: ItemId) ![]const u8 {
 
 fn nodeWithSource(ast: *const Ast, text: []const u8) ?Ast.Node.Index {
     for (0..ast.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        if (std.mem.eql(u8, ast.getNodeSource(node), text)) return node;
+    }
+    return null;
+}
+
+fn lastNodeWithSource(ast: *const Ast, text: []const u8) ?Ast.Node.Index {
+    var i = ast.nodes.len;
+    while (i > 0) {
+        i -= 1;
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         if (std.mem.eql(u8, ast.getNodeSource(node), text)) return node;
     }
@@ -249,4 +302,96 @@ test "chaseAlias follows re-exports and gives up on cycles" {
     try testing.expectEqual(@as(?ItemId, thing), chaseAlias(items, sources, thing));
     const loop = scopeAt(items, loaded.main, "Outer.Holder.Loop_a");
     try testing.expectEqual(@as(?ItemId, null), chaseAlias(items, sources, loop));
+}
+
+const alias_main_text =
+    \\const ns = @import("b.zig");
+    \\pub fn run() void {
+    \\    {
+    \\        const T = ns.Thing;
+    \\        _ = T;
+    \\        var v: T.Inner = undefined;
+    \\        _ = &v;
+    \\        T.consume();
+    \\    }
+    \\}
+    \\pub fn later() void {
+    \\    _ = T.consume;
+    \\}
+    \\
+;
+
+const alias_b_text =
+    \\pub const Thing = struct {
+    \\    pub const Inner = struct {};
+    \\    pub fn consume() void {}
+    \\};
+    \\
+;
+
+test "a function-local alias resolves a direct reference to what its initializer names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loaded = try loadFixture(a, &.{
+        .{ .path = "src/main.zig", .text = alias_main_text },
+        .{ .path = "src/b.zig", .text = alias_b_text },
+    });
+    const items = &loaded.items;
+    const sources = &loaded.sources;
+    const ast = &sources.files[@backingInt(loaded.main)].ast;
+    const scope = scopeAt(items, loaded.main, "run");
+    const node = nodeWithSource(ast, "T") orelse return error.TestNodeMissing;
+    const id = resolvePath(items, sources, scope, loaded.main, node) orelse return error.TestExpectedItem;
+    try testing.expectEqualStrings("b.Thing", try pathOf(a, items, id));
+}
+
+test "a call through a function-local alias resolves to the aliased function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loaded = try loadFixture(a, &.{
+        .{ .path = "src/main.zig", .text = alias_main_text },
+        .{ .path = "src/b.zig", .text = alias_b_text },
+    });
+    const items = &loaded.items;
+    const sources = &loaded.sources;
+    const ast = &sources.files[@backingInt(loaded.main)].ast;
+    const scope = scopeAt(items, loaded.main, "run");
+    const node = nodeWithSource(ast, "T.consume") orelse return error.TestNodeMissing;
+    const id = resolvePath(items, sources, scope, loaded.main, node) orelse return error.TestExpectedItem;
+    try testing.expectEqualStrings("b.Thing.consume", try pathOf(a, items, id));
+}
+
+test "an explicit type through a function-local alias resolves to the nested type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loaded = try loadFixture(a, &.{
+        .{ .path = "src/main.zig", .text = alias_main_text },
+        .{ .path = "src/b.zig", .text = alias_b_text },
+    });
+    const items = &loaded.items;
+    const sources = &loaded.sources;
+    const ast = &sources.files[@backingInt(loaded.main)].ast;
+    const scope = scopeAt(items, loaded.main, "run");
+    const node = nodeWithSource(ast, "T.Inner") orelse return error.TestNodeMissing;
+    const id = resolvePath(items, sources, scope, loaded.main, node) orelse return error.TestExpectedItem;
+    try testing.expectEqualStrings("b.Thing.Inner", try pathOf(a, items, id));
+}
+
+test "a function-local alias is unknown outside the block that declares it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loaded = try loadFixture(a, &.{
+        .{ .path = "src/main.zig", .text = alias_main_text },
+        .{ .path = "src/b.zig", .text = alias_b_text },
+    });
+    const items = &loaded.items;
+    const sources = &loaded.sources;
+    const ast = &sources.files[@backingInt(loaded.main)].ast;
+    const scope = scopeAt(items, loaded.main, "later");
+    const node = lastNodeWithSource(ast, "T.consume") orelse return error.TestNodeMissing;
+    try testing.expectEqual(@as(?ItemId, null), resolvePath(items, sources, scope, loaded.main, node));
 }
