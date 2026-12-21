@@ -1,4 +1,5 @@
 import ast
+import functools
 import json
 import re
 import os
@@ -1535,6 +1536,37 @@ class SelectionTest(unittest.TestCase):
                 with self.subTest(paths=paths, phase=phase):
                     skips = select(paths, phase, AVAILABLE)["policy_skips"]
                     self.assertEqual(set(short_names(skips)), every - run)
+
+    def test_each_policy_self_check_is_selected_by_every_module_it_imports(self):
+        @functools.cache
+        def imported(path, source):
+            names = set()
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.Import):
+                    names.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    names.add(node.module)
+            files = (next((file for folder in ("tests/ci", "tests/integration")
+                           if (file := ROOT / folder / f"{name}.py").is_file()), None) for name in names)
+            return {file.relative_to(ROOT).as_posix() for file in files if file}
+
+        for unit, _ in POLICY_SELF_CHECKS:
+            root = f"tests/ci/{unit.partition('.')[0]}.py"
+            pending = [(root, unit_source(unit))]
+            if unit.startswith("test_verify_rui"):
+                script = ".claude/skills/verify-rui/scripts/verify-rui"
+                pending.append((script, (ROOT / script).read_text()))
+            reached = set()
+            while pending:
+                path, source = pending.pop()
+                reached.add(path)
+                for found in imported(path, source) - reached:
+                    reached.add(found)
+                    pending.append((found, (ROOT / found).read_text()))
+            missed = sorted(path for path in reached
+                            if not path.startswith("tests/ci/") and unit in unchanged_self_checks([path]))
+            with self.subTest(unit=unit):
+                self.assertEqual(missed, [])
 
     def test_ci_policy_does_not_make_build_qualification_universal(self):
         for path in (".github/workflows/check.yml",

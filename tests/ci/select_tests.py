@@ -661,19 +661,23 @@ CI_CODE_INPUTS = ("tests/ci/*", ".github/*")
 BUILD_INPUTS = (*CI_CODE_INPUTS, "build.zig", "build.zig.zon", "build/*")
 RELEASE_INPUTS = (*CI_CODE_INPUTS, "release/*", "install.sh", "src/download_policy.zig",
                   "tests/integration/os_semantics.py")
-HOST_FIXTURE_INPUTS = (*BUILD_INPUTS, "openapi.json", "release/platforms.json", "src/http/http.zig",
-                       "src/store/migrations.zig",
-                       "tests/integration/host_process.py", "tests/integration/live_engines.py",
+HOST_PROCESS_INPUTS = ("tests/integration/host_process.py", "tests/integration/live_engines.py",
                        "tests/integration/network_variables.py", "tests/integration/os_semantics.py",
                        "tests/integration/pause_client.py")
+HOST_FIXTURE_INPUTS = (*BUILD_INPUTS, "openapi.json", "release/platforms.json", "src/http/http.zig",
+                       "src/store/migrations.zig", *HOST_PROCESS_INPUTS)
 MODEL_FIXTURE_INPUTS = (*HOST_FIXTURE_INPUTS, "tests/integration/control_fixture.py",
                         "tests/integration/fixture_socket.py", "tests/integration/h2_fixture.py",
                         "tests/integration/model_fixture.py", "tests/integration/product_defaults.py",
                         "src/action_receipt.zig", "src/built_in_tool.zig", "src/model_catalog*.zig",
                         "src/model_instructions*", "src/product_defaults.zig")
-VERIFY_RUI_INPUTS = (*HOST_FIXTURE_INPUTS, ".claude/skills/*", "tests/integration/terminal_screen.py",
-                     "tests/integration/upgrade_fixture.py", "src/overview_view.zig", "src/serve_grammar.zig",
-                     "src/store/rsql_table.zig", "src/codecs/fixtures/image-input/*")
+VERIFY_RUI_INPUTS = (*MODEL_FIXTURE_INPUTS, ".claude/skills/*",
+                     *(f"tests/integration/{name}.py" for name in (
+                         "bash_fixture", "codex_fixture", "codex_integration", "peer_integration",
+                         "session_list_fixture", "terminal_leader", "terminal_process", "terminal_screen",
+                         "upgrade_fixture")),
+                     "src/overview_view.zig", "src/serve_grammar.zig", "src/store/rsql_table.zig",
+                     "src/codecs/fixtures/image-input/*")
 
 POLICY_SELF_CHECK_GROUPS = (
     (CI_CODE_INPUTS, (
@@ -683,8 +687,9 @@ POLICY_SELF_CHECK_GROUPS = (
         "test_sparse_checkouts", "test_typescript_policy")),
     (BUILD_INPUTS, (
         "test_build_artifact", "test_carry_results", "test_ci_plan", "test_coverage", "test_pr_shape",
-        "test_promote_native_partitions", "test_promotion", "test_quarantine.ListedTest",
-        "test_quarantine.RunSelectedTest", "test_rsql_collector_fingerprint",
+        "test_promote_native_partitions", "test_promotion", "test_rsql_collector_fingerprint")),
+    ((*BUILD_INPUTS, *HOST_PROCESS_INPUTS), (
+        "test_quarantine.ListedTest", "test_quarantine.RunSelectedTest",
         "test_selection.AssertedTextSelectionTest", "test_selection.BinarySourceSelectionTest",
         "test_selection.RuleMatchTest")),
     ((*CI_CODE_INPUTS, "src/build_*"), ("test_build_transport",)),
@@ -703,8 +708,8 @@ POLICY_SELF_CHECK_GROUPS = (
     (VERIFY_RUI_INPUTS, (
         "test_verify_rui", "test_verify_rui_build_here", "test_verify_rui_host_serve",
         "test_verify_rui_seed_fixture", "test_verify_rui_shots")),
-    ((*CI_CODE_INPUTS, "build.zig", "tests/integration/check.sh", "tests/integration/host_process.py",
-      "tests/integration/live_engines.py", "tests/integration/requirements.txt", "openapi.json"),
+    ((*CI_CODE_INPUTS, "build.zig", "tests/integration/check.sh", *HOST_PROCESS_INPUTS,
+      "tests/integration/requirements.txt", "openapi.json"),
      ("test_selection.FullCheckPartitionTest",)),
     (CLIENT_LOCALITY_INPUTS, ("test_client_locality",)),
     (("tests/formal/*", "tests/ci/test_formal_models.py", "tests/ci/formal_evidence.py"), ("test_formal_models",)),
