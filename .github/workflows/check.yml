@@ -670,7 +670,7 @@ jobs:
         env:
           POLICY: ${{ steps.compile.outputs.policy || 'not reported' }}
         run: |
-          echo "::error::Policy checks: $POLICY. Selected targets did not run."
+          echo "::error::Policy checks: $POLICY"
           exit 1
       - name: Keep policy on the original temporary directory
         if: ${{ needs.plan.outputs.pr_fused == 'true' }}

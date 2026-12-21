@@ -556,6 +556,11 @@ class AdmissionTest(unittest.TestCase):
                     self.assertEqual(output.read_text(), '')
                 else:
                     self.assertEqual(json.loads(output.read_text().removeprefix('remaining=')), rest)
+                    gate_script = step_script(worker, 'Require successful policy checks before testing')
+                    failed = subprocess.run(['bash', '-euc', gate_script], env=dict(POLICY='failure'),
+                                            capture_output=True, text=True)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertEqual(failed.stdout.strip(), '::error::Policy checks: failure')
 
     def test_both_linux_pr_acceptance_paths_apply_the_quarantine_plan(self):
         worker = job(CHECK.read_text(), 'pr_linux')
