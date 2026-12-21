@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"rui/tests/loadgen/core"
+	"harnessbench/loadgen/core"
 )
 
 const testSleep = 10 * time.Millisecond

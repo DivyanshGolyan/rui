@@ -8,7 +8,7 @@
 With --profile isolated-trace --agents 1, a single Session alternates a no-delay Bash call and an answer.
 With --profile mixed, agents continuously submit seeded turns for a timed diagnostic.
 For the fixed profiles every agent runs TURNS turns of a profile's calls per turn; each call but the last asks for a
-Bash tool that sleeps TOOL_SLEEP seconds. The provider is the Go load generator in tests/loadgen (built from
+Bash tool that sleeps TOOL_SLEEP seconds. The provider is the Go load generator in harness-bench/loadgen (built from
 ./cmd/loadgen, or RUI_LOADGEN names a built binary). It streams each reply at 34 tokens/s after a first token
 at 2.4 s. Profile "bench" (the default, what the gate compares)
 sends ~430 B replies and ~350 B tool output. Profile "real" sends 1.5 KB replies and 12 KiB tool
@@ -420,7 +420,7 @@ def loadgen_choice(environ, go_path):
     if environ.get("RUI_LOADGEN"):
         return "binary", environ["RUI_LOADGEN"]
     if go_path is None:
-        raise SystemExit("loop_cost needs the Go toolchain (Go 1.24.7) on PATH to build tests/loadgen, "
+        raise SystemExit("loop_cost needs the Go toolchain (Go 1.24.7) on PATH to build harness-bench/loadgen, "
                          "or RUI_LOADGEN set to a built loadgen binary")
     return "build", go_path
 
@@ -432,7 +432,7 @@ def loadgen_binary() -> str:
     if "path" not in LOADGEN_BUILT:
         built = Path(tempfile.mkdtemp(prefix="rui-loadgen-")) / "loadgen"
         env = {**os.environ, "GOFLAGS": "-mod=mod", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}
-        result = subprocess.run([value, "build", "-o", str(built), "./cmd/loadgen"], cwd=ROOT / "tests/loadgen", env=env,
+        result = subprocess.run([value, "build", "-o", str(built), "./cmd/loadgen"], cwd=ROOT / "harness-bench/loadgen", env=env,
                                 capture_output=True, text=True)
         if result.returncode != 0:
             raise SystemExit(f"go build ./cmd/loadgen failed: {result.stderr[-2000:]}")
@@ -508,7 +508,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             os.sched_setaffinity(0, workload_cpus)
         errors = cleanup.enter_context(open(root / "loadgen.err", "w"))
         generator = subprocess.Popen([binary, "run", "--plan", str(root / "plan"), "--harness",
-                                      str(ROOT / "tests/loadgen/harness/rui.json"), "--out", str(ledger),
+                                      str(ROOT / "harness-bench/loadgen/harness/rui.json"), "--out", str(ledger),
                                       "--cpus", str(generator_cpus)],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1)
         cleanup.callback(stop_generator, generator)

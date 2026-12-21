@@ -6,4 +6,4 @@ src/vaxis-parser.patch whitespace=-blank-at-eol
 src/model_instructions/*.txt whitespace=-blank-at-eol,-blank-at-eof
 src/model_instructions/codex/*.txt whitespace=-blank-at-eol,-blank-at-eof
 src/model_instructions/codex_edits.txt whitespace=-blank-at-eol
-tests/loadgen/**/testdata/*.sse whitespace=-blank-at-eol,-blank-at-eof
+harness-bench/loadgen/**/testdata/*.sse whitespace=-blank-at-eol,-blank-at-eof

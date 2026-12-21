@@ -14,7 +14,7 @@ import (
 	"runtime"
 	"time"
 
-	"rui/tests/loadgen/core"
+	"harnessbench/loadgen/core"
 )
 
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
