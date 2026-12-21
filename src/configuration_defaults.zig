@@ -53,9 +53,25 @@ fn creationPermission(requested: *const Choice) *const Choice {
     return if (requested.state == .omitted) &product_permission else requested;
 }
 
+fn planWindow(direct: ?Provider, model: []const u8) ?u64 {
+    if (direct != .codex and direct != .chatgpt) return null;
+    for (product.codex_plan_windows) |entry| {
+        if (std.mem.eql(u8, entry.model, model)) return entry.tokens;
+    }
+    return null;
+}
+
+fn switchesCompactionDefault(request: Request) bool {
+    if (request.switching) return true;
+    const previous = request.previous_model orelse return false;
+    if (std.mem.eql(u8, previous, request.model)) return false;
+    return planWindow(request.direct_provider, previous) != null or planWindow(request.direct_provider, request.model) != null;
+}
+
 fn compactionTrigger(facts: []const catalog.Entry, direct: ?Provider, model: []const u8) u64 {
     const model_trigger = capability.contextWindow(facts, model) * product.compaction_trigger_percent / 100;
     const provider = direct orelse return model_trigger;
+    if (planWindow(provider, model)) |window| return @min(model_trigger, window * product.compaction_trigger_percent / 100);
     const provider_trigger = for (product.provider_compaction_triggers) |entry| {
         if (std.mem.eql(u8, entry.provider, @tagName(provider))) break entry.tokens;
     } else model_trigger;
@@ -88,6 +104,7 @@ pub const Request = struct {
     compaction_trigger: *const Tokens,
     compaction_default_derived: ?bool = null,
     switching: bool = false,
+    previous_model: ?[]const u8 = null,
     preferences: Preferences = .{},
 };
 
@@ -156,7 +173,7 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
         }
     }
     if (request.compaction_trigger.state == .explicit_null or
-        (request.compaction_trigger.state == .omitted and (request.creating or (request.switching and request.compaction_default_derived == true))))
+        (request.compaction_trigger.state == .omitted and (request.creating or (request.compaction_default_derived == true and switchesCompactionDefault(request)))))
     {
         out.compaction_trigger.state = .value;
         const text = std.fmt.bufPrint(&out.compaction_trigger.value.bytes, "{d}", .{compactionTrigger(facts, request.direct_provider, request.model)}) catch unreachable;
@@ -209,9 +226,12 @@ fn tokenField(state: input.FieldState, text: []const u8) Tokens {
 
 test "CM-39 default compaction trigger" {
     const cases = [_]struct { provider: Provider, model: []const u8, tokens: u64 }{
-        .{ .provider = .codex, .model = "gpt-6.1-sol", .tokens = 244800 },
-        .{ .provider = .codex, .model = "gpt-6.1-terra", .tokens = 244800 },
-        .{ .provider = .codex, .model = "gpt-6.2-sol", .tokens = 244800 },
+        .{ .provider = .codex, .model = "gpt-6.1-sol", .tokens = 450000 },
+        .{ .provider = .codex, .model = "gpt-6.1-terra", .tokens = 450000 },
+        .{ .provider = .codex, .model = "gpt-6.2-sol", .tokens = 450000 },
+        .{ .provider = .chatgpt, .model = "gpt-6.1-sol", .tokens = 450000 },
+        .{ .provider = .codex, .model = "gpt-6.3-astra", .tokens = 244800 },
+        .{ .provider = .codex, .model = "gpt-6-astra", .tokens = 244800 },
         .{ .provider = .codex, .model = "gpt-6.2-astra", .tokens = 244800 },
         .{ .provider = .codex, .model = "gpt-6-sol", .tokens = 244800 },
         .{ .provider = .codex, .model = "gpt-6.1-terra@eu", .tokens = 115200 },
@@ -219,8 +239,8 @@ test "CM-39 default compaction trigger" {
         .{ .provider = .codex, .model = "gpt-6.1-terra-extra", .tokens = 115200 },
         .{ .provider = .codex, .model = "gpt-5.3-codex-spark", .tokens = 115200 },
         .{ .provider = .codex, .model = "unlisted-model", .tokens = 115200 },
-        .{ .provider = .chatgpt, .model = "gpt-6.1-terra", .tokens = 244800 },
-        .{ .provider = .chatgpt, .model = "gpt-6.2-sol", .tokens = 244800 },
+        .{ .provider = .chatgpt, .model = "gpt-6.1-terra", .tokens = 450000 },
+        .{ .provider = .chatgpt, .model = "gpt-6.2-sol", .tokens = 450000 },
         .{ .provider = .chatgpt, .model = "gpt-5.3-codex-spark", .tokens = 115200 },
         .{ .provider = .chatgpt, .model = "unlisted-model", .tokens = 115200 },
         .{ .provider = .openai, .model = "gpt-6.1-terra", .tokens = 244800 },
@@ -241,7 +261,7 @@ test "default compaction trigger is the provider trigger when the window and pri
 
 fn creationFieldCases() !void {
     const models = [_]struct { id: []const u8, effort: ?[]const u8, compact: [3][]const u8 }{
-        .{ .id = "gpt-6.1-sol", .effort = "low", .compact = .{ "244800", "244800", "244800" } },
+        .{ .id = "gpt-6.1-sol", .effort = "low", .compact = .{ "450000", "450000", "244800" } },
         .{ .id = "gpt-4.1", .effort = null, .compact = .{ "244800", "244800", "942818" } },
         .{ .id = "unlisted-model", .effort = "low", .compact = .{ "115200", "115200", "115200" } },
     };
@@ -361,7 +381,7 @@ fn updateFieldCases() !void {
         try std.testing.expectEqual(if (effort_state == .explicit_null) input.FieldState.value else effort_state, resolved.reasoning_effort.state);
         try std.testing.expectEqualStrings(if (effort_state == .explicit_null) "low" else "max", resolved.reasoning_effort.value.slice());
         try std.testing.expectEqual(if (compact_state == .explicit_null) input.FieldState.value else compact_state, resolved.compaction_trigger.state);
-        try std.testing.expectEqualStrings(if (compact_state == .explicit_null) "244800" else "00042", resolved.compaction_trigger.value.slice());
+        try std.testing.expectEqualStrings(if (compact_state == .explicit_null) "450000" else "00042", resolved.compaction_trigger.value.slice());
     };
 }
 

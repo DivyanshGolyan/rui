@@ -45,6 +45,12 @@ pub const provider_compaction_triggers = [_]struct { provider: []const u8, token
     .{ .provider = "chatgpt", .tokens = 244800 },
 };
 
+pub const codex_plan_windows = [_]struct { model: []const u8, tokens: u64 }{
+    .{ .model = "gpt-6.1-sol", .tokens = 500000 },
+    .{ .model = "gpt-6.1-terra", .tokens = 500000 },
+    .{ .model = "gpt-6.2-sol", .tokens = 500000 },
+};
+
 pub const price_steps = [_]struct { model: []const u8, tokens: u64 }{
     .{ .model = "gpt-5.4", .tokens = 272000 },
     .{ .model = "gpt-5.4-pro", .tokens = 272000 },
