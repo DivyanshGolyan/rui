@@ -1,6 +1,8 @@
+import json
 import unittest
+from pathlib import Path
 
-from host_history import HELD, Checkpoints, metrics, plateau, transfer_peak
+from host_history import HELD, Checkpoints, comparable, metrics, plateau, transfer_peak
 
 
 class HostHistoryTest(unittest.TestCase):
@@ -44,6 +46,7 @@ class HostHistoryTest(unittest.TestCase):
 
     def test_only_retained_pages_change_growth(self):
         stable = {
+            "mode": "baseline",
             "cold": 6000,
             "warm": 10000,
             "transfer": 19000,
@@ -62,6 +65,54 @@ class HostHistoryTest(unittest.TestCase):
 
 
 class HistoryReportTest(unittest.TestCase):
+    def test_trials_require_matching_version_order_and_capacity(self):
+        row = dict(mode="early", version=2, descriptor_limit=524288, active_capacity=87288)
+        for change in [
+            dict(mode="late"),
+            dict(mode="capped"),
+            dict(version=1),
+            dict(descriptor_limit=262144),
+            dict(active_capacity=11),
+        ]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                comparable([row, dict(row, **change), row], "early")
+
+    def test_first_and_repeated_tools_follow_the_selected_order(self):
+        row = dict(
+            version=2,
+            descriptor_limit=524288,
+            active_capacity=87288,
+            cold=6000,
+            read_image_first=7000,
+            read_image_repeat=7012,
+            watch_github_first=7700,
+            watch_github_repeat=7720,
+            timer_first=8400,
+            timer_repeat=8420,
+            warm=11000,
+            transfer=18000,
+            refreshed=11200,
+            rotated=12000,
+            round0=12100,
+            round1=12200,
+            round2=12300,
+            completed=12400,
+            drain=11800,
+        )
+        for mode in ["early", "late", "capped"]:
+            with self.subTest(mode=mode):
+                workload, trials = comparable([dict(row, mode=mode)] * 3, mode)
+                self.assertIn("v2 " + mode, workload.label())
+                report = trials[0]
+                self.assertEqual(report["First watch_github"], 7700)
+                self.assertEqual(report["Repeat timer"], 8420)
+                self.assertEqual(
+                    list(report).index("First read_image") < list(report).index("After tools and clients"),
+                    mode != "late",
+                )
+                self.assertEqual(list(report.values())[-2:], [12400, 11800])
+                self.assertEqual(report["Reuse growth, first to third batch"], 200)
+
     def test_report_keeps_transfer_and_sustained_values_separate(self):
         import host_memory
 
@@ -69,6 +120,7 @@ class HistoryReportTest(unittest.TestCase):
         runs = [host_memory.Ramp(3000, 6000)] * 5
         judged = host_memory.verdict(runs, [9000])
         row = {
+            "mode": "baseline",
             "cold": 6000,
             "warm": 10000,
             "transfer": 19000,
@@ -79,8 +131,12 @@ class HistoryReportTest(unittest.TestCase):
             "round2": 12000,
             "drain": 9000,
         }
-        trials = [metrics(dict(row, round2=n)) for n in [12100, 12300, 12200]]
+        rows = [
+            dict(row, version=1, descriptor_limit=524288, active_capacity=11, round2=n) for n in [12100, 12300, 12200]
+        ]
+        trials = comparable(rows, "baseline")
         text = host_memory.summary("test", machine, host_memory.Readings({}, runs, trials), judged)
+        self.assertIn("v1 baseline, RLIMIT_NOFILE 524288, active capacity 11", text)
         self.assertIn("Changed catalog, sampled peak | Private_Dirty | 3 | 19000", text)
         self.assertIn("Reuse growth, first to third batch | Private_Dirty | 3 | 200 | 100-300", text)
         self.assertTrue(text.endswith(judged.line))
@@ -88,3 +144,31 @@ class HistoryReportTest(unittest.TestCase):
         invalid = host_memory.summary("test", machine, host_memory.Readings({}, runs, "pressure"), judged)
         self.assertIn("not measured: pressure", invalid)
         self.assertNotIn("third batch", invalid)
+
+
+class LocalToolTest(unittest.TestCase):
+    def test_timer_must_reach_cancelled_after_stop(self):
+        from busy_host import stop_timer
+
+        for final in ("cancelled", "completed"):
+            states = iter([{"state": "attempted", "final": None}, {"state": "resolved", "final": {"code": final}}])
+            stops = []
+
+            def cli(*args):
+                self.assertIn("worker", args)
+                if args[:2] == ("session", "inspect"):
+                    return json.dumps({"actions": {"unresolved": [{"tool": "timer", "action": "123"}]}})
+                self.assertEqual(args[args.index("--action") + 1], "123")
+                if args[:2] == ("action", "read"):
+                    return json.dumps(next(states))
+                self.assertEqual(args[:2], ("action", "stop"))
+                stops.append(args[args.index("--key") + 1])
+                return json.dumps({"answer": {"status": "accepted"}})
+
+            with self.subTest(final=final):
+                if final == "cancelled":
+                    stop_timer(cli, "worker", "example", Path("root"))
+                else:
+                    with self.assertRaises(AssertionError):
+                        stop_timer(cli, "worker", "example", Path("root"))
+                self.assertEqual(stops, ["stop-example"])

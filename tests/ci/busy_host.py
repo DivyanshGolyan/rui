@@ -1,12 +1,14 @@
+import argparse
+import base64
 import contextlib
 import json
 import os
 import pty
+import resource
 import select
 import signal
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import termios
 import threading
@@ -15,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import host_memory as memory
-from host_history import HELD, Checkpoints, plateau, transfer_peak
+from host_history import FAMILIES, HELD, VERSIONS, Checkpoints, plateau, transfer_peak
 
 WORKERS = 4
 SENDERS = 60
@@ -30,13 +32,14 @@ TOOLS = (
     "start_agent",
     "message_agent",
 )
+PIXEL = Path(__file__).resolve().parents[2] / "src/codecs/fixtures/image-input/pixel.png"
 STATE = "state".ljust(512, "h")
 
 
 def pressure():
     vm = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
-    stalls = int(Path("/proc/pressure/memory").read_text().splitlines()[0].split("total=")[1])
-    return stalls, int(vm["pswpin"]), int(vm["pswpout"])
+    stalls = {line.split()[0]: int(line.split("total=")[1]) for line in Path("/proc/pressure/memory").read_text().splitlines()}
+    return stalls["some"], stalls["full"], int(vm["pswpin"]), int(vm["pswpout"])
 
 
 def sample(pid):
@@ -128,9 +131,11 @@ def terminal(binary, work, store, session):
                 child.wait()
 
 
-def prepare(root):
+def prepare(root, families):
     work = root / "work"
     work.mkdir()
+    if families:
+        (work / "pixel.png").write_bytes(PIXEL.read_bytes())
     (work / ".git").mkdir()
     for i in range(72):
         name = f"demo-{i}"
@@ -163,10 +168,52 @@ def prepare(root):
     return work
 
 
-def exercise(binary, root, host_env=None):
+def stop_timer(cli, session, key, root):
+    def read(action):
+        return json.loads(cli("action", "read", "--session", session, "--action", action))
+
+    def running():
+        pending = json.loads(cli("session", "inspect", "--session", session))["actions"]["unresolved"]
+        if not pending:
+            return None
+        (entry,) = pending
+        assert entry["tool"] == "timer"
+        action = entry["action"]
+        status = read(action)
+        assert status["final"] is None
+        return action if status["state"] == "attempted" else None
+
+    action = memory.host_process.wait_for(running, "active timer", timeout=10)
+    reply = json.loads(
+        cli(
+            "action",
+            "stop",
+            "--session",
+            session,
+            "--action",
+            action,
+            "--key",
+            "stop-" + key,
+            "--record",
+            root / (key + ".json"),
+        )
+    )
+    assert reply["answer"]["status"] == "accepted"
+
+    def resolved():
+        status = read(action)
+        if status["state"] == "resolved":
+            return status["final"]["code"]
+
+    assert memory.host_process.wait_for(resolved, "stopped timer", timeout=10) == "cancelled"
+
+
+def exercise(binary, root, host_env, mode):
     import h2_fixture as fixture
 
-    work = prepare(root)
+    families = () if mode == "baseline" else FAMILIES
+    ceiling = HELD + WORKERS if mode in ("baseline", "capped") else None
+    work = prepare(root, families)
     store = root / "history"
     endpoint = fixture.Endpoint(memory.h2_tls(root), HELD, sse=True, named_answers=True, held=True)
     endpoint.held_bytes = 16
@@ -174,9 +221,12 @@ def exercise(binary, root, host_env=None):
     endpoint.script_headers = [("x-codex-turn-state", STATE)]
     initial = catalog(0)
     threading.Thread(target=endpoint.serve_forever, daemon=True).start()
-    args = memory.codex_args(binary, root, store, endpoint, HELD + WORKERS)
+    args = memory.codex_args(binary, root, store, endpoint, ceiling)
     args[-1] = "network.caFile=" + str(root / "roots.pem")
-    args += ["--set", f"models.catalogUrl=https://localhost:{endpoint.server_address[1]}/api.json"]
+    args += [
+        "--set",
+        f"models.catalogUrl=https://localhost:{endpoint.server_address[1]}/api.json",
+    ]
     sessions = []
 
     def ask(kind, **fields):
@@ -252,16 +302,24 @@ def exercise(binary, root, host_env=None):
 
     start_pressure = pressure()
     with memory.served(
-        endpoint, args, env=dict(os.environ, **(host_env or {})), required_fields={"execution": "enabled"}
+        endpoint,
+        args,
+        env=dict(os.environ, **(host_env or {})),
+        required_fields={"execution": "enabled"},
     ) as (host, ready):
+        limit = int(ready["descriptor_limit"])
+        capacity = int(ready["active_capacity"])
+        assert limit == resource.getrlimit(resource.RLIMIT_NOFILE)[0] and capacity >= HELD + WORKERS
+        if ceiling is not None:
+            assert capacity == ceiling
         config = dict(
             fixture.codex_wait_configuration(work),
             permissionMode="bypass",
-            tools=TOOLS,
-            loadedTools=[t for t in TOOLS if t != "read_transcript"],
+            tools=TOOLS + families,
+            loadedTools=[t for t in TOOLS + families if t != "read_transcript"],
         )
         for i in range(SESSIONS):
-            settings = config if i < HELD + WORKERS else dict(config, loadedTools=TOOLS)
+            settings = config if i < HELD + WORKERS else dict(config, loadedTools=TOOLS + families)
             answer = ask("configure", session="", key=f"c{i}", configuration=settings)["answer"]
             assert answer["status"] == "accepted"
             sessions.append(answer["session"])
@@ -270,12 +328,27 @@ def exercise(binary, root, host_env=None):
         memory.held_exactly(endpoint, HELD)
         assert endpoint.held.wait(30) and len(endpoint.held_prefixes) == HELD
         endpoint.sse = False
-        rows = {"cold": steady()}
+        rows = {
+            "cold": steady(),
+            "descriptor_limit": limit,
+            "active_capacity": capacity,
+            "mode": mode,
+            "version": VERSIONS[mode],
+        }
+        turns = Turns(endpoint, sessions, send, result)
+
+        def local_tools():
+            for tool in FAMILIES:
+                for phase in ("first", "repeat"):
+                    turns.single(tool, cli, root)
+                    rows[tool + "_" + phase] = steady()
+
+        if mode in ("early", "capped"):
+            local_tools()
         with endpoint.lock:
             endpoint.catalog = initial
             endpoint.catalog_etag = '"version-1"'
         refresh(True)
-        turns = Turns(endpoint, sessions, send, result)
         turns.batch(TOOLS)
         clients()
         rows["warm"] = steady()
@@ -294,12 +367,16 @@ def exercise(binary, root, host_env=None):
             refresh(False)
             clients()
             rows[f"round{i}"] = steady()
+        if mode == "late":
+            local_tools()
+        if families:
+            rows["completed"] = steady()
         endpoint.release.set()
         for i in range(HELD):
             result(f"hold{i}", f"answer-hold{i}")
         rows["drain"] = steady(0)
         echoed = [h[b"x-codex-turn-state"] for h in endpoint.request_headers if b"x-codex-turn-state" in h]
-        assert turns.count == WORKERS * len(TOOLS) + 2 * SENDERS
+        assert turns.count == WORKERS * len(TOOLS) + 2 * SENDERS + 2 * len(families)
         assert echoed == [STATE.encode()] * turns.count and not endpoint.resets
         assert len(endpoint.streams) == HELD + 2 * turns.count + 2 * WORKERS
     if pressure() != start_pressure:
@@ -334,14 +411,36 @@ class Turns:
         assert text == (key + " ").ljust(2048, "u") and key in self.answers
         tag = "job-" + key
         options, indicator = {
+            "read_image": ({"path": "pixel.png"}, None),
+            "watch_github": (
+                {"describe": {"target": "pull_request", "event": "check_run"}},
+                None,
+            ),
+            "timer": (
+                {"interval_minutes": 10, "message": "local fixture reminder"},
+                None,
+            ),
             "bash": ({"cmd": "printf '%032768d' 0"}, "0" * 32),
             "read_transcript": ({"kinds": ["user"], "limit": 2}, key),
             "skill": ({"operation": "invoke", "name": "demo-0"}, "A small reply"),
             "list_models": ({}, "codex"),
             "find_tools": ({"words": "transcript"}, "read_transcript"),
             "search_sessions": ({"query": "synthetic", "limit": 3}, "synthetic"),
-            "start_agent": ({"task": "childtask-" + key, "attached": False, "spec": {"tools": ["skill"]}}, "started "),
-            "message_agent": ({"id": self.sessions[-1 - int(key.split("-")[1])], "text": "letter-" + key}, "delivered"),
+            "start_agent": (
+                {
+                    "task": "childtask-" + key,
+                    "attached": False,
+                    "spec": {"tools": ["skill"]},
+                },
+                "started ",
+            ),
+            "message_agent": (
+                {
+                    "id": self.sessions[-1 - int(key.split("-")[1])],
+                    "text": "letter-" + key,
+                },
+                "delivered",
+            ),
         }[self.tool]
         output = next(
             (
@@ -353,8 +452,37 @@ class Turns:
         )
         if output is None:
             return model.sse_tool_calls("task-" + key, [(self.tool, tag, json.dumps(options))])
-        assert indicator.lower() in str(output).lower(), self.tool
-        return model.sse_answer("a" + key, "r" + key, "m" + key, self.answers[key], encrypted_content="e" * 4096)[0]
+        if self.tool == "read_image":
+            (image,) = [part for part in output if part["type"] == "input_image"]
+            assert image["detail"] == "auto"
+            assert image["image_url"] == "data:image/png;base64," + base64.b64encode(PIXEL.read_bytes()).decode()
+        elif self.tool == "watch_github":
+            fact = json.loads(output)
+            assert fact["event"] == "check_run"
+            fields = {field["path"]: field for field in fact["fields"]}
+            assert "success" in fields["check_run.conclusion"]["values"]
+        elif self.tool == "timer":
+            assert output == "Action was stopped."
+        else:
+            assert indicator.lower() in str(output).lower(), self.tool
+        return model.sse_answer(
+            "a" + key,
+            "r" + key,
+            "m" + key,
+            self.answers[key],
+            encrypted_content="e" * 4096,
+        )[0]
+
+    def single(self, tool, cli, root):
+        self.tool = tool
+        key = f"w{self.count}-0"
+        answer = f"synthetic-{self.count}-0".ljust(1024, "z")
+        self.answers = {key: answer}
+        self.send(HELD, key, (key + " ").ljust(2048, "u"))
+        if tool == "timer":
+            stop_timer(cli, self.sessions[HELD], key, root)
+        self.result(key, answer)
+        self.count += 1
 
     def batch(self, tools, first=None):
         for wave, tool in enumerate(tools):
@@ -375,7 +503,7 @@ class Turns:
             self.count += WORKERS
 
 
-def trial(binary, host_env=None):
+def trial(binary, host_env=None, mode="early"):
     with tempfile.TemporaryDirectory(prefix="rui-history-") as temp:
         root = Path(temp).resolve()
         os.environ.update(HOME=str(root), TMPDIR=str(root), LANG="C.UTF-8")
@@ -401,7 +529,7 @@ def trial(binary, host_env=None):
             check=True,
             capture_output=True,
         )
-        return exercise(binary, root, host_env)
+        return exercise(binary, root, host_env, mode)
 
 
 def timeout_trial(signum, frame):
@@ -410,13 +538,17 @@ def timeout_trial(signum, frame):
 
 if __name__ == "__main__":
     memory.host_process.enter()
-    binary = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--mode", choices=VERSIONS, default="early")
+    args = parser.parse_args()
+    binary = args.binary.resolve()
     with binary.open("rb") as file:
         os.fsync(file.fileno())
     signal.signal(signal.SIGALRM, timeout_trial)
     signal.alarm(180)
     try:
-        print(json.dumps(trial(binary)))
+        print(json.dumps(trial(binary, mode=args.mode)))
     except (TimeoutError, ValueError) as error:
         print(json.dumps({"invalid": memory.reason(error)}))
-        sys.exit(2)
+        raise SystemExit(2)
