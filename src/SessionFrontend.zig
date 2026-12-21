@@ -4483,9 +4483,6 @@ fn observeFeed(self: *Self) void {
 }
 
 fn observeFeedAt(self: *Self, now_ns: @FieldType(FeedPolicy.State, "now_ns")) void {
-    if (self.screen.view == .feed and self.app_content.size.width != 0 and !self.app_content.selectionHeld()) {
-        self.screen.feed.retainViewport(&self.screen.anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation());
-    }
     self.reading.fills = self.reading.fills.observe(self.feedStateAt(now_ns));
 }
 
@@ -4911,6 +4908,13 @@ fn showStaged(self: *Self) !void {
     } else {
         self.screen.anchor.append(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
+    if (inserted != 0) self.retainFeedViewport();
+}
+
+fn retainFeedViewport(self: *Self) void {
+    if (self.screen.view == .feed and self.app_content.size.width != 0 and !self.app_content.selectionHeld()) {
+        self.screen.feed.retainViewport(&self.screen.anchor, self.screen.height, self.screen.textLayout(), self.app_content.presentation());
+    }
 }
 
 fn showImageFailure(self: *Self, row: *const reads.RenderedRow) void {
@@ -4994,6 +4998,7 @@ fn showMembers(self: *Self, range: feed_window.StepRange) !void {
         if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, row.key);
     }
     self.reading.fills = .{};
+    self.retainFeedViewport();
     self.observeFeed();
 }
 
