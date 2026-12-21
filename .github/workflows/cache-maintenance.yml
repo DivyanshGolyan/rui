@@ -253,7 +253,7 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.fetch.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
   stock_maker_arm:
-    if: ${{ !inputs.baseline_only && github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 12
     steps:
@@ -267,7 +267,14 @@ jobs:
           targets: '[]'
           compiled: 'true'
           publish-caches: 'false'
+          publish-compiler: 'true'
           publish-maker: 'true'
+      - name: Save the pinned compiler for cold Linux ARM64 release packages
+        if: ${{ always() }}
+        uses: ./.github/actions/setup/caches
+        with:
+          save-only: 'true'
+          setup-outcome: ${{ steps.setup.outcome }}
       - name: Publish pinned stock Zig driver independently of Actions cache
         if: ${{ steps.setup.outputs.maker-bundle != '' }}
         continue-on-error: true
