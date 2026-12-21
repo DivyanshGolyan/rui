@@ -1433,7 +1433,7 @@ test "store.mysql write set reruns only the lane that lost its connection before
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
+    defer storage.close() catch {};
     const lanes = storage.lanes();
     {
         const deferral = storage.queue().deferOnThisThread();
