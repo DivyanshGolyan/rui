@@ -9,6 +9,8 @@ const MessageCutoff = @import("../../attempt.zig").MessageCutoff;
 const action_domain = @import("../domain/action.zig");
 const content_domain = @import("../domain/content.zig");
 const store_testing = @import("../testing.zig");
+const change_ring = @import("../../change_ring.zig");
+const store_slice = @import("../../store_slice.zig");
 const ActionSettlement = action_domain.ActionSettlement;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const ContentReader = content_domain.ContentReader;
@@ -1484,6 +1486,38 @@ test "Bash demand answers each ready Bash call up to the asked width, none when 
             try std.testing.expectEqual(@as(usize, 1), storage.bashDemand(capacity, width));
         }
     }.run);
+}
+
+test "Bash demand counts ready Bash calls on every lane" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const width = @import("../transition.zig").cohort_max;
+    const capacity: action_domain.Capacity = .fromFree(width, true);
+    const lane_one = try bypassSessionHomedOn(&storage, 1, store_core.compiled_lanes, "demand-lane-one");
+    _ = try NativePromotion.propose(&storage, &tmp, lane_one.slice());
+    _ = try storage.dispatchWork(false, capacity);
+    try std.testing.expectEqual(@as(usize, 1), storage.bashDemand(capacity, width));
+    const lane_zero = try bypassSessionHomedOn(&storage, 0, store_core.compiled_lanes, "demand-lane-zero");
+    _ = try NativePromotion.propose(&storage, &tmp, lane_zero.slice());
+    _ = try storage.dispatchWork(false, capacity);
+    try std.testing.expectEqual(@as(usize, 2), storage.bashDemand(capacity, width));
+    try std.testing.expectEqual(@as(usize, 1), storage.bashDemand(capacity, 1));
+    try std.testing.expectEqual(@as(usize, 0), storage.bashDemand(capacity, 0));
+}
+
+fn bypassSessionHomedOn(storage: *Store, home: u8, count: u8, prefix: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+    var key: [64]u8 = undefined;
+    for (0..store_testing.homeDraws(count)) |index| {
+        const candidate = try shared_fixtures.configureTestSessionWithMode(storage, try std.fmt.bufPrint(&key, "{s}-{d}", .{ prefix, index }), "bypass");
+        const id: change_ring.Id = candidate.slice()[0..change_ring.id_bytes].*;
+        if (store_slice.home(&id, count) == home) return candidate;
+    }
+    return error.TestUnexpectedResult;
 }
 
 test "a Bash cohort admits the calls one-at-a-time admission admits and leaves the same rows, whole or with a call deleted after the survey" {
