@@ -253,7 +253,7 @@ fn faultAt(case: *testing.Case, index: usize, fault: ParkFault) !void {
             try std.testing.expectEqual(index > 0, storage.mailState().pairs.pending().queued);
         },
         .redone => {
-            for (storage.lanes()) |*lane| lane.syncer.giveUpAsked();
+            storage.giveUpForTesting();
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
             try std.testing.expect(storage.redoPending());
