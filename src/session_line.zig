@@ -9,7 +9,6 @@ const gwidth = @import("terminal_width");
 const protocol = @import("protocol.zig");
 const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
-const model_catalog = @import("model_catalog.zig");
 const content_value = @import("content_value.zig");
 
 pub const Method = gwidth.Method;
@@ -100,14 +99,13 @@ pub const Facts = struct {
 fn draftFacts(draft: Line.Draft, at: Line.Footer) Facts {
     const ready = draft.pending or draft.ready;
     const names = namesConnection(at.served, draft.connection.*);
-    const capability = model_catalog.find(model_catalog.shipped, draft.model);
     return .{
         .connection = if (names) connection_display.title(draft.connection) else null,
         .choose_connection = names and !draft.pending,
         .choose_settings = !draft.pending,
         .model = if (draft.model.len == 0) "Choose model" else draft.model,
         .effort = draft.effort,
-        .show_default_effort = ready and (capability == null or capability.?.efforts.count() != 0),
+        .show_default_effort = ready and draft.has_efforts,
         .folder = draft.folder,
         .home = at.home,
     };
@@ -214,6 +212,7 @@ pub const Line = struct {
         connection: *const connection.Name,
         model: []const u8,
         effort: ?ReasoningEffort,
+        has_efforts: bool,
         folder: []const u8,
         pending: bool,
         ready: bool,
@@ -396,10 +395,8 @@ test "a first Message names its Session by its first physical line, and a leadin
 }
 
 test "a draft's footer offers choices until its creation is under way, and shows an effort once it can go ahead" {
-    const no_efforts = "@cf/aisingapore/gemma-sea-lion-v4-27b-it";
+    const no_efforts = "gpt-4.1";
     const efforts = "gpt-6.1-sol";
-    try std.testing.expect(!model_catalog.find(model_catalog.shipped, efforts).?.efforts.eql(.{}));
-    try std.testing.expect(model_catalog.find(model_catalog.shipped, no_efforts).?.efforts.eql(.{}));
     const codex = connection.Name.parse("codex").?;
     const Case = struct { model: []const u8, names: bool, effort: ?ReasoningEffort, pending: bool, ready: bool, facts: Facts };
     const cases = [_]Case{
@@ -414,7 +411,7 @@ test "a draft's footer offers choices until its creation is under way, and shows
         errdefer std.debug.print("row {d}\n", .{row});
         const served: connection_names.NameSet = if (case.names) .of(&.{connection.Name.parse("claude").?}) else .{};
         const line: Line = .{};
-        const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false, .draft = .{ .connection = &codex, .model = case.model, .effort = if (case.pending or case.ready) case.effort else null, .folder = "/w", .pending = case.pending, .ready = case.ready } }).?;
+        const shown = line.footer(.{ .home = "/h", .served = &served, .updating = false, .draft = .{ .connection = &codex, .model = case.model, .has_efforts = !std.mem.eql(u8, case.model, no_efforts), .effort = if (case.pending or case.ready) case.effort else null, .folder = "/w", .pending = case.pending, .ready = case.ready } }).?;
         try std.testing.expectEqualDeep(case.facts, shown);
     }
 }

@@ -168,6 +168,21 @@ pub fn Feed(comptime Key: type) type {
             return result;
         }
 
+        pub fn releaseOpposite(self: *Self, entries: []const Entry, height: u32, edges: Edges, side: Side) bool {
+            if (height == 0 or entries.len < 2 or self.pendingScroll(edges) != side) return false;
+            self.spend(entries, height, edges, side);
+            if (self.pendingScroll(edges) != side) return false;
+            if (side == .above) return true;
+            const layout = self.measure(entries, height, edges);
+            const first = entryRows(entries[0]);
+            if (layout.top >= first or entries[1].lines.len == 0) return true;
+            const moved = @min(@as(u64, @intCast(self.banked_rows)), first - layout.top);
+            const target = layout.top + moved;
+            if (target < layout.total) self.pinAt(entries, target);
+            self.banked_rows -= @intCast(moved);
+            return target == first;
+        }
+
         fn spend(self: *Self, entries: []const Entry, height: u32, edges: Edges, side: Side) void {
             if (height == 0 or self.banked_rows == 0) return;
             if ((self.banked_rows < 0) != (side == .above)) return;
@@ -266,6 +281,28 @@ pub fn Feed(comptime Key: type) type {
             };
         }
     };
+}
+
+test "Feed domain: a full window releases the opposite edge only after scrolling through its visible rows" {
+    const F = Feed(i32);
+    const entries: []const F.Entry = &.{ .{ .key = 1, .lines = &.{3} }, .{ .key = 2, .lines = &.{1} } };
+    const edges: F.Edges = .{ .start = false, .end = false };
+    var feed: F = .{ .anchor = .{ .at = .{ .key = 1 } } };
+    try std.testing.expect(!feed.releaseOpposite(entries, 10, edges, .above));
+    try std.testing.expect(!feed.releaseOpposite(entries, 10, edges, .below));
+    for (1..4) |step| {
+        feed.scroll(entries, 10, 1, edges);
+        try std.testing.expect(!feed.releaseOpposite(entries, 10, edges, .above));
+        try std.testing.expectEqual(step == 3, feed.releaseOpposite(entries, 10, edges, .below));
+        const view = feed.visible(entries, 10, edges);
+        try std.testing.expectEqual(step / 3, view.first);
+        try std.testing.expectEqual(step % 3, view.row);
+    }
+    feed.scroll(entries, 10, -4, edges);
+    try std.testing.expect(feed.releaseOpposite(entries, 10, edges, .above));
+    const older: []const F.Entry = &.{ .{ .key = 0, .lines = &.{2} }, entries[0] };
+    feed.prepend(older, 10, edges);
+    try std.testing.expectEqualDeep(F.Visible{ .first = 0, .row = 1 }, feed.visible(older, 10, edges));
 }
 
 test "Feed domain: layout, margins, scrolling, edits, resize and trimming" {

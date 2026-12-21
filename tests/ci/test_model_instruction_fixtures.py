@@ -97,6 +97,16 @@ class ModelInstructionFixtureTest(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     model_fixture.model_instructions(workspace, store=None, session="k7m2qx")
 
+    def test_every_model_gets_one_diagram_preference_with_format_and_plain_text_exceptions(self):
+        for model in (*model_fixture._INSTRUCTION_PATHS, "unknown-model"):
+            with self.subTest(model=model):
+                prompt = model_fixture.model_instructions("/workspace", store=None, session="k7m2qx", model=model)
+                self.assertEqual(prompt.lower().count("mermaid"), 1)
+                rule = next(line for line in prompt.splitlines() if "mermaid" in line.lower())
+                self.assertIn("prefer a compact fenced `mermaid` block over an ASCII diagram", rule)
+                self.assertIn("unless the user requests another format", rule)
+                self.assertIn("can't view the diagram, explain it in plain text", rule)
+
     def test_every_python_caller_supplies_its_model(self):
         for path in (ROOT / "tests/integration").glob("*.py"):
             tree = ast.parse(path.read_text())

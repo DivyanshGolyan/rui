@@ -418,7 +418,7 @@ pub const Delay = if (builtin.is_test) struct {
         script = .{ .driver = @typeName(Driver) };
     }
 
-    fn note(comptime Driver: type) void {
+    pub fn note(comptime Driver: type) void {
         if (script) |*expected| if (std.mem.eql(u8, expected.driver, @typeName(Driver))) {
             expected.polls += 1;
         };

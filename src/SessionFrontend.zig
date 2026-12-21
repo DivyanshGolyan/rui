@@ -3,7 +3,6 @@ const timing = @import("profile.zig");
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const activity_facts = @import("activity_facts.zig");
-const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const host_endpoint = @import("host_endpoint.zig");
 const session_list = @import("session_list.zig");
@@ -745,11 +744,24 @@ fn firstReady(self: *const Self) bool {
     return draft.ready(if (served) |*names| names else null);
 }
 
+pub fn modelTarget(self: *const Self) ?@import("model_picker.zig").Target {
+    if (self.prospective) |*draft| return draft.target();
+    if (self.panel.statusPage() != null or self.app_info.standaloneOpen()) {
+        if (self.app_info.modelTarget()) |target| return target;
+    }
+    const provider = self.line.connectionName() orelse return null;
+    return .init(provider.*, self.line.route().model);
+}
+
+fn currentModels(self: *const Self) ModelChoice.Snapshot {
+    return if (self.lender.models) |read_models| read_models(self.lender.context) else .{};
+}
+
 fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
         const known = self.knownServed();
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending()) });
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels()) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = self.panel.currentUnknown() });
 }
@@ -832,8 +844,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             frontend.toPanel(.{ .save = .{ .started = .copy } });
         }
         fn models(raw: *anyopaque) ModelChoice.Snapshot {
-            const frontend = owner(raw);
-            return if (frontend.lender.models) |read_models| read_models(frontend.lender.context) else .{};
+            return owner(raw).currentModels();
         }
         fn askModels(raw: *anyopaque) void {
             const frontend = owner(raw);
@@ -849,7 +860,7 @@ pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
         .copied = self.notice.showsPanelCopy(now_ms),
         .draft = if (self.prospective) |*creation| draft: {
             const known = self.knownServed();
-            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending());
+            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels());
         } else null,
         .save = self.infoSaveState(),
         .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,
@@ -3876,13 +3887,16 @@ fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
 }
 
 fn menuSource(self: *Self) slash_menu.Source {
+    const draft = self.input.composition();
+    const model = if (self.line.moment() != null) self.line.route().model else null;
+    const provider = if (self.line.connectionName()) |name| name.* else null;
     const context: slash_commands_shared.Context = .{
-        .model = if (self.line.moment() != null) self.line.route().model else null,
+        .model = model,
         .effort = if (self.line.moment() != null) self.line.route().effort else null,
-        .provider = if (self.line.connectionName()) |name| name.* else null,
+        .provider = provider,
+        .offered_efforts = if (model != null and slash_commands_shared.needsEfforts(draft.bytes)) self.currentModels().efforts(provider, model.?) else null,
         .archive_state = self.commandArchiveState(),
     };
-    const draft = self.input.composition();
     if (draft.bytes.len != 0) return .{ .draft = .{ .bytes = draft.bytes, .caret = draft.cursor, .revision = self.input.revision, .context = context, .skills = &self.skills } };
     if (!self.input.draftEmpty()) return .none;
     const rows = self.requestList() orelse return .none;
@@ -7858,9 +7872,7 @@ test "chat footer background click and the status click share natural panel open
         var result: [10]picker.Entry = undefined;
         for (&result, 0..) |*entry, index| entry.* = .{
             .id = if (index < 2) std.fmt.comptimePrint("luna-{d}", .{index}) else std.fmt.comptimePrint("model-{d}", .{index}),
-            .known = false,
-            .catalogued = false,
-            .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}),
+            .offers = &.{.{ .provider = provider_route.nameOf(.codex) }},
         };
         break :blk result;
     };
@@ -10946,6 +10958,81 @@ fn uncertainAppliedHandoff() !void {
     const evicted = try fixture.held.shown();
     try std.testing.expect(std.mem.indexOf(u8, evicted, "keyed original") == null);
     try std.testing.expectEqualStrings("keyed original", try self.input.message(original));
+}
+
+test "SessionFrontend Page Up reaches both sides of folded runs under entry and byte pressure" {
+    const wide = @as([940]u8, @splat('x')) ++ "\n";
+    for ([_]struct { last: usize, tool: []const u8, one_run: bool = false }{
+        .{ .last = 101, .tool = "tool\n" },
+        .{ .last = 102, .tool = "tool\n" },
+        .{ .last = feed_window.entry_capacity + 160, .tool = "tool\n", .one_run = true },
+        .{ .last = feed_window.byte_capacity / wide.len + 160, .tool = wide, .one_run = true },
+    }) |case| {
+        const fixture = try FeedFixture.create();
+        defer fixture.destroy();
+        const held = fixture.held;
+        held.size.width = 84;
+        held.size.height = 49;
+        const list: vxfw.Text = .{ .text = "Previous list" };
+        held.root.overview = list.widget();
+        held.root.committed = .list;
+        try held.root.beginSwitch(std.testing.allocator, &held.screen.vx, null);
+        defer held.root.endSwitch();
+        var visits: @import("chat_open.zig").Visits = .{};
+        const visit = visits.accept(held.self.session[0..session_id.bytes].*);
+        held.root.visit(.{ .select = visit });
+        held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
+        var rows: [feed_window.entry_capacity + 162]FeedFixture.Row = undefined;
+        rows[0] = .{ .key = 1, .text = "Earlier answer\n" };
+        var n: usize = 1;
+        const prose = [_][]const u8{ "A\nA\nA\nA\n", "B\nB\nB\nB\n", "C\nC\nC\nC\n", "D\nD\n", "E\nE\nE\nE\n", "F\nF\nF\n", "" };
+        for ([_]usize{ 85, 130, 154, 16, 9, 10, case.last }, prose) |count, text| {
+            if (case.one_run and text.len != 0) continue;
+            for (0..count) |_| {
+                rows[n] = .{ .key = n + 1, .text = case.tool, .joins_group = true };
+                n += 1;
+            }
+            if (text.len != 0) {
+                rows[n] = .{ .key = n + 1, .text = text };
+                n += 1;
+            }
+        }
+        if (case.one_run) {
+            rows[n] = .{ .key = n + 1, .text = "Latest answer\n" };
+            n += 1;
+        }
+        try fixture.page(.opening, rows[n - 16 .. n], false, true);
+        try scrollToAnswer(fixture, rows[0..n], .above);
+        if (case.one_run) {
+            try scrollToAnswer(fixture, rows[0..n], .below);
+            try scrollToAnswer(fixture, rows[0..n], .above);
+        }
+    }
+}
+
+fn scrollToAnswer(fixture: FeedFixture, rows: []const FeedFixture.Row, side: feed_window.Feed.Side) !void {
+    const held = fixture.held;
+    const answer = if (side == .above) "Earlier answer" else "Latest answer";
+    var presses: usize = 0;
+    for (0..320) |_| {
+        const shown = try held.shownThroughRoot();
+        if (std.mem.indexOf(u8, shown, answer) != null) return;
+        const low: usize = @intCast(held.screen.feed.low.?.position - 1);
+        const high: usize = @intCast(held.screen.feed.high.?.position);
+        const read = FeedPolicy.nextRead(held.self.feedState(), .allow_margin);
+        if (read == .scan) {
+            try fixture.page(.scan, &.{}, false, high == rows.len);
+        } else if (read == .fill_above and low != 0) {
+            try fixture.page(.fill_above, rows[low -| 16..low], low <= 16, false);
+        } else if (read == .fill_below and high < rows.len) {
+            try fixture.page(.fill_below, rows[high..@min(high + 16, rows.len)], false, high + 16 >= rows.len);
+        } else {
+            if (presses == 5) return error.UnreachableAnswer;
+            try held.keys(if (side == .above) "\x1b[5~" else "\x1b[6~");
+            presses += 1;
+        }
+    }
+    return error.NoProgress;
 }
 
 test "SessionFrontend feed keeps following when full rows leave no room inside the margins" {

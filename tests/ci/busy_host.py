@@ -252,31 +252,61 @@ def exercise(binary, root, host_env, mode):
         cli("request", "wait", "--key", key)
         assert cli("request", "read-result", "--key", key) == expected.encode()
 
+    validations = []
+
+    def check_validations():
+        with endpoint.lock:
+            headers = [h for h in endpoint.request_headers if h[b":path"] == b"/api.json"]
+            responses = list(endpoint.catalog_responses)
+        assert len(headers) == len(responses) == len(validations), (len(headers), len(responses), validations)
+        for reply, (status, etag, before) in zip(responses, validations):
+            assert (reply["status"], reply["etag"]) == (status, etag), reply
+            request = reply["headers"]
+            assert request[b":method"] == b"GET" and request.get(b"if-none-match") == before, request
+            assert b"authorization" not in request and b"chatgpt-account-id" not in request, request
+
     def refresh(changed):
+        generation = int(endpoint.catalog_etag == '"version-2"')
+        models = [
+            {
+                "id": model_id(i),
+                "known": True,
+                "refused": [],
+                "context_window": 1000000 + (generation if i % 25 == 1 else 0),
+                "efforts": [],
+            }
+            for i in sorted(range(41), key=model_id)
+        ]
+        expected = [{"connection": "codex", "source": "catalog", "catalog_provider": "openai", "models": models}]
         for status in ["200", "304"] if changed else ["304"]:
-            start = 0 if status == "200" else len(endpoint.catalog_responses)
+            check_validations()
+            before = validations[-1][1].encode() if validations[-1][0] != "404" else None
+            validations.append((status, endpoint.catalog_etag, before))
+            ticket = ask("model_list", mode="refresh", connection="codex")
+            assert ticket["status"] == "accepted" and ticket["connections"] == []
+            assert ticket["catalog_status"] == "pending", ticket
 
-            def seen(status=status, start=start):
-                assert "connections" in ask("model_list")
-                return any(
-                    row["status"] == status and row["etag"] == endpoint.catalog_etag
-                    for row in endpoint.catalog_responses[start:]
+            def settled():
+                result = ask(
+                    "model_list",
+                    mode="observe",
+                    connection="codex",
+                    instance=ticket["instance"],
+                    generation=ticket["generation"],
                 )
+                assert result["status"] == "unlisted", result
+                if result["catalog_status"] == "pending":
+                    return False
+                assert result["catalog_status"] == "validated", result
+                assert result["connections"] == expected, result
+                return True
 
-            memory.host_process.wait_for(seen, "catalog " + status, timeout=20, interval=0.25)
-
-        ticket = ask("model_list", mode="refresh", connection="codex")
-        assert ticket["status"] == "accepted" and ticket["connections"] == []
-        result = ask(
-            "model_list",
-            mode="observe",
-            connection="codex",
-            instance=ticket["instance"],
-            generation=ticket["generation"],
-        )
-        assert result["status"] == "unlisted"
-        models = [{"id": name, "known": True, "refused": []} for name in sorted(map(model_id, range(41)))]
-        assert result["connections"] == [{"connection": "codex", "source": "catalog", "models": models}]
+            memory.host_process.wait_for(settled, "catalog " + status, timeout=20, interval=0.25)
+            check_validations()
+            for _ in range(2):
+                fresh = ask("model_list")
+                assert fresh["catalog_status"] == "validated" and fresh["connections"] == expected, fresh
+            check_validations()
 
     def read(i):
         session = sessions[HELD + i % WORKERS]
@@ -349,6 +379,11 @@ def exercise(binary, root, host_env, mode):
 
         if mode in ("early", "capped"):
             local_tools()
+        memory.host_process.wait_for(
+            lambda: ask("model_list")["catalog_status"] == "failed", "startup catalog 404", timeout=20,
+        )
+        validations.append(("404", '"catalog-v1"', None))
+        check_validations()
         with endpoint.lock:
             endpoint.catalog = initial
             endpoint.catalog_etag = '"version-1"'
@@ -379,6 +414,7 @@ def exercise(binary, root, host_env, mode):
         for i in range(HELD):
             result(f"hold{i}", f"answer-hold{i}")
         rows["drain"] = steady(0)
+        check_validations()
         echoed = [h[b"x-codex-turn-state"] for h in endpoint.request_headers if b"x-codex-turn-state" in h]
         assert turns.count == WORKERS * len(TOOLS) + 2 * SENDERS + 2 * len(families)
         assert echoed == [STATE.encode()] * turns.count and not endpoint.resets
@@ -387,8 +423,17 @@ def exercise(binary, root, host_env, mode):
         raise ValueError("memory pressure or system paging during trial")
     with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute(
-            "select count(*),sum(openai_listed),sum(context_window=1000001) from model_fact"
+            "select count(*),sum(provider='openai'),sum(context_window=1000001) from provider_model_fact "
+            "where generation=(select catalog_generation from store where slot=1)"
         ).fetchone() == (4339, 41, 174)
+        expected = {
+            ("openai" if i < 41 else "synthetic", model_id(i), 1000000 + (i % 25 == 1), 32768)
+            for i in range(4339)
+        }
+        assert set(db.execute(
+            "select provider,model_id,context_window,output_limit from provider_model_fact "
+            "where generation=(select catalog_generation from store where slot=1)"
+        )) == expected
     return rows
 
 

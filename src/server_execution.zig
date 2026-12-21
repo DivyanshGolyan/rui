@@ -398,7 +398,7 @@ fn recordModelOutcome(shared: Shared, routed: ?provider.TurnStateKey, model: mod
     noteModelOutcome(shared.usage, routed, model, outcome);
     if (outcome != .refused) return;
     const turn = routed orelse return;
-    _ = shared.model_lists.request(turn.provider);
+    _ = shared.model_lists.request(.{ .live = turn.provider });
     shared.lifecycle.wakeDispatch();
 }
 
@@ -428,7 +428,7 @@ test "MRF-12 a routed refusal requests a refresh even if the connection has chan
         .allocator = std.testing.allocator,
         .lease = undefined,
         .store = undefined,
-        .model_lists = .init(std.testing.io, std.testing.allocator, &served, &.{}),
+        .model_lists = .init(std.testing.io, std.testing.allocator, &served),
     };
     defer host.model_lists.deinit();
     var parts: TestParts = undefined;
@@ -1271,10 +1271,8 @@ fn resolveListingUrls(run: *Run, urls: *listing_slot.ListingArray(?[]const u8)) 
         const served = found.served;
         const name = found.name;
         urls.set(kind, served.modelDiscovery().?.url(run.shared.allocator) catch |err| {
-            if (run.shared.model_lists.request(name)) |_| {
-                if (run.shared.model_lists.startRefresh(name)) |generation|
-                    run.shared.model_lists.publishGeneration(name, generation, err);
-            }
+            _ = run.shared.model_lists.request(.{ .live = name });
+            if (run.shared.model_lists.startRefresh(name)) |generation| listingFailed(run, kind, generation, err);
             continue;
         });
     }
@@ -1291,13 +1289,13 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     defer run.credentials.deinit();
     const reactor = initReactor(run, reactor_storage, budget, listing_urls) catch return;
     defer if (reactor) |active| active.deinit();
-    _ = run.shared.model_lists.request(null);
+    _ = run.shared.model_lists.request(.startup);
     const initial_catalog = run.shared.model_lists.takeWork() orelse false;
     startListings(run, reactor, &workspace.listings, initial_catalog);
     defer if (reactor) |active| {
         for (listing_slot.ListingSlot.all) |kind| {
             const work = workspace.listings.getPtr(kind);
-            if (work.generation != null) listingFailed(run, kind, work.generation, error.ListingCancelled);
+            if (work.generation != null or work.response != null) listingFailed(run, kind, work.generation, error.ListingCancelled);
             endListing(run, active, kind, work);
         }
     };
@@ -1307,6 +1305,7 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     defer deferral.end();
     const ownership = run.shared.store.mailOwnership();
     defer ownership.end();
+    defer run.shared.lifecycle.finishParkedMailOnExit(run.shared.store);
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
@@ -1338,13 +1337,13 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .wake = run.shared.lifecycle.dispatchWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
-                listingFailed(run, .catalog, null, err);
+                catalogUnavailable(err);
                 break :reactor null;
             }
             run.shared.lifecycle.fenceDispatch("transport reactor initialization", err);
             return error.Fenced;
         };
-        if (reactor_storage.catalog_endpoint_error) |err| listingFailed(run, .catalog, null, err);
+        if (reactor_storage.catalog_endpoint_error) |err| catalogUnavailable(err);
         break :reactor reactor_storage;
     };
 }
@@ -1673,15 +1672,10 @@ const NativeTurn = struct {
 
     pub noinline fn pollMail(self: *NativeTurn) error{Fence}!bool {
         const store = self.run.shared.store;
-        return store.pollMail(bindMail, self.run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
-            error.OutOfMemory => return false,
-            else => return self.deliveryFailure(err),
+        return store.pollMail(bindMail, self.run.shared.probes.storeFaults(.action_result)) catch |err| {
+            try self.run.shared.lifecycle.mailRoundFailed(err);
+            return false;
         };
-    }
-
-    fn deliveryFailure(self: *NativeTurn, err: anyerror) error{Fence} {
-        self.run.shared.lifecycle.fenceDispatch("Session delivery", err);
-        return error.Fence;
     }
 
     fn activeOperations(self: *const NativeTurn) store_module.ActiveOperationFilter {
@@ -1886,9 +1880,10 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
         if (kind == .catalog and !catalog) continue;
         if (kind != .catalog and run.settings.providers.listed(kind) == null) continue;
         const active = reactor orelse {
+            if (kind == .catalog) run.shared.model_lists.finish(.{ .catalog = .failed });
             if (run.settings.providers.listed(kind)) |found| {
                 if (run.shared.model_lists.startRefresh(found.name)) |generation|
-                    run.shared.model_lists.publishGeneration(found.name, generation, error.ListingUnavailable);
+                    listingFailed(run, kind, generation, error.ListingUnavailable);
             }
             continue;
         };
@@ -1897,7 +1892,9 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
             work.generation = run.shared.model_lists.startRefresh(found.name) orelse continue;
         }
         if (active.listing_endpoints.get(kind) == null) {
-            if (kind != .catalog) listingFailed(run, kind, work.generation, error.ListingUnavailable);
+            if (kind == .catalog) {
+                run.shared.model_lists.finish(.{ .catalog = .failed });
+            } else listingFailed(run, kind, work.generation, error.ListingUnavailable);
             work.generation = null;
             continue;
         }
@@ -1960,8 +1957,9 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
         break :fields headers.fields();
     } else fields: {
         source = try run.shared.store.readModelCatalogSource();
-        if (source) |*saved| if (saved.etag) |*etag| {
-            fields[0] = http.Field{ .name = "if-none-match", .value = etag.slice() };
+        if (source) |*saved| if (catalogValidator(work.url.?, saved)) |etag| {
+            work.generation = saved.generation;
+            fields[0] = http.Field{ .name = "if-none-match", .value = etag };
             break :fields &fields;
         };
         break :fields &.{};
@@ -1977,8 +1975,13 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
 }
 
 fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, generation: ?u64, err: anyerror) void {
-    if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, generation, err);
-    if (usageRead(run.settings.providers, kind) != null) return;
+    if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.finish(.{ .live = .{ .name = found.name, .generation = generation, .body = err } });
+    if (kind != .catalog) return;
+    run.shared.model_lists.finish(.{ .catalog = .failed });
+    if (err != error.ListingCancelled) catalogUnavailable(err);
+}
+
+fn catalogUnavailable(err: anyerror) void {
     stderr.print("rui: models.dev catalog unavailable ({s}); the saved catalog stands\n", .{@errorName(err)});
 }
 
@@ -1986,9 +1989,10 @@ noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_s
     defer endListing(run, reactor, kind, work);
     const fetch = reactor.finishedListing(kind).?;
     const body = fetch.answer(work.response.?, kind == .catalog) catch |err| return listingFailed(run, kind, work.generation, err);
-    if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
+    if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.finish(.{ .live = .{ .name = found.name, .generation = work.generation, .body = body } });
     if (usageRead(run.settings.providers, kind)) |found| return recordUsage(run, found.name, work.usage_epoch, work.usage_account, body, work.response.?[usage_fetch.max_response_bytes..][0..usage_fetch.parse_scratch_bytes]);
-    saveCatalogAnswer(run.shared.store, work, fetch.stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
+    saveCatalogAnswer(run.shared.store, work, fetch.stream.status().?, body) catch |err| return listingFailed(run, kind, work.generation, err);
+    run.shared.model_lists.finish(.{ .catalog = .validated });
 }
 
 fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, account: provider.AccountEmail, body: []const u8, scratch: *[usage_fetch.parse_scratch_bytes]u8) void {
@@ -2004,15 +2008,33 @@ fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, acco
     } });
 }
 
+fn catalogOrigin(url: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(url, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn catalogValidator(url: []const u8, saved: *const store_module.ModelCatalogSource) ?[]const u8 {
+    const origin = if (saved.origin) |*value| value.slice() else return null;
+    if (!std.mem.eql(u8, origin, &catalogOrigin(url))) return null;
+    const etag = if (saved.etag) |*value| value.slice() else return null;
+    return if (etag.len == 0) null else etag;
+}
+
 noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {
-    if (status == 304) return;
+    if (status == 304) {
+        const generation = work.generation orelse return error.UnexpectedNotModified;
+        const saved = try store.readModelCatalogSource() orelse return error.UnexpectedNotModified;
+        if (saved.generation != generation or catalogValidator(work.url.?, &saved) == null) return error.UnexpectedNotModified;
+        return;
+    }
     std.debug.assert(status == 200);
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const entries = try models_dev.parse(arena.allocator(), body);
     pages.unmapZeroed(work.response.?);
     work.response = null;
-    try store.saveModelFacts(entries, if (work.fetch.etag) |*etag| etag.slice() else null);
+    try store.saveModelFacts(entries, if (work.fetch.etag) |*etag| etag.slice() else null, &catalogOrigin(work.url.?));
 }
 
 fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
@@ -2754,18 +2776,17 @@ const ListModels = struct {
             return;
         };
         const query: ModelLists.Query = if (request.model) |id| .{ .model = id } else .{ .connection = request.connection orelse input.calling_connection };
-        const facts = try store.readModelCatalog(arena);
         const lists = run_state.shared.model_lists;
-        if (request.refresh) {
-            _ = lists.request(switch (query) {
-                .connection => |name| name,
-                .model => null,
-            });
-            run_state.shared.lifecycle.wakeDispatch();
-        }
+        const receipt = lists.request(if (request.refresh) .{ .manual = switch (query) {
+            .connection => |name| name,
+            .model => null,
+        } } else .use);
+        if (receipt.wake) run_state.shared.lifecycle.wakeDispatch();
         var out: std.Io.Writer.Allocating = .init(arena);
         try out.writer.writeAll("{");
-        _ = try lists.write(&out.writer, facts, run_state.shared.usage, .{ .discovery = query });
+        const snapshot = try lists.capture(arena, .{ .discovery = query });
+        const facts = try store.readModelCatalog(arena, try snapshot.selection(arena));
+        _ = try snapshot.write(&out.writer, facts, run_state.shared.usage);
         try out.writer.writeAll(",\"presets\":[");
         for (run_state.settings.presets, 0..) |preset, index| {
             if (index != 0) try out.writer.writeByte(',');
@@ -2883,10 +2904,13 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
         .{ .explicit = name }
     else lookup: {
         const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
-        const facts = run.shared.store.readModelCatalog(arena) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
+        if (run.shared.model_lists.request(.use).wake) run.shared.lifecycle.wakeDispatch();
+        const snapshot = run.shared.model_lists.capture(arena, .{ .discovery = .{ .model = model } }) catch return .retry_later;
+        const need = snapshot.selection(arena) catch return .retry_later;
+        const facts = run.shared.store.readModelCatalog(arena, need) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
         break :lookup .{ .lookup = .{
             .saved = saved,
-            .candidates = run.shared.model_lists.observeModel(facts, run.shared.usage, model, &buffer),
+            .candidates = snapshot.observeModel(facts, run.shared.usage, &buffer),
         } };
     };
     const transition = child_model_choice.transition(request, model, run.shared.usage);
@@ -2894,7 +2918,7 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
         .start => |accepted| accepted,
         .fail => |*failure| {
             if (failure.refresh) |*refresh| {
-                for (refresh.connections()) |name| _ = run.shared.model_lists.request(name);
+                for (refresh.connections()) |name| _ = run.shared.model_lists.request(.{ .live = name });
                 run.shared.lifecycle.wakeDispatch();
             }
             return failStartAgent(run, input, arena, failure.kind.reason());
@@ -2971,9 +2995,12 @@ test "start_agent preserves the first canonical read fault" {
         switch (read) {
             .skills => try testing.failReadsOf(&storage, "conversation_entry"),
             .choice => try testing.failReadsExcept(&storage, "session_model_choice", "model"),
-            .catalog => try testing.failReadsExcept(&storage, "model_fact", "model_id"),
+            .catalog => try testing.failReadsExcept(&storage, "provider_model_fact", "model_id"),
         }
-        var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+        var served: providers.Providers = .{};
+        try served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "https://example.test/v1/responses", .credential = .none });
+        var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage, .model_lists = .init(io, std.testing.allocator, &served) };
+        defer host.model_lists.deinit();
         var parts: TestParts = undefined;
         parts.attach(&host, undefined);
         var writer = try HostDiagnostics.open(io, tmp.dir, HostDiagnostics.default_cap_bytes);
@@ -5317,7 +5344,7 @@ test "definite signed-out listing and usage authentication drops only that conne
             .lease = undefined,
             .store = undefined,
             .providers = &served,
-            .model_lists = .init(io, std.testing.allocator, &served, &.{}),
+            .model_lists = .init(io, std.testing.allocator, &served),
         };
         defer host.model_lists.deinit();
         var parts: TestParts = undefined;
@@ -5544,7 +5571,7 @@ test "a leased model list waits behind every model slot, and its lease always go
         .lease = undefined,
         .store = undefined,
         .providers = &served,
-        .model_lists = .init(io, std.testing.allocator, &served, &.{}),
+        .model_lists = .init(io, std.testing.allocator, &served),
     };
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
@@ -5580,11 +5607,11 @@ test "a leased model list waits behind every model slot, and its lease always go
     var slot_entries: [1]SlotTable.Entry = undefined;
     run.slots = testSlots(&slot_entries, &.{waiting});
 
-    _ = host.model_lists.request(null);
+    _ = host.model_lists.request(.{ .live = chatgpt });
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     const initial_generation = work.generation.?;
-    try std.testing.expectEqual(@as(?u64, initial_generation), host.model_lists.request(chatgpt));
+    try std.testing.expectEqual(@as(?u64, initial_generation), host.model_lists.request(.{ .live = chatgpt }).generation);
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expectEqual(@as(?u64, initial_generation), work.generation);
@@ -5612,7 +5639,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     worker.state = .idle;
     run.slots.set(run.slots.at(0), .free);
 
-    _ = host.model_lists.request(chatgpt);
+    _ = host.model_lists.request(.{ .live = chatgpt });
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
@@ -5628,7 +5655,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     endListing(&run, &reactor, kind, work);
 
     work.url = "https://api.openai.com/v1/models";
-    _ = host.model_lists.request(chatgpt);
+    _ = host.model_lists.request(.{ .live = chatgpt });
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
@@ -7190,6 +7217,162 @@ test "message_agent live delivery drains the older pair head and the pump resume
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM admission WHERE sender_session_ref=?1", .{caller.slice()}));
     try std.testing.expectEqual(4, try count(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
     try std.testing.expect(host.lifecycle.launchAllowed());
+}
+
+test "parked Session mail is delivered by the Host loop's next poll after its proof wakes the dispatch wait" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const target = try configureSkillTarget(&storage, &tmp);
+    const caller = try store_module.testingConfigurePeerSender(&storage, "park-sender");
+    const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
+        .{ .id = target.slice(), .text = "parked" },
+    });
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    _ = try storage.sendAgentMessage(first, target.slice(), .{});
+    try storage.settle();
+    host.lifecycle.connectDispatchWake(&storage);
+    defer storage.commitWake().store(null, .release);
+
+    var stall: testing.SyncStall = .{};
+    defer stall.open.set(io);
+    storage.holdSyncForTesting(&stall);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    const delivered = "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1";
+
+    try std.testing.expect(!try native.pollMail());
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
+    host.lifecycle.resetDispatchWake();
+    try std.testing.expect(!try native.pollMail());
+    try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
+
+    stall.open.set(io);
+    host.lifecycle.awaitDispatchWake(5000);
+    try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
+    for (0..16) |_| {
+        if (storage.mailState().parked == null) break;
+        host.lifecycle.resetDispatchWake();
+        if (try native.pollMail()) continue;
+        if (storage.mailState().parked == null) break;
+        host.lifecycle.awaitDispatchWake(5000);
+        try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
+    }
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, delivered, .{}));
+    try std.testing.expect(storage.mailState().parked == null);
+}
+
+test "Session mail owner exit reports a failed parked round through the delivery boundary" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const target = try configureSkillTarget(&storage, &tmp);
+    const caller = try store_module.testingConfigurePeerSender(&storage, "park-sender");
+    const first = try store_module.testingProposeMessageAgentCalls(&storage, &tmp, caller.slice(), &.{
+        .{ .id = target.slice(), .text = "parked" },
+    });
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    _ = try storage.sendAgentMessage(first, target.slice(), .{});
+    try storage.settle();
+    host.lifecycle.connectDispatchWake(&storage);
+    defer storage.commitWake().store(null, .release);
+
+    var stall: testing.SyncStall = .{};
+    defer stall.open.set(io);
+    storage.holdSyncForTesting(&stall);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    const delivered = "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1";
+
+    try std.testing.expect(!try native.pollMail());
+    try std.testing.expect(storage.mailState().parked != null);
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
+    stall.open.set(io);
+    try storage.settle();
+    store_module.fenceForTesting(&storage, error.TestStoreFenced);
+    dispatch.shared.lifecycle.finishParkedMailOnExit(dispatch.shared.store);
+    try std.testing.expect(!host.lifecycle.launchAllowed());
+    try std.testing.expect(storage.mailState().parked == null);
+    try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
+    try std.testing.expect(storage.mailState().pairs.pending().queued);
+    var members = storage.mailState().pairs.members.valueIterator();
+    while (members.next()) |entry| try std.testing.expect(entry.state != .serving);
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
+}
+
+test "a child result parked behind a slow sync reaches its parent on the loop's next poll after an unrelated turn" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const parent = try configureSkillTarget(&storage, &tmp);
+    const child = try testing.configureTestSession(&storage, "slow-child");
+    const unrelated = try testing.configureTestSession(&storage, "other-child");
+    try testing.attach(&storage, parent.slice(), child.slice());
+    try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "work");
+    const failed = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try storage.settleModelAttemptFailure(failed, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
+    try storage.settle();
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    host.lifecycle.connectDispatchWake(&storage);
+    defer storage.commitWake().store(null, .release);
+
+    var stall: testing.SyncStall = .{};
+    defer stall.open.set(io);
+    storage.holdSyncForTesting(&stall);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    const parent_admissions = "SELECT count(*) FROM admission WHERE session_ref=?1";
+
+    try std.testing.expect(!try native.pollMail());
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
+
+    try testing.submitTestMessage(&storage, &tmp, "unrelated-task", "unrelated-task", unrelated.slice(), "work");
+    const other = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try storage.settleModelAttemptFailure(other, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
+
+    stall.open.set(io);
+    host.lifecycle.awaitDispatchWake(5000);
+    try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
+    for (0..16) |_| {
+        host.lifecycle.resetDispatchWake();
+        if (try native.pollMail()) continue;
+        if (storage.mailState().parked == null) break;
+        host.lifecycle.awaitDispatchWake(5000);
+        try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
+    }
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
+    try std.testing.expect(storage.mailState().parked == null);
 }
 
 test "Session mail reconciles a committed Stop after a later bind fails and the receipt replays" {
@@ -8876,20 +9059,31 @@ test "catalog answer slims saves and a 304 keeps its generation and facts" {
     try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     const fixture = "{\"openai\":{\"models\":{\"catalog-test\":{\"limit\":{\"context\":123}}}}}";
-    var work: ListingWork = .{ .fetch = .{ .stream = .idle, .finished = true }, .credential = null, .response = try mappedResponse(fixture) };
+    var work: ListingWork = .{ .url = "https://catalog.example/first", .fetch = .{ .stream = .idle, .finished = true }, .credential = null, .response = try mappedResponse(fixture) };
     defer if (work.response) |bytes| pages.unmapZeroed(bytes);
     work.fetch.etag = .{};
     try work.fetch.etag.?.set("\"saved\"");
     try saveCatalogAnswer(&storage, &work, 200, work.response.?);
     try std.testing.expect(work.response == null);
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact("catalog-test")).?.context_window);
+    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(.{ .provider = "openai", .id = "catalog-test" })).?.context_window);
     const first = (try storage.readModelCatalogSource()).?;
+    try std.testing.expectEqualStrings("\"saved\"", catalogValidator(work.url.?, &first).?);
+    try std.testing.expect(catalogValidator("https://catalog.example/another", &first) == null);
+    var missing = first;
+    missing.etag = .{};
+    try std.testing.expect(catalogValidator(work.url.?, &missing) == null);
+    missing.etag = null;
+    try std.testing.expect(catalogValidator(work.url.?, &missing) == null);
+    try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
+    work.generation = first.generation + 1;
+    try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
+    work.generation = first.generation;
     try saveCatalogAnswer(&storage, &work, 304, "not JSON, deliberately unread");
     const unchanged = (try storage.readModelCatalogSource()).?;
     try std.testing.expectEqual(first.generation, unchanged.generation);
     try std.testing.expectEqual(first.fetched_at, unchanged.fetched_at);
     try std.testing.expectEqualStrings("\"saved\"", unchanged.etag.?.slice());
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact("catalog-test")).?.context_window);
+    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(.{ .provider = "openai", .id = "catalog-test" })).?.context_window);
     work.response = try mappedResponse("not JSON");
     try std.testing.expectError(error.InvalidCatalog, saveCatalogAnswer(&storage, &work, 200, work.response.?));
     try std.testing.expectEqual(first.generation, (try storage.readModelCatalogSource()).?.generation);

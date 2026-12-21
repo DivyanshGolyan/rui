@@ -8,7 +8,7 @@ import overview_fixture
 from host_process import READY_TRANSPORT, start_ready_process
 from host_process import wait_for
 from tool_profile_fixture import profile_worlds
-from product_defaults import DEFAULTS, compaction_trigger, start_effort
+from product_defaults import CATALOG, DEFAULTS, EFFORTS, compaction_trigger, start_effort
 
 
 PEER_PREFIX = (pathlib.Path(__file__).resolve().parents[2] / "src" / "peer_message.txt").read_text().split("{}")[0]
@@ -324,10 +324,16 @@ def inherited_choice_does_not_seed():
                 wait_for(refreshed, "live model list for " + name)
             listing = h2_fixture.closed_host_request(ready["socket"], w.store, "model_list")
             sources = {entry["connection"]: entry for entry in listing["connections"]}
-            assert sources["codex"]["source"] == "catalog", sources
+            assert sources["codex"]["source"] == "catalog" and sources["codex"]["catalog_provider"] == "openai", sources
+            luna = CATALOG["gpt-6-luna"]
+            assert {"id": "gpt-6-luna", "known": True, "refused": [], "context_window": luna.context_window,
+                    "efforts": list(luna.efforts)} in sources["codex"]["models"], sources
             for name in ("alpha", "beta"):
-                assert sources[name]["source"] == "live" and any(
-                    model["id"] == "gpt-6-luna" for model in sources[name]["models"]), sources
+                assert sources[name] == {
+                    "connection": name, "source": "live", "catalog_provider": None,
+                    "models": [{"id": "gpt-6-luna", "known": False, "refused": [],
+                                "context_window": None, "efforts": list(EFFORTS)}],
+                }, sources
             parent = w.session("--tools", "bash,find_tools,start_agent", "--loaded-tools", "find_tools,start_agent",
                                "--permission-mode", "ask")
             w.run("session", "send", "--store", w.store, "--session", parent, input="choice parent")

@@ -22,14 +22,14 @@ test "frozen context window lookup work is independent of catalog population" {
             var storage: Store = undefined;
             try testingStore(&storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            try storage.saveModelFacts(&.{}, null);
+            try storage.saveModelFacts(&.{}, null, null);
             try store_testing.sqlite_only.exec(&storage, "WITH RECURSIVE sequence(value) AS (VALUES(1) UNION ALL SELECT value+1 FROM sequence WHERE value<?1) " ++
-                "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation) " ++
-                "SELECT printf('catalog-noise-%05d',value),256000,0,0,value%2 FROM sequence", .{population});
+                "INSERT INTO provider_model_fact(provider,model_id,context_window,efforts,generation) " ++
+                "SELECT 'openai',printf('catalog-noise-%05d',value),256000,0,value%2 FROM sequence", .{population});
             const model = "zz-window-target";
             const saved_window: u32 = 256000;
-            if (variant != .missing) try store_testing.sqlite_only.exec(&storage, "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation) " ++
-                "VALUES(?1,CASE WHEN ?2=1 THEN NULL ELSE ?3 END,0,0,?4)", .{ model, @intFromBool(variant == .null_window), saved_window, @as(u64, if (variant == .stale) 0 else 1) });
+            if (variant != .missing) try store_testing.sqlite_only.exec(&storage, "INSERT INTO provider_model_fact(provider,model_id,context_window,efforts,generation) " ++
+                "VALUES('openai',?1,CASE WHEN ?2=1 THEN NULL ELSE ?3 END,0,?4)", .{ model, @intFromBool(variant == .null_window), saved_window, @as(u64, if (variant == .stale) 0 else 1) });
 
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const create = try completeConfiguration("indexed-window-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), model);

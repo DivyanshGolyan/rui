@@ -206,7 +206,7 @@ pub const reasoning_help =
     \\Omission preserves an existing choice. New Sessions and resets prefer low, else the lowest listed effort.
     \\
 ++ "Efforts depend on the model: none, low, medium, high, xhigh, max and persistent" ++
-    (if (model_capability.ids_without_max_effort.len == 0) "" else ". max is not listed for: " ++ model_capability.ids_without_max_effort) ++
+    (if (model_capability.ids_without_max_effort.len == 0) "" else ". The default connection’s bundled catalog does not list max for: " ++ model_capability.ids_without_max_effort) ++
     ". Listed models accept only their catalog efforts.\n" ++
     \\Unlisted models pass any effort word through; the provider decides support.
     \\
@@ -235,7 +235,7 @@ const compaction_help = label_help ++ parent_help ++ preset_help ++ reasoning_he
     \\ Inspect settings with rui session inspect.
     \\Omit --session to allocate a new six-character ID. --session ID updates only an existing Session; unknown IDs never create one.
     \\
-++ model_capability.model_help ++ "These release-supported IDs do not guarantee account availability or live qualification.\n";
+++ model_capability.model_help ++ "Your connection determines which models and limits are available.\n";
 
 const message_help =
     \\--text TEXT, --text-file FILE and --image FILE may be repeated in Message order. Images are local PNG or JPEG files.

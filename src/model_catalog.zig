@@ -43,120 +43,113 @@ pub fn offersPersistentReasoning(model: []const u8) bool {
 
 pub const ImageCapability = enum { supported, unsupported, unknown };
 
-pub fn imageCapability(model: []const u8) ImageCapability {
-    if (containsId(&facts.image_supported_ids, model)) return .supported;
-    if (containsId(&facts.image_unsupported_ids, model)) return .unsupported;
-    return .unknown;
+pub fn imageCapability(provider: ?[]const u8, model: []const u8) ImageCapability {
+    const capability = bundled.lookup(provider orelse return .unknown, model) orelse return .unknown;
+    return capability.image;
 }
 
-fn containsId(ids: []const []const u8, id: []const u8) bool {
-    var start: usize = 0;
-    var end = ids.len;
-    while (start < end) {
-        const mid = start + (end - start) / 2;
-        switch (std.mem.order(u8, id, ids[mid])) {
-            .eq => return true,
-            .lt => end = mid,
-            .gt => start = mid + 1,
-        }
-    }
-    return false;
-}
-
-// OpenAI images and vision guide, checked 2026-11-18: these rules apply to auto detail
-// on the API route only. https://developers.openai.com/api/docs/guides/images-vision.md
-pub const ImageCostRule = enum { astra_auto, gpt41_auto };
-pub fn imageCostRule(provider: []const u8, model: []const u8) ?ImageCostRule {
-    if (!std.mem.eql(u8, provider, "openai")) return null;
-    if (std.mem.eql(u8, model, "gpt-6-astra")) return .astra_auto;
-    if (std.mem.eql(u8, model, "gpt-4.1")) return .gpt41_auto;
-    return null;
-}
-
-test "image cost facts are exact and provider qualified" {
-    try std.testing.expectEqual(ImageCostRule.astra_auto, imageCostRule("openai", "gpt-6-astra").?);
-    try std.testing.expectEqual(ImageCostRule.gpt41_auto, imageCostRule("openai", "gpt-4.1").?);
-    for ([_][]const u8{ "codex", "chatgpt" }) |provider| {
-        try std.testing.expect(imageCostRule(provider, "gpt-6-astra") == null);
-        try std.testing.expect(imageCostRule(provider, "gpt-4.1") == null);
-    }
-    try std.testing.expect(imageCostRule("openai", "gpt-4.1-mini") == null);
-    try std.testing.expect(imageCostRule("openai", "GPT-6-ASTRA") == null);
-}
-
-test "image capability uses exact sourced facts and preserves unknown" {
-    try std.testing.expectEqual(ImageCapability.supported, imageCapability("gpt-4.1"));
-    for ([_][]const u8{ "gpt-3.5-turbo", "gpt-3.5-turbo-0125", "gpt-3.5-turbo-1106", "gpt-3.5-turbo-instruct" }) |id|
-        try std.testing.expectEqual(ImageCapability.unsupported, imageCapability(id));
-    for ([_][]const u8{ "future-model", "GPT-3.5-TURBO", "gpt-3.5-turbo-next" }) |id|
-        try std.testing.expectEqual(ImageCapability.unknown, imageCapability(id));
+test "image capability uses the exact provider and model or stays unknown" {
+    try std.testing.expectEqual(ImageCapability.supported, imageCapability("openai", "gpt-4.1"));
+    try std.testing.expectEqual(ImageCapability.supported, imageCapability("llmgateway", "auto"));
+    try std.testing.expectEqual(ImageCapability.unsupported, imageCapability("morph", "auto"));
+    try std.testing.expectEqual(ImageCapability.unsupported, imageCapability("azure", "gpt-3.5-turbo-0125"));
+    try std.testing.expectEqual(ImageCapability.unknown, imageCapability("openai", "gpt-3.5-turbo-0125"));
+    try std.testing.expectEqual(ImageCapability.unknown, imageCapability(null, "gpt-4.1"));
+    for ([_][]const u8{ "future-model", "GPT-4.1", "gpt-4.1-next" }) |id|
+        try std.testing.expectEqual(ImageCapability.unknown, imageCapability("openai", id));
 }
 
 pub const max_model_bytes = 256;
+pub const max_provider_bytes = 256;
 
 pub const ReasoningEffort = enum { none, low, medium, high, xhigh, max, persistent };
 
-pub fn validModelSyntax(model: []const u8) bool {
-    if (model.len == 0 or model.len > max_model_bytes) return false;
-    for (model) |byte| if (byte < 0x21 or byte > 0x7e) return false;
-    return true;
-}
-
 pub const Efforts = std.enums.EnumSet(ReasoningEffort);
 
+pub const Key = struct {
+    provider: []const u8,
+    id: []const u8,
+
+    pub fn validModelSyntax(model: []const u8) bool {
+        return validIdentifier(model, max_model_bytes);
+    }
+
+    pub fn validProvider(provider: []const u8) bool {
+        return validIdentifier(provider, max_provider_bytes);
+    }
+
+    fn validIdentifier(value: []const u8, limit: usize) bool {
+        if (value.len == 0 or value.len > limit) return false;
+        for (value) |byte| if (byte < 0x21 or byte > 0x7e) return false;
+        return true;
+    }
+
+    pub fn lessThan(_: void, a: Key, b: Key) bool {
+        return switch (std.mem.order(u8, a.provider, b.provider)) {
+            .lt => true,
+            .gt => false,
+            .eq => std.mem.order(u8, a.id, b.id) == .lt,
+        };
+    }
+};
+
+pub const Selection = struct {
+    providers: []const []const u8 = &.{},
+    keys: []const Key = &.{},
+};
+
 pub const Entry = struct {
+    provider: []const u8,
     id: []const u8,
     context_window: ?u32,
     output_limit: ?u32 = null,
     efforts: Efforts,
-    openai_listed: bool,
+
+    pub fn key(self: Entry) Key {
+        return .{ .provider = self.provider, .id = self.id };
+    }
 };
 
-pub const facts = if (@import("builtin").is_test) @import("model_catalog_test_facts.zig") else snapshot;
 const snapshot = @import("model_catalog_snapshot.zig");
-pub const shipped = facts.entries(Entry);
+const bundled = Projection(if (@import("builtin").is_test) @import("model_catalog_test_facts.zig") else snapshot);
+pub const shipped: []const Entry = &bundled.entries;
 
-pub const openai_ids = blk: {
-    @setEvalBranchQuota(20000);
-    var count: usize = 0;
-    for (shipped) |entry| if (entry.openai_listed) {
-        count += 1;
+const Capability = struct { image: ImageCapability, chat: bool };
+
+fn Projection(comptime source: type) type {
+    const rows = source.records(struct { model: Entry, image: ImageCapability, chat: bool });
+    return struct {
+        const entries = blk: {
+            @setEvalBranchQuota(rows.len + 1000);
+            var models: [rows.len]Entry = undefined;
+            for (rows, &models) |row, *model| model.* = row.model;
+            break :blk models;
+        };
+        const capabilities = blk: {
+            @setEvalBranchQuota(rows.len + 1000);
+            var data: [rows.len]Capability = undefined;
+            for (rows, &data) |row, *item| item.* = .{ .image = row.image, .chat = row.chat };
+            break :blk data;
+        };
+        const families = source.nonChatFamilies(Key);
+
+        fn lookup(provider: []const u8, id: []const u8) ?Capability {
+            const range = providerRange(&entries, provider);
+            const index = indexOf(entries[range.start..range.end], id) orelse return null;
+            return capabilities[range.start + index];
+        }
+
+        fn chat(provider: []const u8, id: []const u8) bool {
+            if (lookup(provider, id)) |capability| return capability.chat;
+            const range = providerRange(families, provider);
+            for (families[range.start..range.end]) |family| if (inFamily(id, family.id)) return false;
+            return !(std.mem.eql(u8, provider, "openai") and inFamily(id, "gpt-realtime"));
+        }
     };
-    var ids: [count][]const u8 = undefined;
-    var at: usize = 0;
-    for (shipped) |entry| if (entry.openai_listed) {
-        ids[at] = entry.id;
-        at += 1;
-    };
-    break :blk ids;
-};
-
-// OpenAI: its model list serves gpt-realtime models, which models.dev stopped listing (2026-12-12).
-const listed_non_chat_families = [_][]const u8{"gpt-realtime"};
-
-pub fn canChat(id: []const u8) bool {
-    return canChatIn(facts, shipped, id);
 }
 
-fn canChatIn(comptime chat_facts: type, entries: []const Entry, id: []const u8) bool {
-    const excluded = blk: {
-        var start: usize = 0;
-        var end = chat_facts.non_chat_ids.len;
-        while (start < end) {
-            const mid = start + (end - start) / 2;
-            switch (std.mem.order(u8, id, chat_facts.non_chat_ids[mid])) {
-                .eq => break :blk true,
-                .lt => end = mid,
-                .gt => start = mid + 1,
-            }
-        }
-        break :blk false;
-    };
-    if (find(entries, id) != null) return !excluded;
-    for (chat_facts.non_chat_families ++ listed_non_chat_families) |family| {
-        if (inFamily(id, family)) return false;
-    }
-    return true;
+pub fn canChat(provider: ?[]const u8, id: []const u8) bool {
+    return bundled.chat(provider orelse return true, id);
 }
 
 pub fn inFamily(id: []const u8, family: []const u8) bool {
@@ -164,13 +157,40 @@ pub fn inFamily(id: []const u8, family: []const u8) bool {
         (std.mem.startsWith(u8, id, family) and id.len > family.len and id[family.len] == '-');
 }
 
-pub fn find(entries: []const Entry, id: []const u8) ?*const Entry {
+const Range = struct { start: usize, end: usize };
+
+fn providerRange(entries: anytype, provider: []const u8) Range {
     var start: usize = 0;
-    var end = entries.len;
+    var end: usize = entries.len;
+    while (start < end) {
+        const mid = start + (end - start) / 2;
+        if (std.mem.order(u8, entries[mid].provider, provider) == .lt) start = mid + 1 else end = mid;
+    }
+    const first = start;
+    end = entries.len;
+    while (start < end) {
+        const mid = start + (end - start) / 2;
+        if (std.mem.order(u8, entries[mid].provider, provider) == .gt) end = mid else start = mid + 1;
+    }
+    return .{ .start = first, .end = start };
+}
+
+pub fn forProvider(entries: []const Entry, provider: ?[]const u8) []const Entry {
+    const range = providerRange(entries, provider orelse return &.{});
+    return entries[range.start..range.end];
+}
+
+pub fn find(entries: []const Entry, id: []const u8) ?*const Entry {
+    return &entries[indexOf(entries, id) orelse return null];
+}
+
+fn indexOf(entries: []const Entry, id: []const u8) ?usize {
+    var start: usize = 0;
+    var end: usize = entries.len;
     while (start < end) {
         const mid = start + (end - start) / 2;
         switch (std.mem.order(u8, entries[mid].id, id)) {
-            .eq => return &entries[mid],
+            .eq => return mid,
             .lt => start = mid + 1,
             .gt => end = mid,
         }
@@ -178,37 +198,47 @@ pub fn find(entries: []const Entry, id: []const u8) ?*const Entry {
     return null;
 }
 
-test "model catalog lookup is exact and case sensitive" {
+test "model catalog provider names are bounded printable non-space ASCII" {
+    const long: [max_provider_bytes + 1]u8 = @splat('x');
+    for ([_][]const u8{ "wafer.ai", "a/b", "!~", long[0..max_provider_bytes] }) |name| try std.testing.expect(Key.validProvider(name));
+    for ([_][]const u8{ "", "two words", "\t", "\x7f", "é", &long }) |name| try std.testing.expect(!Key.validProvider(name));
+}
+
+test "model catalog lookup scopes repeated IDs to an exact case-sensitive provider range" {
     const entries: []const Entry = &.{
-        .{ .id = "a", .context_window = null, .efforts = .{}, .openai_listed = false },
-        .{ .id = "c", .context_window = 42, .efforts = .init(.{ .high = true }), .openai_listed = true },
+        .{ .provider = "a", .id = "b/c", .context_window = null, .efforts = .{} },
+        .{ .provider = "a", .id = "c", .context_window = 42, .efforts = .init(.{ .high = true }) },
+        .{ .provider = "a/b", .id = "c", .context_window = 7, .efforts = .{} },
+        .{ .provider = "z", .id = "c", .context_window = 10, .efforts = .{} },
     };
+    try std.testing.expect(forProvider(&.{}, "a").len == 0);
+    for ([_]?[]const u8{ null, "", "A", "a/", "y", "zz" }) |provider|
+        try std.testing.expect(forProvider(entries, provider).len == 0);
+    const first = forProvider(entries, "a");
+    try std.testing.expectEqual(@as(usize, 2), first.len);
     try std.testing.expect(find(&.{}, "a") == null);
-    try std.testing.expectEqualStrings("a", find(entries, "a").?.id);
-    try std.testing.expectEqual(@as(?u32, 42), find(entries, "c").?.context_window);
-    for ([_][]const u8{ "", "A", "b", "cc", "z" }) |id|
-        try std.testing.expect(find(entries, id) == null);
+    try std.testing.expectEqualStrings("b/c", find(first, "b/c").?.id);
+    try std.testing.expectEqual(@as(?u32, 42), find(first, "c").?.context_window);
+    try std.testing.expectEqual(@as(?u32, 7), find(forProvider(entries, "a/b"), "c").?.context_window);
+    try std.testing.expectEqual(@as(?u32, 10), find(forProvider(entries, "z"), "c").?.context_window);
+    for ([_][]const u8{ "", "C", "b", "cc", "z" }) |id| try std.testing.expect(find(first, id) == null);
 }
 
 test "model catalog shipped facts are sorted unique and valid" {
-    const released = comptime snapshot.entries(Entry);
+    const released: []const Entry = &Projection(snapshot).entries;
     inline for (.{ shipped, released }) |entries| for (entries, 0..) |entry, i| {
-        try std.testing.expect(validModelSyntax(entry.id));
-        if (i != 0) try std.testing.expect(std.mem.order(u8, entries[i - 1].id, entry.id) == .lt);
+        try std.testing.expect(Key.validProvider(entry.provider));
+        try std.testing.expect(Key.validModelSyntax(entry.id));
+        if (i != 0) try std.testing.expect(Key.lessThan({}, entries[i - 1].key(), entry.key()));
     };
-    const recommended = find(released, @import("product_defaults.zig").recommended_model).?;
-    try std.testing.expect(recommended.openai_listed);
-    const sol = find(released, "gpt-6.1-sol").?;
-    try std.testing.expectEqual(@as(?u32, 1050000), sol.context_window);
-    try std.testing.expectEqual(Efforts.init(.{ .low = true, .medium = true, .high = true, .xhigh = true, .max = true }), sol.efforts);
-    const terra = find(released, "gpt-6.1-terra").?;
-    try std.testing.expect(terra.efforts.contains(.none));
-    for ([_][]const u8{ "gpt-6.2-sol", "gpt-6.2-astra" }) |id| {
-        const entry = find(released, id).?;
-        try std.testing.expect(entry.openai_listed);
+    const openai = forProvider(released, "openai");
+    try std.testing.expect(find(openai, @import("product_defaults.zig").recommended_model) != null);
+    for ([_][]const u8{ "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra" }) |id| {
+        const entry = find(openai, id).?;
         try std.testing.expectEqual(@as(?u32, 1050000), entry.context_window);
         try std.testing.expectEqual(Efforts.init(.{ .low = true, .medium = true, .high = true, .xhigh = true, .max = true }), entry.efforts);
     }
+    try std.testing.expect(find(openai, "gpt-6.1-terra").?.efforts.contains(.none));
 }
 
 test "model catalog effort bits are part of the Store format" {
@@ -227,26 +257,31 @@ test "model catalog effort bits are part of the Store format" {
     }
 }
 
-test "model catalog chat facts cover exact types modalities and whole non-chat families" {
-    inline for (.{ facts, snapshot }) |source| {
-        const entries = comptime source.entries(Entry);
-        for (source.non_chat_ids, 0..) |id, at| {
-            try std.testing.expect(find(entries, id) != null);
-            try std.testing.expect(!canChatIn(source, entries, id));
-            if (at != 0) try std.testing.expect(std.mem.order(u8, source.non_chat_ids[at - 1], id) == .lt);
-        }
-        for (source.non_chat_families) |family| {
+test "model catalog excludes non-chat families only for the declaring provider" {
+    inline for (.{ bundled, Projection(snapshot) }) |source| {
+        for (source.families, 0..) |family, i| {
+            if (i != 0) try std.testing.expect(Key.lessThan({}, source.families[i - 1], family));
             var represented = false;
-            for (entries) |entry| {
-                if (!inFamily(entry.id, family)) continue;
+            for (forProvider(&source.entries, family.provider)) |entry| {
+                if (!inFamily(entry.id, family.id)) continue;
                 represented = true;
-                try std.testing.expect(!canChatIn(source, entries, entry.id));
+                try std.testing.expect(!source.chat(entry.provider, entry.id));
             }
             try std.testing.expect(represented);
         }
     }
-    for ([_][]const u8{ "gpt-6.1-sol", "gpt-4.1", "future-chat", "gpt-imagery-next", "text-embeddingish-next" }) |id| try std.testing.expect(canChat(id));
-    for ([_][]const u8{ "gpt-image-1-mini", "text-embedding-3-large", "gpt-realtime-2.1", "openai/whisper-1", "gpt-image-future", "text-embedding-future", "gpt-realtime-future" }) |id| try std.testing.expect(!canChat(id));
+    for ([_][]const u8{ "gpt-6.1-sol", "gpt-4.1", "future-chat", "gpt-imagery-next", "text-embeddingish-next" }) |id| try std.testing.expect(canChat("openai", id));
+    for ([_][]const u8{ "gpt-image-2", "text-embedding-3-large", "gpt-realtime-2.1", "gpt-image-future", "text-embedding-future", "gpt-realtime-future" }) |id| {
+        try std.testing.expect(!canChat("openai", id));
+        try std.testing.expect(canChat(null, id));
+        try std.testing.expect(canChat("other", id));
+    }
+    for ([_][]const u8{ "gemini-3-pro-image-preview", "gemini-3-pro-image-next" }) |id| {
+        try std.testing.expect(!canChat("edenai", id));
+        try std.testing.expect(canChat("nano-gpt", id));
+    }
+    try std.testing.expect(!canChat("vercel", "openai/whisper-1"));
+    try std.testing.expect(canChat("openai", "openai/whisper-1"));
 }
 
 test "persistent reasoning is a reviewed fact of exact model identities" {

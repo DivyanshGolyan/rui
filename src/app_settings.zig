@@ -2,7 +2,6 @@ const connection_display = @import("connection_display.zig");
 const std = @import("std");
 const glyphs = @import("widgets/glyphs.zig");
 const Caps = @import("terminal.zig").Caps;
-const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const setting_words = @import("setting_words.zig");
 const connection = @import("connection.zig");
@@ -381,6 +380,11 @@ fn model(self: *const Self) []const u8 {
     return if (self.stored.values.model.len == 0) defaults.recommended_model else self.stored.values.model.slice();
 }
 
+pub fn modelTarget(self: *const Self) ?picker.Target {
+    if (self.stored.failed) return null;
+    return .init(self.provider(), self.model());
+}
+
 fn choiceEffort(self: *const Self) ?catalog.ReasoningEffort {
     return self.stored.values.reasoning_effort;
 }
@@ -522,15 +526,20 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
                 self.model_choice.open(null, saved_provider, self.model());
             if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
-        .effort => {
-            self.effort_choices = .of(self.choiceEffort(), self.model(), self.provider(), null);
-            self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
-        },
+        .effort => self.showEfforts(),
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
         .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
         .version, .memory, .profiling, .keys, .connections, .mcp => {},
     }
     ctx.redraw = true;
+}
+
+fn showEfforts(self: *Self) void {
+    const backend = self.backend orelse return;
+    const models: ModelChoice.Snapshot = if (backend.models) |read| read(backend.context) else .{};
+    if (self.effort_choices.replace(.of(self.choiceEffort(), self.model(), models.efforts(self.provider(), self.model()), null)) or !self.panel.choosing()) {
+        self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
+    }
 }
 
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !void {
@@ -722,6 +731,7 @@ fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) voi
                 .target = request.target,
                 .base_url = base_url,
                 .request_path = detail.request_path,
+                .catalog_provider = detail.catalog_provider,
                 .keyless = detail.credential == .keyless,
                 .dialect = detail.dialect,
             } });
@@ -1187,6 +1197,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         return self.drawInfo(ctx, info);
     }
     self.bind();
+    if (self.panel.listCursor(@backingInt(Row.effort)) != null) self.showEfforts();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
     const memory = if (self.backend) |backend| (if (backend.memory) |read| read(backend.context) else null) else null;
@@ -1496,7 +1507,7 @@ test "App settings choices submit typed edits and show saved values after the ba
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings("model default", page.effort_choices.slice()[0]);
-    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.admitsReasoningEffort(catalog.shipped, null, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
+    for (page.effort_choices.slice()[1..]) |text| try std.testing.expect(capability.admitsReasoningEffort(capability.default_facts, null, page.model(), std.meta.stringToEnum(catalog.ReasoningEffort, text).?));
     try std.testing.expect(page.effort_choices.slice().len > 1);
     const chosen_effort = page.effort_choices.pick(1).choose.?;
     page.panel.cursor.point(1);
@@ -1604,9 +1615,7 @@ test "startup model choice survives a pending Settings save until a model edit s
     const name = connection.Name.parse("openai").?;
     const menu: picker.Menu = .{ .entries = &.{.{
         .id = "local-offered",
-        .known = false,
-        .catalogued = false,
-        .providers = connection_names.NameSet.of(&.{name}),
+        .offers = &.{.{ .provider = name }},
     }} };
     for ([_]Row{ .notifications, .model }) |row| for ([_]SaveState{ .saved, .failed }) |answer| for ([_]bool{ false, true }) |pick_row| {
         var fixture: Fixture = .{ .model_menu = &menu };
@@ -1768,12 +1777,16 @@ test "App settings model and effort choices reflect saved values without assumin
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expect(!page.hasChoice());
     try std.testing.expectEqualStrings(" · models unavailable", page.failures.get(.model).?);
-    for (catalog.shipped) |entry| if (entry.openai_listed and !entry.efforts.contains(.max)) {
+    for (capability.default_facts) |entry| if (!entry.efforts.contains(.max)) {
         try fixture.values.model.set(entry.id);
         break;
     };
     fixture.values.reasoning_effort = .max;
     page.select(.effort);
+    try press(&page, &ctx, vaxis.Key.enter);
+    try std.testing.expectEqualStrings("max", page.effort_choices.slice()[page.panel.cursor.choice.?.list.current.one.?]);
+    page.cancelChoice();
+    try fixture.values.provider.set("openai");
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(?usize, null), page.panel.cursor.choice.?.list.current.one);
     page.cancelChoice();
@@ -1840,9 +1853,9 @@ test "App settings Permissions choices save both modes and display the saved wor
 test "App settings Model shares the provider list at full width and preserves matches on filtering" {
     const List = struct {
         const entries = [_]picker.Entry{
-            .{ .id = "future-chat", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-            .{ .id = "api-only", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.openai)}) },
-            .{ .id = "text-embedding-3-small", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
+            .{ .id = "future-chat", .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} },
+            .{ .id = "api-only", .offers = &.{.{ .provider = provider_route.nameOf(.openai) }} },
+            .{ .id = "text-embedding-3-small", .offers = &.{.{ .provider = provider_route.nameOf(.codex), .known = true, .catalogued = true, .chat = false }} },
         };
         const menu: picker.Menu = .{ .entries = &entries };
         fn models(_: *anyopaque) ModelChoice.Snapshot {

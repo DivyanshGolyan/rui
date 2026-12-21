@@ -554,8 +554,11 @@ pub fn driveSet(members: []const Member) void {
     driveSetWith(members, awaitAnyFailure);
 }
 
+pub var testing_widest: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+
 pub fn driveSetWith(members: []const Member, wait: *const fn ([]const *Engine) ?usize) void {
     std.debug.assert(members.len > 0 and members.len <= max_awaited);
+    if (comptime @import("builtin").is_test) testing_widest = @max(testing_widest, members.len);
     for (members, 0..) |first, i| for (members[0..i]) |earlier| std.debug.assert(earlier.lane != first.lane);
     var unfinished: [max_awaited]Member = undefined;
     @memcpy(unfinished[0..members.len], members);

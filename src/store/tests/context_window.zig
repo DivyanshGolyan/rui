@@ -23,7 +23,7 @@ const settleCallsForTesting = shared_fixtures.settleCallsForTesting;
 const settleMessagesForTesting = shared_fixtures.settleMessagesForTesting;
 
 fn saveFrozenFacts(storage: *Store, model: []const u8, window: ?u32, output: ?u32) !void {
-    try storage.saveModelFacts(&.{.{ .id = model, .context_window = window, .output_limit = output, .efforts = .initOne(.low), .openai_listed = true }}, null);
+    try storage.saveModelFacts(&.{.{ .id = model, .context_window = window, .output_limit = output, .efforts = .initOne(.low), .provider = "openai" }}, null, null);
 }
 
 fn saveFrozenContextWindow(storage: *Store, model: []const u8, window: ?u32) !void {
@@ -41,7 +41,7 @@ fn expectFrozenOutputLimit(storage: *Store, binding: AttemptBinding, expected: u
 test "frozen context window and output limit select the whole saved-or-shipped domain and survive retry reopen" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const Variant = enum { shipped, unknown, saved, only, missing, empty, null_window, zero, maximum };
+            const Variant = enum { shipped, unknown, saved, only, missing, empty, null_window, zero, maximum, outside_scope };
             inline for (std.enums.values(Variant)) |variant| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -53,14 +53,14 @@ test "frozen context window and output limit select the whole saved-or-shipped d
                 const create = try completeConfiguration("window-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), model);
                 const session = (try storage.configure(&create, .{})).accepted.session;
                 const expected: u64 = switch (variant) {
-                    .shipped, .unknown => model_capability.contextWindow(@import("../../model_catalog.zig").shipped, model),
+                    .shipped, .unknown, .outside_scope => model_capability.limits(model_capability.default_facts, model).context_window,
                     .saved, .only => 321,
                     .missing, .empty, .null_window => product_defaults.unlisted_context_window,
                     .zero => 0,
                     .maximum => std.math.maxInt(u32),
                 };
                 const expected_output: u32 = switch (variant) {
-                    .shipped, .unknown => model_capability.outputLimit(@import("../../model_catalog.zig").shipped, model),
+                    .shipped, .unknown, .outside_scope => model_capability.limits(model_capability.default_facts, model).output_limit,
                     .saved, .only => 4321,
                     .missing, .empty, .null_window => product_defaults.unlisted_output_limit,
                     .zero => 0,
@@ -68,8 +68,12 @@ test "frozen context window and output limit select the whole saved-or-shipped d
                 };
                 switch (variant) {
                     .shipped, .unknown => {},
+                    .outside_scope => {
+                        try saveFrozenFacts(&storage, model, 321, 4321);
+                        try store_testing.exec(&storage, "UPDATE store SET catalog_scope='other' WHERE slot=1", .{});
+                    },
                     .missing => try saveFrozenFacts(&storage, "unrelated", 321, 4321),
-                    .empty => try storage.saveModelFacts(&.{}, null),
+                    .empty => try storage.saveModelFacts(&.{}, null, null),
                     .null_window => try saveFrozenFacts(&storage, model, null, null),
                     else => try saveFrozenFacts(&storage, model, @intCast(expected), expected_output),
                 }

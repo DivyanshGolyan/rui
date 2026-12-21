@@ -253,7 +253,7 @@ test "compaction success retains host inputs and ordered anchor suffix across re
 test "explicit compaction thresholds and frozen retry survive reopen" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const supported_ids = [_][]const u8{ "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5" };
+            const supported_ids = [_][]const u8{ "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5" };
             for (supported_ids ++ [_][]const u8{ "model-a", "gpt-6-luna-alias" }) |model| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -263,7 +263,7 @@ test "explicit compaction thresholds and frozen retry survive reopen" {
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
                 var configure = try completeConfiguration("config", "", workspace, model);
-                const expected: ?u64 = model_capability.contextWindow(@import("../../model_catalog.zig").shipped, model) * product_defaults.compaction_trigger_percent / 100;
+                const expected: ?u64 = model_capability.limits(model_capability.default_facts, model).context_window * product_defaults.compaction_trigger_percent / 100;
                 var threshold: [20]u8 = undefined;
                 try configure.configuration.compaction_trigger.value.set(try std.fmt.bufPrint(&threshold, "{d}", .{expected.?}));
                 const created_session_0_reply = try storage.configure(&configure, .{});
@@ -304,7 +304,10 @@ test "explicit compaction thresholds and frozen retry survive reopen" {
                 patch.configuration.output_reservation.state = .explicit_null;
                 const cleared = try storage.configure(&patch, .{});
                 try std.testing.expect(cleared == .accepted);
-                const host_default = @min(expected.?, 244800);
+                const plan_trigger: u64 = for (product_defaults.codex_plan_windows) |entry| {
+                    if (std.mem.eql(u8, model, entry.model)) break 450000;
+                } else 244800;
+                const host_default = @min(expected.?, plan_trigger);
                 const cleared_settings = try storage.inspectSessionForTesting(created_session_0.slice());
                 try std.testing.expectEqual(@as(?u64, host_default), cleared_settings.compaction_trigger);
                 try std.testing.expectEqual(@as(u64, 0), cleared_settings.output_reservation);
@@ -1485,9 +1488,10 @@ test "compound Action Resolution pressure counts Text bytes and images through u
 test "known image costs affect uncovered context pressure" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const choices = [_]struct { model: []const u8, image_tokens: u64 }{
+            const choices = [_]struct { model: []const u8, image_tokens: u64, gateway: bool = false }{
                 .{ .model = "gpt-6-astra", .image_tokens = 2 },
                 .{ .model = "gpt-4.1", .image_tokens = 255 },
+                .{ .model = "gpt-4.1", .image_tokens = 0, .gateway = true },
                 .{ .model = "unknown-image-model", .image_tokens = 0 },
             };
             for (choices) |choice| {
@@ -1498,6 +1502,9 @@ test "known image costs affect uncovered context pressure" {
                 defer storage.close() catch unreachable;
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+                const gateway = @import("configuration.zig").catalogPolicy("openai", "openai");
+                const configured_routes = [_]connection.Connections.Entry{.{ .value = gateway, .document = .empty }};
+                if (choice.gateway) storage.servedSet().configured = &configured_routes;
                 var patch = try completeConfiguration("image-cost-session", "", workspace, choice.model);
                 try patch.configuration.provider.value.set("openai");
                 patch.configuration.compaction_trigger.state = .value;

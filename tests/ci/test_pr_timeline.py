@@ -76,7 +76,7 @@ class TimelineTest(unittest.TestCase):
                 summary["body"] = "<!-- codex-review-state:v1 " + json.dumps(state) + " -->"
                 self.assertIsNone(timeline.stages(**data)["stages"]["codex_clean"])
 
-    def test_clean_on_earlier_head_survives_unreviewed_commits_landing_allows(self):
+    def test_historical_clean_time_is_not_a_verdict_on_a_later_head(self):
         for number, clean_head, clean in ((1316, "22355cf8fe", "2026-11-12T05:05:50.297698Z"),
                                           (1322, "230e06b86e", "2026-11-12T07:10:33.486335Z")):
             with self.subTest(number=number):

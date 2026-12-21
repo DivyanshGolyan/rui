@@ -3,11 +3,12 @@ const input = @import("command_input.zig");
 const catalog = @import("model_catalog.zig");
 const capability = @import("model_capability.zig");
 const product = @import("product_defaults.zig");
-const connection = @import("connection.zig");
+const Provider = @import("provider_name.zig").Provider;
 
 const Choice = input.OptionalBounded(16);
 const Tokens = input.OptionalBounded(20);
 pub const ToolCapabilities = struct {
+    catalog_provider: ?[]const u8 = null,
     tool_result_images: bool,
     can_read_images: bool,
     web_search: bool,
@@ -34,7 +35,7 @@ fn profiles(comptime text: []const u8) Profiles {
 }
 
 fn creationProfile(model: []const u8, caps: ToolCapabilities) *const input.ToolsField {
-    const offers_images = catalog.imageCapability(model) != .unsupported and caps.can_read_images and caps.tool_result_images;
+    const offers_images = catalog.imageCapability(caps.catalog_provider, model) != .unsupported and caps.can_read_images and caps.tool_result_images;
     const profile = if (offers_images) &image_profile else &text_profile;
     return if (caps.web_search) &profile.with_search else &profile.without_search;
 }
@@ -52,10 +53,27 @@ fn creationPermission(requested: *const Choice) *const Choice {
     return if (requested.state == .omitted) &product_permission else requested;
 }
 
-pub fn compactionTrigger(facts: []const catalog.Entry, provider: connection.Name, model: []const u8) u64 {
-    const model_trigger = capability.contextWindow(facts, model) * product.compaction_trigger_percent / 100;
+fn planWindow(direct: ?Provider, model: []const u8) ?u64 {
+    if (direct != .codex and direct != .chatgpt) return null;
+    for (product.codex_plan_windows) |entry| {
+        if (std.mem.eql(u8, entry.model, model)) return entry.tokens;
+    }
+    return null;
+}
+
+fn switchesCompactionDefault(request: Request) bool {
+    if (request.switching) return true;
+    const previous = request.previous_model orelse return false;
+    if (std.mem.eql(u8, previous, request.model)) return false;
+    return planWindow(request.direct_provider, previous) != null or planWindow(request.direct_provider, request.model) != null;
+}
+
+fn compactionTrigger(facts: []const catalog.Entry, direct: ?Provider, model: []const u8) u64 {
+    const model_trigger = capability.limits(facts, model).context_window * product.compaction_trigger_percent / 100;
+    const provider = direct orelse return model_trigger;
+    if (planWindow(provider, model)) |window| return @min(model_trigger, window * product.compaction_trigger_percent / 100);
     const provider_trigger = for (product.provider_compaction_triggers) |entry| {
-        if (std.mem.eql(u8, entry.provider, provider.slice())) break entry.tokens;
+        if (std.mem.eql(u8, entry.provider, @tagName(provider))) break entry.tokens;
     } else model_trigger;
     const step_trigger = for (product.price_steps) |entry| {
         if (std.mem.eql(u8, entry.model, model)) break entry.tokens * product.compaction_trigger_percent / 100;
@@ -75,7 +93,7 @@ pub fn startEffort(facts: []const catalog.Entry, model: []const u8) ?catalog.Rea
 pub const Request = struct {
     creating: bool,
     parent: ?Parent = null,
-    provider: connection.Name,
+    direct_provider: ?Provider,
     codec: ?@import("provider_name.zig").Codec = null,
     model: []const u8,
     tool_capabilities: ToolCapabilities,
@@ -86,6 +104,7 @@ pub const Request = struct {
     compaction_trigger: *const Tokens,
     compaction_default_derived: ?bool = null,
     switching: bool = false,
+    previous_model: ?[]const u8 = null,
     preferences: Preferences = .{},
 };
 
@@ -154,10 +173,10 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
         }
     }
     if (request.compaction_trigger.state == .explicit_null or
-        (request.compaction_trigger.state == .omitted and (request.creating or (request.switching and request.compaction_default_derived == true))))
+        (request.compaction_trigger.state == .omitted and (request.creating or (request.compaction_default_derived == true and switchesCompactionDefault(request)))))
     {
         out.compaction_trigger.state = .value;
-        const text = std.fmt.bufPrint(&out.compaction_trigger.value.bytes, "{d}", .{compactionTrigger(facts, request.provider, request.model)}) catch unreachable;
+        const text = std.fmt.bufPrint(&out.compaction_trigger.value.bytes, "{d}", .{compactionTrigger(facts, request.direct_provider, request.model)}) catch unreachable;
         out.compaction_trigger.value.len = text.len;
     }
     return out;
@@ -190,7 +209,7 @@ fn listsName(list: []const u8, name: []const u8) bool {
     return false;
 }
 
-const text_capabilities: ToolCapabilities = .{ .tool_result_images = true, .can_read_images = false, .web_search = true };
+const text_capabilities: ToolCapabilities = .{ .catalog_provider = "openai", .tool_result_images = true, .can_read_images = false, .web_search = true };
 const golden_tools = "bash configure_mcp_server find_tools list_mcp_servers list_models message_agent read_transcript search_sessions skill start_agent stop_action timer watch_github web_search";
 
 fn choice(state: input.FieldState, text: []const u8) Choice {
@@ -205,48 +224,48 @@ fn tokenField(state: input.FieldState, text: []const u8) Tokens {
     return value;
 }
 
-fn testName(comptime text: []const u8) connection.Name {
-    return connection.Name.parse(text).?;
-}
-
 test "CM-39 default compaction trigger" {
-    const cases = [_]struct { provider: connection.Name, model: []const u8, tokens: u64 }{
-        .{ .provider = testName("codex"), .model = "gpt-6.1-sol", .tokens = 244800 },
-        .{ .provider = testName("codex"), .model = "gpt-6.1-terra", .tokens = 244800 },
-        .{ .provider = testName("codex"), .model = "gpt-6.2-sol", .tokens = 244800 },
-        .{ .provider = testName("codex"), .model = "gpt-6.2-astra", .tokens = 244800 },
-        .{ .provider = testName("codex"), .model = "gpt-6-sol", .tokens = 244800 },
-        .{ .provider = testName("codex"), .model = "gpt-6.1-terra@eu", .tokens = 244800 },
-        .{ .provider = testName("codex"), .model = "openai/gpt-6.1-terra", .tokens = 244800 },
-        .{ .provider = testName("codex"), .model = "gpt-6.1-terra-extra", .tokens = 115200 },
-        .{ .provider = testName("codex"), .model = "gpt-5.3-codex-spark", .tokens = 115200 },
-        .{ .provider = testName("codex"), .model = "unlisted-model", .tokens = 115200 },
-        .{ .provider = testName("chatgpt"), .model = "gpt-6.1-terra", .tokens = 244800 },
-        .{ .provider = testName("chatgpt"), .model = "gpt-6.2-sol", .tokens = 244800 },
-        .{ .provider = testName("chatgpt"), .model = "gpt-5.3-codex-spark", .tokens = 115200 },
-        .{ .provider = testName("chatgpt"), .model = "unlisted-model", .tokens = 115200 },
-        .{ .provider = testName("openai"), .model = "gpt-6.1-terra", .tokens = 244800 },
-        .{ .provider = testName("openai"), .model = "gpt-6.2-sol", .tokens = 244800 },
-        .{ .provider = testName("openai"), .model = "gpt-5.3-codex-spark", .tokens = 115200 },
-        .{ .provider = testName("openai"), .model = "unlisted-model", .tokens = 115200 },
+    const cases = [_]struct { provider: Provider, model: []const u8, tokens: u64 }{
+        .{ .provider = .codex, .model = "gpt-6.1-sol", .tokens = 450000 },
+        .{ .provider = .codex, .model = "gpt-6.1-terra", .tokens = 450000 },
+        .{ .provider = .codex, .model = "gpt-6.2-sol", .tokens = 450000 },
+        .{ .provider = .chatgpt, .model = "gpt-6.1-sol", .tokens = 450000 },
+        .{ .provider = .codex, .model = "gpt-6.3-astra", .tokens = 244800 },
+        .{ .provider = .codex, .model = "gpt-6-astra", .tokens = 244800 },
+        .{ .provider = .codex, .model = "gpt-6.2-astra", .tokens = 244800 },
+        .{ .provider = .codex, .model = "gpt-6-sol", .tokens = 244800 },
+        .{ .provider = .codex, .model = "gpt-6.1-terra@eu", .tokens = 115200 },
+        .{ .provider = .codex, .model = "openai/gpt-6.1-terra", .tokens = 115200 },
+        .{ .provider = .codex, .model = "gpt-6.1-terra-extra", .tokens = 115200 },
+        .{ .provider = .codex, .model = "gpt-5.3-codex-spark", .tokens = 115200 },
+        .{ .provider = .codex, .model = "unlisted-model", .tokens = 115200 },
+        .{ .provider = .chatgpt, .model = "gpt-6.1-terra", .tokens = 450000 },
+        .{ .provider = .chatgpt, .model = "gpt-6.2-sol", .tokens = 450000 },
+        .{ .provider = .chatgpt, .model = "gpt-5.3-codex-spark", .tokens = 115200 },
+        .{ .provider = .chatgpt, .model = "unlisted-model", .tokens = 115200 },
+        .{ .provider = .openai, .model = "gpt-6.1-terra", .tokens = 244800 },
+        .{ .provider = .openai, .model = "gpt-6.2-sol", .tokens = 244800 },
+        .{ .provider = .openai, .model = "gpt-5.3-codex-spark", .tokens = 115200 },
+        .{ .provider = .openai, .model = "unlisted-model", .tokens = 115200 },
     };
-    for (cases) |case| try std.testing.expectEqual(case.tokens, compactionTrigger(catalog.shipped, case.provider, case.model));
-    const narrow = [_]catalog.Entry{.{ .id = "gpt-6.1-sol", .context_window = 1000, .efforts = .empty, .openai_listed = true }};
-    try std.testing.expectEqual(@as(u64, 900), compactionTrigger(&narrow, testName("codex"), "gpt-6.1-sol"));
+    for (cases) |case| try std.testing.expectEqual(case.tokens, compactionTrigger(capability.default_facts, case.provider, case.model));
+    try std.testing.expectEqual(@as(u64, 945000), compactionTrigger(capability.default_facts, null, "gpt-6.1-sol"));
+    const narrow = [_]catalog.Entry{.{ .id = "gpt-6.1-sol", .context_window = 1000, .efforts = .empty, .provider = "openai" }};
+    try std.testing.expectEqual(@as(u64, 900), compactionTrigger(&narrow, .codex, "gpt-6.1-sol"));
 }
 
 test "default compaction trigger is the provider trigger when the window and price step allow more" {
-    const wide = [_]catalog.Entry{.{ .id = "unpriced-model", .context_window = 1000000, .efforts = .empty, .openai_listed = true }};
-    try std.testing.expectEqual(@as(u64, 244800), compactionTrigger(&wide, testName("codex"), "unpriced-model"));
+    const wide = [_]catalog.Entry{.{ .id = "unpriced-model", .context_window = 1000000, .efforts = .empty, .provider = "openai" }};
+    try std.testing.expectEqual(@as(u64, 244800), compactionTrigger(&wide, .codex, "unpriced-model"));
 }
 
 fn creationFieldCases() !void {
     const models = [_]struct { id: []const u8, effort: ?[]const u8, compact: [3][]const u8 }{
-        .{ .id = "gpt-6.1-sol", .effort = "low", .compact = .{ "244800", "244800", "244800" } },
-        .{ .id = "kimi-k2.6", .effort = null, .compact = .{ "235929", "235929", "235929" } },
+        .{ .id = "gpt-6.1-sol", .effort = "low", .compact = .{ "450000", "450000", "244800" } },
+        .{ .id = "gpt-4.1", .effort = null, .compact = .{ "244800", "244800", "942818" } },
         .{ .id = "unlisted-model", .effort = "low", .compact = .{ "115200", "115200", "115200" } },
     };
-    const providers = [_]connection.Name{ testName("codex"), testName("chatgpt"), testName("openai") };
+    const providers = [_]Provider{ .codex, .chatgpt, .openai };
     const states = [_]input.FieldState{ .omitted, .value, .explicit_null };
     var count: usize = 0;
     for (models) |model| for (providers, 0..) |provider, provider_index| for ([_]bool{ false, true }) |has_parent| {
@@ -258,10 +277,10 @@ fn creationFieldCases() !void {
             const permission = choice(permission_state, "ask");
             const effort = choice(effort_state, "high");
             const compact = tokenField(compact_state, "00042");
-            const resolved = resolve(catalog.shipped, .{
+            const resolved = resolve(capability.default_facts, .{
                 .creating = true,
                 .parent = if (has_parent) .{ .tools = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,lookup,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github,web_search", .permission_mode = .ask } else null,
-                .provider = provider,
+                .direct_provider = provider,
                 .model = model.id,
                 .tool_capabilities = text_capabilities,
                 .tools = &tools,
@@ -300,6 +319,8 @@ fn creationFieldCases() !void {
     try std.testing.expectEqual(@as(usize, 4374), count);
 }
 
+const wide_model = [_]catalog.Entry{.{ .provider = "openai", .id = "wide", .context_window = 1000000, .efforts = .empty }};
+
 test "compaction choice follows creation reset and real connection switches" {
     const tools = try input.ToolsField.of(&.{});
     const permission = choice(.omitted, "");
@@ -307,10 +328,10 @@ test "compaction choice follows creation reset and real connection switches" {
     for ([_]bool{ false, true }) |creating| for ([_]bool{ false, true }) |switching| {
         for ([_]?bool{ null, false, true }) |prior| for ([_]input.FieldState{ .omitted, .value, .explicit_null }) |state| {
             const compact = tokenField(state, "12345");
-            const result = resolve(catalog.shipped, .{
+            const result = resolve(&wide_model, .{
                 .creating = creating,
-                .provider = testName("openai"),
-                .model = "claude-opus-5-5",
+                .direct_provider = .openai,
+                .model = "wide",
                 .tool_capabilities = text_capabilities,
                 .tools = &tools,
                 .loaded_tools = &tools,
@@ -333,6 +354,45 @@ test "compaction choice follows creation reset and real connection switches" {
     };
 }
 
+test "model-only compaction changes follow plan defaults and saved choice" {
+    const models = [_]struct { id: []const u8, expanded: bool }{
+        .{ .id = "gpt-6.1-sol", .expanded = true },
+        .{ .id = "gpt-6.1-terra", .expanded = true },
+        .{ .id = "gpt-6.2-sol", .expanded = true },
+        .{ .id = "gpt-6-sol", .expanded = false },
+        .{ .id = "gpt-6.3-astra", .expanded = false },
+    };
+    const tools = try input.ToolsField.of(&.{});
+    const omitted = choice(.omitted, "");
+    for ([_]Provider{ .codex, .chatgpt, .openai }) |provider| for (models, 0..) |before, i| for (models, 0..) |after, j| {
+        const plan = provider != .openai;
+        const changes = plan and i != j and (before.expanded or after.expanded);
+        const previous: []const u8 = if (plan and before.expanded) "450000" else "244800";
+        const selected: []const u8 = if (plan and after.expanded) "450000" else "244800";
+        for ([_]?bool{ null, false, true }) |prior| for ([_]input.FieldState{ .omitted, .value, .explicit_null }) |state| {
+            const compact = tokenField(state, previous);
+            const result = resolve(capability.default_facts, .{
+                .creating = false,
+                .direct_provider = provider,
+                .previous_model = before.id,
+                .model = after.id,
+                .tool_capabilities = text_capabilities,
+                .tools = &tools,
+                .loaded_tools = &tools,
+                .permission_mode = &omitted,
+                .reasoning_effort = &omitted,
+                .compaction_trigger = &compact,
+                .compaction_default_derived = prior,
+            });
+            const derived = state == .explicit_null or (state == .omitted and prior == true and changes);
+            const provenance: ?bool = if (state == .omitted) prior else state == .explicit_null;
+            try std.testing.expectEqual(provenance, result.compaction_default_derived);
+            try std.testing.expectEqual(if (derived) input.FieldState.value else state, result.compaction_trigger.state);
+            try std.testing.expectEqualStrings(if (derived) selected else previous, result.compaction_trigger.value.slice());
+        };
+    };
+}
+
 fn updateFieldCases() !void {
     const states = [_]input.FieldState{ .omitted, .value, .explicit_null };
     for (states) |tools_state| for (states) |loaded_state| for (states) |permission_state| for (states) |effort_state| for (states) |compact_state| {
@@ -343,9 +403,9 @@ fn updateFieldCases() !void {
         const permission = choice(permission_state, "ask");
         const effort = choice(effort_state, "max");
         const compact = tokenField(compact_state, "00042");
-        const resolved = resolve(catalog.shipped, .{
+        const resolved = resolve(capability.default_facts, .{
             .creating = false,
-            .provider = testName("codex"),
+            .direct_provider = .codex,
             .model = "gpt-6.1-sol",
             .tool_capabilities = text_capabilities,
             .tools = &tools,
@@ -360,15 +420,15 @@ fn updateFieldCases() !void {
         try std.testing.expectEqual(if (effort_state == .explicit_null) input.FieldState.value else effort_state, resolved.reasoning_effort.state);
         try std.testing.expectEqualStrings(if (effort_state == .explicit_null) "low" else "max", resolved.reasoning_effort.value.slice());
         try std.testing.expectEqual(if (compact_state == .explicit_null) input.FieldState.value else compact_state, resolved.compaction_trigger.state);
-        try std.testing.expectEqualStrings(if (compact_state == .explicit_null) "244800" else "00042", resolved.compaction_trigger.value.slice());
+        try std.testing.expectEqualStrings(if (compact_state == .explicit_null) "450000" else "00042", resolved.compaction_trigger.value.slice());
     };
 }
 
 fn selectedModelCases() !void {
     const facts: []const catalog.Entry = &.{
-        .{ .id = "gpt-6.1-sol", .context_window = 1000, .efforts = .init(.{ .high = true }), .openai_listed = true },
-        .{ .id = "no-effort", .context_window = 2000, .efforts = .{}, .openai_listed = false },
-        .{ .id = "no-window", .context_window = null, .efforts = .init(.{ .max = true }), .openai_listed = false },
+        .{ .id = "gpt-6.1-sol", .context_window = 1000, .efforts = .init(.{ .high = true }), .provider = "openai" },
+        .{ .id = "no-effort", .context_window = 2000, .efforts = .{}, .provider = "openai" },
+        .{ .id = "no-window", .context_window = null, .efforts = .init(.{ .max = true }), .provider = "openai" },
     };
     try std.testing.expectEqual(catalog.ReasoningEffort.high, startEffort(facts, "gpt-6.1-sol").?);
     try std.testing.expect(startEffort(facts, "no-effort") == null);
@@ -378,7 +438,8 @@ fn selectedModelCases() !void {
     const permission = choice(.omitted, "");
     const compact = tokenField(.omitted, "");
     for (catalog.shipped) |row| {
-        const selected = startEffort(catalog.shipped, row.id);
+        const scoped = catalog.forProvider(catalog.shipped, row.provider);
+        const selected = startEffort(scoped, row.id);
         if (selected) |effort| {
             try std.testing.expect(row.efforts.contains(effort));
             if (row.efforts.contains(.low)) try std.testing.expectEqual(catalog.ReasoningEffort.low, effort) else {
@@ -388,9 +449,9 @@ fn selectedModelCases() !void {
         } else try std.testing.expectEqual(@as(usize, 0), row.efforts.count());
         for (std.enums.values(catalog.ReasoningEffort)) |effort| {
             const explicit = choice(.value, @tagName(effort));
-            const resolved = resolve(catalog.shipped, .{
+            const resolved = resolve(scoped, .{
                 .creating = true,
-                .provider = testName("openai"),
+                .direct_provider = .openai,
                 .model = row.id,
                 .tool_capabilities = text_capabilities,
                 .tools = &tools,
@@ -454,20 +515,20 @@ test "ADM-29 configuration field wire grammar" {
 }
 
 test "parent creation uses inherited provider for omitted compaction regardless of saved provider binding" {
-    const bindings = [_]struct { saved_provider: connection.Name, saved_compact_at: u64 }{
-        .{ .saved_provider = testName("openai"), .saved_compact_at = 900000 },
-        .{ .saved_provider = testName("codex"), .saved_compact_at = 244800 },
+    const bindings = [_]struct { saved_provider: Provider, saved_compact_at: u64 }{
+        .{ .saved_provider = .openai, .saved_compact_at = 900000 },
+        .{ .saved_provider = .codex, .saved_compact_at = 244800 },
     };
     const omitted_tools: input.ToolsField = .{};
     const omitted_choice = choice(.omitted, "");
     const omitted_tokens = tokenField(.omitted, "");
     for (bindings) |binding| {
-        try std.testing.expectEqual(binding.saved_compact_at, compactionTrigger(catalog.shipped, binding.saved_provider, "claude-opus-5-5"));
-        const resolved = resolve(catalog.shipped, .{
+        try std.testing.expectEqual(binding.saved_compact_at, compactionTrigger(&wide_model, binding.saved_provider, "wide"));
+        const resolved = resolve(&wide_model, .{
             .creating = true,
             .parent = .{ .tools = "bash,configure_mcp_server,find_tools,list_mcp_servers,list_models,message_agent,read_transcript,search_sessions,skill,start_agent,stop_action,timer,watch_github,web_search", .permission_mode = .bypass },
-            .provider = testName("codex"),
-            .model = "claude-opus-5-5",
+            .direct_provider = .codex,
+            .model = "wide",
             .tool_capabilities = text_capabilities,
             .tools = &omitted_tools,
             .loaded_tools = &omitted_tools,
@@ -492,12 +553,12 @@ fn preferenceCases() !void {
     for (0..catalog.shipped.len + 1) |index| {
         const row = if (index < catalog.shipped.len) &catalog.shipped[index] else null;
         const model = if (row) |r| r.id else "unlisted-model";
-        try std.testing.expectEqual(row, catalog.find(catalog.shipped, model));
         const facts: []const catalog.Entry = if (row != null) catalog.shipped[index..][0..1] else &.{};
-        for ([_]connection.Name{ testName("codex"), testName("chatgpt"), testName("openai") }) |provider| for (parents) |parent| for (states) |mode_state| for (states) |effort_state| {
+        try std.testing.expectEqual(row, catalog.find(facts, model));
+        for ([_]Provider{ .codex, .chatgpt, .openai }) |provider| for (parents) |parent| for (states) |mode_state| for (states) |effort_state| {
             const mode = choice(mode_state, "ask");
             const effort = choice(effort_state, "high");
-            const base: Request = .{ .creating = true, .parent = parent, .provider = provider, .model = model, .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &mode, .reasoning_effort = &effort, .compaction_trigger = &compact };
+            const base: Request = .{ .creating = true, .parent = parent, .direct_provider = provider, .model = model, .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &mode, .reasoning_effort = &effort, .compaction_trigger = &compact };
             const fallback = resolve(facts, base);
             var update_base = base;
             update_base.creating = false;
@@ -540,7 +601,7 @@ fn selectedPreferenceCases() !void {
     const compact = tokenField(.omitted, "");
     var selected = catalog.shipped[0];
     selected.id = "custom-model";
-    const request: Request = .{ .creating = true, .provider = testName("openai"), .model = "custom-model", .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "max" } };
+    const request: Request = .{ .creating = true, .direct_provider = .openai, .model = "custom-model", .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "max" } };
     selected.efforts = .initMany(&.{ .low, .max });
     const accepted = resolve(&.{selected}, request);
     try std.testing.expectEqualStrings("max", accepted.reasoning_effort.value.slice());
@@ -553,11 +614,12 @@ fn selectedPreferenceCases() !void {
 }
 
 fn toolProfileCases() !void {
-    const cases = [_]struct { model: []const u8, accepts_images: bool }{
-        .{ .model = "gpt-3.5-turbo", .accepts_images = false },
-        .{ .model = "gpt-3.5-turbo-0125", .accepts_images = false },
-        .{ .model = "gpt-3.5-turbo-1106", .accepts_images = false },
-        .{ .model = "gpt-3.5-turbo-instruct", .accepts_images = false },
+    const cases = [_]struct { owner: []const u8 = "openai", model: []const u8, accepts_images: bool }{
+        .{ .owner = "edenai", .model = "gpt-3.5-turbo", .accepts_images = false },
+        .{ .model = "gpt-3.5-turbo", .accepts_images = true },
+        .{ .owner = "azure", .model = "gpt-3.5-turbo-0125", .accepts_images = false },
+        .{ .owner = "azure", .model = "gpt-3.5-turbo-1106", .accepts_images = false },
+        .{ .owner = "azure", .model = "gpt-3.5-turbo-instruct", .accepts_images = false },
         .{ .model = "gpt-6.1-sol", .accepts_images = true },
         .{ .model = "gpt-4.1", .accepts_images = true },
         .{ .model = "unlisted-model", .accepts_images = true },
@@ -580,9 +642,9 @@ fn toolProfileCases() !void {
             var request: Request = .{
                 .creating = true,
                 .parent = .{ .tools = if (parent_has_image) parent_image else parent_text, .permission_mode = .ask },
-                .provider = testName("codex"),
+                .direct_provider = .codex,
                 .model = case.model,
-                .tool_capabilities = .{ .tool_result_images = tool_result_images, .can_read_images = can_read, .web_search = web_search },
+                .tool_capabilities = .{ .catalog_provider = case.owner, .tool_result_images = tool_result_images, .can_read_images = can_read, .web_search = web_search },
                 .tools = &tools,
                 .loaded_tools = &loaded,
                 .permission_mode = &mode,
@@ -590,7 +652,7 @@ fn toolProfileCases() !void {
                 .compaction_trigger = &compact,
             };
             const selected = selectionToRead(true, &tools, case.model, request.tool_capabilities);
-            const result = resolve(catalog.shipped, request);
+            const result = resolve(catalog.forProvider(catalog.shipped, case.owner), request);
             try std.testing.expect(selected == result.tools);
             try std.testing.expect(selectionToRead(false, &tools, case.model, request.tool_capabilities) == if (tools_state == .value) &tools else null);
             if (tools_state == .omitted) {
@@ -602,7 +664,7 @@ fn toolProfileCases() !void {
                 try std.testing.expectEqualStrings("read_image", result.parent_refusal.?.tools_not_in_parent);
             } else try std.testing.expect(result.parent_refusal == null);
             request.creating = false;
-            const update = resolve(catalog.shipped, request);
+            const update = resolve(catalog.forProvider(catalog.shipped, case.owner), request);
             try std.testing.expect(update.tools == &tools and update.loaded_tools == &loaded);
             try std.testing.expect(update.parent_refusal == null);
         };
@@ -621,7 +683,7 @@ test "a saved persistent effort starts a new Session only on a reviewed model ov
         .{ .model = "gpt-6.3-astra", .codec = .@"openai-chat-completions/1", .kept = false },
         .{ .model = "unlisted-model", .codec = .@"openai-responses/2", .kept = false },
     }) |case| {
-        const request: Request = .{ .creating = true, .provider = testName("openai"), .model = case.model, .codec = case.codec, .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "persistent" } };
+        const request: Request = .{ .creating = true, .direct_provider = .openai, .model = case.model, .codec = case.codec, .tool_capabilities = text_capabilities, .tools = &tools, .loaded_tools = &tools, .permission_mode = &omitted, .reasoning_effort = &omitted, .compaction_trigger = &compact, .preferences = .{ .reasoning_effort = "persistent" } };
         const resolved = resolve(&.{}, request);
         try std.testing.expectEqual(case.kept, resolved.reasoning_effort.state == .value and resolved.reasoning_effort.value.eql("persistent"));
     }

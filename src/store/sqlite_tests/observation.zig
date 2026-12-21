@@ -169,18 +169,13 @@ test "a non-deferring read whose sync fails answers StoreFenced and leaks no ans
     var storage: Store = undefined;
     try testingStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const entries = try @import("../../models_dev.zig").parse(arena.allocator(),
-        \\{"openai":{"models":{"a":{},"b":{}}}}
-    );
-    try storage.saveModelFacts(entries, null);
+    const session = try configureTestSession(&storage, "read-sync-failure");
     try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE read_fail(x)");
     try storage.settle();
     var fault: store_testing.TestingWalSyncFault = undefined;
     try fault.arm(&storage);
     defer fault.disarm();
     try sqlite.exec(storage.sqliteDatabase(), "INSERT INTO read_fail VALUES (1)");
-    try std.testing.expectError(error.StoreFenced, storage.readOpenAiModelIds(std.testing.allocator));
+    try std.testing.expectError(error.StoreFenced, storage.readSkills(std.testing.allocator, session.slice()));
     try std.testing.expect(storage.isFenced());
 }

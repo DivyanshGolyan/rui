@@ -342,6 +342,13 @@ pub fn parseAgentSpec(arena: std.mem.Allocator, spec: std.json.ObjectMap, config
     return parseAgentSpecFor(arena, spec, configuration, false);
 }
 
+const effort_choices = blk: {
+    const names = std.meta.fieldNames(protocol.ReasoningEffort);
+    var text: []const u8 = "";
+    for (names, 0..) |name, i| text = text ++ (if (i == 0) "" else if (i == names.len - 1) " or " else ", ") ++ name;
+    break :blk text;
+};
+
 fn parseAgentSpecFor(arena: std.mem.Allocator, spec: std.json.ObjectMap, configuration: *wire_request.Configuration, comptime inherits_parent: bool) error{OutOfMemory}!StartAgentCheck {
     if (spec.contains("parent")) return refused("spec.parent: parent is only valid on Session creation");
     if (inherits_parent) {
@@ -357,12 +364,11 @@ fn parseAgentSpecFor(arena: std.mem.Allocator, spec: std.json.ObjectMap, configu
     if (configuration.workspace.state == .value and configuration.workspace.value.len == 0)
         return refused("spec.workspace must be a Workspace path");
     if (configuration.model.state == .value and configuration.model.value.len == 0) return refused("spec.model must be a model name");
-    const AgentEffort = @import("tool_record.zig").AgentEffort;
-    if (configuration.reasoning_effort.state == .value and std.meta.stringToEnum(AgentEffort, configuration.reasoning_effort.value.slice()) == null)
-        return refused("spec.effort must be null, none, low, medium, high, xhigh or max");
+    if (configuration.reasoning_effort.state == .value and std.meta.stringToEnum(protocol.ReasoningEffort, configuration.reasoning_effort.value.slice()) == null)
+        return refused("spec.effort must be null, " ++ effort_choices);
     if (configuration.preferences) |preferences| {
-        if (preferences.reasoning_effort.state == .value and std.meta.stringToEnum(AgentEffort, preferences.reasoning_effort.value.slice()) == null)
-            return refused("spec.preferences.reasoning_effort must be none, low, medium, high, xhigh or max");
+        if (preferences.reasoning_effort.state == .value and std.meta.stringToEnum(protocol.ReasoningEffort, preferences.reasoning_effort.value.slice()) == null)
+            return refused("spec.preferences.reasoning_effort must be " ++ effort_choices);
     }
     if (configuration.compaction_trigger.state == .value) {
         const tokens = std.fmt.parseInt(u64, configuration.compaction_trigger.value.slice(), 10) catch return refused("spec.compactAt must be a positive number of tokens");
@@ -497,9 +503,6 @@ test "a start_agent call's arguments carry a task and a whole spec without a pro
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[\"bash\",\"bash\"],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.tools must be a list of distinct tool names" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":0,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.compactAt must be a positive number of tokens" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"low\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"never\",\"label\":null}}", .refusal = "spec.permissionMode must be ask or bypass" },
-        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"m\",\"effort\":\"ultra\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.effort must be null, none, low, medium, high, xhigh or max" },
-        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"model\":\"gpt-6.3-astra\",\"effort\":\"persistent\",\"compactAt\":1,\"tools\":[],\"permissionMode\":\"ask\",\"label\":null}}", .refusal = "spec.effort must be null, none, low, medium, high, xhigh or max" },
-        .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"preferences\":{\"reasoning_effort\":\"persistent\"}}}", .refusal = "spec.preferences.reasoning_effort must be none, low, medium, high, xhigh or max" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"workspace\":\"/\"}}", .refusal = "spec.workspace: an agent always works in your Workspace" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"spec\":{\"provider\":\"codex\"}}", .refusal = "spec.provider: use spec.connection to select a connection" },
         .{ .arguments = "{\"task\":\"read\",\"attached\":true,\"note\":1," ++ spec ++ "}", .refusal = "note is not a start_agent field" },
@@ -724,6 +727,8 @@ test "core_tools sparse specs leave Workspace completeness to Host and preserve 
         .{ .spec = "{\"model\":\"custom\",\"compactAt\":0}", .direct = "spec.compactAt", .agent = "spec.compactAt" },
         .{ .spec = "{\"model\":\"custom\",\"permissionMode\":\"never\"}", .direct = "spec.permissionMode", .agent = "spec.permissionMode" },
         .{ .spec = "{\"model\":\"custom\",\"effort\":\"ultra\"}", .direct = "spec.effort", .agent = "spec.effort" },
+        .{ .spec = "{\"model\":\"custom\",\"effort\":\"default\"}", .direct = "spec.effort", .agent = "spec.effort" },
+        .{ .spec = "{\"model\":\"custom\",\"preferences\":{\"reasoning_effort\":\"ultra\"}}", .direct = "spec.preferences.reasoning_effort", .agent = "spec.preferences.reasoning_effort" },
     };
     for (cases) |case| {
         const spec = (try std.json.parseFromSliceLeaky(std.json.Value, arena, case.spec, .{})).object;
@@ -1138,6 +1143,34 @@ test "start_agent and configure parse the same plain agent spec into the same Co
             },
         };
     }
+}
+
+test "start_agent declares and accepts every Session start effort in both fields" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const cli = @import("cli_args.zig").Command.session_start.definition();
+    const choices = cli.optionNamed("reasoning-effort").?.choices.?;
+    const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, @import("tool_record.zig").start_agent_record.input_schema, .{});
+    const spec = schema.object.get("properties").?.object.get("spec").?.object.get("properties").?.object;
+    const direct = spec.get("effort").?.object.get("enum").?.array.items;
+    const preferred = spec.get("preferences").?.object.get("properties").?.object.get("reasoning_effort").?.object.get("enum").?.array.items;
+    try std.testing.expect(direct[0] == .null);
+    try std.testing.expectEqual(choices.len, direct.len);
+    try std.testing.expectEqual(choices.len - 1, preferred.len);
+    const start = try arena.create(StartAgent);
+    for (choices[0 .. choices.len - 1], direct[1..], preferred) |word, explicit, preference| {
+        try std.testing.expectEqualStrings(word, explicit.string);
+        try std.testing.expectEqualStrings(word, preference.string);
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .task = "read", .attached = true, .spec = .{ .effort = word } }, .{});
+        try std.testing.expect(try checkStartAgent(arena, args, start) == .accepted);
+        try std.testing.expectEqualStrings(word, start.configuration.reasoning_effort.value.slice());
+        const prefs = try std.json.Stringify.valueAlloc(arena, .{ .task = "read", .attached = true, .spec = .{ .preferences = .{ .reasoning_effort = word } } }, .{});
+        try std.testing.expect(try checkStartAgent(arena, prefs, start) == .accepted);
+        try std.testing.expectEqual(protocol.FieldState.omitted, start.configuration.reasoning_effort.state);
+        try std.testing.expectEqualStrings(word, start.configuration.preferences.?.reasoning_effort.value.slice());
+    }
+    try std.testing.expectEqualStrings("default", choices[choices.len - 1]);
 }
 
 test "start_agent spec schema covers every noninherited Session setting" {

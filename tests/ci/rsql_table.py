@@ -69,6 +69,8 @@ def literal(raw):
 def slot(text):
     if text == "n":
         return ".now"
+    if text == "p":
+        return ".catalog_providers"
     kind = {"a": "argument", "x": "exact", "s": "served", "m": "admits"}.get(text[0])
     if kind is None:
         raise ValueError(f"unknown rsql slot {text!r}")

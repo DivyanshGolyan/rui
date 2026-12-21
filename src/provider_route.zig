@@ -2,6 +2,7 @@ const std = @import("std");
 const connection = @import("connection.zig");
 const provider_name = @import("provider_name.zig");
 const Provider = provider_name.Provider;
+const model_binding = @import("model_binding.zig");
 
 pub const Route = enum { unserved, endpoint, chatgpt_device, key_file, chatgpt_plan };
 
@@ -33,6 +34,7 @@ pub const Entry = struct {
     codec: provider_name.Codec,
     web_search: bool,
     policy: ?*const connection.Connection = null,
+    legacy_gateway: bool = false,
 };
 
 const catalog = @import("model_catalog.zig");
@@ -84,10 +86,22 @@ pub const Served = struct {
         return null;
     }
 
-    pub fn allowsModel(self: *const Served, name: []const u8, model: []const u8) bool {
-        const entry = self.of(name) orelse return true;
-        const policy = entry.policy orelse return true;
-        return connection.allows(policy, model);
+    pub fn binding(self: *const Served, name: []const u8) model_binding.Binding {
+        const parsed = connection.Name.parse(name) orelse return .{};
+        const active = self.of(name);
+        const policy = if (active) |entry| entry.policy else null;
+        const configured = for (self.configured) |*entry| {
+            if (entry.value.name.eql(parsed)) break &entry.value;
+        } else policy;
+        const preset = builtInOf(parsed);
+        return model_binding.Binding.resolve(.{
+            .configured = configured,
+            .active = policy,
+            .preset = if (active != null and active.?.legacy_gateway) null else preset,
+            .tools = if (active) |entry|
+                (if (entry.web_search) &.{"web_search"} else &.{})
+            else if (preset) |provider| provider.facts().runs_tools else &.{},
+        });
     }
 
     pub fn servesModel(self: *const Served) bool {
@@ -104,12 +118,6 @@ pub const Served = struct {
             .endpoint, .unserved => .{ .configured = entry.codec },
         };
         return .ofProvider(builtInOf(connection.Name.parse(name) orelse return .{}) orelse return .{});
-    }
-
-    pub fn runsTool(self: *const Served, name: []const u8, tool: []const u8) bool {
-        if (self.of(name)) |entry| return entry.web_search and std.mem.eql(u8, tool, "web_search");
-        const built_in = builtInOf(connection.Name.parse(name) orelse return false) orelse return false;
-        return built_in.runsTool(tool);
     }
 };
 
@@ -190,6 +198,83 @@ test "built-in entries carry each provider's codec and web_search" {
         try std.testing.expect(entry.web_search);
         try std.testing.expectEqual(Route.endpoint, entry.route);
     }
+}
+
+test "catalog follows the preset origin across renames and URL edits unless explicitly mapped" {
+    const Fields = struct {
+        fn none(_: []const u8) bool {
+            return false;
+        }
+    };
+    const Case = struct { preset: []const u8, provider: ?[]const u8, direct: ?Provider = null };
+    for ([_]Case{
+        .{ .preset = @embedFile("connection_presets/openai.json"), .provider = "openai", .direct = .openai },
+        .{ .preset = @embedFile("connection_presets/chatgpt.json"), .provider = "openai", .direct = .chatgpt },
+        .{ .preset = @embedFile("connection_presets/chatgpt-device.json"), .provider = "openai", .direct = .codex },
+        .{ .preset = @embedFile("connection_presets/anthropic.json"), .provider = "anthropic" },
+        .{ .preset = @embedFile("connection_presets/custom.json"), .provider = null },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var policy = (try connection.parse(arena.allocator(), case.preset, Fields.none)).ok;
+        policy.name = connection.Name.parse("renamed").?;
+        var route: Served = .{};
+        var entry = builtIn(.openai, .endpoint);
+        entry.name = policy.name;
+        entry.policy = &policy;
+        try route.put(entry);
+        try std.testing.expectEqualDeep(case.provider, route.binding("renamed").provider);
+        try std.testing.expectEqual(case.direct, route.binding("renamed").direct);
+        try std.testing.expectEqual(if (case.direct == .openai) model_binding.ImageCostRule.gpt41_auto else null, route.binding("renamed").imageCostRule("gpt-4.1"));
+        try std.testing.expectEqual(if (case.direct == .openai) model_binding.ImageCostRule.astra_auto else null, route.binding("renamed").imageCostRule("gpt-6-astra"));
+        policy.models.catalog_provider = "wafer.ai";
+        try std.testing.expectEqual(null, route.binding("renamed").imageCostRule("gpt-4.1"));
+        try std.testing.expectEqualStrings("wafer.ai", route.binding("renamed").provider.?);
+        policy.models.catalog_provider = null;
+        for ([_][]const u8{ "https://api.openai.com.example/v1", "https://api.anthropic.com:8443/v1", "https://proxy.example/api.openai.com/v1" }) |base| {
+            policy.base_url = base;
+            try std.testing.expectEqual(null, route.binding("renamed").provider);
+        }
+    }
+}
+
+test "configured gateways shadow built-in catalogs even while unserved" {
+    var served: Served = .{};
+    for (built_in_names) |name| try std.testing.expectEqualStrings("openai", served.binding(name.slice()).provider.?);
+    try std.testing.expectEqual(null, served.binding("openai-proxy").provider);
+    try std.testing.expect(served.binding("openai").direct == .openai);
+    const name = nameOf(.openai);
+    var gateway: connection.Connection = .{
+        .name = name,
+        .label = "OpenAI",
+        .base_url = "http://localhost:42069/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = true }},
+        .assign = &.{},
+        .models = .{ .list = .openai, .allow = &.{ "one", "family-*" } },
+    };
+    var entry = builtIn(.openai, .endpoint);
+    entry.policy = &gateway;
+    try served.put(entry);
+    try std.testing.expectEqual(null, served.binding("openai").provider);
+    try std.testing.expect(served.binding("openai").direct == null);
+    gateway.models.catalog_provider = "openai";
+    try std.testing.expect(served.binding("openai").direct == null);
+    gateway.models.catalog_provider = "other";
+    try std.testing.expectEqualStrings("other", served.binding("openai").provider.?);
+    try std.testing.expect(served.binding("openai").allowsModel("one"));
+    try std.testing.expect(served.binding("openai").allowsModel("family-two"));
+    try std.testing.expect(!served.binding("openai").allowsModel("two"));
+    served.len = 0;
+    var configured = [_]connection.Connections.Entry{.{ .value = gateway, .document = .{} }};
+    served.configured = &configured;
+    try std.testing.expectEqualStrings("other", served.binding("openai").provider.?);
+    configured[0].value.models.catalog_provider = null;
+    try std.testing.expectEqual(null, served.binding("openai").provider);
+    configured[0].value.base_url = "https://API.ANTHROPIC.COM:443/v1/";
+    try std.testing.expectEqualStrings("anthropic", served.binding("openai").provider.?);
 }
 
 test "CM-64 connection display labels preserve precedence and borrowed lifetime" {

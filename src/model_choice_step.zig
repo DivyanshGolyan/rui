@@ -1,6 +1,5 @@
 const std = @import("std");
 const connection = @import("connection.zig");
-const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const picker = @import("model_picker.zig");
 const app_input = @import("app_input.zig");
@@ -14,25 +13,26 @@ pub const Context = struct {
 };
 
 pub fn row(context: Context, entry: picker.Entry) ?picker.Row {
-    if (!entry.providers.contains(context.provider)) return null;
-    var constrained = entry;
-    constrained.providers = .of(&.{context.provider});
-    return picker.Query.parse(context.query).row(constrained, .{ .model = context.current, .provider = context.provider });
+    const selected = entry.offer(context.provider) orelse return null;
+    return picker.Query.parse(context.query).row(.{ .id = entry.id, .offers = &.{selected} }, .{ .model = context.current });
 }
 
 pub const Place = struct {
     score: i32,
+    rank: u2,
     at: usize,
 
     pub fn before(self: Place, other: Place) bool {
-        return if (self.score != other.score) self.score > other.score else self.at < other.at;
+        if (self.score != other.score) return self.score > other.score;
+        if (self.rank != other.rank) return self.rank > other.rank;
+        return self.at < other.at;
     }
 };
 
 pub fn place(context: Context, entries: []const picker.Entry, at: usize) ?Place {
     if (at >= entries.len) return null;
     const shown = row(context, entries[at]) orelse return null;
-    return .{ .score = shown.score, .at = at };
+    return .{ .score = shown.score, .rank = shown.offer.rank(), .at = at };
 }
 
 pub fn first(context: Context, entries: []const picker.Entry) ?usize {
@@ -112,9 +112,10 @@ pub const State = struct {
 
     pub fn opened(entries: []const picker.Entry, provider: connection.Name, current: []const u8, accept_typed: bool) State {
         var state: State = .{ .provider = provider, .current = current };
-        for (entries, 0..) |entry, at| if (row(state.context(""), entry) != null) {
-            if (state.focus.selected() == null or std.mem.eql(u8, entry.id, current)) state.focus.select(at);
-        };
+        const initial = for (entries, 0..) |entry, at| {
+            if (std.mem.eql(u8, entry.id, current) and row(state.context(""), entry) != null) break at;
+        } else first(state.context(""), entries);
+        state.focus.select(initial);
         state.accept_typed = accept_typed;
         state.active = accept_typed or state.focus.selected() != null;
         return state;
@@ -200,18 +201,18 @@ pub const State = struct {
 const Fixture = struct {
     const provider = provider_route.nameOf(.codex);
     const elsewhere = connection.Name.parse("home").?;
-    const providers = connection_names.NameSet.of(&provider_route.built_in_names);
+    const offers = [_]picker.Offer{.{ .provider = provider }};
     const context: Context = .{ .query = "", .provider = provider, .current = "" };
     const alpha = [_]picker.Entry{
-        .{ .id = "alpha-one", .known = false, .catalogued = false, .providers = providers },
-        .{ .id = "alpha-two", .known = false, .catalogued = false, .providers = providers },
+        .{ .id = "alpha-one", .offers = &offers },
+        .{ .id = "alpha-two", .offers = &offers },
     };
     const old = [_]picker.Entry{
-        .{ .id = "old-a", .known = false, .catalogued = false, .providers = providers },
-        .{ .id = "old-b", .known = false, .catalogued = false, .providers = providers },
+        .{ .id = "old-a", .offers = &offers },
+        .{ .id = "old-b", .offers = &offers },
     };
-    const new_a: picker.Entry = .{ .id = "new-a", .known = false, .catalogued = false, .providers = providers };
-    const home_only = [_]picker.Entry{.{ .id = "home-only", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{elsewhere}) }};
+    const new_a: picker.Entry = .{ .id = "new-a", .offers = &offers };
+    const home_only = [_]picker.Entry{.{ .id = "home-only", .offers = &.{.{ .provider = elsewhere }} }};
 
     fn menu(entries: []const picker.Entry) picker.Menu {
         return .{ .entries = entries };
@@ -271,8 +272,8 @@ test "Model choice step zero-match replacement stays bound with no focus and no 
 
 test "Model choice step edit selects the best match, keeps a focus that ties it, or reverts a closed list's zero-match edit" {
     const entries = [_]picker.Entry{
-        .{ .id = "console-model", .known = false, .catalogued = false, .providers = Fixture.providers },
-        .{ .id = "gpt-sol", .known = false, .catalogued = false, .providers = Fixture.providers },
+        .{ .id = "console-model", .offers = &Fixture.offers },
+        .{ .id = "gpt-sol", .offers = &Fixture.offers },
     };
     const Case = struct { query: []const u8, focused: ?usize = null, edit: Edit };
     for ([_]Case{
@@ -292,9 +293,9 @@ test "Model choice step edit selects the best match, keeps a focus that ties it,
 
 test "Model choice state moves through rows best match first, ties in menu order" {
     const entries = [_]picker.Entry{
-        .{ .id = "console-model", .known = false, .catalogued = false, .providers = Fixture.providers },
-        .{ .id = "gpt-sol", .known = false, .catalogued = false, .providers = Fixture.providers },
-        .{ .id = "sol-mini", .known = false, .catalogued = false, .providers = Fixture.providers },
+        .{ .id = "console-model", .offers = &Fixture.offers },
+        .{ .id = "gpt-sol", .offers = &Fixture.offers },
+        .{ .id = "sol-mini", .offers = &Fixture.offers },
     };
     const context: Context = .{ .query = "sol", .provider = Fixture.provider, .current = "" };
     try std.testing.expectEqual(@as(?usize, 1), first(context, &entries));

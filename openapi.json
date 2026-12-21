@@ -1786,7 +1786,7 @@
     "/v1/model-list": {
       "post": {
         "operationId": "modelList",
-        "summary": "The models each served connection offers.",
+        "summary": "List discovered models or resolve a single connection and model without discovery.",
         "parameters": [
           {
             "$ref": "#/components/parameters/WireVersion"
@@ -4289,7 +4289,8 @@
               "medium",
               "high",
               "xhigh",
-              "max"
+              "max",
+              "persistent"
             ]
           },
           "label": {
@@ -4321,7 +4322,8 @@
                   "medium",
                   "high",
                   "xhigh",
-                  "max"
+                  "max",
+                  "persistent"
                 ]
               },
               "permission_mode": {
@@ -6036,6 +6038,11 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "catalog_provider": {
+                "type": "string",
+                "maxLength": 256,
+                "x-maxBytes": 256
               }
             },
             "required": [
@@ -11070,6 +11077,18 @@
               "live"
             ]
           },
+          "catalog_provider": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "x-rui-max-bytes": 256
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "models": {
             "type": "array",
             "items": {
@@ -11091,12 +11110,42 @@
                   },
                   "maxItems": 16,
                   "uniqueItems": true
+                },
+                "context_window": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "efforts": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max",
+                      "persistent"
+                    ]
+                  },
+                  "uniqueItems": true,
+                  "description": "Each at most once, in the order the enum lists them."
                 }
               },
               "required": [
                 "id",
                 "known",
-                "refused"
+                "refused",
+                "context_window",
+                "efforts"
               ],
               "additionalProperties": false
             }
@@ -11105,6 +11154,7 @@
         "required": [
           "connection",
           "source",
+          "catalog_provider",
           "models"
         ],
         "additionalProperties": false
@@ -11125,12 +11175,22 @@
                 "items": {
                   "$ref": "#/components/schemas/ModelListEntry"
                 }
+              },
+              "catalog_status": {
+                "type": "string",
+                "enum": [
+                  "idle",
+                  "pending",
+                  "validated",
+                  "failed"
+                ]
               }
             },
             "required": [
               "version",
               "type",
-              "connections"
+              "connections",
+              "catalog_status"
             ],
             "additionalProperties": false
           },
@@ -11179,6 +11239,15 @@
                   "refused",
                   "unreadable"
                 ]
+              },
+              "catalog_status": {
+                "type": "string",
+                "enum": [
+                  "idle",
+                  "pending",
+                  "validated",
+                  "failed"
+                ]
               }
             },
             "required": [
@@ -11188,7 +11257,8 @@
               "instance",
               "generation",
               "status",
-              "cause"
+              "cause",
+              "catalog_status"
             ],
             "additionalProperties": false
           }
@@ -11215,6 +11285,32 @@
               "version",
               "kind",
               "store"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "$ref": "#/components/schemas/WireVersion"
+              },
+              "kind": {
+                "const": "model_list"
+              },
+              "store": {
+                "type": "string",
+                "maxLength": 492,
+                "x-rui-max-bytes": 492
+              },
+              "mode": {
+                "const": "snapshot"
+              }
+            },
+            "required": [
+              "version",
+              "kind",
+              "store",
+              "mode"
             ],
             "additionalProperties": false
           },
@@ -11288,6 +11384,44 @@
               "connection",
               "instance",
               "generation"
+            ],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "version": {
+                "$ref": "#/components/schemas/WireVersion"
+              },
+              "kind": {
+                "const": "model_list"
+              },
+              "store": {
+                "type": "string",
+                "maxLength": 492,
+                "x-rui-max-bytes": 492
+              },
+              "mode": {
+                "const": "resolve"
+              },
+              "connection": {
+                "type": "string",
+                "maxLength": 16,
+                "x-rui-max-bytes": 16
+              },
+              "model": {
+                "type": "string",
+                "maxLength": 256,
+                "x-rui-max-bytes": 256
+              }
+            },
+            "required": [
+              "version",
+              "kind",
+              "store",
+              "mode",
+              "connection",
+              "model"
             ],
             "additionalProperties": false
           }
