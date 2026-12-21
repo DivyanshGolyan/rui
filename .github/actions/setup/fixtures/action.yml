@@ -52,6 +52,10 @@ runs:
       shell: bash
       working-directory: clients/ts
       run: npm ci --ignore-scripts --no-audit --no-fund
+    - name: Install the real MCP SDK fixture
+      if: ${{ steps.requirements.outputs.mcp_sdk == 'true' }}
+      shell: bash
+      run: python3 tests/integration/mcp_sdk/prepare.py
     - name: Install the selected Python fixture dependencies
       if: ${{ steps.requirements.outputs.python == 'true' }}
       shell: bash
