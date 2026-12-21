@@ -67,16 +67,19 @@ func TestStreamFlushError(t *testing.T) {
 		cancelOn   []byte
 		failWrite  func(p []byte) bool
 		failFlush  func(pending []byte, flush int) bool
+		outcome    string
 		wantSent   bool
 		wantDone   bool
 		wantReason string
 	}{
 		{name: "completed batch flush", step: paced, failFlush: contains(completed), wantReason: errFlush.Error()},
-		{name: "done batch flush", step: paced, failFlush: contains(done), wantSent: true, wantDone: true},
-		{name: "done batch write", step: paced, failWrite: func(p []byte) bool { return bytes.Contains(p, done) }, wantSent: true},
+		{name: "done batch flush", step: paced, failFlush: contains(done), wantSent: true, wantDone: true, outcome: "failed"},
+		{name: "done batch write", step: paced, failWrite: func(p []byte) bool { return bytes.Contains(p, done) }, wantSent: true, outcome: "failed"},
 		{name: "first batch flush", step: paced, failFlush: firstFlush, wantReason: errFlush.Error()},
 		{name: "whole small reply due at once", failFlush: firstFlush, wantReason: errFlush.Error()},
-		{name: "cancelled after completed batch", step: paced, cancelOn: completed, wantSent: true},
+		{name: "cancelled after completed batch", step: paced, cancelOn: completed, wantSent: true, outcome: "cancelled"},
+		{name: "flushed trailer", step: paced, wantSent: true, wantDone: true, outcome: "flushed"},
+		{name: "cutoff", wantSent: true, wantDone: true, outcome: "flushed"},
 		{name: "cancelled before completed batch", step: paced, preCancel: true, wantReason: cancelled},
 	}
 	for _, tc := range cases {
@@ -86,11 +89,28 @@ func TestStreamFlushError(t *testing.T) {
 			if tc.preCancel {
 				cancel()
 			}
-			d := &driver{stop: make(chan struct{})}
+			d := &driver{stop: make(chan struct{}), events: make(chan any, 3)}
 			w := &flakyFlusher{header: http.Header{}, failWrite: tc.failWrite, failFlush: tc.failFlush, cancelOn: tc.cancelOn, cancel: cancel}
 			sse := responses.NewStream(responses.Reply{ResponseID: "resp-1", Text: responses.Text("abc ", 200)})
 			var tm timing
-			got := d.stream(ctx, w, "resp-1", sse, clock.Now(), tc.step, &tm)
+			recv := clock.Now()
+			d.stream(ctx, w, "resp-1", sse, recv, tc.step, &tm, 0)
+			event := (<-d.events).(replyDone)
+			got := event.ev
+			if tm.DueNs != dueAt(recv, tc.step, sse.Len(), sse.Len()-2) || tm.DoneDueNs != dueAt(recv, tc.step, sse.Len(), sse.Len()-1) {
+				t.Fatalf("wrong event deadlines %+v", tm)
+			}
+			if tc.wantSent {
+				trailer := (<-d.events).(trailerDone)
+				if trailer.t != tm || event.t.SentNs != tm.SentNs || tm.SentNs < tm.DueNs || tm.DoneOutcome != tc.outcome {
+					t.Fatalf("completion %+v trailer %+v", event, trailer)
+				}
+				if (tm.DoneFlushedNs != 0) != (tc.outcome == "flushed") || (tm.DoneFlushedNs != 0 && tm.DoneFlushedNs < tm.SentNs) {
+					t.Fatalf("invalid trailer flush %+v", tm)
+				}
+			} else if tm.SentNs != 0 || tm.DoneOutcome != "skipped" || len(d.events) != 0 {
+				t.Fatalf("lost reply credited %+v", tm)
+			}
 			if bytes.Contains(w.body.Bytes(), done) != tc.wantDone {
 				t.Fatalf("[DONE] delivered = %t, want %t", !tc.wantDone, tc.wantDone)
 			}

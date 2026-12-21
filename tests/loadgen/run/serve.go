@@ -42,21 +42,17 @@ func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 		ToolName:   rep.ToolName,
 		Arguments:  rep.Arguments,
 	})
-	n := sse.Len()
 	t := timing{
 		RequestBytes: ev.Bytes,
 		HTTP:         r.Proto,
 		HeadersNs:    headersNs,
 		ReceivedNs:   receivedNs,
-		FirstDueNs:   dueAt(receivedNs, rep.Step, n, 0),
-		DueNs:        dueAt(receivedNs, rep.Step, n, n-1),
 	}
 	for _, kv := range responses.Header(rep.ResponseID) {
 		w.Header().Set(kv[0], kv[1])
 	}
 	w.WriteHeader(http.StatusOK)
-	term := d.stream(r.Context(), w, rep.ResponseID, sse, receivedNs, rep.Step, &t)
-	d.post(replyDone{id: rep.ResponseID, t: t, dispatchNs: gotNs - receivedNs, ev: term})
+	d.stream(r.Context(), w, rep.ResponseID, sse, receivedNs, rep.Step, &t, gotNs-receivedNs)
 }
 
 func coreEvidence(e responses.Evidence) core.Evidence {
@@ -96,41 +92,59 @@ type replyWriter struct {
 	prevEnd int64
 }
 
-func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, sse responses.Stream, recv int64, step core.Step, t *timing) core.Event {
+func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, sse responses.Stream, recv int64, step core.Step, t *timing, dispatchNs int64) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	n := sse.Len()
+	t.FirstDueNs = dueAt(recv, step, n, 0)
+	t.DueNs = dueAt(recv, step, n, n-2)
+	t.DoneDueNs = dueAt(recv, step, n, n-1)
+	t.DoneOutcome = "skipped"
 	s := &replyWriter{d: d, ctx: ctx, w: w, rc: http.NewResponseController(w), timer: timer, id: id, sse: sse, n: n, recv: recv, step: step, t: t}
-	bodyEnd := max(n-1, 1)
+	term := s.writeReply()
+	if !d.post(replyDone{id: id, t: *t, dispatchNs: dispatchNs, ev: term}) {
+		return
+	}
+	if _, ok := term.(core.Sent); !ok {
+		return
+	}
+	s.writeDone()
+	d.post(trailerDone{id: id, t: *t})
+}
+
+func (s *replyWriter) writeReply() core.Event {
+	bodyEnd := s.n - 1
 	for k := 0; k < bodyEnd; {
-		if reason := d.waitUntil(ctx, timer, dueAt(recv, step, n, k)); reason != "" {
-			return core.Lost{ResponseID: id, Reason: reason}
+		if reason := s.d.waitUntil(s.ctx, s.timer, dueAt(s.recv, s.step, s.n, k)); reason != "" {
+			return core.Lost{ResponseID: s.id, Reason: reason}
 		}
 		now := clock.Now()
 		end := k + 1
-		for end < bodyEnd && dueAt(recv, step, n, end) <= now {
+		for end < bodyEnd && dueAt(s.recv, s.step, s.n, end) <= now {
 			end++
 		}
 		if reason := s.write(k, end); reason != "" {
-			return core.Lost{ResponseID: id, Reason: reason}
+			return core.Lost{ResponseID: s.id, Reason: reason}
 		}
 		k = end
 	}
-	t.SentNs = s.prevEnd
-	if n > 1 {
-		s.writeDone()
-	}
-	return core.Sent{ResponseID: id, Now: t.SentNs}
+	s.t.SentNs = s.prevEnd
+	return core.Sent{ResponseID: s.id, Now: s.prevEnd}
 }
 
 func (s *replyWriter) writeDone() {
-	last := s.n - 1
-	if s.d.waitUntil(s.ctx, s.timer, dueAt(s.recv, s.step, s.n, last)) != "" {
+	if s.d.waitUntil(s.ctx, s.timer, s.t.DoneDueNs) != "" {
+		if s.ctx.Err() != nil {
+			s.t.DoneOutcome = "cancelled"
+		}
 		return
 	}
-	if s.write(last, s.n) == "" {
-		s.t.SentNs = s.prevEnd
+	if s.write(s.n-1, s.n) != "" {
+		s.t.DoneOutcome = "failed"
+		return
 	}
+	s.t.DoneOutcome = "flushed"
+	s.t.DoneFlushedNs = s.prevEnd
 }
 
 func (s *replyWriter) write(lo, hi int) string {
