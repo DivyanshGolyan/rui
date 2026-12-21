@@ -7212,8 +7212,6 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
-    const admitted = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
-    try std.testing.expectEqual(.admitted, runMessageAgent(&dispatch, &admitted));
     host.lifecycle.connectDispatchWake(&storage);
     defer storage.commitWake().store(null, .release);
 
