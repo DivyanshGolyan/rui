@@ -30,6 +30,9 @@ export function servedWork(work: Pick<Schemas["SessionWork"], "actions">): Serve
 
 
 type Row = Schemas["ActivityItem"];
+type Reply = Schemas["ActivityPageReply"];
+export type RawReply = Extract<Reply, { delta: "not_modified" }>
+	| (Omit<Extract<Reply, { delta: "full" }>, "items"> & { items: Row[] });
 
 type WireKind = Schemas["ActivityPageRequest"]["kinds"][number];
 /** Every kind the Host's feed has, in its own order. */
@@ -203,11 +206,14 @@ export interface PageRequest {
 	kinds: readonly FeedKind[];
 }
 
-export async function readPage(link: Link, session: string, request: PageRequest, signal?: AbortSignal): Promise<Schemas["ActivityPageReply"]> {
+export async function readPage(link: Link, session: string, request: PageRequest, signal?: AbortSignal): Promise<RawReply> {
 	const reply = await link.exchange("/v1/activity-page", (store) => activityBody(store, session, request), undefined, undefined, signal);
-	const page = JSON.parse(reply.toString("utf8")) as Schemas["ActivityPageReply"];
+	const page = JSON.parse(reply.toString("utf8")) as RawReply;
 	if (page.delta === "full") {
-		for (const item of page.items) checkActivityDiagnostics(item.value, session);
+		for (const item of page.items) {
+			if ("steps" in item.value) throw new Error("the Host returned a step range for a raw Activity request");
+			checkActivityDiagnostics(item.value, session);
+		}
 	}
 	return page;
 }

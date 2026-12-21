@@ -327,8 +327,8 @@ pub const routes = [_]Route{
         .path = "/v1/activity-page",
         .kind = .activity_page,
         .summary = "One page of a Session's activity feed, with its work and queue at the page's boundary.",
-        .variants = &.{variant(protocol.activity_page_request.head ++ .{Optional(protocol.activity_page_request.since)} ++ protocol.activity_page_request.tail, .{})},
-        .reply = jsonReply(.{ activity_reply.page_reply.head ++ .{ListOf(activity_reply.ItemJson)} ++ activity_reply.page_reply.tail, activity_reply.page_reply.unchanged }),
+        .variants = &.{variant(protocol.activity_page_request.head ++ .{ Optional(protocol.activity_page_request.view), Optional(protocol.activity_page_request.since) } ++ protocol.activity_page_request.tail, .{})},
+        .reply = jsonReply(.{ activity_reply.page_reply.head ++ .{ListOf(activity_reply.RowJson)} ++ activity_reply.page_reply.tail, activity_reply.page_reply.unchanged }),
     },
     .{
         .path = "/v1/activity-content",
@@ -928,6 +928,7 @@ pub const Document = struct {
             return d.shapeSchema(T.head ++ .{Calls} ++ T.tail);
         }
         if (T == activity_reply.CallActivityJson) return d.shapeSchema(T.head ++ .{ListOf(T.entry_shape)} ++ T.tail);
+        if (T == activity_reply.RowJson) return d.anyOf(&.{ try d.typeRef(activity_reply.ItemJson), try d.shapeSchema(T.steps) });
         if (T == activity_reply.ItemJson) {
             const kinds = comptime std.meta.tags(protocol.ActivityItem.Kind);
             var values: [kinds.len]Value = undefined;
