@@ -478,6 +478,35 @@ class ProcessCensusTest(unittest.TestCase):
                 self.semantics.processes_executing("/bin/sh")
 
 
+class FilesystemTypeTest(unittest.TestCase):
+    def setUp(self):
+        import os_semantics
+        self.semantics = os_semantics
+
+    def test_longest_mount_point_on_component_boundaries_wins(self):
+        def mount_line(point, fstype):
+            return f"36 35 0:30 / {point} rw,noatime shared:1 - {fstype} /dev/nvme0n1 rw\n"
+
+        mounts = "".join(mount_line(point, fstype) for point, fstype in (
+            ("/", "ext4"), ("/data", "btrfs"), ("/data/fast", "xfs"), (r"/my\040disk", "btrfs"),
+            ("/over", "btrfs"), ("/over", "tmpfs")))
+        for mountinfo, path, expected in (
+            (mounts, "/", "ext4"),
+            (mounts, "/home/work", "ext4"),
+            (mounts, "/data", "btrfs"),
+            (mounts, "/data/work", "btrfs"),
+            (mounts, "/database", "ext4"),
+            (mounts, "/data/fast/work", "xfs"),
+            (mounts, "/data/faster", "btrfs"),
+            (mounts, "/my disk/work", "btrfs"),
+            (mounts, "/over/work", "tmpfs"),
+            ("", "/data", None),
+            (mount_line("/data", "btrfs"), "/home", None),
+        ):
+            with self.subTest(path=path, expected=expected):
+                self.assertEqual(expected, self.semantics.filesystem_type(mountinfo, path))
+
+
 class SessionListValuesTest(unittest.TestCase):
     def test_only_read_freshness_is_removed_from_session_comparisons(self):
         from session_list_fixture import session_values
