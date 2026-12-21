@@ -122,9 +122,12 @@ const Hook = struct {
 };
 
 fn expectedHeads(storage: *Store, keys: []const Key) ![ready.credit]?protocol.Address {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
     var heads: [ready.credit]?mail.Preview = @splat(null);
+    var bindings: [ready.credit]?Store.MailBinding = @splat(null);
     var scratch: mail.Scratch = undefined;
-    try mail_round.mailPreviewHeld(storage.testingLane(), keys, &scratch, heads[0..keys.len]);
+    try mail_round.mailPreflightHeld(storage.testingLane(), keys, &scratch, heads[0..keys.len], bindings[0..keys.len], arena.allocator());
     var expected: [ready.credit]?protocol.Address = @splat(null);
     for (heads[0..keys.len], 0..) |head, slot| expected[slot] = if (head) |preview| preview.address else null;
     return expected;

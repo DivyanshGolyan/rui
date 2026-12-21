@@ -60,13 +60,35 @@ pub const Work = struct {
         };
     }
 
-    pub fn receive(self: *Work, db: *Store, keys: []const ready.Key, expected: []const ?protocol.Address, base: usize, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        var preview: [ready.credit]?mail.Preview = @splat(null);
-        var bindings: [ready.credit]?Store.MailBinding = @splat(null);
-        const scratch = try arena.allocator().create(mail.Scratch);
-        try db.queue().run(mailPreflightHeld, db.bindTo(&keys[0].target), .{ keys, scratch, preview[0..keys.len], bindings[0..keys.len], arena.allocator() });
+    pub const Reads = struct {
+        arena: std.heap.ArenaAllocator,
+        preview: [ready.credit]?mail.Preview = @splat(null),
+        binding: [ready.credit]?Store.MailBinding = @splat(null),
+
+        pub fn open() Reads {
+            return .{ .arena = std.heap.ArenaAllocator.init(alloc) };
+        }
+
+        pub fn deinit(self: *Reads) void {
+            self.arena.deinit();
+        }
+
+        pub fn addresses(self: *const Reads) [ready.credit]?protocol.Address {
+            var out: [ready.credit]?protocol.Address = @splat(null);
+            for (self.preview, &out) |maybe, *slot| slot.* = if (maybe) |head| head.address else null;
+            return out;
+        }
+    };
+
+    pub fn read(db: *Store, keys: []const ready.Key, base: usize, reads: *Reads) !bool {
+        const scratch = try reads.arena.allocator().create(mail.Scratch);
+        const preview = reads.preview[base..][0..keys.len];
+        try db.queue().run(mailPreflightHeld, db.bindTo(&keys[0].target), .{ keys, scratch, preview, reads.binding[base..][0..keys.len], reads.arena.allocator() });
+        for (preview) |maybe| if (maybe != null) return true;
+        return false;
+    }
+
+    pub fn apply(self: *Work, db: *Store, keys: []const ready.Key, expected: []const ?protocol.Address, reads: *Reads, base: usize, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
         var wrote = false;
         var edges: ready.Cohort = .{};
         var edge_expected: [ready.credit]protocol.Address = undefined;
@@ -74,7 +96,7 @@ pub const Work = struct {
         for (keys, expected, 0..) |key, maybe_want, i| {
             const slot = base + i;
             const want = maybe_want orelse continue;
-            const head = preview[i] orelse {
+            const head = reads.preview[slot] orelse {
                 self.record(slot, .changed);
                 continue;
             };
@@ -93,7 +115,7 @@ pub const Work = struct {
                 self.record(slot, (try receiveWrite(db, creation.Hook, one, &one_want, &self.create, faults))[0]);
                 wrote = true;
             } else {
-                const captured = if (bind != null and bindings[i] != null) try bind.?(arena.allocator(), db, &key.target, bindings[i].?) else null;
+                const captured = if (bind != null and reads.binding[slot] != null) try bind.?(reads.arena.allocator(), db, &key.target, reads.binding[slot].?) else null;
                 var hook: tree.Hook = .{ .served = db.servedSet(), .captured = if (captured) |*value| value else prepared };
                 self.record(slot, (try receiveWrite(db, tree.Hook, one, &one_want, &hook, faults))[0]);
                 wrote = true;
@@ -192,38 +214,42 @@ fn discover(db: *Store, round: *Round) !void {
 fn select(db: *Store, round: *Round) !void {
     const self = db.mailState();
     round.pass = self.pairs.takeUpTo(round.budget);
+    var reads = Work.Reads.open();
+    defer reads.deinit();
+    if (!try readLanes(db, &round.pass, &reads)) return enterStage(db, round, .finish, round.drained);
+    round.expected = reads.addresses();
+    try enterStage(db, round, .deliver, true);
+    if (db.ticketSetState(&round.set) != .durable) return;
+    round.proving = false;
+    try applyPass(db, round, &reads, &round.expected);
+}
+
+fn readLanes(db: *Store, pass: *const ready.Pass, reads: *Work.Reads) !bool {
     var base: usize = 0;
     var found = false;
     for (0..db.lanes().len) |lane| {
-        const keys = round.pass.lane(lane);
+        const keys = pass.lane(lane);
         if (keys.len == 0) continue;
-        found = (try readHeads(db, keys, round.expected[base..][0..keys.len])) or found;
+        found = (try Work.read(db, keys, base, reads)) or found;
         base += keys.len;
-    }
-    try enterStage(db, round, if (found) .deliver else .finish, found or round.drained);
-}
-
-fn readHeads(db: *Store, keys: []const ready.Key, out: []?protocol.Address) !bool {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const scratch = try arena.allocator().create(mail.Scratch);
-    var preview: [ready.credit]?mail.Preview = @splat(null);
-    try db.queue().run(mailPreviewHeld, db.bindTo(&keys[0].target), .{ keys, scratch, preview[0..keys.len] });
-    var found = false;
-    for (preview[0..keys.len], 0..) |maybe, i| {
-        out[i] = if (maybe) |head| head.address else null;
-        found = found or maybe != null;
     }
     return found;
 }
 
 fn deliver(db: *Store, round: *Round) !void {
+    var reads = Work.Reads.open();
+    defer reads.deinit();
+    _ = try readLanes(db, &round.pass, &reads);
+    try applyPass(db, round, &reads, &round.expected);
+}
+
+fn applyPass(db: *Store, round: *Round, reads: *Work.Reads, expected: []const ?protocol.Address) !void {
     var base: usize = 0;
     var wrote = false;
     for (0..db.lanes().len) |lane| {
         const keys = round.pass.lane(lane);
         if (keys.len == 0) continue;
-        wrote = (try round.work.receive(db, keys, round.expected[base..][0..keys.len], base, round.bind, round.prepared, round.faults)) or wrote;
+        wrote = (try round.work.apply(db, keys, expected[base..][0..keys.len], reads, base, round.bind, round.prepared, round.faults)) or wrote;
         base += keys.len;
     }
     if (!wrote) return enterStage(db, round, .finish, false);
@@ -310,10 +336,20 @@ fn release(db: *Store, round: *Round) void {
 }
 
 pub fn deliverWaiting(db: *Store, work: *Work, keys: []const ready.Key, faults: core.Faults) !void {
-    var expected: [ready.credit]?protocol.Address = @splat(null);
-    _ = try readHeads(db, keys, expected[0..keys.len]);
-    if (db.commitGeneration() != db.settledGeneration()) try wait(db);
-    if (try work.receive(db, keys, expected[0..keys.len], 0, null, null, faults)) try wait(db);
+    var first = Work.Reads.open();
+    defer first.deinit();
+    _ = try Work.read(db, keys, 0, &first);
+    const expected = first.addresses();
+    var second = Work.Reads.open();
+    defer second.deinit();
+    var reads = &first;
+    const set = try db.durableTicket();
+    if (db.ticketSetState(&set) != .durable) {
+        try wait(db);
+        _ = try Work.read(db, keys, 0, &second);
+        reads = &second;
+    }
+    if (try work.apply(db, keys, expected[0..keys.len], reads, 0, null, null, faults)) try wait(db);
     if (work.count != 0) {
         try work.forget(db);
         try wait(db);
@@ -406,14 +442,6 @@ pub fn mailPreflightHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Sc
             else => {},
         }
     }
-}
-
-pub fn mailPreviewHeld(lane: *Lane, keys: []const ready.Key, scratch: *mail.Scratch, out: []?mail.Preview) !void {
-    const entry = try core.enter(lane, .none);
-    defer entry.release();
-    var a: Reader = .open(&entry);
-    defer a.deinit();
-    try entry.finish(error{}, mail.preview(&a, keys, scratch, out));
 }
 
 pub fn receiveWrite(db: *Store, comptime Hook: type, keys: []const ready.Key, expected: []const protocol.Address, hook: *Hook, faults: core.Faults) !mail.Results {
