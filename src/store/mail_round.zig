@@ -104,6 +104,13 @@ pub const Work = struct {
 };
 
 pub fn advance(db: *Store, round: *Round, park: bool) !bool {
+    return step(db, round, park) catch |err| {
+        if (err == error.StoreFenced and db.redoPending() and db.queue().defers()) return false;
+        return err;
+    };
+}
+
+fn step(db: *Store, round: *Round, park: bool) !bool {
     errdefer abandon(db, round);
     while (true) {
         if (round.proving) {

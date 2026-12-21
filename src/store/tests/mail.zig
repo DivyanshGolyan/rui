@@ -256,7 +256,11 @@ fn faultAt(case: *testing.Case, index: usize, fault: ParkFault) !void {
             for (storage.lanes()) |*lane| lane.syncer.giveUpAsked();
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
+            try std.testing.expect(storage.redoPending());
+            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
             openAll(&stalls);
+            try storage.finishRedo();
+            try std.testing.expect(!storage.redoPending());
             try drainParked(&storage);
             try storage.settle();
             try expectDelivered(&storage, 1);
