@@ -122,12 +122,13 @@ const Hook = struct {
 };
 
 fn expectedHeads(storage: *Store, keys: []const Key) ![ready.credit]?protocol.Address {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var heads: [ready.credit]?mail.Preview = @splat(null);
-    var bindings: [ready.credit]?Store.MailBinding = @splat(null);
+    const entry = try @import("../Store.zig").enter(storage.testingLane(), .none);
+    defer entry.release();
+    var reader: @import("../domain/reads.zig").EdgeReadAccess = .open(&entry);
+    defer reader.deinit();
     var scratch: mail.Scratch = undefined;
-    try mail_round.mailPreflightHeld(storage.testingLane(), keys, &scratch, heads[0..keys.len], bindings[0..keys.len], arena.allocator());
+    var heads: [ready.credit]?mail.Preview = @splat(null);
+    try entry.finish(error{}, mail.preview(&reader, keys, &scratch, heads[0..keys.len]));
     var expected: [ready.credit]?protocol.Address = @splat(null);
     for (heads[0..keys.len], 0..) |head, slot| expected[slot] = if (head) |preview| preview.address else null;
     return expected;
