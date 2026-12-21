@@ -193,6 +193,29 @@ def exit_evidence(caller):
     return ("renderer exited", caller.returncode, errors[-4000:])
 
 
+def resize_live(master, columns, rows, *, capture=None, feed=None, timeout=15):
+    from terminal_screen import CELL_PIXELS
+    capture = capture or terminal_capture(master)
+    feed = feed or capture.feed
+    generation, reset = capture.generation, capture.reset_generation
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack(
+        "HHHH", rows, columns, columns * CELL_PIXELS[0], rows * CELL_PIXELS[1]))
+    capture.resize(columns, rows)
+    deadline = time.monotonic() + timeout
+    while not (capture.generation > generation and capture.frame_reset_generation > reset):
+        remaining = deadline - time.monotonic()
+        silent = remaining > 0 and not select.select([master], [], [], remaining)[0]
+        if silent:
+            print(terminal_stall_evidence(master), file=sys.stderr, flush=True)
+        if remaining <= 0 or silent:
+            raise AssertionError(("resize repaint", columns, rows, capture.reset_generation,
+                                  capture.frame_reset_generation, capture.completed))
+        chunk = os.read(master, 65536)
+        assert chunk, ("terminal closed before the resize repaint", columns, rows)
+        feed(chunk)
+    return capture.completed
+
+
 def keyed_frame(master, keys, accept, timeout=15, *, chat=None, caller=None):
     capture = terminal_capture(master)
     found = []

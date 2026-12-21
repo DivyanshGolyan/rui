@@ -97,13 +97,29 @@ def close_pty(*fds):
             os.close(fd)
 
 
+def write_all(fd, data, *, timeout=5, write=os.write):
+    view, sent = memoryview(data), 0
+    deadline = time.monotonic() + timeout
+    while sent < len(view):
+        try:
+            count = write(fd, view[sent:])
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                raise TimeoutError(f"terminal write stayed blocked after {sent} of {len(view)} bytes")
+            continue
+        except OSError as error:
+            if error.errno == errno.EIO:
+                return
+            raise
+        if count <= 0:
+            raise OSError(f"terminal write made no progress after {sent} of {len(view)} bytes")
+        sent += count
+
+
 def answers_to(master):
     def write(data):
-        try:
-            os.write(ANSWERS.get(master, master), data)
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
+        write_all(ANSWERS.get(master, master), data)
     return write
 
 

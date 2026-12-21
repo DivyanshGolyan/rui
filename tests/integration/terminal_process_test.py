@@ -7,6 +7,7 @@ import pty
 import resource
 import select
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,62 @@ class TerminalProcessTest(unittest.TestCase):
                     self.assertEqual(capture.frame_reset_generation, capture.reset_generation)
                     self.assertIn("Working row", capture.completed)
                     self.assertIn("Finished row", capture.completed)
+
+    def test_answer_writes_advance_only_by_the_bytes_each_write_accepted(self):
+        from terminal_process import write_all
+
+        report = b"\x1b[48;50;140;800;1120t"
+        for split in range(1, len(report)):
+            with self.subTest(split=split):
+                written = []
+                def short(fd, data):
+                    accepted = bytes(data[:split]) if not written else bytes(data)
+                    written.append(accepted)
+                    return len(accepted)
+                write_all(-1, report, write=short)
+                self.assertEqual(b"".join(written), report)
+                self.assertEqual(len(written), 2)
+        with self.assertRaisesRegex(OSError, "no progress after 0 of"):
+            write_all(-1, report, write=lambda fd, data: 0)
+        def hung_up(fd, data):
+            raise OSError(errno.EIO, "hung up")
+        write_all(-1, report, write=hung_up)
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        attempts = []
+        def busy_once(fd, data):
+            attempts.append(bytes(data))
+            if len(attempts) == 1:
+                raise BlockingIOError(errno.EAGAIN, "busy")
+            return os.write(fd, data)
+        write_all(write, report, write=busy_once)
+        self.assertEqual(os.read(read, 64), report)
+        self.assertEqual(attempts, [report, report])
+
+    def test_live_resize_publishes_the_kernel_size_before_its_report_and_waits_for_the_repaint(self):
+        from human_cli_fixture import resize_live
+        from terminal_screen import RESIZE_RESET
+
+        master, slave = open_pty(80, 24)
+        self.addCleanup(close_pty, slave)
+        self.addCleanup(close_pty, master)
+        replies = []
+        def reply(data):
+            rows, columns, width, height = struct.unpack("HHHH", fcntl.ioctl(master, termios.TIOCGWINSZ, b"\0" * 8))
+            replies.append(((columns, rows, width, height), bytes(data)))
+        capture = ScreenCapture(80, 24, reply=reply)
+        self.addCleanup(capture.free)
+        capture.feed(b"\x1b[?2048h\x1b[?2026h\x1b[H narrow\x1b[?2026l")
+        capture.answer()
+        replies.clear()
+        before = capture.reset_generation
+        os.write(slave, RESIZE_RESET + b"\x1b[?2026h\x1b[H wide repaint\x1b[?2026l")
+        screen = resize_live(master, 140, 50, capture=capture)
+        self.assertEqual(replies, [((140, 50, 1120, 800), b"\x1b[48;50;140;800;1120t")])
+        self.assertGreater(capture.frame_reset_generation, before)
+        self.assertIn("wide repaint", screen)
+        self.assertEqual((capture.frame.columns, capture.frame.lines), (140, 50))
 
     def test_chat_info_footer_does_not_confuse_folder_suffix_with_escape(self):
         from human_cli_fixture import assert_chat_info_layout
