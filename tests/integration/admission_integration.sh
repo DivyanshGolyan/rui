@@ -527,6 +527,25 @@ for name, choice in (("default", None), ("equal", old), ("different", "12345")):
         assert inspected["archive_state"] == "archived", inspected
         assert inspected["session"]["compaction_trigger"] == new, inspected
 
+for provider in ("codex", "chatgpt"):
+    for start, target in (("gpt-6.3-astra", "gpt-6.1-sol"), ("gpt-6.1-terra", "gpt-6-sol")):
+        before = str(compaction_trigger(provider, start))
+        after = str(compaction_trigger(provider, target))
+        assert before != after
+        for explicit in (False, True):
+            key = f"plan-{provider}-{start}-{explicit}"
+            args = ["--compaction-trigger", before] if explicit else []
+            created = configure(key, "--workspace", workspace, "--connection", provider, "--model", start, "--tools", "none", *args)
+            session = created["answer"]["session"]
+            assert saved(session)["compaction_trigger"] == before
+            configure(key + "-move", "--session", session, "--model", target)
+            moved = saved(session)
+            assert moved["model"] == target and moved["compaction_trigger"] == (before if explicit else after), moved
+            configure(key + "-reset", "--session", session, "--compaction-trigger", "default")
+            assert saved(session)["compaction_trigger"] == after
+            configure(key + "-return", "--session", session, "--model", start)
+            assert saved(session)["compaction_trigger"] == before
+
 model_created = configure("model-different-default", "--workspace", workspace, "--connection", "openai", "--model", "gpt-6.1-sol", "--tools", "none")
 model_session = model_created["answer"]["session"]
 model_old = str(compaction_trigger("openai", "gpt-6.1-sol"))

@@ -1288,6 +1288,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         .compaction_trigger = configuration.compaction_trigger,
         .compaction_default_derived = reads.compaction_choice_before,
         .switching = reads.switching,
+        .previous_model = if (current_configuration) |current| current.model.slice() else null,
         .preferences = preferences(request.configuration),
     });
     if (reads.defaults.parent_refusal) |failure| {

@@ -351,6 +351,8 @@ fn copyTemplate(tmp: *std.testing.TmpDir, io: std.Io, database: []const u8, sele
 
 pub const Engine = enum { sqlite, mysql };
 
+pub const SyncStall = @import("syncer.zig").Syncer.Stall;
+
 pub const Case = struct {
     engine: Engine,
     rerun: bool = false,
@@ -513,8 +515,12 @@ pub const TestingStoreOptions = struct {
 pub const openLiveMysql = mysql_testing.openLive;
 
 pub fn interruptMysqlGroup(storage: *Store) !void {
-    try storage.queue().write(mysql_testing.insertHeld, storage.testingLane(), .{9000500});
-    const engine = &engineOf(storage.testingLane()).mysql;
+    try interruptMysqlGroupOn(storage, storage.testingLane(), 9000500);
+}
+
+pub fn interruptMysqlGroupOn(storage: *Store, lane: *store_core.Lane, id: u64) !void {
+    try storage.queue().write(mysql_testing.insertHeld, lane, .{id});
+    const engine = &engineOf(lane).mysql;
     try std.testing.expect(engine.inTransaction());
     try std.testing.expectEqual(.done, @import("os").socket.shutdown(engine.state.connection.fd, std.c.SHUT.RDWR));
 }
@@ -2196,4 +2202,8 @@ pub fn settleModelFailureWithTimings(storage: *Store, binding: AttemptBinding, f
     storage.modelTimingSource().* = timingSource(&values);
     defer storage.modelTimingSource().* = original;
     return storage.settleModelAttemptFailure(binding, failure, disposition, faults);
+}
+
+pub fn fenceForTesting(storage: *Store, err: anyerror) void {
+    store_core.fence(storage, err) catch {};
 }
