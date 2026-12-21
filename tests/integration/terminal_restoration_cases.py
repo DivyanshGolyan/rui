@@ -2,7 +2,7 @@ import fcntl
 import json
 import os
 import pathlib
-from terminal_process import close_pty, open_pty, spawn
+from terminal_process import close_pty, open_pty, resize_live, spawn
 import select
 import shutil
 import signal
@@ -1046,8 +1046,7 @@ def consent_boundary_cases(state):
                 generation = capture.generation
                 os.write(master, b"\x1b[200~")
                 fixture.wait_for(lambda: unread_input(slave) == 0, "terminal reads paste opener")
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 42, 82, 0, 0))
-                caller.send_signal(signal.SIGWINCH)
+                resize_live(master, capture, 82, 42, signal_process=caller)
                 interim = human.keyed_frame(master, b"", lambda screen, x, y:
                     capture.generation > generation and "Write consent effect marker" in screen)
                 assert human.CHOICE in interim, interim

@@ -45,7 +45,7 @@ import codex_fixture
 import os_semantics
 from terminal_screen import (BOX_TEXT_INSET, NEW_ICON, composer_bounds, composer_box, composer_drawing, composer_ready,
                              composer_text, footer_text, overview_selected)
-from human_cli_fixture import chat_info_close, chat_info_geometry, info_click, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, CAPTURE_NOTICE, CHOICE, _captures, admit, await_screen, command_frame, conversation_text, current_screen, draining, faded_text, keyed_frame, next_frame, overview_frame, overview_title, read_terminal, run, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from human_cli_fixture import chat_info_close, chat_info_geometry, info_click, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, CAPTURE_NOTICE, CHOICE, _captures, admit, await_screen, command_frame, conversation_text, current_screen, draining, faded_text, keyed_frame, next_frame, overview_frame, overview_title, read_terminal, resize_live, run, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -1004,8 +1004,7 @@ def renderer_cases():
             self.capture = ScreenCapture(reply=answers_to(master))
 
         def resize(self, columns, rows=24):
-            self.capture.resize(columns, rows)
-            fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+            resize_live(self.master, columns, rows, capture=self.capture, feed=self.feed)
 
         def feed(self, data):
             self.capture.feed(data)
@@ -2069,8 +2068,7 @@ def main(selected="all"):
             assert folder.endswith(workspace.resolve().name), binding
             assert folder.startswith(("…/", "~/", "/")), binding
             assert "gpt-6-sol" in binding and "asks before Bash/MCP" not in binding and permission_row(binding, "ask"), binding
-            terminal_capture(master).resize(140, 50)
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 140, 0, 0))
+            resize_live(master, 140, 50)
             wide = keyed_frame(master, b"", lambda screen, x, y: "Settings" in screen and "first answer" in screen)
             row, line = next((index, line) for index, line in enumerate(wide.split("\n")) if "Settings" in line)
             col = line.index("Settings") + 1
@@ -2087,8 +2085,7 @@ def main(selected="all"):
             settings = keyed_frame(master, b"\x1b", lambda screen, x, y: "Notifications" in screen and "Version" in screen)
             assert "ctrl+n   new chat" not in settings, settings
             keyed_frame(master, b"\x1b", lambda screen, x, y: "first answer" in screen and "Rui · settings" not in screen)
-            terminal_capture(master).resize(80, 50)
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 80, 0, 0))
+            resize_live(master, 80, 50)
             result = terminal_step(master, f"/result {queued}", "result: completed", composer=True)
             assert "result: completed\nfirst answer" in conversation_text(result), result
             terminal_step(master, "/requests", "Local recovery handles", composer=True)

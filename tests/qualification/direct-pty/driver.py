@@ -5,7 +5,6 @@ import os
 import pathlib
 import select
 import signal
-import struct
 import subprocess
 import sys
 import termios
@@ -15,7 +14,7 @@ from contextlib import contextmanager
 INTEGRATION = pathlib.Path(__file__).resolve().parents[2] / "integration"
 sys.path.insert(0, str(INTEGRATION))
 from host_process import dispose_all, stop_process
-from terminal_process import answers_to, close_pty, open_pty, spawn
+from terminal_process import answers_to, close_pty, open_pty, resize_live, spawn
 from terminal_screen import ScreenCapture
 
 LIMIT = 1024 * 1024
@@ -157,8 +156,7 @@ class DirectPty:
             self.pump(min(0.05, max(0, deadline - time.monotonic())))
 
     def resize(self, columns, rows=24):
-        self.screen.resize(columns, rows)
-        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+        resize_live(self.master, self.screen, columns, rows, pump=self.pump)
         self.event("resize", columns=columns, rows=rows)
 
     def finish(self, expected=0):

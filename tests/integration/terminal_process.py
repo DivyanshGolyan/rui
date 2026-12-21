@@ -97,14 +97,60 @@ def close_pty(*fds):
             os.close(fd)
 
 
+def write_all(fd, data, *, timeout=5, write=os.write):
+    view, sent = memoryview(data), 0
+    deadline = time.monotonic() + timeout
+    while sent < len(view):
+        try:
+            count = write(fd, view[sent:])
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+                raise TimeoutError(f"terminal write stayed blocked after {sent} of {len(view)} bytes")
+            continue
+        except OSError as error:
+            if error.errno == errno.EIO:
+                return
+            raise
+        if count <= 0:
+            raise OSError(f"terminal write made no progress after {sent} of {len(view)} bytes")
+        sent += count
+
+
 def answers_to(master):
     def write(data):
-        try:
-            os.write(ANSWERS.get(master, master), data)
-        except OSError as error:
-            if error.errno != errno.EIO:
-                raise
+        write_all(ANSWERS.get(master, master), data)
     return write
+
+
+def read_into(master, feed):
+    def pump(timeout):
+        if not select.select([master], [], [], timeout)[0]:
+            return False
+        chunk = os.read(master, 65536)
+        assert chunk, "terminal closed before the resize repaint"
+        feed(chunk)
+        return True
+    return pump
+
+
+def resize_live(master, capture, columns, rows, *, pump=None, signal_process=None, on_silent=None, timeout=15):
+    pump = pump or read_into(master, capture.feed)
+    generation, reset = capture.generation, capture.reset_generation
+    width, height = capture.cell_pixels
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, columns * width, rows * height))
+    capture.resize(columns, rows)
+    if signal_process is not None:
+        signal_process.send_signal(signal.SIGWINCH)
+    deadline = time.monotonic() + timeout
+    while not (capture.generation > generation and capture.frame_reset_generation > reset):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not pump(remaining):
+            if on_silent is not None:
+                on_silent()
+            raise AssertionError(("resize repaint", columns, rows, capture.reset_generation,
+                                  capture.frame_reset_generation, capture.completed))
+    return capture.completed
 
 
 def spawn(args, *, stdin=None, stdout=None, stderr=None, env=None, cwd=None, pass_fds=(),
