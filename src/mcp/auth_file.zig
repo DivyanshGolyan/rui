@@ -1,9 +1,9 @@
 const std = @import("std");
-const credentials = @import("../codex_credentials.zig");
+const private_file = @import("../private_file.zig");
 const auth_record = @import("auth_record.zig");
 const Record = auth_record.Record;
 
-pub const Publication = credentials.PrivatePublication;
+pub const Publication = private_file.Publication;
 
 pub const Scratch = struct {
     record: Record,
@@ -21,7 +21,7 @@ pub fn path(directory: []const u8, url: []const u8, buffer: []u8) error{NoSpaceL
 }
 
 pub fn read(file_path: []const u8, scratch: *Scratch) !?*const Record {
-    const bytes = try credentials.readPrivate(file_path, &scratch.file) orelse return null;
+    const bytes = try private_file.read(io, file_path, &scratch.file) orelse return null;
     defer std.crypto.secureZero(u8, bytes);
     try auth_record.parse(bytes, &scratch.record);
     return &scratch.record;
@@ -42,7 +42,7 @@ pub fn change(file_path: []const u8, scratch: *Scratch, expected_generation: u64
         }
     };
     defer std.crypto.secureZero(u8, &scratch.encoded);
-    return credentials.editPrivate(file_path, &scratch.file, Change{ .scratch = scratch, .expected_generation = expected_generation, .event = event, .now_seconds = now_seconds }, Change.edit, null);
+    return private_file.edit(io, file_path, &scratch.file, Change{ .scratch = scratch, .expected_generation = expected_generation, .event = event, .now_seconds = now_seconds }, Change.edit, null);
 }
 
 pub fn signIn(file_path: []const u8, scratch: *Scratch, fresh: *Record) !Publication {
@@ -62,14 +62,14 @@ pub fn signIn(file_path: []const u8, scratch: *Scratch, fresh: *Record) !Publica
         }
     };
     defer std.crypto.secureZero(u8, &scratch.encoded);
-    return credentials.editPrivate(file_path, &scratch.file, SignIn{ .scratch = scratch, .fresh = fresh }, SignIn.edit, null);
+    return private_file.edit(io, file_path, &scratch.file, SignIn{ .scratch = scratch, .fresh = fresh }, SignIn.edit, null);
 }
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
 pub fn writeMalformedForTesting(file_path: []const u8) !void {
     if (!@import("builtin").is_test) @compileError("test-only MCP record fixture");
-    try credentials.publishPrivate(file_path, "version=1\n");
+    try private_file.publish(io, file_path, "version=1\n");
 }
 
 fn testRecord(access_token: []const u8) !Record {

@@ -18,16 +18,14 @@ pub const Scratch = struct {
 };
 
 pub const Lease = struct {
-    owner: Owner,
-    lock: std.Io.File,
+    file: private_file.Locked,
     record: Record,
     email: policy.Email = .{},
     renewal: ?diagnostic.Fact = null,
 
     pub fn release(self: *Lease) void {
         self.record.wipe();
-        self.lock.close(io);
-        self.owner.close();
+        self.file.close();
     }
 
     pub fn routingOwner(self: *const Lease) [32]u8 {
@@ -76,15 +74,16 @@ pub fn leaseInto(path: []const u8, destination: *Lease, scratch: *Scratch) !void
 fn leaseObserved(path: []const u8, destination: *Lease, scratch: *Scratch, fact: *diagnostic.Fact) !void {
     fact.cause = .{ .credential = .read };
     destination.renewal = null;
-    destination.owner = try Owner.open(path);
-    errdefer destination.owner.close();
-    fact.cause = .{ .credential = .lock };
-    destination.lock = try destination.owner.acquireLock(.shared);
-    errdefer destination.lock.close(io);
-    try destination.owner.readObserved(&destination.record, &scratch.file, fact);
+    var reached_lock = false;
+    destination.file = private_file.Locked.open(io, path, .shared, &reached_lock) catch |err| {
+        if (reached_lock) fact.cause = .{ .credential = .lock };
+        return err;
+    };
+    errdefer destination.file.close();
+    try readObserved(&destination.file, &destination.record, &scratch.file, fact);
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(&destination.record));
     fact.cause = .{ .credential = .read };
-    try destination.owner.syncDirectory();
+    try private_file.syncDirectory(destination.file.parent);
     fact.cause = .{ .credential = .validation };
     policy.requireReady(&destination.record) catch |err| {
         fact.cause = .{ .credential = .login_required };
@@ -112,36 +111,26 @@ pub fn acquireInto(path: []const u8, destination: *Lease, scratch: *Scratch, adm
 }
 
 pub fn loadInto(path: []const u8, destination: *Record, scratch: *Scratch) !void {
-    var owner = try Owner.open(path);
-    defer owner.close();
-    const lock = try owner.acquireLock(.shared);
-    defer lock.close(io);
-    try owner.readRecordInto(destination, &scratch.file);
+    var file = try private_file.Locked.open(io, path, .shared, null);
+    defer file.close();
+    try readRecord(&file, destination, &scratch.file);
     errdefer std.crypto.secureZero(u8, std.mem.asBytes(destination));
-    try owner.syncDirectory();
+    try private_file.syncDirectory(file.parent);
 }
 
 pub fn readSnapshotInto(path: []const u8, destination: *Record, scratch: *Scratch) !bool {
-    var owner = Owner.open(path) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    defer owner.close();
-    owner.readRecordInto(destination, &scratch.file) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
+    const bytes = try private_file.read(io, path, &scratch.file) orelse return false;
+    defer std.crypto.secureZero(u8, bytes);
+    try policy.parseInto(bytes, destination);
     return true;
 }
 
 pub fn install(path: []const u8, record: *Record, expected_generation: ?u64, scratch: *Scratch) !void {
     try policy.validateReplacement(record);
-    var owner = try Owner.open(path);
-    defer owner.close();
-    const lock = try owner.acquireLock(.exclusive);
-    defer lock.close(io);
+    var file = try private_file.Locked.open(io, path, .exclusive, null);
+    defer file.close();
 
-    const current: ?*const Record = if (owner.readRecordInto(&scratch.current, &scratch.file)) |_|
+    const current: ?*const Record = if (readRecord(&file, &scratch.current, &scratch.file)) |_|
         &scratch.current
     else |err| switch (err) {
         error.FileNotFound => null,
@@ -152,7 +141,7 @@ pub fn install(path: []const u8, record: *Record, expected_generation: ?u64, scr
     const previous = record.generation;
     record.generation = admitted;
     errdefer record.generation = previous;
-    try owner.publish(record, &scratch.file);
+    try publishRecord(&file, record, &scratch.file);
 }
 
 pub fn exchangeRefresh(path: []const u8, expected_generation: u64, scratch: *Scratch, replacement: *Record, context: anytype, exchange: anytype) !bool {
@@ -163,13 +152,14 @@ pub fn exchangeRefresh(path: []const u8, expected_generation: u64, scratch: *Scr
 pub fn exchangeObserved(path: []const u8, expected_generation: u64, scratch: *Scratch, replacement: *Record, evidence: *diagnostic.Evidence, context: anytype, exchange: anytype) !bool {
     evidence.renewal = .{ .cause = .{ .credential = .read }, .effect = .excluded };
     const fact = &evidence.renewal.?;
-    var owner = try Owner.open(path);
-    defer owner.close();
-    fact.cause = .{ .credential = .lock };
-    const lock = try owner.acquireLock(.exclusive);
-    defer lock.close(io);
+    var reached_lock = false;
+    var file = private_file.Locked.open(io, path, .exclusive, &reached_lock) catch |err| {
+        if (reached_lock) fact.cause = .{ .credential = .lock };
+        return err;
+    };
+    defer file.close();
     const record = &scratch.current;
-    try owner.readObserved(record, &scratch.file, fact);
+    try readObserved(&file, record, &scratch.file, fact);
     defer std.crypto.secureZero(u8, std.mem.asBytes(record));
     const claim = policy.claimRefresh(record, expected_generation) catch |err| {
         fact.cause = .{ .credential = .login_required };
@@ -180,32 +170,30 @@ pub fn exchangeObserved(path: []const u8, expected_generation: u64, scratch: *Sc
         return false;
     }
     fact.cause = .{ .credential = .publication };
-    try owner.publish(record, &scratch.file);
+    try publishRecord(&file, record, &scratch.file);
     defer std.crypto.secureZero(u8, std.mem.asBytes(replacement));
     fact.cause = .{ .credential = .validation };
     exchange(context, record, replacement) catch |err| {
         if (err == error.RefreshRequestNotSent) {
             errdefer evidence.cleanup = .{ .credential = .publication };
             try policy.apply(record, .refresh_rolled_back);
-            try owner.publish(record, &scratch.file);
+            try publishRecord(&file, record, &scratch.file);
         }
         return err;
     };
     fact.cause = .{ .credential = .validation };
     replacement.generation = try policy.admitReplacement(record, replacement, expected_generation);
     fact.cause = .{ .credential = .publication };
-    try owner.publish(replacement, &scratch.file);
+    try publishRecord(&file, replacement, &scratch.file);
     fact.* = .{ .cause = .unknown, .effect = .committed };
     return true;
 }
 
 pub fn signOut(path: []const u8, scratch: *Scratch, context: anytype, revoke: anytype) !bool {
-    var owner = try Owner.open(path);
-    defer owner.close();
-    const lock = try owner.acquireLock(.exclusive);
-    defer lock.close(io);
+    var file = try private_file.Locked.open(io, path, .exclusive, null);
+    defer file.close();
     const record = &scratch.current;
-    owner.readRecordInto(record, &scratch.file) catch |err| switch (err) {
+    readRecord(&file, record, &scratch.file) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
@@ -213,237 +201,33 @@ pub fn signOut(path: []const u8, scratch: *Scratch, context: anytype, revoke: an
     if (record.state == .signed_out) return false;
     try revoke(context, record);
     try policy.signOut(record);
-    try owner.publish(record, &scratch.file);
+    try publishRecord(&file, record, &scratch.file);
     return true;
 }
 
-pub fn createPrivate(path: []const u8, bytes: []const u8, buffer: []u8) !bool {
-    var published = false;
-    return createPrivateObserved(path, bytes, buffer, &published, null);
+fn readRecord(file: *private_file.Locked, destination: *Record, buffer: *[max_file_bytes + 1]u8) !void {
+    var fact: diagnostic.Fact = .{};
+    try readObserved(file, destination, buffer, &fact);
 }
 
-pub const PrivateFault = Owner.PublishFault;
-
-pub fn createPrivateObserved(path: []const u8, bytes: []const u8, buffer: []u8, published: *bool, fault: ?PrivateFault) !bool {
-    var owner = try Owner.open(path);
-    defer owner.close();
-    const lock = try owner.acquireLock(.exclusive);
-    defer lock.close(io);
-    if (try owner.hasBytes(buffer)) return false;
-    owner.publishBytesObserved(bytes, .create, fault, published) catch |err| switch (err) {
-        error.PrivateDestinationOccupied => {
-            if (try owner.hasBytes(buffer)) return false;
-            return error.FileNotFound;
-        },
-        else => return err,
-    };
-    return true;
+fn readObserved(file: *private_file.Locked, destination: *Record, buffer: *[max_file_bytes + 1]u8, fact: *diagnostic.Fact) !void {
+    fact.cause = .{ .credential = .read };
+    const bytes = try file.read(buffer);
+    defer std.crypto.secureZero(u8, bytes);
+    fact.cause = .{ .credential = .validation };
+    try policy.parseInto(bytes, destination);
 }
 
-pub fn readPrivate(path: []const u8, buffer: []u8) !?[]u8 {
-    return private_file.read(io, path, buffer);
-}
-
-pub fn publishPrivate(path: []const u8, bytes: []const u8) !void {
-    var owner = try Owner.open(path);
-    defer owner.close();
-    const lock = try owner.acquireLock(.exclusive);
-    defer lock.close(io);
-    return owner.publishBytes(bytes, null);
-}
-
-pub fn syncPrivateDirectory(directory: std.Io.Dir) !void {
-    if (std.c.fsync(directory.handle) != 0) return error.DirectorySyncFailed;
-}
-
-pub const PrivatePublication = union(enum) { committed, unconfirmed: anyerror };
-
-pub fn editPrivate(path: []const u8, buffer: []u8, context: anytype, comptime edit: anytype, fault: ?PrivateFault) !PrivatePublication {
-    var owner = try Owner.open(path);
-    defer owner.close();
-    const lock = try owner.acquireLock(.exclusive);
-    defer lock.close(io);
-    const current = owner.readBytes(buffer) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => return err,
-    };
-    defer if (current) |bytes| std.crypto.secureZero(u8, bytes);
-    if (try edit(context, current)) |replacement| {
-        var renamed = false;
-        owner.publishBytesObserved(replacement, .replace, fault, &renamed) catch |err| {
-            if (renamed) return .{ .unconfirmed = err };
-            return err;
-        };
-    }
-    return .committed;
-}
-
-const Owner = struct {
-    parent: std.Io.Dir,
-    name: [std.Io.Dir.max_name_bytes]u8,
-    name_len: usize,
-
-    fn open(path: []const u8) !Owner {
-        var parent = try private_file.openParent(io, path);
-        errdefer parent.close(io);
-        const basename = std.fs.path.basename(path);
-        var result: Owner = .{ .parent = parent, .name = undefined, .name_len = basename.len };
-        @memcpy(result.name[0..basename.len], basename);
-        return result;
-    }
-
-    fn close(self: *Owner) void {
-        self.parent.close(io);
-    }
-
-    fn finalName(self: *const Owner) []const u8 {
-        return self.name[0..self.name_len];
-    }
-
-    fn derivedName(self: *const Owner, suffix: []const u8, buffer: []u8) ![]const u8 {
-        return std.fmt.bufPrint(buffer, ".{s}{s}", .{ self.finalName(), suffix });
-    }
-
-    fn acquireLock(self: *Owner, kind: std.Io.File.Lock) !std.Io.File {
-        var buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
-        const name = try self.derivedName(".lock", &buffer);
-        const file = while (true) {
-            break self.parent.openFile(io, name, .{
-                .mode = .read_write,
-                .allow_directory = false,
-                .follow_symlinks = false,
-                .lock = kind,
-            }) catch |err| switch (err) {
-                error.FileNotFound => self.parent.createFile(io, name, .{
-                    .read = true,
-                    .truncate = false,
-                    .exclusive = true,
-                    .lock = kind,
-                    .permissions = .fromMode(0o600),
-                }) catch |create_err| switch (create_err) {
-                    error.PathAlreadyExists => continue,
-                    else => return create_err,
-                },
-                else => return err,
-            };
-        };
-        errdefer file.close(io);
-        try private_file.validateFile(io, file);
-        return file;
-    }
-
-    fn readRecordInto(self: *Owner, destination: *Record, buffer: *[max_file_bytes + 1]u8) !void {
-        var fact: diagnostic.Fact = .{};
-        try self.readObserved(destination, buffer, &fact);
-    }
-
-    fn readObserved(self: *Owner, destination: *Record, buffer: *[max_file_bytes + 1]u8, fact: *diagnostic.Fact) !void {
-        fact.cause = .{ .credential = .read };
-        const bytes = try self.readBytes(buffer);
-        defer std.crypto.secureZero(u8, bytes);
-        fact.cause = .{ .credential = .validation };
-        try policy.parseInto(bytes, destination);
-    }
-
-    fn readBytes(self: *Owner, buffer: []u8) ![]u8 {
-        return private_file.readAt(io, self.parent, self.finalName(), buffer);
-    }
-
-    fn hasBytes(self: *Owner, buffer: []u8) !bool {
-        const bytes = self.readBytes(buffer) catch |err| switch (err) {
-            error.FileNotFound => return false,
-            else => return err,
-        };
+fn publishRecord(file: *private_file.Locked, record: *const Record, buffer: *[max_file_bytes + 1]u8) !void {
+    const bytes = buffer[0..max_file_bytes];
+    const encoded = policy.encode(record, bytes) catch |err| {
         std.crypto.secureZero(u8, bytes);
-        return true;
-    }
-
-    fn publish(self: *Owner, record: *const Record, buffer: *[max_file_bytes + 1]u8) !void {
-        return self.publishWithFault(record, null, buffer);
-    }
-
-    const PublishFault = enum { write, file_sync, rename, directory_sync };
-
-    fn publishWithFault(self: *Owner, record: *const Record, fault: ?PublishFault, buffer: *[max_file_bytes + 1]u8) !void {
-        const bytes = buffer[0..max_file_bytes];
-        const encoded = policy.encode(record, bytes) catch |err| {
-            std.crypto.secureZero(u8, bytes);
-            return err;
-        };
-        defer std.crypto.secureZero(u8, bytes[0..encoded.len]);
-        return self.publishBytes(encoded, fault);
-    }
-
-    fn publishBytes(self: *Owner, encoded: []const u8, fault: ?PublishFault) !void {
-        var renamed = false;
-        return self.publishBytesObserved(encoded, .replace, fault, &renamed);
-    }
-
-    const PublicationMode = enum { create, replace };
-
-    fn publishBytesObserved(self: *Owner, encoded: []const u8, mode: PublicationMode, fault: ?PublishFault, renamed: *bool) !void {
-        if (mode == .replace) {
-            if (self.parent.openFile(io, self.finalName(), .{
-                .allow_directory = false,
-                .follow_symlinks = false,
-            })) |old| {
-                defer old.close(io);
-                try private_file.validateFile(io, old);
-            } else |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            }
-        }
-
-        var temp_buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
-        const temp_name = try self.derivedName(".tmp", &temp_buffer);
-        if (self.parent.openFile(io, temp_name, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        })) |stale| {
-            defer stale.close(io);
-            try private_file.validateFile(io, stale);
-            try self.parent.deleteFile(io, temp_name);
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
-
-        {
-            const file = try self.parent.createFile(io, temp_name, .{
-                .read = true,
-                .exclusive = true,
-                .permissions = .fromMode(0o600),
-            });
-            errdefer self.parent.deleteFile(io, temp_name) catch {};
-            {
-                defer file.close(io);
-                if (fault == .write) {
-                    try file.writeStreamingAll(io, encoded[0..@min(4, encoded.len)]);
-                    return error.InjectedCredentialWriteFailure;
-                }
-                try file.writeStreamingAll(io, encoded);
-                if (fault == .file_sync) return error.InjectedCredentialFileSyncFailure;
-                try file.sync(io);
-            }
-            if (fault == .rename) return error.InjectedCredentialRenameFailure;
-            switch (mode) {
-                .create => self.parent.renamePreserve(temp_name, self.parent, self.finalName(), io) catch |err| switch (err) {
-                    error.PathAlreadyExists => return error.PrivateDestinationOccupied,
-                    else => return err,
-                },
-                .replace => try self.parent.rename(temp_name, self.parent, self.finalName(), io),
-            }
-            renamed.* = true;
-        }
-        if (fault == .directory_sync) return error.InjectedCredentialDirectorySyncFailure;
-        try self.syncDirectory();
-    }
-
-    fn syncDirectory(self: *Owner) !void {
-        return syncPrivateDirectory(self.parent);
-    }
-};
+        return err;
+    };
+    defer std.crypto.secureZero(u8, bytes[0..encoded.len]);
+    var renamed = false;
+    return file.publish(encoded, .replace, null, &renamed);
+}
 
 fn testRecord(account: []const u8, generation: u64) !Record {
     var result: Record = .{ .generation = generation, .account_id = .{}, .id_token = .{}, .access_token = .{}, .refresh_token = .{}, .expires_at = 1234, .refreshed_at = 1_750_000_000 };
@@ -689,69 +473,6 @@ test "a sign-out revokes the committed tokens under the lock, then leaves only t
     try std.testing.expectEqual(@as(u64, 3), (try testLoad(path, &scratch)).generation);
 }
 
-test "a private file created once is never replaced" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try testPath(&tmp, "host-id", &path_buffer);
-    var buffer: [128]u8 = undefined;
-    try std.testing.expect(try createPrivate(path, "first\n", &buffer));
-    try std.testing.expect(!try createPrivate(path, "second\n", &buffer));
-    try std.testing.expectEqualStrings("first\n", (try readPrivate(path, &buffer)).?);
-    try std.testing.expectEqual(@as(u16, 0o600), (try tmp.dir.statFile(io, "private/host-id", .{})).permissions.toMode() & 0o777);
-}
-
-test "private creation preserves a destination that appears after the absence check" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try testPath(&tmp, "host.json.bak", &path_buffer);
-    var owner = try Owner.open(path);
-    defer owner.close();
-    const lock = try owner.acquireLock(.exclusive);
-    defer lock.close(io);
-    var buffer: [128]u8 = undefined;
-    try std.testing.expectError(error.FileNotFound, owner.readBytes(&buffer));
-
-    const independent = try owner.parent.createFile(io, owner.finalName(), .{
-        .exclusive = true,
-        .permissions = .fromMode(0o600),
-    });
-    defer independent.close(io);
-    try independent.writeStreamingAll(io, "independent backup\n");
-
-    var published = false;
-    try std.testing.expectError(error.PrivateDestinationOccupied, owner.publishBytesObserved("new backup\n", .create, null, &published));
-    try std.testing.expect(!published);
-    try std.testing.expectEqualStrings("independent backup\n", try owner.readBytes(&buffer));
-    try std.testing.expectError(error.FileNotFound, owner.parent.access(io, ".host.json.bak.tmp", .{}));
-}
-
-test "private backup creation distinguishes precommit failure from sync uncertainty" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try testPath(&tmp, "host.json.bak", &path_buffer);
-    const document = "{\"store\":{\"sqlite\":{\"dir\":\"/moved/store\"}},\"key\":\"file:/private/key\",";
-    var buffer: [128]u8 = undefined;
-    var published = false;
-    inline for (.{
-        .{ PrivateFault.write, error.InjectedCredentialWriteFailure },
-        .{ PrivateFault.file_sync, error.InjectedCredentialFileSyncFailure },
-        .{ PrivateFault.rename, error.InjectedCredentialRenameFailure },
-    }) |case| {
-        try std.testing.expectError(case[1], createPrivateObserved(path, document, &buffer, &published, case[0]));
-        try std.testing.expect(!published);
-        try std.testing.expectEqual(null, try readPrivate(path, &buffer));
-        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "private/.host.json.bak.tmp", .{}));
-    }
-    try std.testing.expectError(error.InjectedCredentialDirectorySyncFailure, createPrivateObserved(path, document, &buffer, &published, .directory_sync));
-    try std.testing.expect(published);
-    try std.testing.expect(!try createPrivate(path, "other settings", &buffer));
-    try std.testing.expectEqualStrings(document, (try readPrivate(path, &buffer)).?);
-    try std.testing.expectEqual(@as(u16, 0o600), (try tmp.dir.statFile(io, "private/host.json.bak", .{})).permissions.toMode() & 0o777);
-}
-
 test "sent or uncertain refresh failures retain pending and refuse another exchange" {
     inline for (.{ error.TransportFailed, error.ResponseTooLong, error.RefreshTokenReused, error.InvalidTokenResponse }) |failure| {
         var scratch: Scratch = undefined;
@@ -869,94 +590,4 @@ test "private file, lock, directory, and abandoned temp are validated" {
     try private.setPermissions(io, .fromMode(0o755));
     try std.testing.expectError(error.InsecureCredentialDirectory, testLoad(path, &scratch));
     try private.setPermissions(io, .fromMode(0o700));
-}
-
-test "each replacement failure leaves only a complete old or new credential" {
-    var scratch: Scratch = undefined;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try testPath(&tmp, "auth", &path_buffer);
-    var original = try testRecord("old", 0);
-    try install(path, &original, null, &scratch);
-    var replacement = try testRecord("new", 2);
-    inline for (.{
-        .{ Owner.PublishFault.write, error.InjectedCredentialWriteFailure },
-        .{ Owner.PublishFault.file_sync, error.InjectedCredentialFileSyncFailure },
-        .{ Owner.PublishFault.rename, error.InjectedCredentialRenameFailure },
-        .{ Owner.PublishFault.directory_sync, error.InjectedCredentialDirectorySyncFailure },
-    }) |case| {
-        var owner = try Owner.open(path);
-        const lock = try owner.acquireLock(.exclusive);
-        try std.testing.expectError(case[1], owner.publishWithFault(&replacement, case[0], &scratch.file));
-        lock.close(io);
-        owner.close();
-        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "private/.auth.tmp", .{}));
-        var observed: Record = undefined;
-        try loadInto(path, &observed, &scratch);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&observed));
-        try std.testing.expectEqualStrings(if (case[0] == .directory_sync) "new" else "old", observed.account_id.slice());
-        if (case[0] == .directory_sync) break;
-    }
-}
-
-test "private document edit distinguishes callback key sync from document rename uncertainty" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try testPath(&tmp, "host.json", &path_buffer);
-    var buffer: [128]u8 = undefined;
-    const Edit = struct {
-        fn replace(_: void, current: ?[]const u8) !?[]const u8 {
-            try std.testing.expectEqualStrings("old", current.?);
-            return "new";
-        }
-        fn keySync(_: void, _: ?[]const u8) !?[]const u8 {
-            return error.DirectorySyncFailed;
-        }
-    };
-    try publishPrivate(path, "old");
-    try std.testing.expectError(error.DirectorySyncFailed, editPrivate(path, &buffer, {}, Edit.keySync, null));
-    try std.testing.expectEqualStrings("old", (try readPrivate(path, &buffer)).?);
-    for ([_]Owner.PublishFault{ .write, .file_sync, .rename }) |fault| {
-        const result = editPrivate(path, &buffer, {}, Edit.replace, fault);
-        if (result) |_| return error.TestExpectedError else |_| {}
-        try std.testing.expectEqualStrings("old", (try readPrivate(path, &buffer)).?);
-    }
-    const uncertain = try editPrivate(path, &buffer, {}, Edit.replace, .directory_sync);
-    try std.testing.expectEqual(error.InjectedCredentialDirectorySyncFailure, uncertain.unconfirmed);
-    try std.testing.expectEqualStrings("new", (try readPrivate(path, &buffer)).?);
-}
-
-test "private document edits hold one lock across concurrent read modify and publication" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try testPath(&tmp, "host.json", &path_buffer);
-    try publishPrivate(path, "0");
-    const Worker = struct {
-        path: []const u8,
-        bytes: [32]u8 = undefined,
-        failure: ?anyerror = null,
-        fn edit(self: *@This(), current: ?[]const u8) !?[]const u8 {
-            const value = try std.fmt.parseInt(u32, current.?, 10);
-            return try std.fmt.bufPrint(&self.bytes, "{d}", .{value + 1});
-        }
-        fn run(self: *@This()) void {
-            var read_buffer: [32]u8 = undefined;
-            for (0..20) |_| {
-                _ = editPrivate(self.path, &read_buffer, self, edit, null) catch |err| {
-                    self.failure = err;
-                    return;
-                };
-            }
-        }
-    };
-    var workers = [_]Worker{ .{ .path = path }, .{ .path = path } };
-    var threads: [2]std.Thread = undefined;
-    for (&workers, &threads) |*worker, *thread| thread.* = try std.Thread.spawn(.{}, Worker.run, .{worker});
-    for (threads) |thread| thread.join();
-    for (workers) |worker| try std.testing.expectEqual(@as(?anyerror, null), worker.failure);
-    var result: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("40", (try readPrivate(path, &result)).?);
 }

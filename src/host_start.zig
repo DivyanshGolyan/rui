@@ -13,7 +13,6 @@ const served_connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
 const api_key = @import("api_key.zig");
 const provider_login = @import("provider_login.zig");
-const credentials = @import("codex_credentials.zig");
 const platform = @import("platform.zig");
 const stderr = @import("stderr.zig");
 
@@ -189,7 +188,7 @@ pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const
             return editSaved(init_, ctx.gpa, ctx.path, ctx.value, ctx.expect, ctx.failure, current);
         }
     };
-    switch (try credentials.editPrivate(target, buffer, Edit{ .init = init, .gpa = gpa, .path = path, .value = value, .expect = expect, .failure = failure }, Edit.apply, null)) {
+    switch (try private_file.edit(init.io, target, buffer, Edit{ .init = init, .gpa = gpa, .path = path, .value = value, .expect = expect, .failure = failure }, Edit.apply, null)) {
         .committed => {},
         .unconfirmed => |cause| return cause,
     }
@@ -218,7 +217,7 @@ pub fn restoreApplied(init: std.process.Init, dir: []const u8) !Restore {
         }
     };
     var restoring: Restoring = .{ .document = document };
-    switch (try credentials.editPrivate(target, buffer, &restoring, Restoring.apply, null)) {
+    switch (try private_file.edit(init.io, target, buffer, &restoring, Restoring.apply, null)) {
         .committed => {},
         .unconfirmed => |cause| return cause,
     }
@@ -959,7 +958,7 @@ const ConnectionTransaction = struct {
             .settled => |outcome| ctx.outcome = outcome,
             .sync => |receipt| {
                 ctx.outcome = .{ .done = .{ .receipt = receipt } };
-                credentials.syncPrivateDirectory(ctx.directory) catch |cause| {
+                private_file.syncDirectory(ctx.directory) catch |cause| {
                     ctx.outcome.done.uncertain = cause;
                 };
             },
@@ -1039,7 +1038,7 @@ fn publishConnectionChange(init: std.process.Init, dir: []const u8, intent: Conn
     var ctx: ConnectionTransaction = .{ .init = init, .gpa = gpa, .dir = dir, .directory = directory, .intent = intent, .failure = failure, .fault = fault };
     if (files.key_name) |name| try ctx.key_path.set(try newConnectionKeyPath(init, gpa, parent, name));
     const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
-    const publication = credentials.editPrivate(target, buffer, &ctx, ConnectionTransaction.apply, fault.document) catch |cause| {
+    const publication = private_file.edit(init.io, target, buffer, &ctx, ConnectionTransaction.apply, fault.document) catch |cause| {
         if (!ctx.staged) return cause;
         discardStagedKey(init, directory, ctx.key_path.slice(), fault) catch |cleanup| {
             return .{ .failed = .{ .cause = cause, .cleanup = .{ .cause = cleanup, .key_file = ctx.key_path } } };
@@ -1101,7 +1100,7 @@ pub fn saveConnection(init: std.process.Init, dir: []const u8, endpoint_edit: En
     return saveConnectionWithFault(init, dir, endpoint_edit, key, model, publish, .{});
 }
 
-const ConnectionFault = struct { key: ?credentials.PrivateFault = null, document: ?credentials.PrivateFault = null, cleanup: ?anyerror = null, cleanup_sync: ?anyerror = null };
+const ConnectionFault = struct { key: ?private_file.Fault = null, document: ?private_file.Fault = null, cleanup: ?anyerror = null, cleanup_sync: ?anyerror = null };
 
 fn discardStagedKey(init: std.process.Init, directory: std.Io.Dir, path: []const u8, fault: ConnectionFault) !void {
     if (fault.cleanup) |cause| return cause;
@@ -1110,7 +1109,7 @@ fn discardStagedKey(init: std.process.Init, directory: std.Io.Dir, path: []const
         else => return err,
     };
     if (fault.cleanup_sync) |cause| return cause;
-    try credentials.syncPrivateDirectory(directory);
+    try private_file.syncDirectory(directory);
 }
 
 fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edit: EndpointEdit, key: ConnectionKey, model: []const u8, publish: *const fn () bool, fault: ConnectionFault) !ConnectionSave {
@@ -1200,7 +1199,7 @@ pub fn confirmConnection(init: std.process.Init, dir: []const u8, connection: *c
     return confirmConnectionWithFault(init, dir, connection, null);
 }
 
-fn confirmConnectionWithFault(init: std.process.Init, dir: []const u8, connection: *const Connection, fault: ?credentials.PrivateFault) !ConnectionSave {
+fn confirmConnectionWithFault(init: std.process.Init, dir: []const u8, connection: *const Connection, fault: ?private_file.Fault) !ConnectionSave {
     var failure: start_report.Failure = undefined;
     return guidedPublication(try publishConnectionChange(init, dir, .{ .confirm_guided = connection }, &failure, .{ .document = fault }));
 }
@@ -1476,7 +1475,7 @@ fn readDocumentAt(init: std.process.Init, source: []const u8, settings: *hs.Sett
     const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
     var cwd: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = if (std.fs.path.isAbsolute(source)) source else try std.fs.path.join(gpa, &.{ cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)], source });
-    const bytes = credentials.readPrivate(path, buffer) catch return invalid(failure, "settings", "must be a readable private file within the document byte bound");
+    const bytes = private_file.read(init.io, path, buffer) catch return invalid(failure, "settings", "must be a readable private file within the document byte bound");
     const document = bytes orelse return invalid(failure, "settings", "file does not exist");
     try hs.apply(settings, init.gpa, document, .file, checks, failure);
     const json = try parse(gpa, document, failure);
@@ -1714,7 +1713,7 @@ pub const KeySource = union(enum) {
 fn keyBytes(init: std.process.Init, source: KeySource, buffer: []u8) ![]const u8 {
     return switch (source) {
         .env => |name| init.environ_map.get(name) orelse error.ApiKeyMissing,
-        .file => |path| api_key.trimNewline(try credentials.readPrivate(path, buffer) orelse return error.ApiKeyMissing),
+        .file => |path| api_key.trimNewline(try private_file.read(init.io, path, buffer) orelse return error.ApiKeyMissing),
     };
 }
 
@@ -2170,13 +2169,13 @@ test "SH-47 saved path admission" {
         try savedEdit(init, dir, path, "/tmp/pr7c-path", &failure);
         var before_buffer: [hs.max_document_bytes + 1]u8 = undefined;
         const saved_path = try savedPath(init, arena.allocator(), dir);
-        const before = try arena.allocator().dupe(u8, (try credentials.readPrivate(saved_path, &before_buffer)).?);
+        const before = try arena.allocator().dupe(u8, (try private_file.read(std.testing.io, saved_path, &before_buffer)).?);
         try std.testing.expectError(error.SettingsInvalid, savedEdit(init, dir, path, "relative/path", &failure));
         try std.testing.expectEqual(start_report.StartError.settings_invalid, failure.code);
         const expected = try std.fmt.allocPrint(arena.allocator(), "{s}: {s}", .{ path, case.reason });
         try std.testing.expectEqualStrings(expected, failure.message.slice());
         var after_buffer: [hs.max_document_bytes + 1]u8 = undefined;
-        try std.testing.expectEqualStrings(before, (try credentials.readPrivate(saved_path, &after_buffer)).?);
+        try std.testing.expectEqualStrings(before, (try private_file.read(std.testing.io, saved_path, &after_buffer)).?);
     }
 }
 
@@ -3830,7 +3829,7 @@ const CheckpointProof = struct {
 
 fn saveCheckpoint(init: std.process.Init, candidate: *const checkpoint.Pending, proof: CheckpointProof, facts: @import("protocol_reply.zig").HostInfoFacts) void {
     if (!proof.matches(facts)) return;
-    publishCheckpoint(candidate, init.gpa, .{
+    publishCheckpoint(init.io, candidate, init.gpa, .{
         .host_directory = proof.paths.selector(),
         .kind = proof.paths.kind,
         .store = proof.store,
@@ -3841,7 +3840,7 @@ fn saveCheckpoint(init: std.process.Init, candidate: *const checkpoint.Pending, 
     }, proof, CheckpointProof.reobserve) catch |err| reportCheckpointFailure(err);
 }
 
-fn publishCheckpoint(pending: *const checkpoint.Pending, gpa: std.mem.Allocator, snapshot: checkpoint.Snapshot, proof: anytype, comptime reobserve: anytype) !void {
+fn publishCheckpoint(io: std.Io, pending: *const checkpoint.Pending, gpa: std.mem.Allocator, snapshot: checkpoint.Snapshot, proof: anytype, comptime reobserve: anytype) !void {
     var record = try checkpoint.encode(gpa, snapshot);
     defer record.deinit(gpa);
     const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
@@ -3858,7 +3857,7 @@ fn publishCheckpoint(pending: *const checkpoint.Pending, gpa: std.mem.Allocator,
         }
     };
     const context: Edit = .{ .pending = pending, .proof = proof, .bytes = record.bytes };
-    switch (try credentials.editPrivate(pending.path, buffer, context, Edit.apply, null)) {
+    switch (try private_file.edit(io, pending.path, buffer, context, Edit.apply, null)) {
         .committed => {},
         .unconfirmed => |cause| return cause,
     }
@@ -3895,22 +3894,22 @@ test "applied Host checkpoint advances only with current revision and renewed pr
         .applied = @splat(2),
         .document = "{}",
     };
-    try publishCheckpoint(&first, gpa, snapshot, false, proof);
+    try publishCheckpoint(std.testing.io, &first, gpa, snapshot, false, proof);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, first.path, .{}));
-    try publishCheckpoint(&first, gpa, snapshot, true, proof);
+    try publishCheckpoint(std.testing.io, &first, gpa, snapshot, true, proof);
     snapshot.instance = @splat(3);
     snapshot.store = "/history/later";
     snapshot.socket = "/later/rui.sock";
-    try publishCheckpoint(&delayed, gpa, snapshot, true, proof);
+    try publishCheckpoint(std.testing.io, &delayed, gpa, snapshot, true, proof);
     const buffer = try gpa.alloc(u8, checkpoint.max_bytes + 1);
     defer secret_value.wipeAndFree(gpa, buffer, .of(u8), @returnAddress());
-    const unchanged = try checkpoint.inspect((try @import("private_file.zig").read(io, first.path, buffer)).?, directory);
+    const unchanged = try checkpoint.inspect((try private_file.read(io, first.path, buffer)).?, directory);
     try std.testing.expectEqualStrings("/history/first", unchanged.store);
     try std.testing.expectEqual(@as(protocol.InstanceId, @splat(1)), unchanged.instance);
     var later = try checkpoint.Pending.begin(io, gpa, directory);
     defer later.deinit(gpa);
-    try publishCheckpoint(&later, gpa, snapshot, true, proof);
-    try std.testing.expectEqualDeep(snapshot, try checkpoint.inspect((try @import("private_file.zig").read(io, later.path, buffer)).?, directory));
+    try publishCheckpoint(std.testing.io, &later, gpa, snapshot, true, proof);
+    try std.testing.expectEqualDeep(snapshot, try checkpoint.inspect((try private_file.read(io, later.path, buffer)).?, directory));
 }
 
 test "restoreApplied puts back the last applied settings document once" {
@@ -3934,7 +3933,7 @@ test "restoreApplied puts back the last applied settings document once" {
     const document = "{\"providers\":{}}\n";
     var pending = try checkpoint.Pending.begin(io, gpa, directory);
     defer pending.deinit(gpa);
-    try publishCheckpoint(&pending, gpa, .{
+    try publishCheckpoint(std.testing.io, &pending, gpa, .{
         .host_directory = directory,
         .kind = .sqlite,
         .store = "/history/applied",
@@ -3945,7 +3944,7 @@ test "restoreApplied puts back the last applied settings document once" {
     }, true, proof);
     const json_path = try std.fs.path.join(gpa, &.{ directory, "host.json" });
     defer gpa.free(json_path);
-    try credentials.publishPrivate(json_path, "{\"edited\":true}\n");
+    try private_file.publish(std.testing.io, json_path, "{\"edited\":true}\n");
     var environment: std.process.Environ.Map = .init(gpa);
     defer environment.deinit();
     try environment.put("HOME", "/nonexistent-host-start-test-home");
@@ -4560,6 +4559,7 @@ test "Host start guided connection materializes automatic routes and reuses the 
     var browser_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try provider_login.createConfigDirectory(init.io, home);
     const browser = try credential_location.default(init.environ_map, .chatgpt, &browser_path);
+    const credentials = @import("codex_credentials.zig");
     const record = try init.gpa.create(credentials.Record);
     defer init.gpa.destroy(record);
     record.* = .{ .generation = 0, .account_id = .{}, .id_token = .{}, .access_token = .{}, .refresh_token = .{}, .expires_at = 4_102_444_800, .refreshed_at = 1 };
@@ -4614,7 +4614,7 @@ test "Host start guided connection distinguishes key sync settings sync and reta
         try savedEdit(init, dir, "execution.backgroundAfterMs", "7", &failure);
         const saved_path = try savedPath(init, arena.allocator(), dir);
         var before: [hs.max_document_bytes + 1]u8 = undefined;
-        const old = try arena.allocator().dupe(u8, (try credentials.readPrivate(saved_path, &before)).?);
+        const old = try arena.allocator().dupe(u8, (try private_file.read(std.testing.io, saved_path, &before)).?);
         const operation = saveConnectionWithFault(init, dir, .{ .base = "https://custom.example/v1" }, .{ .provided = "private-fixture-key" }, "custom-model", Gate.yes, fault);
         if (fault.key != null and fault.key != .directory_sync) {
             try std.testing.expectError(switch (fault.key.?) {
@@ -4624,12 +4624,12 @@ test "Host start guided connection distinguishes key sync settings sync and reta
                 .directory_sync => unreachable,
             }, operation);
             var intact: [hs.max_document_bytes + 1]u8 = undefined;
-            try std.testing.expectEqualStrings(old, (try credentials.readPrivate(saved_path, &intact)).?);
+            try std.testing.expectEqualStrings(old, (try private_file.read(std.testing.io, saved_path, &intact)).?);
             continue;
         }
         const result = try operation;
         var after: [hs.max_document_bytes + 1]u8 = undefined;
-        const document = (try credentials.readPrivate(saved_path, &after)).?;
+        const document = (try private_file.read(std.testing.io, saved_path, &after)).?;
         if (fault.document == .directory_sync) {
             try std.testing.expectEqual(error.InjectedCredentialDirectorySyncFailure, result.uncertain.cause);
             try std.testing.expect(try api_key.present(result.uncertain.connection.key_file.slice()));
@@ -4701,12 +4701,12 @@ test "Host start guided reuse refuses source-only and auth-only supersession bef
         }
         const target = try savedPath(init, arena.allocator(), dir);
         var before: [hs.max_document_bytes + 1]u8 = undefined;
-        const bytes = try arena.allocator().dupe(u8, (try credentials.readPrivate(target, &before)).?);
+        const bytes = try arena.allocator().dupe(u8, (try private_file.read(std.testing.io, target, &before)).?);
         Gate.calls = 0;
         try std.testing.expectError(error.ConnectionSuperseded, saveConnection(init, dir, .{ .unchanged = admitted.endpoint.slice() }, .{ .existing = &admitted }, "custom-model", Gate.publish));
         try std.testing.expectEqual(@as(usize, 0), Gate.calls);
         var after: [hs.max_document_bytes + 1]u8 = undefined;
-        try std.testing.expectEqualStrings(bytes, (try credentials.readPrivate(target, &after)).?);
+        try std.testing.expectEqualStrings(bytes, (try private_file.read(std.testing.io, target, &after)).?);
         var key: api_key.Key = .{};
         defer key.wipe();
         try std.testing.expect(try api_key.read(first.saved.key_file.slice(), &key));
@@ -4777,13 +4777,13 @@ test "Host start guided reuse refuses endpoint-only supersession with unchanged 
         }
         const target = try savedPath(init, arena.allocator(), dir);
         var before: [hs.max_document_bytes + 1]u8 = undefined;
-        const bytes = try arena.allocator().dupe(u8, (try credentials.readPrivate(target, &before)).?);
+        const bytes = try arena.allocator().dupe(u8, (try private_file.read(std.testing.io, target, &before)).?);
         if (source == .env) try env.put("GUIDED_ENDPOINT_KEY", "invalid key bytes") else try std.Io.Dir.cwd().deleteFile(init.io, key_path);
         Gate.calls = 0;
         try std.testing.expectError(error.ConnectionSuperseded, saveConnection(init, dir, .{ .unchanged = admitted.endpoint.slice() }, .{ .existing = &admitted }, "custom-model", Gate.publish));
         try std.testing.expectEqual(@as(usize, 0), Gate.calls);
         var after: [hs.max_document_bytes + 1]u8 = undefined;
-        try std.testing.expectEqualStrings(bytes, (try credentials.readPrivate(target, &after)).?);
+        try std.testing.expectEqualStrings(bytes, (try private_file.read(std.testing.io, target, &after)).?);
         if (source == .env) {
             var key: api_key.Key = .{};
             defer key.wipe();
@@ -4844,7 +4844,7 @@ test "Host start guided recheck separates supersession from publication durabili
         }
     };
     const State = enum { matching, missing, superseding };
-    for (std.enums.values(State)) |state| for ([_]?credentials.PrivateFault{ null, .write, .file_sync, .rename, .directory_sync }) |fault| {
+    for (std.enums.values(State)) |state| for ([_]?private_file.Fault{ null, .write, .file_sync, .rename, .directory_sync }) |fault| {
         errdefer std.debug.print("recheck state={s} fault={s}\n", .{ @tagName(state), if (fault) |value| @tagName(value) else "none" });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -4865,7 +4865,7 @@ test "Host start guided recheck separates supersession from publication durabili
             .superseding => _ = try saveConnection(init, dir, .{ .base = "https://other.example/v2" }, .{ .provided = "private-second-key" }, "custom-model", Gate.yes),
         }
         var before: [hs.max_document_bytes + 1]u8 = undefined;
-        const old = if (try credentials.readPrivate(path, &before)) |bytes| try arena.allocator().dupe(u8, bytes) else null;
+        const old = if (try private_file.read(std.testing.io, path, &before)) |bytes| try arena.allocator().dupe(u8, bytes) else null;
         const result = confirmConnectionWithFault(init, dir, &first.saved, fault);
         if (state != .matching) {
             try std.testing.expectError(error.ConnectionSuperseded, result);
@@ -4886,7 +4886,7 @@ test "Host start guided recheck separates supersession from publication durabili
             } else try std.testing.expect(confirmed == .saved);
         }
         var after: [hs.max_document_bytes + 1]u8 = undefined;
-        const current = try credentials.readPrivate(path, &after);
+        const current = try private_file.read(std.testing.io, path, &after);
         try std.testing.expectEqual(old == null, current == null);
         if (old) |bytes| try std.testing.expectEqualStrings(bytes, current.?);
         try std.testing.expect(try api_key.present(first.saved.key_file.slice()));
@@ -5033,7 +5033,7 @@ test "SH-155 connection key sources load a valid key and refuse missing, invalid
         };
         if (key_text) |bytes| switch (source_kind) {
             .env => try environment.put("SH155_KEY", bytes),
-            else => try credentials.publishPrivate(location, try std.fmt.allocPrint(a, "{s}\n", .{bytes})),
+            else => try private_file.publish(std.testing.io, location, try std.fmt.allocPrint(a, "{s}\n", .{bytes})),
         };
         const access: served_connection.Connection.Access = .{ .key = switch (source_kind) {
             .saved => .saved,
