@@ -154,6 +154,13 @@ fn drainMail(storage: *Store) !void {
 const RoundStage = mail_round.Stage;
 const Stall = syncer.Syncer.Stall;
 const parked_stages = [_]RoundStage{ .discover, .forget, .finish };
+const Park = struct { index: usize, stage: RoundStage };
+const fault_parks = [_]Park{
+    .{ .index = 0, .stage = .discover },
+    .{ .index = 1, .stage = .deliver },
+    .{ .index = 1, .stage = .forget },
+    .{ .index = 2, .stage = .finish },
+};
 const ParkFault = enum { lost, redone };
 
 fn holdSync(storage: *Store, stall: *Stall) void {
@@ -229,6 +236,16 @@ fn reachPark(storage: *Store, stalls: *[3]Stall, index: usize, stage: RoundStage
     return expectParked(storage, stage);
 }
 
+/// Parks the round at `.deliver`: the select proof is pending on a sentinel commit.
+fn reachDeliver(storage: *Store, stalls: *[3]Stall) !*mail_round.Round {
+    _ = try reachPark(storage, stalls, 0, .discover);
+    try releaseProof(storage, &stalls[0]);
+    _ = try installedNamed(storage, "sentinel");
+    holdSync(storage, &stalls[1]);
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    return expectParked(storage, .deliver);
+}
+
 fn expectStages(storage: *Store, stalls: *[3]Stall, keys: u64) !void {
     holdSync(storage, &stalls[0]);
     try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
@@ -246,7 +263,7 @@ fn expectStages(storage: *Store, stalls: *[3]Stall, keys: u64) !void {
     try expectDelivered(storage, keys);
 }
 
-fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFault) !void {
+fn faultAt(case: *testing.Case, park: Park, fault: ParkFault) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -260,14 +277,15 @@ fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFaul
     const ownership = storage.mailOwnership();
     defer ownership.end();
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    _ = try reachPark(&storage, &stalls, index, stage);
+    if (park.stage == .deliver) _ = try reachDeliver(&storage, &stalls) else _ = try reachPark(&storage, &stalls, park.index, park.stage);
     switch (fault) {
         .lost => {
             store_core.fence(&storage, error.CanonicalStorageFull) catch {};
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
             try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
-            try std.testing.expectEqual(stage != .discover, storage.mailState().pairs.pending().queued);
+            try std.testing.expectEqual(park.stage != .discover, storage.mailState().pairs.pending().queued);
+            if (park.stage == .deliver) try std.testing.expectEqual(@as(u64, 0), try count(&storage, "SELECT count(*) FROM session_received", .{}));
         },
         .redone => {
             engineOf(storage.testingLane()).mysql.state.testing_drop = .before_commit;
@@ -278,7 +296,8 @@ fn faultAt(case: *testing.Case, index: usize, stage: RoundStage, fault: ParkFaul
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
             try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
-            try std.testing.expectEqual(stage != .discover, storage.mailState().pairs.pending().queued);
+            try std.testing.expectEqual(park.stage != .discover, storage.mailState().pairs.pending().queued);
+            if (park.stage == .deliver) try std.testing.expectEqual(@as(u64, 0), try count(&storage, "SELECT count(*) FROM session_received", .{}));
             try expectPending(&storage);
             try expectUndelivered(&storage, 1);
             openAll(&stalls);
@@ -1694,7 +1713,31 @@ test "Session mail marks delivery only after the receive proof is durable and fi
     try expectDelivered(&storage, 1);
 }
 
-fn provenHeadCase(case: *testing.Case, with_empty_key: bool) !void {
+/// What the head of the parked key is when `.deliver` is reached, and what happens before the round resumes.
+const Head = enum {
+    /// The proven head is received once.
+    proven,
+    /// The key is empty at select, then a letter is posted while parked.
+    empty_then_posted,
+    /// The proven head is received and forgotten by another path, with a newer letter behind it.
+    taken_with_successor,
+    /// The proven head is received and forgotten by another path, with nothing behind it.
+    taken_alone,
+};
+
+/// Receives and forgets the head of `pair` through the test helpers, as another path would.
+fn takeHead(storage: *Store, pair: protocol.Pair) !void {
+    const keys = [_]Key{Key.of(pair)};
+    var hook: Hook = .{};
+    const taken = (try receive(storage, &hook, &keys))[0].delivered;
+    try forget(storage, &.{taken.token});
+}
+
+fn expectReceivedThrough(storage: *Store, id: u64) !void {
+    try std.testing.expectEqual(id, try count(storage, "SELECT through_id FROM session_received", .{}));
+}
+
+fn provenHeadCase(case: *testing.Case, head: Head) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1704,50 +1747,73 @@ fn provenHeadCase(case: *testing.Case, with_empty_key: bool) !void {
     defer openAll(&stalls);
     const live = try installed(&storage);
     const other = try installedNamed(&storage, "other");
+    const pair: protocol.Pair = .{ .from = sender, .to = live };
     const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
     const ownership = storage.mailOwnership();
     defer ownership.end();
-    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
-    if (with_empty_key) try storage.mailState().pairs.notice(std.heap.c_allocator, Key.of(.{ .from = sender, .to = other }));
-    _ = try reachPark(&storage, &stalls, 0, .discover);
-    try releaseProof(&storage, &stalls[0]);
-    _ = try installedNamed(&storage, "sentinel");
-    holdSync(&storage, &stalls[1]);
-    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-    const selected = try expectParked(&storage, .deliver);
-    try std.testing.expectEqual(@as(usize, if (with_empty_key) 2 else 1), selected.pass.count);
-    if (with_empty_key) _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = other })});
-    try expectPending(&storage);
-    try releaseProof(&storage, &stalls[1]);
-    holdSync(&storage, &stalls[2]);
-    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
-    const parked = try expectParked(&storage, .forget);
-    try std.testing.expectEqual(@as(u64, 1), try count(&storage, "SELECT count(*) FROM session_received", .{}));
-    if (with_empty_key) try std.testing.expectEqual(@as(usize, 1), std.mem.count(ready.Outcome, parked.work.outcomes[0..parked.pass.count], &.{.empty}));
-    try expectUndelivered(&storage, if (with_empty_key) 2 else 1);
-    try releaseProof(&storage, &stalls[2]);
-    _ = try storage.pollCapturedForTesting(null, .{});
-    try drainParked(&storage);
-    try expectDelivered(&storage, if (with_empty_key) 2 else 1);
-    try std.testing.expectEqual(@as(u64, if (with_empty_key) 2 else 1), try count(&storage, "SELECT count(*) FROM session_received", .{}));
+    var owed_letters = [_]mail.Letter{ owed(pair), owed(pair) };
+    const sent = try post(storage.testingLane(), owed_letters[0..if (head == .taken_with_successor) 2 else 1]);
+    if (head == .empty_then_posted) try storage.mailState().pairs.notice(std.heap.c_allocator, Key.of(.{ .from = sender, .to = other }));
+    const selected = try reachDeliver(&storage, &stalls);
+    try std.testing.expectEqual(@as(usize, if (head == .empty_then_posted) 2 else 1), selected.pass.count);
+    switch (head) {
+        .proven, .empty_then_posted => {
+            if (head == .empty_then_posted) _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = other })});
+            try expectPending(&storage);
+            try releaseProof(&storage, &stalls[1]);
+            holdSync(&storage, &stalls[2]);
+            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+            const parked = try expectParked(&storage, .forget);
+            try std.testing.expectEqual(@as(u64, 1), try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            if (head == .empty_then_posted) try std.testing.expectEqual(@as(usize, 1), std.mem.count(ready.Outcome, parked.work.outcomes[0..parked.pass.count], &.{.empty}));
+            try expectUndelivered(&storage, if (head == .empty_then_posted) 2 else 1);
+            try releaseProof(&storage, &stalls[2]);
+            _ = try storage.pollCapturedForTesting(null, .{});
+            try drainParked(&storage);
+            const delivered: u64 = if (head == .empty_then_posted) 2 else 1;
+            try expectDelivered(&storage, delivered);
+            try std.testing.expectEqual(delivered, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+        },
+        .taken_with_successor, .taken_alone => {
+            try takeHead(&storage, pair);
+            try expectPending(&storage);
+            try releaseProof(&storage, &stalls[1]);
+            // The round resumes at `.deliver`, finds the head changed, and records a retry without receiving.
+            try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
+            try std.testing.expect(storage.mailState().parked == null);
+            try expectReceivedThrough(&storage, sent[0].id);
+            try std.testing.expect(storage.mailState().pairs.pending().queued);
+            if (head == .taken_with_successor) {
+                try expectUndelivered(&storage, 1);
+                try drainParked(&storage);
+                try expectDelivered(&storage, 2);
+                try expectReceivedThrough(&storage, sent[1].id);
+            } else {
+                try drainParked(&storage);
+                try expectDelivered(&storage, 1);
+                try expectReceivedThrough(&storage, sent[0].id);
+            }
+            try std.testing.expect(!storage.mailState().pairs.pending().queued);
+        },
+    }
 }
 
 test "Session mail receives only the proven head" {
     var case: testing.Case = .{ .engine = .sqlite };
-    for ([_]bool{ false, true }) |with_empty_key| try provenHeadCase(&case, with_empty_key);
+    for ([_]Head{ .proven, .empty_then_posted, .taken_with_successor, .taken_alone }) |head| try provenHeadCase(&case, head);
 }
 
 test "Session mail returns its taken keys when a parked proof is lost" {
     var case: testing.Case = .{ .engine = .sqlite };
-    for (parked_stages, 0..) |stage, index| try faultAt(&case, index, stage, .lost);
+    for (fault_parks) |park| try faultAt(&case, park, .lost);
 }
 
 test "Session mail redelivers after a parked proof is redone, exactly once" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
             if (case.engine != .mysql or case.rerun) return;
-            try faultAt(case, 0, .forget, .redone);
+            for (fault_parks) |park| try faultAt(case, park, .redone);
         }
     }.run);
 }

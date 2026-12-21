@@ -78,6 +78,17 @@ pub const Work = struct {
             for (self.preview, &out) |maybe, *slot| slot.* = if (maybe) |head| head.address else null;
             return out;
         }
+
+        pub const Proof = struct {
+            expected: [ready.credit]?protocol.Address,
+            set: core.TicketSet,
+        };
+
+        /// Takes the head proof for a completed read: the heads are read first,
+        /// then the ticket that makes them durable. The only head-proof ticket.
+        pub fn prove(self: *const Reads, db: *Store) !Proof {
+            return .{ .expected = self.addresses(), .set = try db.durableTicket() };
+        }
     };
 
     pub fn read(db: *Store, keys: []const ready.Key, base: usize, reads: *Reads) !bool {
@@ -217,8 +228,11 @@ fn select(db: *Store, round: *Round) !void {
     var reads = Work.Reads.open();
     defer reads.deinit();
     if (!try readLanes(db, &round.pass, &reads)) return enterStage(db, round, .finish, round.drained);
-    round.expected = reads.addresses();
-    try enterStage(db, round, .deliver, true);
+    const proof = try reads.prove(db);
+    round.expected = proof.expected;
+    round.set = proof.set;
+    round.proving = true;
+    round.stage = .deliver;
     if (db.ticketSetState(&round.set) != .durable) return;
     round.proving = false;
     try applyPass(db, round, &reads, &round.expected);
@@ -339,17 +353,16 @@ pub fn deliverWaiting(db: *Store, work: *Work, keys: []const ready.Key, faults: 
     var first = Work.Reads.open();
     defer first.deinit();
     _ = try Work.read(db, keys, 0, &first);
-    const expected = first.addresses();
+    const proof = try first.prove(db);
     var second = Work.Reads.open();
     defer second.deinit();
     var reads = &first;
-    const set = try db.durableTicket();
-    if (db.ticketSetState(&set) != .durable) {
+    if (db.ticketSetState(&proof.set) != .durable) {
         try wait(db);
         _ = try Work.read(db, keys, 0, &second);
         reads = &second;
     }
-    if (try work.apply(db, keys, expected[0..keys.len], reads, 0, null, null, faults)) try wait(db);
+    if (try work.apply(db, keys, proof.expected[0..keys.len], reads, 0, null, null, faults)) try wait(db);
     if (work.count != 0) {
         try work.forget(db);
         try wait(db);
