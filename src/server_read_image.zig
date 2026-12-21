@@ -1,4 +1,5 @@
 const std = @import("std");
+const hosted_calls = @import("hosted_calls.zig");
 const execution_owner = @import("execution_owner.zig");
 const execution = @import("execution.zig");
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
@@ -57,25 +58,18 @@ const Active = struct {
 };
 
 pub const Calls = struct {
-    entries: []?*Active = &.{},
+    tracked: hosted_calls.Table(Active, .custody) = .{},
 
     pub fn any(self: *const Calls) bool {
-        for (self.entries) |entry| if (entry != null) return true;
-        return false;
+        return self.tracked.any();
     }
 
     pub fn contains(self: *const Calls, action: u64) bool {
-        for (self.entries) |entry| if (entry) |active| {
-            if (active.attempt.binding.action_id == action) return true;
-        };
-        return false;
+        return self.tracked.contains(action);
     }
 
     pub noinline fn admit(self: *Calls, parts: action_attempt.Parts, results: tool_result.Results, call: store.ReadyAction) @import("execution_turn.zig").Admission {
-        if (self.entries.len == 0) {
-            self.entries = results.allocator.alloc(?*Active, parts.custody.capacity()) catch return .retry_later;
-            @memset(self.entries, null);
-        }
+        self.tracked.reserveOne(results.allocator) catch return .retry_later;
         const active = results.allocator.create(Active) catch return .retry_later;
         active.* = .{ .store = parts.store };
         active.attempt = switch (action_attempt.admit(parts, call, 300_000, labels)) {
@@ -93,56 +87,37 @@ pub const Calls = struct {
             active.destroy(results);
             return .admitted;
         };
-        const entry = &self.entries[active.attempt.token.index];
-        std.debug.assert(entry.* == null);
-        entry.* = active;
+        self.tracked.install(active);
         return .admitted;
     }
 
     pub fn service(self: *Calls, results: tool_result.Results) bool {
-        var progress = false;
-        for (self.entries) |*entry| if (entry.*) |active| {
-            switch (active.attempt.stopped()) {
-                .fenced => return progress,
-                .stopped => settleText(active, .cancelled, "Stopped before this image read completed."),
-                .running => if (std.Io.Clock.Timestamp.now(results.io, .awake).raw.nanoseconds >= active.deadline.raw.nanoseconds) {
-                    settleText(active, .timed_out, "Image read timed out before its result was saved.");
-                } else {
-                    const progress_result = active.result.?.stepImage();
-                    progress = true;
-                    switch (progress_result) {
-                        .pending => continue,
-                        .failed => |fault| {
-                            settleFailure(active, fault, .fences_host);
-                            active.destroy(results);
-                            entry.* = null;
-                            continue;
-                        },
-                        .kept => {},
-                        .rejected => |rejection| {
-                            switch (rejection) {
-                                .failure => |fault| settleFailure(active, fault, .fences_host),
-                                .reason => unreachable,
-                            }
-                            active.destroy(results);
-                            entry.* = null;
-                            continue;
-                        },
-                    }
-                    publish(active);
+        return self.tracked.service(results.allocator, results, advance);
+    }
+
+    fn advance(active: *Active, results: tool_result.Results) hosted_calls.Step {
+        switch (active.attempt.stopped()) {
+            .fenced => return .halt,
+            .stopped => settleText(active, .cancelled, "Stopped before this image read completed."),
+            .running => if (std.Io.Clock.Timestamp.now(results.io, .awake).raw.nanoseconds >= active.deadline.raw.nanoseconds) {
+                settleText(active, .timed_out, "Image read timed out before its result was saved.");
+            } else switch (active.result.?.stepImage()) {
+                .pending => return .progressed,
+                .failed => |fault| settleFailure(active, fault, .fences_host),
+                .kept => publish(active),
+                .rejected => |rejection| switch (rejection) {
+                    .failure => |fault| settleFailure(active, fault, .fences_host),
+                    .reason => unreachable,
                 },
-            }
-            active.destroy(results);
-            entry.* = null;
-            progress = true;
-        };
-        return progress;
+            },
+        }
+        active.destroy(results);
+        return .retired;
     }
 
     pub fn shutdown(self: *Calls, results: tool_result.Results) void {
-        for (self.entries) |entry| if (entry) |active| active.destroy(results);
-        results.allocator.free(self.entries);
-        self.entries = &.{};
+        for (self.tracked.entries.items) |entry| entry.active.destroy(results);
+        self.tracked.deinit(results.allocator);
     }
 };
 
@@ -336,7 +311,7 @@ fn testReadImage(cases: []const TestCase) !void {
         if (case == .missing or case == .oversized or case == .result_allocation or case == .empty_allocation or case == .oversized_allocation) {
             try std.testing.expect(!calls.any());
         } else {
-            const active = calls.entries[0].?;
+            const active = calls.tracked.entries.items[0].active;
             try std.testing.expectEqual(@as(usize, 1), parts.custody.occupied());
             try std.testing.expect(calls.contains(selected.action_id));
             switch (active.attempt.launch(.effect, .now(std.testing.io, .awake), {}, unreachableOpen)) {
@@ -381,8 +356,7 @@ fn testReadImage(cases: []const TestCase) !void {
                 try std.testing.expect(outcome == .failed);
                 try std.testing.expect(outcome.failed == .source);
                 settleFailure(active, outcome.failed, .fences_host);
-                active.destroy(results);
-                calls.entries[0] = null;
+                calls.shutdown(results);
                 try std.testing.expect(parts.lifecycle.launchAllowed());
             } else if (case == .seal) {
                 const complete = active.result.?.stepImage();
