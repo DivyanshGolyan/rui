@@ -1428,12 +1428,12 @@ test "store.mysql settle set refuses one lane's enter and leaves that lane settl
     try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
     try std.testing.expectError(error.StoreFenced, results[1]);
     try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
-    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1", .{lanes.actions[1].action_id}));
+    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{lanes.actions[1].action_id}));
     try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try storage.settleActionAttempt(lanes.actions[1], .succeeded, "Lane B result.", .{})).outcome);
     try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
 }
 
-test "store.mysql settle set answers StoreFenced when a lane's commit is durable but its answer is lost" {
+test "store.mysql settle set answers a lane's effect from the saved tail when its commit is durable but its answer is lost" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -1450,7 +1450,8 @@ test "store.mysql settle set answers StoreFenced when a lane's commit is durable
     var results: [2]anyerror!ActionSettlement = undefined;
     storage.settleActionAttemptSet(&items, &results);
     try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
-    try std.testing.expectError(error.StoreFenced, results[1]);
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
+    try std.testing.expect((try results[1]).kept);
     try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
     try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
     try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
