@@ -208,7 +208,6 @@ pub const Attempt = struct {
         return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
     }
 
-    /// Takes the one terminal delivery right for this attempt. A caller that gets true must settle through `settleResults`.
     pub fn claimDelivery(self: *Attempt) bool {
         return self.parts.custody.claimTerminalDelivery(self.token);
     }
@@ -275,7 +274,6 @@ pub const ResultItem = struct {
     retained: *tool_result.Result,
 };
 
-/// Settles claimed results as one Store set. `delivered[i]` answers `items[i]`.
 pub fn settleResults(parts: Parts, phase: []const u8, items: []const ResultItem, delivered: []Delivered) void {
     std.debug.assert(items.len >= 1 and items.len <= store.max_lanes and delivered.len == items.len);
     var set: [store.max_lanes]store.Store.ActionSettleItem = undefined;
@@ -658,7 +656,6 @@ test "EXR-98 settleResults settles claimed results as one Store set and maps eff
                 try std.testing.expect(fx.storage.stopSession(&stop, .{}) == .accepted);
             },
             .store_error => {
-                // Settling the binding first makes the set's answer for the same binding a Store error.
                 try std.testing.expectEqual(Delivered.delivered, attempt.settle(.{ .text = .{ .code = .succeeded, .text = "first" } }));
             },
         }
