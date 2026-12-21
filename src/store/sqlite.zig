@@ -212,6 +212,16 @@ pub fn servedFunction(context: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.s
     c.sqlite3_result_int(context, @intFromBool(served));
 }
 
+pub fn catalogProviderFunction(context: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
+    std.debug.assert(argc == 1);
+    const served: *const provider_route.Served = @ptrCast(@alignCast(c.sqlite3_user_data(context)));
+    const text = c.sqlite3_value_text(argv[0]);
+    const length = c.sqlite3_value_bytes(argv[0]);
+    if (text == null or length < 0) return c.sqlite3_result_null(context);
+    const provider = served.catalogProvider(text[0..@intCast(length)]) orelse return c.sqlite3_result_null(context);
+    c.sqlite3_result_text64(context, provider.ptr, provider.len, transient.destructor, c.SQLITE_UTF8);
+}
+
 pub fn admitsFunction(context: ?*c.sqlite3_context, argc: c_int, argv: [*c]?*c.sqlite3_value) callconv(.c) void {
     std.debug.assert(argc == 1);
     const gate: *const @import("../connection_pause.zig").Gate = @ptrCast(@alignCast(c.sqlite3_user_data(context)));

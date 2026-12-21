@@ -79,6 +79,7 @@ pub const OpenImported = struct {
         session: []const u8,
         step: *const history_import.Step,
         lists: *model_admission.ImportLists,
+        served: *const @import("../../provider_route.zig").Served,
         tool_set_id: u64,
         head: ?Head = null,
     };
@@ -114,7 +115,7 @@ pub const OpenImported = struct {
             .attempt_ordinal = (found.unresolved_attempt orelse return error.CorruptStore).get(),
         } } };
         const purpose: model_admission.ImportedPurpose = if (t.input.head == null) .assistant else .{ .head = headCompaction(&t.kept, found.session.next_position.get()) };
-        const opened = try model_admission.queueImportedOpen(r, found, t.input.tool_set_id, t.input.step.ordinal, purpose, t.input.lists) orelse
+        const opened = try model_admission.queueImportedOpen(r, found, t.input.tool_set_id, t.input.step.ordinal, purpose, t.input.lists, t.input.served) orelse
             return .{ .done = .{ .refused = refusalOf(found, t.input.head != null) } };
         if (found.open_turn == null) t.input.step.queueTurn(r, found.session, opened.binding.turn_id);
         t.binding = opened.binding;

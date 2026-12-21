@@ -3277,8 +3277,8 @@ const fake_operations: Operations = .{
             errdefer reply.deinit();
             try reply.writer.writeAll(protocol.model_list_reply.head);
             try model_list.writeProviders(&reply.writer, model_catalog.shipped, &.{
-                .{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\n" } } },
-                .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
+                .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\n" } } },
+                .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
             }, model_list.unrefused);
             try reply.writer.writeAll(protocol.model_list_reply.tail);
             const bytes = try reply.toOwnedSlice();
@@ -5709,7 +5709,7 @@ test "model refresh worker installs a successful reply" {
             const ticket: client.ModelRefreshTicket = .{ .instance = @splat(1), .generation = 4 };
             if (job.refresh == .begin) return .{ .refresh = .{ .ticket = ticket, .status = .pending, .cause = .none, .menu = .{} } };
             if (!std.mem.eql(u8, &job.refresh.observe.ticket.instance, &ticket.instance) or job.refresh.observe.ticket.generation != ticket.generation) return error.TestUnexpectedResult;
-            return .{ .refresh = .{ .ticket = ticket, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } };
+            return .{ .refresh = .{ .ticket = ticket, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } };
         }
     };
     var ops = fake_operations;
@@ -5718,7 +5718,7 @@ test "model refresh worker installs a successful reply" {
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}));
+    _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "old\n" } } }}));
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
     view.checkConnection(&overview.state, @import("connection_name.zig").Name.parse("work").?);
@@ -7994,7 +7994,7 @@ test "App settings Model borrow rebinds on every Overview menu replacement" {
     const rig = try openOverview();
     defer rig.close();
     const overview = rig.overview;
-    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "future-chat\ngpt-5.5\n" } } }})) == null);
+    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "future-chat\ngpt-5.5\n" } } }})) == null);
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
@@ -8004,7 +8004,7 @@ test "App settings Model borrow rebinds on every Overview menu replacement" {
     try std.testing.expectEqual(@as(?*const model_picker.Menu, &overview.models_menu), page.model_choice.menu);
     try std.testing.expect(try overview.event(.{ .models = .unanswered }) == null);
     try std.testing.expect(page.model_choice.state.active);
-    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }})) == null);
+    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }})) == null);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(!page.hasChoice());
     try std.testing.expectEqual(AppSettings.SaveState.pending, overview.defaultsSave());
@@ -8072,8 +8072,8 @@ fn sui4ModelFilter() !void {
         try std.testing.expectEqual(@as(usize, 1), Seen.now.model_lists);
         _ = try overview.event(.{ .input = .{ .key = .{ .action = .first } } });
         try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{
-            .{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
-            .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
+            .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
+            .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
         })) == null);
         try std.testing.expect(try rig.press("kept draft") == null);
         var ctx = rig.context();

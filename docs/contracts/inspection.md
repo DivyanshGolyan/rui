@@ -66,8 +66,9 @@ The refusal epoch advances lazily at that connection's next turn, so a sign-in c
 Each list fetch has its own stream beyond Active Capacity and reserves no model slot.
 A plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it; it never waits for a refresh or forces one on a 401, and without a usable sign-in the lease fails.
 A model-list reply never waits for the network, and the Host retains no fact snapshot between requests.
-`openai_listed` records only models.dev's OpenAI-list membership, for the D151 merge and D154 list; it is not availability or capability.
-Batches share one queued write transaction with source publication last, because `model_id` is the primary key and separately committed batches would erase old facts before publication.
+A connection's `catalog_provider` identifies the models.dev source of its facts, or is null when there is no mapping. The same model ID may have a different `known`, `context_window`, `efforts` and refusal list on each connection.
+A successful live list, including an empty list, controls membership. A catalog lookup for a live list selects the listed keys only. Fallback reads select the matching provider ranges. One reply uses one saved generation.
+Batches share one queued write transaction with source publication last. The primary key is `(provider, model_id)` and separately committed batches would overwrite old facts before publication.
 
 ### Search Session history
 

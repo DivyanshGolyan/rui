@@ -31,6 +31,7 @@ def _preset_creation(binary, root, store_settings, env, runtime):
               "outputSchema": {"type": "object", "properties": {"answer": {"type": "string"}}}}
     document = {"store": store_settings, "interface": {"dir": str(runtime), "lifetime": "stdin"},
                 "execution": {"paused": True},
+                "models": {"catalogUrl": host_process.UNREACHABLE_CATALOG},
                 "providers": {"openai": {"endpoint": "https://api.openai.com/v1/responses",
                                            "key": {"value": "sk-preset-creation-fixture"}}}}
     host = None
@@ -81,7 +82,7 @@ def _preset_creation(binary, root, store_settings, env, runtime):
     def capture(*args, input=None, expect=4, unlisted=None):
         result = invoke("session", "configure", "--store", store, *args, input=input, expect=expect)
         if unlisted is not None:
-            warning = f"rui: this client's catalog does not list {unlisted}; client defaults use estimated limits.\n"
+            warning = f"rui: the bundled catalogs do not list {unlisted}; the Host estimates missing limits for your connection.\n"
             assert result.stderr.startswith(warning), result
             result = subprocess.CompletedProcess(result.args, result.returncode, result.stdout, result.stderr[len(warning):])
         handle = announced(result)

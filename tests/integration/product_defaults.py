@@ -1,5 +1,6 @@
 import pathlib
 import re
+from functools import cache
 from types import SimpleNamespace
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -7,8 +8,10 @@ _SOURCE = _ROOT / "src" / "product_defaults.zig"
 _DECLARATION = re.compile(r'^pub const (\w+)(?:: \w+)? = (?:"([^"\\]*)"|(\d+));$', re.MULTILINE)
 _TRIGGER = re.compile(r'\.provider = "(\w+)", \.tokens = (\d+)')
 _STEP = re.compile(r'\.model = "([^"\\]+)", \.tokens = (\d+)')
-_ROW = re.compile(r'\.id = "((?:[^"\\]|\\.)*)", \.context_window = (null|\d+), (?:\.output_limit = \d+, )?'
-                  r'\.efforts = \.init\(\.\{([^}]*)\}\), \.openai_listed = (true|false)')
+_IDENTIFIER = r'"((?:[^"\\]|\\.)+)"'
+_ROW = re.compile(r'\.model = \.\{ \.provider = ' + _IDENTIFIER + r', \.id = ' + _IDENTIFIER
+                  + r', \.context_window = (null|\d+), \.output_limit = (null|\d+), '
+                  r'\.efforts = \.init\(\.\{([^}]*)\}\) \}, \.image = \.(supported|unsupported|unknown), \.chat = (true|false)')
 EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 
 
@@ -28,24 +31,25 @@ def _load():
     return SimpleNamespace(**values)
 
 
-def _catalog():
+@cache
+def catalog_for(provider):
+    if provider is None:
+        return {}
     source = (_ROOT / "src/model_catalog_snapshot.zig").read_text()
-
-    def ids(name):
-        block = source.split(f"pub const {name} = ", 1)
-        assert len(block) == 2, f"src/model_catalog_snapshot.zig: teach this reader where {name} went"
-        return set(re.findall(r'"((?:[^"\\]|\\.)*)"', block[1].split("};", 1)[0]))
-
-    supported, unsupported, non_chat = ids("image_supported_ids"), ids("image_unsupported_ids"), ids("non_chat_ids")
     rows = {}
-    for model, window, efforts, listed in _ROW.findall(source):
+    for match in _ROW.finditer(source):
+        owner, model, window, output, efforts, image, chat = match.groups()
+        if re.sub(r"\\(.)", r"\1", owner) != provider:
+            continue
+        model = re.sub(r"\\(.)", r"\1", model)
+        assert model not in rows, f"duplicate catalog entry for {provider!r}, {model!r}"
         marked = set(re.findall(r"\.(\w+) = true", efforts))
-        rows[model] = SimpleNamespace(context_window=None if window == "null" else int(window),
+        rows[model] = SimpleNamespace(provider=provider,
+                                      context_window=None if window == "null" else int(window),
+                                      output_limit=None if output == "null" else int(output),
                                       efforts=tuple(effort for effort in EFFORTS if effort in marked),
-                                      openai_listed=listed == "true",
-                                      image=True if model in supported else False if model in unsupported else None,
-                                      chat=model not in non_chat)
-    assert rows, "src/model_catalog_snapshot.zig lists no models"
+                                      image={"supported": True, "unsupported": False, "unknown": None}[image],
+                                      chat=chat == "true")
     return rows
 
 
@@ -58,50 +62,59 @@ def _built_in_tools():
 
 BUILT_IN_TOOLS = _built_in_tools()
 DEFAULTS = _load()
-CATALOG = _catalog()
+DEFAULT_CATALOG_PROVIDER = "openai"
+CATALOG = catalog_for(DEFAULT_CATALOG_PROVIDER)
 
 
-def context_window(model):
-    row = CATALOG.get(model)
-    return row.context_window if row and row.context_window else DEFAULTS.unlisted_context_window
+def context_window(model, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):
+    row = catalog_for(catalog_provider).get(model)
+    return row.context_window if row and row.context_window is not None else DEFAULTS.unlisted_context_window
 
 
-def compaction_trigger(provider, model):
-    model_trigger = context_window(model) * DEFAULTS.compaction_trigger_percent // 100
+def compaction_trigger(provider, model, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):
+    model_trigger = context_window(model, catalog_provider=catalog_provider) * DEFAULTS.compaction_trigger_percent // 100
     provider_trigger = DEFAULTS.provider_compaction_triggers.get(provider, model_trigger)
     step = DEFAULTS.price_steps.get(model)
     step_trigger = step * DEFAULTS.compaction_trigger_percent // 100 if step else model_trigger
     return min(provider_trigger, model_trigger, step_trigger)
 
 
-def start_effort(model, saved=None):
-    row = CATALOG.get(model)
+def start_effort(model, saved=None, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):
+    row = catalog_for(catalog_provider).get(model)
     for effort in (saved, DEFAULTS.reasoning_effort):
         if effort is not None and (row is None or effort in row.efforts):
             return effort
     return row.efforts[0] if row.efforts else None
 
 
-def models_where(test):
-    found = sorted((model for model in CATALOG if CATALOG[model].chat and test(model)),
-                   key=lambda model: (not CATALOG[model].openai_listed, not model.startswith("gpt-"), model))
-    assert found, "src/model_catalog_snapshot.zig lists no chat model with the facts this test needs"
+def models_where(test, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):
+    rows = catalog_for(catalog_provider)
+    found = sorted((model for model, row in rows.items() if row.chat and test(model)),
+                   key=lambda model: (not model.startswith("gpt-"), model))
+    assert found, f"src/model_catalog_snapshot.zig lists no matching chat model for {catalog_provider!r}"
     return found
 
 
-def chat_model(*, image=None, listed=(), unlisted=(), effortless=False, min_window=0):
+def chat_model(*, catalog_provider=DEFAULT_CATALOG_PROVIDER, image=None, listed=(), unlisted=(), effortless=False, min_window=0):
+    rows = catalog_for(catalog_provider)
+
     def fits(model):
-        row = CATALOG[model]
+        row = rows[model]
         return ((image is None or row.image is image) and set(listed) <= set(row.efforts)
                 and not set(unlisted) & set(row.efforts) and not (effortless and row.efforts)
-                and context_window(model) >= min_window)
-    return models_where(fits)[0]
+                and context_window(model, catalog_provider=catalog_provider) >= min_window)
+    return models_where(fits, catalog_provider=catalog_provider)[0]
 
 
-def text_only_model():
-    return chat_model(image=False, effortless=True, min_window=DEFAULTS.unlisted_context_window)
+def text_only_model(*, catalog_provider):
+    return chat_model(catalog_provider=catalog_provider, image=False, effortless=True, min_window=DEFAULTS.unlisted_context_window)
 
 
-def trigger_differs_model(provider, other):
-    return models_where(lambda model: DEFAULTS.reasoning_effort in CATALOG[model].efforts
-                        and compaction_trigger(provider, model) != compaction_trigger(other, model))[0]
+def trigger_differs_model(provider, other, *, catalog_provider=DEFAULT_CATALOG_PROVIDER):
+    rows = catalog_for(catalog_provider)
+
+    def differs(model):
+        return (DEFAULTS.reasoning_effort in rows[model].efforts
+                and compaction_trigger(provider, model, catalog_provider=catalog_provider)
+                != compaction_trigger(other, model, catalog_provider=catalog_provider))
+    return models_where(differs, catalog_provider=catalog_provider)[0]

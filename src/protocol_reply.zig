@@ -361,17 +361,18 @@ pub fn modelListProviders(body: []const u8) error{InvalidModelList}![]const u8 {
 }
 
 test "a model list reply reads as what the Host writes" {
-    var bytes: [protocol.model_list_reply.max_bytes]u8 = undefined;
-    var out = std.Io.Writer.fixed(&bytes);
+    const bytes = try std.testing.allocator.alloc(u8, protocol.model_list_reply.max_bytes);
+    defer std.testing.allocator.free(bytes);
+    var out = std.Io.Writer.fixed(bytes);
     try out.writeAll(protocol.model_list_reply.head);
     try model_list.writeProviders(&out, model_catalog.shipped, &.{
-        .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
-        .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-6-luna\nunlisted-model\n" } } },
+        .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .catalog },
+        .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-6-luna\nunlisted-model\n" } } },
     }, model_list.unrefused);
     try out.writeAll(protocol.model_list_reply.tail);
     var menu = try model_picker.read(std.testing.allocator, try modelListProviders(out.buffered()));
     defer menu.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@import("model_catalog.zig").openai_ids.len + 1, menu.entries.len);
+    try std.testing.expectEqual(@import("model_capability.zig").default_ids.len + 1, menu.entries.len);
     try std.testing.expectEqual(@as(?model_list.Source, .catalog), menu.sources.get(provider_route.nameOf(.codex)));
     try std.testing.expectEqual(@as(?model_list.Source, .live), menu.sources.get(provider_route.nameOf(.openai)));
     try std.testing.expectEqualStrings("unlisted-model", menu.entries[menu.others].id);

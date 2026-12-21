@@ -155,6 +155,7 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
             result.table.set(provider_route.nameOf(named), .{
                 .endpoint = target,
                 .credential = credential,
+                .legacy_gateway = named == .openai and provider_route.Binding.legacyGateway(target),
                 .label = named.facts().shown,
                 .codec = named.facts().codec,
                 .web_search = named.runsTool("web_search"),
@@ -417,6 +418,7 @@ pub const Served = struct {
     codec: provider_name.Codec = .@"openai-responses/2",
     web_search: bool = false,
     list: ?Listing = null,
+    legacy_gateway: bool = false,
     policy: ?*const connection.Connection = null,
 
     pub const ModelDiscovery = struct {
@@ -487,6 +489,7 @@ pub const Providers = struct {
                 .codec = value.codec,
                 .web_search = value.web_search,
                 .policy = value.policy,
+                .legacy_gateway = value.legacy_gateway,
             }) catch unreachable;
         }
         return out;
@@ -794,6 +797,29 @@ test "a sign-in's routing owner is its account and FedRAMP binding, which a refr
 test "the model list sits beside the Responses endpoint" {
     try std.testing.expectEqualStrings("https://api.openai.com/v1", responsesBase(endpoint(.openai)).?);
     try std.testing.expectEqual(@as(?[]const u8, null), responsesBase("https://host/v1/chat"));
+}
+
+test "only an official legacy API endpoint provides catalog and price defaults" {
+    const settings = try std.testing.allocator.create(@import("host_settings.zig").Settings);
+    defer std.testing.allocator.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    settings.providers.entries.codex.?.unauthenticated.value = true;
+    settings.providers.entries.chatgpt = null;
+    const legacy = &settings.providers.entries.openai.?;
+    legacy.key.bytes.len = 3;
+    @memcpy(legacy.key.bytes.bytes[0..3], "key");
+    legacy.endpoint = .{};
+    for ([_][]const u8{ provider_name.api_endpoint, "https://api.openai.com:443/v1/responses", "https://gateway.example/responses", "https://api.openai.com.example/v1/responses" }, 0..) |target, index| {
+        try legacy.endpoint.?.text.set(target);
+        const sources = fromSettings(settings, &no_connected);
+        const routes = sources.served();
+        try std.testing.expectEqual(index < 2, routes.catalogProvider("openai") != null);
+        try std.testing.expectEqual(index < 2, routes.imageCostRule("openai", "gpt-4.1") != null);
+        try std.testing.expectEqualStrings(target, sources.get(provider_route.nameOf(.openai)).?.endpoint);
+        try std.testing.expect(sources.liveList(provider_route.nameOf(.openai)) != null);
+        try std.testing.expectEqualStrings("openai", routes.catalogProvider("codex").?);
+    }
 }
 
 test "prepared provider projection derives every credential endpoint and Host trust" {

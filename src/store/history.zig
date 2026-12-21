@@ -457,7 +457,7 @@ test "the store row keeps each single-row table's facts from the format before i
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store WHERE store_id='0123456789abcdef0123456789abcdef' AND store_selector=?1", .{root}));
             try std.testing.expect(try store_testing.queryU64(&storage, "SELECT content_id_mark FROM store_lane", .{}) >= 1000000);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id BETWEEN 1000 AND 1000000", .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store WHERE catalog_etag='v1' AND catalog_generation=3 AND catalog_fetched_at=1793781800", .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store WHERE catalog_etag IS NULL AND catalog_generation=3 AND catalog_fetched_at=1793781800", .{}));
             try std.testing.expect(try storage.readModelCatalogSource() != null);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM store s JOIN tool_set t ON t.tool_set_id=s.host_tool_set_id", .{}));
             switch (case.engine) {
@@ -565,6 +565,91 @@ test "schema 174 migration backfills births and publishes above installed rows a
                 try std.testing.expectEqual(high, try count(&storage, "SELECT last_seq FROM session_publication WHERE slot=1", .{}));
                 const next = try store_testing.configureTestSession(&storage, "after-birth-migration");
                 try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND birth_id=?2 AND created_seq=?2 AND workspace_key=?2", .{ next.slice(), high + 1 }));
+            }
+        }
+    }.run);
+}
+
+test "schema 179 copies active OpenAI facts and keeps the original model rows" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const catalog = @import("../model_catalog.zig");
+            const other = for (catalog.shipped) |entry| {
+                if (!std.mem.eql(u8, entry.provider, "openai")) break entry;
+            } else return error.TestUnexpectedResult;
+            const need: catalog.Selection = .{ .providers = &.{"openai"}, .keys = &.{other.key()} };
+            const start: Start = .{ .format = 178, .sql = FormatSql.neutral(
+                "UPDATE store SET catalog_generation=7,catalog_etag='old',catalog_fetched_at=100 WHERE slot=1;" ++
+                    "INSERT INTO model_fact(model_id,context_window,output_limit,efforts,openai_listed,generation,created_at,updated_at) VALUES" ++
+                    "('kept',101,17,2,1,7,90,95),('gpt-6.1-sol',111,19,4,0,7,90,95),('stale',222,23,1,1,6,80,85)",
+            ) };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store_core.Store = undefined;
+            try openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            const source = (try storage.readModelCatalogSource()).?;
+            try std.testing.expectEqual(7, source.generation);
+            try std.testing.expectEqual(100, source.fetched_at);
+            try std.testing.expectEqualStrings("openai", source.scope.?.slice());
+            try std.testing.expect(source.etag == null and source.origin == null);
+            try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_fact", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM provider_model_fact", .{}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM provider_model_fact WHERE created_at=90 AND updated_at=95", .{}));
+            const fact = (try storage.modelFact(.{ .provider = "openai", .id = "kept" })).?;
+            try std.testing.expectEqual(7, fact.generation);
+            try std.testing.expectEqual(101, fact.context_window.?);
+            try std.testing.expectEqual(17, fact.output_limit.?);
+            try std.testing.expectEqual(2, fact.efforts);
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const entries = try storage.readModelCatalog(arena.allocator(), need);
+            try std.testing.expectEqual(2, entries.len);
+            const active = catalog.forProvider(entries, "openai");
+            try std.testing.expectEqual(1, active.len);
+            try std.testing.expectEqualStrings("kept", active[0].id);
+            try std.testing.expectEqualDeep(other, catalog.forProvider(entries, other.provider)[0]);
+            try storage.saveModelFacts(&.{}, null, null);
+            const refreshed = (try storage.readModelCatalogSource()).?;
+            try std.testing.expectEqual(8, refreshed.generation);
+            try std.testing.expect(refreshed.scope == null);
+            try std.testing.expectEqual(0, (try storage.readModelCatalog(arena.allocator(), need)).len);
+            try std.testing.expectEqual(3, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_fact", .{}));
+        }
+    }.run);
+}
+
+test "schema 179 distinguishes missing and empty catalogs from a generation with only unproven owners" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const catalog = @import("../model_catalog.zig");
+            const stale = "INSERT INTO model_fact(model_id,efforts,openai_listed,generation) VALUES('stale',0,1,1);";
+            const publish = "UPDATE store SET catalog_generation=2,catalog_etag='old',catalog_fetched_at=101 WHERE slot=1;";
+            const unproven = "INSERT INTO model_fact(model_id,efforts,openai_listed,generation) VALUES('other',0,0,2)";
+            const Legacy = struct { sql: FormatSql, expected: enum { missing, empty, partial } };
+            for ([_]Legacy{
+                .{ .sql = FormatSql.neutral(stale), .expected = .missing },
+                .{ .sql = FormatSql.neutral(stale ++ publish), .expected = .empty },
+                .{ .sql = FormatSql.neutral(stale ++ publish ++ unproven), .expected = .partial },
+            }) |legacy| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: store_core.Store = undefined;
+                try openAt(case, &storage, &tmp, std.testing.io, &.{ .format = 178, .sql = legacy.sql });
+                defer storage.close() catch unreachable;
+                const source = try storage.readModelCatalogSource();
+                switch (legacy.expected) {
+                    .missing => try std.testing.expect(source == null),
+                    .empty => try std.testing.expect(source.?.scope == null),
+                    .partial => try std.testing.expectEqualStrings("openai", source.?.scope.?.slice()),
+                }
+                try std.testing.expectEqual(0, try store_testing.queryU64(&storage, "SELECT count(*) FROM provider_model_fact", .{}));
+                var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena.deinit();
+                const entries = try storage.readModelCatalog(arena.allocator(), .{ .providers = &.{"openai"} });
+                if (legacy.expected == .missing) {
+                    try std.testing.expectEqualDeep(catalog.forProvider(catalog.shipped, "openai"), entries);
+                } else try std.testing.expectEqual(0, entries.len);
             }
         }
     }.run);

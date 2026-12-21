@@ -8,6 +8,7 @@ tool_record interned
 tool_set interned
 tool_set_member interned
 model_fact config
+provider_model_fact config
 session sessions session_ref parent_ref creator_ref app_lane
 session_model_choice sessions session_ref
 session_state sessions session_ref

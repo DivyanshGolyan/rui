@@ -677,7 +677,22 @@ const ConnectionEntry = struct {
 };
 
 const ModelListEntry = struct {
-    pub const openapi_shape = .{ "{\"connection\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"source\":\"", Hole{ .tag = model_list.Source }, "\",\"models\":", ListOf(.{ "{\"id\":", Hole{ .string = protocol.max_model_bytes }, ",\"known\":", Hole.boolean, ",\"refused\":", BoundedListOf(.{ "\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\"" }, @import("connection.zig").max_served, true), "}" }), "}" };
+    const connection = @import("connection.zig");
+    const model = .{
+        "{\"id\":",             Hole{ .string = protocol.max_model_bytes },
+        ",\"known\":",          Hole.boolean,
+        ",\"refused\":",        BoundedListOf(.{ "\"", Hole{ .text = connection.max_name_bytes }, "\"" }, connection.max_served, true),
+        ",\"context_window\":", Hole{ .optional_json = TokenCount },
+        ",\"efforts\":",        Hole{ .tag_set = model_catalog.ReasoningEffort },
+        "}",
+    };
+    pub const openapi_shape = .{
+        "{\"connection\":\"",       Hole{ .text = connection.max_name_bytes },
+        "\",\"source\":\"",         Hole{ .tag = model_list.Source },
+        "\",\"catalog_provider\":", Hole{ .optional_string = model_catalog.max_provider_bytes },
+        ",\"models\":",             ListOf(model),
+        "}",
+    };
 };
 
 const ToolNames = struct {
@@ -1017,7 +1032,11 @@ pub const Document = struct {
         try formats.object.put(d.arena, "minItems", .{ .integer = 1 });
         const matched = try d.object(.{ .type = Value{ .string = "string" }, .@"enum" = try d.array(&.{ .{ .string = "all" }, .{ .string = "native" } }) });
         const assignment = try d.record(.{ .models = try d.anyOf(&.{ matched, try d.arrayOf(text) }), .family = family }, &.{});
-        const models = try d.record(.{ .list = try d.enumeration(connection.Models.List, false), .allow = try d.arrayOf(text) }, &.{"allow"});
+        const models = try d.record(.{
+            .list = try d.enumeration(connection.Models.List, false),
+            .allow = try d.arrayOf(text),
+            .catalog_provider = try d.boundedString(model_catalog.max_provider_bytes),
+        }, &.{ "allow", "catalog_provider" });
         return d.record(.{
             .name = try d.boundedString(connection.max_name_bytes),
             .label = try d.boundedString(connection.max_label_bytes),
@@ -2420,8 +2439,8 @@ fn publishedReplyExamples() !void {
     const ids = "gpt-6.1-sol\nmy\"model\n";
     try out.writer.writeAll(protocol.model_list_reply.head);
     try model_list.writeProviders(&out.writer, model_catalog.shipped, &.{
-        .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
-        .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = ids } } },
+        .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .catalog },
+        .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = ids } } },
     }, model_list.unrefused);
     try out.writer.writeAll(protocol.model_list_reply.tail);
     try Case.check(schemas, "ModelListReply", out.written(), a);

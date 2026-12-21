@@ -221,6 +221,7 @@ pub const Reads = struct {
         const word = skillWordAt(draft, caret) orelse {
             var source = if (context.model) |model| std.hash.Wyhash.hash(0, model) else 0;
             if (context.provider) |provider| source = std.hash.Wyhash.hash(source, provider.slice());
+            if (context.offered_efforts) |efforts| source = std.hash.Wyhash.hash(source, std.mem.asBytes(&efforts.bits.mask));
             if (context.effort) |effort| source = std.hash.Wyhash.hash(source, @tagName(effort));
             return slash_commands.Shown.nextOf(previous, revision, source, slash_commands.conversation.suggest(draft, context));
         };
@@ -973,6 +974,23 @@ test "skill reads drop an answer the word moved past, or one a reset left behind
     try std.testing.expect(reads.answer(broader.read, .{ .entries = &entries, .total = 2 }, "re") != null);
     try std.testing.expect(reads.ask("re") == null);
     try std.testing.expectEqual(@as(usize, 1), reads.reset().?.entries.len);
+}
+
+test "a refreshed effort offer invalidates the drawn choice even with an unchanged draft" {
+    const reads: Reads = .{};
+    var rows: Rows = .{};
+    const draft = "/effort ";
+    try std.testing.expect(slash_commands.needsEfforts(draft));
+    try std.testing.expect(!slash_commands.needsEfforts("/setup --reasoning-effort "));
+    var context: slash_commands.Context = .{ .model = "shared", .offered_efforts = .init(.{ .low = true }) };
+    var first = reads.shown(&rows, draft, draft.len, 1, context, null).?;
+    try std.testing.expectEqualStrings("low", first.list.shown()[0].word);
+    first.drew(true);
+    try std.testing.expectEqual(.drawn, reads.shown(&rows, draft, draft.len, 1, context, first).?.seen);
+    context.offered_efforts = .init(.{ .high = true });
+    const next = reads.shown(&rows, draft, draft.len, 1, context, first).?;
+    try std.testing.expectEqual(.hidden, next.seen);
+    try std.testing.expectEqualStrings("high", next.list.shown()[0].word);
 }
 
 test "a failed skill read is not asked again for the same name" {

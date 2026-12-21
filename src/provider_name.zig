@@ -1,7 +1,10 @@
 const std = @import("std");
 
-pub const managed_endpoint = "https://chatgpt.com/backend-api/codex/responses";
-pub const api_endpoint = "https://api.openai.com/v1/responses";
+pub const managed_host = "chatgpt.com";
+pub const api_host = "api.openai.com";
+pub const anthropic_host = "api.anthropic.com";
+pub const managed_endpoint = "https://" ++ managed_host ++ "/backend-api/codex/responses";
+pub const api_endpoint = "https://" ++ api_host ++ "/v1/responses";
 
 const device_title = "ChatGPT (device code)";
 

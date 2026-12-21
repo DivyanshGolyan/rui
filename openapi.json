@@ -6036,6 +6036,11 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "catalog_provider": {
+                "type": "string",
+                "maxLength": 256,
+                "x-maxBytes": 256
               }
             },
             "required": [
@@ -11070,6 +11075,18 @@
               "live"
             ]
           },
+          "catalog_provider": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 256,
+                "x-rui-max-bytes": 256
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "models": {
             "type": "array",
             "items": {
@@ -11091,12 +11108,42 @@
                   },
                   "maxItems": 16,
                   "uniqueItems": true
+                },
+                "context_window": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "efforts": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "none",
+                      "low",
+                      "medium",
+                      "high",
+                      "xhigh",
+                      "max",
+                      "persistent"
+                    ]
+                  },
+                  "uniqueItems": true,
+                  "description": "Each at most once, in the order the enum lists them."
                 }
               },
               "required": [
                 "id",
                 "known",
-                "refused"
+                "refused",
+                "context_window",
+                "efforts"
               ],
               "additionalProperties": false
             }
@@ -11105,6 +11152,7 @@
         "required": [
           "connection",
           "source",
+          "catalog_provider",
           "models"
         ],
         "additionalProperties": false

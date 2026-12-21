@@ -448,7 +448,7 @@ fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, are
     _ = try store_testing.configureTestSessionHomedOn(storage, count - 1, count, prefix);
     deferral.end();
     switch (probe) {
-        .read => _ = try storage.readModelCatalog(arena),
+        .read => _ = try storage.readModelCatalog(arena, .{ .providers = &.{"openai"} }),
         .settle => try storage.settle(),
     }
 }
@@ -465,7 +465,7 @@ test "unowned writes, reads and settle wait for their syncs off the queue" {
             _ = try store_testing.configureTestSessionHomedOn(&storage, count - 1, count, "unowned-wait");
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
-            _ = try storage.readModelCatalog(arena.allocator());
+            _ = try storage.readModelCatalog(arena.allocator(), .{ .providers = &.{"openai"} });
             try storage.settle();
             try expectStalledProbe(case, &storage, count, arena.allocator(), .read);
             try expectStalledProbe(case, &storage, count, arena.allocator(), .settle);

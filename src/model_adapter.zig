@@ -1126,7 +1126,7 @@ pub const Preparation = struct {
 
     fn loadSettings(self: *Preparation) !void {
         try self.page.settings(&self.settings);
-        self.state.image_capability = model_catalog.imageCapability(self.settings.model.slice());
+        self.state.image_capability = model_catalog.imageCapability(self.state.routes.catalogProvider(self.settings.provider.slice()), self.settings.model.slice());
         if (self.page.compound_inputs.?) {
             self.state.memos = null;
             self.writer.encoded_limit = max_ordered_request_bytes;
@@ -1291,7 +1291,7 @@ pub const Preparation = struct {
 
     fn admitImage(self: *Preparation, media: anytype) !void {
         if (self.state.image_capability == .unsupported) return error.ModelImageUnsupported;
-        if (model_catalog.imageCostRule(self.settings.provider.slice(), self.settings.model.slice()) == .astra_auto and
+        if (self.state.routes.imageCostRule(self.settings.provider.slice(), self.settings.model.slice()) == .astra_auto and
             @import("input_media.zig").astraAuto(media.width, media.height) == .impossible)
             return error.OrderedInputLimit;
         if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
@@ -2035,6 +2035,23 @@ const PreparationTestSetup = struct {
     }
 
     fn configureImagePolicy(self: *PreparationTestSetup, key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+        const mapped = struct {
+            const entries = [_]connection.Connections.Entry{.{
+                .value = .{
+                    .name = connection.Name.parse("codex").?,
+                    .label = "Gateway",
+                    .base_url = "https://gateway.example/v1",
+                    .credential = .none,
+                    .headers = &.{},
+                    .refusals = &.{},
+                    .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = true }},
+                    .assign = &.{},
+                    .models = .{ .list = .catalog, .catalog_provider = "azure", .allow = null },
+                },
+                .document = .empty,
+            }};
+        };
+        self.storage.servedSet().configured = &mapped.entries;
         var command = try store.testing.completeConfiguration(key, "", self.workspace, "gpt-4.1");
         command.configuration.tools = try .of(&.{ "bash", "web_search" });
         command.configuration.loaded_tools = try .of(&.{ "bash", "web_search" });
@@ -2836,7 +2853,7 @@ test "request preparation keeps the starting effort at the top and changes it at
         .{ .model = "gpt-6-astra", .expected = "low" },
         .{ .model = "gpt-5.5", .override = "high", .expected = "high" },
         .{ .model = "model-a", .expected = "low", .reset = true },
-        .{ .model = "kimi-k2.6", .expected = null },
+        .{ .model = "gpt-4.1", .expected = null },
     } ++ unlisted) |case| {
         var setup: PreparationTestSetup = undefined;
         try setup.init();
@@ -2975,7 +2992,7 @@ test "a retry of an Operation prepares the output limit it froze after the catal
     const first_result = try drainPreparation(&first, &setup.storage, 3, 2, 8192);
     defer std.testing.allocator.free(first_result.bytes);
     try std.testing.expectEqual(product_defaults.unlisted_output_limit, first.settings.output_limit);
-    try setup.storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = null, .output_limit = 4321, .efforts = .{}, .openai_listed = true }}, null);
+    try setup.storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = null, .output_limit = 4321, .efforts = .{}, .provider = "openai" }}, null, null);
     var retry_used: std.atomic.Value(u64) = .init(0);
     var retry_retained: ?named_scratch.Owner = null;
     var retry: Preparation = undefined;
@@ -4542,7 +4559,7 @@ fn configureMemoSessionModelForTesting(setup: *PreparationTestSetup, model: []co
     command.configuration.tools = try .of(&.{"bash"});
     command.configuration.permission_mode.state = .value;
     try command.configuration.permission_mode.value.set("ask");
-    const default = if (@import("model_capability.zig").supportsModel(model_catalog.shipped, model)) @import("configuration_defaults.zig").startEffort(model_catalog.shipped, model) else null;
+    const default = if (model_capability.supportsModel(model_capability.default_facts, model)) @import("configuration_defaults.zig").startEffort(model_capability.default_facts, model) else null;
     if (initial orelse default) |effort| {
         command.configuration.reasoning_effort.state = .value;
         try command.configuration.reasoning_effort.value.set(@tagName(effort));

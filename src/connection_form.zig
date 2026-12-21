@@ -16,6 +16,7 @@ pub const Screen = union(enum) {
         target: Target,
         base_url: Bounded(endpoint_bytes),
         request_path: ?Bounded(endpoint_bytes) = null,
+        catalog_provider: connection.CatalogProvider = .{},
         keyless: bool = false,
         dialect: ?connection.Codec = null,
     },
@@ -112,7 +113,7 @@ fn familyFormats(comptime family: connection.Family) Choices {
     return .of(formats);
 }
 
-pub const Field = enum { label, url, authentication, source, format };
+pub const Field = enum { label, url, authentication, source, format, catalog_provider };
 
 pub const Paste = union(enum) { idle, discard, field: Field };
 

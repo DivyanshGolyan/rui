@@ -547,6 +547,18 @@ def start_host(store, endpoint, *extra, accelerated_retries=True, call_ceiling=1
     return process
 
 
+def start_azure_image_host(store, endpoint):
+    connection = {
+        "name": "images", "label": "Images", "base_url": f"http://127.0.0.1:{endpoint.server_port}/v1",
+        "credential": {"kind": "none"}, "headers": [], "refusals": [],
+        "formats": [{"family": "responses", "dialect": "openai-responses/2", "web_search": False}],
+        "assign": [], "models": {"list": "catalog", "catalog_provider": "azure"},
+    }
+    args = host_arguments(store, None, "--set", "connections=" + json.dumps([connection]))
+    process, _ = start_ready_process(args, required_fields=READY_TRANSPORT)
+    return process
+
+
 def stop_host(process):
     stop_process(process)
 

@@ -25,12 +25,17 @@ pub const Request = struct {
                 .base_url = try a.dupe(u8, add.base_url),
                 .credential = try cloneCredential(a, add.credential),
                 .dialect = add.dialect,
+                .catalog_provider = if (add.catalog_provider) |provider| try a.dupe(u8, provider) else null,
             } },
             .edit => |edit| .{ .edit = .{ .expected = edit.expected, .patch = .{
                 .label = if (edit.patch.label) |label| try a.dupe(u8, label) else null,
                 .base_url = if (edit.patch.base_url) |base_url| try a.dupe(u8, base_url) else null,
                 .credential = if (edit.patch.credential) |credential| try cloneCredential(a, credential) else null,
                 .dialect = edit.patch.dialect,
+                .catalog_provider = switch (edit.patch.catalog_provider) {
+                    .set => |provider| .{ .set = try a.dupe(u8, provider) },
+                    .keep, .clear => edit.patch.catalog_provider,
+                },
             } } },
             .anthropic => |key| .{ .anthropic = try a.dupe(u8, key) },
             .remove => change,
@@ -131,13 +136,16 @@ fn cloneCredential(a: std.mem.Allocator, credential: host.CredentialEdit) !host.
 
 test "Connection edit job captures an edit's request format with its other fields" {
     var label = "Gateway 2".*;
+    var provider = "wafer.ai".*;
     const request = try Request.capture(std.testing.allocator, connection.Name.parse("gateway").?, .{ .edit = .{
         .expected = @splat(7),
-        .patch = .{ .label = &label, .dialect = .@"open-responses/1" },
+        .patch = .{ .label = &label, .dialect = .@"open-responses/1", .catalog_provider = .{ .set = &provider } },
     } });
     defer request.destroy(std.testing.allocator);
     @memset(&label, 0);
+    @memset(&provider, 0);
     const patch = request.change.?.edit.patch;
+    try std.testing.expectEqualStrings("wafer.ai", patch.catalog_provider.set);
     try std.testing.expectEqualStrings("Gateway 2", patch.label.?);
     try std.testing.expectEqual(@as(?connection.Codec, .@"open-responses/1"), patch.dialect);
 }

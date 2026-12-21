@@ -670,13 +670,11 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
         requests = [] if delay_get else [get, post]
         phases = []
         original_wait = codex_h2.fixture.wait_for
-        listed = {"connections": [{"connection": "openai", "source": "live", "models": [
-            {"id": "gpt-6-sol", "known": True, "refused": []}, {"id": "custom-model", "known": False, "refused": []}]}]}
-        pending = {"connections": [{"connection": "openai", "source": "pending", "models": []}]}
-        fallback = {"connections": [{"connection": "openai", "source": "catalog_fallback", "models": [
-            {"id": "gpt-6-sol", "known": True, "refused": []}]}]}
-        if catalog_available:
-            fallback["connections"][0]["models"].insert(0, {"id": "catalog-only", "known": True, "refused": []})
+        binding = {"connection": "openai", "catalog_provider": None}
+        listed = {"connections": [{**binding, "source": "live", "models": [
+            codex_h2.unknown_model("gpt-6-sol"), codex_h2.unknown_model("custom-model")]}]}
+        pending = {"connections": [{**binding, "source": "pending", "models": []}]}
+        fallback = {"connections": [{**binding, "source": "catalog_fallback", "models": []}]}
         host_models = {}
         discovery_calls = []
 
@@ -809,6 +807,7 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
                     (codex_h2.threading, "Thread", lambda **kwargs: thread),
                     (codex_h2, "start_ready_process", start),
                     (codex_h2.h2_fixture, "closed_host_request", model_list),
+                    (codex_h2.fixture, "fixture_workspace", lambda: root),
                     (codex_h2.fixture, "wait_for", wait_for),
                     (codex_h2.fixture, "command", configure),
                     (codex_h2.fixture, "message", message),

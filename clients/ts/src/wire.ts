@@ -1497,6 +1497,7 @@ export interface components {
                 /** @enum {string} */
                 list: "catalog" | "openai" | "chatgpt_plan" | "anthropic";
                 allow?: string[];
+                catalog_provider?: string;
             };
         };
         ConnectionEntry: {
@@ -2472,10 +2473,14 @@ export interface components {
             connection: string;
             /** @enum {string} */
             source: "catalog" | "pending" | "catalog_fallback" | "live";
+            catalog_provider: string | null;
             models: {
                 id: string;
                 known: boolean;
                 refused: string[];
+                context_window: number | null;
+                /** @description Each at most once, in the order the enum lists them. */
+                efforts: ("none" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent")[];
             }[];
         };
         ModelListReply: {

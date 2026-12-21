@@ -2623,7 +2623,7 @@ const DeferredAdmission = struct {
     fn failCompaction(storage: *Store) !AttemptBinding {
         const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "context_overflow" }, .context_overflow, .{});
-        try storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = 100, .output_limit = null, .efforts = .initOne(.low), .openai_listed = true }}, null);
+        try storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = 100, .output_limit = null, .efforts = .initOne(.low), .provider = "openai" }}, null, null);
         const full = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         try storage.settleModelAttemptFailure(full, .{ .uncorrelated = "context_overflow" }, .context_overflow, .{});
         return first;
@@ -3245,12 +3245,9 @@ test "model admission work for pressure and effort stays within the history budg
                 .history_floor = null,
                 .history_level = null,
                 .history_dropped = null,
-                .model = .{ .bytes = "model-a" },
-                .shipped_context_window = 10000,
-                .unlisted_context_window = 10000,
                 .tool_set_id = tool_set,
-                .shipped_output_limit = 1000,
-                .unlisted_output_limit = 1000,
+                .context_window = 10000,
+                .output_limit = 1000,
                 .import_ordinal = null,
             };
             _ = try Derive.measure(case, &storage, insertion);
@@ -3259,6 +3256,106 @@ test "model admission work for pressure and effort stays within the history budg
             const derive = try Derive.measure(case, &storage, insertion);
             try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND previous_reasoning_effort='low' AND coalesce(starting_effort,'')=coalesce((SELECT reasoning_effort FROM model_call ORDER BY admission_position LIMIT 1),'')", .{insertion.operation_id}));
             return .{ .calls = calls, .covered = covered, .anchor = anchor, .missing = missing, .derive = derive };
+        }
+    }.run);
+}
+
+test "catalog provider lookup is byte exact for live, configured and unknown connections" {
+    try store_testing.forEachEngine(struct {
+        const lookup = @import("../rsql.zig").Read(.{
+            .sql = "SELECT @catalog_provider(@operand(session.provider,?1)) AS catalog_provider FROM store WHERE slot=1",
+            .Args = struct { name: []const u8 },
+            .Row = struct { catalog_provider: ?protocol.Bounded(@import("../../model_catalog.zig").max_provider_bytes) },
+            .cardinality = .one,
+        });
+
+        fn run(case: *store_testing.Case) !void {
+            const policy = @import("configuration.zig").catalogPolicy;
+            const key = "Work.ai/Lab'\"\\";
+            const configured = [_]@import("../../connection.zig").Connections.Entry{
+                .{ .value = policy("openai", null), .document = .empty },
+                .{ .value = policy("offline-1", key), .document = .empty },
+            };
+            var routes = protocol.servedBuiltIns(.endpoint);
+            routes.configured = &configured;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
+            defer storage.close() catch unreachable;
+            const entry = try store_core.enter(storage.testingLane(), .none);
+            defer entry.release();
+            var a: reads_domain.EdgeReadAccess = .open(&entry);
+            defer a.deinit();
+            const names = [_][]const u8{ "offline-1", "codex", "openai", "unknown", "Codex", "códex", "codex ", "codex\x00", "'\"" };
+            var results: [names.len]lookup.Result = undefined;
+            for (names, &results) |name, *result| a.read(lookup, .{ .name = name }, result);
+            try a.run();
+            try std.testing.expectEqualStrings(key, results[0].catalog_provider.?.slice());
+            try std.testing.expectEqualStrings("openai", results[1].catalog_provider.?.slice());
+            for (results[2..]) |row| try std.testing.expect(row.catalog_provider == null);
+        }
+    }.run);
+}
+
+test "mixed admission freezes the selected provider and model limits on first and later turns" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const defaults = @import("../../product_defaults.zig");
+            const policy = @import("configuration.zig").catalogPolicy;
+            const work = policy("work-1", "Work.ai/Lab");
+            const gateway = policy("openai", null);
+            const mapped = policy("codex", "openai");
+            var routes: protocol.Served = .{};
+            try routes.put(protocol.servedEntry(.chatgpt, .endpoint));
+            for ([_]*const @import("../../connection.zig").Connection{ &work, &gateway, &mapped }) |entry| {
+                try routes.put(.{ .name = entry.name, .label = .{}, .route = .endpoint, .codec = .@"openai-responses/3", .web_search = true, .policy = entry });
+            }
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
+            defer storage.close() catch unreachable;
+            try storage.saveModelFacts(&.{
+                .{ .provider = "Work.ai/Lab", .id = "Shared/v1", .context_window = 500000, .output_limit = 5100, .efforts = .initOne(.medium) },
+                .{ .provider = "Work.ai/Lab", .id = "shared/v1", .context_window = 600000, .output_limit = 6200, .efforts = .initOne(.high) },
+                .{ .provider = "openai", .id = "gpt-5.5", .context_window = 1000000, .output_limit = 7500, .efforts = .initOne(.low) },
+                .{ .provider = "openai", .id = "shared/v1", .context_window = 400000, .output_limit = 4300, .efforts = .initOne(.low) },
+                .{ .provider = "work.ai/Lab", .id = "shared/v1", .context_window = 100, .output_limit = 90, .efforts = .{} },
+            }, null, null);
+            const rows = [_]struct { name: []const u8, model: []const u8, effort: protocol.ReasoningEffort, window: u64, output: u32, trigger: ?u64 = null }{
+                .{ .name = "chatgpt", .model = "shared/v1", .effort = .low, .window = 400000, .output = 4300 },
+                .{ .name = "work-1", .model = "Shared/v1", .effort = .medium, .window = 500000, .output = 5100 },
+                .{ .name = "work-1", .model = "shared/v1", .effort = .high, .window = 600000, .output = 6200 },
+                .{ .name = "openai", .model = "shared/v1", .effort = .low, .window = defaults.unlisted_context_window, .output = defaults.unlisted_output_limit },
+                .{ .name = "codex", .model = "gpt-5.5", .effort = .low, .window = 1000000, .output = 7500, .trigger = 900000 },
+                .{ .name = "chatgpt", .model = "gpt-5.5", .effort = .low, .window = 1000000, .output = 7500, .trigger = 244800 },
+            };
+            var sessions: [rows.len]Session = undefined;
+            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &cwd);
+            for (rows, &sessions, 0..) |row, *session, i| {
+                var key: [32]u8 = undefined;
+                var create = try completeConfiguration(try std.fmt.bufPrint(&key, "mixed-config-{d}", .{i}), "", workspace, row.model);
+                try create.configuration.provider.value.set(row.name);
+                create.configuration.compaction_trigger.state = .omitted;
+                create.configuration.reasoning_effort.state = .omitted;
+                session.* = (try storage.configure(&create, .{})).accepted.session;
+                const saved = try storage.inspectSessionForTesting(session.slice());
+                try std.testing.expectEqual(row.effort, saved.reasoning_effort.?);
+                if (row.trigger) |trigger| try std.testing.expectEqual(trigger, saved.compaction_trigger.?);
+            }
+            for (0..2) |pass| {
+                for (sessions, 0..) |session, i| try ModelOracle.submit(&storage, &tmp, session, "mixed-turn", pass * rows.len + i);
+                var admitted: [rows.len]ModelOracle.Admission = undefined;
+                const progress = try ModelOracle.drain(&storage, .message, &admitted, rows.len);
+                if (pass == 1 and !case.rerun) try std.testing.expectEqual(rows.len, progress.first);
+                for (admitted, sessions, rows) |admission, session, row| {
+                    const binding = admission.permit.binding;
+                    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND session_ref=?2 AND context_window=?3 AND output_limit=?4", .{ binding.operation_id, session.slice(), row.window, row.output }));
+                    if (pass == 0) try shared_fixtures.settleMessagesForTesting(&storage, &tmp, binding, 1, false, null);
+                }
+            }
         }
     }.run);
 }

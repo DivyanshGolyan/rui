@@ -3,7 +3,6 @@ const timing = @import("profile.zig");
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const activity_facts = @import("activity_facts.zig");
-const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const host_endpoint = @import("host_endpoint.zig");
 const session_list = @import("session_list.zig");
@@ -745,11 +744,15 @@ fn firstReady(self: *const Self) bool {
     return draft.ready(if (served) |*names| names else null);
 }
 
+fn currentModels(self: *const Self) ModelChoice.Snapshot {
+    return if (self.lender.models) |read_models| read_models(self.lender.context) else .{};
+}
+
 fn footerFacts(self: *const Self) ?@import("session_line.zig").Facts {
     const served = self.servedConnections();
     if (self.prospective) |*draft| {
         const known = self.knownServed();
-        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending()) });
+        return self.line.footer(.{ .home = self.home, .served = &served, .updating = false, .draft = draft.footer(if (known) |*names| names else null, self.firstPending(), self.currentModels().efforts(draft.route.connection, draft.route.model.slice())) });
     }
     return self.line.footer(.{ .home = self.home, .served = &served, .updating = self.panel.currentUnknown() });
 }
@@ -832,8 +835,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             frontend.toPanel(.{ .save = .{ .started = .copy } });
         }
         fn models(raw: *anyopaque) ModelChoice.Snapshot {
-            const frontend = owner(raw);
-            return if (frontend.lender.models) |read_models| read_models(frontend.lender.context) else .{};
+            return owner(raw).currentModels();
         }
         fn askModels(raw: *anyopaque) void {
             const frontend = owner(raw);
@@ -849,7 +851,7 @@ pub fn infoProps(self: *Self, now_ms: u64) ChatInfo.Props {
         .copied = self.notice.showsPanelCopy(now_ms),
         .draft = if (self.prospective) |*creation| draft: {
             const known = self.knownServed();
-            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending());
+            break :draft creation.settings(if (known) |*names| names else null, self.servedConnections(), self.firstPending(), self.currentModels().efforts(creation.route.connection, creation.route.model.slice()));
         } else null,
         .save = self.infoSaveState(),
         .configure_latest = if (self.lender.configure_latest) |latest| latest(self.lender.context) else null,
@@ -3876,13 +3878,16 @@ fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
 }
 
 fn menuSource(self: *Self) slash_menu.Source {
+    const draft = self.input.composition();
+    const model = if (self.line.moment() != null) self.line.route().model else null;
+    const provider = if (self.line.connectionName()) |name| name.* else null;
     const context: slash_commands_shared.Context = .{
-        .model = if (self.line.moment() != null) self.line.route().model else null,
+        .model = model,
         .effort = if (self.line.moment() != null) self.line.route().effort else null,
-        .provider = if (self.line.connectionName()) |name| name.* else null,
+        .provider = provider,
+        .offered_efforts = if (model != null and slash_commands_shared.needsEfforts(draft.bytes)) self.currentModels().efforts(provider, model.?) else null,
         .archive_state = self.commandArchiveState(),
     };
-    const draft = self.input.composition();
     if (draft.bytes.len != 0) return .{ .draft = .{ .bytes = draft.bytes, .caret = draft.cursor, .revision = self.input.revision, .context = context, .skills = &self.skills } };
     if (!self.input.draftEmpty()) return .none;
     const rows = self.requestList() orelse return .none;
@@ -7858,9 +7863,7 @@ test "chat footer background click and the status click share natural panel open
         var result: [10]picker.Entry = undefined;
         for (&result, 0..) |*entry, index| entry.* = .{
             .id = if (index < 2) std.fmt.comptimePrint("luna-{d}", .{index}) else std.fmt.comptimePrint("model-{d}", .{index}),
-            .known = false,
-            .catalogued = false,
-            .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}),
+            .offers = &.{.{ .provider = provider_route.nameOf(.codex) }},
         };
         break :blk result;
     };

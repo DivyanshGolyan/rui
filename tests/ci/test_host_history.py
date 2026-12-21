@@ -84,11 +84,12 @@ class HostHistoryTest(unittest.TestCase):
 
 class HistoryReportTest(unittest.TestCase):
     def test_trials_require_matching_version_order_and_capacity(self):
-        row = dict(mode="early", version=2, descriptor_limit=524288, active_capacity=87288)
+        row = dict(mode="early", version=3, descriptor_limit=524288, active_capacity=87288)
         for change in [
             dict(mode="late"),
             dict(mode="capped"),
             dict(version=1),
+            dict(version=2),
             dict(descriptor_limit=262144),
             dict(active_capacity=11),
         ]:
@@ -97,7 +98,7 @@ class HistoryReportTest(unittest.TestCase):
 
     def test_first_and_repeated_tools_follow_the_selected_order(self):
         row = dict(
-            version=2,
+            version=3,
             descriptor_limit=524288,
             active_capacity=87288,
             cold=6000,
@@ -120,7 +121,7 @@ class HistoryReportTest(unittest.TestCase):
         for mode in ["early", "late", "capped"]:
             with self.subTest(mode=mode):
                 workload, trials = comparable([dict(row, mode=mode)] * 3, mode)
-                self.assertIn("v2 " + mode, workload.label())
+                self.assertIn("v3 " + mode, workload.label())
                 report = trials[0]
                 self.assertEqual(report["First watch_github"], 7700)
                 self.assertEqual(report["Repeat timer"], 8420)
@@ -150,11 +151,13 @@ class HistoryReportTest(unittest.TestCase):
             "drain": 9000,
         }
         rows = [
-            dict(row, version=1, descriptor_limit=524288, active_capacity=11, round2=n) for n in [12100, 12300, 12200]
+            dict(row, version=3, descriptor_limit=524288, active_capacity=11, round2=n) for n in [12100, 12300, 12200]
         ]
+        with self.assertRaises(ValueError):
+            comparable([dict(row, version=1) for row in rows], "baseline")
         trials = comparable(rows, "baseline")
         text = host_memory.summary("test", machine, host_memory.Readings({}, runs, trials), judged)
-        self.assertIn("v1 baseline, RLIMIT_NOFILE 524288, active capacity 11", text)
+        self.assertIn("v3 baseline, RLIMIT_NOFILE 524288, active capacity 11", text)
         self.assertIn("Changed catalog, sampled peak | Private_Dirty | 3 | 19000", text)
         self.assertIn("Reuse growth, first to third batch | Private_Dirty | 3 | 200 | 100-300", text)
         self.assertTrue(text.endswith(judged.line))

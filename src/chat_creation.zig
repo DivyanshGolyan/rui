@@ -83,22 +83,23 @@ pub const FirstCreation = struct {
         return if (self.servedBy(served)) "Choose a model first." else "Choose an available connection.";
     }
 
-    pub fn settings(self: *const FirstCreation, known: ?*const NameSet, served: NameSet, pending: bool) Settings {
-        return .{ .connection = self.route.connection, .model = self.route.model.slice(), .effort = self.shownEffort(known, pending), .served = served };
+    pub fn settings(self: *const FirstCreation, known: ?*const NameSet, served: NameSet, pending: bool, efforts: model_catalog.Efforts) Settings {
+        return .{ .connection = self.route.connection, .model = self.route.model.slice(), .effort = self.shownEffort(known, pending, efforts), .served = served };
     }
 
-    fn shownEffort(self: *const FirstCreation, served: ?*const NameSet, pending: bool) ?session_line.ReasoningEffort {
+    fn shownEffort(self: *const FirstCreation, served: ?*const NameSet, pending: bool, efforts: model_catalog.Efforts) ?session_line.ReasoningEffort {
         if (!pending and !self.ready(served)) return null;
         if (self.route.effort) |explicit| return explicit;
         const saved = self.preferences.reasoning_effort orelse return null;
-        return if (model_effort.offered(self.route.model.slice(), self.route.connection).contains(saved)) saved else null;
+        return if (efforts.contains(saved)) saved else null;
     }
 
-    pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool) session_line.Line.Draft {
+    pub fn footer(self: *const FirstCreation, served: ?*const NameSet, pending: bool, efforts: model_catalog.Efforts) session_line.Line.Draft {
         return .{
             .connection = &self.route.connection,
             .model = self.route.model.slice(),
-            .effort = self.shownEffort(served, pending),
+            .effort = self.shownEffort(served, pending, efforts),
+            .has_efforts = efforts.count() != 0,
             .folder = self.workspacePath(),
             .pending = pending,
             .ready = self.ready(served),
@@ -168,7 +169,7 @@ test "a draft is ready once a model is chosen and its connection is served, and 
         const served: ?*const NameSet = if (names) |*set| set else null;
         try std.testing.expectEqual(case.ready, draft.ready(served));
         try std.testing.expectEqualStrings(case.missing, draft.missing(served));
-        const footer = draft.footer(served, true);
+        const footer = draft.footer(served, true, .empty);
         try std.testing.expectEqual(case.ready, footer.ready);
         try std.testing.expect(footer.pending);
         try std.testing.expectEqualStrings(case.model, footer.model);
@@ -179,7 +180,7 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
     const codex = Connection.parse("codex").?;
     const claude = Connection.parse("claude").?;
     const efforts = "gpt-6.1-sol";
-    try std.testing.expect(!model_catalog.find(model_catalog.shipped, efforts).?.efforts.eql(.{}));
+    try std.testing.expect(!model_catalog.find(model_capability.default_facts, efforts).?.efforts.eql(.{}));
     const Case = struct { model: []const u8, effort: ?session_line.ReasoningEffort, saved: ?session_line.ReasoningEffort, served: Connection, pending: bool, shown: ?session_line.ReasoningEffort };
     const cases = [_]Case{
         .{ .model = "", .effort = .high, .saved = null, .served = codex, .pending = false, .shown = null },
@@ -187,7 +188,7 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
         .{ .model = efforts, .effort = .high, .saved = .low, .served = codex, .pending = false, .shown = .high },
         .{ .model = efforts, .effort = null, .saved = .low, .served = codex, .pending = false, .shown = .low },
         .{ .model = efforts, .effort = null, .saved = null, .served = codex, .pending = false, .shown = null },
-        .{ .model = "@cf/aisingapore/gemma-sea-lion-v4-27b-it", .effort = null, .saved = .low, .served = codex, .pending = false, .shown = null },
+        .{ .model = "gpt-4.1", .effort = null, .saved = .low, .served = codex, .pending = false, .shown = null },
         .{ .model = "gpt-5.5", .effort = null, .saved = .max, .served = codex, .pending = false, .shown = null },
         .{ .model = efforts, .effort = .high, .saved = .low, .served = claude, .pending = false, .shown = null },
     };
@@ -196,9 +197,10 @@ test "a draft's settings and footer show one effort once creation can go ahead" 
         var draft: FirstCreation = .{ .route = .{ .connection = codex, .model = .{}, .effort = case.effort }, .workspace = .{}, .preferences = .{ .reasoning_effort = case.saved } };
         try draft.route.model.set(case.model);
         const served: NameSet = .of(&.{case.served});
-        const settings = draft.settings(&served, served, case.pending);
+        const available = model_effort.offered(model_capability.default_facts, .ofProvider(.codex), case.model);
+        const settings = draft.settings(&served, served, case.pending, available);
         try std.testing.expectEqual(case.shown, settings.effort);
-        try std.testing.expectEqual(settings.effort, draft.footer(&served, case.pending).effort);
+        try std.testing.expectEqual(settings.effort, draft.footer(&served, case.pending, available).effort);
         try std.testing.expectEqualStrings(case.model, settings.model);
         try std.testing.expect(settings.connection.eql(codex) and settings.served.contains(case.served));
     }

@@ -276,9 +276,8 @@ Rui accepts PNG and JPEG images, up to 1,499 images and 384 MB in one message. W
 
 ## Models
 
-To list the model IDs this release knows, run `rui session configure --help`.
-The list is compiled into Rui and needs no Host or credentials.
-It does not mean that your account can use every listed model.
+Run `rui session configure --help` to see the bundled list for Rui’s default connection without a Host or credentials.
+Open the model picker to see what your connection offers. A gateway can use a [different catalog](host.md#choosing-a-model-catalog) even if it speaks the same API.
 
 Pick the default model from **Settings › Model**. An unlisted model uses fallback limits.
 
