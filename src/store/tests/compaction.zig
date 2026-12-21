@@ -253,7 +253,7 @@ test "compaction success retains host inputs and ordered anchor suffix across re
 test "explicit compaction thresholds and frozen retry survive reopen" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const supported_ids = [_][]const u8{ "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5" };
+            const supported_ids = [_][]const u8{ "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5" };
             for (supported_ids ++ [_][]const u8{ "model-a", "gpt-6-luna-alias" }) |model| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -304,7 +304,10 @@ test "explicit compaction thresholds and frozen retry survive reopen" {
                 patch.configuration.output_reservation.state = .explicit_null;
                 const cleared = try storage.configure(&patch, .{});
                 try std.testing.expect(cleared == .accepted);
-                const host_default = @min(expected.?, 244800);
+                const plan_trigger: u64 = for (product_defaults.codex_plan_windows) |entry| {
+                    if (std.mem.eql(u8, model, entry.model)) break 450000;
+                } else 244800;
+                const host_default = @min(expected.?, plan_trigger);
                 const cleared_settings = try storage.inspectSessionForTesting(created_session_0.slice());
                 try std.testing.expectEqual(@as(?u64, host_default), cleared_settings.compaction_trigger);
                 try std.testing.expectEqual(@as(u64, 0), cleared_settings.output_reservation);
