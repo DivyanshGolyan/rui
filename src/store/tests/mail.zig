@@ -23,6 +23,7 @@ const mail_round = @import("../mail_round.zig");
 const store_core = @import("../Store.zig");
 const Key = ready.Key;
 const count = testing.queryU64;
+const engineOf = testing.engineOf;
 const sender: protocol.Birth = .{ .ref = "aaaaaa".*, .id = 41 };
 const vacant: protocol.Birth = .{ .ref = "bbbbbb".*, .id = 42 };
 
@@ -253,11 +254,17 @@ fn faultAt(case: *testing.Case, index: usize, fault: ParkFault) !void {
             try std.testing.expectEqual(index > 0, storage.mailState().pairs.pending().queued);
         },
         .redone => {
-            storage.giveUpForTesting();
+            engineOf(storage.testingLane()).mysql.state.testing_drop = .before_commit;
+            _ = try testing.configureTestSession(&storage, "redo-loss");
+            try std.testing.expectError(error.StoreFenced, storage.closeGroup());
+            try std.testing.expect(storage.redoPending());
+            try std.testing.expect(!storage.isFenced());
             try std.testing.expect(try storage.pollCapturedForTesting(null, .{}));
             try std.testing.expect(storage.mailState().parked == null);
-            try std.testing.expect(storage.redoPending());
-            try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+            try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
+            try std.testing.expectEqual(index > 0, storage.mailState().pairs.pending().queued);
+            try expectPending(&storage);
+            try expectUndelivered(&storage, 1);
             openAll(&stalls);
             try storage.finishRedo();
             try std.testing.expect(!storage.redoPending());
@@ -1614,8 +1621,12 @@ test "Session mail returns its taken keys when a parked proof is lost" {
 }
 
 test "Session mail redelivers after a parked proof is redone, exactly once" {
-    var case: testing.Case = .{ .engine = .sqlite };
-    for (0..parked_stages.len) |index| try faultAt(&case, index, .redone);
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            if (case.engine != .mysql or case.rerun) return;
+            for (0..parked_stages.len) |index| try faultAt(case, index, .redone);
+        }
+    }.run);
 }
 
 test "Session mail poll without an owner returns only after its round is durable" {

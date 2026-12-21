@@ -1065,16 +1065,6 @@ pub const Store = struct {
         return &self.bind().syncer;
     }
 
-    /// Arms the redo that classify sets when a write is given up.
-    pub fn giveUpForTesting(self: *Store) void {
-        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
-        for (self.lanes()) |*lane| {
-            lane.syncer.giveUpAsked();
-            lane.loss.redo_pending = true;
-        }
-        self.loss().redo.store(true, .release);
-    }
-
     fn ticketLane(self: *Store, ticket: Ticket) *Lane {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.lanes[ticket.lane];
