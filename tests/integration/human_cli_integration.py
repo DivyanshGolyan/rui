@@ -2583,32 +2583,56 @@ def main(selected="all"):
         observation_release = threading.Event()
         endpoint.responses.append((fixture.sse_answer("observed-later", "observed-later-reason",
             "observed-later-message", "observed later")[0], observation_release))
-        observation_held, observation_continue = threading.Event(), threading.Event()
+        admitted, observation_held, observation_continue = threading.Event(), threading.Event(), threading.Event()
+        activity = threading.Condition()
+        message_forwarded, unanswered_reads = False, 0
+
+        def forward_message(record):
+            nonlocal message_forwarded
+            with activity:
+                message_forwarded = True
+                assert activity.wait_for(lambda: not unanswered_reads, 15), "earlier activity read unanswered"
+            return True
+
+        def after_admission(response):
+            assert json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]["status"] == "accepted"
+            admitted.set()
+            return response
+
+        def forward_activity(record):
+            nonlocal unanswered_reads
+            with activity:
+                if not message_forwarded:
+                    unanswered_reads += 1
+                    return True
+            observation_held.set()
+            assert observation_continue.wait(15), "accepted observation gate was not released"
+            return False
+
+        def after_activity(response):
+            nonlocal unanswered_reads
+            with activity:
+                unanswered_reads -= 1
+                activity.notify_all()
+            return response
+
         master, slave = open_pty()
         original_terminal = termios.tcgetattr(slave)
-        entered = spawn([str(fixture.RUI), "session", "resume", "--store", str(store),
-            "--", empty_session], env={**os.environ, "HOME": str(home), "HTTPS_PROXY": "https://proxy.invalid"},
-            stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-        proxy = None
+        entered = proxy = None
         try:
+            proxy = canonical_fixture.ReplyProxy(host, "/v1/message", after_admission,
+                before_forward=forward_message, beside={"/v1/activity-page": (forward_activity, after_activity)})
+            entered = spawn([str(fixture.RUI), "session", "resume", "--store", str(store),
+                "--", empty_session], env={**os.environ, "HOME": str(home), "HTTPS_PROXY": "https://proxy.invalid"},
+                stdin=slave, stdout=slave, stderr=subprocess.PIPE)
             read_terminal(master)
             chat_info_frame(master)
             before = set(json.loads(run(home, "request", "list")))
-            def hold_observation(response):
-                observation_held.set()
-                assert observation_continue.wait(15), "accepted observation gate was not released"
-                return b""
-
-            def after_admission(response):
-                assert json.loads(response.split(b"\r\n\r\n", 1)[1])["answer"]["status"] == "accepted"
-                proxy.retarget("/v1/activity-page", hold_observation)
-                return response
-
-            proxy = canonical_fixture.ReplyProxy(host, "/v1/message", after_admission)
             os.write(master, b"observe after Host loss\r")
-            terminal_gate(entered, master, observation_held, "accepted Message before activity loss", timeout=8)
-            optimistic = await_screen(master, "observe after Host loss", composer=True)
-            assert "Sending" not in optimistic, optimistic
+            terminal_gate(entered, master, admitted, "accepted Message before activity loss", timeout=8)
+            terminal_gate(entered, master, observation_held, "held activity read before Host loss", timeout=8)
+            optimistic = keyed_frame(master, b"", lambda frame, x, y: composer_ready(frame, x, y)
+                and "observe after Host loss" in conversation_text(frame) and "Sending" not in frame)
             assert "observe after Host loss" in faded_text(terminal_capture(master)).values(), optimistic
             assert conversation_text(optimistic).count("observe after Host loss") == 1, optimistic
             after = set(json.loads(run(home, "request", "list")))
@@ -2656,7 +2680,7 @@ def main(selected="all"):
             assert record.read_bytes() == original, "activity failure replaced accepted original"
         finally:
             dispose_all(observation_continue.set, observation_release.set,
-                        lambda: stop_process(entered, timeout=5),
+                        lambda: stop_process(entered, timeout=5) if entered is not None else None,
                         lambda: proxy.close() if proxy is not None else None,
                         lambda: close_pty(master), lambda: close_pty(slave))
         for stop_signal in (signal.SIGTERM,):
