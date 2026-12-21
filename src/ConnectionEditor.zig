@@ -327,7 +327,7 @@ fn perform(self: *Self, action: Submission) !void {
     const label = self.labelValue();
     const url = self.url.text();
     const provider = self.catalog_provider.text();
-    if (self.form.screen != .remove and provider.len != 0 and !catalog.validProvider(provider)) {
+    if (self.form.screen != .remove and provider.len != 0 and !catalog.Key.validProvider(provider)) {
         self.panel.select(@backingInt(Field.catalog_provider));
         self.issue = "Enter a models.dev ID in visible ASCII without spaces, or leave it blank.";
         return;

@@ -53,14 +53,14 @@ test "frozen context window and output limit select the whole saved-or-shipped d
                 const create = try completeConfiguration("window-config", "", try canonicalCwd(std.testing.io, &workspace_buffer), model);
                 const session = (try storage.configure(&create, .{})).accepted.session;
                 const expected: u64 = switch (variant) {
-                    .shipped, .unknown, .outside_scope => model_capability.contextWindow(model_capability.default_facts, model),
+                    .shipped, .unknown, .outside_scope => model_capability.limits(model_capability.default_facts, model).context_window,
                     .saved, .only => 321,
                     .missing, .empty, .null_window => product_defaults.unlisted_context_window,
                     .zero => 0,
                     .maximum => std.math.maxInt(u32),
                 };
                 const expected_output: u32 = switch (variant) {
-                    .shipped, .unknown, .outside_scope => model_capability.outputLimit(model_capability.default_facts, model),
+                    .shipped, .unknown, .outside_scope => model_capability.limits(model_capability.default_facts, model).output_limit,
                     .saved, .only => 4321,
                     .missing, .empty, .null_window => product_defaults.unlisted_output_limit,
                     .zero => 0,

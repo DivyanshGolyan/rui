@@ -525,13 +525,16 @@ pub const Requests = struct {
         return parseToolsStatus(gpa, reply);
     }
 
-    pub fn modelList(self: Requests, store_path: []const u8, gpa: std.mem.Allocator, mode: @import("model_list.zig").Read) ![]u8 {
+    pub fn modelList(self: Requests, store_path: []const u8, gpa: std.mem.Allocator, query: ModelQuery) ![]u8 {
         try self.check();
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
-        switch (mode) {
-            .list => try body.appendShape(protocol.model_list_request, .{paths.store_identity.slice()}),
-            .snapshot => try body.appendShape(protocol.model_snapshot_request, .{paths.store_identity.slice()}),
+        switch (query) {
+            .menu => |mode| switch (mode) {
+                .list => try body.appendShape(protocol.model_list_request, .{paths.store_identity.slice()}),
+                .snapshot => try body.appendShape(protocol.model_snapshot_request, .{paths.store_identity.slice()}),
+            },
+            .resolve => |*target| try body.appendShape(protocol.model_resolve_request, .{ paths.store_identity.slice(), target.provider.slice(), target.model.slice() }),
         }
         var read = try openRead(self, &paths, "/v1/model-list", body.slice(), null);
         defer read.close(self.io);
@@ -4101,6 +4104,11 @@ fn readResultResponseSink(
     return .{ .answer = .{ .bytes = head.content_length } };
 }
 
+pub const ModelQuery = union(enum) {
+    menu: @import("model_list.zig").Read,
+    resolve: @import("model_picker.zig").Target,
+};
+
 pub const ModelRefreshTicket = protocol_reply.ModelRefreshTicket;
 pub const ModelRefreshReply = protocol_reply.ModelRefreshReply;
 
@@ -4939,7 +4947,7 @@ test "a model list without a Host to answer it fails before any parse" {
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const store = path[0..try tmp.dir.realPath(std.testing.io, &path)];
     const requests: Requests = .{ .io = std.testing.io };
-    try std.testing.expect(if (requests.modelList(store, std.testing.allocator, .list)) |_| false else |_| true);
+    try std.testing.expect(if (requests.modelList(store, std.testing.allocator, .{ .menu = .list })) |_| false else |_| true);
 }
 
 test "client capture rejects noncanonical Session references before publication" {
@@ -6079,7 +6087,8 @@ test "every request renders its exact worst-case bound from the shape it writes"
         .{ protocol.model_list_request, .{&store}, comptime protocol.shapeBytes(protocol.model_list_request) },
         .{ protocol.model_snapshot_request, .{&store}, comptime protocol.shapeBytes(protocol.model_snapshot_request) },
         .{ protocol.model_refresh_request, .{ &store, &connection_name }, comptime protocol.shapeBytes(protocol.model_refresh_request) },
-        .{ protocol.model_observe_request, .{ &store, &connection_name, instance, id }, protocol.max_model_list_request_bytes },
+        .{ protocol.model_observe_request, .{ &store, &connection_name, instance, id }, comptime protocol.shapeBytes(protocol.model_observe_request) },
+        .{ protocol.model_resolve_request, .{ &store, &connection_name, &@as([protocol.max_model_bytes]u8, @splat(1)) }, protocol.max_model_list_request_bytes },
     };
     var largest: usize = 0;
     inline for (cases, 0..) |case, index| {
