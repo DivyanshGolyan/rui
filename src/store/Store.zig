@@ -2577,11 +2577,16 @@ pub const Store = struct {
         return self.queue().run(bashDemandHeld, self.bind(), .{ capacity, most }) catch @min(most, 1);
     }
 
-    fn bashDemandHeld(lane: *Lane, capacity: action_domain.Capacity, most: usize) error{}!usize {
-        const ready = &lane.ready;
-        if (!lane.current()) return @min(most, 1);
+    fn bashDemandHeld(first: *Lane, capacity: action_domain.Capacity, most: usize) error{}!usize {
         var picks: [transition.cohort_max]ready_set.ActionPick = undefined;
-        return ready.oldestBash(capacity, picks[0..@min(most, picks.len)]).len;
+        var demand: usize = 0;
+        for (first.host.lanes()) |*lane| {
+            if (demand == most) break;
+            const remaining: usize = most - demand;
+            const count: usize = if (!lane.current()) @min(remaining, 1) else lane.ready.oldestBash(capacity, picks[0..@min(remaining, picks.len)]).len;
+            demand += count;
+        }
+        return demand;
     }
 
     pub fn admitBash(self: *Store, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
