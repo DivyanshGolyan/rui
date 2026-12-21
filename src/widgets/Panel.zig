@@ -385,8 +385,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const live = self.props.custom_choice == null and field.selectable;
             const cell_style = if (live) self.look(self.cursor.choice == null and self.cursor.selected == index, .{ .row = row, .width = size.width }) else self.look(null, .{ .row = row, .width = size.width });
             fillRow(surface, row, cell_style);
-            _ = paintTo(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 3, row, if (field.quiet) quietOn(self.props.style.quiet, cell_style) else cell_style, @min(self.props.field_value_column, RowInset.bounds(size.width).end));
-            try self.drawFieldValue(ctx, &surface, index, row, self.props.field_value_column, cell_style, &children, &targets);
+            const label_end = paintTo(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 3, row, if (field.quiet) quietOn(self.props.style.quiet, cell_style) else cell_style, @min(self.props.field_value_column, RowInset.bounds(size.width).end));
+            try self.drawFieldValue(ctx, &surface, index, row, label_end, self.props.field_value_column, cell_style, &children, &targets);
         }
         if (self.cursor.choice) |choice| if (choice.field == index and !self.props.overlay_choices) {
             for (choice.list.labels, 0..) |label, at| {
@@ -509,7 +509,7 @@ fn naturalWidth(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     return widest;
 }
 
-fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, index: usize, row: u16, start: u16, cell_style: vaxis.Style, children: *std.array_list.Managed(vxfw.SubSurface), targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
+fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, index: usize, row: u16, label_end: u16, start: u16, cell_style: vaxis.Style, children: *std.array_list.Managed(vxfw.SubSurface), targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
     const field = self.props.fields[index];
     const value_widget = if (self.props.custom_choice) |choice| if (choice.field == index) choice.value_widget else null else null;
     if (value_widget) |value| {
@@ -526,7 +526,10 @@ fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, in
         const tail = try displayText(ctx.arena, field.tail orelse "", self.props.unicode);
         const limit: u16 = @intCast(valueEnd(surface.size.width) -| ctx.stringWidth(tail));
         const end = paintTo(ctx, surface.*, try displayText(ctx.arena, field.value, self.props.unicode), start, row, cell_style, limit);
-        if (tail.len > 0) _ = paintTo(ctx, surface.*, tail, end, row, quietOn(self.props.style.quiet, cell_style), valueEnd(surface.size.width));
+        if (tail.len > 0) {
+            const right = if (limit < label_end) surface.size.width else valueEnd(surface.size.width);
+            _ = paintTo(ctx, surface.*, tail, @max(label_end, end), row, quietOn(self.props.style.quiet, cell_style), right);
+        }
     }
     if (field.selectable) try targets.append(.{ .row = row, .start = 0, .end = surface.size.width, .index = index });
 }
@@ -582,7 +585,7 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
     } else if (size.height > 1) {
         const cell_style = self.look(if (field.selectable) false else null, .{ .row = 1, .width = size.width });
         fillRow(surface, 1, cell_style);
-        try self.drawFieldValue(ctx, &surface, index, 1, 3, cell_style, &children, &targets);
+        try self.drawFieldValue(ctx, &surface, index, 1, 3, 3, cell_style, &children, &targets);
     }
     try self.bindTargets(ctx.arena, targets.items);
     surface.children = children.items;
@@ -882,6 +885,19 @@ test "Panel reserves failure words beside long ASCII and Unicode field values" {
         try std.testing.expect(std.mem.indexOf(u8, text.written(), "couldn't save") != null);
         try std.testing.expectEqualStrings(value, panel.props.fields[0].value);
     };
+}
+
+test "Panel keeps the field label when a status exceeds the value column" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{.{ .label = "Version", .value = "unreleased", .tail = " · couldn't check for updates" }} } };
+    for ([_]u16{ 24, 40, 46 }) |width| {
+        const drawn = try panel.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{ .width = width }, .max = .{ .width = width, .height = 4 }, .cell_size = .{} });
+        var text: std.Io.Writer.Allocating = .init(arena.allocator());
+        for (0..width) |x| try text.writer.writeAll(drawn.readCell(@intCast(x), 2).char.grapheme);
+        try std.testing.expect(std.mem.startsWith(u8, text.written(), "   Version"));
+        if (width >= 40) try std.testing.expect(std.mem.indexOf(u8, text.written(), "couldn't check for updates") != null);
+    }
 }
 
 test "Panel shared ASCII rendering keeps rules choices tails and canonical values" {
