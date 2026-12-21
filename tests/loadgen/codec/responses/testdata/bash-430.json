@@ -6,7 +6,7 @@
   "arguments": "{\"cmd\":\"sleep 5.0 && printf '%016384d' 0\",\"timeout_ms\":null,\"description\":\"Generate test output\"}",
   "args_index": 111,
   "event_lengths": [
-    100,
+    176,
     146,
     146,
     146,
@@ -116,7 +116,7 @@
     148,
     146,
     652,
-    106,
+    178,
     282,
     979,
     14

@@ -138,7 +138,7 @@ pub const EvidenceJson = struct {
 };
 
 pub const page_head = .{"{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"diagnostics\",\"rows\":["};
-pub const row_shape = .{ "{\"observed_at\":\"", H.decimal, "\"" } ++ protocol.diagnostics_request.key_shape ++ .{ ",\"retry_due_ms\":", H.optional_id, ",\"claimed\":", H.boolean, ",\"settled\":", H.boolean, ",\"evidence\":", H{ .optional_json = EvidenceJson }, "}" };
+pub const row_shape = .{ "{\"observed_at\":\"", H.decimal, "\"" } ++ protocol.diagnostics_request.key_shape ++ .{ ",\"retry_due_ms\":", H.optional_id, ",\"claimed\":", H.boolean, ",\"settled\":", H.boolean, ",\"evidence\":", H{ .optional_json = EvidenceJson }, ",\"decoder_reason\":", H{ .optional_tag = read.DecoderReason }, "}" };
 pub const page_tail = .{ "],\"next\":", H{ .optional_string = address.cursor_bytes }, "}" };
 pub const max_bytes = protocol.shapeBytes(page_head) + protocol.jsonListBytes(read.Page.capacity, protocol.shapeBytes(row_shape)) + protocol.shapeBytes(page_tail);
 
@@ -179,7 +179,7 @@ pub const RowJson = struct {
     pub fn writeJson(self: RowJson, out: *std.Io.Writer) !void {
         const row = self.value;
         const key = Key.of(row.subject);
-        try protocol.writeShape(out, row_shape, .{ row.observed_at, key.owner, key.id, key.occurrence, row.retry_due_ms, row.claimed, row.settled, if (row.evidence) |e| EvidenceJson{ .value = e } else null });
+        try protocol.writeShape(out, row_shape, .{ row.observed_at, key.owner, key.id, key.occurrence, row.retry_due_ms, row.claimed, row.settled, if (row.evidence) |e| EvidenceJson{ .value = e } else null, row.decoder_reason });
     }
 };
 
@@ -192,6 +192,7 @@ pub const WireRow = struct {
     claimed: bool,
     settled: bool,
     evidence: ?EvidenceJson.Wire,
+    decoder_reason: ?field.JsonEnum(read.DecoderReason) = null,
 
     pub fn parse(self: *const WireRow) !read.Row {
         const key: Key = .{ .owner = self.owner.value, .id = try field.decimalId(self.id, false), .occurrence = try field.decimalId(self.occurrence, true) };
@@ -200,7 +201,12 @@ pub const WireRow = struct {
         if (self.claimed and (subject != .model or @import("retry_policy.zig").isFinal(subject.model.attempt))) return error.InvalidResponse;
         if (subject == .action and self.retry_due_ms != null) return error.InvalidResponse;
         if (self.retry_due_ms != null and (!self.settled or subject.model.attempt >= @import("retry_policy.zig").maximum_attempts)) return error.InvalidResponse;
-        return .{ .subject = subject, .observed_at = try timestamp(self.observed_at), .retry_due_ms = if (self.retry_due_ms) |due| try timestamp(due) else null, .claimed = self.claimed, .settled = self.settled, .evidence = if (self.evidence) |*e| try e.parse() else null };
+        var row: read.Row = .{ .subject = subject, .observed_at = try timestamp(self.observed_at), .retry_due_ms = if (self.retry_due_ms) |due| try timestamp(due) else null, .claimed = self.claimed, .settled = self.settled, .evidence = if (self.evidence) |*e| try e.parse() else null };
+        if (self.decoder_reason) |reason| {
+            if (!row.accepts(reason.value)) return error.InvalidResponse;
+            row.decoder_reason = reason.value;
+        }
+        return row;
     }
 };
 
@@ -328,4 +334,38 @@ test "diagnostics page fits a full set of populated evidence rows" {
     try writePage(&out, "store", &page);
     const decoded = try parsePage(out.buffered(), "store", &.{});
     try std.testing.expectEqualDeep(page.rows, decoded.rows);
+}
+
+test "decoder reasons require an answered HTTP 200 on a settled model attempt" {
+    var page: read.Page = .{ .count = read.Page.capacity };
+    for (&page.rows, 1..) |*row, operation| row.* = .{
+        .subject = .{ .model = .{ .operation = operation, .attempt = 1 } },
+        .observed_at = std.math.maxInt(i64),
+        .decoder_reason = .UnsupportedMetadataAuthority,
+        .evidence = .{ .primary = .{ .cause = .{ .provider = .unsupported_output }, .effect = .answered, .status = 200 } },
+    };
+    var bytes: [max_bytes]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try writePage(&out, "store", &page);
+    const parsed = try parsePage(out.buffered(), "store", &.{});
+    try std.testing.expectEqualDeep(page.rows, parsed.rows);
+    page.count = 1;
+    for (0..8) |i| {
+        const row = &page.rows[0];
+        row.* = parsed.rows[0];
+        switch (i) {
+            0 => row.retry_due_ms = 10,
+            1 => row.claimed = true,
+            2 => row.subject = .{ .action = .{ .id = 1, .occurrence = 1, .edge = .attempted } },
+            3 => row.evidence = null,
+            4 => row.evidence.?.primary.status = 503,
+            5 => row.evidence.?.primary.status = null,
+            6 => row.evidence.?.primary.cause = .{ .provider = .malformed_output },
+            7 => row.evidence.?.primary = .{ .cause = .{ .provider = .unsupported_output }, .effect = .possible },
+            else => unreachable,
+        }
+        out.end = 0;
+        try writePage(&out, "store", &page);
+        try std.testing.expectError(error.InvalidResponse, parsePage(out.buffered(), "store", &.{}));
+    }
 }

@@ -52,14 +52,16 @@ func (s Stream) Append(dst []byte, k int) []byte {
 	last := s.length - 1
 	switch {
 	case k == 0:
-		return appendPayload(dst, added{Type: "response.output_item.added", OutputIndex: 0,
-			Item: itemRef{Type: "message", ID: s.msgID}})
+		item := s.msgItem()
+		item.Status = "in_progress"
+		item.Content = []outputText{}
+		return appendPayload(dst, itemEvent{Type: "response.output_item.added", OutputIndex: 0, Item: item})
 	case k <= s.deltas:
 		from := (k - 1) * deltaBytes
 		to := min(from+deltaBytes, len(s.reply.Text))
 		return appendDelta(dst, s.msgID, from, s.reply.Text[from:to])
 	case k == s.deltas+1:
-		return appendPayload(dst, itemDone{Type: "response.output_item.done", OutputIndex: 0, Item: s.msgItem()})
+		return appendPayload(dst, itemEvent{Type: "response.output_item.done", OutputIndex: 0, Item: s.msgItem()})
 	case k == last:
 		return append(dst, "data: [DONE]\n\n"...)
 	case k == last-1:
@@ -67,10 +69,12 @@ func (s Stream) Append(dst []byte, k int) []byte {
 			ID: s.reply.ResponseID, Status: "completed", Model: servedModel, Output: s.output(),
 			Usage: usage{Input: 7, Output: 11, Total: 18}}})
 	case k == s.deltas+2:
-		return appendPayload(dst, added{Type: "response.output_item.added", OutputIndex: 1,
-			Item: itemRef{Type: "function_call", ID: s.callItem().ID}})
+		item := s.callItem()
+		item.Status = "in_progress"
+		item.Arguments = ""
+		return appendPayload(dst, itemEvent{Type: "response.output_item.added", OutputIndex: 1, Item: item})
 	default:
-		return appendPayload(dst, itemDone{Type: "response.output_item.done", OutputIndex: 1, Item: s.callItem()})
+		return appendPayload(dst, itemEvent{Type: "response.output_item.done", OutputIndex: 1, Item: s.callItem()})
 	}
 }
 
@@ -101,18 +105,7 @@ func (s Stream) output() []any {
 
 var noItems = []struct{}{}
 
-type added struct {
-	Type        string  `json:"type"`
-	OutputIndex int     `json:"output_index"`
-	Item        itemRef `json:"item"`
-}
-
-type itemRef struct {
-	Type string `json:"type"`
-	ID   string `json:"id"`
-}
-
-type itemDone struct {
+type itemEvent struct {
 	Type        string `json:"type"`
 	OutputIndex int    `json:"output_index"`
 	Item        any    `json:"item"`

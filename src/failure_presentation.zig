@@ -100,7 +100,7 @@ pub const Explanation = struct {
             try w.print("{s}.", .{self.fallback});
         } else if (fact.cause == .credential and fact.cause.credential == .unknown and self.chatgpt and target == .model) {
             try w.writeAll("Rui couldn't authenticate with ChatGPT. The exact cause wasn't recorded.");
-        } else try writeCause(w, fact.cause);
+        } else try writeCause(w, fact.cause, if (target == .model) self.row.?.decoder_reason else null);
         if (fact.status) |status| try w.print(" HTTP {d}.", .{status});
         if (detail) if (fact.declaration) |index| try w.print(" Declaration index {d}.", .{index});
         try w.writeAll(switch (target) {
@@ -154,7 +154,7 @@ fn nextStep(evidence: diagnostic.Evidence) ?[]const u8 {
     };
 }
 
-fn writeCause(w: *Writer, cause: diagnostic.Cause) Writer.Error!void {
+fn writeCause(w: *Writer, cause: diagnostic.Cause, decoder_reason: ?read.DecoderReason) Writer.Error!void {
     try w.writeAll(switch (cause) {
         .unknown => "The exact cause wasn't recorded.",
         .interrupted => "The work was interrupted.",
@@ -201,8 +201,11 @@ fn writeCause(w: *Writer, cause: diagnostic.Cause) Writer.Error!void {
             .policy => "The provider refused the request under its policy.",
             .plan => "The plan didn't cover this request.",
             .unavailable => "The requested model was unavailable.",
-            .malformed_output => "Rui couldn't read the provider's reply.",
-            .unsupported_output => "Rui doesn't support this reply format.",
+            .malformed_output, .unsupported_output => {
+                try w.writeAll(if (reason == .malformed_output) "Rui couldn't read the provider's reply" else "Rui doesn't support this reply format");
+                if (decoder_reason) |known| try w.print(" ({s})", .{@tagName(known)});
+                return w.writeByte('.');
+            },
         },
     });
 }
@@ -210,7 +213,7 @@ fn writeCause(w: *Writer, cause: diagnostic.Cause) Writer.Error!void {
 fn writeDetails(w: *Writer, evidence: diagnostic.Evidence) Writer.Error!void {
     if (evidence.cleanup) |cause| {
         try w.writeAll(" Cleanup: ");
-        try writeCause(w, cause);
+        try writeCause(w, cause, null);
     }
     if (evidence.dropped != 0) try w.print(" Omitted observations: {d}.", .{evidence.dropped});
     try w.writeAll(switch (evidence.capture) {

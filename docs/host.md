@@ -297,6 +297,10 @@ rui diagnostics show --store "$STORE" --session SESSION_REF --action 9 --occurre
 
 Add `--json` to either command for structured output. If `list` returns a continuation, repeat it with `--cursor TOKEN` on the same Store and Session. An empty page can still have a continuation.
 
+When Rui cannot decode an HTTP 200 reply, the conversation, copied details and diagnostics show the recorded decoder reason, such as `IncompleteProviderOutput`. The JSON field `decoder_reason` is `null` when Rui cannot verify the reason for that attempt. The reason remains available after response capture expires.
+
+Adding `decoder_reason` changes the wire version. Upgrade clients and Hosts together. If the installer does not restart Hosts, run `rui host restart --all`. Rolling back also requires matching clients and Hosts. This field requires no Store migration.
+
 These details exclude response bodies, credential values and tool output. Older failures may have no recorded details. A retry time describes a past decision. Check the current Session before repeating work.
 
 ## Export a failed model response

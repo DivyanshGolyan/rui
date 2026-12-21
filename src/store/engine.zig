@@ -275,6 +275,13 @@ pub const Engine = union(Kind) {
         }
     }
 
+    pub inline fn excusesFailure(e: *const Engine, failure: anyerror) bool {
+        return switch (e.*) {
+            .sqlite => false,
+            .mysql => |*s| s.excusesFailure(failure),
+        };
+    }
+
     pub inline fn stepCommit(e: *Engine) Failure!void {
         return switch (e.*) {
             .sqlite => unreachable,

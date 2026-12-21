@@ -630,11 +630,8 @@ const Waiter = struct {
 };
 
 fn awaitReturn(returned: *const std.atomic.Value(bool)) bool {
-    for (0..200_000) |_| {
-        if (returned.load(.acquire)) return true;
-        std.Thread.yield() catch {};
-    }
-    return returned.load(.acquire);
+    poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), returned, poll.isSet) catch return false;
+    return true;
 }
 
 test "waitState returns durable once the helper thread lands a ticket a thread is waiting on" {

@@ -25,6 +25,10 @@ compare prints it beside its target of 0. on_list_cpu_ms_per_call is the server 
 still cost, and commits_per_call counts COMMITs (passes) per call, which batching must keep low. --mysql-sql names a command that reads SQL
 on stdin and prints tab-separated rows, for example `docker exec -i db mysql -uroot -pPW -N`.
 
+Each MySQL run owns a temporary Host interface under /var/tmp. Its scratch I/O may differ from older runs
+that used /tmp. Compare both binaries with the same harness and filesystem. Teardown removes the interface
+after reaping the Host. A hard kill of the benchmark parent can bypass teardown and leave that directory behind.
+
 Use --mysql-metrics-dir only with a matching instrumented binary and a dedicated MySQL server.
 It enables server-wide Performance Schema stage timers. See docs/verification/gates.md.
 The same counters say how wide a batch of chats at one step could be. Each loop pass samples the chats ready for
@@ -540,6 +544,9 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
         args = [rui, "host", "serve", "--store", store, "--set", "providers={}",
                 "--set", f"providers.codex.endpoint={listening['url']}",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={listening['ca_file']}"]
+        if mysql is not None:
+            runtime = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="rui-loop-if-", dir="/var/tmp"))
+            args.extend(["--set", f"interface.dir={runtime}"])
         if host_cpus is not None:
             os.sched_setaffinity(0, host_cpus)
         try:

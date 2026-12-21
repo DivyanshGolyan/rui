@@ -60,6 +60,9 @@ CHECKS = (
     ("mysql lanes, lost lanes and a new owner", LANES, "Lanes.cfg",
      ("TypeOK", "SavedOnce", "SavedMeansSaved", "OnlyLatestOwnerWrites", "NoIdTwice", "NoGapInSavedWork",
       "RedoOnlyUnsaved"), ()),
+    ("mysql lanes, two losses", LANES, "LanesTwoLosses.cfg",
+     ("TypeOK", "SavedOnce", "SavedMeansSaved", "OnlyLatestOwnerWrites", "NoIdTwice", "NoGapInSavedWork",
+      "RedoOnlyUnsaved"), ()),
 )
 
 MUTATIONS = (

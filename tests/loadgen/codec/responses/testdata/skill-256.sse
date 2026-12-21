@@ -1,4 +1,4 @@
-data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"r9-m"}}
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"r9-m","status":"in_progress","role":"assistant","phase":"commentary","content":[]}}
 
 data: {"type":"response.output_text.delta","sequence_number":0,"output_index":0,"item_id":"r9-m","content_index":0,"delta":"Revi","logprobs":[]}
 
@@ -130,7 +130,7 @@ data: {"type":"response.output_text.delta","sequence_number":252,"output_index":
 
 data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"r9-m","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Reviewed the module and updated the failing case; the assertion now covers the boundary path. Reviewed the module and updated the failing case; the assertion now covers the boundary path. Reviewed the module and updated the failing case; the assertion now ","annotations":[]}]}}
 
-data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"r9-c"}}
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"r9-c","status":"in_progress","name":"skill","call_id":"r9-call","arguments":""}}
 
 data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"r9-c","status":"completed","name":"skill","call_id":"r9-call","arguments":"{\"operation\":\"invoke\",\"name\":\"demo\"}"}}
 

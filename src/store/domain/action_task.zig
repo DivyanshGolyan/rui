@@ -13,6 +13,7 @@ const action_control = @import("action_control.zig");
 const content = @import("content.zig");
 
 pub const max_task_id_bytes = limits.max_task_id_bytes;
+pub const max_server_page = 32;
 
 pub const Handle = struct {
     server: []const u8,
@@ -141,4 +142,22 @@ pub fn readOpen(a: anytype, after: u64, out: []Open) !usize {
     a.readEach(open_tasks, .{ .after = after }, out.len, &page);
     try a.run();
     return page.count;
+}
+
+pub fn keepSmallest(out: []Open, kept: usize, row: Open) usize {
+    std.debug.assert(out.len > 0 and kept <= out.len);
+    var at = kept;
+    if (at == out.len) {
+        if (row.binding.action_id >= out[at - 1].binding.action_id) return kept;
+        at -= 1;
+    }
+    while (at > 0 and out[at - 1].binding.action_id > row.binding.action_id) : (at -= 1) out[at] = out[at - 1];
+    out[at] = row;
+    return @min(kept + 1, out.len);
+}
+
+pub fn throughBound(sorted: []const Open, bound: u64) usize {
+    var count: usize = 0;
+    while (count < sorted.len and sorted[count].binding.action_id <= bound) count += 1;
+    return count;
 }
