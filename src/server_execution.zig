@@ -807,13 +807,14 @@ fn shelfOf(slot: *const ExecutionSlot) Shelf {
     };
 }
 
-fn testExecution(leader: std.process.Child.Id, started: std.Io.Clock.Timestamp, timeout_ms: u64) bash.Execution {
+fn testExecution(leader: std.process.Child.Id, started: std.Io.Clock.Timestamp, timeout_ms: u64, exit_watch: ?std.posix.fd_t) bash.Execution {
     comptime std.debug.assert(@import("builtin").is_test);
     var lifecycle: @import("BashLifecycle.zig") = .start(started, timeout_ms);
     for ([_]@TypeOf(lifecycle).Stream{ .stdout, .stderr }) |stream| _ = lifecycle.apply(.{ .pipe = .{ .stream = stream, .read = .end, .at = started } });
     return .{
         .lifecycle = lifecycle,
         .leader = leader,
+        .exit_watch = exit_watch,
         .pgid = leader,
         .pipes = .initFill(null),
         .stdout_capture = undefined,
@@ -824,17 +825,16 @@ fn testExecution(leader: std.process.Child.Id, started: std.Io.Clock.Timestamp, 
     };
 }
 
-fn markWatched(command: *bash.Execution) void {
-    comptime std.debug.assert(@import("builtin").is_test);
-    command.watched = true;
-}
-
 test "a slot's shelf is its tag, except for a provider call waiting for a sync and a Bash command awaiting events" {
     const ticket: store_module.Ticket = .{ .lane = 0, .serial = undefined };
     const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
-    var busy = testExecution(1, started, 100);
-    var quiet = testExecution(1, started, 100);
-    markWatched(&quiet);
+    const set: bash.ReadySet = try .open();
+    defer set.close();
+    const idle: bash.ReadySet = try .open();
+    defer idle.close();
+    var busy = testExecution(1, started, 100, null);
+    var quiet = testExecution(1, started, 100, idle.handle);
+    watchBash(&quiet, set, 0);
     const cases = [_]struct { slot: ExecutionSlot, shelf: Shelf }{
         .{ .slot = .free, .shelf = .free },
         .{ .slot = .{ .model_preparing = undefined }, .shelf = .model_preparing },
@@ -7838,7 +7838,7 @@ test "closed Bash delivery retains its payload with detached custody" {
     } };
     const binding = try execution_state.custody.attach(token, &permit);
     var slots_entries: [1]SlotTable.Entry = undefined;
-    var command = testExecution(1, .now(std.testing.io, .awake), 100);
+    var command = testExecution(1, .now(std.testing.io, .awake), 100, null);
     run.slots = testSlots(&slots_entries, &.{
         .{ .bash = .{
             .attempt = testAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, binding),
@@ -10009,12 +10009,15 @@ test "a quiet command with no pipe event is stopped once supplied time reaches i
     defer Sleeper.stop(later);
     const sooner = try Sleeper.start();
     defer Sleeper.stop(sooner);
-    var commands = [_]bash.Execution{ testExecution(later, started, 20), testExecution(sooner, started, 10) };
+    var commands = [_]bash.Execution{ testExecution(later, started, 20, (try bash.ReadySet.open()).handle), testExecution(sooner, started, 10, (try bash.ReadySet.open()).handle) };
+    defer for (commands) |command| if (command.exit_watch) |idle| {
+        _ = std.c.close(idle);
+    };
     defer for (0..commands.len) |index| run.slots.set(run.slots.at(index), .free);
     for (&commands, 0..) |*command, index| {
         const slot = run.slots.at(index);
         run.slots.set(slot, .{ .bash = .{ .attempt = .{ .parts = undefined, .token = undefined, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = index } }, .execution = command } });
-        changeBash(run, slot, markWatched, .{});
+        changeBash(run, slot, watchBash, .{ run.bash_ready.?, @as(u32, @intCast(index)) });
     }
     const later_deadline = commands[0].lifecycle.view().deadline.?;
     const sooner_deadline = commands[1].lifecycle.view().deadline.?;
