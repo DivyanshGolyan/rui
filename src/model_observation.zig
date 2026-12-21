@@ -1,13 +1,21 @@
 const std = @import("std");
 const connection = @import("connection.zig");
-const model_list = @import("model_list.zig");
-const protocol = @import("protocol.zig");
+
+pub const Source = enum {
+    catalog,
+    pending,
+    catalog_fallback,
+    live,
+};
+
+pub const Status = enum { accepted, pending, succeeded, unlisted, failed, superseded, unknown, stale_instance };
+pub const Cause = enum { none, no_answer, unauthorized, not_found, refused, unreadable };
 
 pub const Observation = union(enum) {
     pending,
     succeeded,
     unlisted,
-    failed: protocol.ModelRefreshCause,
+    failed: Cause,
     superseded,
     unknown,
 
@@ -18,7 +26,7 @@ pub const Observation = union(enum) {
         };
     }
 
-    pub fn status(self: Observation) protocol.ModelRefreshStatus {
+    pub fn status(self: Observation) Status {
         return switch (self) {
             .pending => .pending,
             .succeeded => .succeeded,
@@ -29,7 +37,7 @@ pub const Observation = union(enum) {
         };
     }
 
-    pub fn cause(self: Observation) protocol.ModelRefreshCause {
+    pub fn cause(self: Observation) Cause {
         return switch (self) {
             .failed => |why| why,
             .pending, .succeeded, .unlisted, .superseded, .unknown => .none,
@@ -39,7 +47,7 @@ pub const Observation = union(enum) {
 
 pub const Availability = struct {
     connection: connection.Name,
-    source: ?model_list.Source,
+    source: ?Source,
     refresh: Observation,
     listed: bool = false,
     refused: bool = false,
@@ -58,7 +66,7 @@ pub const Availability = struct {
 };
 
 test "a refresh observation carries the model list only once the refresh has ended, reports its own status, and names a cause only when it failed" {
-    const Row = struct { observation: Observation, listed: bool, status: protocol.ModelRefreshStatus, cause: protocol.ModelRefreshCause };
+    const Row = struct { observation: Observation, listed: bool, status: Status, cause: Cause };
     for ([_]Row{
         .{ .observation = .pending, .listed = false, .status = .pending, .cause = .none },
         .{ .observation = .succeeded, .listed = true, .status = .succeeded, .cause = .none },

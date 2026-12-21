@@ -239,11 +239,10 @@ def unsupported_model(root):
     processes = []
     try:
         store = state / "store"
-        url = f"http://127.0.0.1:{endpoint.server_port}/responses"
-        processes.append(fixture.start_host(store, url))
+        processes.append(fixture.start_azure_image_host(store, endpoint))
         result = fixture.command("session", "start", "--store", store,
             "--record", state / "message.json", "--key", "message", "--workspace", state,
-            "--connection", "codex", "--model", text_only_model(), "--tools", "none",
+            "--connection", "images", "--model", text_only_model(catalog_provider="azure"), "--tools", "none",
             "--text", "image", "--image", image)
         assert result["answer"]["status"] == "accepted", result
         observed, _ = wait_message(store, "message")

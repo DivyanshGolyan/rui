@@ -190,6 +190,8 @@ const store_columns = blk: {
         .{ .name = "corpus_byte_offset", .type = .int, .nullable = true },
         .{ .name = "corpus_chunk", .type = .int, .nullable = true },
         .{ .name = "corpus_skipping", .type = .flag, .nullable = true },
+        .{ .name = "catalog_scope", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } }, .nullable = true, .after_stamps = true },
+        .{ .name = "catalog_origin", .text_role = .exact, .type = .{ .text = .{ .min = 64, .max = 64 } }, .nullable = true, .after_stamps = true },
     };
 };
 
@@ -396,6 +398,20 @@ const written_tables = blk: {
                 .{ .name = "output_limit", .type = .int, .nullable = true, .range = .{ .min = 0, .max = 4294967295 } },
             },
             .primary_key = &.{"model_id"},
+        },
+        .{
+            .name = "provider_model_fact",
+            .class = .config,
+            .columns = &.{
+                .{ .name = "provider", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
+                .{ .name = "model_id", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = 256 } } },
+                .{ .name = "generation", .type = .int },
+                .{ .name = "context_window", .type = .int, .nullable = true },
+                .{ .name = "output_limit", .type = .int, .nullable = true, .range = .{ .min = 0, .max = 4294967295 } },
+                .{ .name = "efforts", .type = .int, .range = .{ .min = 0, .max = 127 } },
+            },
+            .primary_key = &.{ "provider", "model_id" },
+            .without_rowid = true,
         },
         .{
             .name = "session",

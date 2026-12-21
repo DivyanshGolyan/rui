@@ -2648,7 +2648,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             covered.configuration.tools = try .of(&.{ "ask", "no_such_tool" });
             const before_miss = storage.testing_content_work.rounds;
             try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, (try storage.configure(&covered, .{})).rejected.code);
-            try std.testing.expectEqual(configureWriteRounds(case, 4), storage.testing_content_work.rounds - before_miss);
+            try std.testing.expectEqual(configureWriteRounds(case, 3), storage.testing_content_work.rounds - before_miss);
 
             var writer = std.Io.Writer.fixed(&document);
             try writer.writeByte('[');

@@ -738,6 +738,14 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
             _ = a.queueStatement(S, &args, runInto(S), .{ .into = .{ .row = row, .found = found } });
         }
 
+        pub fn readFits(a: *Self, comptime S: type, args: S.Args) !bool {
+            comptime std.debug.assert(S.kind == .read and !S.uses_now);
+            std.debug.assert(a.queued == 0);
+            a.ensureOpen();
+            if (a.failure) |err| return err;
+            return a.lane.engine.fits(S, &args, 0, false);
+        }
+
         pub fn readEach(a: *Self, comptime S: type, args: S.Args, limit: u64, visitor: anytype) void {
             a.readEachFrom(S, &args, limit, visitor);
         }

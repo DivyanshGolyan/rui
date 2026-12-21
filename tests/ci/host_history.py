@@ -3,7 +3,7 @@ import statistics
 from dataclasses import dataclass
 
 HELD = 7
-VERSIONS = {"baseline": 1, "early": 2, "late": 2, "capped": 2}
+VERSIONS = dict.fromkeys(("baseline", "early", "late", "capped"), 3)
 FAMILIES = ("read_image", "watch_github", "timer")
 
 

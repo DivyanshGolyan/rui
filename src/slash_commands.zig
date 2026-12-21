@@ -49,8 +49,13 @@ pub const Context = struct {
     model: ?[]const u8 = null,
     effort: ?ReasoningEffort = null,
     provider: ?@import("connection.zig").Name = null,
+    offered_efforts: ?model_catalog.Efforts = null,
     archive_state: ?ArchiveState = null,
 };
+
+pub fn needsEfforts(draft: []const u8) bool {
+    return std.mem.startsWith(u8, draft, conversation.spaced.get(.effort));
+}
 
 pub const Copy = enum { answer, code, file };
 
@@ -362,7 +367,7 @@ pub const List = struct {
     fn offerEfforts(self: *List, context: Context) void {
         const model = context.model orelse return;
         const current = model_effort.Selection.of(model, context.effort);
-        const offered = model_effort.offered(model, context.provider);
+        const offered = context.offered_efforts orelse model_effort.offered(model_capability.default_facts, .{}, model);
         var choices = offered.iterator();
         while (choices.next()) |effort| {
             if (current.canChangeTo(.of(model, effort))) self.offer(@tagName(effort), @tagName(effort));
@@ -741,7 +746,7 @@ test "/effort lists only the names of efforts the screen's model offers" {
     const model = "gpt-5.5";
     const list = conversation.suggest("/effort ", .{ .model = model, .effort = .high }).?;
     var expected: usize = 0;
-    for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.admitsReasoningEffort(model_catalog.shipped, null, model, effort)) {
+    for (std.enums.values(ReasoningEffort)) |effort| if (model_capability.admitsReasoningEffort(model_capability.default_facts, null, model, effort)) {
         const entry = list.shown()[expected];
         try std.testing.expectEqualStrings(@tagName(effort), entry.word);
         try std.testing.expectEqualStrings("", entry.description);

@@ -428,7 +428,7 @@ test "MRF-12 a routed refusal requests a refresh even if the connection has chan
         .allocator = std.testing.allocator,
         .lease = undefined,
         .store = undefined,
-        .model_lists = .init(std.testing.io, std.testing.allocator, &served, &.{}),
+        .model_lists = .init(std.testing.io, std.testing.allocator, &served),
     };
     defer host.model_lists.deinit();
     var parts: TestParts = undefined;
@@ -1960,8 +1960,9 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
         break :fields headers.fields();
     } else fields: {
         source = try run.shared.store.readModelCatalogSource();
-        if (source) |*saved| if (saved.etag) |*etag| {
-            fields[0] = http.Field{ .name = "if-none-match", .value = etag.slice() };
+        if (source) |*saved| if (catalogValidator(work.url.?, saved)) |etag| {
+            work.generation = saved.generation;
+            fields[0] = http.Field{ .name = "if-none-match", .value = etag };
             break :fields &fields;
         };
         break :fields &.{};
@@ -2004,15 +2005,33 @@ fn recordUsage(run: *Run, name: @import("connection.zig").Name, epoch: u64, acco
     } });
 }
 
+fn catalogOrigin(url: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(url, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn catalogValidator(url: []const u8, saved: *const store_module.ModelCatalogSource) ?[]const u8 {
+    const origin = if (saved.origin) |*value| value.slice() else return null;
+    if (!std.mem.eql(u8, origin, &catalogOrigin(url))) return null;
+    const etag = if (saved.etag) |*value| value.slice() else return null;
+    return if (etag.len == 0) null else etag;
+}
+
 noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {
-    if (status == 304) return;
+    if (status == 304) {
+        const generation = work.generation orelse return error.UnexpectedNotModified;
+        const saved = try store.readModelCatalogSource() orelse return error.UnexpectedNotModified;
+        if (saved.generation != generation or catalogValidator(work.url.?, &saved) == null) return error.UnexpectedNotModified;
+        return;
+    }
     std.debug.assert(status == 200);
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const entries = try models_dev.parse(arena.allocator(), body);
     pages.unmapZeroed(work.response.?);
     work.response = null;
-    try store.saveModelFacts(entries, if (work.fetch.etag) |*etag| etag.slice() else null);
+    try store.saveModelFacts(entries, if (work.fetch.etag) |*etag| etag.slice() else null, &catalogOrigin(work.url.?));
 }
 
 fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
@@ -2754,7 +2773,6 @@ const ListModels = struct {
             return;
         };
         const query: ModelLists.Query = if (request.model) |id| .{ .model = id } else .{ .connection = request.connection orelse input.calling_connection };
-        const facts = try store.readModelCatalog(arena);
         const lists = run_state.shared.model_lists;
         if (request.refresh) {
             _ = lists.request(switch (query) {
@@ -2765,7 +2783,9 @@ const ListModels = struct {
         }
         var out: std.Io.Writer.Allocating = .init(arena);
         try out.writer.writeAll("{");
-        _ = try lists.write(&out.writer, facts, run_state.shared.usage, .{ .discovery = query });
+        const snapshot = try lists.capture(arena, .{ .discovery = query });
+        const facts = try store.readModelCatalog(arena, try snapshot.selection(arena));
+        _ = try snapshot.write(&out.writer, facts, run_state.shared.usage);
         try out.writer.writeAll(",\"presets\":[");
         for (run_state.settings.presets, 0..) |preset, index| {
             if (index != 0) try out.writer.writeByte(',');
@@ -2883,10 +2903,12 @@ noinline fn runStartAgent(run: *Run, input: *const store_module.CoreActionInput)
         .{ .explicit = name }
     else lookup: {
         const saved = run.shared.store.modelConnectionChoice(input.session.slice(), model) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
-        const facts = run.shared.store.readModelCatalog(arena) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
+        const snapshot = run.shared.model_lists.capture(arena, .{ .discovery = .{ .model = model } }) catch return .retry_later;
+        const need = snapshot.selection(arena) catch return .retry_later;
+        const facts = run.shared.store.readModelCatalog(arena, need) catch |err| return startAgentReadFailure(run.shared.lifecycle, err);
         break :lookup .{ .lookup = .{
             .saved = saved,
-            .candidates = run.shared.model_lists.observeModel(facts, run.shared.usage, model, &buffer),
+            .candidates = snapshot.observeModel(facts, run.shared.usage, &buffer),
         } };
     };
     const transition = child_model_choice.transition(request, model, run.shared.usage);
@@ -2971,9 +2993,12 @@ test "start_agent preserves the first canonical read fault" {
         switch (read) {
             .skills => try testing.failReadsOf(&storage, "conversation_entry"),
             .choice => try testing.failReadsExcept(&storage, "session_model_choice", "model"),
-            .catalog => try testing.failReadsExcept(&storage, "model_fact", "model_id"),
+            .catalog => try testing.failReadsExcept(&storage, "provider_model_fact", "model_id"),
         }
-        var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+        var served: providers.Providers = .{};
+        try served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "https://example.test/v1/responses", .credential = .none });
+        var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage, .model_lists = .init(io, std.testing.allocator, &served) };
+        defer host.model_lists.deinit();
         var parts: TestParts = undefined;
         parts.attach(&host, undefined);
         var writer = try HostDiagnostics.open(io, tmp.dir, HostDiagnostics.default_cap_bytes);
@@ -5317,7 +5342,7 @@ test "definite signed-out listing and usage authentication drops only that conne
             .lease = undefined,
             .store = undefined,
             .providers = &served,
-            .model_lists = .init(io, std.testing.allocator, &served, &.{}),
+            .model_lists = .init(io, std.testing.allocator, &served),
         };
         defer host.model_lists.deinit();
         var parts: TestParts = undefined;
@@ -5544,7 +5569,7 @@ test "a leased model list waits behind every model slot, and its lease always go
         .lease = undefined,
         .store = undefined,
         .providers = &served,
-        .model_lists = .init(io, std.testing.allocator, &served, &.{}),
+        .model_lists = .init(io, std.testing.allocator, &served),
     };
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
@@ -8876,20 +8901,26 @@ test "catalog answer slims saves and a 304 keeps its generation and facts" {
     try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     const fixture = "{\"openai\":{\"models\":{\"catalog-test\":{\"limit\":{\"context\":123}}}}}";
-    var work: ListingWork = .{ .fetch = .{ .stream = .idle, .finished = true }, .credential = null, .response = try mappedResponse(fixture) };
+    var work: ListingWork = .{ .url = "https://catalog.example/first", .fetch = .{ .stream = .idle, .finished = true }, .credential = null, .response = try mappedResponse(fixture) };
     defer if (work.response) |bytes| pages.unmapZeroed(bytes);
     work.fetch.etag = .{};
     try work.fetch.etag.?.set("\"saved\"");
     try saveCatalogAnswer(&storage, &work, 200, work.response.?);
     try std.testing.expect(work.response == null);
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact("catalog-test")).?.context_window);
+    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(.{ .provider = "openai", .id = "catalog-test" })).?.context_window);
     const first = (try storage.readModelCatalogSource()).?;
+    try std.testing.expectEqualStrings("\"saved\"", catalogValidator(work.url.?, &first).?);
+    try std.testing.expect(catalogValidator("https://catalog.example/another", &first) == null);
+    try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
+    work.generation = first.generation + 1;
+    try std.testing.expectError(error.UnexpectedNotModified, saveCatalogAnswer(&storage, &work, 304, ""));
+    work.generation = first.generation;
     try saveCatalogAnswer(&storage, &work, 304, "not JSON, deliberately unread");
     const unchanged = (try storage.readModelCatalogSource()).?;
     try std.testing.expectEqual(first.generation, unchanged.generation);
     try std.testing.expectEqual(first.fetched_at, unchanged.fetched_at);
     try std.testing.expectEqualStrings("\"saved\"", unchanged.etag.?.slice());
-    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact("catalog-test")).?.context_window);
+    try std.testing.expectEqual(@as(?u32, 123), (try storage.modelFact(.{ .provider = "openai", .id = "catalog-test" })).?.context_window);
     work.response = try mappedResponse("not JSON");
     try std.testing.expectError(error.InvalidCatalog, saveCatalogAnswer(&storage, &work, 200, work.response.?));
     try std.testing.expectEqual(first.generation, (try storage.readModelCatalogSource()).?.generation);

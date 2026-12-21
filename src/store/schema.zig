@@ -2658,7 +2658,7 @@ pub const unfold_model_call_for_testing: []const u8 =
     "ALTER TABLE conversation_entry ADD COLUMN source_catalog_position INTEGER;" ++
     "UPDATE conversation_entry SET source_catalog_position=session_position WHERE catalog_content_id IS NOT NULL;";
 
-const drop_later_tables_for_testing = "DROP TABLE pending_child_result;DROP TABLE session_publication;DROP TABLE birth_reservation;DROP TABLE session_mail;DROP TABLE session_received;DROP TABLE session_child;" ++
+const drop_later_tables_for_testing = "DROP TABLE provider_model_fact;DROP TABLE pending_child_result;DROP TABLE session_publication;DROP TABLE birth_reservation;DROP TABLE session_mail;DROP TABLE session_received;DROP TABLE session_child;" ++
     "DROP TABLE failure_fact;DROP TABLE session_metadata;DROP TABLE identity_mark;";
 
 test "schema 107 migration preserves the SQLite Store's CHECK form" {

@@ -6271,7 +6271,7 @@
         {"keys": ["Up", "Enter"]},
         {"wait": "Add custom endpoint"}
       ],
-      "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Save connection", "Test connection"],
+      "expect": ["Name", "Base URL", "No credentials", "Request format", "Open Responses", "Model catalog", "Save connection", "Test connection"],
       "absent": ["Search connections", "Route ID"],
       "absent_sidebar_regex": ["^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
@@ -6335,7 +6335,10 @@
         {"text": "PTY Gateway"},
         {"keys": ["Tab"]},
         {"text": "http://localhost:8800/v1"},
-        {"keys": ["Tab", "Tab", "Tab", "Enter"]},
+        {"keys": ["Tab", "Tab", "Tab"]},
+        {"wait": "Optional models.dev provider ID"},
+        {"text": "azure"},
+        {"keys": ["Tab", "Enter"]},
         {"wait": "Saved, not active"},
         {"wait": "Connection saved."}
       ],
@@ -6359,7 +6362,7 @@
         {"keys": ["Enter"]},
         {"wait": "Edit connection"}
       ],
-      "expect": ["Edit connection", "PTY Gateway", "Keep current source", "Request format", "Save changes"],
+      "expect": ["Edit connection", "PTY Gateway", "Keep current source", "Request format", "Model catalog", "azure", "Save changes"],
       "absent_sidebar_regex": ["^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"]
     },
     {
@@ -6379,7 +6382,7 @@
         {"keys": ["Enter"]},
         {"wait": "Edit connection"},
         {"text": " Revised"},
-        {"keys": ["Tab", "Tab", "Tab", "Tab", "Enter"]},
+        {"keys": ["Tab", "Tab", "Tab", "Tab", "Tab", "Enter"]},
         {"wait": "Changes saved."},
         {"keys": ["Enter"]},
         {"wait": "Edit connection"},

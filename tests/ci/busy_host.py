@@ -275,8 +275,20 @@ def exercise(binary, root, host_env, mode):
             generation=ticket["generation"],
         )
         assert result["status"] == "unlisted"
-        models = [{"id": name, "known": True, "refused": []} for name in sorted(map(model_id, range(41)))]
-        assert result["connections"] == [{"connection": "codex", "source": "catalog", "models": models}]
+        generation = int(endpoint.catalog_etag == '"version-2"')
+        models = [
+            {
+                "id": model_id(i),
+                "known": True,
+                "refused": [],
+                "context_window": 1000000 + (generation if i % 25 == 1 else 0),
+                "efforts": [],
+            }
+            for i in sorted(range(41), key=model_id)
+        ]
+        assert result["connections"] == [
+            {"connection": "codex", "source": "catalog", "catalog_provider": "openai", "models": models}
+        ]
 
     def read(i):
         session = sessions[HELD + i % WORKERS]
@@ -387,8 +399,17 @@ def exercise(binary, root, host_env, mode):
         raise ValueError("memory pressure or system paging during trial")
     with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
         assert db.execute(
-            "select count(*),sum(openai_listed),sum(context_window=1000001) from model_fact"
+            "select count(*),sum(provider='openai'),sum(context_window=1000001) from provider_model_fact "
+            "where generation=(select catalog_generation from store where slot=1)"
         ).fetchone() == (4339, 41, 174)
+        expected = {
+            ("openai" if i < 41 else "synthetic", model_id(i), 1000000 + (i % 25 == 1), 32768)
+            for i in range(4339)
+        }
+        assert set(db.execute(
+            "select provider,model_id,context_window,output_limit from provider_model_fact "
+            "where generation=(select catalog_generation from store where slot=1)"
+        )) == expected
     return rows
 
 

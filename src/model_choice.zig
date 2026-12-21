@@ -21,12 +21,7 @@ const lit = @import("widgets/lit.zig");
 const Self = @This();
 const RowInset = @import("widgets/RowInset.zig");
 
-pub const Snapshot = struct {
-    menu: ?*const picker.Menu = null,
-    revision: u64 = 0,
-    ready: bool = true,
-    limited: connection_names.NameSet = .{},
-};
+pub const Snapshot = picker.Snapshot;
 pub const Source = struct {
     context: *anyopaque,
     read: *const fn (*anyopaque) Snapshot,
@@ -43,19 +38,11 @@ pub const Props = struct {
     quiet: vaxis.Style = .{ .dim = true },
 };
 
-const fallback_entries = blk: {
-    @setEvalBranchQuota(20000);
-    var entries: [catalog.openai_ids.len]picker.Entry = undefined;
-    for (catalog.openai_ids, 0..) |id, at| entries[at] = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
-    break :blk entries;
-};
-const fallback: picker.Menu = .{ .entries = &fallback_entries };
-
 props: Props = .{},
 state: step.State = .{},
 source: ?Source = null,
 revision: u64 = 0,
-menu: *const picker.Menu = &fallback,
+menu: *const picker.Menu = &picker.fallback,
 filter_drawn: bool = false,
 scroll: usize = 0,
 query_bytes: [catalog.max_model_bytes]u8 = undefined,
@@ -106,7 +93,7 @@ fn held(self: *const Self) step.Held {
     return .{
         .menu = self.menu,
         .revision = self.revision,
-        .fallback = self.menu == &fallback,
+        .fallback = self.menu == &picker.fallback,
         .focused = self.state.focus.selected() != null,
         .kept = self.kept_bytes[0..self.kept_len],
     };
@@ -119,7 +106,7 @@ pub fn open(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, c
 fn openWith(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, current: []const u8, accept_typed: bool) void {
     self.retireFrame();
     self.source = null;
-    self.menu = menu orelse &fallback;
+    self.menu = menu orelse &picker.fallback;
     self.editor = .initLocked(&self.query_bytes, .line_refusals_release);
     self.pasting = false;
     self.scroll = 0;
@@ -146,7 +133,7 @@ pub fn validate(self: *Self) bool {
     if (!self.state.active) return false;
     if (self.source) |source| {
         const snapshot = source.read(source.context);
-        const menu = snapshot.menu orelse &fallback;
+        const menu = snapshot.menu orelse &picker.fallback;
         const read: step.Read = .{ .menu = menu, .released = snapshot.menu == null, .revision = snapshot.revision };
         switch (step.settle(self.held(), read, self.context())) {
             .keep => {},
@@ -345,7 +332,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const targets = try ctx.arena.alloc(Hover.Rect, shown.len);
     for (targets, 0..) |*target, y| target.* = .{ .row = @intCast(y), .width = size.width };
     self.hover.targets = targets;
-    const limited = if (self.menu == &fallback) connection_names.NameSet{} else if (self.source) |source| source.read(source.context).limited else connection_names.NameSet{};
+    const limited = if (self.menu == &picker.fallback) connection_names.NameSet{} else if (self.source) |source| source.read(source.context).limited else connection_names.NameSet{};
     for (shown, 0..) |at, y| {
         const entry = self.menu.entries[at];
         const picked = self.row(entry).?;
@@ -366,13 +353,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const mark_col: u16 = @min(3, inset.end);
         const text_col: u16 = mark_col + 2;
         const note_bytes = try ctx.arena.alloc(u8, picker.max_limit_note);
-        const note = picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.state.provider, limited, self.props.unicode) orelse picker.refusedNote(entry.refused, self.state.provider);
+        const limit_note = picker.limitNote(note_bytes[0..picker.max_limit_note], entry.offers, picked.offer.provider, limited, self.props.unicode);
+        const refusal = limit_note == null and picked.offer.refused;
+        const note: ?[]const u8 = if (refusal) picker.refused_note else limit_note;
         const gap = 2;
         const room = inset.end -| text_col;
         const short = "refused";
-        const refusal = std.mem.eql(u8, note orelse "", picker.refused_note);
         const reserve: usize = if (refusal and room >= ctx.stringWidth(entry.id) + gap + short.len) gap + short.len else 0;
-        const line = try picker_view.modelLine(ctx.arena, entry, widest, room - reserve, self.props.unicode);
+        const line = try picker_view.modelLine(ctx.arena, entry.id, picked.offer.context_window, widest, room - reserve, self.props.unicode);
         _ = cell_line.paint(ctx, surface, lit.mark(facts, self.props.unicode), mark_col, @intCast(y), Panel.quietOn(self.props.quiet, style), inset.end);
         _ = cell_line.paint(ctx, surface, line.text, text_col, @intCast(y), style, inset.end);
         var marked = style;
@@ -400,6 +388,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     return surface;
 }
+
+const test_offers = [_]picker.Offer{
+    .{ .provider = provider_route.nameOf(.codex) },
+    .{ .provider = provider_route.nameOf(.chatgpt) },
+    .{ .provider = provider_route.nameOf(.openai) },
+};
 
 const Fixture = struct {
     picked: ?[]const u8 = null,
@@ -445,7 +439,7 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
         }
     };
     const provider = connection.Name.parse("loopback").?;
-    const listed = [_]picker.Entry{.{ .id = "model-listed", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider}) }};
+    const listed = [_]picker.Entry{.{ .id = "model-listed", .offers = &.{.{ .provider = provider }} }};
     const cases = [_]struct { entries: []const picker.Entry, text: []const u8, row: bool, expected: []const u8 }{
         .{ .entries = &.{}, .text = "model", .row = false, .expected = "model" },
         .{ .entries = &.{}, .text = "two words", .row = false, .expected = "" },
@@ -488,7 +482,7 @@ test "startup model entry commits an exact typed ID or an explicitly selected ro
 test "SUI-185 a model choice uses the inputs it was last given, all of them at once" {
     const ids = [_][]const u8{ "gpt-5.1", "gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-5.5" };
     var entries: [ids.len]picker.Entry = undefined;
-    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .offers = &test_offers };
     const menu: picker.Menu = .{ .entries = &entries };
     var first: Fixture = .{};
     var second: Second = .{};
@@ -535,7 +529,7 @@ test "SUI-185 a model choice uses the inputs it was last given, all of them at o
 test "Model choice marks the current value in quiet ink on its row's own background, never the row's tint" {
     const ids = [_][]const u8{ "gpt-5.1", "gpt-5.2", "gpt-5.3" };
     var entries: [ids.len]picker.Entry = undefined;
-    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .offers = &test_offers };
     const menu: picker.Menu = .{ .entries = &entries };
     var fixture: Fixture = .{};
     var choice: Self = .{};
@@ -574,7 +568,7 @@ test "Model choice marks the current value in quiet ink on its row's own backgro
 test "Model choice bolds the letters of each row's ID that the typed words matched, and nothing else" {
     const ids = [_][]const u8{ "gpt-6.1-terra", "gpt-6.2-sol" };
     var entries: [ids.len]picker.Entry = undefined;
-    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .offers = &test_offers };
     const menu: picker.Menu = .{ .entries = &entries };
     var fixture: Fixture = .{};
     var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = Fixture.pickModel } };
@@ -603,7 +597,7 @@ test "Model choice bolds the letters of each row's ID that the typed words match
 test "SUI-246 Model choice lights the row Enter picks from the moment it opens, while typing filters, and after moving" {
     const ids = [_][]const u8{ "gpt-5.1", "gpt-5.2", "gpt-5.3" };
     var entries: [ids.len]picker.Entry = undefined;
-    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .offers = &test_offers };
     const menu: picker.Menu = .{ .entries = &entries };
     var fixture: Fixture = .{};
     var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = Fixture.pickModel } };
@@ -632,11 +626,55 @@ test "SUI-246 Model choice lights the row Enter picks from the moment it opens, 
     }
 }
 
+test "Model choice orders and draws shared IDs using the active connection's facts" {
+    var menu = try picker.read(std.testing.allocator,
+        \\[{"connection":"codex","source":"live","catalog_provider":"one","models":[
+        \\{"id":"alpha","known":true,"refused":[],"context_window":32000,"efforts":["low"]},
+        \\{"id":"beta","known":false,"refused":[],"context_window":null,"efforts":[]}]},
+        \\{"connection":"work","source":"catalog_fallback","catalog_provider":"two","models":[
+        \\{"id":"alpha","known":false,"refused":[],"context_window":null,"efforts":[]},
+        \\{"id":"beta","known":true,"refused":[],"context_window":64000,"efforts":["high"]}]}]
+    );
+    defer menu.deinit(std.testing.allocator);
+    const device = provider_route.nameOf(.codex);
+    const work = connection.Name.parse("work").?;
+    const snapshot: Snapshot = .{ .menu = &menu };
+    try std.testing.expect(snapshot.offer(work, "beta").?.efforts.contains(.high));
+    try std.testing.expect(!snapshot.efforts(device, "beta").contains(.high));
+    try std.testing.expect(snapshot.efforts(work, "beta").contains(.high));
+    try std.testing.expect(!snapshot.efforts(work, "gpt-6.3-astra").contains(.persistent));
+    try std.testing.expect(snapshot.offer(device, "gpt-6.1-sol") == null);
+    const offline: Snapshot = .{};
+    try std.testing.expect(offline.offer(device, "gpt-6.1-sol").?.efforts.contains(.high));
+    try std.testing.expect(offline.offer(work, "gpt-6.1-sol") == null);
+    for ([_]struct { provider: connection.Name, first: []const u8, shown: []const u8, absent: []const u8, filter: []const u8 }{
+        .{ .provider = device, .first = "alpha", .shown = "32K", .absent = "64K", .filter = "low" },
+        .{ .provider = work, .first = "beta", .shown = "64K", .absent = "32K", .filter = "high" },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var choice: Self = .{};
+        choice.open(&menu, case.provider, "");
+        const drawn = try choice.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 4 }, .cell_size = .{} });
+        try std.testing.expectEqual(@as(usize, 2), choice.hits.len);
+        try std.testing.expectEqualStrings(case.first, menu.entries[choice.hits[0]].id);
+        try std.testing.expectEqual(choice.hits[0], choice.state.focus.selected().?);
+        var text: std.Io.Writer.Allocating = .init(arena.allocator());
+        for (drawn.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), case.shown) != null);
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), case.absent) == null);
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = case.filter[0], .text = case.filter } });
+        try std.testing.expect(!choice.state.no_match);
+        try std.testing.expectEqualStrings(case.first, menu.entries[choice.state.focus.selected().?].id);
+    }
+}
+
 test "Model choice shares picker rows filters never empty and picks only its provider" {
     const entries = [_]picker.Entry{
-        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
-        .{ .id = "api-only", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.openai)}) },
+        .{ .id = "gpt-6.1-sol", .offers = &.{.{ .provider = provider_route.nameOf(.codex), .known = true, .context_window = 1_050_000 }} },
+        .{ .id = "gpt-5.5", .offers = &test_offers },
+        .{ .id = "api-only", .offers = &.{.{ .provider = provider_route.nameOf(.openai) }} },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     var fixture: Fixture = .{};
@@ -680,10 +718,10 @@ test "Model choice shares picker rows filters never empty and picks only its pro
 
 test "Model choice keeps a chat on its own way into ChatGPT, and either ChatGPT word finds it" {
     const entries = [_]picker.Entry{
-        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
-        .{ .id = "browser-only", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.chatgpt)}) },
-        .{ .id = "device-only", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-        .{ .id = "key-only", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.openai)}) },
+        .{ .id = "gpt-6.1-sol", .offers = &test_offers },
+        .{ .id = "browser-only", .offers = &.{.{ .provider = provider_route.nameOf(.chatgpt) }} },
+        .{ .id = "device-only", .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} },
+        .{ .id = "key-only", .offers = &.{.{ .provider = provider_route.nameOf(.openai) }} },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     const Case = struct { provider: connection.Name, own: []const u8, found: [3]bool };
@@ -738,7 +776,7 @@ test "Model choice bounds scrolling and mouse picking use the visible list" {
 test "Model choice opened over a held menu while its list reads stays open on that menu, then rebinds when the read lands" {
     const entry = struct {
         fn of(id: []const u8) picker.Entry {
-            return .{ .id = id, .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+            return .{ .id = id, .offers = &test_offers };
         }
     };
     const held_entries = [_]picker.Entry{ entry.of("held-a"), entry.of("held-b") };
@@ -768,12 +806,11 @@ test "Model choice opened over a held menu while its list reads stays open on th
     try std.testing.expectEqualStrings("held-b", fixture.picked.?);
 }
 
-const swap_providers = connection_names.NameSet.of(&provider_route.built_in_names);
 const swap_old = [_]picker.Entry{
-    .{ .id = "old-a", .known = false, .catalogued = false, .providers = swap_providers },
-    .{ .id = "old-b", .known = false, .catalogued = false, .providers = swap_providers },
+    .{ .id = "old-a", .offers = &test_offers },
+    .{ .id = "old-b", .offers = &test_offers },
 };
-const swap_new_a: picker.Entry = .{ .id = "new-a", .known = false, .catalogued = false, .providers = swap_providers };
+const swap_new_a: picker.Entry = .{ .id = "new-a", .offers = &test_offers };
 const swap_retained = [_][]const picker.Entry{
     &.{ swap_new_a, swap_old[1] },
     &.{ swap_old[1], swap_old[0] },
@@ -914,8 +951,8 @@ test "Model choice cancels when a replacement drops its focused entry, by keyboa
 test "Model choice cancels a released source before keys mouse or drawing" {
     const Live = struct {
         const old = [_]picker.Entry{
-            .{ .id = "old-a", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
-            .{ .id = "old-b", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
+            .{ .id = "old-a", .offers = &test_offers },
+            .{ .id = "old-b", .offers = &test_offers },
         };
         menu: picker.Menu = .{ .entries = &old },
         revision: u64 = 0,
@@ -952,8 +989,8 @@ const RejectedInput = enum { typed_overflow, invalid_utf8, invalid_scalar, paste
 
 fn expectFilterRecovery(failure: RejectedInput) !void {
     const entries = [_]picker.Entry{
-        .{ .id = "alpha-one", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-        .{ .id = "alpha-two", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
+        .{ .id = "alpha-one", .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} },
+        .{ .id = "alpha-two", .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     var fixture: Fixture = .{};
@@ -1023,7 +1060,7 @@ test "Model choice preserves paste overflow rollback before editing and picking"
 test "Model choice Panel field keeps its input visible and compacts indented matches with quiet overflow" {
     const entries = blk: {
         var all: [10]picker.Entry = undefined;
-        inline for (0..10) |i| all[i] = .{ .id = std.fmt.comptimePrint("model-{d}", .{i}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
+        inline for (0..10) |i| all[i] = .{ .id = std.fmt.comptimePrint("model-{d}", .{i}), .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} };
         break :blk all;
     };
     const widths = [_]u16{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 46, 99 };
@@ -1125,11 +1162,11 @@ test "Model choice input scrolls by grapheme and reserves refusal without a labe
 
 test "Model choice size column follows only the longest shown name across widths and filters" {
     const entries = [_]picker.Entry{
-        .{ .id = "a-very-long-hidden-chat-model-before", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-        .{ .id = "gpt-6.1-terra", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-        .{ .id = "gpt-6-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-        .{ .id = "another-even-longer-hidden-chat-model-after", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
+        .{ .id = "a-very-long-hidden-chat-model-before", .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} },
+        .{ .id = "gpt-6.1-sol", .offers = &.{.{ .provider = provider_route.nameOf(.codex), .known = true, .context_window = 1_050_000 }} },
+        .{ .id = "gpt-6.1-terra", .offers = &.{.{ .provider = provider_route.nameOf(.codex), .known = true, .context_window = 1_050_000 }} },
+        .{ .id = "gpt-6-sol", .offers = &.{.{ .provider = provider_route.nameOf(.codex), .known = true, .context_window = 1_050_000 }} },
+        .{ .id = "another-even-longer-hidden-chat-model-after", .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     for (30..141) |width| for ([_]u16{ 1, 2, 3 }) |height| for ([_]bool{ false, true }) |filtered| {
@@ -1144,7 +1181,7 @@ test "Model choice size column follows only the longest shown name across widths
         const column: u16 = if (filtered) 18 else 20;
         try std.testing.expectEqual(@as(usize, if (height == 1 or (!filtered and height == 2)) 1 else 2), choice.hits.len);
         for (choice.hits, 0..) |index, y| {
-            try std.testing.expect(entries[index].known);
+            try std.testing.expect(entries[index].offers[0].known);
             for (5 + entries[index].id.len..column) |x| try std.testing.expectEqualStrings(" ", drawn.readCell(@intCast(x), @intCast(y)).char.grapheme);
             try std.testing.expectEqualStrings("1", drawn.readCell(column, @intCast(y)).char.grapheme);
             try std.testing.expectEqualStrings("M", drawn.readCell(column + 1, @intCast(y)).char.grapheme);
@@ -1153,7 +1190,7 @@ test "Model choice size column follows only the longest shown name across widths
 }
 
 test "Model choice shared ASCII inline input and compact matches preserve PR4 geometry" {
-    const entries = [_]picker.Entry{.{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) }};
+    const entries = [_]picker.Entry{.{ .id = "gpt-6.1-sol", .offers = &.{.{ .provider = provider_route.nameOf(.codex), .known = true, .context_window = 1_050_000 }} }};
     const menu: picker.Menu = .{ .entries = &entries };
     var choice: Self = .{ .props = .{ .unicode = false } };
     choice.open(&menu, provider_route.nameOf(.codex), entries[0].id);
@@ -1231,7 +1268,7 @@ test "Model choice ASCII cursor projection stays bounded across Unicode prefixes
 test "Model choice hover and click follow full-width Panel matches without selecting overflow" {
     const entries = blk: {
         var all: [10]picker.Entry = undefined;
-        inline for (0..10) |i| all[i] = .{ .id = std.fmt.comptimePrint("model-{d}", .{i}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
+        inline for (0..10) |i| all[i] = .{ .id = std.fmt.comptimePrint("model-{d}", .{i}), .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} };
         break :blk all;
     };
     const menu: picker.Menu = .{ .entries = &entries };
@@ -1288,9 +1325,9 @@ test "Model choice hover and click follow full-width Panel matches without selec
 
 test "Model choice standalone rows use all bounded space without viewport hints" {
     const entries = [_]picker.Entry{
-        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
-        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
-        .{ .id = "gpt-5.4", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
+        .{ .id = "gpt-6.1-sol", .offers = &test_offers },
+        .{ .id = "gpt-5.5", .offers = &test_offers },
+        .{ .id = "gpt-5.4", .offers = &test_offers },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     var choice: Self = .{};
@@ -1322,8 +1359,8 @@ test "Model choice standalone rows use all bounded space without viewport hints"
 
 test "Model Tab includes its drawn filter and excludes clipped results" {
     const entries = [_]picker.Entry{
-        .{ .id = "one", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
-        .{ .id = "two", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) },
+        .{ .id = "one", .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} },
+        .{ .id = "two", .offers = &.{.{ .provider = provider_route.nameOf(.codex) }} },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     var choice: Self = .{};
@@ -1362,8 +1399,8 @@ test "SUI-186 a model on a limited connection says so and names another connecti
     const work = connection.Name.parse("work").?;
     const home = connection.Name.parse("home").?;
     const entries = [_]picker.Entry{
-        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ work, home }) },
-        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
+        .{ .id = "gpt-6.1-sol", .offers = &.{ .{ .provider = work }, .{ .provider = home } } },
+        .{ .id = "gpt-5.5", .offers = &.{.{ .provider = work }} },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1384,7 +1421,7 @@ test "SUI-186 a model on a limited connection says so and names another connecti
         try std.testing.expectEqual(is_limited, std.mem.indexOf(u8, rows[1], "limit reached on work") != null);
         try std.testing.expect(std.mem.indexOf(u8, rows[1], "try") == null);
     };
-    var limits: Limits = .{ .menu = &fallback, .limited = connection_names.NameSet.of(&.{work}) };
+    var limits: Limits = .{ .menu = &picker.fallback, .limited = connection_names.NameSet.of(&.{work}) };
     var choice: Self = .{};
     choice.openSource(.{ .context = &limits, .read = Limits.read }, work, "");
     const drawn = try choice.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 4 }, .cell_size = .{} });
@@ -1399,8 +1436,8 @@ test "MRF-9 a model refused on this connection's last turn shows a quiet note an
     const work = connection.Name.parse("work").?;
     const home = connection.Name.parse("home").?;
     const entries = [_]picker.Entry{
-        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ work, home }), .refused = connection_names.NameSet.of(&.{work}) },
-        .{ .id = "long-adjacent-model-id", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
+        .{ .id = "gpt-6.1-sol", .offers = &.{ .{ .provider = work, .refused = true }, .{ .provider = home } } },
+        .{ .id = "long-adjacent-model-id", .offers = &.{.{ .provider = work }} },
     };
     const menu: picker.Menu = .{ .entries = &entries };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1429,12 +1466,12 @@ test "MRF-13 a same-chat refusal the Host later clears is gone on the next read,
     const work = connection.Name.parse("work").?;
     const home = connection.Name.parse("home").?;
     const refused_entries = [_]picker.Entry{
-        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ work, home }), .refused = connection_names.NameSet.of(&.{work}) },
-        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
+        .{ .id = "gpt-6.1-sol", .offers = &.{ .{ .provider = work, .refused = true }, .{ .provider = home } } },
+        .{ .id = "gpt-5.5", .offers = &.{.{ .provider = work }} },
     };
     const cleared_entries = [_]picker.Entry{
-        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ work, home }) },
-        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
+        .{ .id = "gpt-6.1-sol", .offers = &.{ .{ .provider = work }, .{ .provider = home } } },
+        .{ .id = "gpt-5.5", .offers = &.{.{ .provider = work }} },
     };
     const refused_menu: picker.Menu = .{ .entries = &refused_entries };
     const cleared_menu: picker.Menu = .{ .entries = &cleared_entries };

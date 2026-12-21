@@ -282,8 +282,8 @@ test "acknowledged slash effort edits and chat-only choices share the original p
     const catalog = @import("model_catalog.zig");
     const defaults = @import("configuration_defaults.zig");
     const facts: []const catalog.Entry = &.{
-        .{ .id = "high-only", .context_window = 1000, .efforts = .init(.{ .high = true }), .openai_listed = true },
-        .{ .id = "low-or-high", .context_window = 1000, .efforts = .init(.{ .low = true, .high = true }), .openai_listed = true },
+        .{ .id = "high-only", .context_window = 1000, .efforts = .init(.{ .high = true }), .provider = "openai" },
+        .{ .id = "low-or-high", .context_window = 1000, .efforts = .init(.{ .low = true, .high = true }), .provider = "openai" },
     };
     const resolved = defaults.startEffort(facts, "high-only");
     try std.testing.expectEqual(@as(?Effort, .high), resolved);

@@ -1928,6 +1928,10 @@ test "creation image defaults and parent authority match receipts on replay" {
                 defer storage.close() catch unreachable;
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+                const policy = @import("configuration.zig").catalogPolicy("codex", "azure");
+                for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| {
+                    if (entry.name.eql(policy.name)) entry.policy = &policy;
+                }
                 var create = try completeConfiguration("image-default-create", "", workspace, if (images) "unlisted-model" else "gpt-3.5-turbo-0125");
                 create.configuration.compaction_trigger.state = .omitted;
                 create.configuration.tools = if (explicit) try .of(&.{"bash"}) else .{};
@@ -2012,8 +2016,8 @@ test "fresh Messages enforce connection model policy while committed answers rep
             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
             try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
 
-            var policy: @import("../../connection.zig").Connection = undefined;
-            policy.models = .{ .list = .catalog, .allow = &.{"other-*"} };
+            var policy = @import("configuration.zig").catalogPolicy("codex", "openai");
+            policy.models.allow = &.{"other-*"};
             for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
             try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}).accepted.replayed);
             try message.key.set("policy-refused");

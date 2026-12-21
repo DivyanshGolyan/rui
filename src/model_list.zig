@@ -2,13 +2,10 @@ const std = @import("std");
 const catalog = @import("model_catalog.zig");
 const model_capability = @import("model_capability.zig");
 const connection = @import("connection.zig");
+const provider_route = @import("provider_route.zig");
+const model_effort = @import("model_effort.zig");
 
-pub const Source = enum {
-    catalog,
-    pending,
-    catalog_fallback,
-    live,
-};
+pub const Source = @import("model_observation.zig").Source;
 
 pub const max_live_models = 512;
 pub const max_live_id_bytes = 16 * 1024;
@@ -94,18 +91,25 @@ pub fn objectKey(scanner: *std.json.Scanner, scratch: std.mem.Allocator) !?[]con
     };
 }
 
-const model_overhead = "{\"id\":\"\",\"known\":false,\"refused\":[\"\"]},".len + max_provider_name_bytes;
-const provider_overhead = ",{\"connection\":\"\",\"source\":\"catalog_fallback\",\"models\":[]}".len + max_provider_name_bytes;
-const max_provider_name_bytes = connection.max_name_bytes;
+const effort_bytes = blk: {
+    var bytes: usize = 0;
+    for (std.enums.values(catalog.ReasoningEffort)) |effort| bytes += @tagName(effort).len + 3;
+    break :blk bytes;
+};
+const model_overhead = "{\"id\":\"\",\"known\":false,\"refused\":[\"\"],\"context_window\":4294967295,\"efforts\":[]},".len + connection.max_name_bytes + effort_bytes;
+const provider_overhead = ",{\"connection\":\"\",\"source\":\"catalog_fallback\",\"catalog_provider\":\"\",\"models\":[]}".len + connection.max_name_bytes + 2 * catalog.max_provider_bytes;
 const provider_count = connection.max_served;
 
 pub fn providersBytes(facts: []const catalog.Entry) usize {
-    @setEvalBranchQuota(20000);
-    var catalog_bytes: usize = 0;
-    for (facts) |row| if (row.openai_listed) {
-        catalog_bytes += model_overhead + 2 * row.id.len;
-    };
-    return "[]".len + provider_count * (provider_overhead + @max(catalog_bytes, max_live_models * model_overhead + 2 * max_live_id_bytes));
+    @setEvalBranchQuota(2_000_000);
+    var largest: usize = max_live_models * model_overhead + 2 * max_live_id_bytes;
+    var group: usize = 0;
+    for (facts, 0..) |row, index| {
+        if (index != 0 and !std.mem.eql(u8, row.provider, facts[index - 1].provider)) group = 0;
+        group += model_overhead + 2 * row.id.len;
+        largest = @max(largest, group);
+    }
+    return "[]".len + provider_count * (provider_overhead + largest);
 }
 
 pub const max_providers_bytes = providersBytes(catalog.shipped);
@@ -120,7 +124,22 @@ pub const List = union(Source) {
 pub const Entry = struct {
     provider: connection.Name,
     list: List,
+    catalog_provider: ?[]const u8,
     policy: ?*const connection.Connection = null,
+    protocols: provider_route.Protocols = .{},
+    refresh: @import("model_observation.zig").Observation = .unknown,
+
+    fn manual(self: Entry) []const []const u8 {
+        if (self.list == .live or self.catalog_provider != null) return &.{};
+        const policy = self.policy orelse return &.{};
+        return policy.models.allow orelse &.{};
+    }
+
+    pub fn manualBytes(self: Entry) usize {
+        var bound: usize = 0;
+        for (self.manual()) |id| bound += model_overhead + 2 * id.len;
+        return bound;
+    }
 };
 
 pub const Unrefused = struct {
@@ -134,7 +153,9 @@ pub fn writeProviders(out: *std.Io.Writer, facts: []const catalog.Entry, entries
     try out.writeByte('[');
     for (entries, 0..) |entry, index| {
         if (index != 0) try out.writeByte(',');
-        try out.print("{{\"connection\":\"{s}\",\"source\":\"{s}\",\"models\":[", .{ entry.provider.slice(), @tagName(entry.list) });
+        try out.print("{{\"connection\":\"{s}\",\"source\":\"{s}\",\"catalog_provider\":", .{ entry.provider.slice(), @tagName(entry.list) });
+        if (entry.catalog_provider) |key| try std.json.Stringify.encodeJsonString(key, .{}, out) else try out.writeAll("null");
+        try out.writeAll(",\"models\":[");
         try writeModels(out, facts, entry, refusals);
         try out.writeAll("]}");
     }
@@ -144,19 +165,44 @@ pub fn writeProviders(out: *std.Io.Writer, facts: []const catalog.Entry, entries
 pub fn writeModels(out: *std.Io.Writer, facts: []const catalog.Entry, entry: Entry, refusals: anytype) !void {
     var first = true;
     var ids = Iterator.init(entry, facts);
-    while (ids.next()) |id| try writeModel(out, facts, id, entry.provider, refusals, &first);
+    const scoped = ids.facts;
+    while (ids.next()) |id| {
+        if (!first) try out.writeByte(',');
+        first = false;
+        const fact = catalog.find(scoped, id);
+        try out.writeAll("{\"id\":");
+        try std.json.Stringify.encodeJsonString(id, .{}, out);
+        try out.print(",\"known\":{},\"refused\":[", .{fact != null});
+        if (refusals.modelRefused(entry.provider, id)) try out.print("\"{s}\"", .{entry.provider.slice()});
+        try out.writeAll("],\"context_window\":");
+        const window = if (fact) |row| row.context_window else null;
+        if (window) |value| try out.print("{d}", .{value}) else try out.writeAll("null");
+        try out.writeAll(",\"efforts\":[");
+        const offered = model_effort.offered(scoped, entry.protocols, id);
+        var efforts = offered.iterator();
+        var initial = true;
+        while (efforts.next()) |effort| {
+            if (!initial) try out.writeByte(',');
+            initial = false;
+            try out.print("\"{s}\"", .{@tagName(effort)});
+        }
+        try out.writeAll("]}");
+    }
 }
 
 pub const Iterator = struct {
     policy: ?*const connection.Connection,
     live: ?std.mem.TokenIterator(u8, .scalar),
     facts: []const catalog.Entry,
+    manual: []const []const u8,
+    at: usize = 0,
 
     pub fn init(entry: Entry, facts: []const catalog.Entry) Iterator {
         return .{
             .policy = entry.policy,
             .live = if (entry.list == .live) entry.list.live.iterator() else null,
-            .facts = facts,
+            .facts = catalog.forProvider(facts, entry.catalog_provider),
+            .manual = entry.manual(),
         };
     }
 
@@ -170,24 +216,35 @@ pub const Iterator = struct {
 
     fn nextUnfiltered(self: *Iterator) ?[]const u8 {
         if (self.live) |*live| return live.next();
-        while (self.facts.len > 0) {
-            const row = self.facts[0];
-            self.facts = self.facts[1..];
-            if (row.openai_listed) return row.id;
+        if (self.at < self.facts.len) {
+            defer self.at += 1;
+            return self.facts[self.at].id;
+        }
+        while (self.at < self.manual.len) {
+            const index = self.at;
+            self.at += 1;
+            const id = self.manual[index];
+            if (!connection.Models.literalId(id)) continue;
+            for (self.manual[0..index]) |previous| {
+                if (std.mem.eql(u8, previous, id)) break;
+            } else return id;
         }
         return null;
     }
 };
 
-fn writeModel(out: *std.Io.Writer, facts: []const catalog.Entry, id: []const u8, provider: connection.Name, refusals: anytype, first: *bool) !void {
-    if (!first.*) try out.writeByte(',');
-    first.* = false;
-    try out.writeAll("{\"id\":");
-    try std.json.Stringify.encodeJsonString(id, .{}, out);
-    try out.print(",\"known\":{},\"refused\":[", .{model_capability.supportsModel(facts, id)});
-    if (refusals.modelRefused(provider, id)) try out.print("\"{s}\"", .{provider.slice()});
-    try out.writeAll("]}");
-}
+pub const ProviderReply = struct {
+    connection: []const u8,
+    source: Source,
+    catalog_provider: ?[]const u8,
+    models: []const struct {
+        id: []const u8,
+        known: bool,
+        refused: []const []const u8,
+        context_window: ?u32,
+        efforts: []const catalog.ReasoningEffort,
+    },
+};
 
 fn named(text: []const u8) connection.Name {
     return connection.Name.parse(text).?;
@@ -233,22 +290,28 @@ test "a list past either bound is refused, not cut" {
 }
 
 test "a reply lists each provider's models and whether the catalog knows them" {
-    var bytes: [max_providers_bytes]u8 = undefined;
-    var out = std.Io.Writer.fixed(&bytes);
+    const bytes = try std.testing.allocator.alloc(u8, max_providers_bytes);
+    defer std.testing.allocator.free(bytes);
+    var out = std.Io.Writer.fixed(bytes);
     try writeProviders(&out, catalog.shipped, &.{
-        .{ .provider = named("codex"), .list = .catalog },
-        .{ .provider = named("openai"), .list = .{ .live = .{ .bytes = "gpt-6-luna\nmy\"model\n" } } },
+        .{ .provider = named("codex"), .catalog_provider = "openai", .list = .catalog },
+        .{ .provider = named("openai"), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-6-luna\nmy\"model\n" } } },
     }, unrefused);
-    const listed_models = comptime blk: {
-        var text: []const u8 = "";
-        for (catalog.openai_ids, 0..) |id, index| text = text ++ (if (index == 0) "" else ",") ++ "{\"id\":\"" ++ id ++ "\",\"known\":true,\"refused\":[]}";
-        break :blk text;
-    };
-    try std.testing.expectEqualStrings(
-        "[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[" ++ listed_models ++ "]}," ++
-            "{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"gpt-6-luna\",\"known\":true,\"refused\":[]},{\"id\":\"my\\\"model\",\"known\":false,\"refused\":[]}]}]",
-        out.buffered(),
-    );
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const reply = try std.json.parseFromSliceLeaky([]const ProviderReply, arena.allocator(), out.buffered(), .{});
+    try std.testing.expectEqual(2, reply.len);
+    try std.testing.expectEqualStrings("openai", reply[0].catalog_provider.?);
+    try std.testing.expectEqual(model_capability.default_ids.len, reply[0].models.len);
+    for (model_capability.default_ids, reply[0].models) |id, model| {
+        try std.testing.expectEqualStrings(id, model.id);
+        try std.testing.expect(model.known);
+        try std.testing.expectEqual(catalog.find(model_capability.default_facts, id).?.context_window, model.context_window);
+    }
+    try std.testing.expectEqual(2, reply[1].models.len);
+    try std.testing.expect(reply[1].models[0].known);
+    try std.testing.expect(!reply[1].models[1].known);
+    try std.testing.expectEqualStrings("my\"model", reply[1].models[1].id);
 }
 
 test "the reply bound holds the largest lists" {
@@ -260,24 +323,25 @@ test "the reply bound holds the largest lists" {
         ids[len + id.len] = '\n';
         len += id.len + 1;
     }
-    var bytes: [max_providers_bytes]u8 = undefined;
-    var out = std.Io.Writer.fixed(&bytes);
+    const bytes = try std.testing.allocator.alloc(u8, max_providers_bytes);
+    defer std.testing.allocator.free(bytes);
+    var out = std.Io.Writer.fixed(bytes);
     var entries: [provider_count]Entry = undefined;
     for (&entries) |*entry|
-        entry.* = .{ .provider = named("codex"), .list = .{ .live = .{ .bytes = ids[0..len] } } };
+        entry.* = .{ .provider = named("codex"), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = ids[0..len] } } };
     try writeProviders(&out, catalog.shipped, &entries, unrefused);
-    entries[0] = .{ .provider = named("codex"), .list = .catalog_fallback };
-    out = std.Io.Writer.fixed(&bytes);
+    entries[0] = .{ .provider = named("codex"), .catalog_provider = "openai", .list = .catalog_fallback };
+    out = std.Io.Writer.fixed(bytes);
     try writeProviders(&out, catalog.shipped, &entries, unrefused);
 }
 
 test "provider lists use selected facts without merging shipped rows or sorting live IDs" {
     const facts: []const catalog.Entry = &.{
-        .{ .id = "a-saved", .context_window = null, .efforts = .{}, .openai_listed = true },
-        .{ .id = "b-hidden", .context_window = null, .efforts = .{}, .openai_listed = false },
-        .{ .id = "z-saved", .context_window = null, .efforts = .{}, .openai_listed = true },
+        .{ .id = "a-saved", .context_window = null, .efforts = .{}, .provider = "openai" },
+        .{ .id = "z-saved", .context_window = null, .efforts = .{}, .provider = "openai" },
+        .{ .id = "b-hidden", .context_window = null, .efforts = .{}, .provider = "other" },
     };
-    var bytes: [providersBytes(facts)]u8 = undefined;
+    var bytes: [2048]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
     for ([_]Source{ .catalog, .pending, .catalog_fallback }) |source| {
         out = std.Io.Writer.fixed(&bytes);
@@ -287,20 +351,29 @@ test "provider lists use selected facts without merging shipped rows or sorting 
             .catalog_fallback => .catalog_fallback,
             .live => unreachable,
         };
-        try writeProviders(&out, facts, &.{.{ .provider = named("codex"), .list = list }}, unrefused);
-        var expected: [256]u8 = undefined;
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "[{{\"connection\":\"codex\",\"source\":\"{s}\",\"models\":[{{\"id\":\"a-saved\",\"known\":true,\"refused\":[]}},{{\"id\":\"z-saved\",\"known\":true,\"refused\":[]}}]}}]", .{@tagName(source)}), out.buffered());
+        try writeProviders(&out, facts, &.{.{ .provider = named("codex"), .catalog_provider = "openai", .list = list }}, unrefused);
+        var expected: [512]u8 = undefined;
+        const row = ",\"known\":true,\"refused\":[],\"context_window\":null,\"efforts\":[]}";
+        const prefix = try std.fmt.bufPrint(&expected, "[{{\"connection\":\"codex\",\"source\":\"{s}\",\"catalog_provider\":\"openai\",\"models\":[", .{@tagName(source)});
+        try std.testing.expect(std.mem.startsWith(u8, out.buffered(), prefix));
+        try std.testing.expectEqualStrings("{\"id\":\"a-saved\"" ++ row ++ ",{\"id\":\"z-saved\"" ++ row ++ "]}]", out.buffered()[prefix.len..]);
         out = std.Io.Writer.fixed(&bytes);
-        try writeProviders(&out, &.{}, &.{.{ .provider = named("codex"), .list = list }}, unrefused);
-        try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "[{{\"connection\":\"codex\",\"source\":\"{s}\",\"models\":[]}}]", .{@tagName(source)}), out.buffered());
+        try writeProviders(&out, &.{}, &.{.{ .provider = named("codex"), .catalog_provider = "openai", .list = list }}, unrefused);
+        try std.testing.expect(std.mem.startsWith(u8, out.buffered(), prefix));
+        try std.testing.expectEqualStrings("]}]", out.buffered()[prefix.len..]);
     }
-    const entries: []const Entry = &.{.{ .provider = named("openai"), .list = .{ .live = .{ .bytes = "z-saved\nb-hidden\ngpt-6-luna\na-saved\n" } } }};
+    const entries: []const Entry = &.{.{ .provider = named("openai"), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "z-saved\nb-hidden\ngpt-6-luna\na-saved\n" } } }};
     out = std.Io.Writer.fixed(&bytes);
     try writeProviders(&out, facts, entries, unrefused);
-    try std.testing.expectEqualStrings(
-        "[{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"z-saved\",\"known\":true,\"refused\":[]},{\"id\":\"b-hidden\",\"known\":true,\"refused\":[]},{\"id\":\"gpt-6-luna\",\"known\":false,\"refused\":[]},{\"id\":\"a-saved\",\"known\":true,\"refused\":[]}]}]",
-        out.buffered(),
-    );
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const reply = try std.json.parseFromSliceLeaky([]const ProviderReply, arena.allocator(), out.buffered(), .{});
+    const ids = [_][]const u8{ "z-saved", "b-hidden", "gpt-6-luna", "a-saved" };
+    try std.testing.expectEqual(ids.len, reply[0].models.len);
+    for (ids, reply[0].models, [_]bool{ true, false, false, true }) |id, model, known| {
+        try std.testing.expectEqualStrings(id, model.id);
+        try std.testing.expectEqual(known, model.known);
+    }
 }
 
 test "the dynamic reply bound holds saved catalogs beyond the shipped bound" {
@@ -313,7 +386,7 @@ test "the dynamic reply bound holds saved catalogs beyond the shipped bound" {
     for (facts, ids, 0..) |*row, *id, index| {
         @memset(id, '"');
         _ = try std.fmt.bufPrint(id[0..4], "{d:0>4}", .{index});
-        row.* = .{ .id = id, .context_window = null, .efforts = .{}, .openai_listed = true };
+        row.* = .{ .id = id, .context_window = null, .efforts = .{}, .provider = "openai" };
     }
     const bound = providersBytes(facts);
     try std.testing.expect(bound > max_providers_bytes);
@@ -322,7 +395,7 @@ test "the dynamic reply bound holds saved catalogs beyond the shipped bound" {
     var out = std.Io.Writer.fixed(bytes);
     var entries: [provider_count]Entry = undefined;
     for (&entries) |*entry|
-        entry.* = .{ .provider = named("codex"), .list = .catalog_fallback };
+        entry.* = .{ .provider = named("codex"), .catalog_provider = "openai", .list = .catalog_fallback };
     try writeProviders(&out, facts, &entries, unrefused);
     try std.testing.expect(out.buffered().len > max_providers_bytes);
     try std.testing.expect(out.buffered().len <= bound);

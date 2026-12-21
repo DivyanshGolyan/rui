@@ -1,3 +1,4 @@
+const ImageCostRule = @import("../../model_binding.zig").ImageCostRule;
 const Pending = @import("../../session_state.zig").Pending;
 const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
@@ -11,7 +12,6 @@ const Bounded = @import("../../bounded.zig").Bounded;
 const provider_name = @import("../../provider_name.zig");
 const codecs = @import("../../codecs.zig");
 const effort_facts = @import("../../effort_facts.zig");
-const product_defaults = @import("../../product_defaults.zig");
 const model_catalog = @import("../../model_catalog.zig");
 const model_capability = @import("../../model_capability.zig");
 const output_format = @import("../../output_format.zig");
@@ -410,9 +410,10 @@ pub const CompactionRead = struct {
     bytes_args: context_bytes.Args = undefined,
     bytes: context_bytes.Result = undefined,
     compound_bytes: context_compound_bytes.Result = undefined,
+    rule: ?ImageCostRule = null,
 
-    pub fn imageCostRule(read: *const CompactionRead) ?model_catalog.ImageCostRule {
-        return model_catalog.imageCostRule(read.provider.slice(), read.model);
+    pub fn imageCostRule(read: *const CompactionRead) ?ImageCostRule {
+        return read.rule;
     }
 
     pub fn init(session: []const u8, boundary: u64, provider: connection.Name, codec: provider_name.Codec, model: []const u8, compacts: bool, policy: model_capability.CompactionPolicy) CompactionRead {
@@ -434,7 +435,10 @@ pub const CompactionRead = struct {
                 a.readInto(admission_context, .{ .session = read.session }, &read.context, &read.context_found);
             },
             .first => a.read(first_runnable, .{ .session = read.session }, &read.first),
-            .bytes => a.read(context_bytes, read.bytes_args, &read.bytes),
+            .bytes => {
+                read.rule = a.lane.host.servedSet().binding(read.provider.slice()).imageCostRule(read.model);
+                a.read(context_bytes, read.bytes_args, &read.bytes);
+            },
             .compound_bytes => a.read(context_compound_bytes, read.bytes_args, &read.compound_bytes),
             .done => return false,
         }
@@ -455,7 +459,7 @@ pub const CompactionRead = struct {
                     break :stage .done;
                 }
                 const prepared = pressure orelse return error.PartsPressureRequired;
-                if (!prepared.ready or prepared.cutoff != std.math.maxInt(i64) or prepared.boundary != read.boundary or !std.mem.eql(u8, &prepared.session, read.bytes_args.session) or
+                if (!prepared.ready or prepared.rule != read.rule or prepared.cutoff != std.math.maxInt(i64) or prepared.boundary != read.boundary or !std.mem.eql(u8, &prepared.session, read.bytes_args.session) or
                     prepared.covered != read.bytes_args.covered or prepared.frontier != read.bytes_args.frontier or
                     prepared.results != read.bytes_args.results) return error.PartsPressureRequired;
                 break :stage .compound_bytes;
@@ -463,7 +467,7 @@ pub const CompactionRead = struct {
             .compound_bytes => stage: {
                 const parts = pressure.?.total;
                 read.facts.uncovered_bytes = try parts.correctedBytes(read.compound_bytes.uncovered_bytes);
-                parts.apply(&read.facts, read.provider, read.model);
+                parts.apply(&read.facts, read.rule);
                 break :stage .done;
             },
             .done => .done,
@@ -652,6 +656,13 @@ fn lastOrdinalSql(comptime session: []const u8) []const u8 {
     return "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),0)";
 }
 
+const catalog_provider_sql = "@catalog_provider(s.provider)";
+const catalog_columns_sql = model_facts_domain.coversSql("catalog", catalog_provider_sql) ++ " AS catalog_known," ++
+    "catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
+const catalog_join_sql = "LEFT JOIN store catalog ON catalog.slot=1 " ++
+    "LEFT JOIN provider_model_fact catalog_fact ON catalog_fact.provider=" ++ catalog_provider_sql ++
+    " AND catalog_fact.model_id=s.model AND catalog_fact.generation=catalog.catalog_generation";
+
 fn factsColumnsSql(comptime session: []const u8) []const u8 {
     return "s.revision,s.provider,(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.model,s.compaction_trigger,s.output_reservation," ++ configuration_domain.reasoningEffortOverrideSql("s") ++ " AS reasoning_effort," ++
         configuration_domain.previousReasoningEffortSql("s") ++ " AS previous_reasoning_effort," ++
@@ -665,7 +676,7 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         session_facts.instructionsBytesSql("r.session_ref=" ++ session ++ " AND r.revision=1") ++ " AS baseline_instructions_bytes," ++
         "s_state.history_entry_bytes,s_state.history_entry_parts,s_state.history_item_bytes,s_state.history_result_bytes,s_state.history_result_parts," ++
         "s_state.effort_binding,s_state.effort_revision,s_state.effort_first,s_state.effort_last,s_state.effort_override," ++
-        "catalog.catalog_generation IS NOT NULL AS catalog_known,catalog_fact.context_window AS catalog_context_window,catalog_fact.output_limit AS catalog_output_limit";
+        catalog_columns_sql;
 }
 
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
@@ -673,9 +684,7 @@ fn factsJoinsSql(comptime session: []const u8) []const u8 {
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.session_ref,t.turn_id DESC LIMIT 1) " ++
         "LEFT JOIN model_call current ON current.session_ref=" ++ session ++ " AND current.operation_id=latest.operation_id " ++
         "LEFT JOIN session_revision latest_revision ON latest_revision.session_ref=current.session_ref AND latest_revision.revision=current.settings_revision " ++
-        "LEFT JOIN store catalog ON catalog.slot=1 " ++
-        "LEFT JOIN model_fact catalog_fact ON catalog_fact.generation=catalog.catalog_generation AND catalog_fact.model_id=s.model" ++
-        history_floor_domain.inherited_joins_sql;
+        catalog_join_sql ++ history_floor_domain.inherited_joins_sql;
 }
 
 fn contextCtesSql(comptime scope: []const u8) []const u8 {
@@ -1127,9 +1136,9 @@ pub const PartsPressure = struct {
         return raw - self.manifest_bytes +| self.text_bytes;
     }
 
-    fn apply(self: PartsPressure, facts: *turn_policy.CompactionFacts, provider: connection.Name, model: []const u8) void {
+    fn apply(self: PartsPressure, facts: *turn_policy.CompactionFacts, image_rule: ?ImageCostRule) void {
         facts.unknown_images = self.unknown_images;
-        if (model_catalog.imageCostRule(provider.slice(), model)) |rule| switch (rule) {
+        if (image_rule) |rule| switch (rule) {
             .astra_auto => {
                 facts.image_tokens = self.astra_tokens;
                 facts.unknown_images = self.astra_unknown;
@@ -1160,7 +1169,7 @@ pub const PartsPressure = struct {
         loaded: bool = false,
         cursor: ?@import("../../os/pages.zig").Mapped(content_parts.Cursor) = null,
         total: PartsPressure = .{},
-        rule: ?model_catalog.ImageCostRule = null,
+        rule: ?ImageCostRule = null,
         ready: bool = false,
 
         pub fn init(self: *Read, session: []const u8, covered: u64, frontier: u64, results: u64, cutoff: u64) void {
@@ -1327,8 +1336,8 @@ pub const AdmissionPreparation = struct {
         self.phase = .weighing;
     }
 
-    fn matches(self: *const AdmissionPreparation, kind: ModelAdmissionKind, selection: *const Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage) bool {
-        if (self.phase == .idle or self.kind != kind) return false;
+    fn matches(self: *const AdmissionPreparation, kind: ModelAdmissionKind, selection: *const Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage, rule: ?ImageCostRule) bool {
+        if (self.phase == .idle or self.kind != kind or self.read.rule != rule) return false;
         if (!std.mem.eql(u8, &self.read.session, &selection.session.ref) or self.revision != facts.revision.get() or
             self.selection.first_admission.get() != selection.first_admission.get() or
             self.selection.cutoff.get() > selection.cutoff.get() or self.latest_active != facts.latest_active or
@@ -1482,7 +1491,7 @@ const insert_operation = rsql.Write(.{
     .sql = "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff," ++
         "admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,history_floor,history_level,history_dropped,attempt_ordinal,retry_due_at_ms,attempt_at,tool_set_id,context_window,output_limit,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,import_ordinal,starting_effort) " ++
         "SELECT batch.operation_id,batch.turn_id,batch.session,batch.revision,batch.cutoff,batch.position,batch.compaction,batch.compaction_trigger,batch.output_reservation,batch.reasoning_effort,batch.history_floor,batch.history_level,batch.history_dropped,1,0,@now,batch.tool_set_id," ++
-        model_facts_domain.contextWindowSql("batch.model", "batch.shipped_context_window", "batch.unlisted_context_window") ++ "," ++ model_facts_domain.outputLimitSql("batch.model", "batch.shipped_output_limit", "batch.unlisted_output_limit") ++ "," ++
+        "batch.context_window,batch.output_limit," ++
         inserted_effort.source_revision ++ "," ++ inserted_effort.previous ++ "," ++ inserted_effort.openingUpdate("batch.import_ordinal", "selected_state.context_base_operation") ++ "," ++ inserted_effort.override ++ ",batch.import_ordinal," ++
         inserted_effort.starting ++ " " ++
         "FROM @rows(?1) batch JOIN session_revision selected_revision ON selected_revision.session_ref=batch.session AND selected_revision.revision=batch.revision " ++
@@ -1501,12 +1510,9 @@ const insert_operation = rsql.Write(.{
         history_floor: ?u64,
         history_level: ?u8,
         history_dropped: ?u64,
-        model: rsql.RowText(model_capability.max_model_bytes),
-        shipped_context_window: u64,
-        unlisted_context_window: u64,
         tool_set_id: u64,
-        shipped_output_limit: u32,
-        unlisted_output_limit: u32,
+        context_window: u64,
+        output_limit: u32,
         import_ordinal: ?u64,
     }),
     .expect = .{ .counted = .{ .otherwise = error.CorruptStore } },
@@ -1580,9 +1586,10 @@ pub const imported_opening = rsql.Read(.{
         "FROM model_call current WHERE current.operation_id=active.operation_id AND current.session_ref=active.session_ref),0) AS open_continues," ++
         "EXISTS(SELECT 1 FROM tool_set offered WHERE offered.tool_set_id=?2) AND NOT EXISTS(SELECT 1 FROM tool_set_member member " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?2 AND tool.owner<>'imported') AS imported_tools," ++
-        "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt " ++
+        "pending.operation_id AS unresolved,pending.turn_id AS unresolved_turn,pending.attempt_ordinal AS unresolved_attempt," ++
+        "s.provider," ++ catalog_columns_sql ++ " " ++
         "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref LEFT JOIN turn active ON active.session_ref=s.session_ref AND active.outcome_at=0 " ++
-        "LEFT JOIN model_call pending ON pending.resolved_at=0 AND pending.session_ref=s.session_ref WHERE s.session_ref=?1",
+        "LEFT JOIN model_call pending ON pending.resolved_at=0 AND pending.session_ref=s.session_ref " ++ catalog_join_sql ++ " WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, tool_set_id: u64 },
     .Row = struct {
         session: rsql.SessionHead,
@@ -1612,6 +1619,10 @@ pub const imported_opening = rsql.Read(.{
         unresolved: ?rsql.Positive,
         unresolved_turn: ?rsql.Positive,
         unresolved_attempt: ?rsql.Positive,
+        provider: connection.Name,
+        catalog_known: bool,
+        catalog_context_window: ?u64,
+        catalog_output_limit: ?u32,
     },
     .cardinality = .optional,
 });
@@ -1629,7 +1640,7 @@ pub const Head = struct {
 
 const ImportedWindow = struct { first: u64, cutoff: u64, next: ?u64, bound: u64 };
 
-pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64, import_ordinal: u64, purpose: ImportedPurpose, lists: *ImportLists) !?Opened {
+pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_set_id: u64, import_ordinal: u64, purpose: ImportedPurpose, lists: *ImportLists, served: *const @import("../../provider_route.zig").Served) !?Opened {
     if (facts.open_turn != null and !facts.open_continues) return null;
     const window: ImportedWindow = switch (purpose) {
         .assistant => .{
@@ -1690,13 +1701,10 @@ pub fn queueImportedOpen(r: anytype, facts: *const imported_opening.Row, tool_se
             },
             .history_level = null,
             .history_dropped = null,
-            .model = model,
-            .shipped_context_window = model_capability.contextWindow(model_catalog.shipped, model),
             .tool_set_id = tool_set_id,
-            .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, model),
             .import_ordinal = import_ordinal,
             .effort = .{ .derive = null },
-            .limits = null,
+            .limits = modelLimits(facts, served.binding(facts.provider.slice()).provider),
         },
     };
     const turn_id = opening.turn orelse try r.identity(.turn_id);
@@ -1741,16 +1749,18 @@ pub const OperationValues = struct {
     history_floor: ?u64,
     history_level: ?u8,
     history_dropped: ?u64,
-    model: []const u8,
-    shipped_context_window: u64,
     tool_set_id: u64,
-    shipped_output_limit: u32,
     import_ordinal: ?u64,
     effort: effort_facts.Plan,
-    limits: ?Limits,
+    limits: Limits,
 };
 
-pub const Limits = struct { context_window: u64, output_limit: u32 };
+pub const Limits = model_capability.Limits;
+
+fn modelLimits(facts: anytype, provider: ?[]const u8) Limits {
+    if (facts.catalog_known) return .fromCatalog(facts.catalog_context_window, facts.catalog_output_limit);
+    return model_capability.limits(model_catalog.forProvider(model_catalog.shipped, provider), facts.model.slice());
+}
 
 fn effortPlan(facts: *const SelectedRow) effort_facts.Plan {
     const known: ?effort_facts.Known = if (facts.effort_binding) |binding| .{
@@ -1882,18 +1892,14 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
                 .history_floor = values.history_floor,
                 .history_level = values.history_level,
                 .history_dropped = values.history_dropped,
-                .model = .{ .bytes = values.model },
-                .shipped_context_window = values.shipped_context_window,
-                .unlisted_context_window = @import("../../product_defaults.zig").unlisted_context_window,
                 .tool_set_id = values.tool_set_id,
-                .shipped_output_limit = values.shipped_output_limit,
-                .unlisted_output_limit = @import("../../product_defaults.zig").unlisted_output_limit,
+                .context_window = values.limits.context_window,
+                .output_limit = values.limits.output_limit,
                 .import_ordinal = values.import_ordinal,
             });
             r.write(reseed_effort, .{ .session = session, .operation_id = operation_id, .binding = binding });
         },
         .known => |known| {
-            const limits = values.limits orelse return error.CorruptStore;
             r.write(insert_known_operation, .{
                 .operation_id = operation_id,
                 .turn_id = turn_id,
@@ -1909,8 +1915,8 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
                 .history_level = values.history_level,
                 .history_dropped = values.history_dropped,
                 .tool_set_id = values.tool_set_id,
-                .context_window = limits.context_window,
-                .output_limit = limits.output_limit,
+                .context_window = values.limits.context_window,
+                .output_limit = values.limits.output_limit,
                 .effort_source_revision = known.next.revision,
                 .previous_reasoning_effort = known.columns.previous,
                 .effort_update = known.columns.update,
@@ -2078,9 +2084,9 @@ pub const AdmitModel = struct {
         covered: u64,
         frontier: u64,
         results: u64,
-        rule: ?model_catalog.ImageCostRule,
+        rule: ?ImageCostRule,
 
-        fn of(selection: Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage) Candidate {
+        fn of(selection: Selection, facts: *const SelectedRow, coverage: PartsPressure.Coverage, rule: ?ImageCostRule) Candidate {
             return .{
                 .selection = selection,
                 .revision = facts.revision.get(),
@@ -2090,7 +2096,7 @@ pub const AdmitModel = struct {
                 .covered = coverage.covered,
                 .frontier = coverage.frontier,
                 .results = coverage.results,
-                .rule = model_catalog.imageCostRule(facts.provider.slice(), facts.model.slice()),
+                .rule = rule,
             };
         }
     };
@@ -2157,10 +2163,11 @@ pub const AdmitModel = struct {
             compaction.usage_tokens = stored.usage_tokens;
             purpose = turn_policy.nextPurpose(compaction);
             const slot = member.preparation;
+            const rule = member.gate.served.binding(facts.provider.slice()).imageCostRule(facts.model.slice());
             var key: PressureKey = .{ .session = facts.head.ref, .covered = coverage.covered, .frontier = coverage.frontier, .results = coverage.results, .cutoff = selection.cutoff.get(), .first = first_admission };
             const measured = member.measurement;
             switch (turn_policy.Weighing.of(purpose, turn_policy.compactingBytes(compaction), .{
-                .matching = if (slot) |prepared| prepared.matches(member.kind, selection, facts, coverage) else false,
+                .matching = if (slot) |prepared| prepared.matches(member.kind, selection, facts, coverage, rule) else false,
                 .ready = slot != null and slot.?.phase == .ready,
             })) {
                 .unguarded => {},
@@ -2173,7 +2180,7 @@ pub const AdmitModel = struct {
                     selection.message_bytes = prepared.selection.message_bytes;
                     selection.message_parts = prepared.selection.message_parts;
                     selection.skill_bytes = prepared.selection.skill_bytes;
-                    prepared.read.total.apply(&compaction, facts.provider, facts.model.slice());
+                    prepared.read.total.apply(&compaction, rule);
                     switch (pressure_limit.Prepared.of(turn_policy.compactingBytes(compaction))) {
                         .compact => purpose = .compaction,
                         .parts => |limit| {
@@ -2199,7 +2206,7 @@ pub const AdmitModel = struct {
                         .parts => null,
                         .bytes => |bytes| bytes,
                     };
-                    if (amount == null or amount.? >= limit) return .{ .deferred = .{ .pressure = Candidate.of(selection.*, facts, coverage) } };
+                    if (amount == null or amount.? >= limit) return .{ .deferred = .{ .pressure = Candidate.of(selection.*, facts, coverage, rule) } };
                     if (@import("builtin").is_test and uncovered == .bytes) weighed = .{ .session = key.session, .covered = key.covered, .frontier = key.frontier, .results = key.results, .uncovered = amount, .cutoff = key.cutoff, .first = key.first };
                 },
             }
@@ -2226,8 +2233,6 @@ pub const AdmitModel = struct {
         const offer = try offered.decided(facts.offer_key, facts.offer_set, facts.offer_stale) orelse
             if (member.offer.key == offered.key()) member.offer.set else return .{ .deferred = .{ .offer = offered } };
         const compact = purpose == .compaction;
-        const window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice());
-        const output = model_capability.outputLimit(model_catalog.shipped, facts.model.slice());
         return .{ .proceed = .{ .weighed = weighed, .opening = .{
             .offer = .{ .stored_key = facts.offer_key, .stored_set = facts.offer_set, .key = offered.key(), .set = offer },
             .session = facts.head,
@@ -2250,16 +2255,10 @@ pub const AdmitModel = struct {
                 .history_floor = floor,
                 .history_level = if (deeper) |chosen| chosen.choice.level else null,
                 .history_dropped = if (deeper) |chosen| chosen.dropped else null,
-                .model = facts.model.slice(),
-                .shipped_context_window = window,
                 .tool_set_id = offer,
-                .shipped_output_limit = output,
                 .import_ordinal = null,
                 .effort = effortPlan(facts),
-                .limits = if (facts.catalog_known) .{
-                    .context_window = facts.catalog_context_window orelse product_defaults.unlisted_context_window,
-                    .output_limit = facts.catalog_output_limit orelse product_defaults.unlisted_output_limit,
-                } else .{ .context_window = window, .output_limit = output },
+                .limits = modelLimits(facts, member.gate.served.binding(facts.provider.slice()).provider),
             },
         } } };
     }

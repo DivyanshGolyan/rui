@@ -369,10 +369,8 @@ test "start_agent binds the first request to the selected connection or refuses 
         fn run(case: *store_testing.Case) !void {
             const routes = @import("../../provider_route.zig");
             const connection = @import("../../connection.zig");
-            var offline: connection.Connection = undefined;
-            offline.name = connection.Name.parse("offline").?;
-            var codex: connection.Connection = undefined;
-            codex.name = connection.Name.parse("codex").?;
+            const offline = @import("configuration.zig").catalogPolicy("offline", null);
+            const codex = @import("configuration.zig").catalogPolicy("codex", "openai");
             var served: routes.Served = .{ .configured = &.{ .{ .value = offline, .document = .empty }, .{ .value = codex, .document = .empty } } };
             try served.put(routes.builtIn(.codex, .endpoint));
             var custom = routes.builtIn(.openai, .endpoint);
@@ -1769,8 +1767,8 @@ test "peer Messages enforce the recipient model policy at delivery and preserve 
                 activity.position = (try store_core.activityPageForTesting(&storage, activity)).end;
                 const denied = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "first" }, .{ .id = target, .text = "second" } });
                 try std.testing.expect(try storage.sendAgentMessage(denied, target, .{}) == .queued);
-                var policy: @import("../../connection.zig").Connection = undefined;
-                policy.models = .{ .list = .catalog, .allow = &.{"model-a"} };
+                var policy = @import("configuration.zig").catalogPolicy("codex", "openai");
+                policy.models.allow = &.{"model-a"};
                 for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
                 const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo" }} } };
                 if (archived) {

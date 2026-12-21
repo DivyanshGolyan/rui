@@ -3266,4 +3266,25 @@ pub const steps = [_]Step{
             "ALTER TABLE content ADD COLUMN slot BIGINT NOT NULL DEFAULT 0 AFTER content_id, DROP INDEX digest, ADD UNIQUE(digest,byte_length,private,slot)",
         },
     },
+    .{
+        .sqlite = &.{
+            "ALTER TABLE store ADD COLUMN catalog_scope TEXT CHECK(catalog_scope IS NULL OR length(CAST(catalog_scope AS BLOB)) BETWEEN 1 AND 256)",
+            "ALTER TABLE store ADD COLUMN catalog_origin TEXT CHECK(catalog_origin IS NULL OR length(CAST(catalog_origin AS BLOB))=64)",
+            "CREATE TABLE provider_model_fact(\n provider TEXT NOT NULL CHECK(length(CAST(provider AS BLOB)) BETWEEN 1 AND 256),\n model_id TEXT NOT NULL CHECK(length(CAST(model_id AS BLOB)) BETWEEN 1 AND 256),\n generation INTEGER NOT NULL,\n context_window INTEGER,\n output_limit INTEGER CHECK(output_limit IS NULL OR output_limit BETWEEN 0 AND 4294967295),\n efforts INTEGER NOT NULL CHECK(efforts BETWEEN 0 AND 127),\n PRIMARY KEY(provider,model_id)\n) STRICT, WITHOUT ROWID",
+            "ALTER TABLE provider_model_fact ADD COLUMN created_at INTEGER",
+            "ALTER TABLE provider_model_fact ADD COLUMN updated_at INTEGER",
+            "CREATE INDEX provider_model_fact_created_at ON provider_model_fact(created_at)",
+            "CREATE INDEX provider_model_fact_updated_at ON provider_model_fact(updated_at)",
+            "INSERT INTO provider_model_fact(provider,model_id,generation,context_window,output_limit,efforts,created_at,updated_at) SELECT 'openai',f.model_id,f.generation,f.context_window,f.output_limit,f.efforts,f.created_at,f.updated_at FROM model_fact f JOIN store s ON s.slot=1 AND s.catalog_generation=f.generation WHERE f.openai_listed=1",
+            "UPDATE store SET catalog_etag=NULL,catalog_scope=CASE WHEN EXISTS(SELECT 1 FROM model_fact f WHERE f.generation=store.catalog_generation) THEN 'openai' ELSE NULL END WHERE slot=1",
+        },
+        .mysql = &.{
+            "ALTER TABLE store ADD COLUMN catalog_scope VARBINARY(256), ADD COLUMN catalog_origin VARBINARY(64)",
+            "CREATE TABLE provider_model_fact(\n provider VARBINARY(256) NOT NULL,\n model_id VARBINARY(256) NOT NULL,\n generation BIGINT NOT NULL,\n context_window BIGINT,\n output_limit BIGINT,\n efforts BIGINT NOT NULL,\n created_at BIGINT,\n updated_at BIGINT,\n PRIMARY KEY(provider,model_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+            "CREATE INDEX provider_model_fact_created_at ON provider_model_fact(created_at)",
+            "CREATE INDEX provider_model_fact_updated_at ON provider_model_fact(updated_at)",
+            "INSERT INTO provider_model_fact(provider,model_id,generation,context_window,output_limit,efforts,created_at,updated_at) SELECT 'openai',f.model_id,f.generation,f.context_window,f.output_limit,f.efforts,f.created_at,f.updated_at FROM model_fact f JOIN store s ON s.slot=1 AND s.catalog_generation=f.generation WHERE f.openai_listed=1",
+            "UPDATE store SET catalog_etag=NULL,catalog_scope=CASE WHEN EXISTS(SELECT 1 FROM model_fact f WHERE f.generation=store.catalog_generation) THEN 'openai' ELSE NULL END WHERE slot=1",
+        },
+    },
 };

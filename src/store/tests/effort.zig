@@ -1,6 +1,7 @@
 const connection = @import("../../connection.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
+const model_capability = @import("../../model_capability.zig");
 const provider_name = @import("../../provider_name.zig");
 const wire_request = @import("../../wire_request.zig");
 const tool_defs = @import("../../tools.zig");
@@ -213,8 +214,8 @@ test "unlisted effort passes configure preset Message creation and update unchan
 test "configuration validates effective effort across retained requested and target model states" {
     const catalog = @import("../../model_catalog.zig");
     const efforts = std.enums.values(protocol.ReasoningEffort);
-    for ([_][]const u8{ "gpt-5.5", "openai/whisper-1", "unlisted-target" }) |target| {
-        const known = catalog.find(catalog.shipped, target);
+    for ([_][]const u8{ "gpt-5.5", "text-embedding-3-small", "unlisted-target" }) |target| {
+        const known = catalog.find(model_capability.default_facts, target);
         for (0..efforts.len + 1) |retained_index| {
             const retained: ?protocol.ReasoningEffort = if (retained_index == 0) null else efforts[retained_index - 1];
             for ([_]bool{ false, true }) |legacy| {
@@ -249,7 +250,7 @@ test "configuration validates effective effort across retained requested and tar
                             @tagName(requested.reasoning_effort.state),
                             if (selected) |value| @tagName(value) else null,
                         });
-                        try std.testing.expectEqual(expected, configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, .@"openai-responses/2", &current, &requested));
+                        try std.testing.expectEqual(expected, configuration_domain.configurationBeforeWorkspace(model_capability.default_facts, .@"openai-responses/2", &current, &requested));
                     }
                 }
             }
@@ -464,7 +465,7 @@ test "effective effort carries legacy history without inferring a fresh default"
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .high), configuration_domain.effectiveReasoningEffort(&current));
     var requested: wire_request.Configuration = .{};
     requested.reasoning_effort.state = .explicit_null;
-    try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, .@"openai-responses/2", &current, &requested).?);
+    try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, configuration_domain.configurationBeforeWorkspace(model_capability.default_facts, .@"openai-responses/2", &current, &requested).?);
     current.reasoning_effort = .low;
     try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), configuration_domain.effectiveReasoningEffort(&current));
 }
@@ -624,7 +625,7 @@ test "sparse creation and default reset replay keep admitted catalog defaults" {
                 const catalog = @import("../../model_catalog.zig");
                 var efforts: catalog.Efforts = .{};
                 if (initial) |effort| efforts.insert(effort);
-                try storage.saveModelFacts(&.{.{ .id = "runtime-default", .context_window = 1000, .efforts = efforts, .openai_listed = true }}, null);
+                try storage.saveModelFacts(&.{.{ .id = "runtime-default", .context_window = 1000, .efforts = efforts, .provider = "openai" }}, null, null);
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 var create = try completeConfiguration("sparse-catalog-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "runtime-default");
                 create.configuration.tools.state = .omitted;
@@ -648,7 +649,7 @@ test "sparse creation and default reset replay keep admitted catalog defaults" {
                 try std.testing.expectEqual(initial, unchanged.reasoning_effort);
                 try std.testing.expectEqual(first.compaction_trigger, unchanged.compaction_trigger);
 
-                try storage.saveModelFacts(&.{.{ .id = "runtime-default", .context_window = 2000, .efforts = .init(.{ .medium = true }), .openai_listed = true }}, null);
+                try storage.saveModelFacts(&.{.{ .id = "runtime-default", .context_window = 2000, .efforts = .init(.{ .medium = true }), .provider = "openai" }}, null, null);
                 const create_replay = try storage.configure(&create, .{});
                 try std.testing.expect(create_replay == .accepted and create_replay.accepted.replayed);
                 try std.testing.expectEqual(created.accepted.revision, create_replay.accepted.revision);
@@ -667,7 +668,7 @@ test "sparse creation and default reset replay keep admitted catalog defaults" {
                 try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .medium), after_reset.reasoning_effort);
                 try std.testing.expectEqual(@as(?u64, 1800), after_reset.compaction_trigger);
 
-                try storage.saveModelFacts(&.{.{ .id = "runtime-default", .context_window = 4000, .efforts = .init(.{ .high = true }), .openai_listed = true }}, null);
+                try storage.saveModelFacts(&.{.{ .id = "runtime-default", .context_window = 4000, .efforts = .init(.{ .high = true }), .provider = "openai" }}, null, null);
                 const reset_replay = try storage.configure(&reset, .{});
                 try std.testing.expect(reset_replay == .accepted and reset_replay.accepted.replayed);
                 try std.testing.expectEqual(resolved.accepted.revision, reset_replay.accepted.revision);

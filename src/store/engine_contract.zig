@@ -1486,8 +1486,8 @@ fn sh104_model_fact_effort_masks_are_format_defined(case: *store_testing.Case) !
     defer storage.close() catch unreachable;
     const cases = .{ .{ .none, 1 }, .{ .low, 2 }, .{ .medium, 4 }, .{ .high, 8 }, .{ .xhigh, 16 }, .{ .max, 32 }, .{ .persistent, 64 } };
     inline for (cases) |effort| {
-        try storage.saveModelFacts(&.{.{ .id = "effort", .context_window = null, .efforts = .initOne(effort[0]), .openai_listed = false }}, null);
-        try std.testing.expectEqual(@as(u8, effort[1]), (try storage.modelFact("effort")).?.efforts);
+        try storage.saveModelFacts(&.{.{ .id = "effort", .context_window = null, .efforts = .initOne(effort[0]), .provider = "test" }}, null, null);
+        try std.testing.expectEqual(@as(u8, effort[1]), (try storage.modelFact(.{ .provider = "test", .id = "effort" })).?.efforts);
     }
     const insert = "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation) VALUES(?1,NULL,?2,0,1)";
     const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
@@ -2429,7 +2429,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     _ = try replies.keep(storage.publishRetryCrossings(0, 1));
     try meter.stop(.publishRetryCrossings);
     meter.start();
-    try storage.saveModelFacts(&.{.{ .id = "catalog-budget", .context_window = null, .efforts = .{}, .openai_listed = true }}, null);
+    try storage.saveModelFacts(&.{.{ .id = "catalog-budget", .context_window = null, .efforts = .{}, .provider = "openai" }}, null, null);
     try meter.stop(.saveModelFacts);
     meter.start();
     _ = try replies.keep(storage.readModelCatalogSource());
@@ -2437,18 +2437,11 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     var catalog_arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer catalog_arena.deinit();
     meter.start();
-    _ = try replies.keep(storage.readModelCatalog(catalog_arena.allocator()));
+    _ = try replies.keep(storage.readModelCatalog(catalog_arena.allocator(), .{ .providers = &.{"openai"} }));
     try meter.stop(.readModelCatalog);
     meter.start();
-    _ = try replies.keep(storage.modelFact("catalog-budget"));
+    _ = try replies.keep(storage.modelFact(.{ .provider = "openai", .id = "catalog-budget" }));
     try meter.stop(.modelFact);
-    meter.start();
-    const model_ids = try replies.keep(storage.readOpenAiModelIds(std.testing.allocator));
-    defer {
-        for (model_ids) |id| std.testing.allocator.free(id);
-        std.testing.allocator.free(model_ids);
-    }
-    try meter.stop(.readOpenAiModelIds);
     meter.start();
     try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
     try meter.stop(.saveHostToolSet);
@@ -3918,9 +3911,9 @@ test "SH-205 plan fits the Store scratch reservation" {
     const Model = @import("domain/model_admission.zig").AdmitModel;
     const Admission = transition.Plan(Model);
     try std.testing.expectEqual(104, @sizeOf(Model.Context));
-    try std.testing.expectEqual(8496, @sizeOf(Admission));
-    try std.testing.expectEqual(11852, Admission.groupBytes(2));
-    try std.testing.expectEqual(94718, Admission.groupBytes(transition.cohort_max));
+    try std.testing.expectEqual(7936, @sizeOf(Admission));
+    try std.testing.expectEqual(10738, Admission.groupBytes(2));
+    try std.testing.expectEqual(85806, Admission.groupBytes(transition.cohort_max));
     try std.testing.expectEqual(6768, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(2320, @sizeOf(transition.Plan(TestingCohortDating)));
 }

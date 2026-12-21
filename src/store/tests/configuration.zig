@@ -4,6 +4,7 @@ const std = @import("std");
 const stderr = @import("../../stderr.zig");
 const connection = @import("../../connection.zig");
 const protocol = @import("../../protocol.zig");
+const model_capability = @import("../../model_capability.zig");
 const wire_request = @import("../../wire_request.zig");
 const tool_defs = @import("../../tools.zig");
 const tool_set_domain = @import("../domain/tool_set.zig");
@@ -189,7 +190,7 @@ test "configuration pre-Workspace decisions allow model revisions" {
         const current: ?*const CurrentConfiguration = if (case.has_current) &existing else null;
         std.testing.expectEqual(
             case.expected,
-            configuration_domain.configurationBeforeWorkspace(@import("../../model_catalog.zig").shipped, .@"openai-responses/2", current, &requested),
+            configuration_domain.configurationBeforeWorkspace(model_capability.default_facts, .@"openai-responses/2", current, &requested),
         ) catch |err| {
             std.debug.print("configuration pre-Workspace case failed: {s}\n", .{case.name});
             return err;
@@ -373,6 +374,20 @@ test "a Session moves to another account of its wire format, records the change,
     }.run);
 }
 
+pub fn catalogPolicy(name: []const u8, provider: ?[]const u8) connection.Connection {
+    return .{
+        .name = connection.Name.parse(name).?,
+        .label = name,
+        .base_url = "https://gateway.example/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/3", .web_search = true }},
+        .assign = &.{},
+        .models = .{ .list = .catalog, .allow = null, .catalog_provider = provider },
+    };
+}
+
 test "connection switch refreshes only default-derived compaction trigger" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -381,14 +396,20 @@ test "connection switch refreshes only default-derived compaction trigger" {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var routes = protocol.servedBuiltIns(.endpoint);
-                try routes.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
+                const work = catalogPolicy("work", "Work.ai");
+                try routes.put(.{ .name = work.name, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true, .policy = &work });
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
                 var opened = true;
                 defer if (opened) storage.close() catch unreachable;
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var initial = try completeConfiguration("default-initial", "", workspace, "claude-opus-5-5");
+                try storage.saveModelFacts(&.{
+                    .{ .provider = "Work.ai", .id = "shared", .context_window = 1000000, .efforts = .initOne(.high) },
+                    .{ .provider = "openai", .id = "shared", .context_window = 400000, .efforts = .initOne(.low) },
+                    .{ .provider = "work.ai", .id = "shared", .context_window = 100, .efforts = .initOne(.high) },
+                }, null, null);
+                var initial = try completeConfiguration("default-initial", "", workspace, "shared");
                 try initial.configuration.provider.value.set("chatgpt");
                 if (choice) |value| {
                     try initial.configuration.compaction_trigger.value.set(value);
@@ -409,10 +430,14 @@ test "connection switch refreshes only default-derived compaction trigger" {
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
                 opened = true;
                 var move: wire_request.ConfigureCommand = .{};
-                try move.key.set("default-move");
                 try move.session.set(session.slice());
                 move.configuration.provider.state = .value;
                 try move.configuration.provider.value.set("work");
+                try move.key.set("keep-unsupported-effort");
+                try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, (try storage.configure(&move, .{})).rejected.code);
+                try move.key.set("default-move");
+                move.configuration.reasoning_effort.state = .value;
+                try move.configuration.reasoning_effort.value.set("high");
                 const moved = try storage.configure(&move, .{});
                 try std.testing.expect(moved == .accepted);
                 const expected: ?u64 = if (index == 0) 900000 else before;
@@ -428,6 +453,7 @@ test "connection switch refreshes only default-derived compaction trigger" {
                 const original_move = move;
                 try move.key.set("default-return");
                 try move.configuration.provider.value.set("chatgpt");
+                try move.configuration.reasoning_effort.value.set("low");
                 try std.testing.expect(try storage.configure(&move, .{}) == .accepted);
                 const returned = try storage.inspectSessionForTesting(session.slice());
                 try std.testing.expectEqual(@as(?u64, 244800), returned.compaction_trigger);
@@ -499,6 +525,7 @@ test "format 104 compaction values remain unchanged until reset" {
                 try std.testing.expect(try storage.configure(&move, .{}) == .accepted);
                 try std.testing.expectEqual(@as(?u64, row.expected), (try storage.inspectSessionForTesting(row.session)).compaction_trigger);
             }
+            try storage.saveModelFacts(&.{.{ .provider = "openai", .id = "claude-opus-5-5", .context_window = 1000000, .efforts = .initOne(.low) }}, null, null);
             var reset: wire_request.ConfigureCommand = .{};
             try reset.key.set("legacy-reset");
             try reset.session.set("d8mv7p");
@@ -835,7 +862,7 @@ test "compactAt enforces only known context windows on create and update" {
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            const window: u64 = @import("../../model_catalog.zig").find(@import("../../model_catalog.zig").shipped, "gpt-6.1-sol").?.context_window.?;
+            const window: u64 = @import("../../model_catalog.zig").find(model_capability.default_facts, "gpt-6.1-sol").?.context_window.?;
             var buffer: [20]u8 = undefined;
             var command = try completeConfiguration("too-large-create", "", workspace, "gpt-6.1-sol");
             try command.configuration.compaction_trigger.value.set(try std.fmt.bufPrint(&buffer, "{d}", .{window + 1}));
@@ -884,7 +911,7 @@ test "model revisions validate retained effort and compactAt against the new cat
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             const catalog = @import("../../model_catalog.zig");
-            const known = catalog.find(catalog.shipped, "gpt-6.1-sol").?;
+            const known = catalog.find(model_capability.default_facts, "gpt-6.1-sol").?;
             var create = try completeConfiguration("switch-catalog-create", "", workspace, "model-a");
             create.configuration.reasoning_effort.state = .value;
             try create.configuration.reasoning_effort.value.set("none");
@@ -1878,8 +1905,8 @@ test "configuration enforces selected connection model policy and replays its an
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            var policy: connection.Connection = undefined;
-            policy.models = .{ .list = .catalog, .allow = &.{"allowed-*"} };
+            var policy = catalogPolicy("codex", "openai");
+            policy.models.allow = &.{"allowed-*"};
             for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
