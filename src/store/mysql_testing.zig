@@ -1409,6 +1409,11 @@ test "store.mysql write set closes every lane's commit group as one set" {
     defer storage.close() catch unreachable;
     const lanes = storage.lanes();
     try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), lanes.len);
+    {
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        for (lanes, 0..) |*lane, i| try insertHeldOn(&storage, lane, 9450 + @as(u64, i));
+    }
     const ids = [_]u64{ 9400, 9401 };
     var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
     SetInsert.items(lanes, &ids, &set);
@@ -1416,6 +1421,7 @@ test "store.mysql write set closes every lane's commit group as one set" {
     for (set) |item| try std.testing.expect(item.began);
     try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
     for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
+    for (0..lanes.len) |i| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{9450 + @as(u64, i)}));
     for (ids) |id| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
     try std.testing.expect(!storage.isFenced());
 }
@@ -1429,6 +1435,11 @@ test "store.mysql write set reruns only the lane that lost its connection before
     try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
     defer storage.close() catch unreachable;
     const lanes = storage.lanes();
+    {
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        for (lanes, 0..) |*lane, i| try insertHeldOn(&storage, lane, 9460 + @as(u64, i));
+    }
     const state_a = engineOf(&lanes[0]).mysql.state;
     const state_b = engineOf(&lanes[1]).mysql.state;
     const before_a = state_a.testing_shape.reconnects;
@@ -1443,7 +1454,10 @@ test "store.mysql write set reruns only the lane that lost its connection before
     try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
     try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
     for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
+    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9460)}));
+    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9461)}));
     for (ids) |id| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
+    try std.testing.expect(storage.redoPending());
     try std.testing.expect(!storage.isFenced());
 }
 
