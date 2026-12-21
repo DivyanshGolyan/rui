@@ -121,9 +121,21 @@ const Hook = struct {
     }
 };
 
+fn expectedHeads(storage: *Store, keys: []const Key) ![ready.credit]?protocol.Address {
+    var heads: [ready.credit]?mail.Preview = @splat(null);
+    var scratch: mail.Scratch = undefined;
+    try mail_round.mailPreviewHeld(storage.testingLane(), keys, &scratch, heads[0..keys.len]);
+    var expected: [ready.credit]?protocol.Address = @splat(null);
+    for (heads[0..keys.len], 0..) |head, slot| expected[slot] = if (head) |preview| preview.address else null;
+    return expected;
+}
+
 fn receive(storage: *Store, hook: *Hook, keys: []const Key) !mail.Results {
     var scratch: mail.Scratch = undefined;
-    return transition.apply(storage.testingLane(), mail.Receive(Hook), .{ .keys = keys, .hook = hook, .scratch = &scratch }, .{});
+    const heads = try expectedHeads(storage, keys);
+    var expected: [ready.credit]protocol.Address = undefined;
+    for (keys, 0..) |_, slot| expected[slot] = heads[slot] orelse return error.TestUnexpectedResult;
+    return transition.apply(storage.testingLane(), mail.Receive(Hook), .{ .keys = keys, .expected = expected[0..keys.len], .hook = hook, .scratch = &scratch }, .{});
 }
 
 fn forget(storage: *Store, tokens: []const mail.DeliveryToken) !void {
@@ -347,9 +359,8 @@ test "Session mail gone sends only the required reverse reply and reused refs ke
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply' AND sender_birth=?1 AND target_birth=?2", .{ old.to.id, sender.id }));
             try std.testing.expectEqual(2, try count(&storage, "SELECT count(*) FROM session_received", .{}));
             try forget(&storage, &.{ deliveries[0].delivered.token, deliveries[1].delivered.token });
-            const second = try receive(&storage, &hook, &keys);
+            const second = try receive(&storage, &hook, keys[0..1]);
             try std.testing.expectEqual(sent[1], second[0].delivered.token.address);
-            try std.testing.expect(second[1] == .empty);
             try std.testing.expectEqual(1, hook.staged);
             try std.testing.expectEqual(3, try count(&storage, "SELECT count(*) FROM session_received", .{}));
         }
@@ -381,6 +392,41 @@ test "Session mail guard loss rolls back the whole cohort including its reverse 
             try std.testing.expectEqual(sent[1], retry[0].delivered.token.address);
             try std.testing.expectEqual(sent[2], retry[1].delivered.token.address);
             try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
+        }
+    }.run);
+}
+
+test "Session mail select settles only the head that was proven" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const pair: protocol.Pair = .{ .from = sender, .to = try installed(&storage) };
+            const vacant_pair: protocol.Pair = .{ .from = sender, .to = vacant };
+            const sent = try post(storage.testingLane(), &.{letter(pair, .event)});
+            const keys = [_]Key{ Key.of(pair), Key.of(vacant_pair) };
+            const heads = try expectedHeads(&storage, &keys);
+            const head = heads[0] orelse return error.TestUnexpectedResult;
+            var hook: Hook = .{};
+            var scratch: mail.Scratch = undefined;
+            const Receive = mail.Receive(Hook);
+            const before = try count(&storage, "SELECT count(*) FROM session_received", .{});
+
+            var moved = head;
+            moved.id += 1;
+            const stale = try transition.apply(storage.testingLane(), Receive, .{ .keys = keys[0..1], .expected = &.{moved}, .hook = &hook, .scratch = &scratch }, .{});
+            try std.testing.expect(stale[0] == .changed);
+            try std.testing.expectEqual(before, try count(&storage, "SELECT count(*) FROM session_received", .{}));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NOT NULL", .{}));
+
+            const proven = try transition.apply(storage.testingLane(), Receive, .{ .keys = keys[0..1], .expected = &.{head}, .hook = &hook, .scratch = &scratch }, .{});
+            try std.testing.expectEqual(sent[0], proven[0].delivered.token.address);
+
+            const absent = try transition.apply(storage.testingLane(), Receive, .{ .keys = keys[1..2], .expected = &.{head}, .hook = &hook, .scratch = &scratch }, .{});
+            try std.testing.expect(absent[0] == .changed);
         }
     }.run);
 }
@@ -418,8 +464,24 @@ pub const Driver = struct {
             }
         };
         var scratch: mail.Scratch = undefined;
+        const heads = try expectedHeads(self.storage, keys);
+        var sent_keys: [ready.credit]Key = undefined;
+        var sent_expected: [ready.credit]protocol.Address = undefined;
+        var sent_slot: [ready.credit]usize = undefined;
+        var sent: usize = 0;
+        for (keys, heads[0..keys.len], 0..) |key, head, slot| {
+            const address = head orelse continue;
+            sent_keys[sent] = key;
+            sent_expected[sent] = address;
+            sent_slot[sent] = slot;
+            sent += 1;
+        }
+        var results: mail.Results = @splat(.empty);
         var tentative = hook.*;
-        const results = try self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = keys, .hook = &tentative, .scratch = &scratch }, hook.*, faults });
+        if (sent > 0) {
+            const written = try self.storage.queue().write(Job.commit, self.storage.testingLane(), .{ Receive.Input{ .keys = sent_keys[0..sent], .expected = sent_expected[0..sent], .hook = &tentative, .scratch = &scratch }, hook.*, faults });
+            for (written[0..sent], sent_slot[0..sent]) |result, slot| results[slot] = result;
+        }
         hook.* = tentative;
         if (lose) {
             for (keys) |key| self.queue.finish(key, .retry);
@@ -437,6 +499,7 @@ pub const Driver = struct {
         for (keys, 0..) |key, slot| self.queue.finish(key, switch (results[slot]) {
             .blocked => .blocked,
             .empty => .empty,
+            .changed => .retry,
             .delivered => .cleaned,
         });
         return keys.len;
@@ -1625,6 +1688,42 @@ test "Session mail marks delivery only after the receive proof is durable and fi
     openAll(&stalls);
     try drainParked(&storage);
     try expectDelivered(&storage, 1);
+}
+
+fn provenHeadCase(case: *testing.Case, with_empty_key: bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
+    defer openAll(&stalls);
+    const live = try installed(&storage);
+    const other = try installedNamed(&storage, "other");
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+    if (with_empty_key) try storage.mailState().pairs.notice(std.heap.c_allocator, Key.of(.{ .from = sender, .to = other }));
+    _ = try reachPark(&storage, &stalls, 0, .discover);
+    try releaseProof(&storage, &stalls[0]);
+    _ = try installedNamed(&storage, "sentinel");
+    holdSync(&storage, &stalls[1]);
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    const selected = try expectParked(&storage, .deliver);
+    try std.testing.expectEqual(@as(usize, if (with_empty_key) 2 else 1), selected.pass.count);
+    if (with_empty_key) _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = other })});
+    try expectPending(&storage);
+    try releaseProof(&storage, &stalls[1]);
+    _ = try storage.pollCapturedForTesting(null, .{});
+    try drainParked(&storage);
+    try expectDelivered(&storage, if (with_empty_key) 2 else 1);
+}
+
+test "Session mail receives only the proven head" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    for ([_]bool{ false, true }) |with_empty_key| try provenHeadCase(&case, with_empty_key);
 }
 
 test "Session mail returns its taken keys when a parked proof is lost" {

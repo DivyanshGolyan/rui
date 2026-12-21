@@ -192,6 +192,7 @@ pub const Envelope = struct {
 };
 
 pub const Preview = struct {
+    address: mail.Address,
     kind: mail.Kind,
     fresh: bool,
     value: @FieldType(Envelope, "value"),
@@ -212,13 +213,13 @@ pub fn preview(a: anytype, keys: []const ready.Key, work: *Scratch, out: []?Prev
         const envelope = try Envelope.read(row, keys[row.slot]);
         const verdict = verdictFor(row, envelope);
         if (verdict == .damaged) return error.CorruptStore;
-        out[row.slot] = .{ .kind = envelope.kind, .fresh = verdict == .apply, .value = envelope.value };
+        out[row.slot] = .{ .address = envelope.address, .kind = envelope.kind, .fresh = verdict == .apply, .value = envelope.value };
     }
 }
 
 pub const Effect = union(enum) { blocked, apply: ?payload.Value };
 pub const DeliveryToken = struct { address: mail.Address };
-pub const Settlement = union(enum) { empty, blocked, delivered: struct { token: DeliveryToken, replied: bool } };
+pub const Settlement = union(enum) { empty, blocked, changed, delivered: struct { token: DeliveryToken, replied: bool } };
 pub const Results = [width]Settlement;
 
 pub const Stage = enum { metadata, payload, effects, blocked, done };
@@ -262,7 +263,7 @@ pub fn Receive(comptime Hook: type) type {
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;
         pub const begin: ?rounds.At = .select;
-        pub const Input = struct { keys: []const ready.Key, hook: *Hook, scratch: *Scratch };
+        pub const Input = struct { keys: []const ready.Key, expected: []const mail.Address, hook: *Hook, scratch: *Scratch };
         pub const Ordinary = error{SetCountMiss};
         pub const Guards = error{ SetCountMiss, CorruptStore, SessionUpdateFailed, StaleActionAttemptBinding, InterruptionTargetChanged, StopSelectionChanged };
         pub const Declined = error{};
@@ -287,6 +288,7 @@ pub fn Receive(comptime Hook: type) type {
             if (ran == null) {
                 if (keys.len > width) return error.TooManyLookupKeys;
                 if (keys.len == 0) return .{ .done = self.results };
+                if (self.input.expected.len != keys.len) return error.CorruptStore;
                 work.* = .{};
                 for (keys, 0..) |key, slot| {
                     if (!session_id.valid(&key.sender) or !session_id.valid(&key.target)) return error.CorruptStore;
@@ -330,6 +332,10 @@ pub fn Receive(comptime Hook: type) type {
                 if (row.slot >= keys.len or self.results[row.slot] != .empty) return error.CorruptStore;
                 var envelope = try Envelope.read(row, keys[row.slot]);
                 const address = envelope.address;
+                if (!address.eql(self.input.expected[row.slot])) {
+                    self.results[row.slot] = .changed;
+                    continue;
+                }
                 const through = rsql.Positive.optional(row.through_id) orelse 0;
                 const verdict = verdictFor(row, envelope);
                 var reply: ?payload.Value = null;
@@ -359,6 +365,9 @@ pub fn Receive(comptime Hook: type) type {
                 }
                 if (reply) |value| _ = try work.replies.add(r, .{ .pair = address.pair.reversed(), .kind = .reply, .value = value });
                 self.results[row.slot] = .{ .delivered = .{ .token = .{ .address = address }, .replied = reply != null } };
+            }
+            for (self.results[0..keys.len]) |*result| {
+                if (result.* == .empty) result.* = .changed;
             }
         }
 
@@ -430,7 +439,7 @@ test "mail cohorts admit targets for receipt and senders for cleanup before the 
     const bc: mail.Pair = .{ .from = b, .to = c };
     var scratch: Scratch = undefined;
     var hook: void = {};
-    const receive: Receive(void) = .{ .input = .{ .keys = &.{ .of(ab), .of(bc) }, .hook = &hook, .scratch = &scratch } };
+    const receive: Receive(void) = .{ .input = .{ .keys = &.{ .of(ab), .of(bc) }, .expected = &.{ .{ .pair = ab, .id = 4 }, .{ .pair = bc, .id = 5 } }, .hook = &hook, .scratch = &scratch } };
     const forget: Forget = .{ .input = &.{ .{ .address = .{ .pair = ab, .id = 4 } }, .{ .address = .{ .pair = bc, .id = 5 } } } };
     const targets: Unit = .{ .cohort = receive.cohort() };
     const senders: Unit = .{ .cohort = forget.cohort() };

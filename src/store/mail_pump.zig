@@ -225,7 +225,8 @@ pub fn measureForTesting(db: *Store, meter: anytype, pair: protocol.Pair, hook: 
     try db.queue().run(mail_round.mailPreflightHeld, db.bindTo(&keys[0].target), .{ &keys, scratch, &preview, &bindings, arena.allocator() });
     try meter.stop(.mailPreflight);
     meter.start();
-    const results = try mail_round.receiveWrite(db, @TypeOf(hook.*), &keys, hook, .{});
+    const head = preview[0] orelse return error.CorruptStore;
+    const results = try mail_round.receiveWrite(db, @TypeOf(hook.*), &keys, &[_]protocol.Address{head.address}, hook, .{});
     try db.settle();
     const result = results[0].delivered;
     try meter.stop(.receiveMail);

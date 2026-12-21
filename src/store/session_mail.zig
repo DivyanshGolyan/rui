@@ -19,7 +19,14 @@ pub const Pair = struct {
     }
 };
 
-pub const Address = struct { pair: Pair, id: u64 };
+pub const Address = struct {
+    pair: Pair,
+    id: u64,
+
+    pub fn eql(a: Address, b: Address) bool {
+        return a.id == b.id and a.pair.from.eql(b.pair.from) and a.pair.to.eql(b.pair.to);
+    }
+};
 
 pub const Kind = enum { create, stop, ending, input, event, owed, message, approval, reply };
 
