@@ -302,12 +302,10 @@ fn configure(io: Io, home: []const u8, action: storage.Action) !void {
     const next = try storage.configure(io, path, action);
     if (terminal_path) |current| {
         if (!std.mem.eql(u8, current, path)) return;
-        const sampling_matches = switch (action) {
-            .memory => sampling.load(.acquire),
-            .timings => !sampling.load(.acquire),
-            else => true,
-        };
-        if (enabled() and next.enabled and sampling_matches and writing_generation.load(.acquire) == next.generation) return;
+        if (enabled() and next.enabled and writing_generation.load(.acquire) == next.generation) {
+            if (action == .memory or action == .timings) try refreshSampling(io, current, next.generation);
+            return;
+        }
         if (!stopWriter()) reportFailure();
         if (next.enabled) try startWriter(io, current, next.generation, .follow);
     }
@@ -646,6 +644,54 @@ test "profile modes reconcile an open client with CLI changes and retain both hi
     try t.expectEqual(1, off.memory_profile.records);
     try setMode(t.io, home, .timings);
     try t.expect(!requestMemory(begin()));
+}
+
+test "profile memory transitions keep queued and in-flight timings until Off" {
+    const t = std.testing;
+    if (!@import("os").supported) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try filePath(home, &path_buf);
+    try setMode(t.io, home, .timings);
+    try start(t.io, home);
+    defer stop();
+    const Attempt = @import("client.zig").Attempt;
+    var attempts: [2]Attempt = undefined;
+    var cutoff: u64 = 0;
+    for ([_]Mode{ .timings_memory, .timings }, &attempts) |mode, *attempt| {
+        attempt.* = Attempt.begin(t.io);
+        attempt.memory = requestMemory(attempt.start);
+        try t.expectEqual(mode == .timings, attempt.memory);
+        end(attempt.start, .paint, attempt.id);
+        try setMode(t.io, home, mode);
+        if (mode == .timings) cutoff = (try storage.memory(t.io, path, t.allocator, 0)).status.records;
+        attempt.finish();
+    }
+    try t.expect(!requestMemory(begin() + memory.interval_ns));
+    try t.expect(stopChecked());
+    try t.expectEqual(cutoff, (try storage.memory(t.io, path, t.allocator, 0)).status.records);
+    try start(t.io, home);
+    const prior = Attempt.begin(t.io);
+    try setMode(t.io, home, .off);
+    try t.expectEqual(0, begin());
+    try setMode(t.io, home, .timings);
+    prior.finish();
+    try t.expect(stopChecked());
+    const history = try storage.read(t.io, path, t.allocator, 10);
+    defer t.allocator.free(history.records);
+    try t.expectEqual(6, history.records.len);
+    try t.expectEqual(0, history.status.dropped);
+    for (history.records, 0..) |record, index| {
+        const attempt = attempts[index / 3];
+        const phase = ([_]Phase{ .paint, .client_attempt, .host_unavailable })[index % 3];
+        try t.expectEqual(phase, record.phase);
+        try t.expectEqual(attempt.id, record.attempt);
+        try t.expectEqual(history.records[0].participant, record.participant);
+        if (phase != .host_unavailable) try t.expectEqual(attempt.start, record.start_ns);
+    }
 }
 
 test "profile modes follow external memory changes while timings stay enabled" {
