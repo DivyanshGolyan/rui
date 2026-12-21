@@ -16,7 +16,6 @@ import threading
 import time
 
 import host_process
-import os_semantics
 from host_process import HostDiagnostics, PauseGate, PeerCensus, ReleaseGate, canonical_fixture_root, dispose_all, fixture_workspace, preserve_failure_metadata, retain_failure_state, stop_process, wait_for_execution_release
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 from model_fixture import (
@@ -50,7 +49,6 @@ def seed_future_retries(store, sessions):
 
 def report_retry_rows(store, endpoint, host, processes):
     print(f"now_ms={int(time.time() * 1000)} monotonic={time.monotonic():.3f} request_times={endpoint.request_times}", file=sys.stderr)
-    print(f"Host {host.pid} waits:\n{os_semantics.thread_waits(host.pid)}", file=sys.stderr)
     stop_host(host)
     processes.remove(host)
     database = sqlite3.connect(f"file:{store / 'rui.sqlite3'}?mode=ro", uri=True)

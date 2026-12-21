@@ -44,11 +44,12 @@ else
 fi
 
 cases() {
-    run_case execution-exclusive admission sh "$directory/admission_integration.sh" "$release_safe"
     if [ -n "$parallel_execution" ]; then
-        run_case execution dispatch-independent python3 "$directory/dispatch_integration.py" "$pause_binary" independent
-        run_case execution dispatch python3 "$directory/dispatch_integration.py" "$pause_binary" core
-    else
+        run_case execution-exclusive dispatch-independent python3 "$directory/dispatch_integration.py" "$pause_binary" independent
+        run_case execution-exclusive dispatch python3 "$directory/dispatch_integration.py" "$pause_binary" core
+    fi
+    run_case execution-exclusive admission sh "$directory/admission_integration.sh" "$release_safe"
+    if [ -z "$parallel_execution" ]; then
         run_case execution dispatch python3 "$directory/dispatch_integration.py" "$pause_binary"
     fi
     run_case execution read-image python3 "$directory/read_image_integration.py" "$release_safe"

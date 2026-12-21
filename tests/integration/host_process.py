@@ -550,7 +550,7 @@ def claimed_endpoint(path, deadline):
 
     try:
         lock_fd = wait_for(claim, "interface directory lock", deadline=deadline,
-                           drain=False, ready=lambda fd: fd is not None)
+                           drain=False, ready=lambda fd: fd is not None, hosts=False)
     except WaitTimeout as error:
         if acquired is not None:
             os.close(acquired)
@@ -594,10 +594,40 @@ class WaitTimeout(AssertionError):
 
 
 WAIT_HOOKS = []
+_live_hosts = {}
+_live_hosts_lock = threading.Lock()
+
+
+def _register_host(process):
+    with _live_hosts_lock:
+        _live_hosts[id(process)] = process
+
+
+def _retire_host(process):
+    with _live_hosts_lock:
+        _live_hosts.pop(id(process), None)
+
+
+def host_waits(pids=()):
+    with _live_hosts_lock:
+        live = {process.pid for process in _live_hosts.values() if process.poll() is None}
+    pids = sorted(live.union(pid for pid in pids if pid is not None))
+    reports = dict.fromkeys(pids, "no sample within 35s")
+
+    def sample(pid):
+        reports[pid] = os_semantics.thread_waits(pid)
+
+    # macOS: each `sample` takes about a second, so sample every Host at once.
+    samplers = [threading.Thread(target=sample, args=(pid,), daemon=True) for pid in pids]
+    for sampler in samplers:
+        sampler.start()
+    for sampler in samplers:
+        sampler.join(35)
+    return "".join(f"\nHost {pid} waits:\n{reports[pid]}" for pid in pids)
 
 
 def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, ready=bool, drain=True,
-             clock=None):
+             clock=None, hosts=True):
     must_finish_in_budget = deadline is not None
     if clock is None:
         clock = time
@@ -625,7 +655,8 @@ def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, 
             clock.sleep(pause)
         now = clock.monotonic()
     raise WaitTimeout(f"timed out waiting for {description} after {now - started:.3f}s; "
-                      f"{observations} observations, slowest {slowest:.3f}s; last observed {value!r}")
+                      f"{observations} observations, slowest {slowest:.3f}s; last observed {value!r}"
+                      + (host_waits() if hosts else ""))
 
 
 def wait_for_execution_release(inspect, deadline):
@@ -696,7 +727,7 @@ _h2_connection_lock = threading.Lock()
 def _opens_with_h2_preface(sock, timeout=5):
     try:
         head = wait_for(lambda: sock.recv(len(H2_PREFACE), socket.MSG_PEEK), "a decisive preface prefix",
-                        timeout=timeout, interval=0.001,
+                        timeout=timeout, interval=0.001, hosts=False,
                         ready=lambda head: not head or not H2_PREFACE.startswith(head) or head == H2_PREFACE)
     except WaitTimeout:
         return False
@@ -1323,6 +1354,7 @@ def stop_process(process, timeout=10, *, seal_observations=True):
         process.wait(timeout=max(0, deadline - time.monotonic()))
     except BaseException as error:
         errors.append(error)
+    _retire_host(process)
     diagnostics = getattr(process, "rui_diagnostics", None)
     for close in (observations.close if observations else None, diagnostics.close if diagnostics else None,
                   process.stdout.close if process.stdout else None, process.stderr.close if process.stderr else None):
@@ -1436,6 +1468,7 @@ def start_ready_process(args, *, timeout=10, required_fields=None, env=None, std
             if pause is not None:
                 pause.close()
             raise
+        _register_host(process)
         if pause is not None:
             try:
                 pause.started(process)

@@ -278,8 +278,8 @@ def raw_request(socket_path, route, body, declared_length=None):
             return read_http_response(connection)
         except TimeoutError as error:
             pid = os_semantics.socket_peer_pid(connection)
-            raise TimeoutError(f"Host {pid} gave no answer to {route}; where it waits:\n"
-                               f"{os_semantics.thread_waits(pid)}") from error
+            raise TimeoutError(f"Host {pid} gave no answer to {route}"
+                               f"{host_process.host_waits([pid])}") from error
     finally:
         connection.close()
 
