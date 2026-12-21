@@ -32,7 +32,17 @@ jobs:
         with:
           targets: ${{ env.TARGETS }}
           publish-caches: 'false'
+      - name: Skip a merge that keeps the table's keys
+        id: keys
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          set -euo pipefail
+          status=0
+          python3 -B tests/ci/rsql_table.py keys --zig "$(command -v zig)" || status=$?
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [ "$status" != 0 ] && [ "$status" != 3 ]; then exit "$status"; fi
       - name: Add swap for the collect build
+        if: ${{ steps.keys.outputs.status != '0' }}
         run: |
           set -euo pipefail
           sudo swapoff -a || true
@@ -45,6 +55,7 @@ jobs:
           free -m
       - name: Compare the table with a collect build
         id: check
+        if: ${{ steps.keys.outputs.status != '0' }}
         run: |
           set -euo pipefail
           (while sleep 60; do echo "memory: $(free -m | awk '/Mem:/ {m=$3 " MiB used of " $2} /Swap:/ {s=$3 " MiB swap used of " $2} END {print m ", " s}')"; done) &

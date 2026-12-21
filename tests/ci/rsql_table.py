@@ -4,7 +4,9 @@
     python3 tests/ci/rsql_table.py check      compare statements exactly and matching fixtures with a collect build:
                                               exit 3 when the table is stale, 2 when an entry whose key still
                                               holds renders differently (the key misses an input); 1 is a crash
-    (either takes --zig PATH, the compiler to build with; default zig on PATH)
+    python3 tests/ci/rsql_table.py keys       compare only the table's keys with the build's, compiling no product
+                                              code: exit 3 when either differs; 1 is a crash
+    (each takes --zig PATH, the compiler to build with; default zig on PATH)
 
 A collect build (-Drsql-collect=true) compiles the product and the unit roots on rsql's comptime path, and every
 statement, Store test fixture text and schema value exports what that path produced. This script reads the records back from the binaries
@@ -277,6 +279,21 @@ def unsound_keys(checked_in: str, rendered: str) -> list[str]:
                   and key_of((block, name), old[(block, name)]) == key_of((block, name), new[(block, name)]))
 
 
+def keys_hold(table: str, checker: str, schema: str) -> bool:
+    schema_block = re.search(r"^pub const schema = struct \{\n(.*?)^\};$", table, re.M | re.S)
+    if not schema_block or re.findall(r'^    pub const key = "([^"]*)";$', schema_block[1], re.M) != [schema]:
+        return False
+    entries = re.findall(r'^    pub const @"(?:[^"\\]|\\.)*": rsql\.(?:TableEntry|FixtureEntry) = (.*)$', table, re.M)
+    checker_then_value_digest = re.compile(r'\.key = \.\{ \.checker = "%s[0-9a-f]{1,16}",' % re.escape(checker))
+    return bool(entries) and all(checker_then_value_digest.search(entry) for entry in entries)
+
+
+def build_keys(zig, root=ROOT):
+    printed = subprocess.run([zig, "build", "rsql-keys"], cwd=root, stdout=subprocess.PIPE, text=True, check=True).stdout
+    keys = dict(line.split(" ", 1) for line in printed.splitlines())
+    return keys["checker"], keys["schema"]
+
+
 def schema_lines(schema, key):
     if set(schema) != set(SCHEMA_VALUES):
         raise ValueError(f"the collect build exported schema values {sorted(schema)}, not {sorted(SCHEMA_VALUES)}")
@@ -393,8 +410,13 @@ def main(argv):
     zig = "zig"
     if len(argv) == 3 and argv[1] == "--zig":
         argv, zig = argv[:1], argv[2]
-    if argv not in (["generate"], ["check"]):
+    if argv not in (["generate"], ["check"], ["keys"]):
         raise SystemExit(__doc__)
+    if argv == ["keys"]:
+        checker, schema = build_keys(zig)
+        hold = keys_hold(TABLE.read_text(), checker, schema)
+        print(f"{TABLE.relative_to(ROOT)}: keys {'hold' if hold else 'are stale'} (checker {checker}, schema {schema})")
+        return 0 if hold else STALE
     text, count, fixtures = formatted(zig, staged(zig))
     if argv == ["generate"]:
         TABLE.write_text(text)

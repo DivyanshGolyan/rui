@@ -65,6 +65,14 @@ fn rsqlKeys(b: *std.Build) RsqlKeys {
     return rsql_keys.?;
 }
 
+pub fn addRsqlKeysStep(b: *std.Build) void {
+    const keys = rsqlKeys(b);
+    const printed = b.addSystemCommand(&.{"cat"});
+    printed.addFileArg(b.addWriteFiles().add("rsql-keys.txt", b.fmt("checker {s}\nschema {s}\n", .{ keys.checker, keys.schema })));
+    printed.has_side_effects = true;
+    b.step("rsql-keys", "Print the statement table's checker and schema keys, compiling no product code").dependOn(&printed.step);
+}
+
 const KeyScope = enum { checker, schema };
 
 fn codeKey(b: *std.Build, scope: KeyScope) []const u8 {
