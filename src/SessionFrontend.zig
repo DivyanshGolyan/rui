@@ -10965,9 +10965,8 @@ test "SessionFrontend Page Up reaches both sides of folded runs under entry and 
     for ([_]struct { last: usize, tool: []const u8, one_run: bool = false }{
         .{ .last = 101, .tool = "tool\n" },
         .{ .last = 102, .tool = "tool\n" },
-        .{ .last = 102, .tool = wide },
-        .{ .last = 1025, .tool = "tool\n", .one_run = true },
-        .{ .last = 1025, .tool = wide, .one_run = true },
+        .{ .last = feed_window.entry_capacity + 160, .tool = "tool\n", .one_run = true },
+        .{ .last = feed_window.byte_capacity / wide.len + 160, .tool = wide, .one_run = true },
     }) |case| {
         const fixture = try FeedFixture.create();
         defer fixture.destroy();
@@ -10983,7 +10982,7 @@ test "SessionFrontend Page Up reaches both sides of folded runs under entry and 
         const visit = visits.accept(held.self.session[0..session_id.bytes].*);
         held.root.visit(.{ .select = visit });
         held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
-        var rows: [1027]FeedFixture.Row = undefined;
+        var rows: [feed_window.entry_capacity + 162]FeedFixture.Row = undefined;
         rows[0] = .{ .key = 1, .text = "Earlier answer\n" };
         var n: usize = 1;
         const prose = [_][]const u8{ "A\nA\nA\nA\n", "B\nB\nB\nB\n", "C\nC\nC\nC\n", "D\nD\n", "E\nE\nE\nE\n", "F\nF\nF\n", "" };

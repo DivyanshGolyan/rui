@@ -645,7 +645,7 @@ fn watchedAdmission(page: *const activity_facts.Page, watched: ?[36]u8) ?@import
 
 fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.Captures, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    if (!FeedScan.considers(shownItem(item), toggled, key)) return null;
+    if (!FeedScan.considers(activity_facts.FeedRole.of(&item.value) != .hidden, toggled, key)) return null;
     var row = rowOf(item.*, key, offset, job.env.session);
     const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{
@@ -680,13 +680,6 @@ fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *
         .tool_result => |result| if (open) try collectImages(job, task, reads, result.content, row),
         else => {},
     }
-}
-
-fn shownItem(item: *const activity_facts.Item) bool {
-    return switch (item.value) {
-        .admission, .received, .user => |message| View.visibleMessage(message),
-        else => true,
-    };
 }
 
 fn messageContent(item: *const activity_facts.Item) content_value.Available {

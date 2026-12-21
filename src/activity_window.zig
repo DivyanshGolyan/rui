@@ -177,7 +177,7 @@ pub const Projection = struct {
     band: Window.Range,
     width: u64 = initial_width,
     pending: ?StepRange = null,
-    ordinary: [Request.items]Cursor = undefined,
+    ordinary: [Request.items]struct { key: Cursor, publication_at: ?u64 } = undefined,
     last: ?Cursor = null,
     corrupt: bool = false,
 
@@ -197,7 +197,7 @@ pub const Projection = struct {
             for (0..count) |offset| {
                 if (page.rowCount() == self.request.limit) return self.more();
                 const ordinal = fact.ordinal + if (self.window.direction == .forward) offset else count - 1 - offset;
-                self.item(.{ .position = fact.position, .ordinal = ordinal });
+                self.item(.{ .position = fact.position, .ordinal = ordinal }, fact.at);
             }
             self.width = initial_width;
             return true;
@@ -246,9 +246,9 @@ pub const Projection = struct {
         return false;
     }
 
-    fn item(self: *Projection, address: Cursor) void {
+    fn item(self: *Projection, address: Cursor, at: ?u64) void {
         const page = self.page;
-        self.ordinary[page.count] = address;
+        self.ordinary[page.count] = .{ .key = address, .publication_at = if (address.ordinal == 0) null else at };
         page.count += 1;
         self.last = address;
     }
@@ -257,7 +257,7 @@ pub const Projection = struct {
         const page = self.page;
         const range = self.pending orelse return;
         self.pending = null;
-        if (range.count == 1) return self.item(range.first);
+        if (range.count == 1) return self.item(range.first, range.first_at);
         page.groups[page.rowCount()] = range;
         self.last = range.boundary(page.direction);
     }
