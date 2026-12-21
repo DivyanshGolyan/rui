@@ -104,34 +104,65 @@ pub const Target = struct {
     }
 };
 
+pub const ReadFailure = enum {
+    invalid,
+    unanswered,
+
+    pub fn of(err: anyerror) ReadFailure {
+        return switch (err) {
+            error.InvalidModelList, error.InvalidResponse, error.ResponseTooLarge => .invalid,
+            else => .unanswered,
+        };
+    }
+};
+
 pub const Lookup = struct {
     target: Target,
     revision: u64,
 
-    pub fn complete(self: Lookup, reply: ?*const Menu) Selection {
-        const offer = if (reply) |menu| menu.offer(self.target.provider, self.target.model.slice()) else null;
-        return .{ .lookup = self, .offer = offer };
+    fn matches(self: *const Lookup, revision: u64, provider: connection.Name, id: []const u8) bool {
+        return self.revision == revision and self.target.matches(provider, id);
+    }
+
+    pub fn complete(self: Lookup, reply: anyerror!*const Menu) Selection {
+        const outcome: Selection.Outcome = if (reply) |menu|
+            .{ .answered = menu.offer(self.target.provider, self.target.model.slice()) }
+        else |err|
+            .{ .failed = .of(err) };
+        return .{ .active = .{ .lookup = self, .outcome = outcome } };
     }
 };
 
 pub const Selection = struct {
-    lookup: ?Lookup = null,
-    offer: ?Offer = null,
+    const Outcome = union(enum) { pending, answered: ?Offer, failed: ReadFailure };
+    const Read = struct { lookup: Lookup, outcome: Outcome };
+    active: ?Read = null,
 
-    fn matches(self: *const Selection, revision: u64, provider: connection.Name, id: []const u8) bool {
-        if (self.lookup) |*lookup| return lookup.revision == revision and lookup.target.matches(provider, id);
-        return false;
+    fn find(self: *const Selection, revision: u64, provider: connection.Name, id: []const u8) ?*const Read {
+        const match = if (self.active) |*active| active else return null;
+        return if (match.lookup.matches(revision, provider, id)) match else null;
     }
 
     pub fn request(self: *Selection, models: Snapshot, wanted: ?Target) ?Lookup {
         const target = wanted orelse return null;
         const menu = models.menu orelse return null;
-        if (self.matches(models.revision, target.provider, target.model.slice())) return null;
+        if (self.find(models.revision, target.provider, target.model.slice()) != null) return null;
         if (menu.sources.get(target.provider) == null) return null;
         const lookup: Lookup = .{ .target = target, .revision = models.revision };
-        self.* = lookup.complete(menu);
-        return if (self.offer == null) lookup else null;
+        const offered = menu.offer(target.provider, target.model.slice());
+        self.active = .{ .lookup = lookup, .outcome = if (offered) |item| .{ .answered = item } else .pending };
+        return if (offered == null) lookup else null;
     }
+
+    pub fn retry(self: *Selection, drawn: Lookup) void {
+        const match = self.find(drawn.revision, drawn.target.provider, drawn.target.model.slice()) orelse return;
+        if (match.outcome == .failed) self.active = null;
+    }
+};
+
+pub const EffortRead = union(enum) {
+    offered: catalog.Efforts,
+    failed: struct { lookup: Lookup, reason: ReadFailure },
 };
 
 pub const Snapshot = struct {
@@ -141,9 +172,24 @@ pub const Snapshot = struct {
     ready: bool = true,
     limited: connection_names.NameSet = .{},
 
+    fn exact(self: *const Snapshot, provider: ?connection.Name, id: []const u8) ?*const Selection.Read {
+        const selection = self.selected orelse return null;
+        return selection.find(self.revision, provider orelse return null, id);
+    }
+
     pub fn offer(self: *const Snapshot, provider: connection.Name, id: []const u8) ?Offer {
-        if (self.selected) |value| if (value.matches(self.revision, provider, id)) return value.offer;
+        if (self.exact(provider, id)) |match| return switch (match.outcome) {
+            .answered => |answer| answer,
+            .pending, .failed => null,
+        };
         return (self.menu orelse &fallback).offer(provider, id);
+    }
+
+    pub fn effortRead(self: *const Snapshot, provider: ?connection.Name, id: []const u8) EffortRead {
+        if (self.exact(provider, id)) |match| {
+            if (match.outcome == .failed) return .{ .failed = .{ .lookup = match.lookup, .reason = match.outcome.failed } };
+        }
+        return .{ .offered = self.efforts(provider, id) };
     }
 
     pub fn efforts(self: *const Snapshot, provider: ?connection.Name, id: []const u8) catalog.Efforts {
@@ -796,8 +842,56 @@ test "an omitted model gets a separate exact offer, including an unrestricted un
         try std.testing.expect(snapshot.efforts(work, id).contains(.high) == known);
         snapshot.revision += 1;
         try std.testing.expect(snapshot.offer(api, id) == null);
-        current = current.request(snapshot, wanted).?.complete(null);
-        try std.testing.expect(current.request(snapshot, wanted) == null);
-        try std.testing.expectEqual(0, snapshot.efforts(api, id).count());
+        try std.testing.expect(current.request(snapshot, wanted) != null);
     }
+}
+
+test "only a failed exact read accepts a retry for its connection, model and menu revision" {
+    const work = connection.Name.parse("work").?;
+    const other = connection.Name.parse("other").?;
+    const id = "unlisted-custom";
+    const policy: connection.Connection = .{
+        .name = work,
+        .label = "Work",
+        .base_url = "http://127.0.0.1/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{},
+        .assign = &.{},
+        .models = .{ .list = .openai, .allow = &.{"allowed-*"} },
+    };
+    const live: model_list.List = .{ .live = .{ .bytes = "allowed-one" } };
+    var menu = try testMenu(&.{.{ .provider = work, .list = live, .catalog_provider = null }});
+    defer menu.deinit(std.testing.allocator);
+    var filtered = try testMenu(&.{.{ .provider = work, .list = live, .catalog_provider = null, .exact = id, .policy = &policy }});
+    defer filtered.deinit(std.testing.allocator);
+    try std.testing.expectEqual(0, filtered.entries.len);
+    const wanted = Target.init(work, id).?;
+    var current: Selection = .{};
+    const snapshot: Snapshot = .{ .menu = &menu, .selected = &current, .revision = 2 };
+    var lookup = current.request(snapshot, wanted).?;
+    for ([_]anyerror{ error.ConnectionResetByPeer, error.InvalidModelList }, [_]ReadFailure{ .unanswered, .invalid }) |err, expected| {
+        current = lookup.complete(err);
+        const failure = snapshot.effortRead(work, id).failed;
+        try std.testing.expectEqual(expected, failure.reason);
+        try std.testing.expectEqual(0, snapshot.efforts(work, id).count());
+        for ([_]Lookup{
+            .{ .target = Target.init(other, id).?, .revision = 2 },
+            .{ .target = Target.init(work, "other-model").?, .revision = 2 },
+            .{ .target = wanted, .revision = 1 },
+        }) |stale| {
+            current.retry(stale);
+            try std.testing.expect(current.request(snapshot, wanted) == null);
+        }
+        current.retry(failure.lookup);
+        lookup = current.request(snapshot, wanted).?;
+        current.retry(failure.lookup);
+        try std.testing.expect(current.request(snapshot, wanted) == null);
+    }
+    current = lookup.complete(&filtered);
+    try std.testing.expectEqual(0, snapshot.effortRead(work, id).offered.count());
+    current.retry(lookup);
+    try std.testing.expect(current.request(snapshot, wanted) == null);
+    try std.testing.expectEqualStrings("allowed-one", menu.entries[0].id);
 }

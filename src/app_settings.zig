@@ -46,6 +46,7 @@ pub const Backend = struct {
     profiling: ?struct { io: std.Io, home: []const u8 } = null,
     memory: ?*const fn (*anyopaque) ?view.Memory = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
+    ask_models: ?*const fn (*anyopaque, view.ModelRequest) void = null,
     pick_startup_model: ?*const fn (*anyopaque, *vxfw.EventContext, connection.Name, []const u8) anyerror!void = null,
     sign_in: ?*const fn (*anyopaque, *vxfw.EventContext, @import("sign_in.zig").Entry) anyerror!void = null,
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
@@ -537,7 +538,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
 fn showEfforts(self: *Self) void {
     const backend = self.backend orelse return;
     const models: ModelChoice.Snapshot = if (backend.models) |read| read(backend.context) else .{};
-    if (self.effort_choices.replace(.of(self.choiceEffort(), self.model(), models.efforts(self.provider(), self.model()), null)) or !self.panel.choosing()) {
+    if (self.effort_choices.replace(.of(self.choiceEffort(), self.model(), models.effortRead(self.provider(), self.model()), null)) or !self.panel.choosing()) {
         self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
     }
 }
@@ -550,8 +551,14 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !
         return ctx.consumeAndRedraw();
     }
     try self.save(ctx, row, switch (row) {
-        .effort => .{
-            .reasoning_effort = if (self.effort_choices.pick(choice).choose) |effort| .{ .set = effort } else .clear,
+        .effort => switch (self.effort_choices.pick(choice)) {
+            .retry => |drawn| {
+                const backend = self.backend.?;
+                if (backend.ask_models) |ask| ask(backend.context, .{ .retry = drawn });
+                return self.showEfforts();
+            },
+            .choose => |level| .{ .reasoning_effort = if (level) |effort| .{ .set = effort } else .clear },
+            .new_session => unreachable,
         },
         .permissions => .{ .permission_mode = .{ .set = setting_words.permissionAt(choice) } },
         .model, .notifications, .version, .memory, .profiling, .keys, .connections, .mcp => unreachable,

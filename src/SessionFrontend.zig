@@ -423,7 +423,7 @@ pub const Lender = struct {
     configure_keys: ?*const fn (*anyopaque, *[overview_view.max_requests]@import("configure_outcome.zig").Original) usize = null,
     configure_latest: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
-    ask_models: ?*const fn (*anyopaque) void = null,
+    ask_models: ?*const fn (*anyopaque, overview_view.ModelRequest) void = null,
     chat_reads: ?*const fn (*anyopaque) overview_view.ChatReads = null,
     image_store: ?*const fn (*anyopaque) ?draft_image_store.Store = null,
     take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
@@ -689,7 +689,7 @@ fn hasEffort(self: *const Self) bool {
 fn prepareFooterChoice(self: *Self) void {
     self.app_info.closeStandaloneChoice();
     if (self.prospective != null) {
-        if (self.footer.waitsForModels()) if (self.lender.ask_models) |ask| ask(self.lender.context);
+        if (self.footer.waitsForModels()) if (self.lender.ask_models) |ask| ask(self.lender.context, .list);
         return;
     }
     if (self.panel.statusPage() != null) self.app_info.refresh();
@@ -846,9 +846,9 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
         fn models(raw: *anyopaque) ModelChoice.Snapshot {
             return owner(raw).currentModels();
         }
-        fn askModels(raw: *anyopaque) void {
+        fn askModels(raw: *anyopaque, request: overview_view.ModelRequest) void {
             const frontend = owner(raw);
-            if (frontend.lender.ask_models) |ask| ask(frontend.lender.context);
+            if (frontend.lender.ask_models) |ask| ask(frontend.lender.context, request);
         }
     };
     return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .models = Backend.models, .ask_models = Backend.askModels, .choose_draft = Backend.chooseDraft };
