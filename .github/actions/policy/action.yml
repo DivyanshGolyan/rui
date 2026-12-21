@@ -20,19 +20,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Determine whether caller inventory needs its pinned-stdlib bootstrap
-      id: caller-bootstrap
-      shell: bash
-      run: |
-        needed=$(python3 -B tests/ci/caller_errors.py --bootstrap-needed)
-        echo "needed=$needed" >> "$GITHUB_OUTPUT"
-    - uses: ./.github/actions/setup
-      if: ${{ steps.caller-bootstrap.outputs.needed == 'true' }}
-      with:
-        targets: '[]'
-        compiled: 'true'
-        cold: 'true'
-        publish-caches: 'false'
     - name: Run the policy checks
       id: policy
       shell: bash

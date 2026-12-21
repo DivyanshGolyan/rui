@@ -1870,24 +1870,7 @@ fi
                     self.assertNotIn('uses: ./.github/actions/setup', policy)
                     self.assertIn('uses: ./.github/actions/policy', policy)
                     composite = Path('.github/actions/policy/action.yml').read_text()
-                    bootstrap_steps = re.findall(
-                        r'(?m)^    - uses: \./\.github/actions/setup\n(?:      .*\n)*', composite)
-                    self.assertEqual(len(bootstrap_steps), 1)
-                    self.assertEqual(composite.count('uses: ./.github/actions/setup'), 1)
-                    bootstrap = bootstrap_steps[0]
-                    self.assertEqual([line.strip() for line in bootstrap.splitlines()
-                                      if line.strip() and not line.lstrip().startswith('#')], [
-                        '- uses: ./.github/actions/setup',
-                        "if: ${{ steps.caller-bootstrap.outputs.needed == 'true' }}",
-                        'with:',
-                        "targets: '[]'",
-                        "compiled: 'true'",
-                        "cold: 'true'",
-                        "publish-caches: 'false'",
-                    ])
-                    self.assertIn('id: caller-bootstrap', composite)
-                    self.assertIn('python3 -B tests/ci/caller_errors.py --bootstrap-needed', composite)
-                    workflow = workflow.replace(bootstrap, '', 1)
+                    self.assertNotIn('uses: ./.github/actions/setup', composite)
                     producer = re.search(r'(?ms)^  linux_build:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     diagnostic_gate = ("publish-caches: ${{ github.ref == 'refs/heads/main' && "
                                        "!(github.event_name == 'workflow_dispatch' && inputs.cache_profile) }}")
