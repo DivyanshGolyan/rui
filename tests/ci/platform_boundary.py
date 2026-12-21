@@ -77,7 +77,7 @@ def zig_sites(source):
     tokens = [m.group() for m in ZIG_TOKEN.finditer(source) if not m.group().startswith(("//", "\\\\"))]
     sites = 0
     lifecycle_calls = {
-        'HostLifecycle.zig': {"observe", "activate", "awaitRetirement"},
+        'HostLifecycle.zig': {"observe", "activate"},
         'host_coordinator.zig': {"restart", "restartAll", "run"},
         'host_restart_all.zig': {"discover", "restart", "run"},
         'host_identity.zig': {"generation", "peer", "retired", "snapshot"},

@@ -257,6 +257,16 @@ pub fn isToken(bytes: []const u8) bool {
     return true;
 }
 
+pub fn isFieldValue(value: []const u8) bool {
+    for (value) |byte| {
+        if (byte != ' ' and byte != '\t' and (byte < 0x21 or byte > 0x7e)) return false;
+    }
+    if (value.len == 0) return true;
+    const first = value[0];
+    const last = value[value.len - 1];
+    return first != ' ' and first != '\t' and last != ' ' and last != '\t';
+}
+
 fn framing(head: Head) Error!State {
     var length: ?u64 = null;
     var chunked = false;
@@ -647,4 +657,13 @@ test "a response head is reusable only when framed and not closing" {
         .{ .status = 200, .fields = "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", .want = false },
     };
     for (rows) |row| try std.testing.expectEqual(row.want, (Head{ .status = row.status, .fields = row.fields }).reusable());
+}
+
+test "a field name is a token and a value is printable ASCII without outer whitespace" {
+    for ([_][]const u8{ "Bad Name", "" }) |name| try std.testing.expect(!isToken(name));
+    for ([_][]const u8{ "Authorization", "X-Empty", "X" }) |name| try std.testing.expect(isToken(name));
+    for ([_][]const u8{ "a\r\nInjected: 1", " padded", "padded\t", "caf\xc3\xa9", "nul\x00" }) |value| {
+        try std.testing.expect(!isFieldValue(value));
+    }
+    for ([_][]const u8{ "Bearer abc.def", "" }) |value| try std.testing.expect(isFieldValue(value));
 }

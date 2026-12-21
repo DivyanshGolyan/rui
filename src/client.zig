@@ -1004,21 +1004,17 @@ test "a draining stop reply carries its deadline, and nothing else parses as one
 }
 
 pub fn hostStatus(io: std.Io, store_path: []const u8) protocol_reply.HostStatus {
-    return hostStatusUntil(io, store_path, null);
+    const paths = platform.resolveClientPaths(io, store_path) catch |err| return switch (err) {
+        error.FileNotFound => .unavailable,
+        else => .access_failure,
+    };
+    return hostStatusAt(io, &paths, null);
 }
 
 pub fn resolveClientPaths(io: std.Io, supplied: []const u8) !platform.Paths {
     var paths = try platform.resolveClientPaths(io, supplied);
     if (paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice())) try resolveMysqlIdentity(io, &paths);
     return paths;
-}
-
-pub fn hostStatusUntil(io: std.Io, store_path: []const u8, deadline: ?i128) protocol_reply.HostStatus {
-    const paths = platform.resolveClientPaths(io, store_path) catch |err| return switch (err) {
-        error.FileNotFound => .unavailable,
-        else => .access_failure,
-    };
-    return hostStatusAt(io, &paths, deadline);
 }
 
 fn upgradePaths(io: std.Io, paths: *const platform.Paths) platform.Paths {
@@ -1077,25 +1073,6 @@ pub fn observeHostProcessAt(io: std.Io, paths: *const platform.Paths, deadline: 
     return switch (try readHostControlAt(io, &identified, deadline, .strict)) {
         .compatible => |observed| .{ .ready = observed.info, .pid = observed.pid },
         .incompatible => error.WrongWireVersion,
-    };
-}
-
-pub const HostProcessReading = union(enum) {
-    ready: ObservedHost,
-    incompatible: c_int,
-
-    pub fn pid(self: HostProcessReading) c_int {
-        return switch (self) {
-            .ready => |observed| observed.pid,
-            .incompatible => |peer| peer,
-        };
-    }
-};
-
-pub fn observeHostProcessForUpgrade(io: std.Io, store_path: []const u8, deadline: ?i128) !HostProcessReading {
-    return switch (try readHostControl(io, store_path, deadline, .upgrade)) {
-        .compatible => |observed| .{ .ready = .{ .ready = observed.info, .pid = observed.pid } },
-        .incompatible => |peer| .{ .incompatible = peer.pid },
     };
 }
 
@@ -1752,9 +1729,9 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                 .activation_body_version,
                 .activation_wrong_store,
                 .activation_oversize,
-                => return switch (try observeHostProcessForUpgrade(io, root, null)) {
-                    .ready => |observed| .{ .current = .{ .foreign = false, .facts = .{ .instance = observed.ready.instance, .store = observed.ready.store, .settings_digest = observed.ready.settings_digest }, .pid = observed.pid } },
-                    .incompatible => |pid| .{ .incompatible = pid },
+                => return switch (try readHostControl(io, root, null, .upgrade)) {
+                    .compatible => |observed| .{ .current = localHostControl(observed) },
+                    .incompatible => |peer| .{ .incompatible = peer.pid },
                 },
                 .strict, .strict_503 => if (observeHostProcess(io, root, null)) |_| return error.TestUnexpectedResult else |err| return err,
                 else => return .{ .current = try observeHostForUpgrade(std.testing.allocator, io, root, null) },
@@ -1962,7 +1939,7 @@ test "MySQL Host status bypasses filesystem locks and lock ownership stays unkno
     try std.testing.expectEqual(@as(c_int, 0), RuntimeHint.setenv("RUI_RUNTIME_DIR", runtime, 1));
     const store_id = "0123456789abcdef0123456789abcdef";
     try std.testing.expectEqual(HostLockState.failure, hostLockState(io, store_id));
-    try std.testing.expectEqual(std.meta.Tag(protocol_reply.HostStatus).owned_unavailable, std.meta.activeTag(hostStatusUntil(io, store_id, null)));
+    try std.testing.expectEqual(std.meta.Tag(protocol_reply.HostStatus).owned_unavailable, std.meta.activeTag(hostStatus(io, store_id)));
     try endpoint.retire();
     claimed = false;
     lease.release();
@@ -1977,7 +1954,7 @@ test "SQLite Host lock evidence preserves free held and failed probes" {
     defer tmp.cleanup();
     const root = tmp.root[0..tmp.root_len];
     try std.testing.expectEqual(HostLockState.free, hostLockState(io, root));
-    try std.testing.expect(hostStatusUntil(io, root, null) == .unavailable);
+    try std.testing.expect(hostStatus(io, root) == .unavailable);
     var lease = try platform.StoreLease.acquire(io, root);
     var leased = true;
     defer if (leased) lease.release();
@@ -1988,7 +1965,7 @@ test "SQLite Host lock evidence preserves free held and failed probes" {
     try tmp.dir.deleteFile(io, "host.lock");
     try tmp.dir.createDir(io, "host.lock", .fromMode(0o700));
     try std.testing.expectEqual(HostLockState.failure, hostLockState(io, root));
-    try std.testing.expect(hostStatusUntil(io, root, null) == .access_failure);
+    try std.testing.expect(hostStatus(io, root) == .access_failure);
 }
 
 fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
@@ -2148,40 +2125,6 @@ pub fn captureModelInterruption(io: std.Io, input: ModelInterruptionInput, targe
     try protocol_reply.validateIdentityInputs(location.key, input.session);
     if (input.turn_id == 0 or input.operation_id == 0) return error.InvalidTarget;
     return writeModelInterruptionCapture(io, &paths, input, location);
-}
-
-pub fn observeCommand(
-    io: std.Io,
-    store_path: []const u8,
-    key: []const u8,
-    since: ?protocol_reply.SessionToken,
-    reply_buffer: *ObservationBuffer,
-) !protocol_reply.ObservationReply {
-    return (Requests{ .io = io }).observeCommand(store_path, key, since, reply_buffer);
-}
-
-pub fn observeMessage(io: std.Io, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
-    return (Requests{ .io = io }).observeMessage(address);
-}
-
-pub fn readResult(
-    io: std.Io,
-    store_path: []const u8,
-    key: []const u8,
-    destination: std.Io.File,
-    reply_buffer: *ReplyBuffer,
-) !protocol_reply.ResultReadReply {
-    return (Requests{ .io = io }).readResult(store_path, key, destination, reply_buffer);
-}
-
-pub fn readResultStream(
-    io: std.Io,
-    store_path: []const u8,
-    key: []const u8,
-    sink: anytype,
-    reply_buffer: *ReplyBuffer,
-) !protocol_reply.ResultReadReply {
-    return (Requests{ .io = io }).readResultStream(store_path, key, sink, reply_buffer);
 }
 
 fn readResultWithSink(

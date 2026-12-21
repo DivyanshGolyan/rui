@@ -1633,7 +1633,7 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(select(["tests/qualification/linux-memory/results.json"], "review", AVAILABLE)["targets"], [])
 
     def test_real_mcp_sdk_is_selected_with_transport_and_fixture(self):
-        for path in ("src/mcp/Listing.zig", "src/http1/request.zig",
+        for path in ("src/mcp/Listing.zig", "src/http1/Parser.zig",
                      "tests/integration/mcp_sdk/server.mjs",
                      "tests/integration/mcp_sdk/package-lock.json"):
             targets = set(select([path], "review", AVAILABLE)["targets"])
