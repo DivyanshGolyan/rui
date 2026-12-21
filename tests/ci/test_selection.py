@@ -1919,7 +1919,9 @@ fi
                     stock = re.search(r'(?ms)^  stock_maker_arm:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     self.assertEqual(stock.count("publish-caches: 'false'"), 1)
                     self.assertIn("publish-maker: 'true'", stock)
-                    self.assertNotIn("save-only:", stock)
+                    self.assertIn("github.ref == 'refs/heads/main'", stock)
+                    self.assertEqual(stock.count("publish-compiler: 'true'"), 1)
+                    self.assertEqual(stock.count("save-only: 'true'"), 1)
                     workflow = workflow.replace(stock, stock.replace("publish-caches: 'false'", ''), 1)
                 self.assertNotIn('publish-caches', workflow, f'{path.name} native checks must keep publishing')
         self.assertNotIn('actions/cache', Path('.github/actions/setup/action.yml').read_text())
