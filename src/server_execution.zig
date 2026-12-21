@@ -1305,6 +1305,8 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     defer run.shared.store.commitWake().store(null, .release);
     const deferral = run.shared.store.queue().deferOnThisThread();
     defer deferral.end();
+    const ownership = run.shared.store.mailOwnership();
+    defer ownership.end();
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);

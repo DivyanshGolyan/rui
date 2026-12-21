@@ -9,6 +9,7 @@ const mail = @import("domain/mail.zig");
 const tree = @import("domain/tree_mail.zig");
 const creation = @import("domain/creation_mail.zig");
 const commands = @import("domain/command.zig");
+const mail_seat = @import("mail_seat.zig");
 const claims = @import("domain/birth_claim.zig");
 const codec = @import("domain/frozen_creation.zig");
 const content = @import("domain/content.zig");
@@ -26,14 +27,17 @@ pub const driver: @FieldType(Store, "mail") = .{
 };
 
 fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
+    return mail_seat.serve(db, pollBody, .{ db, bind, prepared, faults });
+}
+
+fn pollBody(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
     const self = db.mailState();
-    self.mutex.lockUncancelable(db.io);
-    defer self.mutex.unlock(db.io);
+    const ran = mail_seat.runQueued(db, self);
     const idle = self.cursor == null and self.held == null;
     const pairs = self.pairs.pending();
     const waiting = self.results_waiting or pairs.blocked;
     const start = idle and (self.notice_pending.swap(false, .acquire) or (waiting and self.generation != db.commitGeneration()));
-    if (!start and idle and !pairs.queued) return false;
+    if (!start and idle and !pairs.queued) return ran;
     errdefer if (start) self.notice_pending.store(true, .release);
     if (db.commitGeneration() != db.settledGeneration()) try db.settle();
     var remaining: usize = ready.credit;
@@ -66,7 +70,7 @@ fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Fault
     }
     const pass = self.pairs.takeUpTo(remaining);
     if (try deliverPass(db, &self.pairs, &pass, bind, prepared, faults)) more = true;
-    return more;
+    return more or ran;
 }
 
 fn deliverPass(db: *Store, pairs: *ready.Ready, pass: *const ready.Pass, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
@@ -360,13 +364,14 @@ fn Producer(comptime T: type) type {
         }
 
         fn submit(db: *Store, input: T.Input, faults: core.Faults) !T.Result {
-            const pump = db.mailState();
             var buffer: [128]u8 = undefined;
             const submission = submissionFor(T, input, &buffer);
             const lane = try destination(db, input, submission);
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
-            pump.mutex.lockUncancelable(db.io);
-            defer pump.mutex.unlock(db.io);
+            return mail_seat.serve(db, drive, .{ db, lane, pending, input, faults });
+        }
+
+        fn drive(db: *Store, lane: *Lane, pending: Submission, input: T.Input, faults: core.Faults) !T.Result {
             var plan: ?commands.CreatePlan = null;
             const outcome = try db.queue().write(reserve, lane, .{ pending, input, &plan, faults });
             const fresh = outcome == .posted;
