@@ -233,7 +233,7 @@ def unsupported_model(root):
     state.mkdir(mode=0o700)
     image = state / "image.png"
     image.write_bytes((fixture.ROOT / "src/codecs/fixtures/image-input/pixel.png").read_bytes())
-    endpoint = fixture.SuccessEndpoint([])
+    endpoint = fixture.SuccessEndpoint([fixture.sse_answer("text-only", "reason", "message", "received")[0]])
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     thread.start()
     processes = []
@@ -245,9 +245,14 @@ def unsupported_model(root):
             "--connection", "images", "--model", text_only_model(catalog_provider="azure"), "--tools", "none",
             "--text", "image", "--image", image)
         assert result["answer"]["status"] == "accepted", result
-        observed, _ = wait_message(store, "message")
-        assert observed["state"] == "failed" and observed["result"]["code"] == "model_image_input_unsupported", observed
-        assert endpoint.requests == [], endpoint.requests
+        observed, answer = wait_message(store, "message")
+        assert observed["state"] == "completed" and answer == b"received", observed
+        assert len(endpoint.requests) == 1, endpoint.requests
+        parts = user_parts(json.loads(endpoint.requests[0]))
+        assert parts == [
+            {"type": "input_text", "text": "image"},
+            {"type": "input_text", "text": "[Image omitted: this model does not accept images.]"},
+        ], parts
     finally:
         fixture.dispose_dispatch(processes, {endpoint: thread}, [])
 
