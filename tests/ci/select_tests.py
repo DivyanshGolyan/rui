@@ -55,7 +55,8 @@ MODULES = {
     "wire_identity": "openapi.json",
 }
 PACKAGES = {"std", "builtin", "pele", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
-            "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition"}
+            "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition",
+            "store_sources"}
 
 PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http", "test-pg"})
 
@@ -593,6 +594,7 @@ VAXIS_CLIPBOARD_TARGETS = ("test-native", "test-vaxis-clipboard", "human-cli-int
 BUILD_MODULES = {
     "build/product.zig": BUILD_HUB,
     "build/ci.zig": BUILD_HUB,
+    "build/store_sources.zig": BUILD_HUB,
     "build/screen.zig": ("check-full", "skills-integration", "upgrade-integration"),
     "build/unit.zig": ("test", "test-full", "test-logic", "test-http", "test-pg", "mysql-wire-integration"),
     FIXTURE_TABLE: tuple(sorted(step for step, owner in build_files.steps().items() if owner == FIXTURE_TABLE)),
@@ -1177,7 +1179,7 @@ def has_mysql_leg(source):
         for path in production_imports(source, tests=True))
 
 
-MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.session.")
+MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.round_budget.", "store.tests.session.")
 STORE_TESTS = "src/store/tests/"
 
 
