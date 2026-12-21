@@ -1072,57 +1072,36 @@ pub const Store = struct {
         std.debug.assert(follow == null or set.len == 1);
         if (set.len == 0) return;
         var executors: [compiled_lanes]BatchExecutor = undefined;
-        var plans: [compiled_lanes]?write_batch.FinishPlan = @splat(null);
-        var cuts: [compiled_lanes]?Syncer.Cut = @splat(null);
-        var outcomes: [compiled_lanes]anyerror!void = undefined;
+        var begun: [compiled_lanes]?BatchExecutor.Begun = @splat(null);
+        var closing: [compiled_lanes]GroupCommit = undefined;
         for (set, ok, 0..) |lane, *done, i| {
             std.debug.assert(lane.host.queue().owned());
             rewindLost(lane);
             done.* = true;
-            outcomes[i] = {};
             if (!write_batch.outlived(lane.shard.batch)) continue;
             executors[i] = .{ .lane = lane, .follow = follow };
-            const plan: write_batch.FinishPlan = write_batch.finish(lane.shard.batch, null);
-            if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(null, cause);
-            cuts[i] = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
-            plans[i] = plan;
-            write_batch.beginFinish(&executors[i], plan);
+            begun[i] = executors[i].beginGroup(null, cause, &closing[i]);
         }
-        var closing: [compiled_lanes]GroupCommit = undefined;
         var members: [compiled_lanes]engine_api.Member = undefined;
-        var in_set: [compiled_lanes]bool = @splat(false);
         var member_count: usize = 0;
         var lead: ?*Lane = null;
         for (set, 0..) |lane, i| {
-            const plan = plans[i] orelse continue;
-            if (plan.result != .commit) continue;
-            if (lane.engine != .mysql) {
-                outcomes[i] = executors[i].finishCommit();
-                continue;
-            }
-            closing[i].start(lane, follow) catch |err| {
-                outcomes[i] = err;
-                continue;
-            };
+            const started = if (begun[i]) |state| state.started else false;
+            if (!started) continue;
             members[member_count] = engine_api.Member.of(GroupCommit, &closing[i], &lane.engine);
             member_count += 1;
-            in_set[i] = true;
             lead = lead orelse lane;
         }
         if (lead) |first| Lane.driveMembers(first, members[0..member_count]);
-        for (0..set.len) |i| if (in_set[i]) {
-            if (closing[i].executor.failure) |err| {
-                outcomes[i] = err;
-            } else {
-                outcomes[i] = {};
-            }
-        };
+        for (0..set.len) |i| {
+            const started = if (begun[i]) |state| state.started else false;
+            if (started) if (closing[i].executor.failure) |err| {
+                begun[i].?.outcome = err;
+            };
+        }
         for (set, 0..) |lane, i| {
-            const plan = plans[i] orelse continue;
-            const finished = write_batch.endFinish(&executors[i], plan, outcomes[i]);
-            if (finished) if (cuts[i]) |cut| lane.landGroupTickets(cut);
-            if (plan.result != .hold) executors[i].endTransaction();
-            lane.releaseBulkMemory(.batch_finished);
+            const state: BatchExecutor.Begun = begun[i] orelse continue;
+            const finished = executors[i].endGroup(state);
             ok[i] = finished;
             if (!finished) rewindLost(lane);
         }
@@ -5125,26 +5104,47 @@ pub const BatchExecutor = struct {
         executor.lane.shard.transaction = .{};
     }
 
-    fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
+    pub const Begun = struct {
+        plan: write_batch.FinishPlan,
+        cut: ?Syncer.Cut,
+        outcome: anyerror!void = {},
+        started: bool = false,
+    };
+
+    pub fn beginGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause, closing: *GroupCommit) Begun {
         const lane = executor.lane;
-        const plan = write_batch.finish(lane.shard.batch, offer);
+        const plan: write_batch.FinishPlan = write_batch.finish(lane.shard.batch, offer);
         if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(offer, forced);
-        const sealed: ?Syncer.Cut = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
-        defer {
-            if (plan.result != .hold) executor.endTransaction();
-            lane.releaseBulkMemory(.batch_finished);
+        const cut: ?Syncer.Cut = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
+        write_batch.beginFinish(executor, plan);
+        var begun: Begun = .{ .plan = plan, .cut = cut };
+        if (plan.result != .commit) return begun;
+        if (lane.engine != .mysql) {
+            begun.outcome = lane.engine.control(.commit);
+            return begun;
         }
-        const ok = write_batch.executeFinish(executor, plan);
-        if (sealed) |cut| if (ok) lane.landGroupTickets(cut);
-        return ok;
+        closing.start(lane, executor.follow) catch |err| {
+            begun.outcome = err;
+            return begun;
+        };
+        begun.started = true;
+        return begun;
     }
 
-    pub fn finishCommit(executor: *BatchExecutor) !void {
+    pub fn endGroup(executor: *BatchExecutor, begun: Begun) bool {
         const lane = executor.lane;
-        if (lane.engine != .mysql) return lane.engine.control(.commit);
+        const finished = write_batch.endFinish(executor, begun.plan, begun.outcome);
+        if (finished) if (begun.cut) |cut| lane.landGroupTickets(cut);
+        if (begun.plan.result != .hold) executor.endTransaction();
+        lane.releaseBulkMemory(.batch_finished);
+        return finished;
+    }
+
+    fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
         var closing: GroupCommit = undefined;
-        try closing.start(lane, executor.follow);
-        return transition.drive(EngineFailure!void, &closing);
+        var begun: Begun = executor.beginGroup(offer, forced, &closing);
+        if (begun.started) begun.outcome = transition.drive(EngineFailure!void, &closing);
+        return executor.endGroup(begun);
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
