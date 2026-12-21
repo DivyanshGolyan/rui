@@ -46,6 +46,7 @@ const wire_request = @import("wire_request.zig");
 const retry_policy = @import("retry_policy.zig");
 const transport_policy = @import("transport_policy.zig");
 const store_module = @import("store.zig");
+const store_core = @import("store/Store.zig");
 const store_slice = @import("store_slice.zig");
 const admission_rule = @import("admission_rule.zig");
 const stderr = @import("stderr.zig");
@@ -7257,11 +7258,6 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
 test "Session mail owner exit reports a failed parked round through the delivery boundary" {
     const testing = store_module.testing;
     const io = std.testing.io;
-    const failBind = struct {
-        fn bind(_: std.mem.Allocator, _: *store_module.Store, _: []const u8, _: store_module.Store.MailBinding) !?store_module.MessageCapture {
-            return error.TestBindFailed;
-        }
-    }.bind;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
@@ -7276,6 +7272,7 @@ test "Session mail owner exit reports a failed parked round through the delivery
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
     host.lifecycle.connectDispatchWake(&storage);
@@ -7290,13 +7287,17 @@ test "Session mail owner exit reports a failed parked round through the delivery
     defer ownership.end();
     const delivered = "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1";
 
-    try std.testing.expect(!try storage.pollMail(failBind, .{}));
+    try std.testing.expect(!try native.pollMail());
     try std.testing.expect(storage.mailState().parked != null);
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
     stall.open.set(io);
+    try storage.settle();
+    store_core.fence(&storage, error.TestStoreFenced) catch {};
     finishParkedMailOnExit(&dispatch);
     try std.testing.expect(!host.lifecycle.launchAllowed());
     try std.testing.expect(storage.mailState().parked == null);
     try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
+    try std.testing.expect(storage.mailState().pairs.pending().queued);
     try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
 }
 
