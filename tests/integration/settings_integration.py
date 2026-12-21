@@ -7,7 +7,6 @@ import codex_fixture
 import pathlib
 import os
 import selectors
-import shutil
 import socket
 import subprocess
 import sys
@@ -16,6 +15,7 @@ import threading
 import time
 
 import host_process
+from mcp_sdk import prepare as mcp_sdk_prepare
 import model_fixture as model
 import os_semantics
 from command_key_cases import command_key_cases
@@ -44,14 +44,10 @@ def mcp_entry(name, server):
     return name, {"url": f"http://127.0.0.1:{server.server_port}/mcp", "bearerToken": {"value": "t"}, "callTimeoutMs": 1000}
 
 
-def sdk_tool_set(root, good, network, ci):
-    if not shutil.which("node") or not shutil.which("npm"):
-        assert not ci, "CI requires Node and npm for the real MCP SDK fixture"
-        print("SKIP real MCP SDK: node/npm not installed locally")
+def sdk_tool_set(root, good, ci):
+    if not mcp_sdk_prepare.available(ci):
         return
-    fixture = pathlib.Path(__file__).with_name("mcp_sdk")
-    subprocess.run(["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
-                   cwd=fixture, env=dict(os.environ, **network), check=True, timeout=120)
+    fixture = mcp_sdk_prepare.FIXTURE
     with tempfile.TemporaryFile() as errors:
         server = subprocess.Popen(["node", str(fixture / "server.mjs"), "sdk-test-token"],
                                   stdout=subprocess.PIPE, stderr=errors)
@@ -384,7 +380,7 @@ def token_endpoint_refusals(root):
         assert not (directory / "rui.sock").exists(), (door, result)
 
 
-def main(network, ci):
+def main(ci):
     root = host_process.canonical_fixture_root(tempfile.mkdtemp(prefix="rui-launch-"))
     store = root / "store"
     runtime = root / "run"
@@ -548,7 +544,7 @@ def main(network, ci):
     assert time.monotonic() - started < 3
     held.close()
     silent.close()
-    sdk_tool_set(root, good, network, ci)
+    sdk_tool_set(root, good, ci)
     preferences_bridge(RUI, root / "preferences-bridge", {"sqlite": {"dir": str(root / "preferences-store")}}, os.environ)
     print(f"settings document: ready, store_locked, runtime_dir_unusable, stdin close stopped the Host in {elapsed:.2f} s, opened paused, preset creation and four preset refusals, four document refusals, MCP tools listed, a collision refused, a server down tolerated")
 
@@ -556,5 +552,5 @@ def main(network, ci):
 if __name__ == "__main__":
     ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS") or
               "--require-mcp-sdk" in sys.argv[2:])
-    network = host_process.enter()
-    main(network, ci)
+    host_process.enter()
+    main(ci)

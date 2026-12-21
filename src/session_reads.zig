@@ -3276,6 +3276,28 @@ test "Activity reveal of an invisible admission or running call lands on the pre
     }
 }
 
+test "Activity reveal of an unanswered call leaves later messages reachable" {
+    const message: FakeHost.Tail = .{ .value = .{ .assistant = .{ .content = .{ .value = FakeHost.textValue() }, .final = true } } };
+    const tail = [_]FakeHost.Tail{
+        message,
+        .{ .value = .{ .call = .{ .position = 2, .operation = 1, .turn = 1, .call_ordinal = 0, .action = 1, .rejection = null, .fields = @splat(.{ .length = 0, .digest = @splat(0) }) } } },
+        message,
+    };
+    var host: FakeHost = .{ .history = 0, .tail = &tail, .end = tail.len };
+    var job: Job = .{ .request = .{ .reveal = .{ .position = 2 } } };
+    try host.readWith(&job, reveal);
+    try std.testing.expect(job.result.near);
+    try std.testing.expectEqual(Key{ .position = 1 }, job.result.landed.?);
+    try std.testing.expect(!job.result.at_end);
+    try std.testing.expectEqual(job.result.landed, job.result.high);
+    const edge = job.result.high;
+    job = .{ .request = .{ .feed_read = .fill_below, .feed_page = .{ .direction = .forward, .kinds = .visible, .started_from = edge, .from = edge } } };
+    try host.read(&job);
+    try std.testing.expectEqual(1, job.result.row_count);
+    try std.testing.expectEqual(Key{ .position = 3 }, job.result.shownRows()[0].key);
+    try std.testing.expect(job.result.at_end);
+}
+
 test "Activity reveal of a call lands on the tool row of the result that answers it" {
     const Action = struct {
         pub fn run(_: *@This(), _: *FakeHost, dir: std.Io.Dir, root: []const u8) !void {
