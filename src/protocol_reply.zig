@@ -2,6 +2,7 @@ const std = @import("std");
 const hex_value = @import("hex_value.zig");
 const first_line = @import("first_line.zig");
 const activity_facts = @import("activity_facts.zig");
+const ActivityRow = @import("activity_window.zig").Row;
 const model_catalog = @import("model_catalog.zig");
 const protocol = @import("protocol.zig");
 const retry_policy = @import("retry_policy.zig");
@@ -55,7 +56,7 @@ pub const ActivityPage = struct {
     pub fn continuation(self: *const ActivityPage) ?ActivityCursor {
         const facts = &self.facts;
         if (!facts.more) return null;
-        const last = facts.row(facts.rowCount() - 1).boundary(facts.direction);
+        const last = ActivityRow.at(facts, ActivityRow.count(facts) - 1).boundary(facts.direction);
         return .{ .end = facts.end, .position = last.position, .ordinal = last.ordinal, .direction = facts.direction, .view = self.view, .kinds = self.kinds, .limit = self.limit };
     }
 
@@ -125,7 +126,7 @@ pub const ActivityPage = struct {
                     (last.position == first.position and (first.ordinal == 0 or last.ordinal -| first.ordinal != count - 1))) return error.InvalidActivityPage;
                 const range: activity_facts.StepRange = .{ .first = first, .last = last, .first_at = at, .last_at = try id(steps.last_at, false), .count = count };
                 page.facts.groups[index] = range;
-                const boundary = range.boundary(cursor.direction);
+                const boundary = ActivityRow.at(&page.facts, index).boundary(cursor.direction);
                 position = boundary.position;
                 ordinal = boundary.ordinal;
                 continue;
@@ -260,7 +261,7 @@ pub const ActivityPage = struct {
         }
         if ((wire.aggregates != null) != cursor.kinds.eql(.full)) return error.InvalidActivityPage;
         if (wire.aggregates) |wire_aggregates| {
-            const last = if (page.facts.direction == .forward and page.facts.more) page.facts.row(page.facts.rowCount() - 1).boundary(.forward) else null;
+            const last = if (page.facts.direction == .forward and page.facts.more) ActivityRow.at(&page.facts, ActivityRow.count(&page.facts) - 1).boundary(.forward) else null;
             const as_of = try id(wire_aggregates.as_of, true);
             if (as_of != activity_facts.Aggregates.position(page.facts.end, page.facts.direction == .forward, page.facts.more, if (last) |item| item.position else null)) return error.InvalidActivityPage;
             const boundary_ordinal: ?u64 = if (last) |item| item.ordinal else null;
@@ -2545,11 +2546,12 @@ test "a grouped Activity reply continues outside its last range and rejects over
         try activity_reply.writePage(&out, &facts);
         const decoded = try ActivityPage.parse(out.buffered(), cursor);
         try std.testing.expectEqual(0, decoded.facts.count);
-        try std.testing.expectEqualDeep(range, decoded.facts.row(0).steps);
+        try std.testing.expectEqualDeep(range, ActivityRow.at(&decoded.facts, 0).steps);
         const next = decoded.continuation().?;
         try std.testing.expectEqual(protocol.ActivityPage.View.grouped, next.view);
-        try std.testing.expectEqual(range.boundary(direction).position, next.position);
-        try std.testing.expectEqual(range.boundary(direction).ordinal, next.ordinal.?);
+        const expected = if (direction == .forward) range.last else range.first;
+        try std.testing.expectEqual(expected.position, next.position);
+        try std.testing.expectEqual(expected.ordinal, next.ordinal.?);
         try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), next));
         try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), .{ .direction = direction, .limit = 1 }));
         var inside = cursor;

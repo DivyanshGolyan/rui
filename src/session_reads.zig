@@ -6,6 +6,8 @@ const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
 const protocol = @import("protocol.zig");
 const activity_facts = @import("activity_facts.zig");
+const FeedRole = @import("activity_window.zig").FeedRole;
+const ActivityRow = @import("activity_window.zig").Row;
 const content_value = @import("content_value.zig");
 const input_media = @import("input_media.zig");
 const draft_image_store = @import("draft_image_store.zig");
@@ -356,16 +358,16 @@ fn adjacentSteps(reads: client.SessionReads, end: u64, key: Key, direction: @Fie
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    if (page.facts.rowCount() == 0) return null;
-    return switch (page.facts.row(0)) {
+    if (ActivityRow.count(&page.facts) == 0) return null;
+    return switch (ActivityRow.at(&page.facts, 0)) {
         .steps => |range| range,
-        .item => |one| if (activity_facts.FeedRole.of(&one.value) == .step) feed_window.Steps.one(.{ .position = one.position, .ordinal = one.ordinal }, one.at) else null,
+        .item => |one| if (FeedRole.of(&one.value) == .step) feed_window.Steps.one(.{ .position = one.position, .ordinal = one.ordinal }, one.at) else null,
     };
 }
 
 fn stepAt(reads: client.SessionReads, key: Key, exact: *const protocol.ActivityFacts) !?feed_window.StepRange {
     const hit = &exact.items[0];
-    if (activity_facts.FeedRole.of(&hit.value) != .step) return null;
+    if (FeedRole.of(&hit.value) != .step) return null;
     var range = feed_window.Steps.one(key, hit.at);
     if (try adjacentSteps(reads, exact.end, key, .backward)) |previous| range = feed_window.Steps.join(previous, range);
     if (try adjacentSteps(reads, exact.end, key, .forward)) |next| range = feed_window.Steps.join(range, next);
@@ -482,19 +484,19 @@ fn readAccepted(requests: client.Requests, paths: *const @import("platform.zig")
     };
 }
 
-fn previousFailure(reads: client.SessionReads, view: protocol.ActivityPage.View, prior: ?u64, position: u64) !?u64 {
+fn failureGap(view: protocol.ActivityPage.View, prior: ?u64, position: u64) ?protocol_reply.ActivityCursor {
     const previous = prior orelse return null;
-    if (view == .raw or previous + 1 == position) return previous;
-    const between = switch (try reads.activityPage(.{
-        .position = previous,
-        .end = position - 1,
-        .kinds = @import("timer_failures.zig").boundaries,
-        .limit = 1,
-    })) {
+    if (view == .raw or previous + 1 == position) return null;
+    return .{ .position = previous, .end = position - 1, .kinds = @import("timer_failures.zig").boundaries, .limit = 1 };
+}
+
+fn previousFailure(reads: client.SessionReads, view: protocol.ActivityPage.View, prior: ?u64, position: u64) !?u64 {
+    const gap = failureGap(view, prior, position) orelse return prior;
+    const between = switch (try reads.activityPage(gap)) {
         .page => |page| page,
         .failure => |failure| return reads.failRead(failure),
     };
-    return if (between.facts.count == 0) previous else null;
+    return if (between.facts.count == 0) prior else null;
 }
 
 fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.Page) !void {
@@ -509,66 +511,83 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
     try job.env.files.inspection.setLength(task.io, 0);
     const toggled = toggledTool(job.request.target);
     const holds_queue = page.facts.work.work.state.holdsQueue();
-    var offset: u64 = 0;
-    var stopped: ?Key = null;
     var captures: View.Captures = .{ .allocator = job.env.init.gpa, .page = &page.facts, .filtered = page.view != .raw or !page.kinds.contains(.skill) };
     var failures: @import("timer_failures.zig").Page = .{};
-    const count = page.facts.rowCount();
-    var clipped = false;
-    for (0..count) |index| {
-        const fact = page.facts.row(feed_scan.readingIndex(page.facts.direction, count, index));
-        const key = Key.from(fact.boundary(.backward));
-        if (job.request.members) |range| {
-            if (key.order(.from(range.first)) == .lt or key.order(.from(range.last)) == .gt) {
-                clipped = true;
-                continue;
-            }
-        }
-        if (job.result.low == null) job.result.low = key;
-        job.result.high = .from(fact.boundary(.forward));
-        const item = switch (fact) {
-            .steps => |range| {
-                const summary: RenderedRow = .{ .key = key, .offset = offset, .length = 0, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } };
-                placeRow(&job.result, key, summary, FeedScan.place(plan, key, 1, 1), &stopped);
-                continue;
-            },
-            .item => |item| item,
-        };
+    var scan_page: PageScan = .{ .result = &job.result, .plan = plan, .page = &page, .members = job.request.members };
+    while (scan_page.next()) |item| {
         const previous_failure = failures.observe(item);
-        var row = try scanItem(job, task, reads, &captures, holds_queue, item, offset, toggled) orelse continue;
+        var row = try scanItem(job, task, reads, &captures, holds_queue, item, job.result.output_length, toggled) orelse continue;
         if (row.error_copy) |*copy| copy.previous_failure = try previousFailure(reads, page.view, previous_failure, item.position);
         if (FeedScan.restarts(plan, row.pieces)) {
             const room = job.env.pieces.?;
             row = try room.cache.copy(task.io, room.file, row.pieces - 1, job.env.files.inspection, row.offset);
         }
-        if (job.request.members) |range| {
-            row.steps = .{ .member = range };
-        } else if (row.joins_group) {
-            if (page.view == .grouped) row.steps = .single;
-            if (page.view == .raw and job.request.reveal != null) {
-                row.steps = if (try stepAt(reads, key, &page.facts)) |range| .{ .member = range } else .single;
-            }
-        }
-        offset = row.offset + row.length;
-        const placement = FeedScan.place(plan, key, row.pieces, row.length);
-        placeRow(&job.result, key, row, placement, &stopped);
-        if (placement.ends_page) break;
+        row.steps = scan_page.stepsFor(&row, job.request.reveal != null) orelse if (try stepAt(reads, row.key.item(), &page.facts)) |range| .{ .member = range } else .single;
+        if (scan_page.place(row)) break;
     }
-    job.result.output_length = offset;
-    closePage(&job.result, plan, &page, stopped, clipped);
+    closePage(&job.result, plan, &page, scan_page.stopped, scan_page.clipped);
 }
 
-fn placeRow(result: *@FieldType(Job, "result"), key: Key, row: RenderedRow, placement: FeedScan.Placement, stopped: *?Key) void {
-    if (placement.restarts) {
-        result.row_count = 0;
-        result.new_rows = 0;
-        result.low = row.key;
+const PageScan = struct {
+    result: *Job.Result,
+    plan: FeedPolicy.Page,
+    page: *const protocol_reply.ActivityPage,
+    members: ?feed_window.StepRange,
+    index: usize = 0,
+    clipped: bool = false,
+    stopped: ?Key = null,
+
+    fn next(self: *PageScan) ?*const activity_facts.Item {
+        const facts = &self.page.facts;
+        const count = ActivityRow.count(facts);
+        while (self.index < count) {
+            const fact = ActivityRow.at(facts, feed_scan.readingIndex(facts.direction, count, self.index));
+            self.index += 1;
+            const key = Key.from(fact.boundary(.backward));
+            if (self.members) |range| {
+                if (key.order(.from(range.first)) == .lt or key.order(.from(range.last)) == .gt) {
+                    self.clipped = true;
+                    continue;
+                }
+            }
+            if (self.result.low == null) self.result.low = key;
+            self.result.high = .from(fact.boundary(.forward));
+            switch (fact) {
+                .item => |item| return item,
+                .steps => |range| _ = self.place(.{ .key = key, .offset = self.result.output_length, .length = 0, .at = range.last_at, .tight = true, .joins_group = true, .steps = .{ .collapsed = range } }),
+            }
+        }
+        return null;
     }
-    result.rows[result.row_count] = row;
-    result.row_count += 1;
-    if (placement.new_row) result.new_rows += 1;
-    if (placement.stops) stopped.* = key;
-}
+
+    fn stepsFor(self: *const PageScan, row: *const RenderedRow, revealing: bool) ?feed_window.Steps {
+        if (self.members) |range| return .{ .member = range };
+        if (!row.joins_group) return row.steps;
+        return switch (self.page.view) {
+            .grouped => .single,
+            .raw => if (revealing) null else row.steps,
+            .expanded => row.steps,
+        };
+    }
+
+    fn place(self: *PageScan, row: RenderedRow) bool {
+        const key = row.key.item();
+        const length = if (row.steps == .collapsed) 1 else row.length;
+        const placement = FeedScan.place(self.plan, key, row.pieces, length);
+        const result = self.result;
+        if (placement.restarts) {
+            result.row_count = 0;
+            result.new_rows = 0;
+            result.low = row.key;
+        }
+        result.rows[result.row_count] = row;
+        result.row_count += 1;
+        result.output_length = row.offset + row.length;
+        if (placement.new_row) result.new_rows += 1;
+        if (placement.stops) self.stopped = key;
+        return placement.ends_page;
+    }
+};
 
 pub fn nextPiece(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
@@ -686,17 +705,24 @@ fn readPageFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *con
         .read_tools = job.request.read_tools,
     };
     if (feed_reads.CurrentTake.of(asked)) |take| try readCurrentFacts(job, task, reads, facts, take);
-    const aggregates = facts.aggregates orelse return error.InvalidActivityPage;
-    job.result.calls = aggregates.call_activity;
-    job.result.queued = aggregates.queued;
-    job.result.queue_cutoff = aggregates.as_of;
-    const queued = aggregates.queued;
-    if (queued.count != 0 and queued.newest_admission != job.request.queued_line) {
-        job.result.queued_line = .{ .admission = queued.newest_admission, .line = switch (queued.newest_content orelse return error.InvalidActivityPage) {
-            .value => |value| (try readFirstLine(reads, job, queued.newest_position, value, .fails)).?,
-            .unavailable => plain(session_line.max_line_bytes, View.unavailable_words),
-        } };
+    if (try takeAggregates(&job.result, facts, job.request.queued_line)) |value| {
+        const queued = job.result.queued;
+        job.result.queued_line = .{ .admission = queued.newest_admission, .line = (try readFirstLine(reads, job, queued.newest_position, value, .fails)).? };
     }
+}
+
+fn takeAggregates(result: *Job.Result, facts: *const activity_facts.Page, shown: u64) !?content_value.Value {
+    const aggregates = facts.aggregates orelse return error.InvalidActivityPage;
+    result.calls = aggregates.call_activity;
+    result.queued = aggregates.queued;
+    result.queue_cutoff = aggregates.as_of;
+    const queued = aggregates.queued;
+    if (queued.count == 0 or queued.newest_admission == shown) return null;
+    switch (queued.newest_content orelse return error.InvalidActivityPage) {
+        .value => |value| return value,
+        .unavailable => result.queued_line = .{ .admission = queued.newest_admission, .line = plain(session_line.max_line_bytes, View.unavailable_words) },
+    }
+    return null;
 }
 
 fn readCurrentFacts(job: *Job, task: *Task, reads: client.SessionReads, facts: *const activity_facts.Page, take: feed_reads.CurrentTake) !void {
@@ -732,7 +758,7 @@ fn watchedAdmission(page: *const activity_facts.Page, watched: ?[36]u8) ?@import
 
 fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.Captures, holds_queue: bool, item: *const activity_facts.Item, offset: u64, toggled: ?@FieldType(Target, "tool")) !?RenderedRow {
     const key: Key = .{ .position = item.position, .ordinal = item.ordinal };
-    if (!FeedScan.considers(activity_facts.FeedRole.of(&item.value) != .hidden, toggled, key)) return null;
+    if (!FeedScan.considers(FeedRole.of(&item.value) != .hidden, toggled, key)) return null;
     var row = rowOf(item.*, key, offset, job.env.session);
     const fold = foldOf(job.request, toggled, key);
     var capture: RowCapture = .{
@@ -749,24 +775,25 @@ fn scanItem(job: *Job, task: *Task, reads: client.SessionReads, captures: *View.
     row.tight = rendered.tight;
     row.joins_group = rendered.joins_group;
     row.message_key = messageKeyOf(item);
-    if (job.request.tiles and feed_scan.keeps(capture.length)) try collectItemImages(job, task, reads, item, fold != .closed, &row);
+    if (imageParts(item, job.request.tiles, capture.length, fold != .closed)) |parts| try collectImages(job, task, reads, parts, &row);
     try capture.finish();
-    if (capture.cut or capture.writer != null) {
-        if (capture.diagrams) |batch| batch.discardRow(key);
-    }
+    if (capture.discardedDiagrams()) |batch| batch.discardRow(key);
     row.length = capture.length;
     row.excluded_key = capture.excluded_key;
     if (!feed_scan.keeps(row.length)) return null;
     return row;
 }
 
-fn collectItemImages(job: *Job, task: *Task, reads: client.SessionReads, item: *const activity_facts.Item, open: bool, row: *RenderedRow) !void {
-    switch (item.value) {
-        .received => |message| if (open or message.origin != .peer) try collectImages(job, task, reads, message.content, row),
-        .admission, .user => |message| try collectImages(job, task, reads, message.content, row),
-        .tool_result => |result| if (open) try collectImages(job, task, reads, result.content, row),
-        else => {},
-    }
+fn imageParts(item: *const activity_facts.Item, tiles: bool, length: u64, open: bool) ?content_value.Value.Parts {
+    if (!tiles or !feed_scan.keeps(length)) return null;
+    const content = switch (item.value) {
+        .received => |message| if (open or message.origin != .peer) message.content else return null,
+        .admission, .user => |message| message.content,
+        .tool_result => |result| if (open) result.content else return null,
+        else => return null,
+    };
+    if (content != .value or content.value != .parts) return null;
+    return content.value.parts;
 }
 
 fn messageContent(item: *const activity_facts.Item) content_value.Available {
@@ -819,14 +846,7 @@ fn messageKeyOf(item: *const activity_facts.Item) ?[36]u8 {
     };
 }
 
-fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, content: content_value.Available, row: *RenderedRow) !void {
-    const parts = switch (content) {
-        .value => |value| switch (value) {
-            .parts => |parts| parts,
-            .text => return,
-        },
-        .unavailable => return,
-    };
+fn collectImages(job: *Job, task: *Task, reads: client.SessionReads, parts: content_value.Value.Parts, row: *RenderedRow) !void {
     var images: RowImages = .{};
     listImages(reads, parts, job.env.files.parts, &images) catch |err| return row.images.failed(.list, err);
     row.images = images;
@@ -1080,6 +1100,10 @@ const RowCapture = struct {
     fn closingMark(cut: bool, closing: ?View.Collapsed, marks: usize, length: u64) ?View.Collapsed {
         if (!cut or marks == @typeInfo(@FieldType(RenderedRow, "collapsed_targets")).array.len) return null;
         return if (length + show_less.len <= feed_window.row_capacity) closing else null;
+    }
+
+    fn discardedDiagrams(self: *const @This()) @TypeOf(self.diagrams) {
+        return if (self.cut or self.writer != null) self.diagrams else null;
     }
 
     fn finish(self: *@This()) !void {
@@ -1627,14 +1651,14 @@ const FakeHost = struct {
         };
         while (next) |row| {
             const value = self.item(row, end);
-            if (kinds.contains(std.meta.activeTag(value.value)) and (view == .raw or activity_facts.FeedRole.of(&value.value) != .hidden)) {
-                if (facts.rowCount() == limit) break;
-                if (view == .grouped and activity_facts.FeedRole.of(&value.value) == .step) {
+            if (kinds.contains(std.meta.activeTag(value.value)) and (view == .raw or FeedRole.of(&value.value) != .hidden)) {
+                if (ActivityRow.count(&facts) == limit) break;
+                if (view == .grouped and FeedRole.of(&value.value) == .step) {
                     var range = feed_window.Steps.one(.{ .position = value.position, .ordinal = value.ordinal }, value.at);
                     var after = self.step(row, end, direction);
                     while (after) |other| {
                         const neighbor = self.item(other, end);
-                        switch (activity_facts.FeedRole.of(&neighbor.value)) {
+                        switch (FeedRole.of(&neighbor.value)) {
                             .hidden => {
                                 after = self.step(other, end, direction);
                                 continue;
@@ -1647,7 +1671,7 @@ const FakeHost = struct {
                         after = self.step(other, end, direction);
                     }
                     if (range.count > 1) {
-                        facts.groups[facts.rowCount()] = range;
+                        facts.groups[ActivityRow.count(&facts)] = range;
                         next = after;
                         continue;
                     }
@@ -1658,7 +1682,7 @@ const FakeHost = struct {
             next = self.step(row, end, direction);
         }
         facts.more = next != null;
-        const boundary = activity_facts.Aggregates.position(end, direction == .forward, facts.more, if (facts.rowCount() == 0) null else facts.row(facts.rowCount() - 1).boundary(direction).position);
+        const boundary = activity_facts.Aggregates.position(end, direction == .forward, facts.more, if (ActivityRow.count(&facts) == 0) null else ActivityRow.at(&facts, ActivityRow.count(&facts) - 1).boundary(direction).position);
         var aggregates: activity_facts.Aggregates = .{ .as_of = boundary };
         for (self.tail, @as(usize, @intCast(self.history)) + 1..) |_, at| {
             if (at > boundary) break;

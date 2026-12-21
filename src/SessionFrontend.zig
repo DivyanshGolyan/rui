@@ -3870,9 +3870,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
                         else => {
                             job.request.feed_read = feed.read;
                             job.request.feed_page = feed.page;
-                            if (feed.read == .fill_above or feed.read == .fill_below) {
-                                job.request.members = self.screen.feed.moreMembers(feed.read == .fill_above);
-                            }
+                            job.request.members = self.screen.feed.pageMembers(feed.read);
                             job.request.tiles = self.screen.feed.pageTiles(feed.page, job.request.tiles);
                             try self.launch(job, feedReader(feed.page));
                         },
@@ -4836,8 +4834,7 @@ fn showStaged(self: *Self) !void {
     };
     const placement = try FeedPolicy.land(landing_read, page, self.job.revealed(), .{ .low = window.low, .high = window.high, .high_continues = window.highContinues() }, rows);
     if (placement == .stale) return;
-    if (landing_read == .opening) window.last_scanned_step = null;
-    if (landing_read == .opening or read == .scan) {
+    if (window.beginScan(landing_read)) {
         for (rows) |*row| window.observeTail(row.steps.closed(row.key, row.at), placement == .count_only);
     }
     if (read == .scan) self.unseen.update(.{ .scanned = .{ .rows = result.new_rows, .following = self.screen.anchor.following() } });
@@ -5007,7 +5004,7 @@ fn showMembers(self: *Self, range: feed_window.StepRange) !void {
         anchor.* = before;
         return;
     };
-    self.pinIfGone(.from(range.first));
+    self.pinIfGone(entries[0].key);
     for (rows[0..taken]) |*row| {
         self.showImageFailure(row);
         if (self.app_hooks.diagrams) |diagrams| diagrams.install(window, row.key);
