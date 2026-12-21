@@ -12,7 +12,6 @@ const lane_turns = @import("lane_turns.zig");
 const std = @import("std");
 const mail_ready = @import("mail_ready.zig");
 const mail_seat = @import("mail_seat.zig");
-const mail_round = @import("mail_round.zig");
 const stderr = @import("../stderr.zig");
 const command_reply = @import("../command_reply.zig");
 const store_schema = @import("schema.zig");
@@ -152,7 +151,7 @@ pub const MailState = struct {
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
-    parked: ?*mail_round.Round = null,
+    parked: ?*anyopaque = null,
 };
 
 pub const Store = struct {
@@ -163,6 +162,7 @@ pub const Store = struct {
         submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
+        finish_parked: *const fn (*Store) anyerror!void,
     },
 
     io: std.Io,
@@ -248,8 +248,8 @@ pub const Store = struct {
         return self.mail.poll(self, binder, null, faults);
     }
 
-    pub fn finishParkedMail(self: *Store) !void {
-        return mail_round.finishParked(self);
+    pub fn finishParkedMail(self: *Store) void {
+        self.mail.finish_parked(self) catch {};
     }
 
     pub fn mailOwnership(self: *Store) mail_seat.Ownership {
@@ -1063,6 +1063,11 @@ pub const Store = struct {
     pub fn syncerForTesting(self: *Store) *Syncer {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
         return &self.bind().syncer;
+    }
+
+    pub fn holdSyncForTesting(self: *Store, stall: *Syncer.Stall) void {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        for (self.lanes()) |*lane| lane.syncer.holdForTesting(stall);
     }
 
     fn ticketLane(self: *Store, ticket: Ticket) *Lane {

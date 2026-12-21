@@ -21,6 +21,7 @@ pub const driver: @FieldType(Store, "mail") = .{
     .submit_message = Producer(commands.SubmitMessage).submit,
     .start_agent = Producer(commands.StartAgent).submit,
     .poll = poll,
+    .finish_parked = mail_round.finishParked,
 };
 
 fn poll(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults) !bool {
@@ -36,7 +37,7 @@ fn announce(context: *anyopaque) void {
 fn pollBody(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.Faults, park: bool) !bool {
     const self = db.mailState();
     const ran = mail_seat.runQueued(&self.seat, db.io);
-    if (self.parked) |round| return (try mail_round.advance(db, round, park)) or ran;
+    if (mail_round.parkedRound(self)) |round| return (try mail_round.advance(db, round, park)) or ran;
     const idle = self.cursor == null and self.held == null;
     const pairs = self.pairs.pending();
     const waiting = self.results_waiting or pairs.blocked;
@@ -172,8 +173,8 @@ fn Producer(comptime T: type) type {
                 var work: mail_round.Work = .{ .create = .{ .projection = if (T != commands.StartAgent) input.receipt else null } };
                 try mail_round.deliverWaiting(db, &work, keys, .{});
                 const sent = std.meta.eql(key, forward);
-                if (work.outcomes[0] == .blocked or (work.count == 0 and (!sent or fresh))) return error.CorruptStore;
-                if (sent and (work.count == 0 or work.tokens[0].address.id == address.id)) {
+                if (work.headBlocked() or (work.count == 0 and (!sent or fresh))) return error.CorruptStore;
+                if (sent and (work.count == 0 or work.headMatches(address.id))) {
                     if (fresh) if (input.committed) |callback| {
                         if (T == commands.Configure) callback.call(callback.context, &key.target) else callback.call(callback.context, .{ .session = &key.target, .admission_id = work.create.admission orelse return error.CorruptStore, .from_peer = T == commands.StartAgent });
                     };

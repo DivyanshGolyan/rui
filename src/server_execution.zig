@@ -1307,7 +1307,7 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     defer deferral.end();
     const ownership = run.shared.store.mailOwnership();
     defer ownership.end();
-    defer run.shared.store.finishParkedMail() catch {};
+    defer run.shared.store.finishParkedMail();
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
@@ -7218,7 +7218,7 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
-    testing.holdSyncForTesting(&storage, &stall);
+    storage.holdSyncForTesting(&stall);
     const deferral = storage.queue().deferOnThisThread();
     defer deferral.end();
     const ownership = storage.mailOwnership();
@@ -7243,6 +7243,61 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
         try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     }
     try std.testing.expectEqual(1, try testing.queryU64(&storage, delivered, .{}));
+    try std.testing.expect(storage.mailState().parked == null);
+}
+
+test "a child result parked behind a slow sync reaches its parent on the loop's next poll after an unrelated turn" {
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    const parent = try configureSkillTarget(&storage, &tmp);
+    const child = try testing.configureTestSession(&storage, "slow-child");
+    const unrelated = try testing.configureTestSession(&storage, "other-child");
+    try testing.attach(&storage, parent.slice(), child.slice());
+    try testing.submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "work");
+    const failed = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try storage.settleModelAttemptFailure(failed, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
+    try storage.settle();
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    host.lifecycle.connectDispatchWake(&storage);
+    defer storage.commitWake().store(null, .release);
+
+    var stall: testing.SyncStall = .{};
+    defer stall.open.set(io);
+    storage.holdSyncForTesting(&stall);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    const parent_admissions = "SELECT count(*) FROM admission WHERE session_ref=?1";
+
+    try std.testing.expect(!try native.pollMail());
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
+
+    try testing.submitTestMessage(&storage, &tmp, "unrelated-task", "unrelated-task", unrelated.slice(), "work");
+    const other = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try storage.settleModelAttemptFailure(other, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("Failed at /demo") } }, .ordinary, .{});
+    try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
+
+    stall.open.set(io);
+    host.lifecycle.awaitDispatchWake(5000);
+    try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
+    for (0..16) |_| {
+        host.lifecycle.resetDispatchWake();
+        if (try native.pollMail()) continue;
+        if (storage.mailState().parked == null) break;
+        host.lifecycle.awaitDispatchWake(5000);
+        try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
+    }
+    try std.testing.expectEqual(1, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
     try std.testing.expect(storage.mailState().parked == null);
 }
 

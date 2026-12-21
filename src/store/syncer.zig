@@ -31,6 +31,10 @@ pub const Syncer = struct {
         open: std.Io.Event = .unset,
     };
 
+    pub fn holdForTesting(self: *Syncer, stall: *Stall) void {
+        if (builtin.is_test) self.testing_stall = stall;
+    }
+
     const Shared = struct {
         watched: [cohort_max]Watched = @splat(.{}),
         requested: Serial = 0,

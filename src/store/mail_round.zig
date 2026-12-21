@@ -31,9 +31,7 @@ pub const Round = struct {
     faults: core.Faults,
     stage: Stage = .idle,
     proving: bool = false,
-    received: bool = false,
     drained: bool = false,
-    more: bool = false,
     budget: usize = ready.credit,
     set: core.TicketSet = undefined,
     pass: ready.Pass = .{},
@@ -101,6 +99,14 @@ pub const Work = struct {
         if (self.count == 0) return;
         try forgetWrite(db, self.tokens[0..self.count]);
     }
+
+    pub fn headBlocked(self: *const Work) bool {
+        return self.outcomes[0] == .blocked;
+    }
+
+    pub fn headMatches(self: *const Work, id: u64) bool {
+        return self.count != 0 and self.tokens[0].address.id == id;
+    }
 };
 
 pub fn advance(db: *Store, round: *Round, park: bool) !bool {
@@ -125,14 +131,7 @@ fn step(db: *Store, round: *Round, park: bool) !bool {
             }
         }
         switch (round.stage) {
-            .idle => {
-                const next: Stage = if (round.discovers) .discover else .deliver;
-                if (db.commitGeneration() == db.settledGeneration()) {
-                    round.stage = next;
-                } else {
-                    try ask(db, round, next);
-                }
-            },
+            .idle => try enterStage(db, round, if (round.discovers) .discover else .deliver, db.commitGeneration() != db.settledGeneration()),
             .discover => try discover(db, round),
             .deliver => try deliver(db, round),
             .forget => try forget(db, round),
@@ -141,10 +140,12 @@ fn step(db: *Store, round: *Round, park: bool) !bool {
     }
 }
 
-fn ask(db: *Store, round: *Round, next: Stage) !void {
-    round.set = try db.durableTicket();
+fn enterStage(db: *Store, round: *Round, next: Stage, prove: bool) !void {
+    if (prove) {
+        round.set = try db.durableTicket();
+        round.proving = true;
+    }
     round.stage = next;
-    round.proving = true;
 }
 
 fn discover(db: *Store, round: *Round) !void {
@@ -171,18 +172,12 @@ fn discover(db: *Store, round: *Round) !void {
         self.held = if (count < page.len) page.targets[count - 1].ref else page.after;
     }
     if (round.start) self.generation = generation;
-    if (round.drained or self.cursor != null or self.held != null or self.notice_pending.load(.acquire)) round.more = true;
-    if (round.drained) {
-        try ask(db, round, .deliver);
-    } else {
-        round.stage = .deliver;
-    }
+    try enterStage(db, round, .deliver, round.drained);
 }
 
 fn deliver(db: *Store, round: *Round) !void {
     const self = db.mailState();
     round.pass = self.pairs.takeUpTo(round.budget);
-    if (round.pass.count != 0) round.more = true;
     var base: usize = 0;
     var wrote = false;
     for (0..db.lanes().len) |lane| {
@@ -191,34 +186,38 @@ fn deliver(db: *Store, round: *Round) !void {
         wrote = (try round.work.receive(db, keys, base, round.bind, round.prepared, round.faults)) or wrote;
         base += keys.len;
     }
-    if (!wrote) {
-        round.stage = .finish;
-    } else {
-        try ask(db, round, if (round.work.count != 0) .forget else .finish);
-    }
+    if (!wrote) return enterStage(db, round, .finish, false);
+    try enterStage(db, round, if (round.work.count != 0) .forget else .finish, true);
 }
 
 fn forget(db: *Store, round: *Round) !void {
-    round.received = true;
     try round.work.forget(db);
-    try ask(db, round, .finish);
+    try enterStage(db, round, .finish, true);
+}
+
+fn received(round: *const Round) bool {
+    return switch (round.stage) {
+        .forget => !round.proving,
+        .finish => !round.proving or round.work.count != 0,
+        .idle, .discover, .deliver => false,
+    };
 }
 
 fn finish(db: *Store, round: *Round) bool {
-    round.received = true;
-    finishPass(db, round, false);
-    const more = round.more;
+    const self = db.mailState();
+    const more = round.drained or round.pass.count != 0 or self.cursor != null or self.held != null or self.notice_pending.load(.acquire);
+    finishPass(db, round, true, false);
     release(db, round);
     return more;
 }
 
-fn finishPass(db: *Store, round: *Round, failed: bool) void {
+fn finishPass(db: *Store, round: *Round, receipt: bool, failed: bool) void {
     const pairs = &db.mailState().pairs;
     var base: usize = 0;
     for (0..db.lanes().len) |lane| {
         const keys = round.pass.lane(lane);
         for (keys, base..) |key, slot| {
-            const durable = round.received and (!failed or round.work.served[slot]);
+            const durable = receipt and (!failed or round.work.served[slot]);
             pairs.finish(key, if (durable) round.work.outcomes[slot] else .retry);
         }
         base += keys.len;
@@ -227,15 +226,14 @@ fn finishPass(db: *Store, round: *Round, failed: bool) void {
 }
 
 fn abandon(db: *Store, round: *Round) void {
-    finishPass(db, round, true);
+    finishPass(db, round, received(round), true);
     if (round.start) db.mailState().notice_pending.store(true, .release);
     release(db, round);
 }
 
 fn restart(db: *Store, round: *Round) bool {
     const self = db.mailState();
-    round.received = false;
-    finishPass(db, round, true);
+    finishPass(db, round, false, true);
     self.cursor = null;
     self.held = null;
     self.notice_pending.store(true, .release);
@@ -250,7 +248,7 @@ fn wait(db: *Store) !void {
 
 fn parkRound(db: *Store, round: *Round) bool {
     const self = db.mailState();
-    if (self.parked == round) return true;
+    if (parkedRound(self) == round) return true;
     const heap = allocRound() catch return false;
     heap.* = round.*;
     self.parked = heap;
@@ -266,7 +264,7 @@ fn allocRound() error{OutOfMemory}!*Round {
 
 fn release(db: *Store, round: *Round) void {
     const self = db.mailState();
-    if (self.parked != round) return;
+    if (parkedRound(self) != round) return;
     self.parked = null;
     alloc.destroy(round);
 }
@@ -279,8 +277,13 @@ pub fn deliverWaiting(db: *Store, work: *Work, keys: []const ready.Key, faults: 
     }
 }
 
+pub fn parkedRound(self: *core.MailState) ?*Round {
+    const raw = self.parked orelse return null;
+    return @ptrCast(@alignCast(raw));
+}
+
 pub fn finishParked(db: *Store) !void {
-    const round = db.mailState().parked orelse return;
+    const round = parkedRound(db.mailState()) orelse return;
     _ = try advance(db, round, false);
 }
 

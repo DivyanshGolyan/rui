@@ -141,7 +141,7 @@ const parked_stages = [_]RoundStage{ .discover, .forget, .finish };
 const ParkFault = enum { lost, redone };
 
 fn holdSync(storage: *Store, stall: *Stall) void {
-    for (storage.lanes()) |*lane| lane.syncer.testing_stall = stall;
+    storage.holdSyncForTesting(stall);
 }
 
 fn openAll(stalls: []Stall) void {
@@ -159,7 +159,7 @@ fn releaseWhenWaiting(io: std.Io, stall: *Stall) void {
 }
 
 fn durableParked(storage: *Store) bool {
-    const round = storage.mailState().parked orelse return false;
+    const round = mail_round.parkedRound(storage.mailState()) orelse return false;
     return storage.ticketSetState(&round.set) == .durable;
 }
 
@@ -170,7 +170,7 @@ fn releaseProof(storage: *Store, stall: *Stall) !void {
 
 fn expectParked(storage: *Store, stage: RoundStage) !*mail_round.Round {
     const self = storage.mailState();
-    const round = self.parked orelse return error.TestUnexpectedResult;
+    const round = mail_round.parkedRound(self) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(stage, round.stage);
     try std.testing.expect(round.proving);
     try std.testing.expectEqual(@as(usize, 0), mail_seat.waitsForTesting(&self.seat));
@@ -1700,7 +1700,7 @@ test "Session mail owner exit finishes a parked round before the seat is release
     _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
     try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
     _ = try expectParked(&storage, .discover);
-    try storage.finishParkedMail();
+    storage.finishParkedMail();
     ownership.end();
     try std.testing.expect(storage.mailState().parked == null);
     try expectDelivered(&storage, 1);
