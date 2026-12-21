@@ -24,7 +24,7 @@ pub const Outcome = struct {
         unanswered,
     },
 };
-pub const Effect = enum { retain, install, expired };
+pub const Effect = enum { ignore, status_only, install, expired };
 pub const Read = struct { serial: u64 };
 
 pub const Check = union(enum) { idle, checking, done: @FieldType(Outcome, "found") };
@@ -119,8 +119,8 @@ pub const State = struct {
     }
 
     pub fn complete(self: *State, work: Work, now: i128, host: ?protocol.InstanceId, reply: Reply) Effect {
-        const issued = self.issued orelse return .retain;
-        if (!std.meta.eql(issued, work)) return .retain;
+        const issued = self.issued orelse return .ignore;
+        if (!std.meta.eql(issued, work)) return .ignore;
         self.issued = null;
         const attempt = switch (work) {
             .begin => |value| value.attempt,
@@ -133,26 +133,26 @@ pub const State = struct {
                 self.waiting = null;
                 return .expired;
             }
-            return .retain;
+            return .ignore;
         }
         if (reply == .failed) {
             self.found(attempt, .unanswered);
             self.active = null;
-            return .retain;
+            return .ignore;
         }
         const result = reply.received;
         if (work == .observe and !std.meta.eql(work.observe.ticket, result.ticket)) {
             self.active = null;
-            return .retain;
+            return .ignore;
         }
         if (host == null or !std.mem.eql(u8, &host.?, &result.ticket.instance)) {
             self.active = null;
-            return .retain;
+            return .ignore;
         }
         switch (result.status) {
             .accepted, .pending => {
                 self.waiting = .{ .attempt = attempt, .ticket = result.ticket, .due = now + 100 * ns_per_ms };
-                return .retain;
+                return .status_only;
             },
             .succeeded => {
                 self.found(attempt, .reachable);
@@ -167,11 +167,11 @@ pub const State = struct {
             .failed => {
                 self.found(attempt, .{ .failed = result.cause });
                 self.active = null;
-                return .retain;
+                return .status_only;
             },
             .superseded, .unknown, .stale_instance => {
                 self.active = null;
-                return .retain;
+                return .ignore;
             },
         }
     }
@@ -184,13 +184,13 @@ test "refresh observations yield to queued work and reject stale outcomes" {
     const name = connection.Name.parse("work").?;
     state.move(name);
     const first = state.opportunity(0, false).work.begin;
-    try std.testing.expectEqual(Effect.retain, state.complete(.{ .begin = first }, 1, host, .{ .received = .{ .ticket = ticket, .status = .pending, .cause = .none } }));
+    try std.testing.expectEqual(Effect.status_only, state.complete(.{ .begin = first }, 1, host, .{ .received = .{ .ticket = ticket, .status = .pending, .cause = .none } }));
     try std.testing.expect(state.opportunity(200 * 1_000_000, true) == .none);
     const observation = state.opportunity(200 * 1_000_000, false).work.observe;
     try std.testing.expectEqual(ticket.generation, observation.ticket.generation);
     state.move(name);
     const second = state.opportunity(300 * 1_000_000, false).work.begin;
-    try std.testing.expectEqual(Effect.retain, state.complete(.{ .begin = first }, 400 * 1_000_000, host, .{ .received = .{ .ticket = ticket, .status = .succeeded, .cause = .none } }));
+    try std.testing.expectEqual(Effect.ignore, state.complete(.{ .begin = first }, 400 * 1_000_000, host, .{ .received = .{ .ticket = ticket, .status = .succeeded, .cause = .none } }));
     try std.testing.expectEqual(Effect.install, state.complete(.{ .begin = second }, 400 * 1_000_000, host, .{ .received = .{ .ticket = ticket, .status = .succeeded, .cause = .none } }));
     state.move(name);
     const third = state.opportunity(0, false).work.begin;
@@ -204,12 +204,12 @@ test "refresh observations yield to queued work and reject stale outcomes" {
     const mismatched = state.opportunity(0, false).work.begin;
     _ = state.complete(.{ .begin = mismatched }, 1, host, .{ .received = .{ .ticket = ticket, .status = .pending, .cause = .none } });
     const next = state.opportunity(200 * 1_000_000, false).work;
-    try std.testing.expectEqual(Effect.retain, state.complete(next, 201 * 1_000_000, host, .{ .received = .{ .ticket = .{ .instance = host, .generation = 5 }, .status = .succeeded, .cause = .none } }));
+    try std.testing.expectEqual(Effect.ignore, state.complete(next, 201 * 1_000_000, host, .{ .received = .{ .ticket = .{ .instance = host, .generation = 5 }, .status = .succeeded, .cause = .none } }));
     try std.testing.expect(state.opportunity(202 * 1_000_000, false) == .none);
     state.move(name);
     const fourth = state.opportunity(0, false).work.begin;
     state.depart();
-    try std.testing.expectEqual(Effect.retain, state.complete(.{ .begin = fourth }, 1, host, .{ .received = .{ .ticket = ticket, .status = .succeeded, .cause = .none } }));
+    try std.testing.expectEqual(Effect.ignore, state.complete(.{ .begin = fourth }, 1, host, .{ .received = .{ .ticket = ticket, .status = .succeeded, .cause = .none } }));
 }
 
 test "refresh deadline starts once while ordinary work takes priority" {
@@ -230,7 +230,7 @@ test "refresh work carries bounded call deadlines through observations" {
     const first = owner.opportunity(start, false).work;
     try std.testing.expectEqual(start + 2 * 1_000_000_000, first.begin.call_deadline);
     try std.testing.expect(owner.opportunity(start + 1, false) == .none);
-    try std.testing.expectEqual(Effect.retain, owner.complete(first, start + 1, host, .{ .received = .{ .ticket = ticket, .status = .pending, .cause = .none } }));
+    try std.testing.expectEqual(Effect.status_only, owner.complete(first, start + 1, host, .{ .received = .{ .ticket = ticket, .status = .pending, .cause = .none } }));
     const observed_at = start + 19 * 1_000_000_000;
     const observed = owner.opportunity(observed_at, false).work;
     try std.testing.expectEqual(start + 20 * 1_000_000_000, observed.observe.call_deadline);

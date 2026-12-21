@@ -8,6 +8,7 @@ const Editor = @import("DraftEditor.zig");
 const panel_editor = @import("panel_editor.zig");
 const line = vxfw.cell_line;
 const connection = @import("connection.zig");
+const catalog = @import("model_catalog.zig");
 const host = @import("host_start.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
@@ -46,9 +47,11 @@ drawn_actions: ?[]const Action = null,
 opening_key: bool = false,
 label_bank: [connection.max_label_bytes]u8 = undefined,
 url_bank: [endpoint_bytes]u8 = undefined,
+catalog_bank: [catalog.max_provider_bytes]u8 = undefined,
 source_bank: [connection.max_document_bytes]u8 = undefined,
 label: Editor = undefined,
 url: Editor = undefined,
+catalog_provider: Editor = undefined,
 source: Editor = undefined,
 label_kept_outside_editor: bool = false,
 before_removal: ?form_core.State = null,
@@ -61,6 +64,7 @@ pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend
     self.* = .{ .form = .opened(screen), .gpa = gpa, .backend = backend, .look = look };
     self.label = .initLocked(&self.label_bank, .pastes_only);
     self.url = .initLocked(&self.url_bank, .pastes_only);
+    self.catalog_provider = .initLocked(&self.catalog_bank, .pastes_only);
     self.wipeSource();
     if (screen == .anthropic) {
         self.panel.place(@backingInt(Field.source));
@@ -76,6 +80,8 @@ pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend
     if (screen == .edit) {
         const url = self.form.screen.edit.base_url.slice();
         if (self.url.set(url, url.len) != null) return error.InvalidConnectionUrl;
+        const provider = self.form.screen.edit.catalog_provider.slice();
+        if (self.catalog_provider.set(provider, provider.len) != null) return error.InvalidCatalogProvider;
     }
     return self;
 }
@@ -116,6 +122,7 @@ fn editor(self: *Self, field: Field) ?*Editor {
     return switch (field) {
         .label => &self.label,
         .url => &self.url,
+        .catalog_provider => &self.catalog_provider,
         .authentication, .format => null,
         .source => if (self.form.authentication.sourceLabel() != null) &self.source else null,
     };
@@ -291,7 +298,7 @@ fn replaceForm(self: *Self, form: form_core.State) void {
 
 fn perform(self: *Self, action: Submission) !void {
     if (action == .check and self.form.check == .pending) return;
-    if (self.form.screen != .remove) for ([_]Field{ .label, .url, .source }) |field| {
+    if (self.form.screen != .remove) for (std.enums.values(Field)) |field| {
         const input = self.editor(field) orelse continue;
         if (input.rejected != null) {
             self.panel.select(@backingInt(field));
@@ -319,6 +326,12 @@ fn perform(self: *Self, action: Submission) !void {
     };
     const label = self.labelValue();
     const url = self.url.text();
+    const provider = self.catalog_provider.text();
+    if (self.form.screen != .remove and provider.len != 0 and !catalog.Key.validProvider(provider)) {
+        self.panel.select(@backingInt(Field.catalog_provider));
+        self.issue = "Enter a models.dev ID in visible ASCII without spaces, or leave it blank.";
+        return;
+    }
     const change: host.ConnectionChange = switch (self.form.screen) {
         .anthropic => blk: {
             const key = credential.?.pasted_key;
@@ -329,10 +342,17 @@ fn perform(self: *Self, action: Submission) !void {
             }
             break :blk .{ .anthropic = key };
         },
-        .add => .{ .add = .{ .label = label, .base_url = url, .credential = credential.?, .dialect = self.form.dialectChange().? } },
+        .add => .{ .add = .{
+            .label = label,
+            .base_url = url,
+            .credential = credential.?,
+            .dialect = self.form.dialectChange().?,
+            .catalog_provider = if (provider.len != 0) provider else null,
+        } },
         .edit => |saved| .{ .edit = .{ .expected = saved.target.revision, .patch = .{
             .label = if (saved.target.label.eql(label)) null else label,
             .base_url = if (saved.base_url.eql(url)) null else url,
+            .catalog_provider = if (saved.catalog_provider.eql(provider)) .keep else if (provider.len == 0) .clear else .{ .set = provider },
             .credential = credential,
             .dialect = self.form.dialectChange(),
         } } },
@@ -442,10 +462,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const source_label = self.form.authentication.sourceLabel();
     self.fields = .{
         .{ .label = "Name", .value = self.labelValue(), .selectable = !removing, .visible = !preset },
-        if (preset) .{ .label = "Destination", .value = "api.anthropic.com", .selectable = false } else .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
+        if (preset) .{ .label = "Destination", .value = @import("provider_name.zig").anthropic_host, .selectable = false } else .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
         .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = configurable },
         .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
         .{ .label = "Request format", .value = if (self.form.format) |format| RequestFormat.labels[@backingInt(format)] else "", .visible = self.form.format != null },
+        .{ .label = "Model catalog", .value = self.catalog_provider.text(), .visible = configurable },
     };
     var caret: ?struct { field: usize, col: u16 } = null;
     const active = self.activeEditor();
@@ -461,7 +482,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const status: ?[]const u8 = if (self.form.submitted) glyphs.text(self.look.unicode, "Saving to Host settings…") else self.issue orelse if (self.failure) |*failure|
         failure.message.slice()
     else if (removing) @as(?[]const u8, "Chats stay readable. The Host restarts to stop serving it.") else switch (self.form.check) {
-        .idle => try self.requestPreview(ctx),
+        .idle => if (active == .catalog_provider) "Optional models.dev provider ID" else try self.requestPreview(ctx),
         .pending => "Testing connection…",
         .finished => |message| message,
     };
@@ -695,6 +716,51 @@ test "Connection editor saves the request format it shows: Open Responses for a 
     }
 }
 
+test "Connection editor saves, keeps, replaces and clears an optional models.dev provider" {
+    const base_url = "http://localhost:8700/v1";
+    var add_fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{
+        .label = "Gateway",
+        .base_url = base_url,
+        .credential = .keyless,
+        .dialect = .@"open-responses/1",
+        .catalog_provider = "wafer.ai",
+    } } };
+    var add = try TestDriver.init(.add, &add_fixture);
+    defer add.deinit();
+    _ = try add.frame(46, 30);
+    try add.paste("Gateway");
+    try add.key(vaxis.Key.tab);
+    try add.paste(base_url);
+    try add.row("Model catalog");
+    try add.paste("two words");
+    try add.row("Save connection");
+    try std.testing.expectEqual(0, add_fixture.submitted);
+    const erase: vxfw.Event = .{ .key_press = .{ .codepoint = 'u', .mods = .{ .ctrl = true } } };
+    try add.send(erase);
+    try add.paste("wafer.ai");
+    try add.row("Save connection");
+    try std.testing.expectEqual(1, add_fixture.submitted);
+
+    const target = try testTarget();
+    for ([_]host.ConnectionPatch{ .{}, .{ .catalog_provider = .clear }, .{ .catalog_provider = .{ .set = "another" } } }) |patch| {
+        var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = patch } } };
+        var edit_form = try TestDriver.init(.{ .edit = .{
+            .target = target,
+            .base_url = try .from(base_url),
+            .catalog_provider = try .from("wafer.ai"),
+        } }, &fixture);
+        defer edit_form.deinit();
+        try std.testing.expect(try edit_form.previewDraws(46, "wafer.ai"));
+        if (patch.catalog_provider != .keep) {
+            try edit_form.row("Model catalog");
+            try edit_form.send(erase);
+            if (patch.catalog_provider == .set) try edit_form.paste("another");
+        }
+        try edit_form.row("Save changes");
+        try std.testing.expectEqual(1, fixture.submitted);
+    }
+}
+
 test "Connection editor changes a saved connection's request format only when picked, and a new pick needs a new Test" {
     const target = try testTarget();
     var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .dialect = .@"open-responses/1" } } } };
@@ -833,7 +899,7 @@ test "Connection editor requires the drawn removal question before keyboard or p
             try drive.send(remove);
             try drive.send(remove);
         } else {
-            for (0..4 + @as(usize, @intFromBool(with_check))) |_| try drive.send(tab);
+            for (0..5 + @as(usize, @intFromBool(with_check))) |_| try drive.send(tab);
             try drive.send(enter);
             try drive.send(tab);
             try drive.send(enter);
@@ -1091,7 +1157,7 @@ test "Connection editor Anthropic asks only for a masked API key and tests the s
     try std.testing.expectEqual(@as(?u16, first.cursor.?.row), drive.editor.panel.fieldRow(@backingInt(Field.source)));
     _ = try TestDriver.clickOn(first, "api.anthropic.com");
     _ = try TestDriver.clickOn(first, "API key");
-    for ([_][]const u8{ "Name", "Base URL", "Authentication", "Request format" }) |hidden| {
+    for ([_][]const u8{ "Name", "Base URL", "Authentication", "Request format", "Model catalog" }) |hidden| {
         try std.testing.expectError(error.ControlNotDrawn, TestDriver.clickOn(first, hidden));
     }
     try drive.row("Test connection");

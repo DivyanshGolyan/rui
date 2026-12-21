@@ -704,25 +704,33 @@ pub const Replies = struct {
     }
 
     noinline fn replyModelList(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "model_list")) !void {
-        if (request.mode == .list) {
-            _ = self.lists.request(null);
-            self.lifecycle.wakeDispatch();
-        }
+        if (request.mode == .list and self.lists.request(.list).wake) self.lifecycle.wakeDispatch();
         var generation: u64 = request.generation orelse 0;
         if (request.mode == .refresh) {
             if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, mutation_answer.fenced_code);
-            generation = self.lists.request(request.connection.?) orelse return refuse(fd, 400, .invocation_error, "unknown_connection");
-            self.lifecycle.wakeDispatch();
+            const receipt = self.lists.request(.{ .manual = request.connection.? });
+            generation = receipt.generation orelse return refuse(fd, 400, .invocation_error, "unknown_connection");
+            if (receipt.wake) self.lifecycle.wakeDispatch();
         }
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
-        const facts = self.store.readModelCatalog(arena.allocator()) catch |err| {
+        const a = arena.allocator();
+        const snapshot: ModelLists.Snapshot = switch (request.mode) {
+            .list, .snapshot => try self.lists.capture(a, .{ .providers = null }),
+            .resolve => try self.lists.capture(a, .{ .resolve = .{ .name = request.connection.?, .id = request.model.?.slice() } }),
+            .observe => if (std.mem.eql(u8, &request.instance.?, &self.instance))
+                try self.lists.capture(a, .{ .providers = .{ .name = request.connection.?, .generation = generation } })
+            else
+                try self.lists.capture(a, .status),
+            .refresh => .{ .catalog_status = .pending },
+        };
+        const facts = self.store.readModelCatalog(a, try snapshot.selection(a)) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             self.lifecycle.fenceDispatch("model catalog", err);
             return refuse(fd, 500, .invocation_error, "canonical_store_failure");
         };
-        if (request.mode == .list) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts), renderModelList, .{ self.lists, self.usage, facts });
-        return replyJsonGrowing(fd, 200, protocol.model_refresh_reply.maxBytes(facts), renderModelRefresh, .{ self.lists, self.usage, self.instance, request, generation, facts });
+        if (request.mode == .list or request.mode == .snapshot or request.mode == .resolve) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelList, .{ snapshot, self.usage, facts });
+        return replyJsonGrowing(fd, 200, protocol.model_refresh_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelRefresh, .{ snapshot, self.usage, self.instance, request, generation, facts });
     }
 
     pub fn readSkillSuggestions(self: *Replies, allocator: std.mem.Allocator, scope: @import("skill_suggestions.zig").Scope, prefix: []const u8) !@import("skill_suggestions.zig").Page {
@@ -964,13 +972,18 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     const catalog = @import("model_catalog.zig");
     const work = connection.Name.parse("work").?;
     const home = connection.Name.parse("home").?;
+    var policy: connection.Connection = undefined;
+    policy.models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null };
     var served: providers_module.Providers = .{};
-    try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
-    try served.table.set(home, .{ .endpoint = "https://home.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-home" } } });
-    var lists: ModelLists = .init(io, std.testing.allocator, &served, &.{});
+    try served.table.set(work, .{ .policy = &policy, .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
+    try served.table.set(home, .{ .policy = &policy, .endpoint = "https://home.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-home" } } });
+    var lists: ModelLists = .init(io, std.testing.allocator, &served);
     defer lists.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const snapshot = try lists.capture(arena.allocator(), .{ .providers = null });
     var usage: ConnectionUsage = .init(io);
-    const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .openai_listed = true }};
+    const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .provider = "openai" }};
     const sol = "{\"id\":\"gpt-6-sol\",\"known\":true,\"refused\":";
     var bytes: [8192]u8 = undefined;
 
@@ -979,12 +992,12 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     usage.noteModelOutcome(work, "gpt-6-sol", 1, .refused);
     {
         var out = std.Io.Writer.fixed(&bytes);
-        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try renderModelList(.{ .writer = &out }, snapshot, &usage, facts);
         try std.testing.expectEqualStrings(
             protocol.model_list_reply.head ++
-                "[{\"connection\":\"work\",\"source\":\"catalog\",\"models\":[" ++ sol ++ "[\"work\"]}]}," ++
-                "{\"connection\":\"home\",\"source\":\"catalog\",\"models\":[" ++ sol ++ "[]}]}]" ++
-                protocol.model_list_reply.tail,
+                "[{\"connection\":\"work\",\"source\":\"catalog\",\"catalog_provider\":\"openai\",\"models\":[" ++ sol ++ "[\"work\"],\"context_window\":null,\"efforts\":[]}]}," ++
+                "{\"connection\":\"home\",\"source\":\"catalog\",\"catalog_provider\":\"openai\",\"models\":[" ++ sol ++ "[],\"context_window\":null,\"efforts\":[]}]}]" ++
+                comptime protocol.model_list_reply.suffix(.idle),
             out.buffered(),
         );
     }
@@ -992,7 +1005,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     usage.noteModelOutcome(work, "gpt-6-sol", 1, .served);
     {
         var out = std.Io.Writer.fixed(&bytes);
-        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try renderModelList(.{ .writer = &out }, snapshot, &usage, facts);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"refused\":[\"work\"]") == null);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), sol ++ "[]") != null);
     }
@@ -1001,7 +1014,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     usage.begin(work, 2);
     {
         var out = std.Io.Writer.fixed(&bytes);
-        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try renderModelList(.{ .writer = &out }, snapshot, &usage, facts);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "\"refused\":[\"work\"]") == null);
     }
 }
@@ -1011,25 +1024,30 @@ test "a model-list render neither records nor clears a refusal, however often it
     const providers_module = @import("providers.zig");
     const catalog = @import("model_catalog.zig");
     const work = connection.Name.parse("work").?;
+    var policy: connection.Connection = undefined;
+    policy.models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null };
     var served: providers_module.Providers = .{};
-    try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
-    var lists: ModelLists = .init(io, std.testing.allocator, &served, &.{});
+    try served.table.set(work, .{ .policy = &policy, .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
+    var lists: ModelLists = .init(io, std.testing.allocator, &served);
     defer lists.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const snapshot = try lists.capture(arena.allocator(), .{ .providers = null });
     var usage: ConnectionUsage = .init(io);
-    const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .openai_listed = true }};
+    const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .provider = "openai" }};
     const marked = "\"refused\":[\"work\"]";
     var bytes: [8192]u8 = undefined;
 
     usage.begin(work, 1);
     for (0..2) |_| {
         var out = std.Io.Writer.fixed(&bytes);
-        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try renderModelList(.{ .writer = &out }, snapshot, &usage, facts);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), marked) == null);
     }
     usage.noteModelOutcome(work, "gpt-6-sol", 1, .refused);
     for (0..2) |_| {
         var out = std.Io.Writer.fixed(&bytes);
-        try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
+        try renderModelList(.{ .writer = &out }, snapshot, &usage, facts);
         try std.testing.expect(std.mem.indexOf(u8, out.buffered(), marked) != null);
     }
 }
@@ -1041,7 +1059,7 @@ test "a refresh observation names why a connection's model list could not be rea
     const work = connection.Name.parse("work").?;
     var served: providers_module.Providers = .{};
     try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } }, .list = .openai });
-    var lists: ModelLists = .init(io, std.testing.allocator, &served, &.{});
+    var lists: ModelLists = .init(io, std.testing.allocator, &served);
     defer lists.deinit();
     var usage: ConnectionUsage = .init(io);
     const instance: protocol.InstanceId = @splat(0xab);
@@ -1053,12 +1071,15 @@ test "a refresh observation names why a connection's model list could not be rea
         .{ .result = "{\"data\":[{\"id\":\"m\"}]}", .status = .succeeded, .cause = .none },
     };
     for (cases) |case| {
-        const generation = lists.request(work).?;
+        const generation = lists.request(.{ .live = work }).generation.?;
         try std.testing.expectEqual(generation, lists.startRefresh(work).?);
-        lists.publishGeneration(work, generation, case.result);
+        lists.finish(.{ .live = .{ .name = work, .generation = generation, .body = case.result } });
         var request: @FieldType(wire_request.Request, "model_list") = .{ .mode = .observe, .connection = work, .instance = instance, .generation = generation };
         var out = std.Io.Writer.fixed(&bytes);
-        try renderModelRefresh(.{ .writer = &out }, &lists, &usage, instance, &request, generation, &.{});
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const snapshot = try lists.capture(arena.allocator(), .{ .providers = .{ .name = work, .generation = generation } });
+        try renderModelRefresh(.{ .writer = &out }, snapshot, &usage, instance, &request, generation, &.{});
         var reply = try protocol_reply.modelRefresh(std.testing.allocator, out.buffered(), .{ .instance = instance, .generation = generation });
         defer reply.menu.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.status, reply.status);
@@ -1118,13 +1139,13 @@ fn controlSubject(comptime kind: command_spec.CommandKind, command: *const @Fiel
     };
 }
 
-fn renderModelList(out: protocol.JsonOut, lists: *ModelLists, usage: *ConnectionUsage, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
+fn renderModelList(out: protocol.JsonOut, snapshot: ModelLists.Snapshot, usage: *ConnectionUsage, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     out.writer.writeAll(protocol.model_list_reply.head) catch return error.BufferTooLarge;
-    _ = lists.write(out.writer, facts, usage, .{ .providers = null }) catch return error.BufferTooLarge;
-    out.writer.writeAll(protocol.model_list_reply.tail) catch return error.BufferTooLarge;
+    _ = snapshot.write(out.writer, facts, usage) catch return error.BufferTooLarge;
+    out.writer.writeAll(protocol.model_list_reply.suffix(snapshot.catalog_status)) catch return error.BufferTooLarge;
 }
 
-fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *ConnectionUsage, instance_id: protocol.InstanceId, request: *const @FieldType(wire_request.Request, "model_list"), generation: u64, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
+fn renderModelRefresh(out: protocol.JsonOut, snapshot: ModelLists.Snapshot, usage: *ConnectionUsage, instance_id: protocol.InstanceId, request: *const @FieldType(wire_request.Request, "model_list"), generation: u64, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     const writer = out.writer;
     writer.writeAll(protocol.model_refresh_reply.head) catch return error.BufferTooLarge;
     var status: protocol.ModelRefreshStatus = .accepted;
@@ -1134,14 +1155,15 @@ fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, usage: *Connect
             status = .stale_instance;
             writer.writeAll("[]") catch return error.BufferTooLarge;
         } else {
-            const result = lists.write(writer, facts, usage, .{ .providers = .{ .name = request.connection.?, .generation = generation } }) catch return error.BufferTooLarge;
+            const result = snapshot.write(writer, facts, usage) catch return error.BufferTooLarge;
             status = result.status();
             cause = result.cause();
             if (!result.listed()) writer.writeAll("[]") catch return error.BufferTooLarge;
         }
     } else writer.writeAll("[]") catch return error.BufferTooLarge;
     const instance = std.fmt.bytesToHex(instance_id, .lower);
-    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ &instance, generation, @tagName(status), @tagName(cause) }) catch return error.BufferTooLarge;
+    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\",\"cause\":\"{s}\"", .{ &instance, generation, @tagName(status), @tagName(cause) }) catch return error.BufferTooLarge;
+    writer.writeAll(protocol.model_list_reply.suffix(snapshot.catalog_status)) catch return error.BufferTooLarge;
 }
 
 fn renderAppCallClaim(out: protocol.JsonOut, call: ?protocol.ClaimedAppCall) !void {
@@ -1370,7 +1392,7 @@ test "presets seed configure before Store validation and idempotency" {
     try std.testing.expectEqualStrings("codex", observed.provider.?.slice());
     try std.testing.expectEqualStrings(root, observed.workspace.slice());
     try std.testing.expectEqual(@as(?u64, 12000), observed.compaction_trigger_override);
-    try std.testing.expectEqual(@import("configuration_defaults.zig").startEffort(@import("model_catalog.zig").shipped, "preset-override-model"), observed.reasoning_effort_override);
+    try std.testing.expectEqual(@import("configuration_defaults.zig").startEffort(@import("model_capability.zig").default_facts, "preset-override-model"), observed.reasoning_effort_override);
     try std.testing.expectEqualStrings("bypass", observed.permission_mode.slice());
     try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member WHERE tool_set_id=?1", .{observed.tool_set_id}));
     try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&storage, "SELECT count(*) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=?1 AND tool.name='start_agent'", .{observed.tool_set_id}));

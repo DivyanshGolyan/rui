@@ -2850,7 +2850,7 @@ const MessageSelection = struct {
 
     fn allowed(self: MessageSelection, served: *const provider_route.Served) !bool {
         if (!self.found.get()) return error.CorruptStore;
-        return served.allowsModel(self.row.provider.slice(), self.row.model.slice());
+        return served.binding(self.row.provider.slice()).allowsModel(self.row.model.slice());
     }
 };
 

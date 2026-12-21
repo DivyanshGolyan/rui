@@ -16,6 +16,7 @@ const say_text = @import("testing/say_text.zig");
 const lit = @import("widgets/lit.zig");
 const model_capability = @import("model_capability.zig");
 const model_picker = @import("model_picker.zig");
+const model_list = @import("model_list.zig");
 const model_picker_view = @import("model_picker_view.zig");
 const overview_style = @import("overview_style.zig");
 const provider_name = @import("provider_name.zig");
@@ -461,6 +462,7 @@ pub const Event = union(enum) {
     conversed: Conversed,
 
     models: ModelsRead,
+    model_resolved: model_picker.Selection,
     model_refresh: struct { work: Refresh.Work, at_ns: i128, reply: ?ModelRefreshAnswer },
 
     defaults_saved: ?Default,
@@ -675,22 +677,20 @@ pub fn requestStatus(state: *const State, kind: RequestKind, reference: Referenc
     return null;
 }
 
-pub const ModelsView = struct {
-    shows_menu: bool,
-    revision: u64,
-    ready: bool,
-    limited: connection_names.NameSet,
-};
-
 pub fn requestModels(state: *State) bool {
     var effects: Effects = .{};
-    state.askModels(&effects, .ask);
+    state.askModels(&effects, .list);
     return effects.slice().len > 0;
 }
 
-pub fn models(state: *const State) ModelsView {
+pub fn lookupModel(state: *State, menu: *const model_picker.Menu, target: ?model_picker.Target) ?model_picker.Lookup {
+    return state.models.selected.request(models(state, menu), target);
+}
+
+pub fn models(state: *const State, menu: *const model_picker.Menu) model_picker.Snapshot {
     return .{
-        .shows_menu = state.models.read == .read or state.models.menu.entries,
+        .menu = if (state.models.read == .read or state.models.menu.entries) menu else null,
+        .selected = &state.models.selected,
         .revision = state.models.revision,
         .ready = state.models.ready(),
         .limited = if (state.host) |host| host.limited else .{},
@@ -819,32 +819,25 @@ const Cursor = struct {
 
 const Models = struct {
     menu: MenuFacts = .{},
+    selected: model_picker.Selection = .{},
     revision: u64 = 0,
     read: model_picker_view.Read = .unread,
-    asking: bool = false,
     refresh: Refresh.State = .{},
-    asking_at: ?Refresh.Read = null,
+    asking: ?struct { ticket: Refresh.Read, mode: model_list.Read } = null,
 
     const Transition = union(enum) {
-        ask,
-        refresh,
         answered: struct { read: ModelsRead, left: bool },
         refreshed: struct { work: Refresh.Work, at_ns: i128, reply: ?ModelRefreshAnswer, host: ?@import("protocol.zig").InstanceId, left: bool },
         release,
     };
 
-    fn apply(self: *Models, event: Transition) bool {
+    fn apply(self: *Models, event: Transition) void {
         var installs: ?MenuFacts = null;
         switch (event) {
-            .ask => return self.ask(),
-            .refresh => return self.menu.loading and self.ask(),
             .answered => |answer| {
-                self.asking = false;
-                if (self.asking_at != null and !self.refresh.acceptsRead(self.asking_at.?)) {
-                    self.asking_at = null;
-                    return false;
-                }
-                self.asking_at = null;
+                const asking = self.asking;
+                self.asking = null;
+                if (asking) |read| if (!self.refresh.acceptsRead(read.ticket)) return;
                 switch (answer.read) {
                     .menu => |menu| if (!answer.left) {
                         installs = menu;
@@ -856,8 +849,10 @@ const Models = struct {
             .refreshed => |result| {
                 const reply = result.reply;
                 const effect = self.refresh.complete(result.work, result.at_ns, result.host, if (reply) |value| .{ .received = .{ .ticket = value.ticket, .status = value.status, .cause = value.cause } } else .failed);
-                if (reply) |value| if (effect == .install and !result.left) {
-                    installs = value.menu;
+                if (reply) |value| if (!result.left) switch (effect) {
+                    .install => installs = value.menu,
+                    .status_only => self.menu.catalog_refreshing = self.menu.catalog_refreshing or value.menu.catalog_refreshing,
+                    .ignore, .expired => {},
                 };
             },
             .release => {
@@ -872,18 +867,17 @@ const Models = struct {
             self.menu = menu;
             self.read = .read;
         }
-        return false;
     }
 
-    fn ask(self: *Models) bool {
-        if (self.asking) return false;
-        self.asking = true;
-        self.asking_at = self.refresh.readTicket();
+    fn ask(self: *Models, mode: model_list.Read) bool {
+        if (self.asking != null) return false;
+        if (mode == .snapshot and !self.menu.loading and !self.menu.catalog_refreshing) return false;
+        self.asking = .{ .ticket = self.refresh.readTicket(), .mode = mode };
         return true;
     }
 
     fn ready(self: *const Models) bool {
-        if (self.asking) return false;
+        if (self.asking) |asking| if (asking.mode == .list) return false;
         return switch (self.read) {
             .unread => false,
             .read => !self.menu.loading,
@@ -1108,12 +1102,72 @@ pub const ModelRefreshAnswer = struct {
 
 pub const MenuFacts = struct {
     loading: bool = false,
+    catalog_refreshing: bool = false,
     entries: bool = false,
 
     pub fn of(menu: *const model_picker.Menu) MenuFacts {
-        return .{ .loading = menu.loading(), .entries = menu.entries.len > 0 };
+        return .{ .loading = menu.loading(), .catalog_refreshing = menu.catalog_status == .pending, .entries = menu.entries.len > 0 };
     }
 };
+
+test "a usable model menu stays ready while a shared catalog refresh is checked" {
+    var state: Models = .{};
+    for ([_]model_list.CatalogStatus{ .pending, .validated, .pending, .failed }) |status| {
+        const menu: model_picker.Menu = .{ .catalog_status = status };
+        state.apply(.{ .answered = .{ .read = .{ .menu = MenuFacts.of(&menu) }, .left = false } });
+        try std.testing.expect(state.ready());
+        try std.testing.expectEqual(status == .pending, state.ask(.snapshot));
+        try std.testing.expect(state.ready());
+        try std.testing.expect(!state.ask(.snapshot));
+    }
+}
+
+test "an explicit check follows the shared catalog past a successful or failed live reply" {
+    const name = connection.Name.parse("work").?;
+    const ticket: Refresh.Ticket = .{ .instance = @splat(1), .generation = 4 };
+    for ([_]struct { succeeded: bool, catalog_pending: bool }{
+        .{ .succeeded = false, .catalog_pending = true },
+        .{ .succeeded = true, .catalog_pending = true },
+        .{ .succeeded = false, .catalog_pending = false },
+    }) |case| {
+        const succeeded = case.succeeded;
+        var state: Models = .{ .read = .read, .menu = .{ .entries = true } };
+        state.refresh.move(name);
+        const begin = state.refresh.opportunity(0, false).work;
+        state.apply(.{ .refreshed = .{
+            .work = begin,
+            .at_ns = 1,
+            .host = ticket.instance,
+            .left = false,
+            .reply = .{ .ticket = ticket, .status = .accepted, .cause = .none, .menu = .{ .catalog_refreshing = true } },
+        } });
+        try std.testing.expect(state.ready() and state.menu.entries);
+        try std.testing.expectEqual(0, state.revision);
+        const now = state.refresh.waiting.?.due;
+        const observe = state.refresh.opportunity(now, false).work;
+        state.apply(.{ .refreshed = .{
+            .work = observe,
+            .at_ns = now,
+            .host = ticket.instance,
+            .left = false,
+            .reply = .{
+                .ticket = ticket,
+                .status = if (succeeded) .succeeded else .failed,
+                .cause = if (succeeded) .none else .unauthorized,
+                .menu = .{ .entries = succeeded, .catalog_refreshing = case.catalog_pending },
+            },
+        } });
+        const expected: Refresh.Check = if (succeeded) .{ .done = .reachable } else .{ .done = .{ .failed = .unauthorized } };
+        try std.testing.expectEqualDeep(expected, state.refresh.check(name));
+        try std.testing.expectEqual(@intFromBool(succeeded), state.revision);
+        try std.testing.expect(state.ask(.snapshot));
+        try std.testing.expect(state.ready() and state.menu.entries);
+        state.apply(.{ .answered = .{ .read = .{ .menu = .{} }, .left = false } });
+        try std.testing.expect(!state.menu.entries);
+        try std.testing.expect(!state.ask(.snapshot));
+        try std.testing.expectEqualDeep(expected, state.refresh.check(name));
+    }
+}
 
 pub const ModelsRead = union(enum) {
     menu: MenuFacts,
@@ -1251,7 +1305,7 @@ pub const Effect = union(enum) {
     archive: ArchiveRequest,
     pin: PinRequest,
 
-    list_models,
+    list_models: model_list.Read,
 
     cancel_upgrade,
 
@@ -2297,9 +2351,9 @@ pub const State = struct {
         return effect;
     }
 
-    fn askModels(self: *State, effects: *Effects, event: Models.Transition) void {
+    fn askModels(self: *State, effects: *Effects, mode: model_list.Read) void {
         if (self.left or self.holdsHost()) return;
-        if (self.models.apply(event)) effects.add(.list_models);
+        if (self.models.ask(mode)) effects.add(.{ .list_models = mode });
     }
 
     fn linked(self: *State, event: host_link.Event, effects: *Effects) void {
@@ -2309,7 +2363,6 @@ pub const State = struct {
             .reread => |read| switch (read.target) {
                 .list => if (self.walked(.{ .start = read.ticket }, effects).start) |list| {
                     effects.add(.{ .list = list });
-                    self.askModels(effects, .refresh);
                 },
                 .chat => |chat| self.chat_owed = .{ .chat = chat, .ticket = read.ticket },
                 .command => unreachable,
@@ -3182,7 +3235,7 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         },
         .leave => {
             state.left = true;
-            _ = state.models.apply(.release);
+            state.models.apply(.release);
             state.linked(.{ .interest = state.interest() }, &effects);
         },
         .layout => |frame| {
@@ -3290,11 +3343,10 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
             state.upgrade.stand(run);
             if (run == .ended) state.listSoon(&effects);
         },
-        .models => |read| if (state.models.apply(.{ .answered = .{ .read = read, .left = state.left } })) {
-            effects.add(.list_models);
-        },
+        .models => |read| state.models.apply(.{ .answered = .{ .read = read, .left = state.left } }),
+        .model_resolved => |selected| state.models.selected = selected,
         .model_refresh => |result| {
-            _ = state.models.apply(.{ .refreshed = .{ .work = result.work, .at_ns = result.at_ns, .reply = result.reply, .host = state.read_instance, .left = state.left } });
+            state.models.apply(.{ .refreshed = .{ .work = result.work, .at_ns = result.at_ns, .reply = result.reply, .host = state.read_instance, .left = state.left } });
         },
         .startup_model_picked => |picked| {
             if (state.default) |binding| if (binding.needsModel() and binding.provider.eql(picked.provider) and !picked.needsModel()) {
@@ -3329,9 +3381,9 @@ fn stepEvent(gpa: Allocator, state: *State, event: Event) error{OutOfMemory}!Eff
         .focus_chat, .compose, .compose_kept, .new_session, .open_search => state.multi.clear(),
         .open => |reference| {
             if (state.entryOf(reference)) |entry| state.want(entry, attention.Status.opened(entry.status), false);
-            state.askModels(&effects, .ask);
+            state.askModels(&effects, .list);
         },
-        .open_settings => state.askModels(&effects, .ask),
+        .open_settings => state.askModels(&effects, .list),
         else => {},
     };
     return effects;
@@ -3420,6 +3472,7 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     if (!state.left and now_ms >= state.facts_due_ms) {
         state.facts_due_ms = now_ms + list_interval_ms;
         effects.add(.{ .read_host = null });
+        state.askModels(effects, .snapshot);
     }
 }
 
@@ -6262,7 +6315,8 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
             },
             .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
             .choose_startup_model => |provider| try std.testing.expect(provider.eql(got.choose_startup_model)),
-            .list_models, .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link, .compose_kept, .drop_prospect => {},
+            .list_models => |mode| try std.testing.expectEqual(mode, got.list_models),
+            .cancel_upgrade, .open_settings, .open_search, .focus_chat, .new_session, .exit, .link, .compose_kept, .drop_prospect => {},
             .compose => |binding| {
                 const actual_binding = got.compose;
                 try std.testing.expectEqual(binding == null, actual_binding == null);
@@ -6920,7 +6974,7 @@ fn creatorFoldCase() !void {
     _ = try step(&state, .{ .input = .{ .key = .{ .action = .collapse_tree } } });
     try expectOrder(&state, &.{"A"});
     const right_effects = try press(&state, .open_session);
-    try expectEffects(&.{ .{ .open = "a1b2c3".* }, .list_models }, right_effects);
+    try expectEffects(&.{ .{ .open = "a1b2c3".* }, .{ .list_models = .list } }, right_effects);
     try expectOrder(&state, &.{"A"});
     try expectEffects(&.{}, try press(&state, .expand_tree));
     try expectOrder(&state, &.{ "A", "Child" });
@@ -6996,7 +7050,7 @@ test "collapsing a parent with the mouse selects it when the highlighted child b
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .phase = .released, .over = fold } }));
         const selected = if (std.meta.eql(reference, child.reference)) parent.reference else other.reference;
         try expectSelected(&state, &selected);
-        try expectEffects(&.{ .{ .open = selected }, .list_models }, try submit(&state));
+        try expectEffects(&.{ .{ .open = selected }, .{ .list_models = .list } }, try submit(&state));
         try expectEffects(&.{}, try press(&state, .expand_tree));
         try std.testing.expectEqual(@as(usize, if (std.meta.eql(selected, parent.reference)) 3 else 2), Lines.count(&state));
     }
@@ -7014,7 +7068,7 @@ test "a parent or leaf opens on matching mouse release and only actionable keys 
             try expectEffects(&.{}, try step(&state, .{ .input = input }));
             const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = target } });
             if (input.key == .ignored or input.pasted) {
-                try expectEffects(&.{ .{ .open = reference }, .list_models }, released);
+                try expectEffects(&.{ .{ .open = reference }, .{ .list_models = .list } }, released);
             } else try expectEffects(&.{}, released);
             try expectOrder(&state, &.{ "Parent", "Child" });
         }
@@ -7060,7 +7114,7 @@ test "a parent title release after list refresh opens only the title pressed" {
         try std.testing.expectEqual(expected, over);
         const released = try step(&state, .{ .pointer = .{ .phase = .released, .over = over } });
         if (change == .same_title) {
-            try expectEffects(&.{ .{ .open = initial_parent.reference }, .list_models }, released);
+            try expectEffects(&.{ .{ .open = initial_parent.reference }, .{ .list_models = .list } }, released);
         } else try expectEffects(&.{}, released);
         try expectOrder(&state, switch (change) {
             .same_title => &.{ "Parent renamed", "Child", "Other" },
@@ -8052,7 +8106,7 @@ fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
 test "session resume opens its Session through the overview, which then keeps it selected" {
     var state = try testState();
     defer testRelease(&state);
-    try expectEffects(&.{ .{ .open = "c3d4e5".* }, .list_models }, try step(&state, .{ .open = "c3d4e5".* }));
+    try expectEffects(&.{ .{ .open = "c3d4e5".* }, .{ .list_models = .list } }, try step(&state, .{ .open = "c3d4e5".* }));
     _ = try respond(&state, .full, testToken(1), &mixed);
     try expectSelected(&state, "c3d4e5");
 }
@@ -8168,7 +8222,7 @@ test "the selection stays on its Session when it moves from active to finished" 
     _ = try refresh(&state, .changed, testToken(2), &.{session("e5f6g7", .{ .finished = ago(0) }, .{ .label = "List unused build steps" })});
     try expectSelected(&state, "e5f6g7");
     try std.testing.expectEqual(session_class.Standing.done, classOf(&state, state.find("e5f6g7".*).?).standing);
-    try expectEffects(&.{ .{ .open = "e5f6g7".* }, .list_models }, try submit(&state));
+    try expectEffects(&.{ .{ .open = "e5f6g7".* }, .{ .list_models = .list } }, try submit(&state));
     const text = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(text);
     try std.testing.expect(std.mem.indexOf(u8, text, "   List unused build steps") != null);
@@ -8434,7 +8488,7 @@ test "Overview cursor decides every selection change" {
 test "one click on a row opens it, under Enter's rules" {
     var state = try opened(&mixed);
     defer testRelease(&state);
-    try expectEffects(&.{ .{ .open = "b2c3d4".* }, .list_models }, try clickRow(&state, "b2c3d4".*));
+    try expectEffects(&.{ .{ .open = "b2c3d4".* }, .{ .list_models = .list } }, try clickRow(&state, "b2c3d4".*));
     try expectSelected(&state, "b2c3d4");
     state.upgrade.run = .checking;
     try expectEffects(&.{}, try clickRow(&state, "g7h8j9".*));
@@ -9381,7 +9435,7 @@ test "a list refresh between a row's press and release cannot move the row out f
             .unchanged => _ = try refresh(&state, .not_modified, testToken(2), &.{}),
         }
         try expectOrder(&state, if (landing == .inserts_above) &.{ "A", "B", "C" } else &.{ "A", "B" });
-        try expectEffects(&.{ .{ .open = b.reference }, .list_models }, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } }));
+        try expectEffects(&.{ .{ .open = b.reference }, .{ .list_models = .list } }, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } }));
     }
 }
 
@@ -9401,7 +9455,7 @@ test "only a complete click opens a pressed row when a carry ends without a drop
             .key => _ = try step(&state, .{ .input = .{ .key = .{ .action = .select_next } } }),
             .click => _ = try step(&state, .{ .clicked = .{ .target = .new_session } }),
             .released_elsewhere => try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .released } })),
-            .released_in_row => try expectEffects(&.{ .{ .open = a.reference }, .list_models }, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .released } })),
+            .released_in_row => try expectEffects(&.{ .{ .open = a.reference }, .{ .list_models = .list } }, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .released } })),
             .no_press => {},
         }
         try std.testing.expect(!state.carry.dragging());
@@ -11029,6 +11083,18 @@ fn openModelConsumer(state: *State, opening: TestModelOpening) !Effects {
     };
 }
 
+test "Host facts ticks check the shared catalog without a Session change or another live request" {
+    var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
+    defer testRelease(&state);
+    for ([_]bool{ true, false }) |pending| {
+        _ = try step(&state, .{ .models = .{ .menu = .{ .entries = true, .catalog_refreshing = pending } } });
+        state.facts_due_ms = state.now_ms;
+        const polled = try tickPast(&state, state.now_ms);
+        try expectEffects(if (pending) &.{.{ .list_models = .snapshot }} else &.{}, polled);
+        try std.testing.expect(models(&state, &.{}).ready);
+    }
+}
+
 test "shared model reads are admitted by core openings and deduplicated across failed loading and complete answers" {
     for (std.enums.values(TestModelOpening)) |opening| {
         var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
@@ -11037,30 +11103,30 @@ test "shared model reads are admitted by core openings and deduplicated across f
             .settings_click, .settings_enter => .open_settings,
             else => .{ .open = "models".* },
         };
-        try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
-        try std.testing.expect(!models(&state).ready);
+        try expectEffects(&.{ show, .{ .list_models = .list } }, try openModelConsumer(&state, opening));
+        try std.testing.expect(!models(&state, &.{}).ready);
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         for ([_]ModelsRead{ .invalid, .unanswered }) |answer| {
             try expectEffects(&.{}, try step(&state, .{ .models = answer }));
-            try std.testing.expect(models(&state).ready);
-            try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
+            try std.testing.expect(models(&state, &.{}).ready);
+            try expectEffects(&.{ show, .{ .list_models = .list } }, try openModelConsumer(&state, opening));
             try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         }
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = true } } }));
-        try std.testing.expect(models(&state).shows_menu and !models(&state).ready);
-        try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
+        try std.testing.expect(models(&state, &.{}).menu != null and !models(&state, &.{}).ready);
+        try expectEffects(&.{ show, .{ .list_models = .list } }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = true } } }));
-        try expectEffects(&.{ .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try tickPast(&state, testLinkDue(&state)));
+        try expectEffects(&.{ .{ .list = .{ .since = testToken(1), .archive = .active } }, .{ .list_models = .snapshot } }, try tickPast(&state, testLinkDue(&state)));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = MenuFacts{ .entries = true } } }));
-        try std.testing.expect(models(&state).ready);
-        try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
+        try std.testing.expect(models(&state, &.{}).ready);
+        try expectEffects(&.{ show, .{ .list_models = .list } }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
-        const revision = models(&state).revision;
+        const revision = models(&state, &.{}).revision;
         try expectEffects(&.{}, try step(&state, .leave));
         try expectEffects(&.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* }));
-        try std.testing.expect(models(&state).revision > revision);
+        try std.testing.expect(models(&state, &.{}).revision > revision);
     }
 }
 
@@ -11081,7 +11147,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
             if (hold != .checking) try std.testing.expect(!hasEffect(try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = if (hold == .blocked) .incompatible else .unchanged } } }), .list_models));
         }
         const wanted = hold == .active;
-        try expectEffects(if (wanted) &.{ .open_settings, .list_models } else &.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
+        try expectEffects(if (wanted) &.{ .open_settings, .{ .list_models = .list } } else &.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         try expectEffects(&.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         if (hold == .checking) {
             try std.testing.expect(state.link.link == .held);
@@ -11093,7 +11159,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
         if (hold == .reobserving) {
             _ = try respond(&state, .full, testToken(2), &.{});
             try std.testing.expect(!state.holdsHost());
-            try expectEffects(&.{ .open_settings, .list_models }, try step(&state, .{ .clicked = .{ .target = .settings } }));
+            try expectEffects(&.{ .open_settings, .{ .list_models = .list } }, try step(&state, .{ .clicked = .{ .target = .settings } }));
         }
     };
 }
@@ -11538,7 +11604,7 @@ test "every line fits the screen as the terminal measures it" {
 test "Enter opens the selected Session and Settings rather than creating" {
     var state = try opened(&.{session("aaaaaa", .{ .idle = ago(1) }, .{})});
     defer testRelease(&state);
-    try expectEffects(&.{ .{ .open = "aaaaaa".* }, .list_models }, try submit(&state));
+    try expectEffects(&.{ .{ .open = "aaaaaa".* }, .{ .list_models = .list } }, try submit(&state));
     state.cursor.selected = .settings;
     try expectEffects(&.{.open_settings}, try submit(&state));
     try std.testing.expectEqual(@as(usize, 0), state.request_count);
@@ -11905,7 +11971,7 @@ test "a list move only moves the highlight; Enter, Right, a click and Alt+arrows
             .click => try clickRow(&state, "bbbbbb".*),
             .next_session => try press(&state, .next_session),
         };
-        try expectEffects(&.{ .{ .open = "bbbbbb".* }, .list_models }, effects);
+        try expectEffects(&.{ .{ .open = "bbbbbb".* }, .{ .list_models = .list } }, effects);
     }
     for ([_]Input{ .enter, .{ .action = .open_session } }) |key| for ([_]Selection{ .new_session, .settings, .{ .session = "aaaaaa".* } }) |selection| {
         var state = try opened(&rows);
@@ -12649,7 +12715,7 @@ test "launch core handles late list after presentation release" {
         } else if (listing == .empty) {
             try expectEffects(&.{.{ .compose = null }}, effects);
         } else {
-            try expectEffects(&.{ .{ .open = "bbbbbb".* }, .list_models }, effects);
+            try expectEffects(&.{ .{ .open = "bbbbbb".* }, .{ .list_models = .list } }, effects);
         }
         try expectEffects(&.{}, try step(&state, .launch_poll));
     };
@@ -12683,7 +12749,7 @@ test "launch core reopens newest active empty Session" {
     _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
     const held_opened = state.presentation_revision;
     const opened_effect = try step(&state, .launch_poll);
-    try expectEffects(&.{ .{ .open = "bbbbbb".* }, .list_models }, opened_effect);
+    try expectEffects(&.{ .{ .open = "bbbbbb".* }, .{ .list_models = .list } }, opened_effect);
     try std.testing.expect(state.presentation_revision != held_opened);
     try std.testing.expectEqual(@as(usize, 0), state.request_count);
     try std.testing.expect(!state.hidesOverview());
@@ -12768,7 +12834,7 @@ test "bare launch reopens the newest empty Session and named launch composes wit
         const binding = state.default;
         const effects = try step(&state, .launch_poll);
         if (launchReopen(store, intent)) |reference| {
-            try expectEffects(&.{ .{ .open = reference }, .list_models }, effects);
+            try expectEffects(&.{ .{ .open = reference }, .{ .list_models = .list } }, effects);
             try std.testing.expectEqual(@as(usize, 0), state.request_count);
         } else {
             try expectEffects(&.{.{ .compose = binding }}, effects);
@@ -13894,8 +13960,8 @@ test "the model query shows the menu once read, and is ready only when nothing i
                 if (read == .left) _ = try step(&state, .leave);
             },
         }
-        const shown = models(&state);
-        try std.testing.expectEqual(read == .loading or read == .complete, shown.shows_menu);
+        const shown = models(&state, &.{});
+        try std.testing.expectEqual(read == .loading or read == .complete, shown.menu != null);
         try std.testing.expectEqual(read == .invalid or read == .unanswered or read == .complete, shown.ready);
         try std.testing.expectEqual(limited, shown.limited.contains(codex));
         try std.testing.expectEqual(@as(u64, switch (read) {
@@ -13920,24 +13986,24 @@ test "the model menu owner asks once per unanswered need and counts a revision o
             .loading => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = true } } }),
             .complete => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .entries = true } } }),
         }
-        const revision = models(&state).revision;
+        const revision = models(&state, &.{}).revision;
         const asks = prior != .asking;
         const list: Effect = .{ .list = .{ .since = testToken(1), .archive = .active } };
         switch (next) {
-            .open => try expectEffects(if (asks) &.{ .{ .open = "models".* }, .list_models } else &.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* })),
-            .tick => try expectEffects(if (prior == .loading) &.{ list, .list_models } else &.{list}, try tickPast(&state, test_now_s * 1000 + list_interval_ms)),
+            .open => try expectEffects(if (asks) &.{ .{ .open = "models".* }, .{ .list_models = .list } } else &.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* })),
+            .tick => try expectEffects(if (prior == .loading) &.{ list, .{ .list_models = .snapshot } } else &.{list}, try tickPast(&state, test_now_s * 1000 + list_interval_ms)),
             .loading_menu, .complete_menu => _ = try step(&state, .{ .models = .{ .menu = MenuFacts{ .loading = next == .loading_menu, .entries = next != .loading_menu } } }),
             .invalid => _ = try step(&state, .{ .models = .invalid }),
             .unanswered => _ = try step(&state, .{ .models = .unanswered }),
             .leave => _ = try step(&state, .leave),
         }
-        const shown = models(&state);
+        const shown = models(&state, &.{});
         const replaced = next == .loading_menu or next == .complete_menu or next == .leave;
         try std.testing.expectEqual(revision + @intFromBool(replaced), shown.revision);
         switch (next) {
-            .loading_menu => try std.testing.expect(shown.shows_menu and !shown.ready),
+            .loading_menu => try std.testing.expect(shown.menu != null and !shown.ready),
             .complete_menu, .invalid, .unanswered => try std.testing.expect(shown.ready),
-            .leave => try std.testing.expect(!shown.shows_menu and !shown.ready),
+            .leave => try std.testing.expect(shown.menu == null and !shown.ready),
             .open => try std.testing.expect(!shown.ready),
             .tick => try std.testing.expectEqual(prior == .invalid or prior == .unanswered or prior == .complete, shown.ready),
         }
@@ -13961,11 +14027,11 @@ test "an open asks the model list again whether the menu is unread, held or load
         }
         const read = shown_models.read;
         const loading = shown_models.menu.loading;
-        try std.testing.expect(shown_models.apply(.ask));
-        try std.testing.expect(shown_models.asking);
+        try std.testing.expect(shown_models.ask(.list));
+        try std.testing.expect(shown_models.asking != null);
         try std.testing.expect(!shown_models.ready());
-        try std.testing.expect(!shown_models.apply(.ask));
-        try std.testing.expect(!shown_models.apply(.{ .refresh = {} }));
+        try std.testing.expect(!shown_models.ask(.list));
+        try std.testing.expect(!shown_models.ask(.snapshot));
         try std.testing.expectEqual(read, shown_models.read);
         try std.testing.expectEqual(loading, shown_models.menu.loading);
     }

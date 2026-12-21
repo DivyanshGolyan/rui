@@ -1,16 +1,13 @@
 const std = @import("std");
 const catalog = @import("model_catalog.zig");
 const capability = @import("model_capability.zig");
-const connection = @import("connection.zig");
 const provider_route = @import("provider_route.zig");
 const ReasoningEffort = catalog.ReasoningEffort;
 
-pub fn offered(model: []const u8, name: ?connection.Name) catalog.Efforts {
-    const provider = if (name) |value| provider_route.builtInOf(value) else null;
-    const protocols: provider_route.Protocols = if (provider) |known| .ofProvider(known) else .{};
+pub fn offered(facts: []const catalog.Entry, protocols: provider_route.Protocols, model: []const u8) catalog.Efforts {
     var efforts: catalog.Efforts = .empty;
     for (std.enums.values(ReasoningEffort)) |effort| {
-        if (capability.admitsReasoningEffort(catalog.shipped, protocols.creation(model, effort), model, effort)) efforts.insert(effort);
+        if (capability.admitsReasoningEffort(facts, protocols.creation(model, effort), model, effort)) efforts.insert(effort);
     }
     return efforts;
 }
@@ -31,6 +28,21 @@ pub const Selection = union(enum) {
         };
     }
 };
+
+test "the offered efforts use only the supplied facts and creation protocol" {
+    const id = "gpt-6.3-astra";
+    const custom = [_]catalog.Entry{.{ .provider = "custom", .id = id, .context_window = null, .efforts = .init(.{ .low = true }) }};
+    const limited = offered(&custom, .{ .configured = .@"open-responses/1" }, id);
+    try std.testing.expect(limited.contains(.low));
+    try std.testing.expect(!limited.contains(.high));
+    try std.testing.expect(!limited.contains(.persistent));
+    const plan = offered(&custom, .ofProvider(.chatgpt), id);
+    try std.testing.expect(plan.contains(.persistent));
+    try std.testing.expect(!plan.contains(.high));
+    const unknown = offered(&.{}, .{ .configured = .@"open-responses/1" }, id);
+    try std.testing.expect(unknown.contains(.high));
+    try std.testing.expect(!unknown.contains(.persistent));
+}
 
 test "session-fixed effort cannot be entered or left even when the effort name stays the same" {
     const high: Selection = .{ .session_fixed = .high };

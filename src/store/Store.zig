@@ -151,6 +151,7 @@ pub const MailState = struct {
     generation: ?u64 = null,
     notice_pending: std.atomic.Value(bool) = .init(true),
     results_waiting: bool = false,
+    parked: ?*anyopaque = null,
 };
 
 pub const Store = struct {
@@ -161,6 +162,7 @@ pub const Store = struct {
         submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
+        finish_parked: *const fn (*Store) anyerror!void,
     },
 
     io: std.Io,
@@ -244,6 +246,10 @@ pub const Store = struct {
 
     pub fn pollMail(self: *Store, binder: ?Binder, faults: Faults) !bool {
         return self.mail.poll(self, binder, null, faults);
+    }
+
+    pub fn finishParkedMail(self: *Store) !void {
+        return self.mail.finish_parked(self);
     }
 
     pub fn mailOwnership(self: *Store) mail_seat.Ownership {
@@ -395,14 +401,15 @@ pub const Store = struct {
         owned.tools = tools;
     }
 
-    pub fn saveModelFacts(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
+    pub fn saveModelFacts(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8, origin: ?[]const u8) !void {
         if (etag) |value| if (value.len > 512) return error.InvalidCatalogEtag;
-        return self.queue().write(saveModelFactsHeld, self.bind(), .{ entries, etag });
+        if (origin) |value| if (value.len != 64) return error.InvalidCatalogOrigin;
+        return self.queue().write(saveModelFactsHeld, self.bind(), .{ entries, etag, origin });
     }
 
-    fn saveModelFactsHeld(lane: *Lane, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
+    fn saveModelFactsHeld(lane: *Lane, entries: []const model_catalog.Entry, etag: ?[]const u8, origin: ?[]const u8) !void {
         defer lane.releaseBulkMemory(.saved);
-        return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag }, .{});
+        return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag, .origin = origin }, .{});
     }
 
     pub fn applySet(self: *Store, comptime T: type, set_lanes: []const *Lane, inputs: []const T.Input, ts: []T, runs: []transition.Run(T), faults: Faults, answers: []transition.Run(T).Answer) void {
@@ -414,16 +421,17 @@ pub const Store = struct {
         for (runs, set[0..n], answers) |*run, slot, *answer| answer.* = run.setAnswer(slot);
     }
 
-    pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator) ![]const model_catalog.Entry {
-        return self.queue().run(readModelCatalogHeld, self.bind(), .{arena});
+    pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator, need: model_catalog.Selection) ![]const model_catalog.Entry {
+        if (need.providers.len == 0 and need.keys.len == 0) return &.{};
+        return self.queue().run(readModelCatalogHeld, self.bind(), .{ arena, need });
     }
 
-    fn readModelCatalogHeld(lane: *Lane, arena: std.mem.Allocator) ![]const model_catalog.Entry {
+    fn readModelCatalogHeld(lane: *Lane, arena: std.mem.Allocator, need: model_catalog.Selection) ![]const model_catalog.Entry {
         const entry = try enter(lane, .none);
         defer entry.release();
         var access: EdgeAccess(.read, error{OutOfMemory}) = .open(&entry);
         defer access.deinit();
-        const facts = model_facts_domain.readSelected(&access, arena);
+        const facts = model_facts_domain.readSelected(&access, arena, need);
         return entry.finish(error{OutOfMemory}, facts);
     }
 
@@ -442,39 +450,19 @@ pub const Store = struct {
         return result;
     }
 
-    pub fn modelFact(self: *Store, id: []const u8) !?model_facts_domain.Fact {
-        return self.queue().run(modelFactHeld, self.bind(), .{id});
+    pub fn modelFact(self: *Store, key: model_catalog.Key) !?model_facts_domain.Fact {
+        return self.queue().run(modelFactHeld, self.bind(), .{key});
     }
 
-    fn modelFactHeld(lane: *Lane, id: []const u8) !?model_facts_domain.Fact {
+    fn modelFactHeld(lane: *Lane, key: model_catalog.Key) !?model_facts_domain.Fact {
         const entry = try enter(lane, .none);
         defer entry.release();
-        var access: Access(.read, error{}) = .open(&entry);
+        var access: EdgeAccess(.read, error{}) = .open(&entry);
         defer access.deinit();
         var result: ?model_facts_domain.Fact = null;
-        access.read(model_facts_domain.fact, .{ .id = id }, &result);
+        access.read(model_facts_domain.fact, key, &result);
         try entry.finish(Ordinary.none, access.run());
         return result;
-    }
-
-    pub fn readOpenAiModelIds(self: *Store, allocator: std.mem.Allocator) ![][]const u8 {
-        return self.queue().runSettled(readOpenAiModelIdsHeld, self.bind(), .{allocator});
-    }
-
-    fn readOpenAiModelIdsHeld(lane: *Lane, allocator: std.mem.Allocator) ![][]const u8 {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: Access(.read, error{}) = .open(&entry);
-        defer access.deinit();
-        var ids: ModelIds = .{ .allocator = allocator };
-        errdefer {
-            for (ids.items.items) |id| allocator.free(id);
-            ids.items.deinit(allocator);
-        }
-        access.readEach(model_facts_domain.openai_ids, .{}, std.math.maxInt(u64), &ids);
-        try entry.finish(Ordinary.none, access.run());
-        if (ids.failed) return error.OutOfMemory;
-        return ids.items.toOwnedSlice(allocator);
     }
 
     pub fn kind(self: *const Store) Kind {
@@ -873,9 +861,27 @@ pub const Store = struct {
 
     fn requestAllHeld(first: *Lane, cause: CommitCause) SettleAsk {
         const self = first.host;
+        var refs: [compiled_lanes]*Lane = undefined;
+        const all = self.laneRefs(&refs);
+        var blocked: [compiled_lanes]?Queue.Proof = undefined;
+        var open_lanes: [compiled_lanes]*Lane = undefined;
+        var open_count: usize = 0;
+        for (all, 0..) |lane, i| {
+            blocked[i] = blockedProof(lane);
+            if (blocked[i] != null) continue;
+            open_lanes[open_count] = lane;
+            open_count += 1;
+        }
+        var closed: [compiled_lanes]bool = undefined;
+        closeGroups(open_lanes[0..open_count], cause, null, closed[0..open_count]);
         var asked: SettleAsk = .{};
-        for (self.lanes()) |*lane| {
-            const proof = requestObservation(lane, cause, null);
+        var next: usize = 0;
+        for (all, blocked[0..all.len]) |lane, pre| {
+            const proof = if (pre) |known| known else blk: {
+                const ticket = requestTicket(lane, closed[next]);
+                next += 1;
+                break :blk proofOf(lane, ticket);
+            };
             asked.proofs[asked.count] = proof;
             asked.count += 1;
             const fenced = switch (proof) {
@@ -928,13 +934,22 @@ pub const Store = struct {
     }
 
     fn requestObservation(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) Queue.Proof {
+        if (blockedProof(lane)) |blocked| return blocked;
+        return proofOf(lane, requestDurable(lane, cause, follow));
+    }
+
+    fn blockedProof(lane: *Lane) ?Queue.Proof {
         const self = lane.host;
         rewindLost(lane);
         if (lane.redoPending() and self.queue().defers()) return .{ .settled = .failed };
         if (self.isFenced()) return .{ .settled = if (lane.engine == .mysql) .committed_but_fenced else .failed };
-        const ticket = requestDurable(lane, cause, follow) orelse return .{ .settled = .failed };
-        if (lane.syncer.durable(ticket.serial)) return .{ .settled = .durable };
-        return .{ .pending = ticket.serial };
+        return null;
+    }
+
+    fn proofOf(lane: *Lane, ticket: ?Ticket) Queue.Proof {
+        const known = ticket orelse return .{ .settled = .failed };
+        if (lane.syncer.durable(known.serial)) return .{ .settled = .durable };
+        return .{ .pending = known.serial };
     }
 
     fn waitObservation(lane: *Lane, serial: Serial) Queue.Settlement {
@@ -1022,32 +1037,71 @@ pub const Store = struct {
         }
     }
 
-    fn closeAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
-        const self = first.host;
-        var failure: ?error{StoreFenced} = null;
-        for (self.lanes()) |*lane| {
-            closeGroupHeld(lane, cause, null) catch |err| {
-                if (failure == null) failure = err;
-                if (self.isFenced()) break;
-            };
-        }
-        if (failure) |err| return err;
+    fn laneRefs(self: *Store, buf: *[compiled_lanes]*Lane) []*Lane {
+        const slots = self.lanes();
+        for (slots, buf[0..slots.len]) |*lane, *slot| slot.* = lane;
+        return buf[0..slots.len];
     }
 
-    fn closeGroupHeld(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) error{StoreFenced}!void {
-        const self = lane.host;
-        std.debug.assert(self.queue().owned());
-        rewindLost(lane);
-        if (!write_batch.outlived(lane.shard.batch)) return;
-        var executor: BatchExecutor = .{ .lane = lane, .follow = follow };
-        if (executor.finishGroup(null, cause)) return;
-        rewindLost(lane);
-        return error.StoreFenced;
+    fn closeAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
+        const self = first.host;
+        var refs: [compiled_lanes]*Lane = undefined;
+        const all = self.laneRefs(&refs);
+        var closed: [compiled_lanes]bool = undefined;
+        closeGroups(all, cause, null, closed[0..all.len]);
+        if (std.mem.indexOfScalar(bool, closed[0..all.len], false) != null) return error.StoreFenced;
+    }
+
+    fn closeGroups(set: []const *Lane, cause: CommitCause, follow: ?*PreflightRead, ok: []bool) void {
+        comptime std.debug.assert(@sizeOf([compiled_lanes]GroupCommit) <= 40 * 1024);
+        std.debug.assert(set.len <= compiled_lanes and ok.len == set.len);
+        std.debug.assert(follow == null or set.len == 1);
+        if (set.len == 0) return;
+        var executors: [compiled_lanes]BatchExecutor = undefined;
+        var begun: [compiled_lanes]?BatchExecutor.Begun = @splat(null);
+        var closing: [compiled_lanes]GroupCommit = undefined;
+        for (set, ok, 0..) |lane, *done, i| {
+            std.debug.assert(lane.host.queue().owned());
+            rewindLost(lane);
+            done.* = true;
+            if (!write_batch.outlived(lane.shard.batch)) continue;
+            executors[i] = .{ .lane = lane, .follow = follow };
+            begun[i] = executors[i].beginGroup(null, cause, &closing[i]);
+        }
+        var members: [compiled_lanes]engine_api.Member = undefined;
+        var member_count: usize = 0;
+        var lead: ?*Lane = null;
+        for (set, 0..) |lane, i| {
+            const started = if (begun[i]) |state| state.started else false;
+            if (!started) continue;
+            members[member_count] = engine_api.Member.of(GroupCommit, &closing[i], &lane.engine);
+            member_count += 1;
+            lead = lead orelse lane;
+        }
+        if (lead) |first| Lane.driveMembers(first, members[0..member_count]);
+        for (0..set.len) |i| {
+            const started = if (begun[i]) |state| state.started else false;
+            if (started) if (closing[i].executor.failure) |err| {
+                begun[i].?.outcome = err;
+            };
+        }
+        for (set, 0..) |lane, i| {
+            const state: BatchExecutor.Begun = begun[i] orelse continue;
+            const finished = executors[i].endGroup(state);
+            ok[i] = finished;
+            if (!finished) rewindLost(lane);
+        }
     }
 
     fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
+        var closed: [1]bool = undefined;
+        closeGroups(&.{lane}, cause, follow, &closed);
+        return requestTicket(lane, closed[0]);
+    }
+
+    fn requestTicket(lane: *Lane, closed: bool) ?Ticket {
         const self = lane.host;
-        closeGroupHeld(lane, cause, follow) catch if (self.isFenced() or lane.engine.batches()) return null;
+        if (!closed and (self.isFenced() or lane.engine.batches())) return null;
         const serial = lane.syncer.request(&lane.engine, self.commitGeneration()) orelse return null;
         return ticketOf(lane, serial);
     }
@@ -1055,6 +1109,11 @@ pub const Store = struct {
     pub fn syncerForTesting(self: *Store) *Syncer {
         if (!@import("builtin").is_test) @compileError("test-only Store fixture");
         return &self.bind().syncer;
+    }
+
+    pub fn holdSyncForTesting(self: *Store, stall: *Syncer.Stall) void {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        for (self.lanes()) |*lane| lane.syncer.holdForTesting(stall);
     }
 
     fn ticketLane(self: *Store, ticket: Ticket) *Lane {
@@ -2985,7 +3044,7 @@ pub const Store = struct {
 
     fn openImportedOperationHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, faults: Faults) !import_open.Answer {
         defer lane.releaseScratch();
-        return transition.apply(lane, import_open.OpenImported, .{ .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
+        return transition.apply(lane, import_open.OpenImported, .{ .served = lane.host.servedSet(), .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id }, faults);
     }
 
     pub fn openImportedHead(self: *Store, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
@@ -2994,7 +3053,7 @@ pub const Store = struct {
 
     fn openImportedHeadHeld(lane: *Lane, session: []const u8, step: history_import_domain.Step, tool_set_id: u64, first_kept: u64, faults: Faults) !import_open.Answer {
         defer lane.releaseScratch();
-        return transition.apply(lane, import_open.OpenImported, .{ .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
+        return transition.apply(lane, import_open.OpenImported, .{ .served = lane.host.servedSet(), .lists = lane.reportScratch(model_admission_domain.ImportLists), .session = session, .step = &step, .tool_set_id = tool_set_id, .head = .{ .first_kept = first_kept } }, faults);
     }
 
     pub fn resolveImportedCall(self: *Store, session: []const u8, step: history_import_domain.Step, call_id: []const u8, recorded: ImportedResult, faults: Faults) !import_result.Answer {
@@ -4369,29 +4428,33 @@ pub const Lane = struct {
         comptime std.debug.assert(Queue.set_max <= engine_api.max_awaited);
         var members: [Queue.set_max]engine_api.Member = undefined;
         var count: usize = 0;
+        var lead: ?*Lane = null;
         for (set) |item| {
             if (!item.began) continue;
+            const lane: *Lane = fromContext(item.context);
             members[count] = .{
                 .context = item.run,
                 .advance = item.advance,
                 .answered = item.answered,
                 .awaitAnswer = item.awaitAnswer,
-                .lane = &fromContext(item.context).engine,
+                .lane = &lane.engine,
             };
+            lead = lead orelse lane;
             count += 1;
         }
         if (count == 0) return;
+        driveMembers(lead orelse unreachable, members[0..count]);
+    }
+
+    fn driveMembers(lead: *Lane, members: []const engine_api.Member) void {
         if (comptime !metrics_enabled) {
-            engine_api.driveSet(members[0..count]);
+            engine_api.driveSet(members);
             return;
         }
-        const lane: *Lane = for (set) |item| {
-            if (item.began) break fromContext(item.context);
-        } else unreachable;
-        const io: std.Io = lane.host.io;
+        const io: std.Io = lead.host.io;
         const started: std.Io.Timestamp = std.Io.Clock.awake.now(io);
-        engine_api.driveSet(members[0..count]);
-        lane.noteSet(count, @intCast(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
+        engine_api.driveSet(members);
+        lead.noteSet(members.len, @intCast(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
     }
 
     pub fn forgetEmptyMail(lane: *Lane) void {
@@ -5083,26 +5146,47 @@ pub const BatchExecutor = struct {
         executor.lane.shard.transaction = .{};
     }
 
-    fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
+    pub const Begun = struct {
+        plan: write_batch.FinishPlan,
+        cut: ?Syncer.Cut,
+        outcome: anyerror!void = {},
+        started: bool = false,
+    };
+
+    pub fn beginGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause, closing: *GroupCommit) Begun {
         const lane = executor.lane;
-        const plan = write_batch.finish(lane.shard.batch, offer);
+        const plan: write_batch.FinishPlan = write_batch.finish(lane.shard.batch, offer);
         if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(offer, forced);
-        const sealed: ?Syncer.Cut = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
-        defer {
-            if (plan.result != .hold) executor.endTransaction();
-            lane.releaseBulkMemory(.batch_finished);
+        const cut: ?Syncer.Cut = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
+        write_batch.beginFinish(executor, plan);
+        var begun: Begun = .{ .plan = plan, .cut = cut };
+        if (plan.result != .commit) return begun;
+        if (lane.engine != .mysql) {
+            begun.outcome = lane.engine.control(.commit);
+            return begun;
         }
-        const ok = write_batch.executeFinish(executor, plan);
-        if (sealed) |cut| if (ok) lane.landGroupTickets(cut);
-        return ok;
+        closing.start(lane, executor.follow) catch |err| {
+            begun.outcome = err;
+            return begun;
+        };
+        begun.started = true;
+        return begun;
     }
 
-    pub fn finishCommit(executor: *BatchExecutor) !void {
+    pub fn endGroup(executor: *BatchExecutor, begun: Begun) bool {
         const lane = executor.lane;
-        if (lane.engine != .mysql) return lane.engine.control(.commit);
+        const finished = write_batch.endFinish(executor, begun.plan, begun.outcome);
+        if (finished) if (begun.cut) |cut| lane.landGroupTickets(cut);
+        if (begun.plan.result != .hold) executor.endTransaction();
+        lane.releaseBulkMemory(.batch_finished);
+        return finished;
+    }
+
+    fn finishGroup(executor: *BatchExecutor, offer: ?write_batch.Group, forced: CommitCause) bool {
         var closing: GroupCommit = undefined;
-        try closing.start(lane, executor.follow);
-        return transition.drive(EngineFailure!void, &closing);
+        var begun: Begun = executor.beginGroup(offer, forced, &closing);
+        if (begun.started) begun.outcome = transition.drive(EngineFailure!void, &closing);
+        return executor.endGroup(begun);
     }
 
     pub fn finishFailure(executor: *BatchExecutor, err: anyerror) void {
@@ -5136,6 +5220,15 @@ pub const GroupCommit = struct {
             closing.executor.failure = err;
         };
         closing.delay.hold();
+    }
+
+    pub fn settled(closing: *GroupCommit) bool {
+        if (closing.delay.pending() or !closing.answered()) {
+            if (@import("builtin").is_test) transition.Delay.note(GroupCommit);
+            return false;
+        }
+        closing.receive() catch {};
+        return true;
     }
 
     pub fn advance(closing: *GroupCommit) transition.Progress(EngineFailure!void) {
@@ -5869,22 +5962,3 @@ pub fn readUnixMilliseconds(io: std.Io) !i64 {
     if (value <= 0) return error.ClockReadFailed;
     return value;
 }
-
-const ModelIds = struct {
-    allocator: std.mem.Allocator,
-    items: std.ArrayList([]const u8) = .empty,
-    failed: bool = false,
-
-    pub fn visit(self: *ModelIds, row: *const model_facts_domain.openai_ids.Row) bool {
-        const id = self.allocator.dupe(u8, row.model_id.slice()) catch {
-            self.failed = true;
-            return false;
-        };
-        self.items.append(self.allocator, id) catch {
-            self.allocator.free(id);
-            self.failed = true;
-            return false;
-        };
-        return true;
-    }
-};

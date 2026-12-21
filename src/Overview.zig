@@ -127,7 +127,7 @@ pub const HostRead = struct {
 };
 
 const Refresh = @import("model_refresh_state.zig");
-const ModelWork = union(enum) { list, refresh: Refresh.Work };
+const ModelWork = union(enum) { list: model_list.Read, resolve: model_picker.Lookup, refresh: Refresh.Work };
 const ModelBody = union(enum) {
     ready: struct { menu: model_picker.Menu },
     refresh: client.ModelRefreshReply,
@@ -2253,8 +2253,8 @@ fn menuRead(self: *Self, menu: model_picker.Menu) error{OutOfMemory}!?Next {
 }
 
 fn menuAnswered(self: *Self, value: view.Event, menu: *model_picker.Menu) error{OutOfMemory}!?Next {
-    const before = view.models(&self.state).revision;
-    defer if (view.models(&self.state).revision != before) {
+    const before = modelsSnapshot(self).revision;
+    defer if (modelsSnapshot(self).revision != before) {
         self.models_menu.deinit(self.init.gpa);
         self.models_menu = menu.*;
     } else menu.deinit(self.init.gpa);
@@ -2306,7 +2306,7 @@ fn runQueued(self: *Self, effects: view.Effects) EventResult {
         },
         .archive => |request| self.queue(.{ .archive = request }),
         .pin => |request| self.queue(.{ .pin = request }),
-        .list_models => self.queue(.{ .models = .list }),
+        .list_models => |mode| self.queue(.{ .models = .{ .list = mode } }),
         .open => |reference| next = .{ .open = .{ .reference = reference } },
         .exit => return .{ .next = .leave, .intent_admission = effects.intent_admission },
     };
@@ -2341,7 +2341,12 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
     const refresh = self.state.modelRefreshOpportunity(now, !self.commands.empty() or self.worker.thread != null);
     if (self.worker.thread != null) return;
-    const next: Job = self.commands.next(jobs == .lent) orelse if (refresh) |value| .{ .models = .{ .refresh = value } } else return;
+    const next: Job = self.commands.next(jobs == .lent) orelse if (refresh) |value|
+        .{ .models = .{ .refresh = value } }
+    else if (view.lookupModel(&self.state, &self.models_menu, self.modelTarget())) |lookup|
+        .{ .models = .{ .resolve = lookup } }
+    else
+        return;
     self.job.deinit(self.init.gpa);
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
@@ -2527,6 +2532,7 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
         },
 
         .models => |model_job| switch (model_job) {
+            .resolve => |lookup| return self.event(.{ .model_resolved = lookup.complete(if (outcome) |_| &answer.menu.value else |_| null) }),
             .list => {
                 outcome catch |err| return self.event(.{ .models = .failed(err) });
                 const menu = answer.menu.value;
@@ -2611,10 +2617,13 @@ fn savedDefault(self: *const Self, edit: preferences.Edit) ?view.Default {
 
 fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
     const attempt, const ticket, const deadline = switch (model_job) {
-        .list => {
-            const bytes = try requests.modelList(self.options.store, gpa);
+        .list, .resolve => {
+            const bytes = try requests.modelList(self.options.store, gpa, if (model_job == .resolve)
+                .{ .resolve = model_job.resolve.target }
+            else
+                .{ .menu = model_job.list });
             defer gpa.free(bytes);
-            return .{ .ready = .{ .menu = try model_picker.read(gpa, try protocol_reply.modelListProviders(bytes)) } };
+            return .{ .ready = .{ .menu = try protocol_reply.modelList(gpa, bytes) } };
         },
         .refresh => |issued| switch (issued) {
             .begin => |value| .{ value.attempt, @as(?client.ModelRefreshTicket, null), value.call_deadline },
@@ -2686,10 +2695,16 @@ fn memoryValue(raw: *anyopaque) ?view.Memory {
     return self.state.memoryShown();
 }
 
+fn modelTarget(self: *const Self) ?model_picker.Target {
+    if (self.state.hasLeft() or self.state.upgrading()) return null;
+    if (self.root.input.settingsOpen()) return self.root.settings_page.modelTarget();
+    const open = self.app_session orelse return null;
+    return (open.frontend orelse return null).modelTarget();
+}
+
 fn modelsSnapshot(raw: *anyopaque) @import("model_choice.zig").Snapshot {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const shown = view.models(&self.state);
-    return .{ .menu = if (shown.shows_menu) &self.models_menu else null, .revision = shown.revision, .ready = shown.ready, .limited = shown.limited };
+    return view.models(&self.state, &self.models_menu);
 }
 
 fn chatReads(raw: *anyopaque) view.ChatReads {
@@ -2704,7 +2719,7 @@ fn takeChatRead(raw: *anyopaque) ?host_link.Ticket {
 
 fn askModels(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (view.requestModels(&self.state)) self.queue(.{ .models = .list });
+    if (view.requestModels(&self.state)) self.queue(.{ .models = .{ .list = .list } });
 }
 
 fn configureKeys(raw: *anyopaque, out_keys: *[view.max_requests]@import("configure_outcome.zig").Original) usize {
@@ -3277,13 +3292,13 @@ const fake_operations: Operations = .{
             errdefer reply.deinit();
             try reply.writer.writeAll(protocol.model_list_reply.head);
             try model_list.writeProviders(&reply.writer, model_catalog.shipped, &.{
-                .{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\n" } } },
-                .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
+                .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\n" } } },
+                .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
             }, model_list.unrefused);
-            try reply.writer.writeAll(protocol.model_list_reply.tail);
+            try reply.writer.writeAll(protocol.model_list_reply.suffix(.validated));
             const bytes = try reply.toOwnedSlice();
             defer gpa.free(bytes);
-            return .{ .ready = .{ .menu = try model_picker.read(gpa, try protocol_reply.modelListProviders(bytes)) } };
+            return .{ .ready = .{ .menu = try protocol_reply.modelList(gpa, bytes) } };
         }
     }.models,
     .open = struct {
@@ -5702,6 +5717,72 @@ test "pending model discovery yields to queued Session work and list reads" {
     try std.testing.expect(!Stub.overtook);
 }
 
+test "the worker resolves the current App settings effort choices without changing discovery" {
+    const api = provider_route.nameOf(.openai);
+    const Stub = struct {
+        fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
+            Seen.now.model_lists += 1;
+            if (job != .resolve) return error.TestUnexpectedResult;
+            const target = &job.resolve.target;
+            return .{ .ready = .{ .menu = try model_picker.testMenu(&.{.{
+                .provider = target.provider,
+                .catalog_provider = "openai",
+                .list = .{ .live = .{ .bytes = "" } },
+                .exact = target.model.slice(),
+            }}) } };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = home, .directory = "/requests" }, fake_operations, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try overview.root.widget().handleEvent(&ctx, .tick);
+    try std.testing.expect(try rig.settle() == null);
+    overview.ops.models = Stub.models;
+    _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = api, .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "visible\n" } } }}));
+    try overview.root.openSettings(&ctx);
+    const page = &overview.root.settings_page;
+    for ([_][]const u8{ "gpt-4.1", "unlisted-custom" }, [_]bool{ true, false }) |id, known| {
+        try pin(home, api.slice(), id);
+        page.select(.effort);
+        try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+        defer page.cancelChoice();
+        var pending = try rig.shown(140, 40);
+        defer pending.deinit();
+        try std.testing.expectEqual(1, page.panel.cursor.choice.?.list.labels.len);
+        const revision = modelsSnapshot(overview).revision;
+        const requests = Seen.now.model_lists;
+        try overview.dispatch(.all);
+        try std.testing.expect(overview.worker.thread != null);
+        try rig.answered();
+        ctx.redraw = false;
+        const before = overview.state.revision();
+        try overview.root.widget().handleEvent(&ctx, .tick);
+        try std.testing.expect(overview.state.revision() != before);
+        try std.testing.expect(ctx.redraw);
+        var resolved = try rig.shown(140, 40);
+        defer resolved.deinit();
+        const labels = page.panel.cursor.choice.?.list.labels;
+        try std.testing.expectEqualStrings("model default", labels[0]);
+        try std.testing.expectEqual(known, labels.len == 1);
+        const snapshot = modelsSnapshot(overview);
+        try std.testing.expectEqual(revision, snapshot.revision);
+        try std.testing.expectEqual(known, snapshot.offer(api, id).?.known);
+        try std.testing.expectEqual(!known, snapshot.efforts(api, id).contains(.high));
+        try std.testing.expectEqual(1, overview.models_menu.entries.len);
+        try std.testing.expectEqualStrings("visible", overview.models_menu.entries[0].id);
+        try std.testing.expect(try rig.settle() == null);
+        try std.testing.expectEqual(requests + 1, Seen.now.model_lists);
+    }
+}
+
 test "model refresh worker installs a successful reply" {
     const Stub = struct {
         fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
@@ -5709,7 +5790,7 @@ test "model refresh worker installs a successful reply" {
             const ticket: client.ModelRefreshTicket = .{ .instance = @splat(1), .generation = 4 };
             if (job.refresh == .begin) return .{ .refresh = .{ .ticket = ticket, .status = .pending, .cause = .none, .menu = .{} } };
             if (!std.mem.eql(u8, &job.refresh.observe.ticket.instance, &ticket.instance) or job.refresh.observe.ticket.generation != ticket.generation) return error.TestUnexpectedResult;
-            return .{ .refresh = .{ .ticket = ticket, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } };
+            return .{ .refresh = .{ .ticket = ticket, .status = .succeeded, .cause = .none, .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } };
         }
     };
     var ops = fake_operations;
@@ -5718,7 +5799,7 @@ test "model refresh worker installs a successful reply" {
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     const overview = rig.overview;
-    _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}));
+    _ = try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "old\n" } } }}));
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = .{ .text = "account" } } } } });
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .accepted = null } } } } } });
     view.checkConnection(&overview.state, @import("connection_name.zig").Name.parse("work").?);
@@ -5826,7 +5907,7 @@ test "upgrade quiescence cancels read jobs rather than granting them mutation cu
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/h", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     Read.cancelled = false;
-    rig.overview.queue(.{ .models = .list });
+    rig.overview.queue(.{ .models = .{ .list = .list } });
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), rig.overview, Read.settled);
     try std.testing.expect(Read.cancelled);
     try std.testing.expect(rig.overview.worker.thread == null);
@@ -7994,7 +8075,7 @@ test "App settings Model borrow rebinds on every Overview menu replacement" {
     const rig = try openOverview();
     defer rig.close();
     const overview = rig.overview;
-    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "future-chat\ngpt-5.5\n" } } }})) == null);
+    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "future-chat\ngpt-5.5\n" } } }})) == null);
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try overview.root.openSettings(&ctx);
@@ -8004,7 +8085,7 @@ test "App settings Model borrow rebinds on every Overview menu replacement" {
     try std.testing.expectEqual(@as(?*const model_picker.Menu, &overview.models_menu), page.model_choice.menu);
     try std.testing.expect(try overview.event(.{ .models = .unanswered }) == null);
     try std.testing.expect(page.model_choice.state.active);
-    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }})) == null);
+    try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\n" } } }})) == null);
     try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     try std.testing.expect(!page.hasChoice());
     try std.testing.expectEqual(AppSettings.SaveState.pending, overview.defaultsSave());
@@ -8072,8 +8153,8 @@ fn sui4ModelFilter() !void {
         try std.testing.expectEqual(@as(usize, 1), Seen.now.model_lists);
         _ = try overview.event(.{ .input = .{ .key = .{ .action = .first } } });
         try std.testing.expect(try overview.menuRead(try model_picker.testMenu(&.{
-            .{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
-            .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
+            .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
+            .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nfuture-chat\n" } } },
         })) == null);
         try std.testing.expect(try rig.press("kept draft") == null);
         var ctx = rig.context();

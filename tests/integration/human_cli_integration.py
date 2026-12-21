@@ -24,7 +24,7 @@ import unicodedata
 
 import host_process
 from host_process import assert_caller_error, canonical_fixture_root, dispose_all, preserve_failure_metadata, retain_failure_state, screen_fixture_root, stop_process
-from product_defaults import CATALOG, DEFAULTS, compaction_trigger
+from product_defaults import CATALOG, DEFAULTS, compaction_trigger, text_only_model
 
 
 TIMED_ROW = re.compile(r"^(.*?) +(\d\d:\d\d)$")
@@ -169,11 +169,11 @@ CATALOG_ONLY_NOTICE = re.compile(r"(rui: models\.dev catalog unavailable \(\w+\)
 
 def compiled_model_cases():
     import host_launch_fixture as launch
-    models = tuple(model for model, row in CATALOG.items() if row.openai_listed)
+    models = tuple(CATALOG)
     windows = {model: CATALOG[model].context_window for model in models}
     assert DEFAULTS.recommended_model in models
     listing = "Supported model IDs: " + ", ".join(models) + "\n"
-    unlisted_note = "client defaults use estimated limits"
+    unlisted_note = "the Host estimates missing limits for your connection"
     root = canonical_fixture_root(pathlib.Path(tempfile.mkdtemp(prefix="rui-compiled-models.")))
     home, store = root / "home", root / "host-store"
     home.mkdir(mode=0o700)
@@ -181,7 +181,8 @@ def compiled_model_cases():
     completed = False
     try:
         output = run(home, "session", "configure", "--help")
-        assert listing in output and output.count("Supported model IDs:") == 1, output
+        assert f"Bundled models for the default connection ({DEFAULTS.provider}).\n" + listing in output, output
+        assert output.count("Supported model IDs:") == 1, output
         assert list(home.iterdir()) == [], "model help created state"
         no_home = {key: value for key, value in env.items() if key != "HOME"}
         help_without_home = subprocess.run([str(fixture.RUI), "session", "configure", "--help"],
@@ -213,6 +214,11 @@ def compiled_model_cases():
         assert "Accepted: a supported model ID of 1-256 printable non-space ASCII bytes." in rejected_default.stderr, rejected_default.stderr
         assert not list(home.iterdir()), "refused default model created preferences"
         assert "error: InvalidModel" not in rejected_default.stderr, rejected_default.stderr
+        azure_model = text_only_model(catalog_provider="azure")
+        assert azure_model not in models
+        other = subprocess.run([str(fixture.RUI), "defaults", "configure", "--connection", "codex", "--model", azure_model],
+            env=env, capture_output=True, text=True, timeout=10)
+        assert other.returncode == 0 and unlisted_note not in other.stderr, other
         for model in ("retired-model", "GPT-6-SOL"):
             accepted = subprocess.run([str(fixture.RUI), "defaults", "configure", "--connection", "codex", "--model", model],
                 env=env, capture_output=True, text=True, timeout=10)

@@ -335,7 +335,7 @@ pub fn modelRefresh(gpa: std.mem.Allocator, body: []const u8, expected: ?ModelRe
     if (end < head.len) return error.InvalidResponse;
     var tail: [512]u8 = undefined;
     const encoded = std.fmt.bufPrint(&tail, "{{{s}", .{body[end + 1 ..]}) catch return error.InvalidResponse;
-    const Wire = struct { instance: []const u8, generation: []const u8, status: []const u8, cause: []const u8 };
+    const Wire = struct { instance: []const u8, generation: []const u8, status: []const u8, cause: []const u8, catalog_status: []const u8 };
     var scratch: [2048]u8 = undefined;
     var arena = std.heap.FixedBufferAllocator.init(&scratch);
     const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), encoded, .{}) catch return error.InvalidResponse;
@@ -349,34 +349,41 @@ pub fn modelRefresh(gpa: std.mem.Allocator, body: []const u8, expected: ?ModelRe
         if (!std.mem.eql(u8, &ticket.instance, &want.instance) and status != .stale_instance) return error.InvalidResponse;
         if (status == .accepted) return error.InvalidResponse;
     } else if (status != .accepted) return error.InvalidResponse;
-    const menu = try model_picker.read(gpa, body[head.len..end]);
+    const catalog_status = std.meta.stringToEnum(model_list.CatalogStatus, wire.catalog_status) orelse return error.InvalidResponse;
+    const menu = try model_picker.read(gpa, catalog_status, body[head.len..end]);
     return .{ .ticket = ticket, .status = status, .cause = cause, .menu = menu };
 }
 
-pub fn modelListProviders(body: []const u8) error{InvalidModelList}![]const u8 {
+pub fn modelList(gpa: std.mem.Allocator, body: []const u8) error{ InvalidModelList, OutOfMemory }!model_picker.Menu {
     const reply = protocol.model_list_reply;
-    if (!std.mem.startsWith(u8, body, reply.head) or !std.mem.endsWith(u8, body, reply.tail) or body.len < reply.head.len + reply.tail.len)
-        return error.InvalidModelList;
-    return body[reply.head.len .. body.len - reply.tail.len];
+    if (!std.mem.startsWith(u8, body, reply.head)) return error.InvalidModelList;
+    for (std.enums.values(model_list.CatalogStatus)) |status| {
+        const suffix = reply.suffix(status);
+        if (!std.mem.endsWith(u8, body[reply.head.len..], suffix)) continue;
+        return model_picker.read(gpa, status, body[reply.head.len .. body.len - suffix.len]);
+    }
+    return error.InvalidModelList;
 }
 
 test "a model list reply reads as what the Host writes" {
-    var bytes: [protocol.model_list_reply.max_bytes]u8 = undefined;
-    var out = std.Io.Writer.fixed(&bytes);
+    const bytes = try std.testing.allocator.alloc(u8, protocol.model_list_reply.max_bytes);
+    defer std.testing.allocator.free(bytes);
+    var out = std.Io.Writer.fixed(bytes);
     try out.writeAll(protocol.model_list_reply.head);
     try model_list.writeProviders(&out, model_catalog.shipped, &.{
-        .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
-        .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-6-luna\nunlisted-model\n" } } },
+        .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .catalog },
+        .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = "gpt-6-luna\nunlisted-model\n" } } },
     }, model_list.unrefused);
-    try out.writeAll(protocol.model_list_reply.tail);
-    var menu = try model_picker.read(std.testing.allocator, try modelListProviders(out.buffered()));
+    try out.writeAll(protocol.model_list_reply.suffix(.pending));
+    var menu = try modelList(std.testing.allocator, out.buffered());
     defer menu.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@import("model_catalog.zig").openai_ids.len + 1, menu.entries.len);
+    try std.testing.expectEqual(.pending, menu.catalog_status);
+    try std.testing.expectEqual(@import("model_capability.zig").default_ids.len + 1, menu.entries.len);
     try std.testing.expectEqual(@as(?model_list.Source, .catalog), menu.sources.get(provider_route.nameOf(.codex)));
     try std.testing.expectEqual(@as(?model_list.Source, .live), menu.sources.get(provider_route.nameOf(.openai)));
     try std.testing.expectEqualStrings("unlisted-model", menu.entries[menu.others].id);
-    for ([_][]const u8{ "", protocol.model_list_reply.head, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"connections\":[]}" }) |body|
-        try std.testing.expectError(error.InvalidModelList, modelListProviders(body));
+    for ([_][]const u8{ "", protocol.model_list_reply.head, protocol.model_list_reply.head ++ "[]}", protocol.model_list_reply.head ++ "[],\"catalog_status\":\"unlisted\"}", "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_info\",\"connections\":[]}" }) |body|
+        try std.testing.expectError(error.InvalidModelList, modelList(std.testing.allocator, body));
 }
 
 pub const HostInfoFacts = @FieldType(HostStatus, "ready");
@@ -5606,17 +5613,21 @@ test "model refresh validates ticket status and model data as one reply" {
     const allocator = std.testing.allocator;
     const ticket: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };
     for ([_]protocol.ModelRefreshStatus{ .pending, .succeeded, .unlisted, .failed, .superseded, .unknown, .stale_instance }) |status| {
-        const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "no_answer" else "none" });
+        const body = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\",\"catalog_status\":\"failed\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "no_answer" else "none" });
         defer allocator.free(body);
         var reply = try modelRefresh(allocator, body, ticket);
         defer reply.menu.deinit(allocator);
         try std.testing.expectEqual(status, reply.status);
+        try std.testing.expectEqual(.failed, reply.menu.catalog_status);
         try std.testing.expectEqual(if (status == .failed) protocol.ModelRefreshCause.no_answer else .none, reply.cause);
-        const swapped = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "none" else "refused" });
+        const swapped = try std.fmt.allocPrint(allocator, "{s}[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"{s}\",\"cause\":\"{s}\",\"catalog_status\":\"failed\"}}", .{ protocol.model_refresh_reply.head, @tagName(status), if (status == .failed) "none" else "refused" });
         defer allocator.free(swapped);
         try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, swapped, ticket));
     }
-    const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\",\"cause\":\"none\"}";
+    const prefix = protocol.model_refresh_reply.head ++ "[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"unlisted\",\"cause\":\"none\"";
+    try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, prefix ++ "}", ticket));
+    try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, prefix ++ ",\"catalog_status\":\"succeeded\"}", ticket));
+    const invalid = protocol.model_refresh_reply.head ++ "[{\"bad\":true}],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"succeeded\",\"cause\":\"none\",\"catalog_status\":\"idle\"}";
     try std.testing.expectError(error.InvalidModelList, modelRefresh(allocator, invalid, ticket));
     try std.testing.expectError(error.InvalidResponse, modelRefresh(allocator, invalid[0 .. invalid.len - 1], ticket));
 }

@@ -347,9 +347,9 @@ pub const routes = [_]Route{
     .{
         .path = "/v1/model-list",
         .kind = .model_list,
-        .summary = "The models each served connection offers.",
-        .variants = &.{ variant(protocol.model_list_request, .{}), variant(protocol.model_refresh_request, .{}), variant(protocol.model_observe_request, .{}) },
-        .reply = jsonReply(.{ .{ protocol.model_list_reply.head, ListOf(ModelListEntry), protocol.model_list_reply.tail }, .{ protocol.model_refresh_reply.head, ListOf(ModelListEntry) } ++ protocol.model_refresh_reply.tail }),
+        .summary = "List discovered models or resolve a single connection and model without discovery.",
+        .variants = &.{ variant(protocol.model_list_request, .{}), variant(protocol.model_snapshot_request, .{}), variant(protocol.model_refresh_request, .{}), variant(protocol.model_observe_request, .{}), variant(protocol.model_resolve_request, .{}) },
+        .reply = jsonReply(.{ .{ protocol.model_list_reply.head, ListOf(ModelListEntry) } ++ protocol.model_list_reply.tail, .{ protocol.model_refresh_reply.head, ListOf(ModelListEntry) } ++ protocol.model_refresh_reply.tail }),
     },
     .{
         .path = protocol.mcp_manage.path,
@@ -677,7 +677,22 @@ const ConnectionEntry = struct {
 };
 
 const ModelListEntry = struct {
-    pub const openapi_shape = .{ "{\"connection\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"source\":\"", Hole{ .tag = model_list.Source }, "\",\"models\":", ListOf(.{ "{\"id\":", Hole{ .string = protocol.max_model_bytes }, ",\"known\":", Hole.boolean, ",\"refused\":", BoundedListOf(.{ "\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\"" }, @import("connection.zig").max_served, true), "}" }), "}" };
+    const connection = @import("connection.zig");
+    const model = .{
+        "{\"id\":",             Hole{ .string = protocol.max_model_bytes },
+        ",\"known\":",          Hole.boolean,
+        ",\"refused\":",        BoundedListOf(.{ "\"", Hole{ .text = connection.max_name_bytes }, "\"" }, connection.max_served, true),
+        ",\"context_window\":", Hole{ .optional_json = TokenCount },
+        ",\"efforts\":",        Hole{ .tag_set = model_catalog.ReasoningEffort },
+        "}",
+    };
+    pub const openapi_shape = .{
+        "{\"connection\":\"",       Hole{ .text = connection.max_name_bytes },
+        "\",\"source\":\"",         Hole{ .tag = model_list.Source },
+        "\",\"catalog_provider\":", Hole{ .optional_string = model_catalog.max_provider_bytes },
+        ",\"models\":",             ListOf(model),
+        "}",
+    };
 };
 
 const ToolNames = struct {
@@ -1017,7 +1032,11 @@ pub const Document = struct {
         try formats.object.put(d.arena, "minItems", .{ .integer = 1 });
         const matched = try d.object(.{ .type = Value{ .string = "string" }, .@"enum" = try d.array(&.{ .{ .string = "all" }, .{ .string = "native" } }) });
         const assignment = try d.record(.{ .models = try d.anyOf(&.{ matched, try d.arrayOf(text) }), .family = family }, &.{});
-        const models = try d.record(.{ .list = try d.enumeration(connection.Models.List, false), .allow = try d.arrayOf(text) }, &.{"allow"});
+        const models = try d.record(.{
+            .list = try d.enumeration(connection.Models.List, false),
+            .allow = try d.arrayOf(text),
+            .catalog_provider = try d.boundedString(model_catalog.max_provider_bytes),
+        }, &.{ "allow", "catalog_provider" });
         return d.record(.{
             .name = try d.boundedString(connection.max_name_bytes),
             .label = try d.boundedString(connection.max_label_bytes),
@@ -1784,8 +1803,16 @@ fn publishedRequestSchemas() !void {
         switch (route.kind) {
             .inspect_session, .skill_suggestions, .message => try std.testing.expect(schema.contains("anyOf")),
             .model_list => {
-                try std.testing.expectEqual(@as(usize, 3), route.variants.len);
-                try std.testing.expect(schema.contains("anyOf"));
+                const Mode = @FieldType(@FieldType(wire_request.Request, "model_list"), "mode");
+                var missing: std.enums.EnumSet(Mode) = .full;
+                const variants = schema.get("anyOf") orelse return error.MissingVariants;
+                for (variants.array.items) |item| {
+                    const fields = item.object.get("properties").?.object;
+                    const mode: Mode = if (fields.get("mode")) |tag| std.meta.stringToEnum(Mode, tag.object.get("const").?.string).? else .list;
+                    try std.testing.expect(missing.contains(mode));
+                    missing.remove(mode);
+                }
+                try std.testing.expectEqual(0, missing.count());
             },
             .list_sessions, .session_search, .diagnostics, .host_stop, .tools_reload => {
                 try std.testing.expectEqual(@as(usize, 2), route.variants.len);
@@ -2420,10 +2447,10 @@ fn publishedReplyExamples() !void {
     const ids = "gpt-6.1-sol\nmy\"model\n";
     try out.writer.writeAll(protocol.model_list_reply.head);
     try model_list.writeProviders(&out.writer, model_catalog.shipped, &.{
-        .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
-        .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = ids } } },
+        .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .catalog },
+        .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = ids } } },
     }, model_list.unrefused);
-    try out.writer.writeAll(protocol.model_list_reply.tail);
+    try out.writer.writeAll(protocol.model_list_reply.suffix(.validated));
     try Case.check(schemas, "ModelListReply", out.written(), a);
 
     out.clearRetainingCapacity();

@@ -525,6 +525,10 @@ fn isRowList(comptime Args: type) bool {
 }
 
 fn rowMarker(comptime Args: type) ?ExpressionMarker {
+    return rowMarkerWithInput(Args, arg_a);
+}
+
+fn rowMarkerWithInput(comptime Args: type, comptime input: []const u8) ?ExpressionMarker {
     @setEvalBranchQuota(100_000);
     if (!isRowList(Args)) return null;
     const fields = @typeInfo(Args.Row).@"struct";
@@ -556,11 +560,11 @@ fn rowMarker(comptime Args: type) ?ExpressionMarker {
             .number, .session, .tag => name,
         } ++ " AS " ++ name;
     }
-    const relation = "JSON_TABLE(CONVERT(" ++ arg_a ++ " USING utf8mb4),'$[*]' COLUMNS(" ++ columns ++ "))";
+    const relation = "JSON_TABLE(CONVERT(" ++ input ++ " USING utf8mb4),'$[*]' COLUMNS(" ++ columns ++ "))";
     return .{
         .name = "rows",
         .arity = 1,
-        .sqlite = "(SELECT " ++ sqlite ++ " FROM json_each(" ++ arg_a ++ "))",
+        .sqlite = "(SELECT " ++ sqlite ++ " FROM json_each(" ++ input ++ "))",
         .mysql = if (binary) "(SELECT " ++ mysql ++ " FROM " ++ relation ++ " j)" else relation,
     };
 }
@@ -1424,7 +1428,12 @@ fn checkerKey() []const u8 {
 }
 
 fn checkerKeyFor(comptime slots: usize, comptime stamps: []const []const u8) []const u8 {
-    return @import("build_options").rsql_checker ++ std.fmt.comptimePrint("{x}", .{valueDigest(.{ .slots = slots, .stamps = stamps })});
+    return @import("build_options").rsql_checker ++ std.fmt.comptimePrint("{x}", .{valueDigest(.{
+        .slots = slots,
+        .stamps = stamps,
+        .connection_bytes = connection.max_name_bytes,
+        .provider_bytes = statement_inputs.max_provider_bytes,
+    })});
 }
 
 fn keyHolds(comptime key: Key) bool {
@@ -1767,6 +1776,7 @@ fn templateRecord(comptime mysql: Template) []const u8 {
             .now => "n,",
             .served => |position| std.fmt.comptimePrint("s{d},", .{position}),
             .admits => |position| std.fmt.comptimePrint("m{d},", .{position}),
+            .catalog_providers => "p,",
         };
         return parts ++ "\x1f" ++ slots;
     }
@@ -2132,7 +2142,7 @@ const Column = struct { table: ?[]const u8, name: []const u8 };
 
 const Expr = union(enum) {
     column: Column,
-    limited: []const Column,
+    scalar_inputs: []const Column,
     parameter: usize,
     constant: []const u8,
     session: usize,
@@ -2841,6 +2851,7 @@ const Parser = struct {
         try p.expectSymbol(")");
         if (arguments.len == 2 and (std.mem.eql(u8, marker_name, "same") or std.mem.eql(u8, marker_name, "distinct"))) p.compare(arguments[0], arguments[1]);
         if (arguments.len != arity) return p.refuseWith(std.fmt.comptimePrint("rsql: {s} takes {d} arguments", .{ written, arity }));
+        if (std.mem.eql(u8, marker_name, "catalog_provider") and arguments[0] == .column) return .{ .scalar_inputs = &.{arguments[0].column} };
         return .other;
     }
 
@@ -3164,7 +3175,7 @@ fn limitedValue(comptime tokens: []const Token, comptime local: []const Source, 
             if (std.mem.eql(u8, source.alias, alias)) break;
         } else outer = outer ++ .{column};
     }
-    return .{ .limited = outer };
+    return .{ .scalar_inputs = outer };
 }
 
 fn pinnedColumn(comptime other: Column, comptime sources: []const Source, comptime pinned: []const bool, comptime index: usize) bool {
@@ -3182,7 +3193,7 @@ fn fixes(comptime condition: Expr, comptime sources: []const Source, comptime pi
         switch (sides[1 - which]) {
             .parameter, .session, .constant => return true,
             .column => |other| return pinnedColumn(other, sources, pinned, index),
-            .limited => |outer| {
+            .scalar_inputs => |outer| {
                 for (outer) |other| if (!pinnedColumn(other, sources, pinned, index)) return false;
                 return true;
             },
@@ -3297,6 +3308,11 @@ const arg_b = "\x02";
 const arg_set = "\x03";
 const served_slots = "\x04";
 const admits_slots = "\x05";
+const catalog_slot = "\x06";
+pub const CatalogBinding = RowListOf(struct {
+    route_name: RowText(connection.max_name_bytes),
+    catalog_key: RowText(statement_inputs.max_provider_bytes),
+}, 1);
 const expression_markers = [_]ExpressionMarker{
     .{ .name = "operand", .arity = 2, .sqlite = arg_b, .mysql = arg_b },
     .{ .name = "bytes", .arity = 1, .sqlite = "CAST(" ++ arg_a ++ " AS BLOB)", .mysql = "CAST(" ++ arg_a ++ " AS BINARY)" },
@@ -3325,6 +3341,12 @@ const expression_markers = [_]ExpressionMarker{
     .{ .name = "json_length", .arity = 2, .sqlite = "json_array_length(" ++ arg_a ++ "," ++ arg_b ++ ")", .mysql = "JSON_LENGTH(" ++ arg_a ++ "," ++ arg_b ++ ")" },
     .{ .name = "served", .arity = 1, .sqlite = "rui_served(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ served_slots ++ "))" },
     .{ .name = "admits", .arity = 1, .sqlite = "rui_admits(" ++ arg_a ++ ")", .mysql = "(" ++ arg_a ++ " IN (" ++ admits_slots ++ "))" },
+    .{
+        .name = "catalog_provider",
+        .arity = 1,
+        .sqlite = "rui_catalog_provider(" ++ arg_a ++ ")",
+        .mysql = "(SELECT routes.catalog_key FROM " ++ rowMarkerWithInput(CatalogBinding, catalog_slot).?.mysql ++ " routes WHERE routes.route_name=" ++ arg_a ++ " LIMIT 1)",
+    },
     .{
         .name = "payload",
         .arity = 1,
@@ -3408,6 +3430,7 @@ pub const Slot = union(enum) {
     now,
     served: usize,
     admits: usize,
+    catalog_providers,
 };
 
 pub const Template = struct {
@@ -3701,7 +3724,7 @@ const MysqlRenderer = struct {
         if (arguments.len != kind.arity) return r.refuse(std.fmt.comptimePrint("rsql: @{s} takes {d} arguments", .{ name, kind.arity }));
         var from: usize = 0;
         for (kind.mysql, 0..) |byte, index| {
-            if (byte > admits_slots[0]) continue;
+            if (byte > catalog_slot[0]) continue;
             r.emit(kind.mysql[from..index]);
             from = index + 1;
             switch (byte) {
@@ -3716,6 +3739,7 @@ const MysqlRenderer = struct {
                     if (position != 0) r.emit(",");
                     r.slot(.{ .admits = position });
                 },
+                catalog_slot[0] => r.slot(.catalog_providers),
                 else => unreachable,
             }
         }
@@ -4327,6 +4351,13 @@ test "@served is the opening's function on SQLite and a slot per served position
     }
     try std.testing.expectEqualStrings("SELECT created_seq FROM session WHERE (provider IN (" ++ list ++ ")) AND created_seq>?", comptime S.mysql.prepared());
     try std.testing.expectEqualDeep(slots ++ &[_]Slot{.{ .argument = 0 }}, S.mysql.slots);
+}
+
+test "@catalog_provider binds one row list per lookup regardless of connection count" {
+    const sql = "SELECT @catalog_provider(s.provider) FROM session s";
+    try std.testing.expectEqualStrings("SELECT rui_catalog_provider(s.provider) FROM session s", comptime render(.sqlite, sql));
+    const mysql = comptime mysqlRendering(sql).rendered;
+    try std.testing.expectEqualDeep(&[_]Slot{.catalog_providers}, mysql.slots);
 }
 
 test "@admits is rui_admits on SQLite and a slot per served position on MySQL, apart from @served" {
@@ -5726,6 +5757,16 @@ test "SH-205 a plan rejects a fan-out even when the join is pinned by Session" {
     const many = comptime parse(root ++ " LEFT JOIN session_inbox i ON i.target_ref=s.session_ref").accepted.statement.select.first;
     try std.testing.expect(comptime pinsOneRow(one, 0));
     try std.testing.expect(!comptime pinsOneRow(many, 0));
+}
+
+test "catalog joins pin one fact only for a fixed connection and model" {
+    const root = "SELECT k.id FROM @rows(?1) k JOIN session s ON s.session_ref=k.session LEFT JOIN provider_model_fact f ON ";
+    const provider = "f.provider=@catalog_provider(s.provider)";
+    const model = "f.model_id=s.model";
+    try std.testing.expect(comptime pinsOneRow(parse(root ++ provider ++ " AND " ++ model).accepted.statement.select.first, 0));
+    inline for (.{ provider, model, "f.provider=@catalog_provider(f.provider) AND " ++ model }) |condition| {
+        try std.testing.expect(!comptime pinsOneRow(parse(root ++ condition).accepted.statement.select.first, 0));
+    }
 }
 
 test "plan limits select a row per key only when the scalar depends on fixed sources" {

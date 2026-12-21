@@ -1,6 +1,5 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
-const provider_route = @import("../../provider_route.zig");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
@@ -11,6 +10,53 @@ const completeConfiguration = store_testing.completeConfiguration;
 const runtime_catalog = @import("../../model_catalog.zig");
 const RoundMeter = shared_fixtures.RoundMeter;
 const TwinRounds = shared_fixtures.TwinRounds;
+const openai_facts: runtime_catalog.Selection = .{ .providers = &.{"openai"} };
+const origin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn openai(id: []const u8) runtime_catalog.Key {
+    return .{ .provider = "openai", .id = id };
+}
+
+test "other providers cost no catalog result space and wide live keys page within one generation" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const provider: *const [runtime_catalog.max_provider_bytes]u8 = &@splat('p');
+            const count = @import("../../model_list.zig").max_live_models;
+            const keys = try a.alloc(runtime_catalog.Key, count);
+            const entries = try a.alloc(runtime_catalog.Entry, count + 1);
+            for (keys, 0..) |*key, i| {
+                const id = try std.fmt.allocPrint(a, "{d:0>32}", .{i});
+                key.* = .{ .provider = provider, .id = id };
+                entries[i + 1] = .{ .provider = provider, .id = id, .context_window = @intCast(i + 10), .efforts = .{} };
+            }
+            entries[0] = .{ .provider = "a", .id = keys[0].id, .context_window = 3, .output_limit = 1, .efforts = .init(.{ .high = true }) };
+            var bytes: [4096]u8 = undefined;
+            var room: std.heap.FixedBufferAllocator = .init(&bytes);
+            var baseline: ?usize = null;
+            for ([_]usize{ 1, entries.len }) |n| {
+                try storage.saveModelFacts(entries[0..n], null, null);
+                room.reset();
+                const read = TwinRounds.start(&storage);
+                const selected = try storage.readModelCatalog(room.allocator(), .{ .providers = &.{"a"} });
+                try std.testing.expectEqual(1, read.taken());
+                try std.testing.expectEqualDeep(@as([]const runtime_catalog.Entry, entries[0..1]), selected);
+                if (baseline) |used| try std.testing.expectEqual(used, room.end_index);
+                baseline = room.end_index;
+            }
+            const picked = try storage.readModelCatalog(a, .{ .providers = &.{"a"}, .keys = keys });
+            try std.testing.expectEqualDeep(@as([]const runtime_catalog.Entry, entries), picked);
+        }
+    }.run);
+}
 
 test "model fact refresh reads existence once before batched writes" {
     try store_testing.forEachEngine(struct {
@@ -33,11 +79,11 @@ test "model fact refresh reads existence once before batched writes" {
                     .id = try std.fmt.bufPrint(id, "catalog-{d}", .{count - index + offset}),
                     .context_window = @intCast(100 + refresh),
                     .efforts = .{},
-                    .openai_listed = true,
+                    .provider = "openai",
                 };
                 const rounds = TwinRounds.start(&storage);
                 const before = RoundMeter.QueryShape.snapshot(&storage);
-                try storage.saveModelFacts(entries, "\"batch\"");
+                try storage.saveModelFacts(entries, "\"batch\"", null);
                 const shape = RoundMeter.QueryShape.snapshot(&storage).since(before);
                 std.debug.print("model facts: {d} entries, {d} Access rounds\n", .{ count, rounds.taken() });
                 const pages: u16 = if (case.engine == .mysql) count / @import("../pass_plan.zig").capacity(.write) else 0;
@@ -54,42 +100,28 @@ test "model fact refresh reads existence once before batched writes" {
                     try std.testing.expectEqual(shape.expected(), shape.queries);
                 }
                 try std.testing.expectEqual(@as(u64, refresh + 1), (try storage.readModelCatalogSource()).?.generation);
-                try std.testing.expectEqual(@as(?u32, @intCast(100 + refresh)), (try storage.modelFact(entries[0].id)).?.context_window);
-                try std.testing.expectEqual(@as(u64, count), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_fact fact JOIN store source ON source.catalog_generation=fact.generation WHERE source.slot=1", .{}));
+                try std.testing.expectEqual(@as(?u32, @intCast(100 + refresh)), (try storage.modelFact(entries[0].key())).?.context_window);
+                try std.testing.expectEqual(@as(u64, count), try store_testing.queryU64(&storage, "SELECT count(*) FROM provider_model_fact fact JOIN store source ON source.catalog_generation=fact.generation WHERE source.slot=1", .{}));
             }
+            const keys = [_]runtime_catalog.Key{ entries[count - 1].key(), entries[0].key() };
+            var bytes: [4096]u8 = undefined;
+            var room: std.heap.FixedBufferAllocator = .init(&bytes);
+            const lookup = TwinRounds.start(&storage);
+            const picked = try storage.readModelCatalog(room.allocator(), .{ .keys = &keys });
+            try std.testing.expectEqual(1, lookup.taken());
+            try std.testing.expectEqual(keys.len, picked.len);
+            for (keys, picked) |key, entry| try std.testing.expectEqualDeep(key, entry.key());
         }
     }.run);
 }
 
 const runtime_catalog_facts: []const runtime_catalog.Entry = &.{
-    .{ .id = "gpt-6.1-sol", .context_window = 100, .efforts = .init(.{ .none = true }), .openai_listed = true },
-    .{ .id = "runtime-null", .context_window = null, .efforts = .{}, .openai_listed = true },
-    .{ .id = "runtime-only", .context_window = 200, .efforts = .init(.{ .high = true }), .openai_listed = true },
-    .{ .id = "runtime-private", .context_window = 300, .efforts = .{}, .openai_listed = false },
+    .{ .id = "gpt-6.1-sol", .context_window = 100, .efforts = .init(.{ .none = true }), .provider = "openai" },
+    .{ .id = "runtime-null", .context_window = null, .efforts = .{}, .provider = "openai" },
+    .{ .id = "runtime-only", .context_window = 200, .efforts = .init(.{ .high = true }), .provider = "openai" },
+    .{ .id = "gpt-6.1-sol", .context_window = 300, .output_limit = 33, .efforts = .initOne(.low), .provider = "wafer.ai" },
+    .{ .id = "runtime-private", .context_window = 400, .efforts = .{}, .provider = "wafer.ai" },
 };
-
-fn runtimeCatalogListing(storage: *Store, expected: []const u8) !void {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const rounds = TwinRounds.start(storage);
-    const facts = try storage.readModelCatalog(arena.allocator());
-    try std.testing.expect(rounds.taken() <= 1);
-    var out: std.Io.Writer.Allocating = .init(arena.allocator());
-    try @import("../../model_list.zig").writeProviders(&out.writer, facts, &.{
-        .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
-        .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-6.1-sol\ngpt-6.1-terra\nruntime-only\nruntime-null\nruntime-private\n" } } },
-    }, @import("../../model_list.zig").unrefused);
-    try std.testing.expectEqualStrings(expected, out.written());
-}
-
-const runtime_catalog_listing = "[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[" ++
-    "{\"id\":\"gpt-6.1-sol\",\"known\":true,\"refused\":[]},{\"id\":\"runtime-null\",\"known\":true,\"refused\":[]},{\"id\":\"runtime-only\",\"known\":true,\"refused\":[]}]}," ++
-    "{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"gpt-6.1-sol\",\"known\":true,\"refused\":[]},{\"id\":\"gpt-6.1-terra\",\"known\":false,\"refused\":[]}," ++
-    "{\"id\":\"runtime-only\",\"known\":true,\"refused\":[]},{\"id\":\"runtime-null\",\"known\":true,\"refused\":[]},{\"id\":\"runtime-private\",\"known\":true,\"refused\":[]}]}]";
-
-const runtime_catalog_empty_listing = "[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[]}," ++
-    "{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"gpt-6.1-sol\",\"known\":false,\"refused\":[]},{\"id\":\"gpt-6.1-terra\",\"known\":false,\"refused\":[]}," ++
-    "{\"id\":\"runtime-only\",\"known\":false,\"refused\":[]},{\"id\":\"runtime-null\",\"known\":false,\"refused\":[]},{\"id\":\"runtime-private\",\"known\":false,\"refused\":[]}]}]";
 
 test "runtime catalog model list selects one owned generation and survives reopen" {
     try store_testing.forEachEngine(struct {
@@ -102,44 +134,59 @@ test "runtime catalog model list selects one owned generation and survives reope
             defer if (open) storage.close() catch unreachable;
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
+            const need: runtime_catalog.Selection = .{
+                .providers = &.{"openai"},
+                .keys = &.{
+                    .{ .provider = "wafer.ai", .id = "gpt-6.1-sol" },
+                    .{ .provider = "wafer.ai", .id = "runtime-only" },
+                },
+            };
             const rounds = TwinRounds.start(&storage);
-            const fallback = try storage.readModelCatalog(arena.allocator());
-            try std.testing.expect(rounds.taken() <= 1);
-            try std.testing.expect(fallback.ptr == runtime_catalog.shipped.ptr);
-            var expected: std.Io.Writer.Allocating = .init(arena.allocator());
-            try @import("../../model_list.zig").writeProviders(&expected.writer, runtime_catalog.shipped, &.{
-                .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
-                .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-6.1-sol\ngpt-6.1-terra\nruntime-only\nruntime-null\nruntime-private\n" } } },
-            }, @import("../../model_list.zig").unrefused);
-            try runtimeCatalogListing(&storage, expected.written());
-            try storage.saveModelFacts(runtime_catalog_facts, "\"runtime\"");
-            const selected = try storage.readModelCatalog(arena.allocator());
-            try std.testing.expectEqual(@as(usize, 4), selected.len);
-            try std.testing.expectEqual(@as(?u32, 100), runtime_catalog.find(selected, "gpt-6.1-sol").?.context_window);
-            try std.testing.expect(runtime_catalog.find(selected, "gpt-6.1-sol").?.efforts.contains(.none));
-            try std.testing.expect(!runtime_catalog.find(selected, "gpt-6.1-sol").?.efforts.contains(.low));
-            try std.testing.expectEqual(@as(?u32, null), runtime_catalog.find(selected, "runtime-null").?.context_window);
-            try runtimeCatalogListing(&storage, runtime_catalog_listing);
+            try std.testing.expectEqual(0, (try storage.readModelCatalog(arena.allocator(), .{})).len);
+            try std.testing.expectEqual(0, rounds.taken());
+            const fallback = try storage.readModelCatalog(arena.allocator(), .{ .keys = &.{openai("gpt-6.1-sol")} });
+            try std.testing.expectEqual(1, rounds.taken());
+            try std.testing.expectEqual(1, fallback.len);
+            try std.testing.expectEqualStrings("openai", fallback[0].provider);
+            try std.testing.expectEqualStrings("gpt-6.1-sol", fallback[0].id);
+            try std.testing.expect(fallback[0].efforts.contains(.low));
+            try storage.saveModelFacts(runtime_catalog_facts, "\"runtime\"", origin);
+            const read = TwinRounds.start(&storage);
+            const selected = try storage.readModelCatalog(arena.allocator(), need);
+            try std.testing.expectEqual(1, read.taken());
+            try std.testing.expectEqual(4, selected.len);
+            const saved = runtime_catalog.forProvider(selected, "openai");
+            try std.testing.expectEqual(3, saved.len);
+            try std.testing.expectEqual(@as(?u32, 100), runtime_catalog.find(saved, "gpt-6.1-sol").?.context_window);
+            try std.testing.expect(runtime_catalog.find(saved, "gpt-6.1-sol").?.efforts.contains(.none));
+            try std.testing.expect(!runtime_catalog.find(saved, "gpt-6.1-sol").?.efforts.contains(.low));
+            try std.testing.expectEqual(@as(?u32, null), runtime_catalog.find(saved, "runtime-null").?.context_window);
+            try std.testing.expect(runtime_catalog.find(saved, "gpt-6.1-terra") == null);
+            try std.testing.expectEqual(@as(?u32, 33), (try storage.modelFact(.{ .provider = "wafer.ai", .id = "gpt-6.1-sol" })).?.output_limit);
+            try std.testing.expect(try storage.modelFact(.{ .provider = "Wafer.ai", .id = "gpt-6.1-sol" }) == null);
             try storage.close();
             open = false;
-            for (selected, runtime_catalog_facts) |actual, wanted| {
+            for (selected, runtime_catalog_facts[0..4]) |actual, wanted| {
+                try std.testing.expectEqualStrings(wanted.provider, actual.provider);
                 try std.testing.expectEqualStrings(wanted.id, actual.id);
                 try std.testing.expectEqual(wanted.context_window, actual.context_window);
+                try std.testing.expectEqual(wanted.output_limit, actual.output_limit);
                 try std.testing.expectEqual(wanted.efforts, actual.efforts);
-                try std.testing.expectEqual(wanted.openai_listed, actual.openai_listed);
             }
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             open = true;
-            try runtimeCatalogListing(&storage, runtime_catalog_listing);
-            try storage.saveModelFacts(&.{}, "\"empty\"");
-            try runtimeCatalogListing(&storage, runtime_catalog_empty_listing);
+            const reopened = try storage.readModelCatalog(arena.allocator(), need);
+            try std.testing.expectEqualDeep(selected, reopened);
+            try std.testing.expectEqualStrings(origin, (try storage.readModelCatalogSource()).?.origin.?.slice());
+            try storage.saveModelFacts(&.{}, "\"empty\"", null);
+            try std.testing.expectEqual(0, (try storage.readModelCatalog(arena.allocator(), need)).len);
             try std.testing.expectEqualStrings("gpt-6.1-sol", selected[0].id);
             try std.testing.expectEqual(@as(?u32, 100), selected[0].context_window);
             try storage.close();
             open = false;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             open = true;
-            try runtimeCatalogListing(&storage, runtime_catalog_empty_listing);
+            try std.testing.expectEqual(0, (try storage.readModelCatalog(arena.allocator(), need)).len);
         }
     }.run);
 }
@@ -172,7 +219,7 @@ test "runtime catalog configuration admission accepts and refuses selected saved
             defer storage.close() catch unreachable;
             try runtimeCatalogCreation(&storage, "runtime-fallback-yes", "gpt-6.1-sol", "low", "1000", null);
             try runtimeCatalogCreation(&storage, "runtime-fallback-no", "gpt-6.1-sol", "none", "1000", .unsupported_reasoning_effort);
-            try storage.saveModelFacts(runtime_catalog_facts, null);
+            try storage.saveModelFacts(runtime_catalog_facts, null, null);
             try runtimeCatalogCreation(&storage, "runtime-changed-yes", "gpt-6.1-sol", "none", "100", null);
             try runtimeCatalogCreation(&storage, "runtime-changed-window", "gpt-6.1-sol", "none", "101", .compact_at_too_large);
             try runtimeCatalogCreation(&storage, "runtime-changed-effort", "gpt-6.1-sol", "low", "100", .unsupported_reasoning_effort);
@@ -191,7 +238,7 @@ test "runtime catalog configuration admission accepts and refuses selected saved
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try runtimeCatalogCreation(&storage, "runtime-reopen-yes", "gpt-6.1-sol", "none", "100", null);
             try runtimeCatalogCreation(&storage, "runtime-reopen-no", "gpt-6.1-sol", "low", "100", .unsupported_reasoning_effort);
-            try storage.saveModelFacts(&.{.{ .id = "gpt-6.1-sol", .context_window = 50, .efforts = .init(.{ .low = true }), .openai_listed = true }}, null);
+            try storage.saveModelFacts(&.{.{ .id = "gpt-6.1-sol", .context_window = 50, .efforts = .init(.{ .low = true }), .provider = "openai" }}, null, null);
             var update: wire_request.ConfigureCommand = .{ .session = session };
             try update.key.set("runtime-retained-window");
             var reply = try storage.configure(&update, .{});
@@ -210,9 +257,9 @@ test "runtime catalog configuration admission accepts and refuses selected saved
             const current = (try store_core.readSessionForTesting(&storage, session.slice())).?;
             try std.testing.expectEqual(@as(?u64, 50), current.compaction_trigger);
             try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .low), current.reasoning_effort);
-            try storage.saveModelFacts(&.{.{ .id = "gpt-6.1-sol", .context_window = null, .efforts = .init(.{ .none = true }), .openai_listed = true }}, null);
+            try storage.saveModelFacts(&.{.{ .id = "gpt-6.1-sol", .context_window = null, .efforts = .init(.{ .none = true }), .provider = "openai" }}, null, null);
             try runtimeCatalogCreation(&storage, "runtime-shipped-null-window", "gpt-6.1-sol", "none", "2000000", null);
-            try storage.saveModelFacts(&.{}, null);
+            try storage.saveModelFacts(&.{}, null, null);
             try runtimeCatalogCreation(&storage, "runtime-empty", "gpt-6.1-sol", null, "2000000", null);
             try runtimeCatalogCreation(&storage, "runtime-empty-effort", "runtime-only", "low", "2000000", null);
         }
@@ -228,29 +275,30 @@ test "runtime catalog failed publication retains the selected generation for con
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             {
                 defer storage.close() catch unreachable;
-                try storage.saveModelFacts(&.{.{ .id = "kept", .context_window = 100, .efforts = .{}, .openai_listed = true }}, "\"old\"");
+                try storage.saveModelFacts(&.{.{ .id = "kept", .context_window = 100, .efforts = .{}, .provider = "openai" }}, "\"old\"", origin);
                 try std.testing.expectError(error.ColumnRuleRefused, storage.saveModelFacts(&.{
-                    .{ .id = "kept", .context_window = 200, .efforts = .init(.{ .low = true }), .openai_listed = false },
-                    .{ .id = "", .context_window = null, .efforts = .{}, .openai_listed = false },
-                }, "\"new\""));
+                    .{ .id = "kept", .context_window = 200, .efforts = .init(.{ .low = true }), .provider = "openai" },
+                    .{ .id = "", .context_window = null, .efforts = .{}, .provider = "openai" },
+                }, "\"new\"", null));
                 try std.testing.expect(storage.isFenced());
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
-                try std.testing.expectError(error.StoreFenced, storage.readModelCatalog(arena.allocator()));
+                try std.testing.expectError(error.StoreFenced, storage.readModelCatalog(arena.allocator(), openai_facts));
             }
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const source = (try storage.readModelCatalogSource()).?;
             try std.testing.expectEqual(@as(u64, 1), source.generation);
             try std.testing.expectEqualStrings("\"old\"", source.etag.?.slice());
+            try std.testing.expectEqualStrings(origin, source.origin.?.slice());
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const rounds = TwinRounds.start(&storage);
-            const facts = try storage.readModelCatalog(arena.allocator());
+            const facts = try storage.readModelCatalog(arena.allocator(), openai_facts);
             try std.testing.expect(rounds.taken() <= 1);
-            var out: std.Io.Writer.Allocating = .init(arena.allocator());
-            try @import("../../model_list.zig").writeProviders(&out.writer, facts, &.{.{ .provider = provider_route.nameOf(.codex), .list = .catalog }}, @import("../../model_list.zig").unrefused);
-            try std.testing.expectEqualStrings("[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[{\"id\":\"kept\",\"known\":true,\"refused\":[]}]}]", out.written());
+            try std.testing.expectEqual(1, facts.len);
+            try std.testing.expectEqualStrings("kept", facts[0].id);
+            try std.testing.expectEqual(@as(?u32, 100), facts[0].context_window);
             try runtimeCatalogCreation(&storage, "runtime-rollback-accept", "kept", null, "100", null);
             try runtimeCatalogCreation(&storage, "runtime-rollback-refuse", "kept", null, "101", .compact_at_too_large);
             try runtimeCatalogCreation(&storage, "runtime-rollback-effort", "kept", "low", "100", .unsupported_reasoning_effort);
@@ -273,46 +321,42 @@ test "saved model facts replace generations and hide removed ids" {
                 \\{"openai":{"models":{"a":{"limit":{"context":100},"reasoning_options":[{"type":"effort","values":["low","high"]}]},"b":{}}},"other":{"models":{"c":{}}}}
             );
             try std.testing.expect(try storage.readModelCatalogSource() == null);
-            try storage.saveModelFacts(first, "\"one\"");
+            try std.testing.expectError(error.InvalidCatalogOrigin, storage.saveModelFacts(first, null, "short"));
+            try std.testing.expect(!storage.isFenced());
+            try storage.saveModelFacts(first, "\"one\"", origin);
             const source = (try storage.readModelCatalogSource()).?;
             try std.testing.expectEqual(@as(u64, 1), source.generation);
             try std.testing.expectEqualStrings("\"one\"", source.etag.?.slice());
             try std.testing.expect(source.fetched_at > 0);
-            const a = (try storage.modelFact("a")).?;
+            const a = (try storage.modelFact(openai("a"))).?;
             try std.testing.expectEqual(@as(?u32, 100), a.context_window);
             try std.testing.expectEqual(@as(u8, @intCast(first[0].efforts.bits.mask)), a.efforts);
-            try std.testing.expect(a.openai_listed);
-            const ids = try storage.readOpenAiModelIds(allocator);
-            defer {
-                for (ids) |id| allocator.free(id);
-                allocator.free(ids);
-            }
+            try std.testing.expectEqualStrings(origin, source.origin.?.slice());
+            try std.testing.expect(source.scope == null);
+            const ids = try storage.readModelCatalog(arena.allocator(), openai_facts);
             try std.testing.expectEqual(@as(usize, 2), ids.len);
-            try std.testing.expectEqualStrings("a", ids[0]);
-            try std.testing.expectEqualStrings("b", ids[1]);
+            try std.testing.expectEqualStrings("a", ids[0].id);
+            try std.testing.expectEqualStrings("b", ids[1].id);
             const second = try @import("../../models_dev.zig").parse(arena.allocator(),
                 \\{"openai":{"models":{"b":{"limit":{"context":200}}}}}
             );
-            try storage.saveModelFacts(second, null);
+            try storage.saveModelFacts(second, null, null);
             try std.testing.expectEqual(@as(u64, 2), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expect(try storage.modelFact("a") == null);
-            try std.testing.expect(try storage.modelFact("c") == null);
-            try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact("b")).?.context_window);
+            try std.testing.expect(try storage.modelFact(openai("a")) == null);
+            try std.testing.expect(try storage.modelFact(.{ .provider = "other", .id = "c" }) == null);
+            try std.testing.expectEqual(@as(?u32, 200), (try storage.modelFact(openai("b"))).?.context_window);
             try std.testing.expect((try storage.readModelCatalogSource()).?.etag == null);
-            const current_ids = try storage.readOpenAiModelIds(allocator);
-            defer {
-                for (current_ids) |id| allocator.free(id);
-                allocator.free(current_ids);
-            }
+            try std.testing.expect((try storage.readModelCatalogSource()).?.origin == null);
+            const current_ids = try storage.readModelCatalog(arena.allocator(), openai_facts);
             try std.testing.expectEqual(@as(usize, 1), current_ids.len);
-            try std.testing.expectEqualStrings("b", current_ids[0]);
-            try storage.saveModelFacts(first, "\"three\"");
+            try std.testing.expectEqualStrings("b", current_ids[0].id);
+            try storage.saveModelFacts(first, "\"three\"", null);
             try std.testing.expectEqual(@as(u64, 3), (try storage.readModelCatalogSource()).?.generation);
-            try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact("a")).?.context_window);
-            try std.testing.expect((try storage.modelFact("c")) != null);
-            try storage.saveModelFacts(&.{}, null);
+            try std.testing.expectEqual(@as(?u32, 100), (try storage.modelFact(openai("a"))).?.context_window);
+            try std.testing.expect((try storage.modelFact(.{ .provider = "other", .id = "c" })) != null);
+            try storage.saveModelFacts(&.{}, null, null);
             try std.testing.expectEqual(@as(u64, 4), (try storage.readModelCatalogSource()).?.generation);
-            for ([_][]const u8{ "a", "b", "c" }) |id| try std.testing.expect(try storage.modelFact(id) == null);
+            for (first) |entry| try std.testing.expect(try storage.modelFact(entry.key()) == null);
         }
     }.run);
 }
@@ -330,12 +374,12 @@ test "model facts publish once across the queue boundary and update a repeated I
         .id = try std.fmt.bufPrint(id, "model-{d}", .{i % width}),
         .context_window = @intCast(i + 1),
         .efforts = .{},
-        .openai_listed = true,
+        .provider = "openai",
     };
     for ([_]usize{ width - 2, width - 1, width, width + 1 }, 1..) |count, generation| {
-        try storage.saveModelFacts(entries[0..count], null);
+        try storage.saveModelFacts(entries[0..count], null, null);
         try std.testing.expectEqual(generation, (try storage.readModelCatalogSource()).?.generation);
         const expected: u32 = if (count > width) width + 1 else 1;
-        try std.testing.expectEqual(@as(?u32, expected), (try storage.modelFact(entries[0].id)).?.context_window);
+        try std.testing.expectEqual(@as(?u32, expected), (try storage.modelFact(entries[0].key())).?.context_window);
     }
 }

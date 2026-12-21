@@ -78,6 +78,7 @@ The target build's schema determines compatibility, not version punctuation.
 At Host startup, Rui backs up and migrates supported SQLite formats.
 MySQL schema changes are operator-owned.
 The MySQL URL setting description is part of `openapi.json`. Its update changes the wire version for all Stores. Upgrade the Host and clients together and run `rui host restart --all` if your installer does not restart Hosts.
+Per-connection model details change the wire version. Upgrade clients and Hosts together. Store format 179 keeps the old catalog rows, but cannot recover providers that the old format discarded. Until the next complete download, Rui uses the saved OpenAI entries and bundled models for other providers. A saved empty catalog stays empty. To go back to an older Store format you need a compatible backup, not just the old executable.
 If target compatibility facts are unavailable, compatibility is unknown until startup validates it.
 See [Store format and upgrades](contracts/store.md#store-format-and-upgrades) for the contract.
 
@@ -235,7 +236,7 @@ Each is served at its own endpoint with its own credential: `codex` is ChatGPT b
 A Host reads the key once when it starts and refuses to start `openai` without one, so after saving a key, pause a running Host and start it again to add it.
 An auto-started Host serves `openai` whenever a key is saved.
 To use an OpenAI-compatible server that speaks the Responses API, such as Azure OpenAI or a company proxy, set `providers.openai.endpoint` to its `https://` Responses URL (for example `https://example.openai.azure.com/openai/v1/responses`) with `rui host set --store DIR providers.openai.endpoint URL`; the key is then sent only to that endpoint and its sibling `/models`.
-A Host with a key reads the key's model list from `/models` as it starts and again each time the model picker asks; if that fails, the picker shows the models Rui knows.
+A Host with a key reads the key's model list from `/models` as it starts and again each time the model picker asks. A custom `providers.openai.endpoint` outside the official API origin still accepts the same key and model IDs, but no longer inherits OpenAI's catalog or pricing rules. To give a gateway a catalog, use a named connection with `models.catalog_provider` below.
 A Host serving a ChatGPT plan sign-in (`chatgpt`) reads that plan's list the same way, from `https://api.openai.com/v1/models`; without a usable sign-in it does not ask, and the picker shows the models Rui knows.
 The endpoint comes from the [Host settings](#save-host-settings); a running Host keeps the URL it started with.
 An invalid one stops a Host explicitly configured to serve `openai`; with automatic provider selection, the Host reports it and starts serving its ChatGPT sign-ins only.
@@ -257,6 +258,18 @@ Chat Completions can stream arguments for several tool calls at once. Start call
 Rui reconstructs up to 64 distinct overlapping calls **across the entire response**. A return to an earlier call counts that call and all calls started after it in the group, counting each only once. Two groups of 32 fit. Groups of 32 and 33 together exceed the limit and the response is rejected. Sequential calls outside these spans and additional argument fragments do not count toward the limit.
 
 The connection form's Request format chooses among four: Open Responses (`open-responses/1`, where a new endpoint starts), OpenAI Responses (`openai-responses/2`), Anthropic Messages (`anthropic-messages/1`, saved with the `anthropic` model list) and OpenAI Chat Completions (`openai-chat-completions/1`, default path `/chat/completions`). Editing shows any `openai-responses/N` as OpenAI Responses and keeps the saved version unless you pick again, and offers only the formats of the saved family: moving a server to another family is a new connection, since its chats keep the format they started with. The choice is offered only for a connection with one format.
+
+### Choosing a model catalog
+
+Set **Model catalog** in a custom connection or add `catalog_provider` to its `models` object. For example, `"models": {"list": "openai", "catalog_provider": "azure"}` asks the gateway for an OpenAI-format list and uses Azure's model details. Use the exact, case-sensitive provider ID from models.dev. This setting does not change the endpoint, send credentials to models.dev, or grant access to a model.
+
+Rui matches a model ID **within** that provider. Two connections can offer the same ID with different context limits and effort choices. An explicit mapping wins. Without one, Rui recognizes its built-in adapters and the official OpenAI and Anthropic origins. A gateway named `openai` does not become OpenAI. A catalog mapping alone does not apply direct OpenAI pricing or image costs to a gateway.
+
+The Host checks one shared models.dev catalog at startup and on manual refresh. After a successful check it waits until the catalog is used at least 24 hours later before checking automatically again. Failed checks leave the last good catalog in place. If the catalog is missing or stale, the next use can retry after a minute. You can refresh immediately. A new connection takes effect on restart. An unknown provider does not cause repeated downloads of a fresh catalog.
+
+Opening the picker never waits for the catalog download. A manual refresh reports the status of live discovery for that connection, not the shared download. A connection without a live list reports `unlisted` even while the catalog is updating.
+
+A successful live list wins, even when empty. A failed request leaves the last successful live list in place. Until the first success, the picker uses the saved catalog, or the bundled one if none was saved. Without a mapping you can use live discovery or put exact IDs in `models.allow`. Patterns containing `*` filter IDs but do not add them. Existing saved selections and explicit limits remain in place.
 
 Test in the connection form lists the endpoint's models, then sends one real request in the connection's dialect (one instruction, one user message, one tool, low effort) to the first allowed listed model, or to the first allowed model named without `*` when there is no usable list. It reports whether the provider accepted that request, or its HTTP status and the provider's own error code and message. The request is billed like any other. Saving does not wait for Test, and a refused Test does not block it.
 

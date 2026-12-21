@@ -116,22 +116,24 @@ test("TS-8 creation_intent", async () => {
 	await checkEmptyPreferences();
 });
 
-test("Session creation and updates accept persistent reasoning outside start_agent", async () => {
+test("Sessions and agent presets serialize the same persistent effort and preference", async () => {
+	const spec = {
+		workspace: "/caller", model: "gpt-6.3-astra", effort: "persistent", preferences: { reasoningEffort: "persistent" },
+	} satisfies AgentSpec;
+	const expected = { ...spec, preferences: { reasoning_effort: "persistent" } };
 	const sessions = new Sessions({
 		async exchange(_path, build) {
 			const { session, configuration } = JSON.parse(build("/store"));
-			assert.deepEqual(configuration, session ? { effort: "persistent" } : {
-				workspace: "/caller", model: "custom-model", effort: "persistent", preferences: { reasoning_effort: "persistent" },
-			});
+			assert.deepEqual(configuration, session ? { effort: "persistent" } : expected);
 			return Buffer.from(JSON.stringify(configured(session)));
 		},
 	});
-	const session = await sessions.create({
-		workspace: "/caller", model: "custom-model", effort: "persistent", preferences: { reasoningEffort: "persistent" },
-	}, { idempotencyKey: "chosen:persistent" });
+	const session = await sessions.create(spec, { idempotencyKey: "chosen:persistent" });
 	await session.update({ effort: "persistent" });
-	// @ts-expect-error start_agent excludes persistent effort.
-	const effort: AgentSpec = { model: "custom-model", effort: "persistent" };
-	// @ts-expect-error start_agent excludes persistent preferences.
-	const preference: AgentSpec = { model: "custom-model", preferences: { reasoningEffort: "persistent" } };
+	const launch = launchFor({ presets: { review: spec } }, "/runtime", { binary: "/fixture/rui" });
+	try {
+		assert.deepEqual(JSON.parse(launch.document.subarray(4).toString("utf8")).presets.review, expected);
+	} finally {
+		launch.document.fill(0);
+	}
 });

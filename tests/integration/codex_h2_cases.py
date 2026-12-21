@@ -15,7 +15,7 @@ import h2_fixture
 from host_process import dispose_all, HostDiagnostics, READY_TRANSPORT, retain_failure_state, start_ready_process
 import model_fixture as fixture
 import os_semantics
-from product_defaults import DEFAULTS
+from product_defaults import CATALOG, DEFAULTS, EFFORTS
 
 
 ORDINARY_EXCHANGE_DESCRIPTORS = os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS
@@ -182,6 +182,20 @@ def run(*, observed=False):
             incoming_error.add_note("Codex H2 cleanup failed: " + ", ".join(type(error).__name__ for error in errors))
 
 
+def known_model(model, context_window=None, efforts=()):
+    return {"id": model, "known": True, "refused": [], "context_window": context_window, "efforts": list(efforts)}
+
+
+def unknown_model(model):
+    return {"id": model, "known": False, "refused": [], "context_window": None, "efforts": list(EFFORTS)}
+
+
+def shipped_openai_model(model):
+    row = CATALOG[model]
+    efforts = (*row.efforts, "persistent") if model == "gpt-6.3-astra" else row.efforts
+    return known_model(model, row.context_window, efforts)
+
+
 def openai_base_url_run(*, catalog_available=False):
     root = pathlib.Path(tempfile.mkdtemp(prefix="rui-openai-base.")).resolve()
     private = root / "private"
@@ -254,15 +268,13 @@ def openai_base_url_run(*, catalog_available=False):
         completed = fixture.wait_for(
             lambda: (value if (value := model_refresh(**observe))["status"] == "succeeded" else None),
             "the requested model generation", timeout=20)
-        assert any(model["id"] == "custom-model" for row in completed["connections"] if row["connection"] == "openai" for model in row["models"]), completed
+        expected = [{"connection": "openai", "source": "live", "catalog_provider": None,
+                     "models": [unknown_model("gpt-6-sol"), unknown_model("custom-model")]}]
+        assert completed["connections"] == expected, completed
         with endpoint.lock:
             completed_gets = [headers for headers in endpoint.request_headers if headers[b":method"] == b"GET" and headers[b":path"] == b"/custom/v1/models"]
         assert len(completed_gets) == 1, completed_gets
-        listed = fixture.wait_for(
-            lambda: (value if (value := model_list())[0]["source"] != "pending" else None),
-            "the OpenAI model list", timeout=20)
-        assert listed == [{"connection": "openai", "source": "live", "models": [
-            {"id": "gpt-6-sol", "known": True, "refused": []}, {"id": "custom-model", "known": False, "refused": []}]}], listed
+        assert model_list() == expected
         def provider_headers():
             return [headers for headers in endpoint.request_headers if headers[b":path"] != b"/api.json"]
         fixture.wait_for(
@@ -277,11 +289,21 @@ def openai_base_url_run(*, catalog_available=False):
             assert b"chatgpt-account-id" not in headers, headers
         assert b"content-length" not in provider_headers()[0], provider_headers()[0]
         if catalog_available:
+            fixture.wait_for(lambda: model_refresh()["catalog_status"] == "validated", "saved catalog", timeout=20)
+            def catalog_requests():
+                with endpoint.lock:
+                    return [h for h in endpoint.request_headers if h[b":path"] == b"/api.json"]
+            cursor = len(catalog_requests())
+            for _ in range(3):
+                assert model_list() == expected
+            assert len(catalog_requests()) == cursor
+            ticket = model_refresh(mode="refresh", connection="openai")
+            assert ticket["status"] == "accepted" and ticket["catalog_status"] == "pending", ticket
             def revalidated():
-                model_list()
-                return next((headers for headers in endpoint.request_headers
-                             if headers[b":path"] == b"/api.json" and b"if-none-match" in headers), None)
-            conditional = fixture.wait_for(revalidated, "the saved catalog ETag on the next GET", timeout=20)
+                result = model_refresh(mode="observe", connection="openai", instance=ticket["instance"], generation=ticket["generation"])
+                return result["catalog_status"] == "validated"
+            fixture.wait_for(revalidated, "the saved catalog ETag on the next GET", timeout=20)
+            conditional, = catalog_requests()[cursor:]
             assert conditional[b"if-none-match"] == b'"catalog-v1"', conditional
             for headers in endpoint.request_headers:
                 if headers[b":path"] == b"/api.json":
@@ -292,18 +314,15 @@ def openai_base_url_run(*, catalog_available=False):
         fixture.stop_host(host)
         host = None
         endpoint.models = b'{"error":"model list unavailable"}'
-        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}', "--test-call-ceiling", "1", "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/custom/v1/responses"], env={
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}', "--test-call-ceiling", "1", "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/custom/v1/responses", "--set", f"models.catalogUrl={catalog_url}"], env={
             **os.environ, "RUI_OPENAI_KEY_FILE": str(key_file), **os_semantics.system_trust(root / "cert.pem"),
                     })
         fallback = fixture.wait_for(
             lambda: (value if (value := model_list())[0]["source"] != "pending" else None),
-            "the OpenAI catalog fallback", timeout=20)
-        assert fallback[0]["source"] == "catalog_fallback", fallback
-        assert fallback[0]["models"] and all(model["known"] for model in fallback[0]["models"]), fallback
-        if catalog_available:
-            assert fallback == [{"connection": "openai", "source": "catalog_fallback", "models": [
-                {"id": "catalog-only", "known": True, "refused": []}, {"id": "gpt-6-sol", "known": True, "refused": []}]}], fallback
-        print("openai catalog fallback passed: failed live list exposes catalog_fallback with known catalog models")
+            "the unmapped gateway fallback", timeout=20)
+        assert fallback == [{"connection": "openai", "source": "catalog_fallback", "catalog_provider": None,
+                             "models": []}], fallback
+        print("openai endpoint override passed: a gateway does not borrow the built-in catalog after failed discovery")
         complete = True
     finally:
         def retire():
@@ -509,16 +528,22 @@ def named_key_connections_run():
             lists = {entry["connection"]: entry for entry in h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]}
             return lists if lists["alpha"]["source"] == "live" and lists["beta"]["source"] == "live" else None
         lists = fixture.wait_for(lists_published, "the alpha and beta model lists", timeout=20)
-        assert lists["alpha"]["models"] == [{"id": "custom-model", "known": False, "refused": []}], lists
-        assert lists["beta"]["models"] == [{"id": "listed-only-model", "known": False, "refused": []}], lists
+        expected = {
+            "alpha": {"connection": "alpha", "source": "live", "catalog_provider": None,
+                      "models": [unknown_model("custom-model")]},
+            "beta": {"connection": "beta", "source": "live", "catalog_provider": None,
+                     "models": [unknown_model("listed-only-model")]},
+        }
+        for name, entry in expected.items():
+            assert lists[name] == entry, lists
         ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="alpha")
         def observed():
             result = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="alpha", instance=ticket["instance"], generation=ticket["generation"])
             return result if result["status"] == "succeeded" else None
         completion = fixture.wait_for(observed, "filtered alpha refresh", timeout=20)
         refreshed = {entry["connection"]: entry for entry in completion["connections"]}
-        assert refreshed["alpha"]["models"] == [{"id": "custom-model", "known": False, "refused": []}], completion
-        assert refreshed["beta"]["models"] == [{"id": "listed-only-model", "known": False, "refused": []}], completion
+        for name, entry in expected.items():
+            assert refreshed[name] == entry, completion
         gets = {headers[b":path"]: headers for headers in provider_requests() if headers[b":method"] == b"GET"}
         assert set(gets) == {b"/alpha/v1/models", b"/beta/v1/models"}, sorted(gets)
         assert gets[b"/alpha/v1/models"][b"authorization"] == ("Bearer " + codex.OPENAI_KEY).encode(), gets[b"/alpha/v1/models"]
@@ -590,8 +615,6 @@ def named_key_connections_run():
 
 
 def saved_catalog_run():
-    from product_defaults import CATALOG, DEFAULTS, EFFORTS
-
     root = pathlib.Path(tempfile.mkdtemp(prefix="rui-saved-catalog.")).resolve()
     key_file = root / "openai.key"
     key_file.write_text(codex.OPENAI_KEY + "\n")
@@ -613,6 +636,9 @@ def saved_catalog_run():
     saved = "saved-only-d237"
     other = "non-openai-d237"
     window = 77777
+    gateway_window = 88888
+    offline = "offline-only-d237"
+    live = "provider-only-d237"
 
     def body(models, extra=None):
         value = {"openai": {"models": models}}
@@ -621,10 +647,15 @@ def saved_catalog_run():
         return json.dumps(value, separators=(",", ":")).encode()
 
     endpoint.catalog = body({
+        offline: {},
         saved: {"limit": {"context": 12345}},
         shipped: {"limit": {"context": window},
                   "reasoning_options": [{"type": "effort", "values": [changed_effort]}]},
-    }, {other: {}})
+    }, {
+        other: {},
+        shipped: {"limit": {"context": gateway_window},
+                  "reasoning_options": [{"type": "effort", "values": [refused_effort]}]},
+    })
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     thread.start()
     store = root / "store"
@@ -633,16 +664,33 @@ def saved_catalog_run():
     env = {**os.environ, "RUI_OPENAI_KEY_FILE": str(key_file),
            **os_semantics.system_trust(root / "cert.pem"),
            }
-    arguments = [fixture.RUI, "host", "serve", "--store", store, "--set", 'providers={"openai":{}}',
-                 "--test-call-ceiling", "1", "--set", f"providers.openai.endpoint=https://localhost:{endpoint.server_address[1]}/v1/responses", "--set",
-                 f"models.catalogUrl=https://localhost:{endpoint.server_address[1]}/api.json"]
+    base = f"https://localhost:{endpoint.server_address[1]}"
+    gateway = {
+        "name": "gateway", "label": "Gateway", "base_url": base + "/gateway/v1",
+        "credential": {"kind": "none"}, "headers": [], "refusals": [],
+        "formats": [{"family": "responses", "dialect": "openai-responses/2", "web_search": False}],
+        "assign": [], "models": {"list": "openai", "catalog_provider": "another-provider"},
+    }
+    common = [fixture.RUI, "host", "serve", "--store", store, "--test-call-ceiling", "1",
+              "--set", f"models.catalogUrl={base}/api.json"]
+    mapped = {
+        **gateway, "name": "openai", "label": "Mapped", "base_url": base + "/v1",
+        "credential": {"kind": "key", "source": {"kind": "file", "path": str(key_file)}, "placement": "bearer"},
+        "models": {"list": "openai", "catalog_provider": "openai"},
+    }
+    arguments = [*common, "--set", "providers={}", "--set", "connections=" + json.dumps([gateway, mapped])]
+
+    def ask(**fields):
+        return h2_fixture.closed_host_request(ready["socket"], store, "model_list", **fields)
 
     def listed():
-        return h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]
+        return ask()["connections"]
 
-    def expected(source, ids, known=None):
-        return [{"connection": "openai", "source": source,
-                 "models": [{"id": model, "known": True if known is None else model in known, "refused": []} for model in ids]}]
+    def expected(source, models, gateway_models=()):
+        return [
+            {"connection": "gateway", "source": source, "catalog_provider": "another-provider", "models": list(gateway_models)},
+            {"connection": "openai", "source": source, "catalog_provider": "openai", "models": models},
+        ]
 
     def await_list(wanted, description):
         value = fixture.wait_for(lambda: (value if (value := listed()) == wanted else None), description, timeout=30)
@@ -653,85 +701,135 @@ def saved_catalog_run():
         with endpoint.lock:
             return [headers for headers in endpoint.request_headers if headers[b":path"] == b"/api.json"]
 
-    def await_response(status, etag):
-        def observed():
-            listed()
-            with endpoint.lock:
-                return next((reply for reply in endpoint.catalog_responses
-                             if reply["status"] == status and reply["etag"] == etag), None)
-        return fixture.wait_for(observed, f"catalog {status} {etag}", timeout=30)
+    def refresh(connection="openai"):
+        ticket = ask(mode="refresh", connection=connection)
+        assert ticket["status"] == "accepted" and ticket["catalog_status"] == "pending", ticket
+        return dict(mode="observe", connection=connection, instance=ticket["instance"], generation=ticket["generation"])
 
-    def change_catalog(payload, etag):
+    def await_response(cursor, status, etag, previous, *, outcome="validated"):
+        def finished():
+            result = ask()
+            return result["catalog_status"] == outcome
+        fixture.wait_for(finished, f"catalog {status} {etag} {outcome}", timeout=30)
+        with endpoint.lock:
+            reply, = endpoint.catalog_responses[cursor:]
+        assert (reply["status"], reply["etag"]) == (status, etag), reply
+        assert reply["headers"].get(b"if-none-match") == previous, reply
+        assert len(catalog_requests()) == cursor + 1
+
+    def check_snapshot(poll, expected_status):
+        def settled():
+            status = ask(**poll)["status"]
+            assert status in ("pending", expected_status), status
+            return status == expected_status
+        fixture.wait_for(settled, "completed live check with a held catalog", timeout=20)
+        for _ in range(2):
+            snapshot = ask(mode="snapshot")
+            assert snapshot["catalog_status"] == "pending", snapshot
+            selected = ask(mode="resolve", connection=poll["connection"], model=offline)
+            assert selected["catalog_status"] == "pending", selected
+            assert ask(**poll)["status"] == expected_status
+        stale = ask(**{**poll, "instance": "00" * 16})
+        assert stale["status"] == "stale_instance" and stale["connections"] == []
+        assert stale["catalog_status"] == "pending"
+
+    def change_catalog(payload, etag, *, live_status="succeeded"):
         with endpoint.lock:
             endpoint.catalog_release.clear()
             endpoint.catalog = payload
             endpoint.catalog_etag = etag
-        before = len(catalog_requests())
-        with endpoint.lock:
-            already_held = before > len(endpoint.catalog_responses)
-        listed()
-        if not already_held:
-            def requested():
-                listed()
-                return len(catalog_requests()) > before
-            fixture.wait_for(requested, "held catalog refresh", timeout=20)
+            cursor = len(endpoint.catalog_responses)
+        first = refresh()
+        fixture.wait_for(lambda: len(catalog_requests()) > cursor, "held catalog refresh", timeout=20)
+        second = refresh("gateway")
+        for poll in (first, second) * 3:
+            assert ask(**poll)["catalog_status"] == "pending"
+        check_snapshot(first, live_status)
+        assert len(catalog_requests()) == cursor + 1
+        return cursor
 
     try:
         host, ready = start_ready_process(arguments, env=env)
-        shipped_ids = [model for model, facts in CATALOG.items() if facts.openai_listed]
-        await_list(expected("catalog_fallback", shipped_ids), "shipped fallback before any saved source")
+        await_list(expected("catalog_fallback", [shipped_openai_model(model) for model in CATALOG]),
+                   "shipped fallback before any saved source")
+        failed = refresh()
+        check_snapshot(failed, "failed")
         endpoint.catalog_release.set()
-        first = expected("catalog_fallback", sorted([saved, shipped]))
-        await_list(first, "saved-only ID replaces shipped fallback and removed IDs")
-        conditional = await_response("304", '"catalog-v1"')
-        assert conditional["headers"][b"if-none-match"] == b'"catalog-v1"', conditional
+        openai_shared = known_model(shipped, window, [changed_effort])
+        gateway_shared = known_model(shipped, gateway_window, [refused_effort])
+        saved_model = known_model(saved, 12345)
+        first = expected("catalog_fallback", [openai_shared, known_model(offline), saved_model],
+                         [gateway_shared, known_model(other)])
+        await_list(first, "saved fallback lists each provider's IDs and facts for the shared ID")
+        await_response(0, "200", '"catalog-v1"', None)
+        stale = ask(**{**failed, "instance": "00" * 16})
+        assert stale["status"] == "stale_instance" and stale["catalog_status"] == "validated", stale
+        for _ in range(4):
+            assert listed() == first
+        assert len(catalog_requests()) == 1
+        refresh()
+        await_response(1, "304", '"catalog-v1"', b'"catalog-v1"')
         assert listed() == first
 
-        configured = fixture.command(
-            "session", "configure", "--store", store, "--record", root / "changed.json", "--key", "changed",
-            "--workspace", fixture.fixture_workspace(), "--connection", "openai", "--model", shipped, "--tools", "none",
-            "--reasoning-effort", changed_effort, "--compaction-trigger", str(window),
-        )
-        assert configured["answer"]["status"] == "accepted", configured
-        session = configured["answer"]["session"]
-        for key, options, code in (
-            ("effort", ["--reasoning-effort", refused_effort], "unsupported_reasoning_effort"),
-            ("window", ["--compaction-trigger", str(window + 1)], "compact_at_too_large"),
-        ):
-            refused = fixture.command(
-                "session", "configure", "--store", store, "--session", session,
-                "--record", root / f"{key}.json", "--key", key, *options, expect=3,
+        def configure_shared(name, allowed, denied, limit):
+            configured = fixture.command(
+                "session", "configure", "--store", store, "--record", root / f"{name}.json", "--key", name,
+                "--workspace", fixture.fixture_workspace(), "--connection", name, "--model", shipped, "--tools", "none",
+                "--reasoning-effort", allowed, "--compaction-trigger", str(limit),
             )
-            assert refused["answer"]["code"] == code, refused
+            assert configured["answer"]["status"] == "accepted", configured
+            session = configured["answer"]["session"]
+            for field, options, code in (
+                ("effort", ["--reasoning-effort", denied], "unsupported_reasoning_effort"),
+                ("window", ["--compaction-trigger", str(limit + 1)], "compact_at_too_large"),
+            ):
+                key = f"{name}-{field}"
+                refused = fixture.command(
+                    "session", "configure", "--store", store, "--session", session,
+                    "--record", root / f"{key}.json", "--key", key, *options, expect=3,
+                )
+                assert refused["answer"]["code"] == code, refused
+            return session
 
-        live_ids = [other, saved, shipped, "provider-only-d237"]
+        session = configure_shared("openai", changed_effort, refused_effort, window)
+        configure_shared("gateway", refused_effort, changed_effort, gateway_window)
+
+        live_ids = [other, saved, shipped, live]
         with endpoint.lock:
             endpoint.models = json.dumps({"data": [{"id": model} for model in live_ids]}).encode()
-        live_first = expected("live", live_ids, {other, saved, shipped})
-        await_list(live_first, "live provider order and selected known facts")
+        live_first = expected("live", [unknown_model(other), saved_model, openai_shared, unknown_model(live)],
+                              [known_model(other), unknown_model(saved), gateway_shared, unknown_model(live)])
+        await_list(live_first, "live lists replace saved membership and retain each provider's facts")
 
-        change_catalog(body({"provider-only-d237": {}}), '"catalog-v2"')
+        for name, row, owner in (("openai", known_model(offline), "openai"),
+                                 ("gateway", unknown_model(offline), "another-provider")):
+            exact = ask(mode="resolve", connection=name, model=offline)
+            assert exact["catalog_status"] == "validated", exact
+            assert exact["connections"] == [{"connection": name, "source": "live", "catalog_provider": owner,
+                                             "models": [row]}], exact
+        assert ask(mode="snapshot")["connections"] == live_first, "resolving a hidden selection changed discovery"
+
+        cursor = change_catalog(body({live: {}}), '"catalog-v2"')
         for _ in range(8):
             assert listed() == live_first, "an in-flight refresh changed selected facts"
         endpoint.catalog_release.set()
-        live_second = expected("live", live_ids, {"provider-only-d237"})
+        live_second = expected("live", [unknown_model(other), unknown_model(saved), unknown_model(shipped), known_model(live)],
+                               [unknown_model(model) for model in live_ids])
         def coherent_publication():
             value = listed()
             assert value in (live_first, live_second), value
             return value if value == live_second else None
         fixture.wait_for(coherent_publication, "one-generation live known flags", timeout=30)
 
-        change_catalog(b'{"openai":{"models":', '"catalog-invalid"')
+        await_response(cursor, "200", '"catalog-v2"', b'"catalog-v1"')
+        cursor = change_catalog(b'{"openai":{"models":', '"catalog-invalid"')
         endpoint.catalog_release.set()
-        await_response("200", '"catalog-invalid"')
-        def retried_invalid():
-            listed()
-            with endpoint.lock:
-                return sum(reply["etag"] == '"catalog-invalid"' for reply in endpoint.catalog_responses) >= 2
-        fixture.wait_for(retried_invalid, "failed refresh retires and retries without replacing the saved source", timeout=30)
-        with endpoint.lock:
-            invalid_replies = [reply for reply in endpoint.catalog_responses if reply["etag"] == '"catalog-invalid"']
-        assert all(reply["headers"][b"if-none-match"] == b'"catalog-v2"' for reply in invalid_replies), invalid_replies
+        await_response(cursor, "200", '"catalog-invalid"', b'"catalog-v2"', outcome="failed")
+        for _ in range(4):
+            assert listed() == live_second
+        assert len(catalog_requests()) == cursor + 1
+        refresh()
+        await_response(cursor + 1, "200", '"catalog-invalid"', b'"catalog-v2"', outcome="failed")
         assert listed() == live_second
         fixture.stop_host(host)
         host = None
@@ -739,12 +837,14 @@ def saved_catalog_run():
         with endpoint.lock:
             endpoint.models = b'{"error":"unavailable"}'
         host, ready = start_ready_process(arguments, env=env)
-        await_list(expected("catalog_fallback", ["provider-only-d237"]), "saved facts survive restart and malformed refresh")
+        await_list(expected("catalog_fallback", [known_model(live)]), "saved facts survive restart and malformed refresh")
 
-        change_catalog(body({}), '"catalog-empty"')
+        cursor = change_catalog(body({}), '"catalog-empty"', live_status="failed")
         endpoint.catalog_release.set()
         await_list(expected("catalog_fallback", []), "empty saved generation suppresses shipped IDs")
-        await_response("304", '"catalog-empty"')
+        await_response(cursor, "200", '"catalog-empty"', b'"catalog-v2"')
+        refresh()
+        await_response(cursor + 1, "304", '"catalog-empty"', b'"catalog-empty"')
         fixture.stop_host(host)
         host = None
         endpoint.catalog_release.clear()
@@ -759,29 +859,35 @@ def saved_catalog_run():
         assert absent["answer"]["status"] == "accepted", absent
 
         large_ids = [f"saved-{index:04d}-" + "x" * 160 for index in range(4096)]
-        change_catalog(body({model: {} for model in reversed(large_ids)}), '"catalog-large"')
+        cursor = change_catalog(body({model: {} for model in reversed(large_ids)}), '"catalog-large"', live_status="failed")
         endpoint.catalog_release.set()
-        large = await_list(expected("catalog_fallback", large_ids), "untruncated large saved catalog in sorted order")
+        large_models = [known_model(model) for model in large_ids]
+        large = await_list(expected("catalog_fallback", large_models), "untruncated large saved catalog in sorted order")
         assert len(json.dumps(large).encode()) > 512 * 1024
+        await_response(cursor, "200", '"catalog-large"', b'"catalog-empty"')
         fixture.stop_host(host)
         host = None
         endpoint.catalog_release.clear()
         credential = root / "codex.json"
         codex.credentials(credential)
-        codex_arguments = arguments.copy()
-        codex_arguments[codex_arguments.index('providers={"openai":{}}')] = 'providers={"codex":{}}'
-        endpoint_index = next(i for i, value in enumerate(codex_arguments) if str(value).startswith('providers.openai.endpoint='))
-        del codex_arguments[endpoint_index - 1:endpoint_index + 1]
+        codex_arguments = [*common, "--set", 'providers={"codex":{}}']
         host, ready = start_ready_process(codex_arguments, env={**env, "RUI_CODEX_CREDENTIAL_FILE": str(credential)})
         codex_list = h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]
-        assert codex_list == [{"connection": "codex", "source": "catalog",
-                               "models": [{"id": model, "known": True, "refused": []} for model in large_ids]}], codex_list
-        ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="codex")
-        assert ticket["status"] == "accepted", ticket
-        completion = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="codex", instance=ticket["instance"], generation=ticket["generation"])
-        assert completion["status"] == "unlisted", completion
+        assert codex_list == [{"connection": "codex", "source": "catalog", "catalog_provider": "openai",
+                               "models": large_models}], codex_list
+        cursor = len(endpoint.catalog_responses)
+        poll = refresh("codex")
+        completion = ask(**poll)
+        assert completion["status"] == "unlisted" and completion["catalog_status"] == "pending", completion
         assert completion["connections"] == codex_list, completion
         assert len(json.dumps(completion).encode()) > 512 * 1024
+        endpoint.catalog_release.set()
+        await_response(cursor, "304", '"catalog-large"', b'"catalog-large"')
+        for _ in range(3):
+            settled = ask(**poll)
+            assert settled["status"] == "unlisted" and settled["catalog_status"] == "validated", settled
+            assert settled["connections"] == codex_list
+        assert len(catalog_requests()) == cursor + 1
         for headers in catalog_requests():
             assert b"authorization" not in headers and b"chatgpt-account-id" not in headers, headers
             assert headers[b"accept-encoding"] == b"identity", headers

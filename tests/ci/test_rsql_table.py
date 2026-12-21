@@ -11,6 +11,7 @@ class RsqlTableTest(unittest.TestCase):
         self.assertEqual(slot("a3"), ".{ .argument = 3 }")
         self.assertEqual(slot("s2"), ".{ .served = 2 }")
         self.assertEqual(slot("m2"), ".{ .admits = 2 }")
+        self.assertEqual(slot("p"), ".catalog_providers")
         with self.assertRaises(ValueError):
             slot("z1")
         self.assertEqual(slot("x1"), ".{ .exact = 1 }")

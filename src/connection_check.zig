@@ -44,8 +44,7 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
 fn namedModel(policy: ?*const connection.Connection) ?[]const u8 {
     const candidate = policy orelse return null;
     for (candidate.models.allow orelse return null) |pattern| {
-        if (pattern.len == 0 or pattern.len > codec_abi.max_model_bytes) continue;
-        if (std.mem.indexOfScalar(u8, pattern, '*') == null) return pattern;
+        if (connection.Models.literalId(pattern)) return pattern;
     }
     return null;
 }
@@ -300,7 +299,7 @@ test "a Test without a usable list sends its request with the first allowed mode
         .refusals = &.{},
         .formats = &.{},
         .assign = &.{},
-        .models = .{ .list = .openai, .allow = &.{ "alpha-*", "", "alpha-one", "alpha-two" } },
+        .models = .{ .list = .openai, .allow = &.{ "alpha-*", "", "bad id", "alpha-one", "alpha-two" } },
     };
     try std.testing.expectEqualStrings("alpha-one", namedModel(&candidate).?);
     candidate.models.allow = &.{"alpha-*"};

@@ -128,6 +128,7 @@ pub const SessionStopReply = command_domain.SessionStopReply;
 pub const SessionArchiveReply = command_domain.SessionArchiveReply;
 pub const SessionPinReply = command_domain.SessionPinReply;
 pub const settleCompactionForTesting = store_testing.settleCompactionForTesting;
+pub const fenceForTesting = store_testing.fenceForTesting;
 pub const setLoadedToolsForTesting = store_testing.setLoadedToolsForTesting;
 pub const setLegacyNullEffortForTesting = store_testing.setLegacyNullEffortForTesting;
 pub const setHistoryFloorForTesting = store_testing.setHistoryFloorForTesting;

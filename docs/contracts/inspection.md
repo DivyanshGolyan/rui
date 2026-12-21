@@ -66,8 +66,16 @@ The refusal epoch advances lazily at that connection's next turn, so a sign-in c
 Each list fetch has its own stream beyond Active Capacity and reserves no model slot.
 A plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it; it never waits for a refresh or forces one on a 401, and without a usable sign-in the lease fails.
 A model-list reply never waits for the network, and the Host retains no fact snapshot between requests.
-`openai_listed` records only models.dev's OpenAI-list membership, for the D151 merge and D154 list; it is not availability or capability.
-Batches share one queued write transaction with source publication last, because `model_id` is the primary key and separately committed batches would erase old facts before publication.
+A connection's `catalog_provider` identifies the models.dev source of its facts, or is null when there is no mapping. The same model ID may have a different `known`, `context_window`, `efforts` and refusal list on each connection.
+A successful live list, including an empty list, controls membership. A catalog lookup for a live list selects the listed keys only. Fallback reads select the matching provider ranges. One reply uses one saved generation.
+`mode: "resolve"` with `connection` and `model` reads just that pair, without starting discovery, refreshing the catalog or changing picker membership. The `model_list` response uses the connection’s current `source` and reports the requested model’s facts even when that ID is absent from discovery. A filtered ID has no row. An unknown allowed ID gets its normal unlisted efforts.
+
+`catalog_status` on `model_list` and `model_refresh` describes the Host's shared check, not a connection ticket.
+It is `idle` before the first check, `pending` while queued or running, `validated` after saving a complete response or revalidating that generation, and `failed` after an unsuccessful check.
+A refresh request starts or joins that check before it returns `accepted` with `catalog_status` set to `pending`. `mode: "snapshot"` returns the current menu and shared status without requesting live discovery or a catalog check. Observing a ticket also requests no work. The ticket can report `unlisted` while the check is still pending.
+The Host checks at startup and on explicit refresh. A picker read, `list_models` call or child model lookup can start a check after 24 hours without a successful validation. When a check fails, automatic retries wait at least one minute and still respect the last successful check. There is no idle timer.
+
+Batches share one queued write transaction with source publication last. The primary key is `(provider, model_id)` and separately committed batches would overwrite old facts before publication.
 
 ### Search Session history
 

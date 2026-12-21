@@ -420,11 +420,22 @@ fn assistantItemsOpenOneOperation(case: *store_testing.Case) !void {
     defer item.removeTemporaryContent(std.testing.io) catch unreachable;
     try std.testing.expect((try storage.appendImportedMessage(&item, null, question, .{})) == .accepted);
 
+    const archive = @import("../tests/configuration.zig").catalogPolicy("codex", "archive.ai");
+    const configured = [_]@import("../../connection.zig").Connections.Entry{.{ .value = archive, .document = .empty }};
+    const routes = storage.servedSet().*;
+    storage.servedSet().* = .{ .configured = &configured };
+    try storage.saveModelFacts(&.{
+        .{ .provider = "archive.ai", .id = "model-a", .context_window = 325000, .output_limit = 7000, .efforts = .{} },
+        .{ .provider = "openai", .id = "model-a", .context_window = 90000, .output_limit = 4000, .efforts = .{} },
+    }, null, null);
     const answer: history_import.Step = .{ .import_id = import.import_id, .ordinal = 1 };
     try std.testing.expectEqual(import_open.Answer{ .refused = .not_next }, try storage.openImportedOperation(session.slice(), .{ .import_id = import.import_id, .ordinal = 2 }, tools, .{}));
     const opened = (try storage.openImportedOperation(session.slice(), answer, tools, .{})).opened;
     try std.testing.expectEqual(@as(u64, 1), opened.attempt_ordinal);
+    try storage.saveModelFacts(&.{}, null, null);
     try std.testing.expectEqual(import_open.Answer{ .opened = opened }, try storage.openImportedOperation(session.slice(), answer, tools, .{}));
+    storage.servedSet().* = routes;
+    try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND context_window=325000 AND output_limit=7000", .{opened.operation_id}));
 
     try std.testing.expect((try storage.admitModelAttempt(.message, .{})) == null);
     try std.testing.expect((try fixtures.admitRetryForTesting(&storage)) == null);
