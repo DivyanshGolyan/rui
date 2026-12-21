@@ -34,13 +34,10 @@ inputs:
   publish-caches:
     description: Allow explicit failure-safe cache saves; read-only cache workflows pass 'false' to restore only
     default: ${{ github.ref == 'refs/heads/main' }}
+  publish-compiler:
+    description: Allow saving the pinned compiler even when publish-caches is 'false'; empty follows publish-caches
+    default: ''
 outputs:
-  compiler-key:
-    description: Cache key of the pinned compiler for this platform
-    value: ${{ steps.caches.outputs.compiler-key }}
-  compiler-hit:
-    description: Whether the pinned compiler came from the cache
-    value: ${{ steps.caches.outputs.compiler-hit }}
   build-match:
     description: How the build cache restored - exact, restore-key, r2 or miss
     value: ${{ steps.caches.outputs.build-match }}
@@ -69,6 +66,7 @@ runs:
         compiled: ${{ inputs.compiled }}
         packages-from-artifact: ${{ inputs.packages-from-artifact }}
         publish-caches: ${{ inputs.publish-caches }}
+        publish-compiler: ${{ inputs.publish-compiler }}
     - name: Install pinned compiler
       shell: bash
       run: |

@@ -85,18 +85,16 @@ test('a completed main run rewarms a platform whose baseline GitHub evicted', as
     'the warmup run itself never redispatches, so a failed save cannot loop');
 });
 
-test('an evicted Linux ARM64 compiler requests one full warmup, since only maintenance writes it', async () => {
+test('an evicted Linux ARM64 compiler rewarms with the baselines', async () => {
   const main = 'refs/heads/main';
   const baselines = [cache(1, main, 'Linux-X64', 'baseline'), cache(2, main, 'macOS-ARM64', 'baseline')];
   const armOnly = await run(baselines, {event: 'workflow_run'});
   assert.ifError(armOnly.error);
-  assert.deepEqual(armOnly.dispatched, [{baseline_only: 'false'}]);
-  const both = await run([baselines[1]], {event: 'workflow_run'});
-  assert.deepEqual(both.dispatched, [{baseline_only: 'false'}], 'one dispatch covers every missing group');
+  assert.deepEqual(armOnly.dispatched, [{baseline_only: 'true'}]);
   assert.deepEqual((await run(baselines, {event: 'workflow_run', warming: 'queued'})).dispatched, []);
 });
 
-test('every platform the setup installs a compiler for has a retained cache and a writer', async () => {
+test('every platform the setup installs a compiler for has a retained cache and a baseline writer', async () => {
   const root = `${__dirname}/../..`;
   const setup = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
   const install = setup.split('    - name: Install pinned compiler\n')[1].split('    - ')[0];
@@ -113,18 +111,13 @@ test('every platform the setup installs a compiler for has a retained cache and 
   assert.deepEqual(kept.ids, compilers.map(c => c.id), 'maintenance must not delete a current compiler');
   for (const platform of platforms) assert.ok(kept.logs[0].includes(`"compiler/${platform}"`), platform);
 
-  // Linux ARM64 has no main job that publishes caches; release packages are read-only.
   const workflow = readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8');
   const arm = workflowJobs(workflow).stock_maker_arm;
   assert.match(arm, /runs-on: ubuntu-24\.04-arm$/m);
-  const save = arm.split('      - name: Keep the pinned compiler for cold Linux ARM64 release packages\n')[1];
-  assert.ok(save, 'stock_maker_arm must save the compiler it installed');
-  assert.match(save, /uses: actions\/cache\/save@/);
-  assert.match(save, /path: \$\{\{ runner\.temp \}\}\/rui-zig$/m);
-  assert.match(save, /key: \$\{\{ steps\.setup\.outputs\.compiler-key \}\}$/m);
-  const caches = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
-  assert.match(caches, /path: \$\{\{ runner\.temp \}\}\/rui-zig\n +key: rui-compiler-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-0\.17\.1$/m,
-    'the save path and key must match the restore exactly');
+  assert.doesNotMatch(arm, /baseline_only/, 'a baseline warmup must rewrite the ARM64 compiler');
+  assert.match(arm, /publish-compiler: 'true'$/m);
+  assert.match(setup, /^        publish-compiler: \$\{\{ inputs\.publish-compiler \}\}$/m, 'setup must hand the gate to setup/caches');
+  assert.match(arm, /uses: \.\/\.github\/actions\/setup\/caches\n +with:\n +save-only: 'true'$/m);
 });
 
 test('maintenance attributes deleted snapshots and reports retained group bytes', async () => {
@@ -587,7 +580,8 @@ test('cleanup follows every cache producer, including failed workflows with succ
   assert.match(jobs.stock_maker_arm, /compiled: 'true'/);
   assert.match(jobs.stock_maker_arm, /publish-maker: 'true'/);
   assert.match(jobs.stock_maker_arm, /publish-caches: 'false'/);
-  assert.doesNotMatch(jobs.stock_maker_arm, /save-only|zig build/);
+  assert.match(jobs.stock_maker_arm, /publish-compiler: 'true'/);
+  assert.doesNotMatch(jobs.stock_maker_arm, /zig build/);
   assert.match(jobs.workflow_run, /types: \[completed\]/);
   assert.match(jobs.workflow_run, /branches: \[main\]/);
   assert.match(jobs.workflow_run, /workflows: \[Selected checks, Promote, Renderer contracts\]/);
@@ -800,9 +794,10 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
   const script = capture.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
   const caches = ['COMPILER', 'BUILD', 'PACKAGES', 'RUNNER'];
   const migratedBuildKey = buildKeyPolicy().keys('compiled', 'b'.repeat(64), 'c'.repeat(64)).key;
-  for (const publish of ['true', 'false']) {
+  assert.match(capture, /COMPILER_PUBLISH: \$\{\{ inputs.publish-compiler \|\| inputs.publish-caches \}\}/);
+  for (const [publish, compilerPublish] of [['true', 'true'], ['false', 'false'], ['false', 'true'], ['true', 'false']]) {
     for (let state = 0; state < 3 ** caches.length; state++) {
-      const env = {PATH: process.env.PATH, PUBLISH: publish};
+      const env = {PATH: process.env.PATH, PUBLISH: publish, COMPILER_PUBLISH: compilerPublish};
       let rest = state;
       for (const cache of caches) {
         const status = rest % 3; rest = Math.floor(rest / 3);
@@ -815,8 +810,9 @@ test('capture only missing exact keys, preserving fallback and cold misses even 
         execFileSync('bash', ['-c', `false\n${script}`], {env: {...env, GITHUB_ENV: output}});
         const actual = Object.fromEntries(readFileSync(output, 'utf8').trimEnd().split('\n').map(line => line.split('=')));
         for (const cache of caches) {
-          const expected = publish === 'true' && env[`${cache}_HIT`] !== 'true' ? env[`${cache}_KEY`] : '';
-          assert.equal(actual[`RUI_CACHE_${cache}_KEY`], expected, `${publish}/${state}/${cache}`);
+          const allowed = cache === 'COMPILER' ? compilerPublish : publish;
+          const expected = allowed === 'true' && env[`${cache}_HIT`] !== 'true' ? env[`${cache}_KEY`] : '';
+          assert.equal(actual[`RUI_CACHE_${cache}_KEY`], expected, `${publish}/${compilerPublish}/${state}/${cache}`);
         }
       } finally { rmSync(directory, {recursive: true, force: true}); }
     }

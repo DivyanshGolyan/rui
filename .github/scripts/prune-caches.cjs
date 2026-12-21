@@ -54,7 +54,7 @@ module.exports = async function pruneCaches({github, context, core}) {
       core.info(`Cache ${cache.id} was already removed`);
     }
   }
-  const missing = [...BASELINES, ...MAINTENANCE_ONLY].filter(group => !(group in bytes));
+  const missing = BASELINES.filter(group => !(group in bytes));
   if (missing.length && context.eventName === 'workflow_run') {
     const warming = await Promise.all(['queued', 'in_progress'].map(status => actions.listWorkflowRuns({
       ...context.repo, workflow_id: 'cache-maintenance.yml', event: 'workflow_dispatch', status, per_page: 1,
@@ -63,18 +63,14 @@ module.exports = async function pruneCaches({github, context, core}) {
       core.info(`No ${missing.join(', ')} snapshot; a warmup is already running`);
       return;
     }
-    const baselineOnly = missing.every(group => BASELINES.includes(group));
-    core.info(`No ${missing.join(', ')} snapshot; dispatching a ${baselineOnly ? 'baseline' : 'full'} warmup`);
+    core.info(`No ${missing.join(', ')} snapshot; dispatching a baseline warmup`);
     await actions.createWorkflowDispatch({
-      ...context.repo, workflow_id: 'cache-maintenance.yml', ref: 'main', inputs: {baseline_only: String(baselineOnly)},
+      ...context.repo, workflow_id: 'cache-maintenance.yml', ref: 'main', inputs: {baseline_only: 'true'},
     });
   }
 };
 
-const BASELINES = ['build/Linux-X64/baseline', 'build/macOS-ARM64/baseline'];
-// Release packages build cold and read-only, and only cache maintenance's
-// stock_maker_arm job runs on Linux ARM64 to write this compiler.
-const MAINTENANCE_ONLY = ['compiler/Linux-ARM64'];
+const BASELINES = ['build/Linux-X64/baseline', 'build/macOS-ARM64/baseline', 'compiler/Linux-ARM64'];
 
 function toolIdentity(key) {
   const match = /^rui-(?:build-v[2345]|runner-v[234])-(?:Linux-X64|macOS-ARM64)-0\.17\.[0-9]+-([a-f0-9]{64})-/.exec(key);
