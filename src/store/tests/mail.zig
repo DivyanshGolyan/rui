@@ -1649,7 +1649,9 @@ fn expectReply(creator: *const Creator, poller: *const Poller, tag: []const u8, 
     try std.testing.expectEqual(replayed, creator.reply.replayed);
 }
 
-fn refusalCase(case: *testing.Case, kind: Kind, replay: bool, fault: bool) !void {
+const Refusal = enum { plain, held, failed };
+
+fn refusalCase(case: *testing.Case, kind: Kind, replay: bool, mode: Refusal) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -1664,18 +1666,25 @@ fn refusalCase(case: *testing.Case, kind: Kind, replay: bool, fault: bool) !void
         creator.reset();
     }
     var poller: Poller = .{ .storage = &storage, .creator = &creator };
-    if (fault) {
-        var wal_fault: testing.TestingWalSyncFault = undefined;
-        try wal_fault.arm(&storage);
-        defer wal_fault.disarm();
-        try serveRefusal(&poller, null);
-        try expectReply(&creator, &poller, "infrastructure_failure", "", false);
-    } else {
-        var stall: syncer.Syncer.Stall = .{};
-        storage.syncerForTesting().testing_stall = &stall;
-        defer storage.syncerForTesting().testing_stall = null;
-        try serveRefusal(&poller, &stall);
-        try expectReply(&creator, &poller, "rejected", "unknown_session", replay);
+    switch (mode) {
+        .plain => {
+            try serveRefusal(&poller, null);
+            try expectReply(&creator, &poller, "rejected", "unknown_session", replay);
+        },
+        .held => {
+            var stall: syncer.Syncer.Stall = .{};
+            storage.syncerForTesting().testing_stall = &stall;
+            defer storage.syncerForTesting().testing_stall = null;
+            try serveRefusal(&poller, &stall);
+            try expectReply(&creator, &poller, "rejected", "unknown_session", replay);
+        },
+        .failed => {
+            var wal_fault: testing.TestingWalSyncFault = undefined;
+            try wal_fault.arm(&storage);
+            defer wal_fault.disarm();
+            try serveRefusal(&poller, null);
+            try expectReply(&creator, &poller, "infrastructure_failure", "", false);
+        },
     }
 }
 
@@ -1684,7 +1693,17 @@ test "mail seat: an observed refusal waits for its covering sync" {
         fn run(case: *testing.Case) !void {
             if (case.engine != .sqlite) return;
             inline for ([_]Kind{ .configure, .message }) |kind| {
-                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, false);
+                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, .held);
+            }
+        }
+    }.run);
+}
+
+test "mail seat: an observed refusal is answered by its owner's poll on every engine" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            inline for ([_]Kind{ .configure, .message }) |kind| {
+                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, .plain);
             }
         }
     }.run);
@@ -1695,32 +1714,42 @@ test "mail seat: an observed refusal reports a failed covering sync as an infras
         fn run(case: *testing.Case) !void {
             if (case.engine != .sqlite) return;
             inline for ([_]Kind{ .configure, .message }) |kind| {
-                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, true);
+                inline for ([_]bool{ false, true }) |replay| try refusalCase(case, kind, replay, .failed);
             }
         }
     }.run);
 }
 
-test "mail seat: an owner-thread start answers without a blocking sync" {
+fn ownerAnswers(case: *testing.Case, kind: Kind) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var creator: Creator = .{ .storage = &storage, .kind = kind, .key = "owner-child", .arena = .init(std.testing.allocator) };
+    defer creator.deinit();
+    creator.parent = try parentSession(&storage);
+    try creator.prepare(&tmp);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    const waits = storage.queue().owned_waits;
+    creator.run();
+    if (creator.err) |err| return err;
+    try std.testing.expectEqual(waits, storage.queue().owned_waits);
+    if (kind == .start_agent) return;
+    creator.reset();
+    creator.run();
+    if (creator.err) |err| return err;
+    try std.testing.expect(creator.outcome.replayed);
+    try std.testing.expectEqual(waits, storage.queue().owned_waits);
+}
+
+test "mail seat: an owner-thread command answers without a blocking sync" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingStore(case, &storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            var creator: Creator = .{ .storage = &storage, .kind = .start_agent, .key = "owner-start", .arena = .init(std.testing.allocator) };
-            defer creator.deinit();
-            creator.parent = try parentSession(&storage);
-            try creator.prepare(&tmp);
-            const deferral = storage.queue().deferOnThisThread();
-            defer deferral.end();
-            const ownership = storage.mailOwnership();
-            defer ownership.end();
-            const waits = storage.queue().owned_waits;
-            creator.run();
-            if (creator.err) |err| return err;
-            try std.testing.expectEqual(waits, storage.queue().owned_waits);
+            inline for ([_]Kind{ .configure, .message, .start_agent }) |kind| try ownerAnswers(case, kind);
         }
     }.run);
 }
