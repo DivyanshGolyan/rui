@@ -18,7 +18,6 @@ export interface Link {
 
 type Schemas = components["schemas"];
 type SessionEffort = Schemas["PreferencesShape"]["reasoning_effort"];
-type Preferences<Effort> = { reasoningEffort?: Effort; permissionMode?: "ask" | "bypass" };
 export type ActionStatus = Schemas["ReadActionReply"];
 export type ActionSelection = Extract<Schemas["ActionBackgroundReply"]["answer"], { status: "accepted" }>["action_selection"];
 
@@ -65,18 +64,15 @@ export interface SessionSpec {
 	/** The app's own flat object of strings, sent as `dev.rui/sessionMetadata` on every MCP call. An agent's child carries its parent's. */
 	metadata?: Record<string, string> | null;
 	/** Soft creation preferences, used when no stronger setting applies. */
-	preferences?: Preferences<NonNullable<SessionEffort>>;
+	preferences?: { reasoningEffort?: NonNullable<SessionEffort>; permissionMode?: "ask" | "bypass" };
 	/** A name shown in lists. `null` clears it. */
 	label?: string | null;
 	/** The app tools a lane root declares; `[]` clears them. A child Session cannot declare them. */
 	appTools?: readonly AppToolSpec[];
 }
 
-/** Connect-time presets use the narrower start_agent effort choices. */
-export interface AgentSpec extends SessionSpec {
-	effort?: Schemas["AgentSpec"]["effort"];
-	preferences?: Preferences<NonNullable<Schemas["AgentSpec"]["effort"]>>;
-}
+/** Session settings supplied by a connect-time preset. */
+export type AgentSpec = SessionSpec;
 
 type CreationSettings = (SessionSpec & { preset?: never }) | (Partial<SessionSpec> & { preset: string });
 
