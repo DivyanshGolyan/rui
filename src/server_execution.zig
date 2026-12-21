@@ -7225,9 +7225,10 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     defer ownership.end();
     const delivered = "SELECT count(*) FROM session_mail WHERE kind='message' AND delivered=1";
 
-    host.lifecycle.resetDispatchWake();
     try std.testing.expect(!try native.pollMail());
     try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
+    host.lifecycle.resetDispatchWake();
+    try std.testing.expect(!try native.pollMail());
     try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
 
     stall.open.set(io);
