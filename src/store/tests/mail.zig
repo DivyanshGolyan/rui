@@ -19,7 +19,6 @@ const mail_seat = @import("../mail_seat.zig");
 const syncer = @import("../syncer.zig");
 const poll = @import("test_poll");
 const wire_request = @import("../../wire_request.zig");
-const syncer = @import("../syncer.zig");
 const mail_round = @import("../mail_round.zig");
 const store_core = @import("../Store.zig");
 const Key = ready.Key;
