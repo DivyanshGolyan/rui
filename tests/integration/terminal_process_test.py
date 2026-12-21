@@ -87,7 +87,7 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertEqual(attempts, [report, report])
 
     def test_live_resize_publishes_the_kernel_size_before_its_report_and_waits_for_the_repaint(self):
-        from human_cli_fixture import resize_live
+        from terminal_process import resize_live
         from terminal_screen import RESIZE_RESET
 
         master, slave = open_pty(80, 24)
@@ -104,11 +104,45 @@ class TerminalProcessTest(unittest.TestCase):
         replies.clear()
         before = capture.reset_generation
         os.write(slave, RESIZE_RESET + b"\x1b[?2026h\x1b[H wide repaint\x1b[?2026l")
-        screen = resize_live(master, 140, 50, capture=capture)
+        screen = resize_live(master, capture, 140, 50)
         self.assertEqual(replies, [((140, 50, 1120, 800), b"\x1b[48;50;140;800;1120t")])
         self.assertGreater(capture.frame_reset_generation, before)
         self.assertIn("wide repaint", screen)
         self.assertEqual((capture.frame.columns, capture.frame.lines), (140, 50))
+
+    def test_live_resize_settles_and_refuses_a_frame_still_drawn_at_the_old_width(self):
+        import re
+        import tty
+        from human_cli_fixture import resize_live
+        from terminal_process import register_capture
+        from terminal_screen import FENCE_BASE, RESIZE_RESET, SETTLED_PREFIX
+
+        for drawn, accepted in ((b"w" * 120, True), (b"narrow", False)):
+            with self.subTest(drawn=drawn[:8], accepted=accepted):
+                master, slave = open_pty(80, 24)
+                self.addCleanup(close_pty, slave)
+                self.addCleanup(close_pty, master)
+                tty.setraw(slave)
+                capture = ScreenCapture(80, 24, reply=lambda data: None)
+                self.addCleanup(capture.free)
+                register_capture(master, capture)
+                os.write(slave, RESIZE_RESET + b"\x1b[?2026h\x1b[H" + drawn + b"\x1b[?2026l")
+
+                def settle():
+                    keys = b""
+                    while not (fence := re.search(rb"\x1b\[(\d+)u", keys)):
+                        keys += os.read(slave, 64)
+                    os.write(slave, SETTLED_PREFIX + str(int(fence[1]) - FENCE_BASE).encode() + b"\x1b\\")
+                answerer = threading.Thread(target=settle)
+                answerer.start()
+                try:
+                    if accepted:
+                        self.assertIn("w" * 120, resize_live(master, 140, 50, capture=capture, timeout=5))
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "old width"):
+                            resize_live(master, 140, 50, capture=capture, timeout=5)
+                finally:
+                    answerer.join(timeout=5)
 
     def test_chat_info_footer_does_not_confuse_folder_suffix_with_escape(self):
         from human_cli_fixture import assert_chat_info_layout

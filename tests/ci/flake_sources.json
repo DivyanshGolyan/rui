@@ -312,9 +312,6 @@
     "screen_wait": 1,
     "unfenced_keys": 1
   },
-  "tests/integration/terminal_process.py": {
-    "unfenced_keys": 1
-  },
   "tests/integration/terminal_process_test.py": {
     "screen_wait": 12,
     "test_double": 18,

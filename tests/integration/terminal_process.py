@@ -123,6 +123,37 @@ def answers_to(master):
     return write
 
 
+def read_into(master, feed):
+    def pump(timeout):
+        if not select.select([master], [], [], timeout)[0]:
+            return False
+        chunk = os.read(master, 65536)
+        assert chunk, "terminal closed before the resize repaint"
+        feed(chunk)
+        return True
+    return pump
+
+
+def resize_live(master, capture, columns, rows, *, pump=None, signal_process=None, on_silent=None, timeout=15):
+    from terminal_screen import CELL_PIXELS
+    pump = pump or read_into(master, capture.feed)
+    generation, reset = capture.generation, capture.reset_generation
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack(
+        "HHHH", rows, columns, columns * CELL_PIXELS[0], rows * CELL_PIXELS[1]))
+    capture.resize(columns, rows)
+    if signal_process is not None:
+        signal_process.send_signal(signal.SIGWINCH)
+    deadline = time.monotonic() + timeout
+    while not (capture.generation > generation and capture.frame_reset_generation > reset):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not pump(remaining):
+            if on_silent is not None:
+                on_silent()
+            raise AssertionError(("resize repaint", columns, rows, capture.reset_generation,
+                                  capture.frame_reset_generation, capture.completed))
+    return capture.completed
+
+
 def spawn(args, *, stdin=None, stdout=None, stderr=None, env=None, cwd=None, pass_fds=(),
           default_signals=(), rlimits=None):
     terminal = next((s for s in (stdin, stdout, stderr) if isinstance(s, int) and s >= 0 and os.isatty(s)), None)

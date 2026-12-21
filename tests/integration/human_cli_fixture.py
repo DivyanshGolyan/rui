@@ -88,8 +88,10 @@ def terminal_capture(master, *, fresh=False, silent=False):
     if capture is None:
         capture = ScreenCapture(columns, rows, reply=None if silent else answers_to(master))
         terminal_process_module.register_capture(master, capture)
-    elif (capture.screen.columns, capture.screen.lines) != (columns, rows):
-        capture.resize(columns, rows)
+    else:
+        assert (capture.screen.columns, capture.screen.lines) == (columns, rows), (
+            "terminal size changed outside terminal_process.resize_live", (columns, rows),
+            (capture.screen.columns, capture.screen.lines))
     return capture
 
 
@@ -193,27 +195,18 @@ def exit_evidence(caller):
     return ("renderer exited", caller.returncode, errors[-4000:])
 
 
-def resize_live(master, columns, rows, *, capture=None, feed=None, timeout=15):
-    from terminal_screen import CELL_PIXELS
+def resize_live(master, columns, rows, *, capture=None, feed=None, signal_process=None, timeout=15):
+    from terminal_screen import cell_width
     capture = capture or terminal_capture(master)
-    feed = feed or capture.feed
-    generation, reset = capture.generation, capture.reset_generation
-    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack(
-        "HHHH", rows, columns, columns * CELL_PIXELS[0], rows * CELL_PIXELS[1]))
-    capture.resize(columns, rows)
-    deadline = time.monotonic() + timeout
-    while not (capture.generation > generation and capture.frame_reset_generation > reset):
-        remaining = deadline - time.monotonic()
-        silent = remaining > 0 and not select.select([master], [], [], remaining)[0]
-        if silent:
-            print(terminal_stall_evidence(master), file=sys.stderr, flush=True)
-        if remaining <= 0 or silent:
-            raise AssertionError(("resize repaint", columns, rows, capture.reset_generation,
-                                  capture.frame_reset_generation, capture.completed))
-        chunk = os.read(master, 65536)
-        assert chunk, ("terminal closed before the resize repaint", columns, rows)
-        feed(chunk)
-    return capture.completed
+    before = capture.screen.columns
+    terminal_process_module.resize_live(
+        master, capture, columns, rows, signal_process=signal_process, timeout=timeout,
+        pump=terminal_process_module.read_into(master, feed or capture.feed),
+        on_silent=lambda: print(terminal_stall_evidence(master), file=sys.stderr, flush=True))
+    settled = settled_frame(master, timeout=timeout)
+    drawn = max(cell_width(line.rstrip()) for line in settled.split("\n"))
+    assert columns <= before or drawn > before, ("settled frame still drawn at the old width", before, columns, settled)
+    return settled
 
 
 def keyed_frame(master, keys, accept, timeout=15, *, chat=None, caller=None):
