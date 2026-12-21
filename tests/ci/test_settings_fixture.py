@@ -1,11 +1,14 @@
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
+from mcp_sdk import prepare  # noqa: E402
 import settings_fixture  # noqa: E402
 
 
@@ -80,6 +83,27 @@ class SettingsRefusalTest(unittest.TestCase):
         with patch.object(settings_fixture, "output", return_value=(out, err)):
             with self.assertRaises(AssertionError):
                 settings_fixture.refusal(SimpleNamespace(returncode=0))
+
+
+class RealMcpSdkFixtureTest(unittest.TestCase):
+    def test_acceptance_never_installs_the_sdk_and_names_the_preparation_step(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir = Path(directory) / "bin"
+            bin_dir.mkdir()
+            npm_calls = Path(directory) / "npm-calls"
+            for name, body in (("node", "exit 1"), ("npm", f'echo "$@" >> "{npm_calls}"; exit 1')):
+                tool = bin_dir / name
+                tool.write_text(f"#!/bin/sh\n{body}\n")
+                tool.chmod(0o755)
+            unprepared = {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            with self.assertRaisesRegex(AssertionError, r"mcp_sdk/prepare\.py"):
+                prepare.available(True, unprepared)
+            self.assertFalse(prepare.available(False, unprepared))
+            self.assertFalse(npm_calls.exists())
+            no_node = {"PATH": str(Path(directory) / "empty")}
+            with self.assertRaisesRegex(AssertionError, "requires Node"):
+                prepare.available(True, no_node)
+            self.assertFalse(prepare.available(False, no_node))
 
 
 if __name__ == "__main__":

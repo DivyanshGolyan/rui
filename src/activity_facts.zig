@@ -97,7 +97,7 @@ pub const Item = struct {
             };
         }
 
-        fn representative(self: Origin) SourceKind {
+        pub fn representative(self: Origin) SourceKind {
             return switch (self) {
                 .person => .person,
                 .peer => .peer,
@@ -310,6 +310,14 @@ pub const PageWork = struct {
     }
 };
 
+pub const StepRange = struct {
+    first: Search.Cursor,
+    last: Search.Cursor,
+    first_at: u64,
+    last_at: u64,
+    count: u64,
+};
+
 pub const Page = struct {
     token: ?change_ring.SessionToken = null,
     not_modified: bool = false,
@@ -317,6 +325,7 @@ pub const Page = struct {
     direction: @FieldType(activity_read.ActivityPage, "direction") = .forward,
     items: [activity_read.ActivityPage.items]Item = undefined,
     count: usize = 0,
+    groups: [activity_read.ActivityPage.items]?StepRange = @splat(null),
     more: bool = false,
     aggregates: ?Aggregates = null,
     work: PageWork = .{},

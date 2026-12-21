@@ -630,6 +630,16 @@ jobs:
           zig fmt --check --ast-check build.zig build src tests/ci/deep_modules
       - name: Check build/link_table.json matches the build graph (fix with zig build link-table)
         run: zig build link-table-check
+      - name: Run deep-modules before the separate PR build
+        id: deep_modules
+        if: ${{ github.event_name == 'pull_request' && needs.plan.outputs.pr_fused == 'false' && contains(fromJSON(needs.plan.outputs.targets), 'deep-modules') }}
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          QUARANTINE: ${{ needs.plan.outputs.quarantine }}
+        run: |
+          set -euo pipefail
+          python3 -B tests/ci/run_selected.py '["deep-modules"]' --in-place --quarantine "$QUARANTINE"
+          jq -cr '"remaining=\(. - ["deep-modules"])"' <<< "$TARGETS" >> "$GITHUB_OUTPUT"
       - name: Start MySQL 8.4 for the live migration check
         if: ${{ needs.plan.outputs.pr_mysql_migration == 'true' }}
         run: |
@@ -660,7 +670,7 @@ jobs:
         env:
           POLICY: ${{ steps.compile.outputs.policy || 'not reported' }}
         run: |
-          echo "::error::Policy checks: $POLICY. Selected targets did not run."
+          echo "::error::Policy checks: $POLICY"
           exit 1
       - name: Keep policy on the original temporary directory
         if: ${{ needs.plan.outputs.pr_fused == 'true' }}
@@ -697,10 +707,10 @@ jobs:
             || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
       - name: Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)
         id: selected
-        if: ${{ needs.plan.outputs.targets != '[]' && needs.plan.outputs.pr_fused != 'true' }}
+        if: ${{ needs.plan.outputs.targets != '[]' && needs.plan.outputs.pr_fused != 'true' && steps.deep_modules.outputs.remaining != '[]' }}
         timeout-minutes: 35
         env:
-          TARGETS: ${{ needs.plan.outputs.targets }}
+          TARGETS: ${{ steps.deep_modules.outputs.remaining || needs.plan.outputs.targets }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_STORE_MYSQL_ONLY: ${{ needs.plan.outputs.pr_mysql_tests }}
         run: |

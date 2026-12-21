@@ -1,3 +1,5 @@
+const activity_window = @import("../../activity_window.zig");
+const ActivityRow = activity_window.Row;
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
@@ -909,6 +911,21 @@ test "live tool activity survives completed Turns and split result pages" {
             try std.testing.expect(!finished.more);
             try std.testing.expectEqual(finished.end, finished.aggregates.?.as_of);
             try std.testing.expectEqual(@as(u64, 0), finished.aggregates.?.call_activity.total);
+            var grouped = request;
+            grouped.view = .grouped;
+            grouped.limit = 1;
+            const remaining = try store_core.activityPageForTesting(&storage, grouped);
+            try std.testing.expectEqual(11, ActivityRow.at(&remaining, 0).steps.count);
+            try std.testing.expectEqual(split_last.ordinal + 1, ActivityRow.at(&remaining, 0).steps.first.ordinal);
+            try std.testing.expectEqual(calls.len, ActivityRow.at(&remaining, 0).steps.last.ordinal);
+            try std.testing.expectEqual(0, remaining.aggregates.?.call_activity.total);
+            grouped.end = split_last.position - 1;
+            grouped.position = 0;
+            grouped.ordinal = null;
+            grouped.direction = .backward;
+            const partial = try store_core.activityPageForTesting(&storage, grouped);
+            try std.testing.expectEqual(calls.len, partial.aggregates.?.call_activity.total);
+            try std.testing.expectEqual(partial.count, ActivityRow.count(&partial));
             request.position = 0;
             request.ordinal = null;
             request.direction = .backward;
@@ -1038,6 +1055,7 @@ test "a web search call shows as its line, in the conversation and the activity,
                 "{\"type\":\"web_search_call\",\"id\":\"ws3\",\"action\":{\"type\":\"find_in_page\",\"url\":\"ziglang.org\",\"pattern\":\"Io\"}}",
                 "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}",
             }, "done");
+            try expectFeedParity(&storage, session.slice());
             const expected = [_]struct { []const u8, protocol.ToolPresentation.Code }{
                 .{ "Find “Io” in ziglang.org", .succeeded },
                 .{ "Open ziglang.org/x", .failed },
@@ -1475,7 +1493,7 @@ test "a sparse backward Activity page still reaches the previous visible positio
 
 test "an Activity page keeps its rounds and bounds its work as history grows" {
     try store_testing.forEachEngine(struct {
-        const Cost = struct { rounds: [2]u16, work: [2]u64 };
+        const Cost = struct { rounds: [5]u16, work: [5]u64 };
         const Stats = store_testing.HistoryStats;
 
         fn run(case: *store_testing.Case) !void {
@@ -1487,7 +1505,14 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
             };
             for (std.enums.values(Stats), small, large) |stats, a, b| {
                 try std.testing.expectEqual(a.rounds, b.rounds);
-                for (a.work, b.work, [_][]const u8{ "backward", "forward" }) |before, after, direction| try bound.check(case, stats, direction, before, after);
+                const grouped: store_testing.WorkBound = switch (case.engine) {
+                    .sqlite => .{ .ceiling = 8_000, .allowance = 2_500 },
+                    .mysql => .{ .ceiling = 800, .allowance = 300 },
+                };
+                for (a.work, b.work, [_][]const u8{ "backward", "forward", "grouped backward", "grouped forward", "expanded" }, 0..) |before, after, direction, i| {
+                    const limit = if (i == 2 or i == 3) grouped else bound;
+                    try limit.check(case, stats, direction, before, after);
+                }
             }
         }
 
@@ -1538,8 +1563,16 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
                 const warm = try store_core.activityPageForTesting(&storage, opening);
                 var forward: protocol.ActivityPage = .{ .end = warm.end, .position = tail - 1 };
                 try forward.session.set(session.slice());
-                _ = try store_core.activityPageForTesting(&storage, forward);
-                for ([_]protocol.ActivityPage{ opening, forward }, 0..) |request, i| {
+                var grouped = opening;
+                grouped.view = .grouped;
+                grouped.limit = 3;
+                var next = forward;
+                next.view = .grouped;
+                next.limit = 3;
+                var expanded = forward;
+                expanded.view = .expanded;
+                for ([_]protocol.ActivityPage{ opening, forward, grouped, next, expanded }, 0..) |request, i| {
+                    _ = try store_core.activityPageForTesting(&storage, request);
                     var work: store_testing.ReadWork = .{};
                     try work.begin(engine, &storage);
                     defer work.cancel();
@@ -1548,7 +1581,11 @@ test "an Activity page keeps its rounds and bounds its work as history grows" {
                     sample.rounds[i] = rounds.taken();
                     sample.work[i] = try work.finish();
                     try std.testing.expect(page.more);
-                    if (i == 1) try std.testing.expectEqual(tail, page.items[0].position);
+                    if (request.direction == .forward) try std.testing.expectEqual(tail, page.items[0].position);
+                    if (request.view == .grouped) {
+                        try std.testing.expectEqual(2, page.count);
+                        for (page.groups) |range| if (range) |steps| try std.testing.expectEqual(20, steps.count);
+                    }
                 }
             }
             return cost;
@@ -1627,6 +1664,34 @@ test "a forward one-row page of a person's Messages costs the same steps past 10
             const taken = counter.taken();
             try std.testing.expect(page.count == 1 and page.items[0].position > first and page.more);
             try std.testing.expect(page.aggregates == null);
+            try store_testing.exec(&storage, "UPDATE turn SET outcome_code='completed',outcome_content_id=?1 WHERE turn_id>1000", .{content});
+            const end = start + history * 3 - 1;
+            var folded: protocol.ActivityPage = .{ .view = .grouped, .limit = 1, .kinds = @import("../../activity_read.zig").conversation, .end = end };
+            try folded.session.set(session.slice());
+            for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |dir| {
+                folded.direction = dir;
+                folded.position = if (dir == .forward) start - 1 else 0;
+                var work: store_testing.ReadWork = .{};
+                try work.begin(engine, &storage);
+                defer work.cancel();
+                const rounds = TwinRounds.start(&storage);
+                const result = try store_core.activityPageForTesting(&storage, folded);
+                const n = rounds.taken();
+                const units = try work.finish();
+                const bound: u64 = switch (engine.engine) {
+                    .sqlite => 2_000 + 130 * history,
+                    .mysql => 200 + 14 * history,
+                };
+                try std.testing.expect(n <= 20);
+                try std.testing.expect(units > 0 and units <= bound);
+                try std.testing.expectEqual(1, ActivityRow.count(&result));
+                try std.testing.expectEqual(0, result.count);
+                const range = ActivityRow.at(&result, 0).steps;
+                try std.testing.expectEqual(start + 1, range.first.position);
+                try std.testing.expectEqual(end - 1, range.last.position);
+                try std.testing.expectEqual(history, range.count);
+                try std.testing.expectEqual(dir == .backward, result.more);
+            }
             return taken;
         }
     }.run);
@@ -1711,6 +1776,7 @@ test "each setting a revision changes is one session_changed row at the position
             try std.testing.expectEqual(@as(usize, 2), seen);
             try std.testing.expect(admissions[0] < page.items[0].position and page.items[0].position < admissions[1]);
             request.direction = .backward;
+            try expectFeedParity(&storage, session.slice());
             const backward = try store_core.activityPageForTesting(&storage, request);
             try std.testing.expectEqual(@as(usize, 2), backward.count);
             try std.testing.expectEqual(protocol.SessionField.label, backward.items[0].value.session_changed.field);
@@ -2453,6 +2519,407 @@ test "approval mail binds the parent decision across reopen and relay" {
             try deny.key.set("approval-after-relay");
             try std.testing.expectEqual(.action_not_pending, storage.decidePermission(&deny, .{}).rejected.code);
             try std.testing.expectEqual(4, try store_testing.queryU64(&storage, "SELECT count(*) FROM session_inbox WHERE kind='approval' AND frame_content_id IS NOT NULL", .{}));
+        }
+    }.run);
+}
+
+noinline fn expectFeedParity(storage: *Store, session: []const u8) !void {
+    const facts = @import("../../activity_facts.zig");
+    const Expected = struct { key: facts.Search.Cursor, at: u64, kind: facts.Item.Kind, step: bool };
+    var request: protocol.ActivityPage = .{ .kinds = @import("../../activity_read.zig").conversation };
+    try request.session.set(session);
+    for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
+        request.direction = direction;
+        request.view = .raw;
+        const raw = try store_core.activityPageForTesting(storage, request);
+        try std.testing.expect(!raw.more);
+        var expected: [protocol.ActivityPage.items]Expected = undefined;
+        var len: usize = 0;
+        for (raw.items[0..raw.count]) |*item| {
+            const role = activity_window.FeedRole.of(&item.value);
+            if (role == .hidden) continue;
+            expected[len] = .{ .key = .{ .position = item.position, .ordinal = item.ordinal }, .at = item.at, .kind = item.value, .step = role == .step };
+            len += 1;
+        }
+        for ([_]protocol.ActivityPage.View{ .expanded, .grouped }) |view| {
+            request.view = view;
+            const page = try store_core.activityPageForTesting(storage, request);
+            try std.testing.expect(!page.more);
+            var i: usize = 0;
+            for (0..ActivityRow.count(&page)) |row_index| {
+                try std.testing.expect(i < len);
+                const row = ActivityRow.at(&page, row_index);
+                const start = i;
+                i += 1;
+                if (view == .grouped and expected[start].step) {
+                    while (i < len and expected[i].step) i += 1;
+                }
+                if (i == start + 1) {
+                    try std.testing.expect(row == .item);
+                    try std.testing.expectEqual(expected[start].key, row.boundary(direction));
+                    try std.testing.expectEqual(expected[start].kind, std.meta.activeTag(row.item.value));
+                    try std.testing.expectEqual(expected[start].at, row.item.at);
+                } else {
+                    const first = expected[if (direction == .forward) start else i - 1];
+                    const last = expected[if (direction == .forward) i - 1 else start];
+                    try std.testing.expect(row == .steps);
+                    try std.testing.expectEqual(facts.StepRange{ .first = first.key, .last = last.key, .first_at = first.at, .last_at = last.at, .count = i - start }, row.steps);
+                }
+            }
+            try std.testing.expectEqual(len, i);
+        }
+    }
+}
+
+test "grouped Activity matches the raw feed across delivered messages, peer admissions and settings" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
+            const receiver = try configureTestSession(&storage, "receiver");
+            var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+            var change = try completeConfiguration("switch", receiver.slice(), try canonicalCwd(std.testing.io, &cwd), "model-a");
+            try change.configuration.provider.value.set("openai");
+            change.configuration.label.state = .value;
+            try change.configuration.label.value.set("renamed");
+            try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
+            const target = receiver.slice();
+            const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "first" }, .{ .id = target, .text = "second" } });
+            try std.testing.expect(try store_testing.sendMessage(&storage, first, target, null));
+            const next = try shared_fixtures.nextMessageAgent(&storage);
+            try std.testing.expect(try store_testing.sendMessage(&storage, next, target, null));
+            inline for (.{ "peer-one", "peer-two" }) |name| {
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, name, &.{.{ .encoded = "ok", .decoded = "ok" }});
+            }
+            try expectFeedParity(&storage, sender.slice());
+            try expectFeedParity(&storage, target);
+        }
+    }.run);
+}
+
+test "grouped Activity applies child endings between steps before limiting either direction" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |completed| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const root = try configureTestSession(&storage, "root");
+                const parent = try configureTestSession(&storage, "parent");
+                const child = try configureTestSession(&storage, "child");
+                try store_testing.attach(&storage, root.slice(), parent.slice());
+                try store_testing.attach(&storage, parent.slice(), child.slice());
+                try submitTestMessage(&storage, &tmp, "child-task", "child-task", child.slice(), "answer");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const sender = try shared_fixtures.configurePeerSender(&storage, "sender");
+                const target = root.slice();
+                const first = try shared_fixtures.proposeMessageAgentCalls(&storage, &tmp, sender.slice(), &.{ .{ .id = target, .text = "before" }, .{ .id = target, .text = "after" } });
+                try std.testing.expect(try store_testing.sendMessage(&storage, first, target, null));
+                if (completed) {
+                    try store_testing.settleAnswerTestTurn(&storage, &tmp, binding, "answer", &.{.{ .encoded = "ok", .decoded = "ok" }});
+                } else {
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{});
+                }
+                try std.testing.expect(try store_testing.deliverChildEnding(&storage, binding.turn_id, .{}));
+                const next = try shared_fixtures.nextMessageAgent(&storage);
+                try std.testing.expect(try store_testing.sendMessage(&storage, next, target, null));
+                const raw = try store_core.activityPageForTesting(&storage, .{ .session = root, .kinds = .initOne(.turn_ended) });
+                try std.testing.expectEqual(1, raw.count);
+                try std.testing.expectEqual(completed, raw.items[0].value.turn_ended.ending.sign() == .finished);
+                const start = try store_testing.queryU64(&storage, "SELECT min(admission_position) FROM admission WHERE session_ref=?1", .{target});
+                for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
+                    const page = try store_core.activityPageForTesting(&storage, .{
+                        .session = root,
+                        .view = .grouped,
+                        .direction = direction,
+                        .position = if (direction == .forward) start - 1 else 0,
+                        .limit = 1,
+                    });
+                    try std.testing.expectEqual(1, ActivityRow.count(&page));
+                    if (completed) {
+                        try std.testing.expectEqual(2, ActivityRow.at(&page, 0).steps.count);
+                    } else {
+                        try std.testing.expect(page.more and ActivityRow.at(&page, 0) == .item);
+                    }
+                }
+                try expectFeedParity(&storage, target);
+                try store_testing.exec(&storage, "UPDATE session_inbox SET frame_content_id=NULL WHERE target_ref=?1 AND kind='ending'", .{target});
+                try expectFeedParity(&storage, target);
+            }
+        }
+    }.run);
+}
+
+test "grouped Activity returns one range per run and reads its details in either direction" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionAsk(&storage, "range-config");
+            try submitTestMessage(&storage, &tmp, "range-input", "range-input", session.slice(), "propose");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, binding, "range-calls");
+            var stop = try completeSessionStop("range-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            const publication = try store_testing.queryU64(&storage, "SELECT max(acceptance_position) FROM action_operation", .{});
+            try store_testing.exec(&storage, "UPDATE action_operation SET resolved_at=CASE WHEN acceptance_position=?1 THEN 100 ELSE 200 END", .{publication});
+            try expectFeedParity(&storage, session.slice());
+            for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
+                var request: protocol.ActivityPage = .{ .view = .grouped, .direction = direction, .limit = 1 };
+                try request.session.set(session.slice());
+                var seen: usize = 0;
+                var saw_stop = false;
+                var saw_input = false;
+                for (0..12) |_| {
+                    const page = try store_core.activityPageForTesting(&storage, request);
+                    try std.testing.expectEqual(1, ActivityRow.count(&page));
+                    const row = ActivityRow.at(&page, 0);
+                    switch (row) {
+                        .steps => |steps| {
+                            try std.testing.expectEqual(0, page.count);
+                            try std.testing.expectEqual(2, steps.count);
+                            try std.testing.expectEqual(publication, steps.first.position);
+                            try std.testing.expectEqual(publication, steps.last.position);
+                            try std.testing.expectEqual(1, steps.first.ordinal);
+                            try std.testing.expectEqual(2, steps.last.ordinal);
+                            try std.testing.expectEqual(100, steps.first_at);
+                            try std.testing.expectEqual(100, steps.last_at);
+                            var open = request;
+                            open.view = .expanded;
+                            for (0..2) |index| {
+                                const detail = try store_core.activityPageForTesting(&storage, open);
+                                try std.testing.expectEqual(1, detail.count);
+                                const item = detail.items[0];
+                                try std.testing.expect(item.value == .tool_result);
+                                try std.testing.expectEqual(publication, item.position);
+                                try std.testing.expectEqual(if (direction == .forward) index + 1 else 2 - index, item.ordinal);
+                                open.position = item.position;
+                                open.ordinal = item.ordinal;
+                            }
+                            seen += 1;
+                        },
+                        .item => |item| switch (item.value) {
+                            .stop => saw_stop = true,
+                            .user => saw_input = true,
+                            .admission, .turn_ended => {},
+                            else => return error.UnexpectedRow,
+                        },
+                    }
+                    if (!page.more) break;
+                    const next = row.boundary(direction);
+                    request.end = page.end;
+                    request.position = next.position;
+                    request.ordinal = next.ordinal;
+                } else return error.NoProgress;
+                try std.testing.expect(saw_input and saw_stop);
+                try std.testing.expectEqual(1, seen);
+            }
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "grouped Activity checks a batch closed by a background Action at its original publication" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionWithMode(&storage, "background-owner", "bypass");
+            const action = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Held tool\",\"cmd\":\"true\"}");
+            var command: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = action };
+            try command.session.set(session.slice());
+            try command.key.set("publish-background");
+            try std.testing.expect(storage.backgroundAction(.{ .command = &command }, .{}) == .accepted);
+            try expectFeedParity(&storage, session.slice());
+            const publication = try store_testing.queryU64(&storage, "SELECT background_position FROM action_operation WHERE action_id=?1", .{action});
+            var request: protocol.ActivityPage = .{ .position = publication, .ordinal = 1, .view = .grouped, .end = publication };
+            try request.session.set(session.slice());
+            try std.testing.expectEqual(0, ActivityRow.count(&try store_core.activityPageForTesting(&storage, request)));
+        }
+    }.run);
+}
+
+test "grouped Activity rejects a publication pointing to an earlier operation in the same Session" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "owner-config");
+            try submitTestMessage(&storage, &tmp, "owner-input", "input", session.slice(), "propose");
+            const calls = [_]TestingCall{
+                .{ .item_id = "one", .name = "unknown", .encoded_call_id = "one", .decoded_call_id = "one", .encoded_arguments = "", .decoded_arguments = "" },
+                .{ .item_id = "two", .name = "unknown", .encoded_call_id = "two", .decoded_call_id = "two", .encoded_arguments = "", .decoded_arguments = "" },
+                .{ .item_id = "three", .name = "unknown", .encoded_call_id = "three", .decoded_call_id = "three", .encoded_arguments = "", .decoded_arguments = "" },
+            };
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, first, "owner-a", calls[0..2]);
+            const second = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, second, "owner-b", calls[2..]);
+            const publication = try store_testing.queryU64(&storage, "SELECT max(session_position) FROM conversation_entry WHERE entry_kind=7", .{});
+            var request: protocol.ActivityPage = .{ .end = publication, .kinds = @import("../../activity_read.zig").conversation };
+            try request.session.set(session.slice());
+            for ([_]bool{ false, true }) |damaged| {
+                if (damaged) try store_testing.exec(&storage, "UPDATE conversation_entry SET source_operation_id=?1 WHERE entry_kind=7 AND session_position=?2", .{ first.operation_id, publication });
+                for ([_]protocol.ActivityPage.View{ .grouped, .expanded }) |view| {
+                    request.view = view;
+                    for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
+                        request.direction = direction;
+                        for ([_]bool{ false, true }) |at_cursor| {
+                            request.position = if (at_cursor) publication else 0;
+                            request.ordinal = if (at_cursor) 1 else null;
+                            if (damaged) {
+                                try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+                            } else {
+                                const page = try store_core.activityPageForTesting(&storage, request);
+                                if (!at_cursor) {
+                                    const row = ActivityRow.at(&page, if (direction == .forward) ActivityRow.count(&page) - 1 else 0);
+                                    try std.testing.expectEqual(publication, row.boundary(.forward).position);
+                                    if (view == .grouped) try std.testing.expectEqual(3, row.steps.count) else try std.testing.expectEqual(1, row.item.ordinal);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "grouped Activity batch work stays bounded when one publication has many ordinals" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            for ([_]u64{ 10, 10_000 }) |calls| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "batch-config");
+                const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
+                const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
+                    "SELECT 1001,1001,?1,1,1,?2,0,1,'tool_proposals',1,(SELECT coalesce(loaded_tool_set_id,tool_set_id) FROM session WHERE session_ref=?1),?3", .{ session.slice(), start, @import("../../product_defaults.zig").unlisted_context_window });
+                const digests = try std.testing.allocator.alloc([32]u8, calls);
+                defer std.testing.allocator.free(digests);
+                for (digests, 0..) |*digest, index| std.mem.writeInt(u256, digest, index, .little);
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,extras_content_id,part_count," ++
+                    "call_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,rejection_code,rejection_content_id,acceptance_position) " ++
+                    sequence_to_first_argument ++
+                    "SELECT 1001,value-1,?2,?3+value,3,1,substr(?5,32*(value-1)+1,32),0,?4,0,value-1,?4,10000+value,?4,zeroblob(120),'unknown_tool',?4,?3+?1+value FROM sequence", .{ calls, session.slice(), start, content, store_testing.Blob{ .bytes = std.mem.sliceAsBytes(digests) } });
+                const end = start + 2 * calls;
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1001,?1,1001,1001,1001,'cancelled',?2,1)", .{ session.slice(), end + 1 });
+                try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + 2, session.slice() });
+                try store_testing.reloadIdentities(&storage);
+                var folded: protocol.ActivityPage = .{ .view = .grouped, .limit = 1, .kinds = @import("../../activity_read.zig").conversation, .end = end };
+                try folded.session.set(session.slice());
+                for ([_]u64{ end - 1, end }) |from| {
+                    folded.position = from;
+                    var work: store_testing.ReadWork = .{};
+                    try work.begin(engine, &storage);
+                    defer work.cancel();
+                    const page = try store_core.activityPageForTesting(&storage, folded);
+                    const units = try work.finish();
+                    const ceiling: u64 = switch (engine.engine) {
+                        .sqlite => 2_000,
+                        .mysql => 120,
+                    };
+                    try std.testing.expect(units > 0 and units <= ceiling);
+                    if (from == end) try std.testing.expectEqual(0, ActivityRow.count(&page)) else {
+                        try std.testing.expectEqual(1, ActivityRow.count(&page));
+                        try std.testing.expectEqual(calls, ActivityRow.at(&page, 0).steps.count);
+                    }
+                }
+            }
+        }
+    }.run);
+}
+
+test "grouped Activity charges only the requested details of a settled batch" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "query-config");
+            try submitTestMessage(&storage, &tmp, "query-input", "input", session.slice(), "propose");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const size = protocol.ActivityPage.items;
+            var ids: [3 * size][24]u8 = undefined;
+            var calls: [ids.len]TestingCall = undefined;
+            for (&calls, &ids, 0..) |*call, *id, i| {
+                const text = try std.fmt.bufPrint(id, "query-{d}", .{i});
+                call.* = .{ .item_id = text, .name = "unknown", .encoded_call_id = text, .decoded_call_id = text, .encoded_arguments = "", .decoded_arguments = "" };
+            }
+            try settleCallsForTesting(&storage, &tmp, binding, "query-calls", &calls);
+            var stop = try completeSessionStop("query-stop", session.slice());
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            const end = try store_testing.queryU64(&storage, "SELECT max(acceptance_position) FROM model_output_item", .{});
+            var request: protocol.ActivityPage = .{ .view = .grouped, .end = end, .position = end - 1 };
+            try request.session.set(session.slice());
+            const summary = try readBounded(&storage, engine, request);
+            try std.testing.expectEqual(calls.len, ActivityRow.at(&summary, 0).steps.count);
+            try std.testing.expectEqual(0, summary.count);
+            request.kinds = @import("../../activity_read.zig").conversation;
+            request.position = end;
+            request.ordinal = calls.len;
+            try std.testing.expectEqual(0, ActivityRow.count(&try readBounded(&storage, engine, request)));
+            for ([_]u64{ 0, calls.len + 1 }) |invalid| {
+                request.ordinal = invalid;
+                try std.testing.expectError(error.InvalidCursor, store_core.activityPageForTesting(&storage, request));
+            }
+            request.view = .expanded;
+            for ([_]bool{ false, true }) |backward| {
+                request.direction = if (backward) .backward else .forward;
+                request.position = if (backward) 0 else end - 1;
+                request.ordinal = null;
+                for (0..2) |page_number| {
+                    const details = try readBounded(&storage, engine, request);
+                    try std.testing.expectEqual(size, details.count);
+                    for (details.items[0..details.count], 0..) |*item, i| {
+                        const offset = page_number * size + i;
+                        try std.testing.expectEqual(end, item.position);
+                        try std.testing.expectEqual(if (backward) calls.len - offset else offset + 1, item.ordinal);
+                        try std.testing.expect(item.value == .tool_result);
+                    }
+                    request.position = end;
+                    request.ordinal = details.items[details.count - 1].ordinal;
+                }
+            }
+            try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT rejection_content_id FROM model_output_item WHERE call_ordinal=0)", .{});
+            try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+        }
+
+        noinline fn readBounded(storage: *Store, engine: *store_testing.Case, request: protocol.ActivityPage) !protocol.ActivityFacts {
+            var work: store_testing.ReadWork = .{};
+            try work.begin(engine, storage);
+            defer work.cancel();
+            const page = try store_core.activityPageForTesting(storage, request);
+            const units = try work.finish();
+            const ceiling: u64 = switch (engine.engine) {
+                .sqlite => if (request.view == .expanded) 10_000 else 2_500,
+                .mysql => if (request.view == .expanded) 600 else 160,
+            };
+            try std.testing.expect(units > 0 and units <= ceiling);
+            return page;
         }
     }.run);
 }
