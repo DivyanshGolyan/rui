@@ -2729,6 +2729,79 @@ test "grouped Activity returns one range per run and reads its details in either
     }.run);
 }
 
+test "grouped Activity checks a batch closed by a background Action at its original publication" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSessionWithMode(&storage, "background-owner", "bypass");
+            const action = try shared_fixtures.proposeBash(&storage, &tmp, session.slice(), "{\"description\":\"Held tool\",\"cmd\":\"true\"}");
+            var command: @import("../../command_input.zig").ActionBackgroundCommand = .{ .action_id = action };
+            try command.session.set(session.slice());
+            try command.key.set("publish-background");
+            try std.testing.expect(storage.backgroundAction(.{ .command = &command }, .{}) == .accepted);
+            try expectFeedParity(&storage, session.slice());
+            const publication = try store_testing.queryU64(&storage, "SELECT background_position FROM action_operation WHERE action_id=?1", .{action});
+            var request: protocol.ActivityPage = .{ .position = publication, .ordinal = 1, .view = .grouped, .end = publication };
+            try request.session.set(session.slice());
+            try std.testing.expectEqual(0, ActivityRow.count(&try store_core.activityPageForTesting(&storage, request)));
+        }
+    }.run);
+}
+
+test "grouped Activity rejects a publication pointing to an earlier operation in the same Session" {
+    try store_testing.forEachEngine(struct {
+        fn run(engine: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "owner-config");
+            try submitTestMessage(&storage, &tmp, "owner-input", "input", session.slice(), "propose");
+            const calls = [_]TestingCall{
+                .{ .item_id = "one", .name = "unknown", .encoded_call_id = "one", .decoded_call_id = "one", .encoded_arguments = "", .decoded_arguments = "" },
+                .{ .item_id = "two", .name = "unknown", .encoded_call_id = "two", .decoded_call_id = "two", .encoded_arguments = "", .decoded_arguments = "" },
+                .{ .item_id = "three", .name = "unknown", .encoded_call_id = "three", .decoded_call_id = "three", .encoded_arguments = "", .decoded_arguments = "" },
+            };
+            const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, first, "owner-a", calls[0..2]);
+            const second = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleCallsForTesting(&storage, &tmp, second, "owner-b", calls[2..]);
+            const publication = try store_testing.queryU64(&storage, "SELECT max(session_position) FROM conversation_entry WHERE entry_kind=7", .{});
+            var request: protocol.ActivityPage = .{ .end = publication, .kinds = @import("../../activity_read.zig").conversation };
+            try request.session.set(session.slice());
+            for ([_]bool{ false, true }) |damaged| {
+                if (damaged) try store_testing.exec(&storage, "UPDATE conversation_entry SET source_operation_id=?1 WHERE entry_kind=7 AND session_position=?2", .{ first.operation_id, publication });
+                for ([_]protocol.ActivityPage.View{ .grouped, .expanded }) |view| {
+                    request.view = view;
+                    for ([_]@FieldType(protocol.ActivityPage, "direction"){ .forward, .backward }) |direction| {
+                        request.direction = direction;
+                        for ([_]bool{ false, true }) |at_cursor| {
+                            request.position = if (at_cursor) publication else 0;
+                            request.ordinal = if (at_cursor) 1 else null;
+                            if (damaged) {
+                                try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, request));
+                            } else {
+                                const page = try store_core.activityPageForTesting(&storage, request);
+                                if (!at_cursor) {
+                                    const row = ActivityRow.at(&page, if (direction == .forward) ActivityRow.count(&page) - 1 else 0);
+                                    try std.testing.expectEqual(publication, row.boundary(.forward).position);
+                                    if (view == .grouped) try std.testing.expectEqual(3, row.steps.count) else try std.testing.expectEqual(1, row.item.ordinal);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "grouped Activity batch work stays bounded when one publication has many ordinals" {
     try store_testing.forEachEngine(struct {
         fn run(engine: *store_testing.Case) !void {
