@@ -208,9 +208,14 @@ pub const Attempt = struct {
         return settleBinding(self.parts, self.labels, self.binding, self.token, resolution);
     }
 
+    /// Takes the one terminal delivery right for this attempt. A caller that gets true must settle through `settleResults`.
+    pub fn claimDelivery(self: *Attempt) bool {
+        return self.parts.custody.claimTerminalDelivery(self.token);
+    }
+
     pub fn handToServer(self: *Attempt, handle: store.ServerTaskHandle) !Closing {
         try self.parts.store.handActionToServer(self.binding, handle, self.parts.probes.storeFaults(.action_result));
-        const claimed = self.parts.custody.claimTerminalDelivery(self.token);
+        const claimed = self.claimDelivery();
         std.debug.assert(claimed);
         return self.close();
     }
@@ -253,13 +258,48 @@ fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?executio
     defer if (retained) |result_value| result_value.settleRetention(kept);
     if (custody) |token| if (!parts.custody.claimTerminalDelivery(token)) return .lost;
     const faults = parts.probes.storeFaults(.action_result);
-    const settled = tool_delivery.deliver(parts.store, .{ .attempt = .{
+    const settled: anyerror!store.ActionSettlement = if (tool_delivery.deliver(parts.store, .{ .attempt = .{
         .binding = binding,
         .agents_md = agents_md,
         .evidence = evidence,
-    } }, code, value, faults) catch |err| return fenceAt(parts, phase, .{ .store = err });
-    kept = settled.attempt.kept;
-    return switch (settled.attempt.outcome) {
+    } }, code, value, faults)) |done| done.attempt else |err| err;
+    return settledOutcome(parts, phase, settled, &kept);
+}
+
+pub const ResultItem = struct {
+    binding: store.ActionAttemptBinding,
+    code: store.ActionResolutionCode,
+    evidence: ?Evidence = null,
+    value: tool_delivery.Value,
+    agents_md: []const store.AgentsMdCandidate = &.{},
+    retained: *tool_result.Result,
+};
+
+/// Settles claimed results as one Store set. `delivered[i]` answers `items[i]`.
+pub fn settleResults(parts: Parts, phase: []const u8, items: []const ResultItem, delivered: []Delivered) void {
+    std.debug.assert(items.len >= 1 and items.len <= store.max_lanes and delivered.len == items.len);
+    var set: [store.max_lanes]store.Store.ActionSettleItem = undefined;
+    var answers: [store.max_lanes]anyerror!store.ActionSettlement = undefined;
+    for (items, set[0..items.len]) |item, *slot| {
+        slot.* = .{
+            .binding = item.binding,
+            .code = item.code,
+            .result = .{ .evidence = item.evidence, .value = item.value, .agents_md = item.agents_md },
+            .faults = parts.probes.storeFaults(.action_result),
+        };
+    }
+    parts.store.settleActionAttemptSet(set[0..items.len], answers[0..items.len]);
+    for (items, answers[0..items.len], delivered) |item, answer, *outcome| {
+        var kept = false;
+        outcome.* = settledOutcome(parts, phase, answer, &kept);
+        item.retained.settleRetention(kept);
+    }
+}
+
+fn settledOutcome(parts: Parts, phase: []const u8, settled: anyerror!store.ActionSettlement, kept: *bool) Delivered {
+    const done = settled catch |err| return fenceAt(parts, phase, .{ .store = err });
+    kept.* = done.kept;
+    return switch (done.outcome) {
         .effect => .delivered,
         .session_stop => .session_stop,
     };
@@ -596,6 +636,51 @@ test "EXR-97 settle maps each Resolution to one Delivered outcome, and a fenced 
                 try fx.expectPending();
             },
         }
+        fx.release(&attempt);
+    }
+}
+
+test "EXR-98 settleResults settles claimed results as one Store set and maps effect, session stop and a Store error to one outcome each" {
+    const Case = enum { effect, session_stop, store_error };
+    for ([_]Case{ .effect, .session_stop, .store_error }) |case| {
+        var fx: Fixture = undefined;
+        try fx.open();
+        defer fx.close();
+        var attempt = try admittedAttempt(&fx);
+        const results: tool_result.Results = .{ .allocator = fx.host.allocator, .io = fx.host.io, .retention = fx.host.retention };
+        const retained = try results.create(fx.selected.action_id, tool_record.Runner.read_image.resultProfile(false));
+        defer retained.destroy();
+        switch (case) {
+            .effect => try std.testing.expect(attempt.claimDelivery()),
+            .session_stop => {
+                try std.testing.expect(attempt.claimDelivery());
+                var stop = try store.testingCompleteSessionStop("attempt-stop", fx.session.slice());
+                try std.testing.expect(fx.storage.stopSession(&stop, .{}) == .accepted);
+            },
+            .store_error => {
+                // Settling the binding first makes the set's answer for the same binding a Store error.
+                try std.testing.expectEqual(Delivered.delivered, attempt.settle(.{ .text = .{ .code = .succeeded, .text = "first" } }));
+            },
+        }
+        const items = [_]ResultItem{.{ .binding = attempt.binding, .code = .succeeded, .value = .{ .text = "answer" }, .retained = retained }};
+        var delivered: [1]Delivered = undefined;
+        settleResults(fx.parts(), "test settle", &items, &delivered);
+        switch (case) {
+            .effect => {
+                try std.testing.expectEqual(Delivered.delivered, delivered[0]);
+                try fx.expectResolved("succeeded", null);
+                try std.testing.expect(!fx.stopping());
+            },
+            .session_stop => {
+                try std.testing.expectEqual(Delivered.session_stop, delivered[0]);
+                try std.testing.expect(!fx.stopping());
+            },
+            .store_error => {
+                try std.testing.expectEqual(Delivered.fenced, delivered[0]);
+                try std.testing.expect(fx.stopping());
+            },
+        }
+        try std.testing.expect(!attempt.claimDelivery());
         fx.release(&attempt);
     }
 }
