@@ -1354,6 +1354,99 @@ test "store.mysql close group loses only the lane whose connection drops with it
     try std.testing.expect(storage.redoPending());
 }
 
+const SetInsert = struct {
+    fn begin(item: *store_core.SetItem) bool {
+        const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
+        const id: *const u64 = @ptrCast(@alignCast(item.input.?));
+        insertHeld(lane, id.*) catch return false;
+        return true;
+    }
+
+    fn end(_: *store_core.SetItem) void {
+        @import("engine.zig").testing_widest = 0;
+    }
+
+    fn rerun(item: *store_core.SetItem) void {
+        const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
+        const id: *const u64 = @ptrCast(@alignCast(item.input.?));
+        insertHeld(lane, id.*) catch return;
+    }
+
+    fn drive(_: []store_core.SetItem) void {}
+
+    fn advance(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn answered(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn awaitAnswer(_: *anyopaque) void {}
+
+    fn items(lanes: []store_core.Lane, ids: []const u64, set: []store_core.SetItem) void {
+        for (lanes, ids, set) |*lane, *id, *item| item.* = .{
+            .context = lane,
+            .run = lane,
+            .input = id,
+            .begin = begin,
+            .end = end,
+            .rerun = rerun,
+            .advance = advance,
+            .answered = answered,
+            .awaitAnswer = awaitAnswer,
+        };
+    }
+};
+
+test "store.mysql write set closes every lane's commit group as one set" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lanes = storage.lanes();
+    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), lanes.len);
+    const ids = [_]u64{ 9400, 9401 };
+    var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
+    SetInsert.items(lanes, &ids, &set);
+    storage.queue().writeSet(&set, SetInsert.drive);
+    for (set) |item| try std.testing.expect(item.began);
+    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
+    for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
+    for (ids) |id| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql write set reruns only the lane that lost its connection before COMMIT" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const lanes = storage.lanes();
+    const state_a = engineOf(&lanes[0]).mysql.state;
+    const state_b = engineOf(&lanes[1]).mysql.state;
+    const before_a = state_a.testing_shape.reconnects;
+    const before_b = state_b.testing_shape.reconnects;
+    state_b.testing_drop = .before_commit;
+    const ids = [_]u64{ 9410, 9411 };
+    var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
+    SetInsert.items(lanes, &ids, &set);
+    storage.queue().writeSet(&set, SetInsert.drive);
+    for (set) |item| try std.testing.expect(item.began);
+    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
+    for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
+    for (ids) |id| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
+    try std.testing.expect(!storage.isFenced());
+}
+
 fn openTwoLaneRequests(storage: *Store, tmp: *std.testing.TmpDir) ![2]store_core.AttemptBinding {
     try testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
     const first = try testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, "page-set-lane-a");

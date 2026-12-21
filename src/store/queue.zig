@@ -54,6 +54,7 @@ pub const Queue = struct {
     pub const Batch = struct {
         start: *const fn (*anyopaque) void,
         finish: *const fn (*anyopaque, may_hold: bool) bool,
+        finish_set: *const fn ([]const *anyopaque, bool, []bool) void,
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
@@ -211,11 +212,17 @@ pub const Queue = struct {
             item.began = item.begin(item);
         }
         drive(items);
+        var contexts: [set_max]*anyopaque = undefined;
+        var finished: [set_max]bool = undefined;
         var outcomes: [set_max]Outcome = undefined;
         for (items, 0..) |*item, index| {
             item.end(item);
             if (item.began) if (item.after) |after| after(item);
-            outcomes[index] = self.closeBatch(item.context, owner_only.observed, item, rerunItem);
+            contexts[index] = item.context;
+        }
+        self.batch.finish_set(contexts[0..items.len], true, finished[0..items.len]);
+        for (items, 0..) |*item, index| {
+            outcomes[index] = self.closeBatch(item.context, owner_only.observed, finished[index], item, rerunItem);
         }
         owner_only.observed = false;
         self.release();
@@ -276,8 +283,8 @@ pub const Queue = struct {
         self.drain(null);
     }
 
-    fn closeBatch(self: *Queue, context: *anyopaque, observed: bool, replayed: *anyopaque, replay: *const fn (*anyopaque) void) Outcome {
-        var ok = self.batch.finish(context, true);
+    fn closeBatch(self: *Queue, context: *anyopaque, observed: bool, closed_ok: bool, replayed: *anyopaque, replay: *const fn (*anyopaque) void) Outcome {
+        var ok = closed_ok;
         self.batch.arm(context, false);
         if (self.batch.recover(context)) {
             self.batch.start(context);
@@ -321,7 +328,8 @@ pub const Queue = struct {
             };
             if (context) |active| {
                 self.mutex.unlock(self.io);
-                const outcome = self.closeBatch(active, owner_only.observed, @ptrCast(&batched), replayJobs);
+                const closed_ok = self.batch.finish(active, true);
+                const outcome = self.closeBatch(active, owner_only.observed, closed_ok, @ptrCast(&batched), replayJobs);
                 owner_only.observed = false;
                 answerBatch(self.io, batched, outcome);
                 batched = null;
@@ -619,7 +627,7 @@ const Batches = struct {
         open: *std.Io.Event,
     };
 
-    const hooks: Queue.Batch = .{ .start = start, .finish = finish, .closed = closed, .arm = arm, .recover = recover, .request = request, .wait = wait };
+    const hooks: Queue.Batch = .{ .start = start, .finish = finish, .finish_set = finishSet, .closed = closed, .arm = arm, .recover = recover, .request = request, .wait = wait };
 
     fn of(context: *anyopaque) *Batches {
         const probe: *Probe = @ptrCast(@alignCast(context));
@@ -676,6 +684,10 @@ const Batches = struct {
         self.finished += 1;
         if (may_hold) self.may_hold += 1;
         return !self.fail;
+    }
+
+    fn finishSet(contexts: []const *anyopaque, may_hold: bool, ok: []bool) void {
+        for (contexts, ok) |context, *done| done.* = finish(context, may_hold);
     }
 };
 
@@ -855,6 +867,10 @@ test "a drain finishes each context before the next and retries only the lost pa
             return !self.lost;
         }
 
+        fn finishSet(contexts: []const *anyopaque, may_hold: bool, ok: []bool) void {
+            for (contexts, ok) |context, *done| done.* = finish(context, may_hold);
+        }
+
         fn recover(raw: *anyopaque) bool {
             const self = record(raw, 'r');
             const lost = self.lost;
@@ -889,7 +905,7 @@ test "a drain finishes each context before the next and retries only the lost pa
     try log.ensureTotalCapacity(std.testing.allocator, 128);
     var a: Trace = .{ .log = &log, .id = 'A', .lost = true, .holder = std.Thread.getCurrentId() };
     var b: Trace = .{ .log = &log, .id = 'B', .holder = std.Thread.getCurrentId() };
-    var queue: Queue = .init(std.testing.io, .{ .start = Trace.start, .arm = Trace.arm, .closed = Trace.closed, .finish = Trace.finish, .recover = Trace.recover, .request = Trace.request, .wait = Trace.wait });
+    var queue: Queue = .init(std.testing.io, .{ .start = Trace.start, .arm = Trace.arm, .closed = Trace.closed, .finish = Trace.finish, .finish_set = Trace.finishSet, .recover = Trace.recover, .request = Trace.request, .wait = Trace.wait });
     var threads: [4]std.Thread = undefined;
     var answers: [4]error{StoreFenced}!u8 = undefined;
     for ([_]*Trace{ &a, &a, &b, &a }, "1234", &threads, &answers, 1..) |context, mark, *thread, *answer, count| {
@@ -1017,7 +1033,7 @@ test "writeSet runs each began item's after right after its end, and again after
         .awaitAnswer = Idle.awaitAnswer,
     };
     queue.writeSet(&items, driveNothing);
-    try std.testing.expectEqualStrings("BaBbEaAaRaAaEbAb", trace.logged());
+    try std.testing.expectEqualStrings("BaBbEaAaEbAbRaAa", trace.logged());
 }
 
 test "writeSet requests each item's sync under the queue and waits for each after release" {

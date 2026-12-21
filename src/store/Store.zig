@@ -887,7 +887,7 @@ pub const Store = struct {
             open_count += 1;
         }
         var closed: [compiled_lanes]bool = undefined;
-        closeGroups(open_lanes[0..open_count], cause, null, closed[0..open_count]);
+        closeGroups(open_lanes[0..open_count], .pass_end, cause, null, closed[0..open_count]);
         var asked: SettleAsk = .{};
         var next: usize = 0;
         for (all, blocked[0..all.len]) |lane, pre| {
@@ -1062,14 +1062,17 @@ pub const Store = struct {
         var refs: [compiled_lanes]*Lane = undefined;
         const all = self.laneRefs(&refs);
         var closed: [compiled_lanes]bool = undefined;
-        closeGroups(all, cause, null, closed[0..all.len]);
+        closeGroups(all, .pass_end, cause, null, closed[0..all.len]);
         if (std.mem.indexOfScalar(bool, closed[0..all.len], false) != null) return error.StoreFenced;
     }
 
-    fn closeGroups(set: []const *Lane, cause: CommitCause, follow: ?*PreflightRead, ok: []bool) void {
+    const GroupEnd = enum { pass_end, writer, writer_may_hold };
+
+    fn closeGroups(set: []const *Lane, end: GroupEnd, cause: CommitCause, follow: ?*PreflightRead, ok: []bool) void {
         comptime std.debug.assert(@sizeOf([compiled_lanes]GroupCommit) <= 40 * 1024);
         std.debug.assert(set.len <= compiled_lanes and ok.len == set.len);
         std.debug.assert(follow == null or set.len == 1);
+        std.debug.assert(end == .pass_end or follow == null);
         if (set.len == 0) return;
         var executors: [compiled_lanes]BatchExecutor = undefined;
         var plans: [compiled_lanes]?write_batch.FinishPlan = @splat(null);
@@ -1077,13 +1080,14 @@ pub const Store = struct {
         var outcomes: [compiled_lanes]anyerror!void = undefined;
         for (set, ok, 0..) |lane, *done, i| {
             std.debug.assert(lane.host.queue().owned());
-            rewindLost(lane);
+            if (end == .pass_end) rewindLost(lane);
             done.* = true;
             outcomes[i] = {};
-            if (!write_batch.outlived(lane.shard.batch)) continue;
+            if (end == .pass_end and !write_batch.outlived(lane.shard.batch)) continue;
             executors[i] = .{ .lane = lane, .follow = follow };
-            const plan: write_batch.FinishPlan = write_batch.finish(lane.shard.batch, null);
-            if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(null, cause);
+            const offer: ?write_batch.Group = if (end == .writer_may_hold) lane.groupFacts() else null;
+            const plan: write_batch.FinishPlan = write_batch.finish(lane.shard.batch, offer);
+            if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(offer, cause);
             cuts[i] = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
             plans[i] = plan;
             write_batch.beginFinish(&executors[i], plan);
@@ -1124,13 +1128,13 @@ pub const Store = struct {
             if (plan.result != .hold) executors[i].endTransaction();
             lane.releaseBulkMemory(.batch_finished);
             ok[i] = finished;
-            if (!finished) rewindLost(lane);
+            if (!finished and end == .pass_end) rewindLost(lane);
         }
     }
 
     fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
         var closed: [1]bool = undefined;
-        closeGroups(&.{lane}, cause, follow, &closed);
+        closeGroups(&.{lane}, .pass_end, cause, follow, &closed);
         return requestTicket(lane, closed[0]);
     }
 
@@ -4273,7 +4277,7 @@ pub const Lane = struct {
     outbox: change_ring.Outbox = .{},
     survey: Survey = .{},
     staged: u64 = 0,
-    const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
+    const batch: Queue.Batch = .{ .start = startBatch, .finish = finishBatch, .finish_set = finishSet, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
 
     pub fn current(lane: *const Lane) bool {
         _ = lane.host.lockChanges();
@@ -4362,6 +4366,12 @@ pub const Lane = struct {
         const lane = fromContext(context);
         var executor: BatchExecutor = .{ .lane = lane };
         return executor.finishGroup(if (may_hold) lane.groupFacts() else null, .retry);
+    }
+
+    fn finishSet(contexts: []const *anyopaque, may_hold: bool, ok: []bool) void {
+        var refs: [compiled_lanes]*Lane = undefined;
+        for (contexts, 0..) |context, i| refs[i] = fromContext(context);
+        Store.closeGroups(refs[0..contexts.len], if (may_hold) .writer_may_hold else .writer, .retry, null, ok);
     }
 
     fn batchClosed(context: *anyopaque) bool {
