@@ -1281,19 +1281,6 @@ fn resolveListingUrls(run: *Run, urls: *listing_slot.ListingArray(?[]const u8)) 
     }
 }
 
-fn mailRoundFailed(lifecycle: *server_host.Lifecycle, err: anyerror) error{Fence}!void {
-    if (err == error.OutOfMemory) return;
-    lifecycle.fenceDispatch("Session delivery", err);
-    return error.Fence;
-}
-
-// The fence is already recorded on the lifecycle, and the Host loop is exiting with no caller to return error.Fence to.
-fn finishParkedMailOnExit(run: *Run) void {
-    run.shared.store.finishParkedMail() catch |err| {
-        mailRoundFailed(run.shared.lifecycle, err) catch {};
-    };
-}
-
 fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_urls: listing_slot.ListingArray(?[]const u8)) void {
     const reactor_mapping = pages.Mapped(provider.Reactor).map() catch |err| {
         run.shared.lifecycle.fenceDispatch("transport reactor allocation", err);
@@ -1321,7 +1308,7 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     defer deferral.end();
     const ownership = run.shared.store.mailOwnership();
     defer ownership.end();
-    defer finishParkedMailOnExit(run);
+    defer run.shared.lifecycle.finishParkedMailOnExit(run.shared.store);
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
@@ -1689,7 +1676,7 @@ const NativeTurn = struct {
     pub noinline fn pollMail(self: *NativeTurn) error{Fence}!bool {
         const store = self.run.shared.store;
         return store.pollMail(bindMail, self.run.shared.probes.storeFaults(.action_result)) catch |err| {
-            try mailRoundFailed(self.run.shared.lifecycle, err);
+            try self.run.shared.lifecycle.mailRoundFailed(err);
             return false;
         };
     }
@@ -7293,7 +7280,7 @@ test "Session mail owner exit reports a failed parked round through the delivery
     stall.open.set(io);
     try storage.settle();
     store_core.fence(&storage, error.TestStoreFenced) catch {};
-    finishParkedMailOnExit(&dispatch);
+    dispatch.shared.lifecycle.finishParkedMailOnExit(dispatch.shared.store);
     try std.testing.expect(!host.lifecycle.launchAllowed());
     try std.testing.expect(storage.mailState().parked == null);
     try std.testing.expect(storage.mailState().notice_pending.load(.acquire));
