@@ -3754,12 +3754,46 @@ fn jsonEqualForTesting(a: std.json.Value, b: std.json.Value) bool {
     };
 }
 
-fn replayTextAfterCallForTesting(codec: protocol.Codec) !std.json.Parsed(std.json.Value) {
+const SettledForTesting = union(enum) {
+    items: []const []const u8,
+    stream: []const u8,
+};
+
+fn settleForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, name: []const u8, settled: SettledForTesting, codec: protocol.Codec) !void {
+    switch (settled) {
+        .items => |items| try settleItemsForTesting(setup, binding, name, items),
+        .stream => |sse| try settleStreamForTesting(setup, binding, name, sse, codec, .assistant_response),
+    }
+}
+
+const ReplayForTesting = struct {
+    request: std.json.Parsed(std.json.Value),
+    resumed: std.json.Parsed(std.json.Value),
+
+    fn deinit(self: ReplayForTesting) void {
+        self.request.deinit();
+        self.resumed.deinit();
+    }
+};
+
+const EffortForTesting = enum { host_default, model_default };
+
+fn noHostFieldsForTesting(_: []const u8) bool {
+    return false;
+}
+
+fn replayTextAfterCallForTesting(codec: protocol.Codec, effort: EffortForTesting, output: SettledForTesting, answer: SettledForTesting) !ReplayForTesting {
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
     const provider_name = "replay-order";
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var policy = (try connection.parse(arena.allocator(), @embedFile("connection_presets/anthropic.json"), noHostFieldsForTesting)).ok;
+    policy.name = connection.Name.parse(provider_name).?;
+    if (effort == .model_default) try setup.storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = null, .output_limit = 4321, .efforts = .{}, .provider = "anthropic" }}, null, null);
     try setup.storage.servedSet().put(.{
+        .policy = if (effort == .model_default) &policy else null,
         .name = connection.Name.parse(provider_name).?,
         .label = provider_route.Label.parse("Replay order").?,
         .route = .endpoint,
@@ -3782,10 +3816,7 @@ fn replayTextAfterCallForTesting(codec: protocol.Codec) !std.json.Parsed(std.jso
     try std.testing.expect(configured == .accepted);
     try setup.submit("replay-order-input", "replay-order-input", configured.accepted.session.slice(), "original");
     const source = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try settleItemsForTesting(&setup, source, "replay-order-output", &.{
-        "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"unknown\",\"arguments\":\"{}\"}",
-        "{\"type\":\"message\",\"id\":\"m_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"after the call\"}]}",
-    });
+    try settleForTesting(&setup, source, "replay-order-output", output, codec);
     const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     var memo_entries: [2]history_memo.Table.Entry = @splat(.{});
     var memos = history_memo.Table.of(&memo_entries, setup.root);
@@ -3793,17 +3824,71 @@ fn replayTextAfterCallForTesting(codec: protocol.Codec) !std.json.Parsed(std.jso
     const request = try prepareMemoForTesting(&setup, binding, &memos, .{});
     defer std.testing.allocator.free(request.bytes);
     try std.testing.expect(heldMemoLength(&memos, configured.accepted.session.slice()) > 0);
-    try settleItemsForTesting(&setup, binding, "replay-order-answer", &.{
-        "{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"unknown\",\"arguments\":\"{}\"}",
-    });
+    try settleForTesting(&setup, binding, "replay-order-answer", answer, codec);
     const next = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     try std.testing.expect(try expectMemoRebuildEqual(&setup, next, &memos, .{}) > 0);
-    return std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{ .allocate = .alloc_always });
+    const resumed = try prepareMemoForTesting(&setup, next, &memos, .{});
+    defer std.testing.allocator.free(resumed.bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{ .allocate = .alloc_always });
+    errdefer parsed.deinit();
+    return .{ .request = parsed, .resumed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, resumed.bytes, .{ .allocate = .alloc_always }) };
+}
+
+const call_then_text_for_testing: SettledForTesting = .{ .items = &.{
+    "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"unknown\",\"arguments\":\"{}\"}",
+    "{\"type\":\"message\",\"id\":\"m_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"after the call\"}]}",
+} };
+
+const second_call_for_testing: SettledForTesting = .{ .items = &.{
+    "{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"unknown\",\"arguments\":\"{}\"}",
+} };
+
+fn messagesCallForTesting(comptime thinking: bool, comptime call_id: []const u8) []const u8 {
+    const call_index = if (thinking) "1" else "0";
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_" ++ call_id ++ "\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        (if (thinking)
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n" ++
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n" ++
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        else
+            "") ++
+        "data: {\"type\":\"content_block_start\",\"index\":" ++ call_index ++ ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"" ++ call_id ++ "\",\"name\":\"unknown\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":" ++ call_index ++ "}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "a Messages Session replays an empty thinking block before its call and asks for drop_block" {
+    const replay = try replayTextAfterCallForTesting(
+        .@"anthropic-messages/1",
+        .model_default,
+        .{ .stream = messagesCallForTesting(true, "call_1") },
+        .{ .stream = messagesCallForTesting(false, "call_2") },
+    );
+    defer replay.deinit();
+    for ([_]std.json.Value{ replay.request.value, replay.resumed.value }) |request| {
+        try std.testing.expect(!request.object.contains("output_config"));
+        const thinking = (request.object.get("thinking") orelse return error.TestExpectedEqual).object;
+        try std.testing.expectEqualStrings("adaptive", thinking.get("type").?.string);
+        try std.testing.expectEqualStrings("summarized", thinking.get("display").?.string);
+        try std.testing.expectEqualStrings("drop_block", thinking.get("block_binding").?.object.get("prefix_mismatch_behavior").?.string);
+        const content = for (request.object.get("messages").?.array.items) |message| {
+            if (std.mem.eql(u8, message.object.get("role").?.string, "assistant")) break message.object.get("content").?.array.items;
+        } else return error.TestExpectedEqual;
+        try std.testing.expectEqual(@as(usize, 2), content.len);
+        const block = content[0].object;
+        try std.testing.expectEqual(@as(usize, 3), block.count());
+        try std.testing.expectEqualStrings("", block.get("thinking").?.string);
+        try std.testing.expectEqualStrings("thinking", block.get("type").?.string);
+        try std.testing.expectEqualStrings("sig", block.get("signature").?.string);
+        try std.testing.expectEqualStrings("tool_use", content[1].object.get("type").?.string);
+    }
 }
 
 test "a Chat Session replays text that followed a call as the content of the calls' assistant message" {
-    const chat = try replayTextAfterCallForTesting(.@"openai-chat-completions/1");
-    defer chat.deinit();
+    const chat_replay = try replayTextAfterCallForTesting(.@"openai-chat-completions/1", .host_default, call_then_text_for_testing, second_call_for_testing);
+    defer chat_replay.deinit();
+    const chat = chat_replay.request;
     var assistants: usize = 0;
     for (chat.value.object.get("messages").?.array.items) |message| {
         if (!std.mem.eql(u8, message.object.get("role").?.string, "assistant")) continue;
@@ -3816,8 +3901,9 @@ test "a Chat Session replays text that followed a call as the content of the cal
     }
     try std.testing.expectEqual(@as(usize, 1), assistants);
 
-    const responses = try replayTextAfterCallForTesting(.@"openai-responses/2");
-    defer responses.deinit();
+    const responses_replay = try replayTextAfterCallForTesting(.@"openai-responses/2", .host_default, call_then_text_for_testing, second_call_for_testing);
+    defer responses_replay.deinit();
+    const responses = responses_replay.request;
     var kinds: [2][]const u8 = undefined;
     var outputs: usize = 0;
     for (requestHistory(responses.value)) |item| {

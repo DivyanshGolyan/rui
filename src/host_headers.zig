@@ -13,7 +13,7 @@ pub fn hostField(name: []const u8) bool {
     return false;
 }
 
-pub const codec_fields = [_][]const u8{ "accept", "session-id", "originator", "anthropic-version" };
+pub const codec_fields = [_][]const u8{ "accept", "session-id", "originator", "anthropic-version", "anthropic-beta" };
 
 pub fn reservedForConnection(name: []const u8) bool {
     if (hostField(name)) return true;
