@@ -376,6 +376,24 @@ const published_batch = rsql.Read(.{
     .cardinality = .optional,
 });
 
+const PublicationRow = struct {
+    position: u64,
+    ordinal: u64,
+    steps: u64,
+    at: ?u64,
+    source_ref: ?SessionText,
+    source_id: ?u64,
+    digest: ?[32]u8,
+    frame: ?rsql.Blob(2048),
+
+    fn visible(row: *const PublicationRow) !bool {
+        const turn = row.source_id orelse return true;
+        const source = row.source_ref orelse return error.CorruptStore;
+        const result = try forwardedEnding(try forwardedBytes(row), source.slice(), turn);
+        return FeedRole.ending(result.facts.outcome_code.eql(TurnOutcome.completed_code)) != .hidden;
+    }
+};
+
 fn Publications(comptime forward: bool) type {
     const change = std.fmt.comptimePrint("(changed_fields/{d})%2=1", .{@as(u64, 1) << @backingInt(FeedRole.setting)});
     const ended = if (FeedRole.ending(true) == .hidden) "outcome_code<>'" ++ TurnOutcome.completed_code ++ "'" else "outcome_code IS NOT NULL";
@@ -398,11 +416,15 @@ fn Publications(comptime forward: bool) type {
             "WHERE session_ref=?1 AND source_kind IN (" ++ feedSources(false, false) ++ ") AND admission_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT outcome_position,0,0,NULL FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND " ++ ended ++ " AND outcome_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT stop_position,0,0,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT position,0,0,NULL FROM session_inbox @index(session_inbox_feed) WHERE target_ref=?1 AND kind='ending' AND position BETWEEN ?2 AND ?3 " ++
-            ") SELECT position,ordinal,steps,at FROM messages UNION ALL SELECT position,ordinal,steps,at FROM events " ++
-            "UNION ALL SELECT change_position,0,0,NULL FROM session_revision @index(session_revision_change) WHERE session_ref=?1 AND " ++ change ++ " AND change_position BETWEEN ?2 AND ?3" ++ (if (forward) " ORDER BY 1,2" else " ORDER BY 1 DESC,2 DESC"),
+            ") SELECT position,ordinal,steps,at,NULL AS source_ref,NULL AS source_id,NULL AS digest,NULL AS frame FROM messages " ++
+            "UNION ALL SELECT position,ordinal,steps,at,NULL,NULL,NULL,NULL FROM events " ++
+            "UNION ALL SELECT change_position,0,0,NULL,NULL,NULL,NULL,NULL FROM session_revision @index(session_revision_change) WHERE session_ref=?1 AND " ++ change ++ " AND change_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT f.position,0,0,NULL,f.source_ref,CASE WHEN f.frame_content_id IS NOT NULL THEN f.source_id END," ++ forwarded_frame ++
+            "FROM session_inbox f @index(session_inbox_feed) " ++ content_domain.Field.join("c", "f.frame_content_id") ++
+            "LEFT JOIN turn t ON f.frame_content_id IS NULL AND t.turn_id=f.source_id AND t.session_ref=f.source_ref " ++
+            "WHERE f.target_ref=?1 AND f.kind='ending' AND f.position BETWEEN ?2 AND ?3 AND (t.outcome_code IS NULL OR t." ++ ended ++ ")" ++ (if (forward) " ORDER BY 1,2" else " ORDER BY 1 DESC,2 DESC"),
         .Args = PublicationArgs,
-        .Row = activity_window.Publication,
+        .Row = PublicationRow,
         .cardinality = .each,
         .compound = true,
     });
@@ -1087,6 +1109,7 @@ pub const ActivityQuery = struct {
         lower: u64 = 0,
         rows: Collected(ActivityPageRow, capacity) = .{},
         projection: activity_window.Projection = undefined,
+        decoded: PublicationRow = undefined,
         batch: published_batch.Result = null,
         results: published_results.Args.Buffer = .{},
         at: [capacity]ItemAt = undefined,
@@ -1094,6 +1117,15 @@ pub const ActivityQuery = struct {
         calls: CallRows = undefined,
         waiting: QueuedMessages = .{},
         items: Items = undefined,
+
+        pub fn visit(s: *Scratch, row: *const PublicationRow) bool {
+            const visible = row.visible() catch {
+                s.projection.corrupt = true;
+                return false;
+            };
+            if (!visible) return true;
+            return s.projection.visit(&.{ .position = row.position, .ordinal = row.ordinal, .steps = row.steps, .at = row.at });
+        }
     };
 
     io: std.Io,
@@ -1184,8 +1216,8 @@ pub const ActivityQuery = struct {
         const band = s.projection.band;
         const args: PublicationArgs = .{ .session = t.request.session.slice(), .lower = band.lower, .upper = band.upper };
         switch (s.window.direction) {
-            .forward => r.readEach(publications_forward, args, s.projection.width, &s.projection),
-            .backward => r.readEach(publications_backward, args, s.projection.width, &s.projection),
+            .forward => r.readEach(publications_forward, args, s.projection.width, s),
+            .backward => r.readEach(publications_backward, args, s.projection.width, s),
         }
         return .{ .round = .publications };
     }
@@ -2660,8 +2692,23 @@ pub const ActivityItemReads = struct {
     model_call: model_call_row.Row = undefined,
 };
 
+const forwarded_frame = "c.digest,CASE WHEN c.private=1 AND c.form=0 AND c.byte_length<=2048 THEN " ++ content_domain.Field.bytes("c") ++ " END AS frame ";
+
+fn forwardedBytes(row: anytype) ![]const u8 {
+    const bytes = if (row.frame) |*frame| frame.slice() else return error.CorruptStore;
+    if (!std.mem.eql(u8, &(row.digest orelse return error.CorruptStore), &content_string.digest(bytes))) return error.CorruptStore;
+    return bytes;
+}
+
+fn forwardedEnding(bytes: []const u8, source: []const u8, turn: u64) !@import("command.zig").FrozenResult {
+    var arena = std.heap.FixedBufferAllocator.init(&.{});
+    const result = try @import("frozen_creation.zig").decode(arena.allocator(), bytes, @import("command.zig").FrozenResult);
+    if (result.turn != turn or !std.mem.eql(u8, source, &result.origin.ref)) return error.CorruptStore;
+    return result;
+}
+
 const forwarded_items = rsql.Read(.{
-    .sql = "SELECT k.slot,f.source_ref,f.kind,c.digest,CASE WHEN c.private=1 AND c.form=0 AND c.byte_length<=2048 THEN " ++ content_domain.Field.bytes("c") ++ " END AS frame " ++
+    .sql = "SELECT k.slot,f.source_ref,f.kind," ++ forwarded_frame ++
         "FROM @rows(?1) k JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=k.session AND f.kind=k.kind AND f.source_id=k.subject AND f.position=k.position " ++
         content_domain.Field.join("c", "f.frame_content_id") ++ "WHERE f.frame_content_id IS NOT NULL",
     .Args = rsql.RowList(struct { slot: u64, session: [session_id.bytes]u8, position: u64, kind: @import("session_inbox.zig").Kind, subject: u64 }),
@@ -2691,8 +2738,7 @@ const ForwardedItems = struct {
 
     fn restore(self: *ForwardedItems, row: *const forwarded_items.Row) !void {
         if (row.slot >= self.reads.len or self.historical[row.slot] != null) return error.CorruptStore;
-        const bytes = if (row.frame) |*frame| frame.slice() else return error.CorruptStore;
-        if (!std.mem.eql(u8, &(row.digest orelse return error.CorruptStore), &content_string.digest(bytes))) return error.CorruptStore;
+        const bytes = try forwardedBytes(row);
         const item = self.reads[row.slot].item;
         const codec = @import("frozen_creation.zig");
         var arena = std.heap.FixedBufferAllocator.init(&.{});
@@ -2707,8 +2753,8 @@ const ForwardedItems = struct {
                 self.historical[row.slot] = .{ .arguments = .{ .id = request.fields[2].?, .field = field } };
             },
             .ending => {
-                const result = try codec.decode(arena.allocator(), bytes, @import("command.zig").FrozenResult);
-                if (item.value != .turn_ended or result.turn != item.value.turn_ended.turn or !std.mem.eql(u8, row.source_ref.slice(), &result.origin.ref)) return error.CorruptStore;
+                if (item.value != .turn_ended) return error.CorruptStore;
+                const result = try forwardedEnding(bytes, row.source_ref.slice(), item.value.turn_ended.turn);
                 const f = &result.facts;
                 const outcome = try TurnOutcome.decode(f.outcome_code.slice(), if (f.outcome_content_id) |id| @intCast(id) else null);
                 const report = try outcome.decodeReport(&.{ .code = f.outcome_report_code, .message = f.outcome_report_message, .code_cut = f.outcome_report_code_cut, .message_cut = f.outcome_report_message_cut });
