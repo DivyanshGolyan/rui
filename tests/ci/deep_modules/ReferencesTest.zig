@@ -257,3 +257,51 @@ test "a tuple struct's field type is still a use" {
     const thing = loaded.item("src/main.zig", "Thing");
     try testing.expect(hasRef(refs, thing));
 }
+
+const alias_main_source =
+    \\const ns = @import("other.zig");
+    \\pub fn body(thing: ns.Thing, y: u8) void {
+    \\    {STMT}
+    \\}
+    \\
+;
+
+const alias_other_source =
+    \\pub const Thing = struct {
+    \\    pub const Inner = struct {};
+    \\    pub fn method() void {}
+    \\    pub fn count() u8 { return 1; }
+    \\};
+    \\
+;
+
+const AliasRow = struct { stmt: []const u8, item: []const u8, hit: bool };
+
+const alias_rows = [_]AliasRow{
+    .{ .stmt = "const T = ns.Thing; _ = T;", .item = "Thing", .hit = true },
+    .{ .stmt = "const T = ns.Thing; T.method();", .item = "Thing.method", .hit = true },
+    .{ .stmt = "const T = ns.Thing; var v: T.Inner = undefined; _ = &v;", .item = "Thing.Inner", .hit = true },
+    .{ .stmt = "const T = ns.Thing; const U = T; U.method();", .item = "Thing.method", .hit = true },
+    .{ .stmt = "{ const T = ns.Thing; _ = T; } T.method();", .item = "Thing.method", .hit = false },
+    .{ .stmt = "const m = @import(\"other.zig\").Thing; m.method();", .item = "Thing.method", .hit = true },
+    .{ .stmt = "const n = thing.count(); _ = n.method;", .item = "Thing.method", .hit = false },
+    .{ .stmt = "const x: u8 = ns.Thing; _ = x.method;", .item = "Thing.method", .hit = false },
+};
+
+test "a function-local alias refers to what its path names" {
+    for (alias_rows) |row| {
+        errdefer std.debug.print("statement: {s}\n", .{row.stmt});
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const text = try std.mem.replaceOwned(u8, a, alias_main_source, "{STMT}", row.stmt);
+        const loaded = try Fixture.load(a, &.{
+            .{ .path = "src/main.zig", .text = text },
+            .{ .path = "src/other.zig", .text = alias_other_source },
+        }, "src/main.zig");
+        const refs = try References.collect(a, &loaded.sources, &loaded.items);
+        const item = loaded.item("src/other.zig", row.item);
+        const body = loaded.item("src/main.zig", "body");
+        try testing.expectEqual(row.hit, accessOf(refs, item, body) != null);
+    }
+}

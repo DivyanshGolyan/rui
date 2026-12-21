@@ -40,6 +40,11 @@ pub fn chaseAlias(items: *const Items.Items, sources: *const Sources, item: Item
     return resolveAlias(items, sources, item, 0);
 }
 
+pub fn member(items: *const Items.Items, sources: *const Sources, owner: ItemId, name: []const u8) ?ItemId {
+    const found = Items.lookup(items, owner, name) orelse return null;
+    return settle(items, sources, found, 0);
+}
+
 fn resolveAlias(items: *const Items.Items, sources: *const Sources, alias: ItemId, hops: u32) ?ItemId {
     if (hops >= max_hops) return null;
     const decl = items.get(alias);
