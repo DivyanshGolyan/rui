@@ -1574,6 +1574,36 @@ test "Session mail parks on each stage for every taken key" {
     try expectStages(&storage, &stalls, 2);
 }
 
+test "Session mail marks delivery only after the receive proof is durable and finishes the key after the forget proof" {
+    var case: testing.Case = .{ .engine = .sqlite };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.testingStore(&case, &storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var stalls = [_]Stall{ .{}, .{}, .{} };
+    defer openAll(&stalls);
+    const live = try installed(&storage);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    const ownership = storage.mailOwnership();
+    defer ownership.end();
+    _ = try post(storage.testingLane(), &.{owed(.{ .from = sender, .to = live })});
+    const received = try reachPark(&storage, &stalls, 1);
+    try expectUndelivered(&storage, 1);
+    try std.testing.expectEqual(@as(usize, 1), received.pass.count);
+    try releaseProof(&storage, &stalls[1]);
+    holdSync(&storage, &stalls[2]);
+    try std.testing.expect(!try storage.pollCapturedForTesting(null, .{}));
+    const finishing = try expectParked(&storage, .finish);
+    try expectDelivered(&storage, 1);
+    try std.testing.expectEqual(@as(usize, 1), finishing.pass.count);
+    try expectPending(&storage);
+    openAll(&stalls);
+    try drainParked(&storage);
+    try expectDelivered(&storage, 1);
+}
+
 test "Session mail returns its taken keys when a parked proof is lost" {
     var case: testing.Case = .{ .engine = .sqlite };
     for (0..parked_stages.len) |index| try faultAt(&case, index, .lost);
