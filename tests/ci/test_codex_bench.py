@@ -2,9 +2,7 @@ import asyncio
 import unittest
 from pathlib import Path
 
-from unittest.mock import patch
-
-from codex_bench import Adapter, validate_cpus
+from codex_bench import Adapter, generator_budget
 
 
 class LedgerTest(unittest.TestCase):
@@ -66,15 +64,10 @@ class CloseTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CpuTest(unittest.TestCase):
-    @patch('codex_bench.os.sched_getaffinity', return_value=set(range(32)), create=True)
-    def test_logical_budget_and_physical_separation(self, _affinity):
-        def siblings(path):
-            core = int(path.parents[1].name[3:]) % 16
-            return f'{core},{core + 16}'
-
-        with patch.object(Path, 'read_text', siblings):
-            self.assertEqual(validate_cpus('0-9', '12-15,28-31'), 8)
-            self.assertEqual(validate_cpus('0-11', '14,15'), 2)
-            for cpus in ('14,30', '16,17', '14,15,32', '14,15,9-8'):
-                with self.subTest(cpus=cpus), self.assertRaises(ValueError):
-                    validate_cpus('0-9', cpus)
+    def test_logical_budget_and_physical_separation(self):
+        siblings = {cpu: cpu % 16 for cpu in range(32)}
+        self.assertEqual(generator_budget('0-9', '12-15,28-31', siblings), 8)
+        self.assertEqual(generator_budget('0-11', '14,15', siblings), 2)
+        for cpus in ('14,30', '16,17', '14,15,32', '14,15,9-8'):
+            with self.subTest(cpus=cpus), self.assertRaises(ValueError):
+                generator_budget('0-9', cpus, siblings)

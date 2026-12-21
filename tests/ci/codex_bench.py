@@ -286,17 +286,23 @@ async def run(args, header, rows):
 
 
 def validate_cpus(host, generator):
+    siblings = {i: Path(f'/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list').read_text()
+                for i in os.sched_getaffinity(0)}
+    return generator_budget(host, generator, siblings)
+
+
+def generator_budget(host, generator, siblings):
     def cores(mask):
         cpus = set()
         for part in mask.split(','):
             first, separator, last = part.partition('-')
             start, end = int(first), int(last if separator else first)
-            if end < start or end > max(os.sched_getaffinity(0)):
+            if end < start or end > max(siblings):
                 raise ValueError(f'invalid CPU range: {part}')
             cpus.update(range(start, end + 1))
-        if not cpus or not cpus <= os.sched_getaffinity(0):
+        if not cpus or not cpus <= siblings.keys():
             raise ValueError(f'CPUs outside admission mask: {mask}')
-        return [Path(f'/sys/devices/system/cpu/cpu{i}/topology/thread_siblings_list').read_text() for i in cpus]
+        return [siblings[i] for i in cpus]
 
     workload = cores(generator)
     if len(set(workload)) < 2 or set(workload).intersection(cores(host)):
