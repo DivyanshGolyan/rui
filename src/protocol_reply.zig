@@ -121,6 +121,7 @@ pub const ActivityPage = struct {
                 const steps = item.value.steps;
                 const count = try id(steps.count, false);
                 if (cursor.view != .grouped or count < 2 or last.position < first.position or
+                    (last.position > first.position and count <= last.ordinal) or
                     (last.position == first.position and (first.ordinal == 0 or last.ordinal -| first.ordinal != count - 1))) return error.InvalidActivityPage;
                 const range: activity_facts.StepRange = .{ .first = first, .last = last, .first_at = at, .last_at = try id(steps.last_at, false), .count = count };
                 page.facts.groups[index] = range;
@@ -132,11 +133,13 @@ pub const ActivityPage = struct {
             const fact = &page.facts.items[page.facts.count];
             page.facts.count += 1;
             fact.* = .{ .position = first.position, .ordinal = first.ordinal, .at = at, .value = undefined };
-            if ((switch (item.value) {
+            const item_kind = std.meta.stringToEnum(protocol.ActivityItem.Kind, @tagName(item.value)).?;
+            if (!cursor.kinds.contains(item_kind) or (cursor.view != .raw and @import("activity_read.zig").roleOf(item_kind) != .conversation)) return error.InvalidActivityPage;
+            if (switch (item.value) {
                 .approval_requested => fact.ordinal > 1,
                 .session_changed, .reasoning => false,
                 else => (item.value == .tool_result) != (fact.ordinal != 0),
-            }) or !cursor.kinds.contains(std.meta.stringToEnum(protocol.ActivityItem.Kind, @tagName(item.value)).?)) return error.InvalidActivityPage;
+            }) return error.InvalidActivityPage;
             switch (item.value) {
                 .steps => unreachable,
                 inline .admission, .user, .received => |message, kind| {
@@ -2557,6 +2560,7 @@ test "a grouped Activity reply continues outside its last range and rejects over
         try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), inside));
         for ([_]activity_facts.StepRange{
             .{ .first = range.first, .last = range.last, .first_at = 1, .last_at = 2, .count = 1 },
+            .{ .first = .{ .position = 3, .ordinal = 0 }, .last = range.last, .first_at = 1, .last_at = 2, .count = 2 },
             .{ .first = range.last, .last = range.first, .first_at = 1, .last_at = 2, .count = 3 },
             .{ .first = range.first, .last = range.first, .first_at = 1, .last_at = 2, .count = 2 },
         }) |invalid| {
@@ -2664,6 +2668,9 @@ test "an instruction row carries a Turn and a revision together, or neither" {
             continue;
         }
         const parsed = try ActivityPage.parse(out.buffered(), .{});
+        for ([_]protocol.ActivityPage.View{ .grouped, .expanded }) |view| {
+            try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(out.buffered(), .{ .view = view }));
+        }
         const instruction = parsed.facts.items[0].value.instruction;
         try std.testing.expectEqual(row.turn, instruction.turn);
         try std.testing.expectEqual(row.revision, instruction.revision);
