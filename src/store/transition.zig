@@ -606,6 +606,10 @@ pub fn Run(comptime T: type) type {
             return .{ .context = target, .run = r, .input = input, .begin = &Hooks.enter, .end = &Hooks.end, .rerun = &Hooks.rerun, .advance = m.advance, .answered = m.answered, .awaitAnswer = m.awaitAnswer };
         }
 
+        pub fn setAnswer(r: *const Self, item: Queue.SetItem) Answer {
+            return if (item.completion.lost()) Queue.lostAnswer(Answer, r.answer) else r.answer;
+        }
+
         pub fn readItem(r: *Self, target: *store_core.Lane, t: *T) Queue.SetItem {
             comptime std.debug.assert(T.commit == .none);
             const Hooks = struct {

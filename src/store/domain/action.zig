@@ -30,6 +30,7 @@ const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
 const agents_md = @import("agents_md.zig");
+const content_parts = @import("content_parts.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
 
@@ -1210,7 +1211,7 @@ pub const SettleAttempt = struct {
         return .{ .session = t.input.binding.session };
     }
     pub const begin: ?rounds.At = .facts;
-    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *@import("content_parts.zig").Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
+    pub const Input = struct { binding: ActionAttemptBinding, code: ActionResolutionCode, evidence: ?Evidence = null, result: []const u8, saving: *content_parts.Saving, stopped: *content_parts.Saving, captures: *agents_md.Saving, io: std.Io, claimant: ?*const [app_call.handle_bytes]u8 = null };
     pub const Result = ActionSettlement;
     pub const Ordinary = store_core.Ordinary.action_attempt;
     pub const Guards = store_core.Ordinary.action_attempt;
@@ -1249,8 +1250,8 @@ pub const SettleAttempt = struct {
                     .stopped => |text| {
                         t.code = .cancelled;
                         t.kept = false;
-                        t.input.saving.* = try .init(.{ .text = .{ .slice = text } });
-                        if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
+                        t.input.stopped.* = try .init(.{ .text = .{ .slice = text } });
+                        if (try t.input.stopped.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
                         replaced = true;
                     },
                 }
@@ -1266,10 +1267,14 @@ pub const SettleAttempt = struct {
         return .commit;
     }
 
+    fn saving(t: *const SettleAttempt) *content_parts.Saving {
+        return if (t.kept) t.input.saving else t.input.stopped;
+    }
+
     fn saveResult(t: *SettleAttempt, r: *transition.Round(SettleAttempt), found: *held_facts.Row) !enum { round, saved } {
         const binding = t.input.binding;
         if (r.faults().content_import) return error.InjectedContentImportFailure;
-        const saved = switch (try t.input.saving.step(r, t.input.io, r.faults())) {
+        const saved = switch (try t.saving().step(r, t.input.io, r.faults())) {
             .round => return .round,
             .saved => |saved| saved,
         };
