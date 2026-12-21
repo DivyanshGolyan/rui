@@ -2271,6 +2271,8 @@ pub const Store = struct {
         completion = .{ .accepted = null };
         var failure: ?anyerror = null;
         var flagged: ?*Lane = null;
+        var joined: usize = 0;
+        var fell_back: usize = 0;
         for (slots[0..count], set[0..count]) |*slot, done| {
             const rejected = done.completion == .rejected;
             if (rejected) {
@@ -2283,8 +2285,10 @@ pub const Store = struct {
                 if (done.completion.lost()) failure = failure orelse error.StoreFenced;
             } else |err| failure = failure orelse err;
             if (rejected) continue;
+            if (slot.fallback) fell_back += 1 else if (done.began) joined += 1;
             if (slot.fallback and flagged == null) flagged = Lane.fromContext(done.context);
         }
+        self.bind().noteAdmissions(joined, fell_back);
         if (failure) |err| return err;
         if (flagged) |lane| if (batch.len < batch.out.len) {
             std.debug.assert(start == null or batch.len == 0);
@@ -4410,6 +4414,10 @@ pub const Lane = struct {
 
     pub fn notePages(lane: *Lane, joined: usize, fallbacks: usize) void {
         if (lane.engine == .mysql) lane.engine.mysql.notePages(joined, fallbacks);
+    }
+
+    pub fn noteAdmissions(lane: *Lane, joined: usize, fallbacks: usize) void {
+        if (lane.engine == .mysql) lane.engine.mysql.noteAdmissions(joined, fallbacks);
     }
 
     fn landGroupTickets(lane: *Lane, cut: Syncer.Cut) void {

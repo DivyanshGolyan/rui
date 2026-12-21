@@ -1190,6 +1190,13 @@ pub fn notePages(self: *Mysql, joined: usize, fallbacks: usize) void {
     }
 }
 
+pub fn noteAdmissions(self: *Mysql, joined: usize, fallbacks: usize) void {
+    if (metrics.enabled) {
+        self.state.counters.sets.admit_joined += joined;
+        self.state.counters.sets.admit_fallbacks += fallbacks;
+    }
+}
+
 pub fn notePass(self: *Mysql, widths: std.enums.EnumArray(metrics.Width, usize)) void {
     if (metrics.enabled) self.state.counters.passed(widths);
 }
