@@ -737,7 +737,11 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
             self.assertEqual(operation, "model_list")
             if mode == "refresh":
                 self.assertEqual((connection, instance, generation), ("openai", None, None))
-                self.assertFalse(endpoint.models_release.is_set())
+                if endpoint.models_release.is_set():
+                    self.assertTrue(catalog_available)
+                    requests.append({b":method": b"GET", b":path": b"/api.json",
+                                     b"if-none-match": b'"catalog-v1"', b"accept-encoding": b"identity"})
+                    return {"status": "accepted", "instance": "11" * 16, "generation": 1, "catalog_status": "pending"}
                 discovery_calls.append("refresh")
                 return {"status": "accepted", "instance": "11" * 16, "generation": 1}
             if mode == "observe":
@@ -749,16 +753,13 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
                 self.assertEqual(instance, "11" * 16)
                 if endpoint.models_release.is_set():
                     discovery_calls.append("succeeded")
-                    return {"status": "succeeded", **host_models[socket]}
+                    return {"status": "succeeded", "catalog_status": "validated", **host_models[socket]}
                 discovery_calls.append("observe")
                 return {"status": "pending"}
             self.assertEqual((mode, connection, instance, generation), (None, None, None, None))
             if endpoint.models_release.is_set():
                 requests.append(get.copy())
-                if catalog_available:
-                    requests.append({b":method": b"GET", b":path": b"/api.json",
-                                     b"if-none-match": b'"catalog-v1"', b"accept-encoding": b"identity"})
-                return host_models[socket]
+                return {"catalog_status": "validated", **host_models[socket]}
             if delay_get:
                 phases.append("pending")
             return pending

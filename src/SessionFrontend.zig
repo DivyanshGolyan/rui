@@ -744,6 +744,15 @@ fn firstReady(self: *const Self) bool {
     return draft.ready(if (served) |*names| names else null);
 }
 
+pub fn modelTarget(self: *const Self) ?@import("model_picker.zig").Target {
+    if (self.prospective) |*draft| return draft.target();
+    if (self.panel.statusPage() != null or self.app_info.standaloneOpen()) {
+        if (self.app_info.modelTarget()) |target| return target;
+    }
+    const provider = self.line.connectionName() orelse return null;
+    return .init(provider.*, self.line.route().model);
+}
+
 fn currentModels(self: *const Self) ModelChoice.Snapshot {
     return if (self.lender.models) |read_models| read_models(self.lender.context) else .{};
 }

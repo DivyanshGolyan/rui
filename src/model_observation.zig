@@ -8,6 +8,7 @@ pub const Source = enum {
     live,
 };
 
+pub const CatalogStatus = enum { idle, pending, validated, failed };
 pub const Status = enum { accepted, pending, succeeded, unlisted, failed, superseded, unknown, stale_instance };
 pub const Cause = enum { none, no_answer, unauthorized, not_found, refused, unreadable };
 

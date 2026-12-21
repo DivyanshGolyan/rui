@@ -15,30 +15,72 @@ providers: *const providers_module.Providers = &providers_module.none,
 mutex: std.Io.Mutex = .init,
 live: connection_names.NameArray(model_list.List) = .{},
 asked: std.atomic.Value(bool) = .init(false),
-catalog_asked: std.atomic.Value(bool) = .init(false),
+catalog_check: CatalogCheck = .{},
 refreshes: connection_names.NameArray(Refresh) = .{},
 
 const Refresh = @import("listing_refresh.zig").Refresh;
 
-pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
-    const name = selected orelse {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        for (self.refreshes.names[0..self.refreshes.len], self.refreshes.values[0..self.refreshes.len]) |each, *refresh| {
-            if (self.live.find(each) == null) continue;
-            _ = refresh.ask(true);
-        }
-        self.catalog_asked.store(true, .release);
-        self.asked.store(true, .release);
-        return null;
-    };
+const CatalogCheck = @import("listing_refresh.zig").Catalog;
+
+pub const Request = union(enum) {
+    startup,
+    list,
+    use,
+    manual: ?connection.Name,
+    live: connection.Name,
+};
+
+pub const Receipt = struct {
+    generation: ?u64 = null,
+    wake: bool = false,
+};
+
+pub fn request(self: *Self, intent: Request) Receipt {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    const refresh = self.refreshes.findMut(name) orelse return null;
-    const listed = self.live.find(name) != null;
-    const generation = refresh.ask(listed);
-    if (listed) self.asked.store(true, .release);
-    return generation;
+    var receipt: Receipt = .{};
+    const selected: ?connection.Name = switch (intent) {
+        .live => |name| name,
+        .manual => |name| name,
+        .startup, .list, .use => null,
+    };
+    if (selected) |name| {
+        const refresh = self.refreshes.findMut(name) orelse return .{};
+        receipt.wake = self.live.find(name) != null;
+        receipt.generation = refresh.ask(receipt.wake);
+    } else if (intent != .use) {
+        for (self.live.names[0..self.live.len]) |name| {
+            _ = self.refreshes.findMut(name).?.ask(true);
+            receipt.wake = true;
+        }
+    }
+    const catalog_reason: ?CatalogCheck.Reason = switch (intent) {
+        .live => null,
+        .startup => .startup,
+        .list, .use => .use,
+        .manual => .manual,
+    };
+    if (catalog_reason) |reason| {
+        if (self.catalog_check.ask(reason, std.Io.Clock.boot.now(self.io).toSeconds())) receipt.wake = true;
+    }
+    if (receipt.wake) self.asked.store(true, .release);
+    return receipt;
+}
+
+pub const Completion = union(enum) {
+    live: struct { name: connection.Name, generation: ?u64, body: anyerror![]const u8 },
+    catalog: CatalogCheck.Result,
+};
+
+pub fn finish(self: *Self, completion: Completion) void {
+    switch (completion) {
+        .live => |list| self.publishGeneration(list.name, list.generation, list.body),
+        .catalog => |result| {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.catalog_check.finish(result, std.Io.Clock.boot.now(self.io).toSeconds());
+        },
+    }
 }
 
 pub fn startRefresh(self: *Self, name: connection.Name) ?u64 {
@@ -66,7 +108,7 @@ pub fn deinit(self: *Self) void {
     self.* = .{};
 }
 
-pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, body: anyerror![]const u8) void {
+fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, body: anyerror![]const u8) void {
     const served = self.providers.liveList(name).?;
     const bytes = keep(self.allocator, served.modelDiscovery().?.listing, body) catch |err| {
         stderr.print("rui: {s} model list unavailable ({s}); the last available models remain\n", .{ if (served.label.len != 0) served.label else name.slice(), @errorName(err) });
@@ -99,7 +141,9 @@ const Availability = model_observation.Availability;
 
 pub const Selector = struct { name: connection.Name, generation: u64 };
 pub const View = union(enum) {
+    status,
     providers: ?Selector,
+    resolve: struct { name: connection.Name, id: []const u8 },
     discovery: Query,
 };
 
@@ -114,25 +158,37 @@ noinline fn keep(allocator: std.mem.Allocator, listing: providers_module.Listing
 pub const Query = union(enum) { connection: connection.Name, model: []const u8 };
 
 pub fn capture(self: *Self, arena: std.mem.Allocator, view: View) !Snapshot {
+    if (view == .status) {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return .{ .view = .status, .catalog_status = self.catalog_check.status() };
+    }
     const names = self.providers.table.names[0..self.providers.table.len];
     const routes = self.providers.served();
-    var result: Snapshot = .{ .view = view, .names = names, .connections = self.providers.configured };
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    var result: Snapshot = .{ .view = view, .names = names, .connections = self.providers.configured, .catalog_status = self.catalog_check.status() };
     if (view == .providers) if (view.providers) |selected| {
         const refresh = self.refreshes.get(selected.name);
         result.observation = if (refresh) |value| value.observe(selected.generation) else .unknown;
         if (!result.observation.listed()) return result;
     };
-    const one_connection = view == .discovery and view.discovery == .connection;
-    const entries = try arena.alloc(model_list.Entry, if (one_connection) 1 else names.len);
+    const only: ?connection.Name = switch (view) {
+        .resolve => view.resolve.name,
+        .discovery => if (view.discovery == .connection) view.discovery.connection else null,
+        .status => unreachable,
+        .providers => null,
+    };
+    const entries = try arena.alloc(model_list.Entry, if (only != null) 1 else names.len);
     var count: usize = 0;
     for (names) |name| {
-        if (one_connection and !name.eql(view.discovery.connection)) continue;
+        if (only) |target| if (!name.eql(target)) continue;
         const refresh = self.refreshes.get(name).?;
         var list: model_list.List = self.live.get(name) orelse .catalog;
         if (list == .live) {
-            if (view == .discovery and view.discovery == .model) {
+            if (view == .resolve) {
+                list.live.bytes = "";
+            } else if (view == .discovery and view.discovery == .model) {
                 const id = view.discovery.model;
                 var it = list.live.iterator();
                 list.live.bytes = while (it.next()) |candidate| {
@@ -143,6 +199,7 @@ pub fn capture(self: *Self, arena: std.mem.Allocator, view: View) !Snapshot {
         entries[count] = .{
             .provider = name,
             .list = list,
+            .exact = if (view == .resolve) view.resolve.id else null,
             .policy = self.providers.get(name).?.policy,
             .catalog_provider = routes.binding(name.slice()).provider,
             .protocols = routes.protocols(name.slice()),
@@ -157,6 +214,7 @@ pub fn capture(self: *Self, arena: std.mem.Allocator, view: View) !Snapshot {
 pub const Snapshot = struct {
     view: View = .{ .providers = null },
     observation: Observation = .succeeded,
+    catalog_status: model_list.CatalogStatus = .idle,
     names: []const connection.Name = &.{},
     connections: []const connection.Connections.Entry = &.{},
     entries: []const model_list.Entry = &.{},
@@ -165,7 +223,7 @@ pub const Snapshot = struct {
         const model = if (self.view == .discovery and self.view.discovery == .model) self.view.discovery.model else null;
         var providers: std.ArrayList([]const u8) = .empty;
         if (model == null) for (self.entries) |entry| {
-            if (entry.list == .live) continue;
+            if (entry.list == .live or entry.exact != null) continue;
             const provider = entry.catalog_provider orelse continue;
             if (!includes(providers.items, provider)) try providers.append(arena, provider);
         };
@@ -209,7 +267,8 @@ pub const Snapshot = struct {
     pub fn write(self: Snapshot, out: *std.Io.Writer, facts: []const catalog.Entry, refusals: anytype) !Observation {
         if (!self.observation.listed()) return self.observation;
         switch (self.view) {
-            .providers => try model_list.writeProviders(out, facts, self.entries, refusals),
+            .status => {},
+            .providers, .resolve => try model_list.writeProviders(out, facts, self.entries, refusals),
             .discovery => |query| try self.writeDiscovery(out, facts, refusals, query),
         }
         return self.observation;
@@ -289,7 +348,9 @@ fn writeAvailability(out: *std.Io.Writer, row: Availability) !void {
 
 pub fn takeWork(self: *Self) ?bool {
     if (!self.asked.swap(false, .acq_rel)) return null;
-    return self.catalog_asked.swap(false, .acq_rel);
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return self.catalog_check.start();
 }
 
 test "EXR-100 each connection's model list is published and rendered on its own" {
@@ -340,13 +401,52 @@ test "EXR-100 each connection's model list is published and rendered on its own"
     try std.testing.expectEqualStrings("gpt-6-sol\nalpha-only\n", lists.live.get(alpha).?.live.bytes);
 }
 
-test "EXR-100 model-list asks before one take fold into one true take" {
+test "EXR-100 a request schedules the available lists and one shared validation" {
     var lists: Self = .init(std.testing.io, std.testing.allocator, &providers_module.none);
     defer lists.deinit();
+    const alloc = std.testing.allocator;
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
-    _ = lists.request(null);
-    _ = lists.request(null);
+    try std.testing.expect(!lists.request(.{ .manual = connection.Name.parse("absent").? }).wake);
+    try std.testing.expect(lists.request(.startup).wake);
+    try std.testing.expect(!lists.request(.use).wake);
+    try std.testing.expectEqual(.pending, (try lists.capture(alloc, .status)).catalog_status);
     try std.testing.expectEqual(@as(?bool, true), lists.takeWork());
+    try std.testing.expect(!lists.request(.{ .manual = null }).wake);
+    lists.finish(.{ .catalog = .validated });
+    try std.testing.expectEqual(.validated, (try lists.capture(alloc, .status)).catalog_status);
+    try std.testing.expect(!lists.request(.list).wake);
+    try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
+    try std.testing.expect(lists.request(.{ .manual = null }).wake);
+    try std.testing.expectEqual(@as(?bool, true), lists.takeWork());
+    lists.finish(.{ .catalog = .failed });
+    try std.testing.expectEqual(.failed, (try lists.capture(alloc, .status)).catalog_status);
+    try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
+}
+
+test "an explicit connection check joins the shared validation without conflating their results" {
+    const name = connection.Name.parse("work").?;
+    var served: providers_module.Providers = .{};
+    try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
+    defer lists.deinit();
+    const intent: Request = .{ .manual = name };
+    const receipt = lists.request(intent);
+    try std.testing.expect(receipt.wake);
+    try std.testing.expectEqual(receipt.generation, lists.request(intent).generation);
+    try std.testing.expectEqual(@as(?bool, true), lists.takeWork());
+    const generation = lists.startRefresh(name).?;
+    try std.testing.expectEqual(receipt.generation.?, generation);
+    lists.finish(.{ .live = .{ .name = name, .generation = generation, .body = error.ListingRefused } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const view: View = .{ .providers = .{ .name = name, .generation = generation } };
+    const pending = try lists.capture(arena.allocator(), view);
+    try std.testing.expect(pending.observation == .failed);
+    try std.testing.expectEqual(.pending, pending.catalog_status);
+    lists.finish(.{ .catalog = .validated });
+    const settled = try lists.capture(arena.allocator(), view);
+    try std.testing.expectEqual(pending.observation, settled.observation);
+    try std.testing.expectEqual(.validated, settled.catalog_status);
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
 }
 
@@ -359,29 +459,29 @@ test "refresh requests coalesce per connection without affecting another" {
     try served.table.set(catalog_only, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } } });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
-    try std.testing.expectEqual(@as(?u64, 1), lists.request(catalog_only));
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(.{ .live = catalog_only }).generation);
     var unlisted_bytes: [512]u8 = undefined;
     var unlisted_out = std.Io.Writer.fixed(&unlisted_bytes);
     try std.testing.expectEqual(Observation.unlisted, try lists.testWrite(&unlisted_out, &.{}, model_list.unrefused, .{ .providers = .{ .name = catalog_only, .generation = 1 } }));
     try std.testing.expect(std.mem.indexOf(u8, unlisted_out.buffered(), "\"catalog-only\"") != null);
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
-    try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
-    try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(.{ .live = a }).generation);
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(.{ .live = a }).generation);
     try std.testing.expectEqual(@as(?u64, 1), lists.startRefresh(a));
-    try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(.{ .live = a }).generation);
     var other_bytes: [4096]u8 = undefined;
     var other_out = std.Io.Writer.fixed(&other_bytes);
     try std.testing.expectEqual(Observation.unknown, try lists.testWrite(&other_out, &.{}, model_list.unrefused, .{ .providers = .{ .name = b, .generation = 0 } }));
-    try std.testing.expectEqual(@as(?u64, 1), lists.request(b));
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(.{ .live = b }).generation);
     try std.testing.expectEqual(@as(?u64, null), lists.startRefresh(a));
     lists.publishGeneration(a, 1, "{\"data\":[{\"id\":\"old\"}]}");
     try std.testing.expectEqual(Observation.succeeded, try lists.testWrite(&other_out, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = 1 } }));
-    try std.testing.expectEqual(@as(?u64, 2), lists.request(a));
+    try std.testing.expectEqual(@as(?u64, 2), lists.request(.{ .live = a }).generation);
     try std.testing.expectEqual(@as(?u64, 2), lists.startRefresh(a));
     lists.publishGeneration(a, 2, error.ListingRefused);
     try std.testing.expectEqual(Observation{ .failed = .refused }, try lists.testWrite(&other_out, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = 2 } }));
     try std.testing.expectEqualStrings("old\n", lists.live.get(a).?.live.bytes);
-    try std.testing.expectEqual(@as(?u64, 3), lists.request(a));
+    try std.testing.expectEqual(@as(?u64, 3), lists.request(.{ .live = a }).generation);
     try std.testing.expectEqual(@as(?u64, 3), lists.startRefresh(a));
     lists.publishGeneration(a, 2, "{\"data\":[{\"id\":\"stale\"}]}");
     try std.testing.expectEqualStrings("old\n", lists.live.get(a).?.live.bytes);
@@ -432,12 +532,19 @@ test "each connection filters every list source and observed refresh by its own 
     out = std.Io.Writer.fixed(&buffer);
     _ = try lists.testWrite(&out, facts, model_list.unrefused, .{ .providers = null });
     try expectLists(out.buffered(), &.{ first, .{ .name = "beta", .source = .catalog_fallback, .models = &.{shared} } });
-    const generation = lists.request(beta).?;
+    const generation = lists.request(.{ .live = beta }).generation.?;
     _ = lists.startRefresh(beta).?;
     lists.publishGeneration(beta, generation, "{\"data\":[{\"id\":\"denied\"},{\"id\":\"unknown-model\"},{\"id\":\"shared\"}]}");
     out = std.Io.Writer.fixed(&buffer);
     try std.testing.expectEqual(Observation.succeeded, try lists.testWrite(&out, facts, model_list.unrefused, .{ .providers = .{ .name = beta, .generation = generation } }));
     try expectLists(out.buffered(), &.{ first, .{ .name = "beta", .source = .live, .models = &.{ .{ .id = "unknown-model" }, shared } } });
+    for ([_]connection.Name{ alpha, beta }, [_]model_list.Source{ .catalog, .live }) |name, source| {
+        for ([_][]const u8{ "denied", "shared" }, [_]bool{ false, true }) |id, allowed| {
+            out = std.Io.Writer.fixed(&buffer);
+            _ = try lists.testWrite(&out, facts, model_list.unrefused, .{ .resolve = .{ .name = name, .id = id } });
+            try expectLists(out.buffered(), &.{.{ .name = name.slice(), .source = source, .models = if (allowed) &.{shared} else &.{} }});
+        }
+    }
 }
 
 test "a failed listing tells the person why, one cause per failure and none after success" {
@@ -458,14 +565,14 @@ test "a failed listing tells the person why, one cause per failure and none afte
     var generation: u64 = 0;
     var bytes: [256]u8 = undefined;
     for (cases) |case| {
-        generation = lists.request(a).?;
+        generation = lists.request(.{ .live = a }).generation.?;
         try std.testing.expectEqual(generation, lists.startRefresh(a).?);
         lists.publishGeneration(a, generation, case.err);
         var out = std.Io.Writer.fixed(&bytes);
         const seen = try lists.testWrite(&out, &.{}, model_list.unrefused, .{ .providers = .{ .name = a, .generation = generation } });
         try std.testing.expectEqual(Observation{ .failed = case.cause }, seen);
     }
-    generation = lists.request(a).?;
+    generation = lists.request(.{ .live = a }).generation.?;
     try std.testing.expectEqual(generation, lists.startRefresh(a).?);
     lists.publishGeneration(a, generation, "{\"data\":[{\"id\":\"m\"}]}");
     var out = std.Io.Writer.fixed(&bytes);
@@ -485,7 +592,7 @@ test "discovery reports model availability per active connection and names inact
     defer lists.deinit();
     lists.publishGeneration(alpha, null, "{\"data\":[{\"id\":\"gpt-6.2-sol\"}]}");
     lists.publishGeneration(beta, null, "{\"data\":[{\"id\":\"gpt-6.2-astra\"}]}");
-    _ = lists.request(alpha);
+    _ = lists.request(.{ .live = alpha });
     const generation = lists.startRefresh(alpha).?;
     lists.publishGeneration(alpha, generation, error.ListingRefused);
     const refusals = struct {
@@ -504,7 +611,7 @@ test "discovery reports model availability per active connection and names inact
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqual(Availability{ .connection = alpha, .listed = true, .refused = true, .source = .live, .refresh = .{ .failed = .refused } }, rows[0]);
     try std.testing.expect(!rows[0].confirmed() and !rows[1].confirmed() and !rows[1].listed and !rows[1].refused);
-    _ = lists.request(alpha);
+    _ = lists.request(.{ .live = alpha });
     const pending = (try lists.capture(arena.allocator(), view)).observeModel(&.{}, model_list.unrefused, &buffer)[0];
     try std.testing.expect(pending.listed and pending.refresh == .pending and !pending.confirmed());
     const next_generation = lists.startRefresh(alpha).?;
@@ -566,7 +673,7 @@ test "an unmapped gateway named openai lists literal choices until the first liv
             .pending => {},
             .catalog_fallback => lists.publishGeneration(name, null, error.ListingRefused),
             .live => {
-                const generation = lists.request(name).?;
+                const generation = lists.request(.{ .live = name }).generation.?;
                 try std.testing.expectEqual(generation, lists.startRefresh(name).?);
                 lists.publishGeneration(name, generation, "{\"data\":[]}");
             },
@@ -605,7 +712,7 @@ test "a snapshot owns the original live list, reads exact keys once, and exclude
     try std.testing.expectEqualStrings("m", requested.keys[0].id);
     lists.publishGeneration(name, null, "{\"data\":[{\"id\":\"z\"},{\"id\":\"a\"},{\"id\":\"z\"}]}");
     const old = try lists.capture(a, view);
-    const generation = lists.request(name).?;
+    const generation = lists.request(.{ .live = name }).generation.?;
     const pending = try lists.capture(a, .{ .providers = .{ .name = name, .generation = generation } });
     try std.testing.expectEqual(0, pending.entries.len);
     try std.testing.expectEqual(Observation.pending, pending.observation);
@@ -621,4 +728,29 @@ test "a snapshot owns the original live list, reads exact keys once, and exclude
     try std.testing.expectEqual(2, exact.keys.len);
     try std.testing.expectEqualStrings("a", exact.keys[0].id);
     try std.testing.expectEqualStrings("z", exact.keys[1].id);
+}
+
+test "a passive exact lookup selects one key and leaves live membership unchanged" {
+    const name = provider_route.nameOf(.openai);
+    var served: providers_module.Providers = .{};
+    try served.table.set(name, .{ .endpoint = providers_module.endpoint(.openai), .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai });
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
+    defer lists.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |live| {
+        if (live) lists.publishGeneration(name, null, "{\"data\":[{\"id\":\"visible\"}]}");
+        for ([_][]const u8{ "gpt-4.1", "not-shipped" }) |id| {
+            const exact = try lists.capture(a, .{ .resolve = .{ .name = name, .id = id } });
+            const need = try exact.selection(a);
+            try std.testing.expectEqual(0, need.providers.len);
+            try std.testing.expectEqual(1, need.keys.len);
+            try std.testing.expectEqualStrings("openai", need.keys[0].provider);
+            try std.testing.expectEqualStrings(id, need.keys[0].id);
+            try std.testing.expect(lists.takeWork() == null);
+        }
+    }
+    const unchanged = try lists.capture(a, .{ .providers = null });
+    try std.testing.expectEqualStrings("visible\n", unchanged.entries[0].list.live.bytes);
 }
