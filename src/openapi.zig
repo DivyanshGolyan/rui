@@ -1803,8 +1803,16 @@ fn publishedRequestSchemas() !void {
         switch (route.kind) {
             .inspect_session, .skill_suggestions, .message => try std.testing.expect(schema.contains("anyOf")),
             .model_list => {
-                try std.testing.expectEqual(@as(usize, 4), route.variants.len);
-                try std.testing.expect(schema.contains("anyOf"));
+                const Mode = @FieldType(@FieldType(wire_request.Request, "model_list"), "mode");
+                var missing: std.enums.EnumSet(Mode) = .full;
+                const variants = schema.get("anyOf") orelse return error.MissingVariants;
+                for (variants.array.items) |item| {
+                    const fields = item.object.get("properties").?.object;
+                    const mode: Mode = if (fields.get("mode")) |tag| std.meta.stringToEnum(Mode, tag.object.get("const").?.string).? else .list;
+                    try std.testing.expect(missing.contains(mode));
+                    missing.remove(mode);
+                }
+                try std.testing.expectEqual(0, missing.count());
             },
             .list_sessions, .session_search, .diagnostics, .host_stop, .tools_reload => {
                 try std.testing.expectEqual(@as(usize, 2), route.variants.len);
