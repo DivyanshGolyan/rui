@@ -28,6 +28,7 @@ from promotion_lines import BISECT_PREFIX, EXCERPT_PREFIX, SUSPECT_PREFIX
 from collections import namedtuple
 
 from qualification import FULL_PARTS, matrix_name
+import steps
 
 
 LABEL = "ci-red"
@@ -70,6 +71,26 @@ LAUNCHED = re.compile(r"tests/integration/host_process\.py (\S+) (?:\w+=\S+ )*(?
 NODE_FAIL = re.compile(r"^( *)not ok \d+ - (.+)\n(?:\1  .*\n)*?\1  location: '[^']*?((?:clients|tests)/[\w./-]+?):\d+:\d+'\n"
                        r"(?:\1  .*\n)*?\1  failureType: '(?!subtestsFailed')", re.M)
 FAILED_COMMAND = re.compile(r"^failed command: (.+)$", re.M)
+# Zig: a compile error names its repository source; notes follow it; the compile's own
+# summary line ends the run of errors before its failed command.
+ZIG_COMPILE = re.compile(r"^((?!zig-pkg/|\.zig-cache/|/)[\w./-]+\.zig):(\d+):(\d+): error: (.+)$", re.M)
+ZIG_COMPILE_END = re.compile(r"^error: \d+ compilation errors?$", re.M)
+
+
+def step_group_pattern():
+    def shown(line, **groups):
+        text = re.escape(steps.logged(line))
+        for placeholder, group in groups.items():
+            text = text.replace(placeholder, group)
+        return text
+    return re.compile("^" + shown(steps.group_line("STEPNAME", "STEPCOMMAND"), STEPNAME=r"(?P<name>[\w.-]+)",
+                                  STEPCOMMAND=r"(?P<command>[^\n]*)")
+                      + r"\n(?P<output>.*?)^" + shown(steps.END_GROUP) + r"\n"
+                      + shown(steps.failed_line("STEPNAME", "STEPCODE"), STEPNAME=r"(?P=name)", STEPCODE=r"\d+") + "$",
+                      re.M | re.S)
+
+
+STEP_GROUP = step_group_pattern()
 ZIG_CRASH = re.compile(r"^error: '(.+)' (terminated with signal \w+|failed(?: \([\w.]+\))?)", re.M)
 # Zig: a failing assertion can print its diagnostics between the test's name and its
 # FAIL record; the record never lies past the next numbered test.
@@ -103,6 +124,7 @@ class Cause:
     python_test: str = ""
     zig_binary: str = ""
     escape: str = ""
+    steps: list = field(default_factory=list)
 
 
 def gh(*args):
@@ -206,6 +228,13 @@ def fixture_cause(path, spans):
     return None
 
 
+def fixture_command_cause(command, output):
+    scripts = [script for script in SCRIPT.findall(command) if fixture_path(script) != LAUNCHER]
+    if scripts and (path := fixture_path(scripts[0])):
+        return fixture_cause(path, (output,)) or Cause(f"{path}: exit without a parsed traceback", [path])
+    return None
+
+
 def failure_causes(log, cases, keep_unexplained=False):
     log = untimed(log)
     found, unparsed = [], []
@@ -229,11 +258,21 @@ def failure_causes(log, cases, keep_unexplained=False):
         output = log[step_start(log, command.start()):command.start()]
         scripts = [script for script in SCRIPT.findall(command[1]) if fixture_path(script) != LAUNCHER]
         if scripts:
-            if path := fixture_path(scripts[0]):
-                found.append(fixture_cause(path, (output,)) or Cause(f"{path}: exit without a parsed traceback", [path]))
+            if cause := fixture_command_cause(command[1], output):
+                found.append(cause)
         elif launched := LAUNCHED.search(command[1]):
             nodes = [Cause(f"node test '{failure[2]}' failed", [failure[3]]) for failure in NODE_FAIL.finditer(output)]
             found += nodes or [Cause(f"{LAUNCHER} {launched[1]} {launched[2]}: exit without a parsed failure")]
+    for end in ZIG_COMPILE_END.finditer(log):
+        for error in ZIG_COMPILE.finditer(log, step_start(log, end.start()), end.start()):
+            path, line, column, message = error.groups()
+            found.append(Cause(f"zig compile error: {path}: {message}", [path], f"{path}:{line}:{column}: error: {message}"))
+    for group in STEP_GROUP.finditer(log):
+        output = group["output"]
+        if not COMMAND.search(output) and not RECORD.search(output):
+            if cause := fixture_command_cause(group["command"], output):
+                cause.steps = [group["name"]]
+                found.append(cause)
     for crash in ZIG_CRASH.finditer(log):
         test, how = crash.groups()
         following = log[crash.end():].split("\n")[1:4]
@@ -259,7 +298,12 @@ def failure_causes(log, cases, keep_unexplained=False):
     found += [cause for cause in unparsed if keep_unexplained or cause.paths or not found]
     unique = {}
     for cause in found:
-        unique.setdefault((cause.signature, cause.zig_binary), cause)
+        kept = unique.setdefault((cause.signature, cause.zig_binary), cause)
+        if kept is not cause:
+            kept.steps += [step for step in cause.steps if step not in kept.steps]
+    for cause in unique.values():
+        if cause.steps:
+            cause.detail = "\n".join(filter(None, (*(f"step: {step}" for step in sorted(cause.steps)), cause.detail)))
     return list(unique.values())
 
 

@@ -53,6 +53,22 @@ def failures(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def group_line(name, command):
+    return f"::group::{name}: {command}"
+
+
+END_GROUP = "::endgroup::"
+
+
+def failed_line(name, code):
+    return f"::error::{name} failed (exit {code})"
+
+
+# GitHub Actions: a job log shows the workflow command `::group::x` as `##[group]x`.
+def logged(line):
+    return re.sub(r"^::(\w+)::", r"##[\1]", line)
+
+
 def parse(step):
     name, separator, command = step.partition("=")
     if not (separator and name and command.strip()) or "/" in name:
@@ -75,7 +91,7 @@ def main():
         env = dict(os.environ)
         if args.output_root:
             env["STEP_OUTPUT"] = str(args.output_root / name)
-        print(f"::group::{name}: {command}", flush=True)
+        print(group_line(name, command), flush=True)
         tail = deque(maxlen=EXCERPT_LINES)
         process = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    errors="replace")
@@ -83,9 +99,9 @@ def main():
             print(line, end="", flush=True)
             tail.append(line)
         code = process.wait()
-        print("::endgroup::", flush=True)
+        print(END_GROUP, flush=True)
         if code:
-            print(f"::error::{name} failed (exit {code})", flush=True)
+            print(failed_line(name, code), flush=True)
             failed.append(name)
             record_failure(name, argv, "".join(tail))
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
