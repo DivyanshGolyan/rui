@@ -25,10 +25,10 @@ On 20 December 2026 one desktop machine (Ryzen 9950X) ran the same workload on `
 
 | Store | Agents | Peak Host memory | Tool overhead, p99 |
 | --- | ---: | ---: | ---: |
-| SQLite | 1,000 | 11.4 MB | 40 ms |
-| SQLite | 2,000 | 15.0 MB | 88 ms |
-| MySQL | 1,000 | 8.6 MB | 74 ms |
-| MySQL | 1,500 | 10.5 MB | 180 ms |
+| SQLite | 1,000 | 12.0 MB | 40 ms |
+| SQLite | 2,000 | 15.7 MB | 88 ms |
+| MySQL | 1,000 | 9.1 MB | 74 ms |
+| MySQL | 1,500 | 11.0 MB | 180 ms |
 
 Every call the workload owed was made and checked against the Store.
 Tool overhead is the time the Host adds to a tool call beyond the tool's own run time.
@@ -36,7 +36,6 @@ On SQLite, 1,000 more agents cost about 4 MB.
 The Host takes less memory with MySQL because the page cache lives in the MySQL server.
 One Host stops gaining throughput near 230 model calls a second on SQLite, between 2,000 and 3,000 of these agents.
 On MySQL over one connection it stops near 150 calls a second, about 1,800 agents.
-The MySQL row at 1,500 agents is a single run.
 MySQL 8.4 ran on 4 cores with a 6 GB buffer pool, durable commits and 0.15 ms of added network delay each way.
 
 ## What the number leaves out
