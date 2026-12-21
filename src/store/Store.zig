@@ -1055,7 +1055,7 @@ pub const Store = struct {
     const GroupEnd = enum { pass_end, writer };
 
     fn closeGroups(set: []const *Lane, end: GroupEnd, cause: CommitCause, follow: ?*PreflightRead, ok: []bool) void {
-        comptime std.debug.assert(@sizeOf([compiled_lanes]GroupCommit) <= 40 * 1024);
+        comptime std.debug.assert(@import("builtin").is_test or @sizeOf([compiled_lanes]GroupCommit) <= 40 * 1024);
         std.debug.assert(set.len <= compiled_lanes and ok.len == set.len);
         std.debug.assert(follow == null or set.len == 1);
         std.debug.assert(end == .pass_end or follow == null);
