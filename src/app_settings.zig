@@ -380,6 +380,11 @@ fn model(self: *const Self) []const u8 {
     return if (self.stored.values.model.len == 0) defaults.recommended_model else self.stored.values.model.slice();
 }
 
+pub fn modelTarget(self: *const Self) ?picker.Target {
+    if (self.stored.failed) return null;
+    return .init(self.provider(), self.model());
+}
+
 fn choiceEffort(self: *const Self) ?catalog.ReasoningEffort {
     return self.stored.values.reasoning_effort;
 }
@@ -521,16 +526,20 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
                 self.model_choice.open(null, saved_provider, self.model());
             if (!self.model_choice.isActive()) self.failures.set(.model, " · models unavailable");
         },
-        .effort => {
-            const models: ModelChoice.Snapshot = if (backend.models) |read_models| read_models(backend.context) else .{};
-            self.effort_choices = .of(self.choiceEffort(), self.model(), models.efforts(self.provider(), self.model()), null);
-            self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
-        },
+        .effort => self.showEfforts(),
         .permissions => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.permissionMode())),
         .notifications => try self.save(ctx, row, .{ .notifications = !self.stored.values.notifications }),
         .version, .memory, .profiling, .keys, .connections, .mcp => {},
     }
     ctx.redraw = true;
+}
+
+fn showEfforts(self: *Self) void {
+    const backend = self.backend orelse return;
+    const models: ModelChoice.Snapshot = if (backend.models) |read| read(backend.context) else .{};
+    if (self.effort_choices.replace(.of(self.choiceEffort(), self.model(), models.efforts(self.provider(), self.model()), null)) or !self.panel.choosing()) {
+        self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
+    }
 }
 
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, field: usize, choice: usize) !void {
@@ -1188,6 +1197,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         return self.drawInfo(ctx, info);
     }
     self.bind();
+    if (self.panel.listCursor(@backingInt(Row.effort)) != null) self.showEfforts();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
     const memory = if (self.backend) |backend| (if (backend.memory) |read| read(backend.context) else null) else null;

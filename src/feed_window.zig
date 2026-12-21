@@ -783,12 +783,16 @@ pub const Window = struct {
     pub const Room = union(enum) { prepend, append, replace: Key };
 
     pub fn makeRoom(window: *Window, need: Room, anchor: *Feed, height: u16, layout: viewport.Layout, presentation: Presentation) bool {
-        var drops = anchor.trim(window.anchored(anchor, layout, presentation)[0..window.count], height, window.count -| 1, window.edges());
+        const entries = window.anchored(anchor, layout, presentation)[0..window.count];
+        var drops = anchor.trim(entries, height, window.count -| 1, window.edges());
         switch (need) {
-            .prepend => drops.drop_front = 0,
+            .prepend => {
+                drops.drop_front = 0;
+                if (drops.dropsNothing() and anchor.releaseOpposite(entries, height, window.edges(), .above)) drops.drop_back = 1;
+            },
             .append => {
                 drops.drop_back = 0;
-                if (drops.dropsNothing() and window.count != 0 and anchor.following()) drops.drop_front = 1;
+                if (drops.dropsNothing() and window.count != 0 and (anchor.following() or anchor.releaseOpposite(entries, height, window.edges(), .below))) drops.drop_front = 1;
             },
             .replace => |key| {
                 if (drops.drop_front != 0 and window.entries[0].key.item().order(key.item()) == .eq) drops.drop_front = 0;

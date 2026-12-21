@@ -347,9 +347,9 @@ pub const routes = [_]Route{
     .{
         .path = "/v1/model-list",
         .kind = .model_list,
-        .summary = "The models each served connection offers.",
-        .variants = &.{ variant(protocol.model_list_request, .{}), variant(protocol.model_refresh_request, .{}), variant(protocol.model_observe_request, .{}) },
-        .reply = jsonReply(.{ .{ protocol.model_list_reply.head, ListOf(ModelListEntry), protocol.model_list_reply.tail }, .{ protocol.model_refresh_reply.head, ListOf(ModelListEntry) } ++ protocol.model_refresh_reply.tail }),
+        .summary = "List discovered models or resolve a single connection and model without discovery.",
+        .variants = &.{ variant(protocol.model_list_request, .{}), variant(protocol.model_snapshot_request, .{}), variant(protocol.model_refresh_request, .{}), variant(protocol.model_observe_request, .{}), variant(protocol.model_resolve_request, .{}) },
+        .reply = jsonReply(.{ .{ protocol.model_list_reply.head, ListOf(ModelListEntry) } ++ protocol.model_list_reply.tail, .{ protocol.model_refresh_reply.head, ListOf(ModelListEntry) } ++ protocol.model_refresh_reply.tail }),
     },
     .{
         .path = protocol.mcp_manage.path,
@@ -1803,8 +1803,16 @@ fn publishedRequestSchemas() !void {
         switch (route.kind) {
             .inspect_session, .skill_suggestions, .message => try std.testing.expect(schema.contains("anyOf")),
             .model_list => {
-                try std.testing.expectEqual(@as(usize, 3), route.variants.len);
-                try std.testing.expect(schema.contains("anyOf"));
+                const Mode = @FieldType(@FieldType(wire_request.Request, "model_list"), "mode");
+                var missing: std.enums.EnumSet(Mode) = .full;
+                const variants = schema.get("anyOf") orelse return error.MissingVariants;
+                for (variants.array.items) |item| {
+                    const fields = item.object.get("properties").?.object;
+                    const mode: Mode = if (fields.get("mode")) |tag| std.meta.stringToEnum(Mode, tag.object.get("const").?.string).? else .list;
+                    try std.testing.expect(missing.contains(mode));
+                    missing.remove(mode);
+                }
+                try std.testing.expectEqual(0, missing.count());
             },
             .list_sessions, .session_search, .diagnostics, .host_stop, .tools_reload => {
                 try std.testing.expectEqual(@as(usize, 2), route.variants.len);
@@ -2442,7 +2450,7 @@ fn publishedReplyExamples() !void {
         .{ .provider = provider_route.nameOf(.codex), .catalog_provider = "openai", .list = .catalog },
         .{ .provider = provider_route.nameOf(.openai), .catalog_provider = "openai", .list = .{ .live = .{ .bytes = ids } } },
     }, model_list.unrefused);
-    try out.writer.writeAll(protocol.model_list_reply.tail);
+    try out.writer.writeAll(protocol.model_list_reply.suffix(.validated));
     try Case.check(schemas, "ModelListReply", out.written(), a);
 
     out.clearRetainingCapacity();
