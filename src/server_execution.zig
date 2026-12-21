@@ -1665,7 +1665,7 @@ const NativeTurn = struct {
         const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
         const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
         const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
-        return advanceBash(self.run, self.workspace) or mcp_progress or management_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
+        return advanceBash(self.run, self.workspace, .now(self.run.shared.io, .awake)) or mcp_progress or management_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
@@ -2566,9 +2566,8 @@ fn bashScratch(run: *Run) bash.Scratch {
     };
 }
 
-fn advanceBash(run: *Run, workspace: *Workspace) bool {
+fn advanceBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp) bool {
     var made_progress = takeBashGroupAnswers(run);
-    const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     var checks: BashGroupChecks = .{};
     var walk = run.slots.each(.bash);
     while (walk.next()) |slot| made_progress = serviceBashGathering(run, slot, workspace, &checks) or made_progress;
@@ -5101,7 +5100,7 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
     var retained_cleanup_at = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     while (run.slots.occupied != 0) {
         run.shared.lifecycle.resetDispatchWake();
-        var made_progress = advanceBash(run, workspace);
+        var made_progress = advanceBash(run, workspace, .now(run.shared.io, .awake));
         const now = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         made_progress = advanceRetainedCleanup(run, now, &retained_cleanup_at) or made_progress;
         if (!made_progress) awaitDispatchWake(run, 100);
@@ -9970,7 +9969,7 @@ test "durable launches visit only the calls waiting for a sync" {
     try std.testing.expect(!advanceDurableLaunches(&fixture.run, &reactor));
 }
 
-test "a quiet command is visited only once the earliest quiet deadline passes, then stopped with no pipe event" {
+test "a quiet command with no pipe event is stopped once supplied time reaches its deadline, earliest first" {
     const Sleeper = struct {
         extern "c" fn pause() c_int;
 
@@ -9997,36 +9996,50 @@ test "a quiet command is visited only once the earliest quiet deadline passes, t
     try fixture.init();
     defer fixture.deinit();
     const run = &fixture.run;
+    run.bash_ready = try bash.ReadySet.open();
+    defer {
+        run.bash_ready.?.close();
+        run.bash_ready = null;
+    }
+    const age: std.Io.Duration = .fromSeconds(1);
+    const live = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    if (live.raw.nanoseconds < age.nanoseconds) return error.SkipZigTest;
+    const started = live.subDuration(.{ .raw = age, .clock = .awake });
     const later = try Sleeper.start();
     defer Sleeper.stop(later);
     const sooner = try Sleeper.start();
     defer Sleeper.stop(sooner);
-    const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
-    var commands = [_]bash.Execution{ testExecution(later, started, 600_000), testExecution(sooner, started, 20) };
+    var commands = [_]bash.Execution{ testExecution(later, started, 20), testExecution(sooner, started, 10) };
     defer for (0..commands.len) |index| run.slots.set(run.slots.at(index), .free);
     for (&commands, 0..) |*command, index| {
         const slot = run.slots.at(index);
         run.slots.set(slot, .{ .bash = .{ .attempt = .{ .parts = undefined, .token = undefined, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 1, .parent_operation_id = 1, .action_id = index } }, .execution = command } });
         changeBash(run, slot, markWatched, .{});
     }
+    const later_deadline = commands[0].lifecycle.view().deadline.?;
+    const sooner_deadline = commands[1].lifecycle.view().deadline.?;
+    const tick: std.Io.Clock.Duration = .{ .raw = .fromNanoseconds(1), .clock = .awake };
+
+    try std.testing.expect(!advanceBash(run, fixture.work.value, sooner_deadline.subDuration(tick)));
     try std.testing.expectEqual(@as(usize, 2), run.slots.count(.bash_quiet));
     try std.testing.expectEqual(commands[1].deadlineNs(), run.quiet_deadline_ns);
-    const Passed = struct {
-        fn reached(command: *const bash.Execution) !bool {
-            return command.due(.now(std.testing.io, .awake));
-        }
-    };
-    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), @as(*const bash.Execution, &commands[1]), Passed.reached);
-    run.quiet_deadline_ns = std.math.maxInt(u64);
-    _ = advanceBash(run, fixture.work.value);
-    try std.testing.expectEqual(@as(usize, 2), run.slots.count(.bash_quiet));
-    try std.testing.expectEqual(.running, commands[1].lifecycle.view().phase);
-    lowerQuietDeadline(run, run.slots.at(1));
-    try std.testing.expect(advanceBash(run, fixture.work.value));
+
+    try std.testing.expect(advanceBash(run, fixture.work.value, sooner_deadline));
     try std.testing.expect(commands[1].lifecycle.view().phase != .running);
+    try std.testing.expectEqual(.running, commands[0].lifecycle.view().phase);
     try std.testing.expectEqual(run.slots.at(1), run.slots.first(.bash).?);
     try std.testing.expectEqual(run.slots.at(0), run.slots.first(.bash_quiet).?);
     try std.testing.expectEqual(commands[0].deadlineNs(), run.quiet_deadline_ns);
+    run.slots.set(run.slots.at(1), .free);
+
+    try std.testing.expect(!advanceBash(run, fixture.work.value, later_deadline.subDuration(tick)));
+    try std.testing.expectEqual(.running, commands[0].lifecycle.view().phase);
+    try std.testing.expectEqual(@as(usize, 1), run.slots.count(.bash_quiet));
+
+    try std.testing.expect(advanceBash(run, fixture.work.value, later_deadline));
+    try std.testing.expect(commands[0].lifecycle.view().phase != .running);
+    try std.testing.expectEqual(@as(usize, 0), run.slots.count(.bash_quiet));
+    try std.testing.expectEqual(std.math.maxInt(u64), run.quiet_deadline_ns);
 }
 
 test "pending compound overflow advances round robin while another completion settles" {
