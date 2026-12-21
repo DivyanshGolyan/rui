@@ -3,14 +3,12 @@
 
 This is a source architecture check, not Zig's lazy declaration analysis. Both
 platform branches count; test declarations, comments and string contents do not.
-It owns the widgets, server-overview and Store boundaries, the Store's access-source list, and
-that every test file is named by a test that a test root reaches. Module cycles
+It owns the widgets, server-overview and Store boundaries, and that every test file is named by a test that a test root reaches. Module cycles
 belong to `zig build deep-modules` (tests/ci/deep_modules/ModuleCycle.zig).
 The Store's boundary is checked over every file under src/, tests included.
 """
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 
@@ -24,14 +22,6 @@ MODULE_TEST_ROOTS = ("src/http/http.zig", "src/store/wire/pg.zig", "src/url.zig"
 STORE_DIRECTORY = "src/store/"
 STORE_FACADE = "src/store.zig"
 STORE_WIRE = "src/store/wire/"
-STORE_TESTS = "src/store/tests.zig"
-STORE_TEST_FILES = (STORE_TESTS, "src/store/sqlite_tests.zig", "src/store/history.zig", "src/store/mysql_dialect_check.zig",
-                    "src/store/mysql_session_tests.zig", "src/store/mysql_testing.zig", "src/store/loop_plans.zig", "src/store/engine_contract.zig",
-                    "src/store/column_rules_tests.zig", "src/store/rule_probe_tests.zig")
-STORE_TEST_DIRECTORIES = ("src/store/tests/", "src/store/sqlite_tests/")
-SOURCE_SCAN_TESTS = ("Store entry points queue and fence only through canonical access",
-                     "every function that enters the Store has a round budget")
-WRITER_SCAN_TEST = SOURCE_SCAN_TESTS[0]
 TOKEN = re.compile(r'//[^\n]*|\\\\[^\n]*|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|@[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|[^\s]')
 
 
@@ -158,33 +148,8 @@ def store_boundary(root):
                 raise ValueError(f"{source} imports {STORE_FACADE}; Store files import each other directly")
             if source.startswith(STORE_DIRECTORY) and target.startswith("src/http/"):
                 raise ValueError(f"{source} imports {target}; the Store does not depend on HTTP")
-
-
-def store_access_sources(root):
-    directory = root / STORE_DIRECTORY
-
-    def test_file(path):
-        relative = path.relative_to(root).as_posix()
-        return relative in STORE_TEST_FILES or relative.startswith(STORE_TEST_DIRECTORIES)
-
-    expected = sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*.zig")
-                      if not test_file(path) and not path.is_relative_to(root / STORE_WIRE))
-    tests = sorted(path.relative_to(directory).as_posix() for path in directory.rglob("*.zig") if test_file(path))
-    holders = [root / STORE_TESTS, *sorted((root / STORE_TEST_DIRECTORIES[0]).rglob("*.zig"))]
-    for name in SOURCE_SCAN_TESTS:
-        found = [(path, test) for path in holders if path.is_file()
-                 for test in [re.search(rf'^test "{re.escape(name)}" \{{\n(.*?)^\}}$', path.read_text(), re.M | re.S)]
-                 if test]
-        if not found:
-            raise ValueError(f'{STORE_TESTS} or a file under {STORE_TEST_DIRECTORIES[0]} has no test "{name}"')
-        path, test = found[0]
-        listed = sorted(Path(os.path.normpath(path.parent / embedded)).relative_to(directory).as_posix()
-                        for embedded in re.findall(r'@embedFile\("([^"]+)"\)', test[1]))
-        files = sorted(expected + tests) if name == WRITER_SCAN_TEST else expected
-        if listed != files:
-            raise ValueError(f'"{name}" reads {listed}; the Store\'s files are {files}')
     if "fn" in TOKEN.findall((root / STORE_FACADE).read_text()):
-        raise ValueError(f"{STORE_FACADE} declares a function; add it to the source-scan tests' sources")
+        raise ValueError(f"{STORE_FACADE} declares a function; the Store source-scan tests read only {STORE_DIRECTORY}")
 
 
 def main():
@@ -195,7 +160,6 @@ def main():
         widgets_boundary(args.root)
         server_overview_boundary(args.root)
         store_boundary(args.root)
-        store_access_sources(args.root)
         tests_reached(args.root)
     except ValueError as error:
         parser.exit(1, f"{error}\n")

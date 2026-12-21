@@ -162,7 +162,7 @@ class ScreensCleanupTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'unexpected state'):
                     cleanup.pr_state(42)
 
-    def test_a_merged_prs_captures_stay_two_weeks_and_an_unmerged_ones_go_at_close(self):
+    def test_a_merged_prs_captures_stay_two_weeks_and_an_unmerged_ones_go_at_the_next_sweep(self):
         now = datetime.datetime(2026, 12, 20, tzinfo=datetime.timezone.utc)
         for pr, expected in (({'state': 'open', 'merged_at': None}, 'open'),
                              ({'state': 'closed', 'merged_at': None}, 'closed'),
@@ -172,11 +172,13 @@ class ScreensCleanupTest(unittest.TestCase):
             with self.subTest(pr=pr):
                 self.assertEqual(cleanup.sweep_state(pr, now), expected)
 
-    def test_cleanup_workflow_runs_on_close_and_every_dispatch(self):
-        workflow = (Path(__file__).resolve().parents[2] / '.github/workflows/screens-comment.yml').read_text()
-        triggers, jobs = workflow.split('\njobs:', 1)
+    def test_cleanup_workflow_runs_only_on_a_dispatch_without_a_pr(self):
+        workflows = Path(__file__).resolve().parents[2] / '.github/workflows'
+        triggers, jobs = (workflows / 'screens-comment.yml').read_text().split('\njobs:', 1)
         self.assertIn('  workflow_dispatch:', triggers)
-        self.assertIn('  pull_request:\n    types: [closed]', triggers)
+        self.assertNotIn('  pull_request:', triggers)
         self.assertNotIn('  schedule:', triggers)
         cleanup_job = jobs.split('\n  cleanup:', 1)[1]
-        self.assertIn("    if: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' }}", cleanup_job)
+        self.assertIn("    if: ${{ inputs.pr == '' }}\n", cleanup_job)
+        self.assertIn('gh workflow run screens-comment.yml --repo "$GITHUB_REPOSITORY" --ref main\n',
+                      (workflows / 'promote.yml').read_text(), 'the daily sweep passes no pr')

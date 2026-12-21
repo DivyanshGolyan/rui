@@ -2,8 +2,6 @@ const std = @import("std");
 const watch = @import("github_pr_watch.zig");
 const transport_policy = @import("transport_policy.zig");
 
-pub const optional_retry_seconds = 60;
-
 pub const Refused = error{ RateLimited, AuthenticationFailed, AccessDenied, HttpFailure };
 
 pub const Reply = struct {
@@ -41,35 +39,6 @@ pub const Reply = struct {
         }
         if (when <= now) return null;
         return @min(when, std.math.add(i64, now, watch.max_retry_seconds) catch std.math.maxInt(i64));
-    }
-
-    pub fn optionalRetryAt(self: Reply, now: i64) i64 {
-        return self.retryAt(now) orelse now +| optional_retry_seconds;
-    }
-
-    pub fn optional(self: Reply, reflected: bool) Optional {
-        self.admit() catch |err| return switch (err) {
-            error.RateLimited => .{ .dropped = .{ .limited = true } },
-            error.AuthenticationFailed, error.AccessDenied => .refused,
-            error.HttpFailure => .{ .dropped = .{ .limited = false } },
-        };
-        const cooldown: Cooldown = .{ .limited = self.exhausted() };
-        return if (reflected) .{ .dropped = cooldown } else .{ .kept = cooldown };
-    }
-};
-
-pub const Cooldown = struct { limited: bool };
-
-pub const Optional = union(enum) {
-    refused,
-    dropped: Cooldown,
-    kept: Cooldown,
-
-    pub fn limited(self: Optional) bool {
-        return switch (self) {
-            .refused => false,
-            .dropped, .kept => |cooldown| cooldown.limited,
-        };
     }
 };
 
@@ -118,30 +87,4 @@ test "PRW-15 rate limits expose only bounded retry times" {
         .{ .reply = .{ .status = 429, .retry_after = "not a date", .rate_reset = "1200" }, .at = now, .want = 1200 },
         .{ .reply = .{ .status = 429, .rate_reset = "9223372036854775807" }, .at = std.math.maxInt(i64) - 10, .want = std.math.maxInt(i64) },
     }) |row| try std.testing.expectEqual(row.want, row.reply.retryAt(row.at));
-}
-
-test "an optional read without a retry hint waits the optional retry" {
-    try std.testing.expectEqual(@as(i64, 1000 + optional_retry_seconds), (Reply{ .status = 429 }).optionalRetryAt(1000));
-    try std.testing.expectEqual(@as(i64, 1090), (Reply{ .status = 429, .retry_after = "90" }).optionalRetryAt(1000));
-    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), (Reply{ .status = 429 }).optionalRetryAt(std.math.maxInt(i64)));
-}
-
-test "an optional read keeps only an admitted reply that does not reflect the token, and cools down on a limit or an exhausted budget" {
-    const Row = struct { reply: Reply, reflected: bool, want: Optional, cools: bool };
-    for ([_]Row{
-        .{ .reply = .{ .status = 200 }, .reflected = false, .want = .{ .kept = .{ .limited = false } }, .cools = false },
-        .{ .reply = .{ .status = 200, .rate_remaining = "0" }, .reflected = false, .want = .{ .kept = .{ .limited = true } }, .cools = true },
-        .{ .reply = .{ .status = 200 }, .reflected = true, .want = .{ .dropped = .{ .limited = false } }, .cools = false },
-        .{ .reply = .{ .status = 200, .rate_remaining = "0" }, .reflected = true, .want = .{ .dropped = .{ .limited = true } }, .cools = true },
-        .{ .reply = .{ .status = 429 }, .reflected = false, .want = .{ .dropped = .{ .limited = true } }, .cools = true },
-        .{ .reply = .{ .status = 403, .rate_remaining = "0" }, .reflected = false, .want = .{ .dropped = .{ .limited = true } }, .cools = true },
-        .{ .reply = .{ .status = 401 }, .reflected = false, .want = .refused, .cools = false },
-        .{ .reply = .{ .status = 403 }, .reflected = false, .want = .refused, .cools = false },
-        .{ .reply = .{ .status = 404 }, .reflected = true, .want = .refused, .cools = false },
-        .{ .reply = .{ .status = 500, .rate_remaining = "0" }, .reflected = false, .want = .{ .dropped = .{ .limited = false } }, .cools = false },
-    }) |row| {
-        const verdict = row.reply.optional(row.reflected);
-        try std.testing.expectEqual(row.want, verdict);
-        try std.testing.expectEqual(row.cools, verdict.limited());
-    }
 }

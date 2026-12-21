@@ -29,9 +29,9 @@ const labels: action_attempt.Labels = .{
 
 pub const Limits = struct {
     deadline_ms: u64 = std.math.maxInt(i64),
-    pacing: watch.Pacing = .{},
+    second_ms: u64 = 1000,
 
-    pub const loopback: Limits = .{ .pacing = .loopback };
+    pub const loopback: Limits = .{ .second_ms = 10 };
 };
 
 const step_ms = 30_000;
@@ -139,7 +139,7 @@ const Worker = struct {
         };
         const sources = try @import("github_sources.zig").plan(arena, spec.target.kind(), subscription);
 
-        const environment = self.environment orelse return self.end(.{ .outcome = .gh_unavailable });
+        const environment = self.environment orelse return self.fail(.gh_unavailable);
         var buffer: [descriptor.max_login_bytes]u8 = undefined;
         const login = spec.account orelse (try self.bindAccount(environment, &buffer)) orelse {
             if (self.expired()) return error.Timeout;
@@ -147,7 +147,7 @@ const Worker = struct {
         };
         var secret = transport.token(self.allocator, self.io, environment, login, self.stepDeadline(), &self.cancel, self.gh) catch |err| {
             if (self.expired()) return error.Timeout;
-            return self.end(.{ .outcome = try watch.credentialFailure(.token, err) });
+            return self.fail(try watch.credentialFailure(.token, err));
         };
         defer secret.deinit(self.allocator);
         var pool = blk: {
@@ -216,7 +216,7 @@ const Worker = struct {
 
     fn bindAccount(self: *Worker, environment: *const std.process.Environ.Map, buffer: *[descriptor.max_login_bytes]u8) error{Cancelled}!?[]const u8 {
         var accounts = transport.discover(self.allocator, self.io, environment, self.stepDeadline(), &self.cancel, self.gh) catch |err| {
-            self.end(.{ .outcome = try watch.credentialFailure(.discovery, err) });
+            self.fail(try watch.credentialFailure(.discovery, err));
             return null;
         };
         defer accounts.deinit(self.allocator);
@@ -233,7 +233,7 @@ const Worker = struct {
     }
 
     fn exhausted(self: *Worker) void {
-        self.end(.{ .outcome = .resource_exhausted });
+        self.fail(.resource_exhausted);
     }
 
     pub fn now(self: *const Worker) i64 {
@@ -265,9 +265,9 @@ const Worker = struct {
         }
     }
 
-    fn end(self: *Worker, ending: watch.Watch.End) void {
-        const text = watch.encodeOutcome(&self.text, ending) catch unreachable;
-        self.finish(if (ending.outcome.succeeds()) .succeeded else .failed, text.len);
+    fn fail(self: *Worker, failure: watch.Failure) void {
+        const text = watch.encodeFailure(&self.text, failure) catch unreachable;
+        self.finish(.failed, text.len);
     }
 
     fn finish(self: *Worker, code: store.ActionResolutionCode, length: usize) void {
@@ -325,7 +325,7 @@ const Active = struct {
             .gh = setup.gh,
             .request = arguments,
             .seed = self.action(),
-            .second_ms = setup.limits.pacing.second_ms,
+            .second_ms = setup.limits.second_ms,
             .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(input.timeout_ms)), .clock = .awake }),
             .origin = setup.origin,
         };
