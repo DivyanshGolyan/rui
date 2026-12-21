@@ -179,6 +179,7 @@ fn drawStandalone(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
         self.retireFrame();
         return .empty(self.standaloneWidget());
     }
+    if (self.panel.listCursor(0) != null) self.showEfforts();
     var surface = try self.panel.drawChoice(ctx, self.rows.standalone.?.row);
     surface.widget = self.standaloneWidget();
     return surface;
@@ -237,6 +238,12 @@ fn title(self: *const Self) []const u8 {
 
 fn draftChoice(self: *const Self) ?DraftChoice {
     return self.props.draft;
+}
+
+pub fn modelTarget(self: *const Self) ?@import("model_picker.zig").Target {
+    if (self.draftChoice()) |choice| return .init(choice.connection, choice.model);
+    if (!self.read.ready) return null;
+    return .init(self.read.session.provider, self.read.session.model.slice());
 }
 
 fn shownEffort(self: *const Self) ?catalog.ReasoningEffort {
@@ -307,14 +314,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
     }
     _ = info_rows.step(&self.rows, .{ .cleared = row });
     switch (row) {
-        0 => {
-            const model = if (draft) |choice| choice.model else self.read.session.model.slice();
-            const provider = if (draft) |choice| choice.connection else self.read.session.provider;
-            const saved = if (draft == null) model_effort.Selection.of(model, self.read.session.effort) else null;
-            const models = self.backend.models(self.backend.context);
-            self.effort_choices = .of(self.shownEffort(), model, models.efforts(provider, model), saved);
-            self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
-        },
+        0 => self.showEfforts(),
         1 => self.panel.openChoice(&setting_words.permission_labels, setting_words.permissionChoice(self.read.session.permission)),
         2 => {
             self.editing = .openTools(self.read.session.builtInTools());
@@ -344,6 +344,17 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         else => {},
     }
     ctx.redraw = true;
+}
+
+fn showEfforts(self: *Self) void {
+    const draft = self.draftChoice();
+    const model = if (draft) |choice| choice.model else self.read.session.model.slice();
+    const provider = if (draft) |choice| choice.connection else self.read.session.provider;
+    const saved = if (draft == null) model_effort.Selection.of(model, self.read.session.effort) else null;
+    const models = self.backend.models(self.backend.context);
+    if (self.effort_choices.replace(.of(self.shownEffort(), model, models.efforts(provider, model), saved)) or !self.panel.choosing()) {
+        self.panel.openChoice(self.effort_choices.slice(), self.effort_choices.current);
+    }
 }
 
 fn openModel(self: *Self, draft: ?DraftChoice) void {
@@ -584,6 +595,7 @@ fn folderValue(self: *const Self, ctx: vxfw.DrawContext, room: u16) ![]const u8 
 fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.Surface {
     self.retireFrame();
     self.bind();
+    if (self.panel.listCursor(0) != null) self.showEfforts();
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return .empty(self.bodyWidget());
     if (!self.read.ready) {
@@ -710,6 +722,7 @@ const Fixture = struct {
     copies: usize = 0,
     copy_notice: @import("session_chrome.zig").Notice(64) = .{},
     menu: ?*const @import("model_picker.zig").Menu = null,
+    selected: @import("model_picker.zig").Selection = .{},
 
     fn init(self: *Fixture) void {
         status.sample(&self.session);
@@ -760,7 +773,7 @@ const Fixture = struct {
     }
     fn models(raw: *anyopaque) ModelChoice.Snapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
-        return .{ .menu = self.menu };
+        return .{ .menu = self.menu, .selected = &self.selected };
     }
     fn askModels(raw: *anyopaque) void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1953,6 +1966,37 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     try page.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
     const pending = try page.standaloneWidget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), pending.size.height);
+}
+
+test "Chat info and the standalone effort choices rebind an omitted model while open" {
+    const picker = @import("model_picker.zig");
+    const provider = provider_route.nameOf(.openai);
+    var menu: picker.Menu = .{};
+    try menu.sources.set(provider, .live);
+    for ([_]bool{ true, false }) |standalone| for ([_][]const u8{ "gpt-4.1", "unlisted-custom" }, [_]bool{ true, false }) |id, known| {
+        var fixture: Fixture = .{ .menu = &menu };
+        fixture.init();
+        fixture.session.provider = provider;
+        try fixture.session.model.set(id);
+        fixture.session.effort = null;
+        var page: Self = .{ .backend = fixture.backend(), .props = fixture.props() };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        page.refresh();
+        if (standalone) try page.openStandaloneChoice(&ctx, .effort) else try press(&page, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(1, page.effort_choices.slice().len);
+        const lookup = fixture.selected.request(Fixture.models(&fixture), page.modelTarget()).?;
+        var exact = try picker.testMenu(&.{.{ .provider = provider, .list = .catalog, .catalog_provider = "openai", .exact = id }});
+        defer exact.deinit(std.testing.allocator);
+        fixture.selected = lookup.complete(&exact);
+        const shown = if (standalone) page.standaloneWidget() else page.widget();
+        _ = try shown.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} });
+        const labels = page.panel.cursor.choice.?.list.labels;
+        try std.testing.expectEqual(known, labels.len == 1);
+        try std.testing.expectEqualStrings("model default", labels[0]);
+        try std.testing.expectEqual(0, fixture.save_calls);
+    };
 }
 
 test "Chat info standalone effort checks the actual Session effort without changing full-page override semantics" {

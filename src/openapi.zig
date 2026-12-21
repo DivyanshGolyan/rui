@@ -347,8 +347,8 @@ pub const routes = [_]Route{
     .{
         .path = "/v1/model-list",
         .kind = .model_list,
-        .summary = "The models each served connection offers.",
-        .variants = &.{ variant(protocol.model_list_request, .{}), variant(protocol.model_snapshot_request, .{}), variant(protocol.model_refresh_request, .{}), variant(protocol.model_observe_request, .{}) },
+        .summary = "List discovered models or resolve a single connection and model without discovery.",
+        .variants = &.{ variant(protocol.model_list_request, .{}), variant(protocol.model_snapshot_request, .{}), variant(protocol.model_refresh_request, .{}), variant(protocol.model_observe_request, .{}), variant(protocol.model_resolve_request, .{}) },
         .reply = jsonReply(.{ .{ protocol.model_list_reply.head, ListOf(ModelListEntry) } ++ protocol.model_list_reply.tail, .{ protocol.model_refresh_reply.head, ListOf(ModelListEntry) } ++ protocol.model_refresh_reply.tail }),
     },
     .{

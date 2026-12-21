@@ -90,18 +90,67 @@ pub const Menu = struct {
     }
 };
 
+pub const Target = struct {
+    provider: connection.Name,
+    model: @import("bounded.zig").Bounded(catalog.max_model_bytes),
+
+    pub fn init(provider: ?connection.Name, id: []const u8) ?Target {
+        if (!model_capability.validModelSyntax(id)) return null;
+        return .{ .provider = provider orelse return null, .model = @FieldType(Target, "model").from(id) catch return null };
+    }
+
+    fn matches(self: *const Target, provider: connection.Name, id: []const u8) bool {
+        return self.provider.eql(provider) and self.model.eql(id);
+    }
+};
+
+pub const Lookup = struct {
+    target: Target,
+    revision: u64,
+
+    pub fn complete(self: Lookup, reply: ?*const Menu) Selection {
+        const offer = if (reply) |menu| menu.offer(self.target.provider, self.target.model.slice()) else null;
+        return .{ .lookup = self, .offer = offer };
+    }
+};
+
+pub const Selection = struct {
+    lookup: ?Lookup = null,
+    offer: ?Offer = null,
+
+    fn matches(self: *const Selection, revision: u64, provider: connection.Name, id: []const u8) bool {
+        if (self.lookup) |*lookup| return lookup.revision == revision and lookup.target.matches(provider, id);
+        return false;
+    }
+
+    pub fn request(self: *Selection, models: Snapshot, wanted: ?Target) ?Lookup {
+        const target = wanted orelse return null;
+        const menu = models.menu orelse return null;
+        if (self.matches(models.revision, target.provider, target.model.slice())) return null;
+        if (menu.sources.get(target.provider) == null) return null;
+        const lookup: Lookup = .{ .target = target, .revision = models.revision };
+        self.* = lookup.complete(menu);
+        return if (self.offer == null) lookup else null;
+    }
+};
+
 pub const Snapshot = struct {
+    selected: ?*const Selection = null,
     menu: ?*const Menu = null,
     revision: u64 = 0,
     ready: bool = true,
     limited: connection_names.NameSet = .{},
 
     pub fn offer(self: *const Snapshot, provider: connection.Name, id: []const u8) ?Offer {
+        if (self.selected) |value| if (value.matches(self.revision, provider, id)) return value.offer;
         return (self.menu orelse &fallback).offer(provider, id);
     }
 
     pub fn efforts(self: *const Snapshot, provider: ?connection.Name, id: []const u8) catalog.Efforts {
-        if (provider) |name| if (self.offer(name, id)) |item| return item.efforts;
+        if (provider) |name| {
+            if (self.offer(name, id)) |item| return item.efforts;
+            if (self.menu) |menu| if (menu.sources.get(name) != null) return .empty;
+        }
         var unlisted: catalog.Efforts = .full;
         unlisted.remove(.persistent);
         return unlisted;
@@ -718,4 +767,37 @@ test "SUI-186 a limited connection's row names it and the first other connection
     try std.testing.expectEqualStrings("limit reached on work", limitNote(&buffer, all[0..1], work, Providers.of(&.{work}), true).?);
     const sixteen = connection.Name.parse("abcdefghijklmnop").?;
     try std.testing.expect(limitNote(&buffer, &.{.{ .provider = sixteen }}, sixteen, Providers.of(&.{sixteen}), true).?.len <= max_limit_note);
+}
+
+test "an omitted model gets a separate exact offer, including an unrestricted unknown ID" {
+    const api = provider_route.nameOf(.openai);
+    const work = connection.Name.parse("work").?;
+    const empty: model_list.List = .{ .live = .{ .bytes = "" } };
+    var menu = try testMenu(&.{
+        .{ .provider = api, .list = empty, .catalog_provider = "openai" },
+        .{ .provider = work, .list = .{ .live = .{ .bytes = "gpt-4.1" } }, .catalog_provider = null },
+    });
+    defer menu.deinit(std.testing.allocator);
+    var current: Selection = .{};
+    var snapshot: Snapshot = .{ .menu = &menu, .selected = &current };
+    try std.testing.expect(current.request(snapshot, .init(work, "gpt-4.1")) == null);
+    try std.testing.expect(snapshot.efforts(work, "gpt-4.1").contains(.high));
+    for ([_][]const u8{ "gpt-4.1", "unlisted-custom" }, [_]bool{ true, false }) |id, known| {
+        const wanted = Target.init(api, id);
+        const lookup = current.request(snapshot, wanted).?;
+        try std.testing.expectEqual(0, snapshot.efforts(api, id).count());
+        var selected = try testMenu(&.{.{ .provider = api, .list = empty, .catalog_provider = "openai", .exact = id }});
+        defer selected.deinit(std.testing.allocator);
+        current = lookup.complete(&selected);
+        try std.testing.expectEqual(known, snapshot.offer(api, id).?.known);
+        try std.testing.expectEqual(!known, snapshot.efforts(api, id).contains(.high));
+        try std.testing.expect(current.request(snapshot, wanted) == null);
+        try std.testing.expect(menu.offer(api, id) == null);
+        try std.testing.expect(snapshot.efforts(work, id).contains(.high) == known);
+        snapshot.revision += 1;
+        try std.testing.expect(snapshot.offer(api, id) == null);
+        current = current.request(snapshot, wanted).?.complete(null);
+        try std.testing.expect(current.request(snapshot, wanted) == null);
+        try std.testing.expectEqual(0, snapshot.efforts(api, id).count());
+    }
 }

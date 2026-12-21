@@ -71,6 +71,10 @@ pub const FirstCreation = struct {
         return sent;
     }
 
+    pub fn target(self: *const FirstCreation) ?@import("model_picker.zig").Target {
+        return .init(self.route.connection, self.route.model.slice());
+    }
+
     pub fn workspacePath(self: *const FirstCreation) []const u8 {
         return self.workspace.slice();
     }
@@ -224,6 +228,29 @@ test "a draft shows the saved effort only on the connection which offers it" {
         try std.testing.expectEqual(if (name.eql(work)) @as(?session_line.ReasoningEffort, .low) else null, settings.effort);
         try std.testing.expectEqual(settings.effort, footer.effort);
         try std.testing.expectEqual(name.eql(work), footer.has_efforts);
+    }
+}
+
+test "a draft previews a saved effort only if the selected offer permits it outside discovery" {
+    const picker = @import("model_picker.zig");
+    const name = Connection.parse("openai").?;
+    const served: NameSet = .of(&.{name});
+    var menu: picker.Menu = .{};
+    try menu.sources.set(name, .live);
+    var current: picker.Selection = .{};
+    const snapshot: Models = .{ .menu = &menu, .selected = &current };
+    var draft: FirstCreation = .{ .route = .{ .connection = name, .model = .{} }, .workspace = .{}, .preferences = .{ .reasoning_effort = .low } };
+    for ([_][]const u8{ "gpt-4.1", "unlisted-custom" }, [_]bool{ false, true }) |id, supported| {
+        try draft.chooseModel(id, &served);
+        const lookup = current.request(snapshot, draft.target()).?;
+        try std.testing.expect(!draft.footer(&served, false, snapshot).has_efforts);
+        var exact = try picker.testMenu(&.{.{ .provider = name, .list = .catalog, .catalog_provider = "openai", .exact = id }});
+        defer exact.deinit(std.testing.allocator);
+        current = lookup.complete(&exact);
+        const footer = draft.footer(&served, false, snapshot);
+        try std.testing.expectEqual(supported, footer.has_efforts);
+        try std.testing.expectEqual(if (supported) @as(?session_line.ReasoningEffort, .low) else null, footer.effort);
+        try std.testing.expectEqual(footer.effort, draft.settings(&served, served, false, snapshot).effort);
     }
 }
 

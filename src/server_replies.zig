@@ -717,6 +717,7 @@ pub const Replies = struct {
         const a = arena.allocator();
         const snapshot: ModelLists.Snapshot = switch (request.mode) {
             .list, .snapshot => try self.lists.capture(a, .{ .providers = null }),
+            .resolve => try self.lists.capture(a, .{ .resolve = .{ .name = request.connection.?, .id = request.model.?.slice() } }),
             .observe => if (std.mem.eql(u8, &request.instance.?, &self.instance))
                 try self.lists.capture(a, .{ .providers = .{ .name = request.connection.?, .generation = generation } })
             else
@@ -728,7 +729,7 @@ pub const Replies = struct {
             self.lifecycle.fenceDispatch("model catalog", err);
             return refuse(fd, 500, .invocation_error, "canonical_store_failure");
         };
-        if (request.mode == .list or request.mode == .snapshot) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelList, .{ snapshot, self.usage, facts });
+        if (request.mode == .list or request.mode == .snapshot or request.mode == .resolve) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelList, .{ snapshot, self.usage, facts });
         return replyJsonGrowing(fd, 200, protocol.model_refresh_reply.maxBytes(facts) + snapshot.manualBytes(), renderModelRefresh, .{ snapshot, self.usage, self.instance, request, generation, facts });
     }
 
