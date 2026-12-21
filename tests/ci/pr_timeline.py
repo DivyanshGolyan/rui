@@ -19,9 +19,9 @@ maintainer's interim-review-state:v1 marker (or an older opus- or sonnet-review-
 review is a new comment; a later edit, even after the merge, does not move it).
 Rounds count reviews, receipts and interim markers; the summary is only a
 fallback for a head without a review or receipt. Codex-clean is the time
-of the last outcome before merge when it is clean, on any head: landing.md lets
-test-only fixes, merges of main and stacked heads merge without another review,
-and only a later outcome with findings revokes it. A malformed summary or
+of the last outcome before merge when it is clean. This historical timestamp
+does not establish review coverage for a merge. See merge_review.py and
+docs/agents/landing.md#review-evidence. A malformed summary or
 interim marker (bad JSON, a missing field, a bad completion time) is dropped
 from that PR's outcomes with a stderr warning naming the PR and comment URL;
 the report carries on.
@@ -170,8 +170,11 @@ def review_outcomes(comments, reviews, number, warn=warning):
                 warn(f"PR #{number}: ignoring malformed {source} marker in {row.get('html_url') or 'a comment'}: {error}")
                 continue
             if state and state.get("status", "completed") == "completed":
-                result.append({"when": when, "head": state["commit_sha"],
-                               "clean": state["has_unresolved_findings"] is False, "source": source})
+                outcome = {"when": when, "head": state["commit_sha"],
+                           "clean": state["has_unresolved_findings"] is False, "source": source}
+                if source == "interim" and state.get("fixed") is True:
+                    outcome["fixed"] = True
+                result.append(outcome)
     return sorted(result, key=lambda outcome: instant(outcome["when"]))
 
 
