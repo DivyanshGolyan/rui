@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 
-	"rui/tests/loadgen/null"
-	"rui/tests/loadgen/run"
+	"harnessbench/loadgen/null"
+	"harnessbench/loadgen/run"
 )
 
 const usage = "usage: loadgen run --plan DIR --harness FILE --out DIR [--cpus N]\n" +

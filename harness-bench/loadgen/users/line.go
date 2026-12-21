@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"rui/tests/loadgen/clock"
+	"harnessbench/loadgen/clock"
 )
 
 const openWindow = 32

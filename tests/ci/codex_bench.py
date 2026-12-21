@@ -229,7 +229,7 @@ async def run(args, header, rows):
     demo.parent.mkdir(parents=True)
     demo.write_text('---\nname: demo\ndescription: Demo\n---\nSynthetic check\n')
     digest = mixed.write_plan(plan, header, rows)
-    profile = loop_cost.ROOT / 'tests/loadgen/harness/codex.json'
+    profile = loop_cost.ROOT / 'harness-bench/loadgen/harness/codex.json'
     async with contextlib.AsyncExitStack() as stack:
         gen = await stack.enter_async_context(launch(root, 'generator.log', args.generator_cpus, args.loadgen,
             'run', '--plan', plan, '--out', ledger, '--harness', profile, '--cpus', str(args.generator_count)))

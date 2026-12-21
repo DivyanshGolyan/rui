@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"time"
 
-	"rui/tests/loadgen/clock"
+	"harnessbench/loadgen/clock"
 )
 
 const (

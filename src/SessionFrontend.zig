@@ -11189,10 +11189,8 @@ fn scrollToAnswer(fixture: FeedFixture, rows: []const FeedFixture.Row, side: fee
         if (std.mem.indexOf(u8, shown, answer) != null) return;
         const low: usize = @intCast(held.screen.feed.low.?.position - 1);
         const high: usize = @intCast(held.screen.feed.high.?.position);
-        const read = FeedPolicy.nextRead(held.self.feedState(), .allow_margin);
-        if (read == .scan) {
-            try fixture.page(.scan, &.{}, false, high == rows.len);
-        } else if (read == .fill_above and low != 0) {
+        const read = idleRead(&held.self);
+        if (read == .fill_above and low != 0) {
             try fixture.page(.fill_above, rows[low -| 16..low], low <= 16, false);
         } else if (read == .fill_below and high < rows.len) {
             try fixture.page(.fill_below, rows[high..@min(high + 16, rows.len)], false, high + 16 >= rows.len);

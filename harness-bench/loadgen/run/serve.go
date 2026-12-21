@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"time"
 
-	"rui/tests/loadgen/clock"
-	"rui/tests/loadgen/codec/responses"
-	"rui/tests/loadgen/core"
+	"harnessbench/loadgen/clock"
+	"harnessbench/loadgen/codec/responses"
+	"harnessbench/loadgen/core"
 )
 
 func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {

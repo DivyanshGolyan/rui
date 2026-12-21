@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"rui/tests/loadgen/codec/responses"
+	"harnessbench/loadgen/codec/responses"
 )
 
 type eofReader struct {

@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"rui/tests/loadgen/clock"
+	"harnessbench/loadgen/clock"
 )
 
 type ruiRequest struct {

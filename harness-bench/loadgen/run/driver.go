@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"rui/tests/loadgen/clock"
-	"rui/tests/loadgen/core"
-	"rui/tests/loadgen/users"
+	"harnessbench/loadgen/clock"
+	"harnessbench/loadgen/core"
+	"harnessbench/loadgen/users"
 )
 
 type (

@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"rui/tests/loadgen/core"
+	"harnessbench/loadgen/core"
 )
 
 const (
@@ -584,7 +584,7 @@ func reduceWithPython(t *testing.T, runPath, callsPath string) {
 	if err != nil {
 		t.Skip("python3 is missing")
 	}
-	ci, err := filepath.Abs(filepath.Join("..", "..", "..", "ci"))
+	ci, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "tests", "ci"))
 	if err != nil {
 		t.Fatal(err)
 	}

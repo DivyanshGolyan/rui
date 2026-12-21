@@ -520,7 +520,9 @@ pub const mysql_session = "SET NAMES utf8mb4 COLLATE utf8mb4_0900_bin" ++
     ",SESSION transaction_isolation='READ-COMMITTED'" ++
     // MySQL 8.4.13 (#3264): a hash join whose build side filters on the outer row reuses one outer row's
     // hash table for the next, so a dependent subquery answers wrongly; block_nested_loop=off avoids it.
-    ",SESSION optimizer_switch='block_nested_loop=off'";
+    // MySQL bug 121026 (#4760): a duplicate-weedout semijoin beside a NOT EXISTS can omit the weedout and
+    // repeat rows; duplicateweedout=off avoids it.
+    ",SESSION optimizer_switch='block_nested_loop=off,duplicateweedout=off'";
 
 const MysqlObjects = union(enum) { refused: []const u8, objects: []const Object };
 
