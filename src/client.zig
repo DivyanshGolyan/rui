@@ -6455,6 +6455,47 @@ test "CapturedRecord matches a binding only where every named field agrees" {
     try std.testing.expect(!captured.matchesBinding(.{ .target = .session_stop }));
 }
 
+test "routed reads clear stale replies on cancellation, invalid input and Store resolution failure" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    const file = try tmp.dir.createFile(io, "destination", .{});
+    defer file.close(io);
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const paths = try resolveClientPaths(io, path[0..try tmp.dir.realPath(io, &path)]);
+    const selected: Route = .{ .selected = path[0..try tmp.dir.realPathFile(io, "destination", &path)] };
+    const both = [_]Route{ selected, .{ .bound = &paths } };
+    var token: Cancellation = .{};
+    token.requestStop();
+    const Case = struct {
+        routes: []const Route,
+        cancellation: ?*const Cancellation = null,
+        key: []const u8 = "k",
+        session: []const u8,
+        key_error: anyerror,
+        action_error: anyerror,
+    };
+    for ([_]Case{
+        .{ .routes = &both, .cancellation = &token, .session = "s", .key_error = error.Cancelled, .action_error = error.Cancelled },
+        .{ .routes = &both, .key = "\xff", .session = "s", .key_error = error.InvalidKey, .action_error = error.InvalidTarget },
+        .{ .routes = &.{selected}, .session = "k7m2qx", .key_error = error.NotDir, .action_error = error.NotDir },
+    }) |case| for (case.routes) |route| {
+        const requests: Requests = .{ .io = io, .cancellation = case.cancellation };
+        var observation: ObservationBuffer = .{ .len = 1 };
+        try std.testing.expectError(case.key_error, requests.observeCommand(route, case.key, null, &observation, null, null));
+        try std.testing.expectEqual(0, observation.len);
+        var reply: ReplyBuffer = .{ .len = 1 };
+        try std.testing.expectError(case.key_error, requests.readResult(route, case.key, file, &reply));
+        try std.testing.expectEqual(0, reply.len);
+        inline for (.{ Requests.readActionArguments, Requests.readActionCallId }) |read| {
+            reply.len = 1;
+            try std.testing.expectError(case.action_error, read(requests, route, case.session, 1, file, &reply));
+            try std.testing.expectEqual(0, reply.len);
+        }
+    };
+}
+
 test "transport cancellation preserves caller capture and rejects before path access" {
     var token: Cancellation = .{};
     token.requestStop();
@@ -6466,16 +6507,10 @@ test "transport cancellation preserves caller capture and rejects before path ac
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), captured.file.handle);
     const file = captured.file;
     const address = try protocol_reply.MessageAddress.init("/never-open", "k7m2qx", "k");
-    var observation_buffer: ObservationBuffer = .{};
-    try std.testing.expectError(error.Cancelled, requests.observeCommand(.{ .selected = "/never-open" }, "k", null, &observation_buffer, null, null));
     try std.testing.expectError(error.Cancelled, requests.observeMessage(.{ .selected = "/never-open" }, &address));
-    try std.testing.expectError(error.Cancelled, requests.readResult(.{ .selected = "/never-open" }, "k", file, &buffer));
-    try std.testing.expectError(error.Cancelled, requests.readResult(.{ .selected = "/never-open" }, "k", file, &buffer));
     try std.testing.expectError(error.Cancelled, requests.inspectSession(.{ .selected = "/never-open" }, "s", .current, file, &buffer));
     try std.testing.expectError(error.Cancelled, requests.listSessions("/never-open", null, .{}, file, &buffer));
     try std.testing.expectError(error.Cancelled, requests.readAction("/never-open", "s", 1, 0, 0, file, &buffer));
-    try std.testing.expectError(error.Cancelled, requests.readActionArguments(.{ .selected = "/never-open" }, "s", 1, file, &buffer));
-    try std.testing.expectError(error.Cancelled, requests.readActionCallId(.{ .selected = "/never-open" }, "s", 1, file, &buffer));
     try std.testing.expectEqual(@as(usize, 0), buffer.len);
     std.debug.print("transport metadata: Requests={d} Cancellation={d}; existing window={d}; no transport heap/worker/queue\n", .{
         @sizeOf(Requests), @sizeOf(Cancellation), protocol.content_window_bytes,
