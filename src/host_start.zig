@@ -171,10 +171,7 @@ pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
     const gpa = memory.allocator();
-    const target = try savedPath(init, gpa, dir);
-    var directory = try std.Io.Dir.cwd().createDirPathOpen(init.io, std.fs.path.dirname(target).?, .{ .permissions = .fromMode(0o700) });
-    directory.close(init.io);
-    const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
+    const target = try savedWritePath(init, gpa, dir);
     const Edit = struct {
         init: std.process.Init,
         gpa: std.mem.Allocator,
@@ -187,11 +184,49 @@ pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const
             return editSaved(init_, ctx.gpa, ctx.path, ctx.value, ctx.expect, ctx.failure, current);
         }
     };
-    switch (try private_file.edit(init.io, target, buffer, Edit{ .init = init, .gpa = gpa, .path = path, .value = value, .expect = expect, .failure = failure }, Edit.apply, null)) {
+    switch (try saveSettings(init.io, gpa, target, Edit{ .init = init, .gpa = gpa, .path = path, .value = value, .expect = expect, .failure = failure })) {
         .committed => {},
         .unconfirmed => |cause| return cause,
     }
 }
+
+fn savedWritePath(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8) ![]const u8 {
+    const target = try savedPath(init, gpa, dir);
+    var directory = try std.Io.Dir.cwd().createDirPathOpen(init.io, std.fs.path.dirname(target).?, .{ .permissions = .fromMode(0o700) });
+    directory.close(init.io);
+    return target;
+}
+
+fn saveSettings(io: std.Io, gpa: std.mem.Allocator, target: []const u8, change: anytype) !private_file.Publication {
+    const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
+    return private_file.edit(io, target, buffer, change, @TypeOf(change).apply, null);
+}
+
+pub const SettingsDraft = struct {
+    const Document = @import("host_settings_command.zig").Document;
+    document: Document,
+    path: []const u8,
+    target: []const u8,
+
+    pub fn open(init: std.process.Init, arena: std.mem.Allocator, dir: []const u8) !SettingsDraft {
+        const target = try savedWritePath(init, arena, dir);
+        const document: Document = .{ .original = try private_file.readAlloc(init.io, target, arena, hs.max_document_bytes + 1) };
+        const path = try private_file.createDraft(init.io, arena, target, document.initial());
+        return .{ .document = document, .path = path, .target = target };
+    }
+
+    pub fn save(self: SettingsDraft, init: std.process.Init, arena: std.mem.Allocator, bytes: []const u8, failure: *start_report.Failure) !private_file.Publication {
+        const settings = try init.gpa.create(hs.Settings);
+        defer init.gpa.destroy(settings);
+        settings.* = .{};
+        defer settings.deinit();
+        var validation = checks;
+        validation.show_json_line = true;
+        try validateSaved(init, bytes, settings, validation, failure);
+        try hs.checkServedConnections(settings, failure);
+        return saveSettings(init.io, arena, self.target, Document.Replacement{ .document = self.document, .bytes = bytes });
+    }
+};
 
 pub const Restore = enum { restored, unchanged, no_checkpoint };
 
@@ -285,9 +320,13 @@ fn encodeSaved(init: std.process.Init, gpa: std.mem.Allocator, document: std.jso
     const bytes = try encoded(gpa, document);
     if (bytes.len > hs.max_document_bytes) return invalid(failure, "settings", "saved document exceeds the document byte bound");
     settings.deinit();
-    try hs.apply(settings, init.gpa, bytes, .file, checks, failure);
-    try detachedPaths(settings, failure);
+    try validateSaved(init, bytes, settings, checks, failure);
     return bytes;
+}
+
+fn validateSaved(init: std.process.Init, bytes: []const u8, settings: *hs.Settings, validation: hs.Checks, failure: *start_report.Failure) !void {
+    try hs.apply(settings, init.gpa, bytes, .file, validation, failure);
+    try detachedPaths(settings, failure);
 }
 
 fn newConnectionKeyPath(init: std.process.Init, gpa: std.mem.Allocator, parent: []const u8, name: []const u8) ![]const u8 {
@@ -1407,6 +1446,11 @@ pub noinline fn readDocument(init: std.process.Init, source: []const u8, setting
     _ = try readDocumentAt(init, source, settings, failure);
 }
 
+pub fn readPrivateDocument(io: std.Io, path: []const u8, buffer: []u8, failure: *start_report.Failure) error{SettingsInvalid}![]const u8 {
+    const bytes = private_file.read(io, path, buffer) catch return invalid(failure, "settings", "must be a readable private file within the document byte bound");
+    return bytes orelse return invalid(failure, "settings", "file does not exist");
+}
+
 fn readDocumentAt(init: std.process.Init, source: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !bool {
     if (std.mem.eql(u8, source, "-")) return readPipeAt(init, .stdin(), settings, failure);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
@@ -1416,8 +1460,7 @@ fn readDocumentAt(init: std.process.Init, source: []const u8, settings: *hs.Sett
     const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
     var cwd: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = if (std.fs.path.isAbsolute(source)) source else try std.fs.path.join(gpa, &.{ cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)], source });
-    const bytes = private_file.read(init.io, path, buffer) catch return invalid(failure, "settings", "must be a readable private file within the document byte bound");
-    const document = bytes orelse return invalid(failure, "settings", "file does not exist");
+    const document = try readPrivateDocument(init.io, path, buffer, failure);
     try hs.apply(settings, init.gpa, document, .file, checks, failure);
     const json = try parse(gpa, document, failure);
     return json.object.contains("providers");

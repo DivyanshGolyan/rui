@@ -1240,6 +1240,7 @@ fn hostSettings(init: std.process.Init, command: cli_args.Command, parsed: *cons
             failure = .init(.settings_invalid, "private launch protocol requires its matching check or start entry");
             return writeAttemptRefusal(init.io, attempt, &failure, .invalid);
         },
+        .edit_document => return editSettings(init, selected, &output.interface),
         .list_paths => return host_start.listPaths(&output.interface),
         .check => |check| {
             const settings = try std.heap.c_allocator.create(host_settings.Settings);
@@ -1275,6 +1276,81 @@ fn hostSettings(init: std.process.Init, command: cli_args.Command, parsed: *cons
             };
         },
     }
+}
+
+fn runSettingsEditor(io: std.Io, command: []const u8, path: []const u8) bool {
+    var child = std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", command, "rui", path } }) catch return false;
+    defer child.kill(io);
+    return (child.wait(io) catch return false).success();
+}
+
+fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Writer) !void {
+    const command = @import("host_settings_command.zig");
+    const io = init.io;
+    var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const editor = command.editor(init.environ_map.get("VISUAL"), init.environ_map.get("EDITOR"));
+    const invocation = try std.fmt.allocPrint(arena, "exec {s} \"$1\"", .{editor});
+    const buffer = try arena.alloc(u8, host_settings.max_document_bytes + 1);
+    const draft = try host_start.SettingsDraft.open(init, arena, selected);
+    var errors: std.Io.File.Writer = .init(.stderr(), io, &.{});
+    const notice = &errors.interface;
+    const confirmation: ?[]const u8 = done: {
+        errdefer notice.print("Edit file: {f}\n", .{std.zig.fmtString(draft.path)}) catch |err| stderr.diagnostic("Could not report the edit file ({s}).\n", .{@tagName(caller_error.of(err))});
+        var failure: start_report.Failure = undefined;
+        const stdin = std.Io.File.stdin();
+        next: switch (@as(command.Document.Effect, .open)) {
+            .open => continue :next draft.document.step(.{ .editor_succeeded = runSettingsEditor(io, invocation, draft.path) }),
+            .editor_failed => {
+                recordExit(.environment);
+                try notice.writeAll("rui: The editor failed. Settings were not saved.\n");
+                const bytes = try host_start.readPrivateDocument(io, draft.path, buffer, &failure);
+                if (draft.document.step(.{ .draft = bytes }) == .unchanged) break :done null;
+                return error.Reported;
+            },
+            .read => {
+                const bytes = host_start.readPrivateDocument(io, draft.path, buffer, &failure) catch
+                    continue :next draft.document.step(.{ .invalid = try stdin.isTty(io) });
+                continue :next draft.document.step(.{ .draft = bytes });
+            },
+            .unchanged => break :done "Settings unchanged. Nothing saved.\n",
+            .validate => |bytes| {
+                const result = draft.save(init, arena, bytes, &failure) catch |err| switch (err) {
+                    error.SettingsInvalid => continue :next draft.document.step(.{ .invalid = try stdin.isTty(io) }),
+                    error.ContentChanged => {
+                        recordExit(.refused);
+                        try notice.writeAll("rui: host.json changed while editing. Settings were not saved.\n");
+                        return error.Reported;
+                    },
+                    else => return err,
+                };
+                switch (result) {
+                    .committed => break :done "Settings saved. They take effect the next time the Host starts.\n",
+                    .unconfirmed => |cause| {
+                        recordExit(.unconfirmed);
+                        try notice.print("rui: host.json was replaced but the save could not be confirmed ({s}).\n", .{@tagName(caller_error.of(cause))});
+                        return error.Reported;
+                    },
+                }
+            },
+            .ask => {
+                try @import("host_launch.zig").writeSentence(notice, .save, &failure);
+                try notice.writeAll("Edit again? [Y/n] ");
+                var line: [128]u8 = undefined;
+                var input = stdin.readerStreaming(io, &line);
+                continue :next draft.document.step(.{ .answer = try input.interface.takeDelimiter('\n') });
+            },
+            .refuse => return writeAttemptRefusal(io, .save, &failure, .invalid),
+            .declined => {
+                recordExit(.invalid);
+                return error.Reported;
+            },
+        }
+    };
+    try std.Io.Dir.cwd().deleteFile(io, draft.path);
+    try output.writeAll(confirmation orelse return error.Reported);
 }
 
 fn host(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
