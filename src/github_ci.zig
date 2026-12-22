@@ -824,9 +824,8 @@ test "GitHub CI delivers confirmed runs and jobs during GraphQL exhaustion and r
 
         pub fn run(self: *PollPeer) anyerror!void {
             defer self.done.store(true, .release);
-            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer storage.deinit();
-            const a = storage.allocator();
+            const client = self.client;
+            const a = client.memory;
             const pr = try @import("github_target.zig").parse("https://github.com/a/b/pull/3");
             const args = try std.json.parseFromSliceLeaky(Value, a, "{\"only\":[\"workflow_run\",\"workflow_job\"]}", .{});
             const sub = (try @import("github_selector.zig").parse(a, args, .pull_request)).ok;
@@ -836,13 +835,9 @@ test "GitHub CI delivers confirmed runs and jobs during GraphQL exhaustion and r
             for ([_]Text{ linked ++ "," ++ unlinked, unlinked ++ "," ++ linked }) |runs| {
                 const page = try std.fmt.allocPrint(a, "{{\"total_count\":2,\"workflow_runs\":[{s}]}}", .{runs});
                 for ([_]Text{ "workflow_run", "workflow_job" }, [_]Text{ "id", "run_id" }) |event, id_field| {
-                    const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
-                    const url = self.peer.url();
-                    var limits: @import("github_client.zig").Limits = .{ .graphql = 2_000_000_120 };
-                    var cache = @import("github_rest_cache.zig").init(a);
-                    defer cache.clear();
-                    var client: @import("github_client.zig").Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = a, .origin = url[0 .. url.len - "/v1/responses".len], .poll_time = limits.graphql - 1 };
-                    const reader: ScopedFixture = .{ .body = page, .graphql_client = &client };
+                    client.limits.graphql = 2_000_000_120;
+                    client.poll_time = client.limits.graphql - 1;
+                    const reader: ScopedFixture = .{ .body = page, .graphql_client = client };
                     var progress: Progress = .{};
                     var previous: []const Observation = &.{};
                     for ([_]i64{ 1, 2 }) |run_id| {
@@ -853,7 +848,7 @@ test "GitHub CI delivers confirmed runs and jobs during GraphQL exhaustion and r
                         try std.testing.expectEqual(run_id, (try wire.field(row, id_field)).integer);
                         try std.testing.expectEqual(run_id == 1, (progress.runs orelse current)[0].workflow_pending);
                         previous = current;
-                        client.poll_time = limits.graphql;
+                        client.poll_time = client.limits.graphql;
                     }
                 }
             }

@@ -92,9 +92,24 @@ pub const Fetch = struct {
     path: Text,
     buffer: @import("github_reply.zig").Reply.PathBuffer = undefined,
 
+    pub fn reuse(self: *const Fetch, mode: Read) ?Response {
+        if (mode == .fresh) return null;
+        const i = self.cache.find(self.path) orelse return null;
+        if (!self.cache.entries[i].current) return null;
+        return self.cache.moveToEnd(i).reply;
+    }
+
     pub fn validator(self: *const Fetch) ?Text {
         const i = self.cache.find(self.path) orelse return null;
         return self.cache.entries[i].reply.etag;
+    }
+
+    pub fn discardValidator(self: *const Fetch) void {
+        const i = self.cache.find(self.path) orelse return;
+        const reply = &self.cache.entries[i].reply;
+        const tag = reply.etag orelse return;
+        @import("secret_value.zig").wipeAndFree(self.cache.allocator, tag, .fromByteUnits(1), @returnAddress());
+        reply.etag = null;
     }
 
     pub fn follow(self: *Fetch, target: Text) void {
@@ -105,15 +120,9 @@ pub const Fetch = struct {
 };
 
 pub const Read = enum { shared, fresh };
-const Request = union(enum) { reuse: Response, fetch: Fetch };
 
-pub fn request(self: *Cache, path: Text, read: Read) Request {
-    if (read == .shared) {
-        if (self.find(path)) |i| {
-            if (self.entries[i].current) return .{ .reuse = self.moveToEnd(i).reply };
-        }
-    }
-    return .{ .fetch = .{ .cache = self, .path = path } };
+fn request(self: *Cache, path: Text) Fetch {
+    return .{ .cache = self, .path = path };
 }
 
 fn validTag(tag: Text) bool {
@@ -124,7 +133,7 @@ fn validTag(tag: Text) bool {
 }
 
 pub fn copy(allocator: Allocator, reply: Response) !Response {
-    var result: Response = .{ .status = reply.status, .body = try allocator.dupe(u8, reply.body), .link_from_cache = reply.link_from_cache };
+    var result: Response = .{ .status = reply.status, .body = try allocator.dupe(u8, reply.body) };
     errdefer result.deinit(allocator);
     inline for (retained_fields) |field| {
         if (@field(reply, field)) |value| @field(result, field) = try allocator.dupe(u8, value);
@@ -158,7 +167,6 @@ pub fn accept(self: *Cache, arena: Allocator, path: Text, response: *Response) !
         const candidate = if (std.mem.startsWith(u8, tag, "W/")) sent else std.mem.cutPrefix(u8, sent, "W/") orelse sent;
         if (!std.mem.eql(u8, tag, candidate)) return error.InvalidResponse;
     }
-    entry.reply.link_from_cache = response.link == null and entry.reply.link != null;
     var saved = entry.reply;
     var changed = false;
     inline for (retained_fields) |field| {
@@ -180,12 +188,12 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
     var cache = Cache.init(a);
     defer cache.clear();
     const path = "/repos/a/b/issues?page=1";
-    const moved = "/repositories/44/issues?page=1";
+    const next = "<https://api.github.com/repos/a/b/issues?page=2>; rel=\"next\"";
     const weak = "W/\"first tag\"";
     const strong = "\"second\"";
     const Case = struct {
-        key: Text = path,
-        redirect: ?Text = null,
+        link: ?Text = null,
+        continuation: ?Text = null,
         before: ?Text,
         status: u16,
         tag: ?Text = null,
@@ -197,15 +205,10 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
         origin: Text = "host",
     };
     for ([_]Case{
-        .{ .redirect = moved, .before = null, .status = 200, .tag = weak, .body = "old repo", .want = "old repo" },
         .{ .before = null, .status = 304, .tag = weak, .invalid = true },
-        .{ .key = "/repositories/44/issues?page=2", .before = null, .status = 304, .tag = weak, .invalid = true },
-        .{ .redirect = moved, .before = weak, .status = 304, .want = "old repo" },
-        .{ .before = null, .status = 200, .tag = weak, .body = "reused name", .want = "reused name" },
-        .{ .key = moved, .before = weak, .status = 304, .want = "old repo" },
-        .{ .before = weak, .status = 304, .want = "reused name" },
-        .{ .before = weak, .status = 200, .tag = weak, .body = "first", .want = "first" },
-        .{ .before = weak, .status = 304, .want = "first" },
+        .{ .before = null, .status = 200, .tag = weak, .body = "first", .want = "first" },
+        .{ .before = weak, .status = 304, .link = next, .continuation = next, .want = "first" },
+        .{ .before = weak, .status = 304, .continuation = next, .want = "first" },
         .{ .before = weak, .status = 200, .tag = strong, .body = "second", .want = "second" },
         .{ .before = strong, .status = 304, .tag = strong, .want = "second" },
         .{ .before = strong, .status = 304, .tag = "W/" ++ strong, .want = "second" },
@@ -224,44 +227,23 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
         .{ .before = null, .status = 304, .token = "two", .login = "b", .origin = "other", .invalid = true },
     }) |case| {
         cache.bind(case.origin, case.login, case.token);
-        var fetch = cache.request(case.key, .shared).fetch;
-        if (case.redirect) |target| fetch.follow(target);
-        const tag = fetch.validator();
+        const tag = cache.request(path).validator();
         if (case.before) |expected| try std.testing.expectEqualStrings(expected, tag.?) else try std.testing.expect(tag == null);
-        try std.testing.expect(cache.request("/repos/a/b/issues?page=2", .shared).fetch.validator() == null);
+        try std.testing.expect(cache.request("/repos/a/b/issues?page=2").validator() == null);
         var response: Response = .{ .status = case.status, .body = try a.dupe(u8, case.body), .etag = if (case.tag) |value| try a.dupe(u8, value) else null };
         defer response.deinit(a);
-        const result = cache.accept(a, fetch.path, &response);
+        if (case.link) |header| response.link = try a.dupe(u8, header);
+        const result = cache.accept(a, path, &response);
         if (case.invalid) {
             try std.testing.expectError(error.InvalidResponse, result);
-            try std.testing.expect(cache.request(fetch.path, .shared).fetch.validator() == null);
+            try std.testing.expect(cache.request(path).validator() == null);
         } else {
             try result;
             try std.testing.expectEqualStrings(case.want, response.body);
+            try std.testing.expectEqualDeep(case.continuation, @as(?Text, response.link));
             try std.testing.expectEqual(if (case.status == 304) @as(u16, 200) else case.status, response.status);
         }
         cache.endPoll();
-    }
-}
-
-test "GitHub conditional REST cache replays and retains a continuation added on revalidation" {
-    const a = std.testing.allocator;
-    var cache = Cache.init(a);
-    defer cache.clear();
-    const path = "/repos/a/b/issues?per_page=100&page=1";
-    const next = "<https://api.github.com/repos/a/b/issues?per_page=100&page=2>; rel=\"next\"";
-    const tag = "\"page\"";
-    try cache.store(path, .{ .status = 200, .etag = @constCast(tag), .body = @constCast("[1]") });
-    const before = cache.retained();
-    for ([_]?Text{ next, null }) |header| {
-        cache.endPoll();
-        try std.testing.expectEqualStrings(tag, cache.request(path, .shared).fetch.validator().?);
-        var response: Response = .{ .status = 304, .body = &.{}, .link = if (header) |h| try a.dupe(u8, h) else null };
-        defer response.deinit(a);
-        try cache.accept(a, path, &response);
-        try std.testing.expectEqualStrings(next, response.link orelse return error.MissingContinuation);
-        try std.testing.expectEqualStrings("[1]", response.body);
-        try std.testing.expectEqual(before + next.len, cache.retained());
     }
 }
 
@@ -281,7 +263,7 @@ test "GitHub conditional REST cache revalidates active heads after more changes 
         try cache.store(path, reply);
         cache.endPoll();
         for ([_]Text{ shared, path }) |key| {
-            try std.testing.expectEqualStrings(tag, cache.request(key, .shared).fetch.validator() orelse return error.MissingValidator);
+            try std.testing.expectEqualStrings(tag, cache.request(key).validator() orelse return error.MissingValidator);
             var fresh: Response = .{ .status = 304, .body = &.{} };
             defer fresh.deinit(a);
             try cache.accept(a, key, &fresh);
@@ -303,19 +285,20 @@ test "GitHub conditional REST cache evicts the least recently used pages to stay
     for ([_]Text{ "/small", "/big", "/medium" }, [_]usize{ 64, big.len, big.len - 32 }) |path, length| {
         response.body = big[0..length];
         try cache.accept(a, path, &response);
-        try std.testing.expect(cache.request("/small", .shared) == .reuse);
+        try std.testing.expect(cache.request("/small").reuse(.shared) != null);
         try std.testing.expect(cache.retained() <= max_bytes);
     }
     cache.endPoll();
-    try std.testing.expect(cache.request("/small", .shared).fetch.validator() != null);
-    try std.testing.expect(cache.request("/big", .shared).fetch.validator() == null);
-    try std.testing.expect(cache.request("/medium", .shared).fetch.validator() != null);
+    try std.testing.expect(cache.request("/small").validator() != null);
+    try std.testing.expect(cache.request("/big").validator() == null);
+    try std.testing.expect(cache.request("/medium").validator() != null);
     response.body = big[0..128];
     try cache.accept(a, "/big", &response);
-    try std.testing.expect(cache.request("/big", .shared) == .reuse);
-    try std.testing.expectEqualStrings("\"tag\"", cache.request("/big", .fresh).fetch.validator().?);
+    try std.testing.expect(cache.request("/big").reuse(.shared) != null);
+    try std.testing.expect(cache.request("/big").reuse(.fresh) == null);
+    try std.testing.expectEqualStrings("\"tag\"", cache.request("/big").validator().?);
     cache.endPoll();
-    try std.testing.expect(cache.request("/big", .shared).fetch.validator() != null);
+    try std.testing.expect(cache.request("/big").validator() != null);
     const room = max_bytes - cache.retained() - "/fill".len - response.etag.?.len;
     response.body = big[0..room];
     try cache.store("/fill", response);

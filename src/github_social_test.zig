@@ -119,6 +119,49 @@ const note =
     \\{"id":8,"html_url":"https://github.com/a/b/issues/7#issuecomment-8","user":{"login":"alice","type":"User"},"body":"hello"}
 ;
 
+test "GitHub conditional REST social sources follow a renamed repository through 304 replies" {
+    const PollPeer = @import("github_subscription.zig").PollPeer;
+    const Peer = @import("http").testing.Peer;
+    const list = "?state=all&sort=created&direction=desc&per_page=100&page=1";
+    const cases = comptime [_]struct { Text, Text, Text, Text }{
+        .{ "/issues/7", "issues", "/repositories/44/issues/7", open },
+        .{ "", "issues", api ++ "/issues" ++ list, "[" ++ open ++ "]" },
+        .{ "", "pull_request", api ++ "/pulls" ++ list, "[" ++ pullChild("7", first, "false", "open") ++ "]" },
+        .{ "/issues/7", "issue_comment", api ++ "/issues/7/comments?per_page=100&page=1", "[" ++ note ++ "]" },
+        .{ "/issues/7#issuecomment-8", "issue_comment", api ++ "/issues/comments/8", note },
+        .{ "/pull/7", "pull_request_review_comment", api ++ "/pulls/7/comments?per_page=100&page=1", "[" ++ root ++ "]" },
+        .{ "/issues/7", "reaction", api ++ "/issues/7/reactions?per_page=100&page=1", "[{\"id\":4,\"user\":{\"login\":\"b\"},\"content\":\"heart\"}]" },
+    };
+    try PollPeer.exercise(struct {
+        pub fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const path = stream.path.items;
+            if (std.mem.cutPrefix(u8, path, "/repos/old/name")) |suffix| {
+                var buf: [256]u8 = undefined;
+                const moved = std.fmt.bufPrint(&buf, "{s}{s}", .{ if (std.mem.eql(u8, suffix, "/issues/7")) "/repositories/44" else api, suffix }) catch unreachable;
+                return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = moved }});
+            }
+            if (std.mem.eql(u8, stream.if_none_match.items, "\"saved\"")) return peer.respond(stream, 304, "");
+            if (stream.index < 2 * (cases.len + 1)) for (cases) |case| {
+                if (std.mem.eql(u8, path, case[2])) return peer.respondHeaders(stream, 200, case[3], &.{.{ .name = "etag", .value = "\"saved\"" }});
+            };
+            peer.respond(stream, 400, "");
+        }
+
+        pub fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            const a = self.client.memory;
+            for (0..2) |_| {
+                defer self.client.endPoll();
+                inline for (cases) |case| {
+                    const rows = try observe(a, self.client, try parse("https://github.com/old/name" ++ case[0]), case[1], null);
+                    try expect(rows.len == 1);
+                    try expect(std.mem.indexOf(u8, try std.json.Stringify.valueAlloc(a, rows[0].payload, .{}), web ++ "/") != null);
+                }
+            }
+        }
+    }, 4 * (cases.len + 1), null);
+}
+
 test "GitHub social reaction belongs to the exact anchored comment and has removal behavior" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
@@ -395,7 +438,6 @@ const LargeComments = struct {
     pub fn get(self: *LargeComments, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
         var path: [100]u8 = undefined;
         try equal(try std.fmt.bufPrint(&path, api ++ "/issues/7/comments?per_page=100&page={d}", .{self.issued / 100 + 1}), endpoint.resource);
-        if (self.issued == 900) return .{ .status = 200, .body = try arena.dupe(u8, "[]") };
         const bytes = try arena.alloc(u8, 100 * (body.len + 200));
         bytes[0] = '[';
         var used: usize = 1;
@@ -410,7 +452,8 @@ const LargeComments = struct {
         self.issued += 100;
         bytes[used - 1] = ']';
         @memset(bytes[used..], ' ');
-        return .{ .status = 200, .body = bytes };
+        const next = "<https://api.github.com" ++ api ++ "/issues/7/comments?per_page=100&page={d}>; rel=\"next\"";
+        return .{ .status = 200, .body = bytes, .link = if (self.issued == 900) null else try std.fmt.allocPrint(arena, next, .{self.issued / 100 + 1}) };
     }
 
     pub fn append(self: *LargeComments, item: Observation) !void {

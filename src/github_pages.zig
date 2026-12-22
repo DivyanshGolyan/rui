@@ -1,6 +1,5 @@
 const std = @import("std");
 const transport = @import("github_transport.zig");
-const Reply = @import("github_reply.zig").Reply;
 const Target = @import("github_target.zig").Target;
 const link = @import("github_rest_link.zig");
 const watch = @import("github_pr_watch.zig");
@@ -10,8 +9,7 @@ const invalid = error.InvalidResponse;
 const fmt = std.fmt.allocPrint;
 
 pub fn decode(comptime T: type, arena: Allocator, response: transport.Response) !T {
-    const reply: Reply = .{ .status = response.status, .retry_after = response.retry_after, .rate_remaining = response.rate_remaining, .rate_reset = response.rate_reset };
-    try reply.admit();
+    try response.reply().admit();
     return std.json.parseFromSliceLeaky(T, arena, response.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return invalid,
@@ -48,14 +46,16 @@ pub const Pages = struct {
         if (self.page > watch.observation_page_limit) return error.IncompleteObservation;
         const arena = self.arena;
         const path = try fmt(arena, "{s}{s}per_page={d}&page={d}", .{ self.path, if (std.mem.indexOfScalar(u8, self.path, '?') == null) "?" else "&", link.page_size, self.page });
-        var reply: transport.Response = try client.get(arena, .{ .resource = path });
+        const cached = comptime std.meta.hasMethod(@TypeOf(client), "fetch");
+        var fetch: @import("github_rest_cache.zig").Fetch = undefined;
+        var reply = if (cached) try client.fetch(arena, .{ .resource = path }, .shared, &fetch) else try client.get(arena, .{ .resource = path });
         defer reply.deinit(arena);
         const rows = try decode([]const T, arena, reply);
         if (rows.len > link.page_size) return invalid;
         const more = if (reply.link) |header| try link.validate(header, path, .{ .sequential = self.page }) else false;
         if (more and rows.len == 0) return invalid;
-        const probe = rows.len == link.page_size and (reply.link == null or reply.link_from_cache);
-        self.done = !more and !probe;
+        if (cached and !more and rows.len == link.page_size) fetch.discardValidator();
+        self.done = !more;
         self.page += 1;
         return rows;
     }
@@ -93,7 +93,7 @@ test "GitHub pages follow named and numeric links and retain decoded strings aft
     }
 }
 
-test "GitHub pages distinguish empty, full, oversized and incomplete lists" {
+test "GitHub pages distinguish empty, full and oversized lists" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
@@ -104,13 +104,11 @@ test "GitHub pages distinguish empty, full, oversized and incomplete lists" {
         var pages = try Fixture.pages(a);
         try std.testing.expectError(invalid, pages.next(u8, Fixture{ .body = large, .header = header }));
         try std.testing.expectEqual(link.page_size, (try pages.next(u8, Fixture{ .body = full, .header = header })).?.len);
-        try std.testing.expectEqual(0, (try pages.next(u8, Fixture{})).?.len);
+        if (header != null) try std.testing.expectEqual(0, (try pages.next(u8, Fixture{})).?.len);
         try std.testing.expect(try pages.next(u8, Fixture{}) == null);
     }
     var pages = try Fixture.pages(a);
     try std.testing.expectError(invalid, pages.next(u8, Fixture{ .header = Fixture.named }));
-    for (0..watch.observation_page_limit) |_| _ = try pages.next(u8, Fixture{ .body = full });
-    try std.testing.expectError(error.IncompleteObservation, pages.next(u8, Fixture{}));
 }
 
 test "GitHub pages reject HTTP failures and malformed JSON without advancing" {
@@ -158,75 +156,46 @@ test "GitHub GET redirects preserve pagination, final replies and the original A
     const Peer = @import("http").testing.Peer;
     const first = "/repositories/44/issues?per_page=100&page=1";
     const second = "/repos/new/name/issues?per_page=100&page=2";
-    const Reads = struct {
-        peer: *Peer,
-        other: *Peer,
-        origin: Text,
-        deadline: transport.Deadline,
-        cancel: std.atomic.Value(bool) = .init(false),
-        done: std.atomic.Value(bool) = .init(false),
-        const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
-
-        fn respond(peer: *Peer, stream: *Peer.Stream) void {
-            const other: *Peer = @ptrCast(@alignCast(peer.options.context.?));
+    const repeated: [link.page_size - 1][2]u8 = @splat("2,".*);
+    const full = comptime "[" ++ std.mem.asBytes(&repeated) ++ "2]";
+    const PollPeer = @import("github_subscription.zig").PollPeer;
+    const other = try Peer.start(std.testing.allocator, .{});
+    defer other.stop();
+    try PollPeer.exercise(struct {
+        pub fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const destination: *Peer = @ptrCast(@alignCast(peer.options.context.?));
             const path = stream.path.items;
             if (std.mem.eql(u8, path, Fixture.path ++ "?per_page=100&page=1")) return peer.respondHeaders(stream, 301, "moved", &.{.{ .name = "location", .value = first }});
             if (std.mem.eql(u8, path, first)) return peer.respondHeaders(stream, 200, "[1]", &.{.{ .name = "link", .value = "<https://api.github.com" ++ second ++ ">; rel=\"next\"" }});
             if (std.mem.eql(u8, path, Fixture.path ++ "?per_page=100&page=2")) return peer.respondHeaders(stream, 302, "", &.{.{ .name = "location", .value = "../../new/name/issues?per_page=100&page=2" }});
-            if (std.mem.eql(u8, path, second)) return peer.respondHeaders(stream, 200, "[2]", &.{.{ .name = "link", .value = "<https://api.github.com" ++ first ++ ">; rel=\"prev\"" }});
+            if (std.mem.eql(u8, path, second)) return peer.respondHeaders(stream, 200, full, &.{ .{ .name = "etag", .value = "\"last\"" }, .{ .name = "link", .value = "<https://api.github.com" ++ first ++ ">; rel=\"prev\"" } });
             if (std.mem.eql(u8, path, "/repos/a/b/limits")) return peer.respondHeaders(stream, 308, "", &.{.{ .name = "location", .value = "/moved/limits" }});
             if (std.mem.eql(u8, path, "/moved/limits")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = "again" }});
             if (std.mem.eql(u8, path, "/moved/again")) return peer.respondHeaders(stream, 403, "{}", &.{.{ .name = "retry-after", .value = "90" }});
             if (std.mem.eql(u8, path, "/graphql")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = "/user" }});
-            if (std.mem.eql(u8, path, "/user")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = other.url() }});
+            if (std.mem.eql(u8, path, "/user")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = destination.url() }});
             peer.respond(stream, 404, "");
         }
 
-        fn get(self: *@This(), a: Allocator, endpoint: transport.Endpoint) !transport.Response {
-            return transport.getForTest(a, std.testing.io, &secret, endpoint, null, self.deadline, &self.cancel, self.origin);
-        }
-
-        fn run(self: *@This()) anyerror!void {
+        pub fn run(self: *PollPeer) anyerror!void {
             defer self.done.store(true, .release);
-            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer storage.deinit();
-            const a = storage.allocator();
+            const client = self.client;
+            const a = client.memory;
             var pages = try Fixture.pages(a);
-            for ([_]u8{ 1, 2 }) |number| try std.testing.expectEqualSlices(u8, &.{number}, (try pages.next(u8, self)).?);
-            try std.testing.expect(try pages.next(u8, self) == null);
-            var limited = try self.get(std.testing.allocator, .{ .resource = "/repos/a/b/limits" });
-            defer limited.deinit(std.testing.allocator);
-            try std.testing.expectError(error.RateLimited, decode(std.json.Value, a, limited));
-            try std.testing.expectError(error.CrossOriginRedirectRefused, self.get(std.testing.allocator, .identity));
-            var post = try transport.readMergeQueueForTest(a, std.testing.io, &secret, .{ .owner = "a", .repo = "b", .number = 1 }, self.deadline, &self.cancel, self.origin);
+            try std.testing.expectEqualSlices(u8, &.{1}, (try pages.next(u8, client)).?);
+            try std.testing.expectEqualSlices(u8, &@as([link.page_size]u8, @splat(2)), (try pages.next(u8, client)).?);
+            var shared = try client.get(a, .{ .resource = second });
+            defer shared.deinit(a);
+            try std.testing.expectEqualStrings(full, shared.body);
+            try std.testing.expect(try pages.next(u8, client) == null);
+            try std.testing.expectError(error.CrossOriginRedirectRefused, client.get(std.testing.allocator, .identity));
+            var post = try client.graphql(a, .{ .merge_queue = .{ .owner = "a", .repo = "b", .number = 1 } });
             defer post.deinit(a);
             try std.testing.expectEqual(307, post.status);
+            var limited = try client.get(std.testing.allocator, .{ .resource = "/repos/a/b/limits" });
+            defer limited.deinit(std.testing.allocator);
+            try std.testing.expectError(error.RateLimited, decode(std.json.Value, a, limited));
         }
-
-        fn step(self: *@This()) !bool {
-            try self.peer.pump();
-            try self.other.pump();
-            return self.done.load(.acquire);
-        }
-    };
-    const io = std.testing.io;
-    const other = try Peer.start(std.testing.allocator, .{});
-    defer other.stop();
-    const peer = try Peer.start(std.testing.allocator, .{ .on_request = Reads.respond, .context = other });
-    defer peer.stop();
-    var reads: Reads = .{
-        .peer = peer,
-        .other = other,
-        .origin = peer.url()[0 .. peer.url().len - "/v1/responses".len],
-        .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }),
-    };
-    var pending = try std.Io.concurrent(io, Reads.run, .{&reads});
-    @import("test_poll").waitUntil(io, reads.deadline, &reads, Reads.step) catch |err| {
-        reads.cancel.store(true, .release);
-        _ = pending.cancel(io) catch {};
-        return err;
-    };
-    try pending.await(io);
+    }, 9, other);
     try std.testing.expectEqual(0, other.seen.connections);
-    try std.testing.expectEqual(9, peer.seen.requests);
 }

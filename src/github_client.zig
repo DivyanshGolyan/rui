@@ -68,28 +68,28 @@ pub const Client = struct {
     }
 
     pub fn get(self: *Client, arena: Allocator, endpoint: transport.Endpoint) !Response {
-        return self.fetch(arena, endpoint, .shared);
+        var fetch_state: Cache.Fetch = undefined;
+        return self.fetch(arena, endpoint, .shared, &fetch_state);
     }
 
     pub fn getFresh(self: *Client, arena: Allocator, endpoint: transport.Endpoint) !Response {
-        return self.fetch(arena, endpoint, .fresh);
+        var fetch_state: Cache.Fetch = undefined;
+        return self.fetch(arena, endpoint, .fresh, &fetch_state);
     }
 
-    fn fetch(self: *Client, arena: Allocator, endpoint: transport.Endpoint, mode: Cache.Read) !Response {
+    pub fn fetch(self: *Client, arena: Allocator, endpoint: transport.Endpoint, mode: Cache.Read, fetch_state: *Cache.Fetch) !Response {
         if (self.revoked) return error.AuthenticationFailed;
-        var buffer: transport.Endpoint.PathBuffer = undefined;
-        const path = try endpoint.path(&buffer);
+        const path = try endpoint.path(fetch_state.buffer[0..@sizeOf(transport.Endpoint.PathBuffer)]);
         self.cache.bind(if (test_hooks) self.origin orelse "" else "", self.login, self.secret.bytes);
-        var fetch_state = switch (self.cache.request(path, mode)) {
-            .reuse => |saved| return Cache.copy(arena, saved),
-            .fetch => |pending| pending,
-        };
+        fetch_state.cache = self.cache;
+        fetch_state.path = path;
+        if (fetch_state.reuse(mode)) |saved| return Cache.copy(arena, saved);
         errdefer self.cache.forget(fetch_state.path);
         try self.check(.rest);
         var response = if (test_hooks and self.origin != null)
-            try transport.getForTest(arena, self.io, self.secret, endpoint, &fetch_state, self.deadline, self.cancel, self.origin.?)
+            try transport.getForTest(arena, self.io, self.secret, endpoint, fetch_state, self.deadline, self.cancel, self.origin.?)
         else
-            try transport.get(arena, self.io, self.secret, endpoint, &fetch_state, self.deadline, self.cancel);
+            try transport.get(arena, self.io, self.secret, endpoint, fetch_state, self.deadline, self.cancel);
         errdefer response.deinit(arena);
         try self.inspect(.rest, response);
         try self.cache.accept(arena, fetch_state.path, &response);
