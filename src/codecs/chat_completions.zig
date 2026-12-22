@@ -650,7 +650,11 @@ const Steps = struct {
 };
 
 fn nonEmpty(member: *const Member) anyerror!?Range {
-    const range = (try member.optionalString()) orelse return null;
+    return nonEmptyRange(try member.optionalString());
+}
+
+fn nonEmptyRange(value: ?Range) ?Range {
+    const range = value orelse return null;
     return if (range.length == 0) null else range;
 }
 
@@ -706,10 +710,14 @@ fn eventOf(ordinal: u64, scratch: *InterpretScratch, data: []const u8, indices: 
     try scratch.reader.read(data, &scratch.scan);
     const scan = &scratch.scan;
     if (scan.value(.@"error").count != 0) return .failed;
-    const meta = try metaOf(scan);
+    var meta = try metaOf(scan);
     const steps = try Steps.of(scan);
     const total = steps.total();
-    if (total == 0) return .{ .chunk = .{ .meta = meta, .step = null } };
+    if (total == 0) {
+        meta.id = nonEmptyRange(meta.id);
+        meta.model = nonEmptyRange(meta.model);
+        return .{ .chunk = .{ .meta = meta, .step = null } };
+    }
     return .{ .chunk = .{ .meta = meta, .step = .{ .what = try steps.at(scan, ordinal, indices), .last = ordinal + 1 == total } } };
 }
 
@@ -1187,12 +1195,30 @@ fn invalid(comptime reason: Reason) []const u8 {
 
 test "CC-6 each chunk's steps close and open whole documents, one step per pass, in the stream's order" {
     const call_open = "{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\"}}";
+    const annotation =
+        \\{"id":"","object":"","created":0,"model":"","choices":[{"index":0,"finish_reason":null,"content_filter_results":{}}],"usage":null}
+    ;
     const Row = struct { name: []const u8, chunks: []const []const u8, documents: []const []const u8, finish: ?Reason = null };
     const rows = [_]Row{
         .{
             .name = "text over two chunks, then usage",
             .chunks = &.{ role_chunk, chunk("{\"content\":\"Hel\"}", "null"), chunk("{\"content\":\"lo\"}", "null"), stop_chunk, usage_chunk, done_marker },
             .documents = &.{ "{\"type\":\"text\",\"text\":\"Hello\"}", completedText("stop", reported_usage) },
+        },
+        .{
+            .name = "empty annotation identity after the finish",
+            .chunks = &.{ chunk("{\"content\":\"Hi\"}", "null"), stop_chunk, annotation, done_marker },
+            .documents = &.{ "{\"type\":\"text\",\"text\":\"Hi\"}", completedText("stop", "null") },
+        },
+        .{
+            .name = "usage without identity after the finish",
+            .chunks = &.{ stop_chunk, "{\"choices\":[],\"usage\":" ++ reported_usage ++ "}", done_marker },
+            .documents = &.{completedText("stop", reported_usage)},
+        },
+        .{
+            .name = "an empty identity on the finish itself",
+            .chunks = &.{ role_chunk, "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}", done_marker },
+            .documents = &.{"{\"type\":\"rui.completed\",\"id\":\"\",\"model\":\"\",\"finish_reason\":\"stop\",\"usage\":null}"},
         },
         .{
             .name = "refusal",
