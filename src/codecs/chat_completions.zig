@@ -189,8 +189,7 @@ pub const Encoder = struct {
                     return;
                 }
                 out.literal(switch (mime) {
-                    .png => "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,",
-                    .jpeg => "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,",
+                    inline else => |format| comptime "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:" ++ format.mime() ++ ";base64,",
                 });
                 out.base64(0);
                 out.literal("\"}}");

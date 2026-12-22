@@ -1299,7 +1299,7 @@ pub const Preparation = struct {
                 }
                 if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
                 self.state.replayed_images += 1;
-                break :image self.loadItemHeader(.{ .input_image = contractValue(codec_abi.ImageMime, image.media.format) }, 0b1);
+                break :image self.loadItemHeader(.{ .input_image = image.media.format }, 0b1);
             },
         };
     }
@@ -7214,7 +7214,8 @@ fn expectOrderedPartsForTesting(actual: []const std.json.Value, expected: []cons
         .image => {
             try std.testing.expectEqualStrings("input_image", value.object.get("type").?.string);
             const url = value.object.get("image_url").?.string;
-            const prefix = if (std.mem.startsWith(u8, part.bytes, "\x89PNG")) "data:image/png;base64," else "data:image/jpeg;base64,";
+            var buffer: [64]u8 = undefined;
+            const prefix = try std.fmt.bufPrint(&buffer, "data:{s};base64,", .{part.kind.image.assertion.?.mime()});
             try std.testing.expectStringStartsWith(url, prefix);
             const encoded = url[prefix.len..];
             const decoder = std.base64.standard.Decoder;
@@ -7229,18 +7230,20 @@ fn expectOrderedPartsForTesting(actual: []const std.json.Value, expected: []cons
 
 const responses_image_codecs = [_]protocol.Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" };
 
-test "canonical ordered Message lowers original PNG JPEG and Text parts on every Responses codec" {
+test "canonical ordered Message lowers original images and Text parts on every Responses codec" {
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     const jpeg = @embedFile("testing/fixtures/input-baseline.jpg");
     const progressive = @embedFile("testing/fixtures/input-progressive.jpg");
     const mixed = [_]OrderedTestPart{
         .{ .bytes = "before \"quoted\"\n雪\x00" },
-        .{ .bytes = png, .kind = .{ .image = .{} } },
+        .{ .bytes = png, .kind = .{ .image = .{ .assertion = .png } } },
         .{ .bytes = "between" },
-        .{ .bytes = jpeg, .kind = .{ .image = .{} } },
+        .{ .bytes = jpeg, .kind = .{ .image = .{ .assertion = .jpeg } } },
+        .{ .bytes = @import("input_media.zig").gif_fixture, .kind = .{ .image = .{ .assertion = .gif } } },
+        .{ .bytes = @import("input_media.zig").webp_fixture, .kind = .{ .image = .{ .assertion = .webp } } },
         .{ .bytes = "after" },
     };
-    const image_only = [_]OrderedTestPart{.{ .bytes = progressive, .kind = .{ .image = .{} } }};
+    const image_only = [_]OrderedTestPart{.{ .bytes = progressive, .kind = .{ .image = .{ .assertion = .jpeg } } }};
     const text_only = [_]OrderedTestPart{ .{ .bytes = "first" }, .{ .bytes = "" }, .{ .bytes = "last" } };
     for (responses_image_codecs) |codec| {
         for ([_][]const OrderedTestPart{ &mixed, &image_only, &text_only }) |parts| {
@@ -7564,15 +7567,17 @@ test "canonical ordered Message rejects invalid forms behind warm and cold Text 
     };
 }
 
-test "canonical ordered Action Resolution lowers Text PNG JPEG and one Text on every Responses codec" {
+test "canonical ordered Action Resolution lowers images and Text on every Responses codec" {
     const mixed = [_]OrderedTestPart{
         .{ .bytes = "before \"quoted\"\n雪\x00" },
-        .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
+        .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{ .assertion = .png } } },
         .{ .bytes = "between" },
-        .{ .bytes = @embedFile("testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{} } },
+        .{ .bytes = @embedFile("testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } },
+        .{ .bytes = @import("input_media.zig").gif_fixture, .kind = .{ .image = .{ .assertion = .gif } } },
+        .{ .bytes = @import("input_media.zig").webp_fixture, .kind = .{ .image = .{ .assertion = .webp } } },
         .{ .bytes = "after" },
     };
-    const image_only = [_]OrderedTestPart{.{ .bytes = @embedFile("testing/fixtures/input-progressive.jpg"), .kind = .{ .image = .{} } }};
+    const image_only = [_]OrderedTestPart{.{ .bytes = @embedFile("testing/fixtures/input-progressive.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } }};
     const text_only = [_]OrderedTestPart{ .{ .bytes = "first" }, .{ .bytes = "" }, .{ .bytes = "last" } };
     for (responses_image_codecs) |codec| {
         for ([_][]const OrderedTestPart{ &mixed, &image_only, &text_only }) |parts| {
@@ -7782,7 +7787,7 @@ test "canonical ordered Action Resolution background final prefixes the same par
         try std.testing.expect(setup.storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
         const continuation = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         try store.testing.settleItemsForTesting(&setup.storage, &setup.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"background-answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
-        const parts = [_]OrderedTestPart{ .{ .bytes = image_test_png, .kind = .{ .image = .{} } }, .{ .bytes = "final description" } };
+        const parts = [_]OrderedTestPart{ .{ .bytes = image_test_png, .kind = .{ .image = .{ .assertion = .png } } }, .{ .bytes = "final description" } };
         try settleOrderedForTesting(&setup, action, &parts);
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         const result = try prepareMemoForTesting(&setup, binding, null, .{});

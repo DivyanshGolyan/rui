@@ -250,7 +250,7 @@ const compaction_help = label_help ++ parent_help ++ preset_help ++ reasoning_he
 ++ model_capability.model_help ++ "Your connection determines which models and limits are available.\n";
 
 const message_help =
-    \\--text TEXT, --text-file FILE and --image FILE may be repeated in Message order. Images are local PNG or JPEG files.
+    \\--text TEXT, --text-file FILE and --image FILE may be repeated in Message order. Images are local still PNG, JPEG, GIF or WebP files.
     \\--text-file - selects stdin once. Without explicit text, nonterminal stdin precedes images when nonempty.
     \\With explicit text, nonempty stdin must be selected with --text-file -; with no operands stdin supplies the Message.
     \\
