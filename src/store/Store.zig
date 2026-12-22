@@ -2623,24 +2623,13 @@ pub const Store = struct {
             var failure: ?anyerror = null;
             for (selected.slice()) |i| {
                 const at = free[i];
-                switch (answers[i].verdict) {
-                    .deferred => unreachable,
-                    .committed => |launch| admissions.answers[at] = launch.admit(inputs[i], admissions.outs[at]) catch |err| failed: {
-                        failure = failure orelse err;
-                        break :failed err;
-                    },
-                    .declined => {},
-                    .failed => |err| {
-                        switch (err) {
-                            error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
-                            else => admissions.answers[at] = err,
-                        }
-                        failure = failure orelse err;
-                    },
-                    .gone => {
-                        free[missed] = at;
-                        missed += 1;
-                    },
+                const selection = entry.lane.resolveBash(inputs[i], answers[i], admissions.outs[at], &admissions.answers[at]) catch |err| {
+                    failure = failure orelse err;
+                    continue;
+                };
+                if (selection == .gone) {
+                    free[missed] = at;
+                    missed += 1;
                 }
             }
             if (failure) |err| return err;
@@ -4356,6 +4345,29 @@ pub const Lane = struct {
         return lane.ready.current(lane.recorded);
     }
 
+    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone } {
+        switch (answer.verdict) {
+            .deferred => unreachable,
+            .committed => |launch| result.* = launch.admit(input, out) catch |err| {
+                result.* = err;
+                return err;
+            },
+            .declined => {},
+            .gone => {
+                if (lane.unit != null) lane.ready.distrust();
+                return .gone;
+            },
+            .failed => |err| {
+                switch (err) {
+                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                    else => result.* = err,
+                }
+                return err;
+            },
+        }
+        return .current;
+    }
+
     pub fn canStartBash(lane: *const Lane, capacity: action_domain.Capacity) bool {
         return lane.ready.canStartBash(lane.current(), capacity);
     }
@@ -4656,13 +4668,17 @@ const OutOfLine = struct {
     turns: lane_turns.Cursor = .{},
 };
 
+pub fn signalFence(fenced: *std.atomic.Value(bool)) void {
+    fenced.store(true, .release);
+}
+
 const HostLoss = struct {
     loop_alone: std.atomic.Value(bool) = .init(false),
     redo: std.atomic.Value(bool) = .init(false),
 
     fn fence(loss: *HostLoss, fenced: *std.atomic.Value(bool)) void {
         loss.redo.store(false, .release);
-        fenced.store(true, .release);
+        signalFence(fenced);
     }
 };
 
@@ -4877,6 +4893,12 @@ pub const Entry = struct {
             if (Ordinary.contains(Expected, err)) return err;
             return self.lane.classify(err);
         };
+    }
+
+    pub fn finishRead(self: Entry, comptime T: type, query: *const T, result: anytype) SessionRead(@TypeOf(result)) {
+        comptime std.debug.assert(T.commit == .none);
+        if (@hasDecl(T, "storeWideDamage") and query.storeWideDamage()) return self.finish(T.Ordinary, result);
+        return self.finishSessionRead(T.Ordinary, result);
     }
 
     pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
@@ -5678,7 +5700,7 @@ test "dispatch wake registrations share commits, own lane completions and detach
             try std.testing.expect(wakes[index].isSet() and !wakes[1 - index].isSet());
             wakes[index].reset();
         }
-        storage.fenced.store(true, .release);
+        storage.loss().fence(&storage.fenced);
         Store.landedWoken(&active[0]);
         for (&wakes) |*wake| {
             try std.testing.expect(wake.isSet());

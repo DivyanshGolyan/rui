@@ -45,6 +45,7 @@ const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessio
 
 test "every function that enters the Store has a round budget" {
     var found: std.EnumSet(EntryPoint) = .empty;
+    var asynchronous: std.EnumSet(EntryPoint) = .empty;
     var fixtures: [entering_fixtures.len]bool = @splat(false);
     const runner = store_sources.file("transition.zig");
     try std.testing.expect(std.mem.indexOf(u8, runner.source, "pub fn apply" ++ "(lane: *store_core.Lane") != null);
@@ -63,6 +64,25 @@ test "every function that enters the Store has a round budget" {
             var end = fn_at;
             while (std.ascii.isAlphanumeric(source[end]) or source[end] == '_') end += 1;
             if (std.mem.eql(u8, file.name, runner.name) and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup") or std.mem.eql(u8, source[fn_at..end], "enter"))) continue;
+            if (std.mem.eql(u8, file.name, runner.name) and std.mem.eql(u8, source[fn_at..end], "beginUnit") and std.mem.endsWith(u8, before, "r.")) continue;
+            if (std.mem.eql(u8, file.name, "Store.zig") and std.mem.startsWith(u8, source[fn_at..], "begin(slot: *AdmissionUnit,")) {
+                try std.testing.expect(!found.contains(.admitModelLane));
+                found.insert(.admitModelLane);
+                continue;
+            }
+            if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
+                const Phase = enum { begin, submit, receive, readArguments };
+                const phase = std.meta.stringToEnum(Phase, source[fn_at..end]) orelse return error.EntryPointWithoutBudget;
+                const point: EntryPoint = switch (phase) {
+                    .begin => .admitBash,
+                    .submit => .dispatchWork,
+                    .receive => .messagePreflight,
+                    .readArguments => .readOwnedContent,
+                };
+                try std.testing.expect(!asynchronous.contains(point));
+                asynchronous.insert(point);
+                continue;
+            }
             const held = std.mem.endsWith(u8, source[fn_at..end], "Held");
             const name = if (held) source[fn_at .. end - "Held".len] else source[fn_at..end];
             if (!held and !std.mem.endsWith(u8, name, "ForTesting")) {
@@ -80,6 +100,13 @@ test "every function that enters the Store has a round budget" {
                 fixtures[listed] = true;
                 continue;
             }
+            if (std.mem.eql(u8, name, "readHistoricalQuestion")) {
+                for ([_]EntryPoint{ .readTools, .readProviderTool, .validateHistoricalOutputsStep, .readAttemptField, .readHistoricalParts, .readHistoricalMessagePart, .readHistoricalToolResult }) |question| {
+                    try std.testing.expect(!found.contains(question));
+                    found.insert(question);
+                }
+                continue;
+            }
             const point = std.meta.stringToEnum(EntryPoint, name) orelse {
                 std.debug.print("{s} enters the Store but has no round budget\n", .{name});
                 return error.EntryPointWithoutBudget;
@@ -88,6 +115,8 @@ test "every function that enters the Store has a round budget" {
             found.insert(point);
         }
     };
+    try std.testing.expectEqual(4, asynchronous.count());
+    try std.testing.expect(asynchronous.subsetOf(found));
     for (dispatched_points) |point| {
         try std.testing.expect(!found.contains(point));
         found.insert(point);

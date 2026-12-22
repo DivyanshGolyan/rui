@@ -585,7 +585,7 @@ pub fn Run(comptime T: type) type {
                 r.answer = r.leave(r.outcome);
             } else {
                 r.deinit();
-                r.answer = r.entry.finishSessionRead(T.Ordinary, r.outcome);
+                r.answer = r.entry.finishRead(T, r.t, r.outcome);
                 r.entry.release();
             }
         }
