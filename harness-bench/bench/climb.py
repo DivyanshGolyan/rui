@@ -29,6 +29,11 @@ def decided(results):
     return next((result for result in reversed(results) if result['outcome'] != 'invalid'), None)
 
 
+def finished(results, seed):
+    mine = of(results, seed)
+    return bool(mine) and mine[-1]['outcome'] != 'invalid'
+
+
 def failed_first(result):
     return result['passed'] == 0 and not result['files_wrong'] and result['levels_planned'][0] > 1
 

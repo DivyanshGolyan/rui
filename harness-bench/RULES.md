@@ -12,6 +12,8 @@ That is why the rules, code, settings and raw results are all public, and why ev
 
 2 vCPUs (both threads of one physical core) and 4 GB of memory, with no swap.
 The operating system enforces both limits.
+The score is for this size.
+A second size, 4 vCPUs (two physical cores) and 8 GB, is reported beside it, never instead of it.
 
 Everything a harness needs runs inside them: its server or library, the small adapter that sends it messages, its database, and the commands its agents run.
 The load generator runs outside, on its own cores.
