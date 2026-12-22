@@ -3818,6 +3818,124 @@ test "store.mysql lane group publishes the inline save and its proof once" {
     try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "inline answer");
 }
 
+test "store.mysql concurrent configurations wait for tool set claims through commit and rollback" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |rollback| try raceToolSetClaims(rollback);
+}
+
+fn awaitToolSetWait(holder: *store_core.Lane, waiter: *store_core.Lane) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    const observer = try connection();
+    var buffer: [768]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&buffer, "SELECT COUNT(*) AS value FROM performance_schema.data_lock_waits w " ++
+        "JOIN performance_schema.threads h ON h.THREAD_ID=w.BLOCKING_THREAD_ID " ++
+        "JOIN performance_schema.threads t ON t.THREAD_ID=w.REQUESTING_THREAD_ID " ++
+        "JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID " ++
+        "WHERE h.PROCESSLIST_ID={d} AND t.PROCESSLIST_ID={d} AND l.OBJECT_NAME='tool_set'", .{ engineOf(holder).mysql.state.connection_id, engineOf(waiter).mysql.state.connection_id });
+    const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    while (true) {
+        try observer.query(sql);
+        if (try readU64(observer) != 0) return;
+        if (std.Io.Clock.awake.now(std.testing.io).nanoseconds - start > 5 * std.time.ns_per_s) return error.ToolSetLockWaitMissing;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
+    }
+}
+
+fn checkToolSet(storage: *Store, comptime column: []const u8, expected: []const []const u8) !void {
+    const id = try testing.queryU64(storage, "SELECT " ++ column ++ " FROM session_revision LIMIT 1", .{});
+    try std.testing.expectEqual(0, try testing.queryU64(storage, "SELECT count(*) FROM session_revision WHERE " ++ column ++ " IS NULL OR " ++ column ++ "<>?1", .{id}));
+    try std.testing.expectEqual(expected.len, try testing.queryU64(storage, "SELECT member_count FROM tool_set WHERE tool_set_id=?1", .{id}));
+    try std.testing.expectEqual(expected.len, try testing.queryU64(storage, "SELECT count(*) FROM tool_set_member WHERE tool_set_id=?1", .{id}));
+    for (expected, 0..) |name, ordinal| {
+        try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM tool_set_member m JOIN tool_record r ON r.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?1 AND m.ordinal=?2 AND r.name=?3", .{ id, ordinal, name }));
+    }
+}
+
+fn raceToolSetClaims(rollback: bool) !void {
+    const commands = @import("domain/command.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var path: [protocol.max_workspace_bytes]u8 = undefined;
+    const cwd = try testing.canonicalCwd(std.testing.io, &path);
+    var keys = [2][]const u8{ "claim-a", undefined };
+    var key_buf: [32]u8 = undefined;
+    for (0..256) |n| {
+        keys[1] = try std.fmt.bufPrint(&key_buf, "claim-{d}", .{n});
+        if (storage.bindRoot(keys[1]) != storage.bindRoot(keys[0])) break;
+    } else return error.TestUnexpectedResult;
+    var requests: [2]@import("../wire_request.zig").ConfigureCommand = undefined;
+    var replies: [2]@import("../command_reply.zig").ConfigureReply = undefined;
+    var configurations: [2]commands.Configure = undefined;
+    var drivers: [2]transition.Run(commands.Configure) = undefined;
+    var units: [2]LaneUnit = undefined;
+    transition.Delay.watch(commands.Configure);
+    defer _ = transition.Delay.stop();
+    for (&units, &requests, &replies, keys, 0..) |*unit, *configure, *reply, key, index| {
+        unit.* = .{ .lane = storage.bindRoot(key) };
+        unit.attach(wake.sender());
+        configure.* = try testing.completeConfiguration(key, "", cwd, "model-a");
+        const apps = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"lookup\",\"description\":\"Find.\",\"input_schema\":{\"type\":\"object\"}}]";
+        configure.configuration.app_tools = .{ .state = .value, .borrowed = apps.ptr, .length = apps.len, .digest = protocol.contentDigest(apps) };
+        configure.configuration.tools = try .of(&.{ "ask", "bash", "find_tools", "lookup" });
+        configure.configuration.loaded_tools = try .of(&.{ "ask", "find_tools" });
+        configurations[index] = .{ .input = .{
+            .io = std.testing.io,
+            .served = storage.servedSet(),
+            .tools = storage.hostTools(),
+            .command = configure,
+            .preset = null,
+            .initial_skills = null,
+            .reload_capture = null,
+            .allocator = std.testing.allocator,
+            .committed = null,
+            .reply = reply,
+            .receipt = null,
+        } };
+        const driver = &drivers[index];
+        store_core.Lane.startBatch(unit.lane);
+        try driver.enter(unit.lane, &configurations[index], .{ .before_commit = rollback and index == 0 });
+        while (true) {
+            try std.testing.expect(!driver.settled());
+            if (driver.waiting == .round and driver.waiting.round == .tool_claims) break;
+            if (!driver.answered()) driver.awaitAnswer();
+        }
+        if (index == 0 and !driver.answered()) driver.awaitAnswer();
+    }
+    const observed = awaitToolSetWait(units[0].lane, units[1].lane);
+    for (&units, &drivers, &replies, 0..) |*unit, *driver, *reply, index| {
+        while (!driver.settled()) if (!driver.answered()) driver.awaitAnswer();
+        if (rollback and index == 0) {
+            driver.deinit();
+            driver.answer = driver.entry.finishTransaction(error{InjectedCommitFailure}, .{}, driver.outcome);
+            configurations[index].deinit();
+            driver.entry.release();
+        } else driver.finishUnit();
+        var executor: store_core.BatchExecutor = .{ .lane = unit.lane };
+        var closing: store_core.GroupCommit = undefined;
+        var group = executor.beginGroup(null, .pass_idle, &closing);
+        if (group.started) group.outcome = transition.drive(anyerror!void, &closing);
+        try std.testing.expect(executor.endGroup(group));
+        detachIndependent(unit);
+        if (rollback and index == 0) {
+            try std.testing.expectError(error.InjectedCommitFailure, driver.answer);
+        } else {
+            try driver.answer;
+            try std.testing.expect(reply.* == .accepted and !reply.accepted.replayed);
+        }
+    }
+    try observed;
+    try std.testing.expectEqual(@as(u64, if (rollback) 1 else 2), try testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
+    try checkToolSet(&storage, "app_tool_set_id", &.{ "ask", "lookup" });
+    try checkToolSet(&storage, "tool_set_id", &.{ "ask", "bash", "find_tools", "lookup" });
+    try checkToolSet(&storage, "loaded_tool_set_id", &.{ "ask", "find_tools" });
+}
+
 test "store.mysql lane group keeps a direct Bash permit behind the whole group proof" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
     const fixtures = @import("tests.zig");
