@@ -45,6 +45,48 @@ pub fn drain(self: *Waker) void {
     while (std.c.read(self.read_fd, &buffer, buffer.len) > 0) {}
 }
 
+pub fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) != 0) unreachable;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+pub fn afterMs(ms: u32) u64 {
+    return nowNs() + @as(u64, ms) * std.time.ns_per_ms;
+}
+
+pub const max_sockets = 16;
+
+pub const Wait = struct {
+    fds: [1 + max_sockets]std.c.pollfd = undefined,
+    len: usize = 0,
+    deadline_ns: u64 = std.math.maxInt(u64),
+
+    pub fn add(self: *Wait, fd: std.c.fd_t, events: i16, deadline_ns: u64) void {
+        self.fds[self.len] = .{ .fd = fd, .events = events, .revents = 0 };
+        self.len += 1;
+        self.deadline_ns = @min(self.deadline_ns, deadline_ns);
+    }
+
+    pub fn poll(self: *Wait) error{ConnectionLost}!bool {
+        std.debug.assert(self.len != 0);
+        while (true) {
+            const left = self.deadline_ns -| nowNs();
+            const ms = std.math.divCeil(u64, left, std.time.ns_per_ms) catch unreachable;
+            const ready = std.c.poll(&self.fds, @intCast(self.len), @intCast(@min(ms, std.math.maxInt(c_int))));
+            if (ready > 0) return true;
+            if (ready < 0 and std.posix.errno(ready) != .INTR) return error.ConnectionLost;
+            if (nowNs() >= self.deadline_ns) return false;
+        }
+    }
+};
+
+pub fn waitUntil(self: *const Waker, deadline_ns: u64) Wait {
+    var wait: Wait = .{};
+    wait.add(self.read_fd, std.c.POLL.IN, deadline_ns);
+    return wait;
+}
+
 test "a wake makes the descriptor readable until drained" {
     var waker = try init();
     defer waker.deinit();

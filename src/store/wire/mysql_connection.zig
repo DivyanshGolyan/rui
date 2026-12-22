@@ -1,4 +1,4 @@
-const DispatchWake = @import("../../DispatchWake.zig");
+const Waker = @import("os").Waker;
 const std = @import("std");
 pub const metrics_enabled = !@import("builtin").is_test and @import("build_options").store_metrics_prefix.len != 0;
 const metered = metrics_enabled or @import("builtin").is_test;
@@ -276,14 +276,14 @@ pub const Connection = struct {
     pub fn arrived(self: *Connection) Error!bool {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
-        if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0, .deadline_ns = DispatchWake.afterMs(self.deadline_ms) };
+        if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0, .deadline_ns = Waker.afterMs(self.deadline_ms) };
         const probe = &self.probe.?;
         while (true) {
             var rest: []const u8 = self.receiveBuffer()[self.in_start + probe.consumed .. self.in_end];
             if (try probe.client.scanAnswer(&rest)) return true;
             probe.consumed = self.in_end - self.in_start - rest.len;
             if (!try self.fillWith(.now)) {
-                if (DispatchWake.nowNs() >= probe.deadline_ns) return error.DeadlineExceeded;
+                if (Waker.nowNs() >= probe.deadline_ns) return error.DeadlineExceeded;
                 return false;
             }
         }
@@ -294,9 +294,9 @@ pub const Connection = struct {
         try awaitAnyReadable(&.{self}, .{});
     }
 
-    pub const max_awaited = @import("../../store_slice.zig").max_count;
+    pub const max_awaited = Waker.max_sockets;
 
-    pub fn awaitAnyReadable(connections: []const *Connection, initial: DispatchWake.Wait) Error!void {
+    pub fn awaitAnyReadable(connections: []const *Connection, initial: Waker.Wait) Error!void {
         std.debug.assert(connections.len <= max_awaited);
         var interest = initial;
         for (connections) |connection| {
@@ -317,12 +317,12 @@ pub const Connection = struct {
         return pollAnswers(&interest, connections);
     }
 
-    fn pollAnswers(interest: *DispatchWake.Wait, connections: []const *Connection) Error!void {
+    fn pollAnswers(interest: *Waker.Wait, connections: []const *Connection) Error!void {
         if (interest.poll() catch |err| {
             for (connections) |connection| connection.lost = true;
             return err;
         }) return;
-        const now = DispatchWake.nowNs();
+        const now = Waker.nowNs();
         var expired = false;
         for (connections) |connection| {
             if (connection.probe.?.deadline_ns > now) continue;
@@ -619,8 +619,8 @@ pub const Connection = struct {
     }
 
     fn pollReady(self: *Connection, events: i16) Error!void {
-        var interest: DispatchWake.Wait = .{};
-        interest.add(self.fd, events, DispatchWake.afterMs(self.deadline_ms));
+        var interest: Waker.Wait = .{};
+        interest.add(self.fd, events, Waker.afterMs(self.deadline_ms));
         if (!try interest.poll()) return error.DeadlineExceeded;
     }
 
@@ -1363,21 +1363,21 @@ test "a silent deadline loses only the expired lane across dispatch wakes" {
         var lanes = [_]*Connection{ first, second };
         std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
-        var wake = DispatchWake.init() catch |err| break :drive err;
+        var wake = Waker.init() catch |err| break :drive err;
         defer wake.deinit();
         const deadline = first.probe.?.deadline_ns;
         for (1..3) |count| {
-            wake.reset();
-            const pending = wake.waitUntil(DispatchWake.afterMs(10_000));
-            wake.signal();
+            wake.drain();
+            const pending = wake.waitUntil(Waker.afterMs(10_000));
+            wake.wake();
             Connection.awaitAnyReadable(lanes[0..count], pending) catch |err| break :drive err;
             std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
             std.testing.expectEqual(deadline, first.probe.?.deadline_ns) catch |err| break :drive err;
         }
-        wake.reset();
-        Connection.awaitAnyReadable(&lanes, wake.waitUntil(DispatchWake.nowNs())) catch |err| break :drive err;
+        wake.drain();
+        Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.nowNs())) catch |err| break :drive err;
         std.testing.expect(!first.lost and !second.lost) catch |err| break :drive err;
-        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes, wake.waitUntil(DispatchWake.afterMs(10_000)))) catch |err| break :drive err;
+        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, first.arrived()) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         break :drive {};
