@@ -1133,6 +1133,14 @@ const Pending = struct {
         if (self.slots[at].state == .added) return null;
         return self.take(at).done;
     }
+
+    fn checkEnding(self: *const Pending, next: u64, ending: codec_abi.Ending) !void {
+        for (self.slots[0..self.len]) |slot| {
+            if (slot.state == .done) return error.ContradictoryProviderOutput;
+            if (ending == .length_limit and slot.index >= next + self.len) return error.ContradictoryProviderOutput;
+        }
+        if (ending == .whole and self.len != 0) return error.UnfinishedProviderOutputItem;
+    }
 };
 
 const Grammar = struct {
@@ -1237,8 +1245,7 @@ const Grammar = struct {
     }
 
     noinline fn complete(self: *Grammar, data: []const u8, completed: *const codec_abi.Completed) !void {
-        for (self.pending.slots[0..self.pending.len]) |slot| if (slot.state == .done) return error.ContradictoryProviderOutput;
-        if (completed.ending == .whole and self.pending.len != 0) return error.UnfinishedProviderOutputItem;
+        try self.pending.checkEnding(self.transcript.count, completed.ending);
         self.ending = completed.ending;
         if (self.ending == .length_limit and (self.operation == .compaction or self.call_count == 0)) return error.ProviderOutputLimit;
         if (self.item_count == 0) return error.MissingProviderOutputItems;
@@ -2015,6 +2022,8 @@ test "terminal output agrees on decoded fields and ordered parts" {
         .{ .function_call, call, "{\"namespace\":\"remote\"," ++ call[1..], false },
         .{ .function_call, call, "{\"encrypted_function_args\":\"opaque\"," ++ call[1..], false },
         .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"text\":\"a\",\"type\":\"output_text\"},{\"refusal\":\"b\",\"type\":\"refusal\"}]}", true },
+        .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"a\",\"annotations\":[{\"type\":\"file_citation\"}]},{\"type\":\"refusal\",\"refusal\":\"b\"}]}", true },
+        .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\",\"annotations\":[{\"type\":\"file_citation\"}]},{\"type\":\"refusal\",\"refusal\":\"b\"}]}", false },
         .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\"},{\"type\":\"refusal\",\"refusal\":\"b\"}]}", false },
         .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ab\"}]}", false },
         .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"b\"},{\"type\":\"output_text\",\"text\":\"a\"}]}", false },
@@ -2242,6 +2251,9 @@ test "Responses finished items are recorded by output index regardless of arriva
         .{ .events = "a0 d0 a1 d1 a2", .limited = true, .kept = 2 },
         .{ .events = "a0 d0 a1 d1 a2", .listed = "01", .limited = true, .kept = 2 },
         .{ .events = "a0 d0 a1 d1 a2", .listed = "012", .limited = true, .kept = 2 },
+        .{ .events = "d0 d1 a3", .limited = true, .kept = contradicts },
+        .{ .events = "d0 d1 a3", .listed = "01", .limited = true, .kept = contradicts },
+        .{ .events = "d0 d1 a3 a2", .listed = "0123", .limited = true, .kept = 2 },
         .{ .events = "a0 a1 a2 a3 d0 d1", .limited = true, .kept = 2 },
         .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "01", .limited = true, .kept = 2 },
         .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "0123", .limited = true, .kept = 2 },

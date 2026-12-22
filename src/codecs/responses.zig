@@ -151,9 +151,9 @@ fn effortAtTop(effort: ?codec_abi.Effort) ?codec_abi.Effort {
 // turns it on and off on both the API and the Codex backend, which refuses a top-level clock tool.
 const persistent_on = "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}}";
 
-fn effortSwitch(in_force: ?codec_abi.Effort, next: codec_abi.Effort) []const u8 {
+fn effortSwitch(in_force: ?codec_abi.Effort, next: codec_abi.Effort) ?[]const u8 {
     return switch (next) {
-        .persistent => persistent_on,
+        .persistent => if (in_force == .persistent) null else persistent_on,
         inline else => |value| if (in_force == .persistent)
             "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"},\"tools\":{\"remove\":[{\"type\":\"clock\"}]}}"
         else
@@ -319,7 +319,7 @@ pub const Encoder = struct {
             },
             .image_message_close, .image_tool_close => out.literal("]}"),
             .operation => |effort| try self.operationEffort(effort, out),
-            .effort_update => |effort| try self.operationEffort(effort, out),
+            .effort_update => |effort| if (self.carry.version.carriesEffort()) try self.changeEffort(effort, out) else try self.operationEffort(effort, out),
             .declare_open => {
                 if (!self.carry.version.declaresTools()) return error.Declined;
                 try self.moveInput(out, .item);
@@ -408,7 +408,11 @@ pub const Encoder = struct {
         }
         if (std.meta.eql(effort, self.carry.effort)) return;
         if (!version.carriesEffort() and self.carry.effort == null and effort != .persistent) return;
-        const item = effortSwitch(self.carry.effort, effort orelse return error.Declined);
+        try self.changeEffort(effort orelse return error.Declined, out);
+    }
+
+    fn changeEffort(self: *Encoder, effort: codec_abi.Effort, out: *Pieces) error{Declined}!void {
+        const item = effortSwitch(self.carry.effort, effort) orelse return;
         try self.moveInput(out, .item);
         out.literal(item);
         self.carry.effort = effort;
@@ -1091,11 +1095,10 @@ const Judge = struct {
     pub fn key(self: *Judge, reader: *const json.Reader, _: u8) void {
         if (self.ignored != 0) return;
         const frame = &self.frames[self.depth - 1];
-        const name = std.meta.stringToEnum(Name, reader.text() orelse "") orelse {
-            frame.key = null;
-            return;
-        };
-        frame.key = if (@backingInt(name) < frame.fields.len) name else null;
+        frame.key = null;
+        const name = std.meta.stringToEnum(Name, reader.text() orelse "") orelse return;
+        if (self.source == .terminal and name == .annotations) return;
+        if (@backingInt(name) < frame.fields.len) frame.key = name;
     }
 
     pub fn begin(self: *Judge, _: *const json.Reader, kind: json.Kind, _: u8) void {
@@ -2246,6 +2249,14 @@ test "CM-43 provider effort encoding" {
     var one: Encoder = .{ .carry = initial(.one, .low) };
     try one.encodeItem(&header, &pieces);
     try std.testing.expectEqualStrings(",\"reasoning\":{\"effort\":\"high\"}", pieces.items[pieces.len - 1].literal);
+
+    for ([_]codec_abi.Effort{ .low, .high }) |carry| {
+        var encoder: Encoder = .{ .carry = .{ .version = .two, .input = .first, .effort = carry } };
+        try encoder.encodeItem(&.{ .item = .{ .effort_update = .low }, .handles = 0 }, &pieces);
+        try std.testing.expectEqual(@as(u8, 1), pieces.len);
+        try std.testing.expectEqualStrings("{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\"}}", pieces.items[0].literal);
+        try std.testing.expectEqual(@as(?codec_abi.Effort, .low), encoder.carry.effort);
+    }
 
     two.carry.input = .first;
     try two.encodeItem(&.{ .item = .{ .operation = .low }, .handles = 0 }, &pieces);
