@@ -3965,7 +3965,7 @@ const LaneState = enum { cold, warm, distrusted, stale };
 
 fn admitOnce(storage: *Store, set: bool, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
     return if (set)
-        storage.admitModelSet(.message, faults, null, preparation, batch)
+        Store.Sets.admitModelSet(storage, .message, faults, null, preparation, batch)
     else
         storage.admitModelBatch(.message, faults, null, preparation, batch);
 }
@@ -4149,7 +4149,7 @@ fn admitSetCall(storage: *Store, batch: *Store.ModelAdmissions) !usize {
     defer mapped.unmap();
     mapped.value.init();
     defer mapped.value.deinit();
-    return storage.admitModelSet(.message, .{}, null, mapped.value, batch);
+    return Store.Sets.admitModelSet(storage, .message, .{}, null, mapped.value, batch);
 }
 
 test "store.mysql set admission takes one attempt per lane in one queue take" {

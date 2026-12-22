@@ -6,7 +6,6 @@ import json
 import shutil
 import sqlite3
 import tempfile
-import threading
 import time
 
 from control_fixture import StreamingEndpoint, configure, inspect_execution, message, start_host, stop_session, successful_sse
@@ -27,10 +26,9 @@ def main():
     store = state / "store"
     store.mkdir(mode=0o700)
     endpoint = StreamingEndpoint()
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     process = None
     try:
-        thread.start()
+        endpoint.start()
         process, fields = start_host(store, f"http://127.0.0.1:{endpoint.server_address[1]}/responses")
         socket_path = fields["socket"]
         page_session = configure(state, store, "page-config")
@@ -92,7 +90,7 @@ def main():
         print(f"conversation Host resource snapshots baseline={baseline} queued_2MiB={after} drained={drained} (RSS bytes, FDs; Linux only)")
     finally:
         dispose_all(endpoint.release.set,
-                    lambda: dispose_endpoint(process, endpoint, thread, 3),
+                    lambda: dispose_endpoint(process, endpoint, 3),
                     lambda: shutil.rmtree(state))
 
 
@@ -123,11 +121,10 @@ def projected_ranges():
     store = state / "store"
     store.mkdir(mode=0o700)
     endpoint = TestHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     process = None
     expected = ("x" * 4094 + "é中🙂\n\\\"/tail").encode()
     try:
-        thread.start()
+        endpoint.start()
         provider = f"http://127.0.0.1:{endpoint.server_address[1]}/responses"
         process, fields = start_host(store, provider)
         session = configure(state, store, "projection-config")
@@ -149,7 +146,7 @@ def projected_ranges():
         wait_for(lambda: inspect_execution(store, session)["custody_occupied"] == "0", "projected result cleanup")
         print("multi-part Conversation content: exact escaped/multibyte bytes and a repeated whole-stream read passed")
     finally:
-        dispose_all(lambda: dispose_endpoint(process, endpoint, thread, 3),
+        dispose_all(lambda: dispose_endpoint(process, endpoint, 3),
                     lambda: shutil.rmtree(state))
 
 
@@ -172,10 +169,9 @@ def missing_assistant_entries():
             state = canonical_fixture_root(root)
             store = state / "store"
             endpoint = f.SuccessEndpoint([f.ResponseSpec(stream, {})] * 2)
-            worker = threading.Thread(target=endpoint.serve_forever, daemon=True)
             process = None
             try:
-                worker.start()
+                endpoint.start()
                 process = f.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
                 session = f.configure(state, store, "configure", None, "gpt-6-luna")
                 for key in ("first", "second"):
@@ -184,7 +180,7 @@ def missing_assistant_entries():
                     assert f.read_result(store, key) == b"Selected answer"
                 f.wait_for_execution_release(lambda remaining: f.command("session", "inspect", "--store", store,
                     "--session", session, timeout=remaining)["execution"], time.monotonic() + 10)
-                f.stop_host(process)
+                f.stop_host_cleanly(process)
                 process = None
                 with sqlite3.connect(store / "rui.sqlite3") as database:
                     rows = database.execute("SELECT session_position,source_operation_id,source_item_ordinal,turn_id,content_id "
@@ -222,7 +218,7 @@ def missing_assistant_entries():
                           f"diagnostics={process.rui_diagnostics.tail()!r}", flush=True)
                 raise
             finally:
-                dispose_endpoint(process, endpoint, worker, 5)
+                dispose_endpoint(process, endpoint, 5)
     assert not failures, failures
 
 

@@ -1,6 +1,7 @@
 package run
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -11,6 +12,43 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestMalformedRequestRedaction(t *testing.T) {
+	for _, tc := range []struct{ wire, route, body, problem, forbidden string }{
+		{"openai-responses", "/responses", `"SECRET"`, "not a JSON object", "SECRET"},
+		{"openai-responses", "/responses", `{"input":[@]}`, "invalid syntax at byte", "@"},
+		{"anthropic-messages", "/v1/messages", `{"messages":"SECRET"}`, "messages is not an array", "SECRET"},
+		{"anthropic-messages", "/v1/messages", `{"messages":987654321e999}`, "messages is not an array", "987654321"},
+	} {
+		t.Run(tc.wire+"/"+tc.problem, func(t *testing.T) {
+			dir := t.TempDir()
+			out := filepath.Join(dir, "out")
+			prof := writeProfile(t, dir, map[string]any{"wire": tc.wire, "route": tc.route})
+			s := startSession(t, "--plan", writePlan(t, dir, 1, 1, testSleep), "--harness", prof, "--out", out, "--cpus", "2")
+			listening := s.expect("listening")
+			client := trusting(t, fmt.Sprint(listening["ca_file"]))
+			body := tc.body + strings.Repeat(" ", 8192)
+			resp, err := client.Post(fmt.Sprint(listening["url"]), "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			reason := fmt.Sprint(s.expect("failed")["reason"])
+			s.end()
+			if saved := readRun(t, out).Failure; saved == nil || saved.Reason != reason {
+				t.Fatal("run.json and control failure differ")
+			}
+			digest := fmt.Sprintf("body sha256=%x", sha256.Sum256([]byte(body)))
+			if strings.Contains(reason, tc.forbidden) || !strings.Contains(reason, tc.problem) ||
+				!strings.Contains(reason, "POST "+tc.route) || !strings.Contains(reason, digest) {
+				t.Errorf("unexpected malformed request diagnostic %q", reason)
+			}
+		})
+	}
+}
 
 func TestAuxCalls(t *testing.T) {
 	aux := []any{
@@ -63,17 +101,18 @@ func TestAuxCalls(t *testing.T) {
 			}
 		}
 	}
-	if status, _ := send("POST", "/api/telemetry", `{"model":"m9","tools":[1],"x":"`+strings.Repeat("y", 400)+`"}`); status != 404 {
+	body := `{"model":"SECRET","tools":[1],"x":"` + strings.Repeat("y", 400) + `"}`
+	if status, _ := send("POST", "/api/SECRET?key=SECRET", body); status != 404 {
 		t.Errorf("undeclared call: %d", status)
 	}
 	f := s.expect("failed")
 	reason := fmt.Sprint(f["reason"])
-	for _, want := range []string{"undeclared call POST /api/telemetry", `model "m9"`, "tools 1", "yyyy"} {
+	for _, want := range []string{"undeclared call POST", "tools 1", fmt.Sprintf("body sha256=%x", sha256.Sum256([]byte(body)))} {
 		if !strings.Contains(reason, want) {
 			t.Errorf("reason %q lacks %q", reason, want)
 		}
 	}
-	if len(reason) > 600 {
+	if strings.Contains(reason, "SECRET") || len(reason) > 600 {
 		t.Errorf("reason is %d bytes", len(reason))
 	}
 	s.end()

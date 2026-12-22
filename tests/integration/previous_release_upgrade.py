@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
 
 import model_fixture as fixture
@@ -413,8 +412,7 @@ def main():
                                expected.decode())[0],
             fixture.sse_answer("fresh-response", "fresh-reasoning", "fresh-message", fresh.decode())[0],
         ])
-        thread = threading.Thread(target=endpoint.serve_forever)
-        thread.start()
+        endpoint.start()
         seed = None
         attempted_restart = False
         detached_released = False
@@ -583,16 +581,14 @@ def main():
             dispose_all(
                 *host_disposals,
                 confirm_release,
-                endpoint.shutdown,
-                endpoint.server_close,
-                lambda: thread.join(timeout=5),
+                endpoint.retire,
             )
         if args.running_host or supported:
             with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as database:
                 columns = {row[1] for row in database.execute("PRAGMA table_info(session_model_choice)")}
                 indexes = {row[1] for row in database.execute("PRAGMA index_list(session_model_choice)")}
                 assert {"session_ref", "model", "provider", "created_at", "updated_at"} <= columns, columns
-                assert {"session_model_choice_created_at", "session_model_choice_updated_at"} <= indexes, indexes
+                assert not {"session_model_choice_created_at", "session_model_choice_updated_at"} & indexes, indexes
     except BaseException:
         host_process.preserve_failure_metadata(root / host_process.UPGRADE_SUMMARY_NAME, lambda: {
             "scenario": scenario, "phase": phase, "previous_format": previous_format,

@@ -65,7 +65,8 @@ pub fn excerpt(body: []const u8, anchor: Term, words: []const Term) ?Excerpt {
     var start = at.start -| 40;
     while (start < at.start and (body[start] & 0xc0) == 0x80) start += 1;
     var end = @min(body.len, start + api.max_snippet_bytes);
-    while (end > at.start and end < body.len and (body[end] & 0xc0) == 0x80) end -= 1;
+    const shortest = end -| 3;
+    while (end > shortest and end < body.len and (body[end] & 0xc0) == 0x80) end -= 1;
     var result: Excerpt = .{ .start = start, .end = end, .highlights = .{} };
     var shown = Tokens{ .text = body[start..end] };
     while (shown.next()) |token| {
@@ -228,6 +229,14 @@ test "an excerpt centres on the anchor word and marks every query word it shows,
             try std.testing.expectEqualStrings(mark[0], shown[span.offset..][0..span.length]);
         }
     }
+}
+
+test "an excerpt of broken text keeps its anchor, so the snippet's text check sees the damage" {
+    const torn = "a" ++ @as([200]u8, @splat(0x80));
+    const terms = try Terms.parse("a");
+    const found = excerpt(torn, terms.slice()[0], terms.slice()).?;
+    var snippet: Bounded(api.max_snippet_bytes) = .{};
+    try std.testing.expectError(error.InvalidUtf8, snippet.set(torn[found.start..found.end]));
 }
 
 fn build(comptime text: *const [32]u8) Bounded(32) {

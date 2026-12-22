@@ -443,6 +443,8 @@ pub fn requestHeaders(settings: *const codec_abi.Settings, out: *codec_abi.Heade
 const RefusalCode = enum {
     insufficient_quota,
     credit_balance_exhausted,
+    api_key_spend_limit_exceeded,
+    organization_usage_limit_exceeded,
     organization_spend_limit_exceeded,
     project_spend_limit_exceeded,
     usage_limit_reached,
@@ -458,7 +460,16 @@ const RefusalCode = enum {
 
 fn refusalOf(code: []const u8) ?codec_abi.Refusal {
     return switch (std.meta.stringToEnum(RefusalCode, code) orelse return null) {
-        .insufficient_quota, .credit_balance_exhausted, .organization_spend_limit_exceeded, .project_spend_limit_exceeded, .usage_limit_reached, .subscription_sharing_usage_limit_exceeded, .subscription_sharing_usage_unavailable => .quota,
+        .insufficient_quota,
+        .credit_balance_exhausted,
+        .api_key_spend_limit_exceeded,
+        .organization_usage_limit_exceeded,
+        .organization_spend_limit_exceeded,
+        .project_spend_limit_exceeded,
+        .usage_limit_reached,
+        .subscription_sharing_usage_limit_exceeded,
+        .subscription_sharing_usage_unavailable,
+        => .quota,
         .usage_not_included => .plan,
         .cyber_policy, .bio_policy, .misalignment_policy_violation, .invalid_prompt => .policy,
         .model_not_found => .model_unavailable,
@@ -2369,6 +2380,22 @@ test "the request headers ask for the stream, the Session's id and Rui as origin
     for (expected, 0..) |want, index| {
         try std.testing.expectEqual(want[0], @as(RequestHeader, @fromBackingInt(@intCast(headers.names[index]))));
         try std.testing.expectEqualStrings(want[1], headers.value(index));
+    }
+}
+
+test "quota codes take precedence over the error type by exact match" {
+    const cases = [_]struct { body: []const u8, want: ?codec_abi.Refusal }{
+        .{ .body = "{\"error\":{\"code\":\"api_key_spend_limit_exceeded\",\"type\":\"insufficient_quota\"}}", .want = .quota },
+        .{ .body = "{\"error\":{\"code\":\"organization_usage_limit_exceeded\"}}", .want = .quota },
+        .{ .body = "{\"error\":{\"code\":\"rate_limit_exceeded\",\"type\":\"insufficient_quota\"}}", .want = null },
+        .{ .body = "{\"error\":{\"code\":\"organization_usage_limit_exceeded_extra\"}}", .want = null },
+        .{ .body = "{\"error\":{\"type\":\"insufficient_quota\"}}", .want = .quota },
+    };
+    var scratch: ClassifyScratch = undefined;
+    var found: codec_abi.ErrorBody = undefined;
+    for (cases) |case| {
+        classify(&scratch, case.body, &found);
+        try std.testing.expectEqual(case.want, found.refusal);
     }
 }
 

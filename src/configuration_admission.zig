@@ -77,31 +77,39 @@ pub fn configurationTokens(field: anytype, previous: ?u64, allow_zero: bool) Tok
     return value;
 }
 
-pub const SavedConnection = struct { provider: connection.Name, codec: provider_name.Codec };
+pub const SavedConnection = struct { provider: connection.Name, model: []const u8, codec: provider_name.Codec };
 
-fn switchRejection(saved: SavedConnection, requested: connection.Name, served: *const provider_route.Served) ?Rejection {
-    if (requested.eql(saved.provider)) return null;
-    const protocols = served.protocols(requested.slice());
-    const codec = protocols.configured orelse return .connection_unserved;
-    if (saved.codec.clientClock()) return if (protocols.servesSaved(saved.codec)) null else .connection_wire_differs;
-    return if (codec == saved.codec) null else .connection_wire_differs;
-}
+pub const Destination = struct {
+    provider: connection.Name,
+    model: []const u8,
+    codec: provider_name.Codec,
+    binding: @import("model_binding.zig").Binding,
+    change: enum { created, unchanged, model, connection },
 
-pub fn toolsRejection(host_tool_set: *const tool_record.HostToolSet, served: *const provider_route.Served, provider: connection.Name, tools: *const ToolsField) ?Rejection {
-    const binding = served.binding(provider.slice());
-    var names = tools.iterator();
-    while (names.next()) |name| {
-        const owner = switch (host_tool_set.resolve(name)) {
-            .found => |index| host_tool_set.records[index].owner,
-            .matched => |hit| hit.owner,
-            .app => continue,
-            .unknown_tool => return .unknown_tool,
-            .mcp_server_unavailable => return .mcp_server_unavailable,
-        };
-        if (owner == .provider and !binding.runsTool(name)) return .provider_tool_missing;
+    pub fn runsTool(self: *const Destination, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "web_search")) {
+            const family = connection.codecFamily(self.codec);
+            if (self.binding.policy) |policy| return (policy.endpointFor(family) orelse return false).web_search;
+            if (family != .responses) return false;
+        }
+        return self.binding.runsTool(name);
     }
-    return null;
-}
+
+    pub fn toolsRejection(self: *const Destination, host_tool_set: *const tool_record.HostToolSet, tools: *const ToolsField) ?Rejection {
+        var names = tools.iterator();
+        while (names.next()) |name| {
+            const owner = switch (host_tool_set.resolve(name)) {
+                .found => |index| host_tool_set.records[index].owner,
+                .matched => |hit| hit.owner,
+                .app => continue,
+                .unknown_tool => return .unknown_tool,
+                .mcp_server_unavailable => return .mcp_server_unavailable,
+            };
+            if (owner == .provider and !self.runsTool(name)) return .provider_tool_missing;
+        }
+        return null;
+    }
+};
 
 pub const WorkspaceCheck = enum { keep, adopt_inherited, adopt_requested, compare };
 
@@ -153,19 +161,19 @@ pub const ProviderRequest = struct {
     compaction_trigger: *const command_input.OptionalBounded(20),
     output_reservation: *const command_input.OptionalBounded(20),
     provider: *const command_input.OptionalBounded(command_input.max_connection_bytes),
-    tools: *const ToolsField,
+    model: []const u8,
+    effort: ?@import("model_catalog.zig").ReasoningEffort,
 };
 
 pub const ProviderChoice = union(enum) {
     rejected: Rejection,
-    chosen: struct { provider: connection.Name, switching: bool },
+    chosen: Destination,
 };
 
 pub fn chooseProvider(
     requested: ProviderRequest,
     basis: Basis,
     served: *const provider_route.Served,
-    lane_tools: *const tool_record.HostToolSet,
 ) ProviderChoice {
     if (requested.compaction_trigger.state == .value) _ = tokenCount(requested.compaction_trigger.value.slice(), false) catch return .{ .rejected = .invalid_compaction_trigger };
     _ = configurationTokens(requested.output_reservation, null, true) catch return .{ .rejected = .invalid_output_reservation };
@@ -175,16 +183,24 @@ pub fn chooseProvider(
         .saved => |saved| saved.provider,
         .created => |created| created,
     };
-    var switching = false;
-    switch (basis) {
-        .saved => |existing| {
-            if (switchRejection(existing, provider, served)) |rejection| return .{ .rejected = rejection };
-            switching = !provider.eql(existing.provider);
-        },
-        .created => {},
-    }
-    if (requested.tools.state == .value) if (toolsRejection(lane_tools, served, provider, requested.tools)) |rejection| return .{ .rejected = rejection };
-    return .{ .chosen = .{ .provider = provider, .switching = switching } };
+    const protocols = served.protocols(provider.slice());
+    const change: @FieldType(Destination, "change") = switch (basis) {
+        .created => .created,
+        .saved => |saved| if (!provider.eql(saved.provider)) .connection else if (!std.mem.eql(u8, requested.model, saved.model)) .model else .unchanged,
+    };
+    const codec = chosen: {
+        if (basis == .saved) {
+            const saved = basis.saved.codec;
+            if (change == .connection and protocols.configured == null) return .{ .rejected = .connection_unserved };
+            if (!protocols.servesSaved(saved)) return .{ .rejected = .connection_wire_differs };
+            if (change == .unchanged or saved.clientClock()) break :chosen saved;
+        }
+        const selected = protocols.creation(requested.model, requested.effort) orelse return .{ .rejected = .connection_unserved };
+        if (basis == .saved and selected.clientClock()) return .{ .rejected = .effort_requires_new_session };
+        break :chosen selected;
+    };
+    const binding = served.binding(provider.slice());
+    return .{ .chosen = .{ .provider = provider, .model = requested.model, .codec = codec, .binding = binding, .change = change } };
 }
 
 pub const ToolEdit = struct {
@@ -333,23 +349,45 @@ test "a configuration's token fields admit decimal counts within the Store's int
     }
 }
 
-test "a Session switches only to a served connection of its own wire format, over every pair of built-in names" {
+test "a Session selects the creation codec across every ordered pair of formats and keeps an unchanged model pinned" {
     var served = provider_route.builtIns(.endpoint);
-    try served.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
-    const names = [_][]const u8{ "codex", "chatgpt", "openai", "work", "ghost" };
-    for (names) |from| for (names) |to| {
-        const from_codec = served.protocols(from).configured orelse continue;
-        const saved: SavedConnection = .{ .provider = connection.Name.parse(from).?, .codec = from_codec };
-        const expected: ?Rejection = if (std.mem.eql(u8, from, to)) null else if (served.protocols(to).configured) |codec|
-            (if (codec == from_codec) null else .connection_wire_differs)
-        else
-            .connection_unserved;
-        try std.testing.expectEqual(expected, switchRejection(saved, connection.Name.parse(to).?, &served));
+    for (connection.configurable_codecs, 0..) |codec, index| {
+        var text: [16]u8 = undefined;
+        const name = connection.Name.parse(try std.fmt.bufPrint(&text, "route{d}", .{index})).?;
+        try served.put(.{ .name = name, .label = .{}, .route = .endpoint, .codec = codec, .web_search = false });
+    }
+    const tokens: command_input.OptionalBounded(20) = .{};
+    var provider: command_input.OptionalBounded(command_input.max_connection_bytes) = .{ .state = .value };
+    var request: ProviderRequest = .{ .compaction_trigger = &tokens, .output_reservation = &tokens, .provider = &provider, .model = "model", .effort = null };
+    for (served.items()) |from| for (served.items()) |to| {
+        try provider.value.set(to.name.slice());
+        const basis: Basis = .{ .saved = .{ .provider = from.name, .model = "model", .codec = from.codec } };
+        const result = chooseProvider(request, basis, &served).chosen;
+        try std.testing.expectEqual(to.codec, result.codec);
+        try std.testing.expectEqual(!from.name.eql(to.name), result.change == .connection);
     };
-    const gone: SavedConnection = .{ .provider = connection.Name.parse("retired").?, .codec = .@"openai-responses/3" };
-    try std.testing.expectEqual(@as(?Rejection, null), switchRejection(gone, connection.Name.parse("work").?, &served));
-    const chat: SavedConnection = .{ .provider = connection.Name.parse("chatgpt").?, .codec = .@"openai-responses/3" };
-    try std.testing.expectEqual(@as(?Rejection, null), switchRejection(chat, connection.Name.parse("work").?, &served));
+    try provider.value.set("openai");
+    const pin: Basis = .{ .saved = .{ .provider = provider_route.nameOf(.openai), .model = "model", .codec = .@"openai-responses/1" } };
+    try std.testing.expectEqual(pin.saved.codec, chooseProvider(request, pin, &served).chosen.codec);
+    request.model = "other";
+    try std.testing.expectEqual(provider_name.Codec.@"openai-responses/2", chooseProvider(request, pin, &served).chosen.codec);
+}
+
+test "a persistent Session can move only to a connection serving its saved client clock" {
+    const served = provider_route.builtIns(.key_file);
+    const tokens: command_input.OptionalBounded(20) = .{};
+    var provider: command_input.OptionalBounded(command_input.max_connection_bytes) = .{ .state = .value };
+    const request: ProviderRequest = .{ .compaction_trigger = &tokens, .output_reservation = &tokens, .provider = &provider, .model = "gpt-6.3-astra", .effort = .persistent };
+    for (served.items()) |from| for (served.items()) |to| {
+        try provider.value.set(to.name.slice());
+        const clock = served.protocols(from.name.slice()).persistent.?;
+        const result = chooseProvider(request, .{ .saved = .{ .provider = from.name, .model = request.model, .codec = clock } }, &served);
+        if (clock == served.protocols(to.name.slice()).persistent) {
+            try std.testing.expectEqual(clock, result.chosen.codec);
+        } else {
+            try std.testing.expectEqual(Rejection.connection_wire_differs, result.rejected);
+        }
+    };
 }
 
 test "a new Session takes its connection from the request, its parent or the one served connection, and a saved Session keeps its own" {
@@ -357,7 +395,7 @@ test "a new Session takes its connection from the request, its parent or the one
     var one: provider_route.Served = .{};
     try one.put(provider_route.builtIn(.openai, .key_file));
     const none: provider_route.Served = .{};
-    const codex: SavedConnection = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/2" };
+    const codex: SavedConnection = .{ .provider = connection.Name.parse("codex").?, .model = "model", .codec = .@"openai-responses/2" };
     const Want = union(enum) { saved, created: []const u8, missing: u3, rejected: Rejection };
     const Row = struct {
         saved: ?SavedConnection = null,
@@ -419,8 +457,8 @@ test "a configuration chooses its connection after its token fields, and refuses
     const host = tool_record.built_in_tool_set;
     var servers = host;
     servers.configured_servers = &.{"docs"};
-    const codex: SavedConnection = .{ .provider = connection.Name.parse("codex").?, .codec = .@"openai-responses/2" };
-    const chatgpt: SavedConnection = .{ .provider = connection.Name.parse("chatgpt").?, .codec = .@"openai-responses/3" };
+    const codex: SavedConnection = .{ .provider = connection.Name.parse("codex").?, .model = "model", .codec = .@"openai-responses/2" };
+    const chatgpt: SavedConnection = .{ .provider = connection.Name.parse("chatgpt").?, .model = "model", .codec = .@"openai-responses/3" };
     const Want = union(enum) { rejected: Rejection, chosen: struct { []const u8, bool } };
     const Case = struct {
         trigger: ?[]const u8 = null,
@@ -438,10 +476,12 @@ test "a configuration chooses its connection after its token fields, and refuses
         .{ .provider = "openai", .creation = "codex", .want = .{ .chosen = .{ "openai", false } } },
         .{ .provider = "openai", .saved = codex, .want = .{ .chosen = .{ "openai", true } } },
         .{ .provider = "codex", .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
+        .{ .provider = "work", .saved = .{ .provider = connection.Name.parse("retired").?, .model = "model", .codec = chatgpt.codec }, .want = .{ .chosen = .{ "work", true } } },
         .{ .provider = "work", .saved = chatgpt, .want = .{ .chosen = .{ "work", true } } },
-        .{ .provider = "chatgpt", .saved = codex, .want = .{ .rejected = .connection_wire_differs } },
+        .{ .provider = "chatgpt", .saved = codex, .want = .{ .chosen = .{ "chatgpt", true } } },
+        .{ .provider = "chatgpt", .saved = .{ .provider = codex.provider, .model = "model", .codec = .@"openai-client-clock/1" }, .want = .{ .rejected = .connection_wire_differs } },
         .{ .provider = "ghost", .saved = codex, .want = .{ .rejected = .connection_unserved } },
-        .{ .provider = "ghost", .creation = "codex", .want = .{ .chosen = .{ "ghost", false } } },
+        .{ .provider = "ghost", .creation = "codex", .want = .{ .rejected = .connection_unserved } },
         .{ .provider = "not a name", .saved = codex, .want = .{ .rejected = .unknown_connection } },
         .{ .trigger = "1000", .reservation = "0", .saved = codex, .want = .{ .chosen = .{ "codex", false } } },
         .{ .trigger = "0", .provider = "not a name", .saved = codex, .want = .{ .rejected = .invalid_compaction_trigger } },
@@ -457,7 +497,7 @@ test "a configuration chooses its connection after its token fields, and refuses
         .{ .tools = &.{"lookup"}, .saved = codex, .want = .{ .rejected = .unknown_tool } },
         .{ .tools = &.{ "bash", "lookup" }, .saved = codex, .want = .{ .rejected = .unknown_tool } },
         .{ .tools = &.{ "bash", "lookup" }, .saved = codex, .lane = &servers, .want = .{ .rejected = .mcp_server_unavailable } },
-        .{ .tools = &.{"lookup"}, .provider = "chatgpt", .saved = codex, .want = .{ .rejected = .connection_wire_differs } },
+        .{ .tools = &.{"lookup"}, .provider = "chatgpt", .saved = codex, .want = .{ .rejected = .unknown_tool } },
     };
     for (cases) |case| {
         var trigger: command_input.OptionalBounded(20) = .{};
@@ -477,12 +517,16 @@ test "a configuration chooses its connection after its token fields, and refuses
         }
         const tools: ToolsField = if (case.tools) |names| try .of(names) else .{};
         const basis: Basis = if (case.saved) |saved| .{ .saved = saved } else .{ .created = connection.Name.parse(case.creation.?).? };
-        const got = chooseProvider(.{ .compaction_trigger = &trigger, .output_reservation = &reservation, .provider = &provider, .tools = &tools }, basis, &served, case.lane);
+        const got = chooseProvider(.{ .compaction_trigger = &trigger, .output_reservation = &reservation, .provider = &provider, .model = "model", .effort = null }, basis, &served);
+        if (got == .chosen) if (got.chosen.toolsRejection(case.lane, &tools)) |code| {
+            try std.testing.expectEqual(case.want.rejected, code);
+            continue;
+        };
         switch (case.want) {
             .rejected => |code| try std.testing.expectEqual(code, got.rejected),
             .chosen => |chosen| {
                 try std.testing.expectEqualStrings(chosen[0], got.chosen.provider.slice());
-                try std.testing.expectEqual(chosen[1], got.chosen.switching);
+                try std.testing.expectEqual(chosen[1], got.chosen.change == .connection);
             },
         }
     }

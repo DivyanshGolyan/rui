@@ -356,10 +356,10 @@ pub const SubmitMessage = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .replay = .{.branch},
+        .saved_tools = .{.branch},
         .lane = .{.branch},
         .declaration_host = .{.branch},
         .model = .{.branch},
-        .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
@@ -383,7 +383,7 @@ pub const SubmitMessage = struct {
     }
     pub fn owner(t: *const SubmitMessage) transition.Owner {
         if (t.input.plan) |plan| return transition.ownerOf(&plan.selected.sender.ref);
-        return transition.ownerOf(t.input.command.session.slice());
+        return transition.ownerOf(t.input.sessionRef());
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
@@ -399,6 +399,10 @@ pub const SubmitMessage = struct {
         reply: *MessageReply,
         receipt: ?*command_reply.CreationConfiguration,
         import_step: ?*const history_import_domain.Step = null,
+
+        pub fn sessionRef(input: *const Input) []const u8 {
+            return input.command.session.slice();
+        }
     };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.none;
@@ -1548,10 +1552,10 @@ pub const StartAgent = struct {
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
+        .saved_tools = .{.branch},
         .lane = .{.branch},
         .declaration_host = .{.branch},
         .model = .{.branch},
-        .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
@@ -1800,10 +1804,10 @@ pub const Configure = struct {
     pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
+        .saved_tools = .{.branch},
         .lane = .{.branch},
         .declaration_host = .{.branch},
         .model = .{.branch},
-        .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},

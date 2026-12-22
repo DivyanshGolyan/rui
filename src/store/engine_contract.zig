@@ -1,3 +1,4 @@
+const DispatchWake = @import("../DispatchWake.zig");
 const opening = @import("opening.zig");
 const action_domain = @import("domain/action.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
@@ -2372,9 +2373,10 @@ fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void 
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var wake: std.Io.Event = .unset;
-    storage.commitWake().store(&wake, .release);
-    defer storage.commitWake().store(null, .release);
+    var wake: DispatchWake = .{};
+    var registration: Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), wake.sender());
+    defer storage.detachDispatch(&registration);
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expect(!wake.isSet());
     _ = try configureTestSession(&storage, "wake-config");
@@ -2771,8 +2773,8 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     var lane_out: [1]@import("domain/model_admission.zig").AttemptAdmission = undefined;
     var lane_batch: Store.ModelAdmissions = .{ .out = &lane_out };
     meter.start();
-    var lane_count = try storage.admitModelSet(.message, .{}, null, lane_mapped.value, &lane_batch);
-    while (lane_count == 0 and lane_mapped.value.pending()) lane_count = try storage.admitModelSet(.message, .{}, null, lane_mapped.value, &lane_batch);
+    var lane_count = try Store.Sets.admitModelSet(storage, .message, .{}, null, lane_mapped.value, &lane_batch);
+    while (lane_count == 0 and lane_mapped.value.pending()) lane_count = try Store.Sets.admitModelSet(storage, .message, .{}, null, lane_mapped.value, &lane_batch);
     try meter.stop(.admitModelLane);
     try std.testing.expectEqual(@as(usize, 1), lane_count);
     try settleItemsForTesting(storage, tmp, lane_out[0].permit.binding, &.{item}, "hi");

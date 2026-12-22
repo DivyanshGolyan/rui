@@ -498,7 +498,7 @@ const Corpus = struct {
         std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
         std.debug.assert(kind != .label);
         const stmt = try self.cachedStatic("INSERT INTO corpus_publication(key,session_ref,position,kind) " ++
-            "SELECT 1+max(corpus_indexed+(corpus_field+corpus_byte_offset+corpus_chunk>0),coalesce((SELECT max(key) FROM corpus_publication),0)),?1,?2,?3 FROM store WHERE slot=1");
+            "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)!=0 OR coalesce(corpus_byte_offset,0)!=0 OR coalesce(corpus_chunk,0)!=0 OR coalesce(corpus_skipping,0)!=0),coalesce((SELECT max(key) FROM corpus_publication),0)),?1,?2,?3 FROM store WHERE slot=1");
         defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
@@ -519,9 +519,9 @@ const Corpus = struct {
         defer sqlite.resetCached(stmt);
         if (!try row(stmt)) return error.CorruptStore;
         var result: Checkpoint = .{ .generation = .{}, .indexed = c.sqlite3_column_int64(stmt, 1), .initial = c.sqlite3_column_int64(stmt, 2), .latest = c.sqlite3_column_int64(stmt, 3), .progress = .{
-            .field = std.math.cast(u32, c.sqlite3_column_int64(stmt, 4)) orelse return error.CorruptStore,
+            .field = std.math.lossyCast(u32, c.sqlite3_column_int64(stmt, 4)),
             .offset = std.math.cast(u64, c.sqlite3_column_int64(stmt, 5)) orelse return error.CorruptStore,
-            .chunk = std.math.cast(u24, c.sqlite3_column_int64(stmt, 6)) orelse return error.CorruptStore,
+            .chunk = std.math.lossyCast(u24, c.sqlite3_column_int64(stmt, 6)),
             .skipping = c.sqlite3_column_int(stmt, 7) != 0,
         } };
         var generation: Bounded(32) = .{};
@@ -614,7 +614,7 @@ const Corpus = struct {
         const indexer = mapping.value;
         try sqlite.exec(db, "BEGIN IMMEDIATE");
         errdefer sqlite.rollback(db);
-        indexer.insert = try self.cachedStatic("INSERT INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
+        indexer.insert = try self.cachedStatic("REPLACE INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
         indexer.budget = byte_budget;
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
@@ -639,7 +639,7 @@ const Corpus = struct {
             }
             switch (outcome) {
                 .visited => {},
-                .damaged, .foreign_progress => if (indexer.progress.chunk != 0) try removeChunks(self, publication.key, publication.key),
+                .damaged, .foreign_progress => try removeChunks(self, publication.key, publication.key),
                 .unfinished => {
                     state.progress = indexer.progress;
                     break;
@@ -719,7 +719,7 @@ const Corpus = struct {
 
         pub fn content(self: *Indexer, field: api.Field, part: ?u32, reader: anytype, read_context: anytype, length: u64) !void {
             if (!self.selectField()) return;
-            if (self.progress.offset != 0 and self.progress.offset >= length) return error.InvalidCorpusProgress;
+            if (if (self.progress.offset == 0) self.progress.skipping else self.progress.offset >= length) return error.InvalidCorpusProgress;
             while (self.progress.offset < length) {
                 const wanted = @min(length - self.progress.offset, self.buffer.len);
                 if (wanted > self.budget) return error.CorpusQuantum;

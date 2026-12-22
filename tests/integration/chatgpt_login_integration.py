@@ -181,8 +181,7 @@ def run():
     endpoint.RequestHandlerClass = IssuerHandler
     endpoint.bearers, endpoint.token_requests, endpoint.revoke_requests = [], [], []
     endpoint.tokens, endpoint.revocations = [], []
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     base = f"http://127.0.0.1:{endpoint.server_port}/v1"
     url = base + "/responses"
     store = state / "store"
@@ -512,7 +511,7 @@ def run():
                 login.process.kill()
                 login.process.wait(timeout=5)
         for dispose in (lambda: fixture.stop_host(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                        endpoint.retire):
             try:
                 dispose()
             except BaseException as error:

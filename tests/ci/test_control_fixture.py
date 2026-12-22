@@ -69,9 +69,8 @@ class StreamingDisconnectTest(unittest.TestCase):
             reported.set()
 
         endpoint.handle_error = report
-        worker = threading.Thread(target=endpoint.serve_forever)
         peer = None
-        worker.start()
+        endpoint.start()
         try:
             peer = socket.create_connection(endpoint.server_address, timeout=60)
             client = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
@@ -112,13 +111,9 @@ class StreamingDisconnectTest(unittest.TestCase):
                 self.assertEqual(errors, [failure])
                 self.assertEqual(endpoint.counts(), (1, 0))
         finally:
-            def join():
-                worker.join(60)
-                self.assertFalse(worker.is_alive(), "provider acceptor did not retire")
-
             host_process.dispose_all(release.set, endpoint.release.set,
                                      lambda: peer.close() if peer is not None else None,
-                                     endpoint.shutdown, endpoint.server_close, join)
+                                     lambda: endpoint.retire(timeout=60))
 
     def test_reset_before_response_headers_is_counted_once(self):
         self.check_response("headers")

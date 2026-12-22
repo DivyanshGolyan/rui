@@ -35,8 +35,7 @@ def running(state, name, responses, *host_extra):
     home.mkdir(mode=0o700)
     store = home / "store"
     endpoint = fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = None
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
@@ -45,9 +44,8 @@ def running(state, name, responses, *host_extra):
     finally:
         dispose_all(
             lambda: fixture.stop_host(host) if host is not None else None,
-            endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5),
+            endpoint.retire,
         )
-        assert not thread.is_alive(), "request wait model peer did not retire"
 
 
 @contextlib.contextmanager
@@ -287,7 +285,7 @@ def line_wake(state):
 def restarted_bash(state):
     case = recovery.start_case(state, "wait-restart", "action.result_ready",
                                lambda marker: f"cat >> {marker}", stdin="x")
-    store, marker, endpoint, thread, keeper, original, diagnostics, session = case
+    store, marker, endpoint, keeper, original, diagnostics, session = case
     recovered = None
     try:
         keeper.wait(action=1)
@@ -305,7 +303,7 @@ def restarted_bash(state):
         assert fixture.read_result(store, "wait-restart-message") == b"wait-restart completed"
         assert len(endpoint.requests) == 2, endpoint.requests
     finally:
-        recovery.finish_case(original, recovered, keeper, endpoint, thread)
+        recovery.finish_case(original, recovered, keeper, endpoint)
 
 
 def saved_capture_routes(state):
@@ -334,8 +332,7 @@ def saved_capture_routes(state):
                 release = threading.Event()
                 release.set()
                 endpoint = fixture.SuccessEndpoint([(answer("capture route answer"), release)])
-                thread = threading.Thread(target=endpoint.serve_forever)
-                thread.start()
+                endpoint.start()
                 host = None
                 try:
                     host = fixture.start_host(directory, f"http://127.0.0.1:{endpoint.server_port}/responses")
@@ -344,8 +341,7 @@ def saved_capture_routes(state):
                     assert len(endpoint.requests) == 1, endpoint.requests
                 finally:
                     dispose_all(lambda: fixture.stop_host(host) if host is not None else None,
-                                endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5))
-                    assert not thread.is_alive(), "capture route peer did not retire"
+                                endpoint.retire)
     print("capture routing: fresh-process recover, inspect, wait and result on four SQLite placements passed", flush=True)
 
 

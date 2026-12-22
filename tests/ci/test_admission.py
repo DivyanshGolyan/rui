@@ -753,7 +753,8 @@ class CandidatePlanTest(unittest.TestCase):
         'shared helper': (['tests/integration/bash_fixture.py'], {
             'bash-integration', 'bash-lifecycle-integration', 'bash-owner-integration', 'bash-recovery-integration',
             'chatgpt-plan-integration', 'codex-integration', 'descriptor-capacity-integration',
-            'host-launch-integration', 'host-process-test', 'host-stop-integration', 'read-image-integration',
+            'dispatch-debug-integration', 'dispatch-integration', 'host-launch-integration', 'host-process-test',
+            'host-stop-integration', 'read-image-integration',
             'request-wait-integration'}),
         'shared helper imported through a helper': (['tests/integration/tool_profile_fixture.py'], {'human-cli-integration'}),
         'shared helper of a live-MySQL fixture': (['tests/integration/mysql_server.py'], {'settings-integration', 'test-logic', 'test-store'}),

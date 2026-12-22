@@ -39,7 +39,7 @@ def prove_lost_bash_permit_becomes_indeterminate(state):
         "action.attempt_committed",
         lambda marker: f"cat >> {marker}",
     )
-    store, marker, endpoint, thread, keeper, original_host, original_diagnostics, session = case
+    store, marker, endpoint, keeper, original_host, original_diagnostics, session = case
     recovered_host = None
     try:
         keeper.wait(action=1)
@@ -52,13 +52,13 @@ def prove_lost_bash_permit_becomes_indeterminate(state):
         assert not marker.exists()
         assert_continuation(endpoint, "attempt-before-launch", result)
     finally:
-        finish_case(original_host, recovered_host, keeper, endpoint, thread)
+        finish_case(original_host, recovered_host, keeper, endpoint)
 
 
 def prove_effect_without_result_becomes_indeterminate(state):
     marker = state / "effect-before-result-effect"
     case = start_case(state, "effect-before-result", "action.result_ready", f"cat >> {marker}")
-    store, _, endpoint, thread, keeper, original_host, original_diagnostics, session = case
+    store, _, endpoint, keeper, original_host, original_diagnostics, session = case
     recovered_host = None
     continuation_release = threading.Event()
     try:
@@ -92,13 +92,13 @@ def prove_effect_without_result_becomes_indeterminate(state):
         assert_continuation(endpoint, "effect-before-result", result)
     finally:
         continuation_release.set()
-        finish_case(original_host, recovered_host, keeper, endpoint, thread)
+        finish_case(original_host, recovered_host, keeper, endpoint)
 
 
 def prove_committed_bash_result_survives_restart(state):
     marker = state / "result-after-commit-effect"
     case = start_case(state, "result-after-commit", "action.result_committed", f"cat >> {marker}")
-    store, _, endpoint, thread, keeper, original_host, original_diagnostics, session = case
+    store, _, endpoint, keeper, original_host, original_diagnostics, session = case
     recovered_host = None
     try:
         keeper.wait(action=1)
@@ -114,7 +114,7 @@ def prove_committed_bash_result_survives_restart(state):
         assert bash.resolution(store, session) == "succeeded" and marker.read_text() == "x"
         assert_continuation(endpoint, "result-after-commit", result)
     finally:
-        finish_case(original_host, recovered_host, keeper, endpoint, thread)
+        finish_case(original_host, recovered_host, keeper, endpoint)
 
 
 def main():

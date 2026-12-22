@@ -41,7 +41,7 @@ export interface AppToolSpec {
 export interface SessionSpec {
 	/** The Session Workspace, fixed for its life. Root creation requires it; children inherit it. */
 	workspace?: string;
-	/** A served connection name. May change later only to another served connection of the same wire format. */
+	/** A served connection name. Switching API formats is allowed if the connection supports the Session's tools and any persistent reasoning client clock. */
 	connection?: NonNullable<Schemas["AgentSpec"]["connection"]>;
 	/** Creation requires a model, supplied directly or by a preset. May change later; a new connection must offer the Session's tools. */
 	model: string;
