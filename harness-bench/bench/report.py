@@ -6,7 +6,13 @@ from bench import climb, run
 
 def results(directory):
     paths = sorted(Path(directory).rglob('result.json'), key=lambda path: path.stat().st_mtime_ns)
-    return [json.loads(path.read_text()) for path in paths]
+    found = []
+    for path in paths:
+        result = json.loads(path.read_text())
+        if result.get('format') != run.RESULT_FORMAT:
+            raise run.UsageError(f'{path} was written by another version of the benchmark; use a fresh --out')
+        found.append(result)
+    return found
 
 
 def free_directory(parent, name):

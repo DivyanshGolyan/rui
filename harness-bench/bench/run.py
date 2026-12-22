@@ -31,6 +31,7 @@ MAX_REPEATS = workload.MAX_REPEATS
 EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
+RESULT_FORMAT = 1
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -630,7 +631,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         opened = max(one['agents'] for one in reached)
         wrong = wrong_files(root / 'work', workload.final_files(seed, opened, edits, calls))
     result = {
-        'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
+        'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels']),
         'files_checked': checked, 'drain_error': drain_fault and drain_fault[1], 'stage_reached': session.stage,

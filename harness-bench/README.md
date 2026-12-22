@@ -69,7 +69,7 @@ The load generator and the runner stay on the other CPUs. Two physical cores kee
 Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.json` sits beside them.
 `run` writes into `--out` itself.
 
-- `result.json`: `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
+- `result.json`: `format` (results of another format are refused), `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
   against the plan, delay, settle delay, CPU per model call, memory, disk writes and pressure; then the measured limits,
   host and commit.
   Going over the memory limit means the kernel killed a process for memory, and published memory is the harness's own:

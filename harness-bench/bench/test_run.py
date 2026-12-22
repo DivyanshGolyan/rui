@@ -339,6 +339,14 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual(len(report.results(directory)), 1)
         self.assertIn('idle score=None (seed round-1-a has no finished confirm run)', report.summary(directory))
 
+    def test_a_result_of_another_format_is_refused(self):
+        for name, result in (('missing', {}), ('different', {'format': run.RESULT_FORMAT + 1})):
+            with self.subTest(name):
+                path = self.root / name / 'result.json'
+                path.parent.mkdir()
+                path.write_text(json.dumps(result))
+                with self.assertRaisesRegex(run.UsageError, f'{path} was written by another version'):
+                    report.results(path.parent)
 
 
 @unittest.skipUnless(shutil.which('go'), 'go builds the load generator')

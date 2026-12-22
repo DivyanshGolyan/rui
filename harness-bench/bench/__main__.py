@@ -59,13 +59,13 @@ def stop(signum, frame):
 def main(argv=None):
     args = parser().parse_args(argv)
     signal.signal(signal.SIGTERM, stop)
-    if args.command == 'score':
-        print('\n'.join(report.summary(args.directory)))
-        return 0
-    times = {name: getattr(args, name) for name in TIMES if getattr(args, name) is not None}
-    options = dict(settings=dict(args.set), state_root=args.state_root, bin_dir=args.bin_dir, keep=args.keep,
-                   timing=times)
     try:
+        if args.command == 'score':
+            print('\n'.join(report.summary(args.directory)))
+            return 0
+        times = {name: getattr(args, name) for name in TIMES if getattr(args, name) is not None}
+        options = dict(settings=dict(args.set), state_root=args.state_root, bin_dir=args.bin_dir, keep=args.keep,
+                       timing=times)
         if args.command == 'run':
             name = Path(args.harness).name
             result = run.run(args.harness, args.levels, args.seed, args.box, args.out,
