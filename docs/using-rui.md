@@ -13,6 +13,8 @@ Choose **OpenAI API key** for the standard OpenAI endpoint. Paste your key in th
 
 For a server that supports OpenAI Responses (`openai-responses/2`), choose **Custom connection**. Enter the HTTPS **Base URL**, paste the server's key, and enter its **Model ID**. Select **Connect**. Rui adds a new connection named `custom`, `custom-2`, or the next available name. It never reuses your OpenAI key for this server.
 
+Guided API key setup restarts a running Host when its settings have changed, interrupting work in that Store.
+
 For ChatGPT, choose browser or device-code sign-in, then press Enter.
 Browser sign-in shows a link and an explicit Open browser action; if the browser cannot reach back, paste the address it ends on or change to the device-code method.
 The separate `rui auth login chatgpt` command still opens a browser automatically; add `--device-code` to that command to sign in with a code instead.

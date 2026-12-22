@@ -19,7 +19,7 @@ pub fn freeze(attempt: Attempt, action: Action, frozen: ?Frozen) Freeze {
         .key => .form,
         .browser => .{ .account = .chatgpt },
         .device => .{ .account = .codex },
-        .recheck => if (frozen != null and frozen.? != .account) .again else .nothing,
+        .recheck => if (frozen != null and frozen.? == .saved) .again else .nothing,
         .existing => if (action == .reuse) .{ .account = action.reuse } else switch (frozen orelse return .nothing) {
             .saved, .reusable => .again,
             .account => |provider| .{ .account = provider },
@@ -57,7 +57,7 @@ test "a recheck or a retry over a saved connection runs the frozen connection ag
     const Case = struct { attempt: Attempt, action: Action = .connect, frozen: ?Frozen = null, expected: Freeze };
     for ([_]Case{
         .{ .attempt = .recheck, .frozen = .saved, .expected = .again },
-        .{ .attempt = .recheck, .frozen = .reusable, .expected = .again },
+        .{ .attempt = .recheck, .frozen = .reusable, .expected = .nothing },
         .{ .attempt = .recheck, .frozen = .{ .account = .codex }, .expected = .nothing },
         .{ .attempt = .recheck, .expected = .nothing },
         .{ .attempt = .existing, .action = .retry, .frozen = .saved, .expected = .again },

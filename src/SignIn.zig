@@ -28,7 +28,8 @@ const host_launch = @import("host_launch.zig");
 
 const run_entry = @import("sign_in_run.zig");
 pub const Activation = run_entry.Activation;
-pub const Activate = *const fn (std.process.Init, selection.Intent) anyerror!Activation;
+const Cancellation = @import("client.zig").Cancellation;
+pub const Activate = *const fn (std.process.Init, selection.Intent, ?*const Cancellation) anyerror!Activation;
 pub const Ready = *const fn (std.process.Init, []const u8) core.Readinesses;
 const Published = run_entry.Published;
 const Outcome = run_entry.Outcome;
@@ -282,7 +283,7 @@ fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published 
             break :save if (preferences.update(home, receipt.defaults(), &readiness)) |_| {} else |err| err;
         },
     };
-    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent), .connection = connection, .guided_key = frozen.setup != .account };
+    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent, if (frozen.setup == .account) null else &self.task.cancellation), .connection = connection };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
     std.debug.assert(self.task.thread == null);
@@ -378,10 +379,6 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
                 .failed => |cause| {
                     try writer.print("{s}\n", .{core.Failure.hostDown(default_error != null).words()});
                     return @as(?anyerror, default_error orelse cause);
-                },
-                .pending => {
-                    try writer.writeAll("Connection saved, not active in the serving Host. Reopen Sign-in for pause/start instructions.\n");
-                    return @as(?anyerror, default_error orelse error.ConnectionNotActive);
                 },
                 .active => {
                     if (default_error != null) try writer.print("{s}\n", .{core.Failure.defaults.words()});
@@ -880,7 +877,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try button(&buttons, a, "Retry", .retry, .retry);
         },
         .pending => {
-            try append(&rows, a, "Saved", "The serving Host may still use old settings.", null, null);
+            try append(&rows, a, "Saved", "The Host has not loaded the saved settings.", null, null);
             try append(&rows, a, "Warning", "Pause interrupts ALL chats on this Store.", null, null);
             const pause_command = try hostCommand(a, "pause", self.target.slice());
             const start_command = try hostCommand(a, "start", self.target.slice());
@@ -1783,7 +1780,8 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         answer.launch = switch (case) {
             .refused => .failed(.child_refused, error.HostStartupFailed),
             .activation_error => null,
-            .success, .pending => .{ .outcome = .{ .ready = .{ .facts = .{ .store = answer.store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = .unserved, .openai = .key_file, .chatgpt = .unserved }) } }, .adopted = case == .pending } } },
+            .pending => .failed(.child_closed, error.HostRestartFailed),
+            .success => .{ .outcome = .{ .ready = .{ .facts = .{ .store = answer.store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = .unserved, .openai = .key_file, .chatgpt = .unserved }) } } } } },
         };
         if (answer.launch) |*launch| {
             if (launch.outcome == .failed) {
@@ -1794,7 +1792,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
             @memcpy(launch.startup_bytes[0..marker.len], marker);
             launch.startup_len = marker.len;
         }
-        var page: Self = .{ .init = init_, .state = .{ .page = .{ .saving = .existing } }, .run = .{ .outcome = .{ .published = .{ .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {}, .activation = if (case == .activation_error) error.HostReadinessUnconfirmed else answer, .guided_key = case == .pending, .connection = if (case == .pending) .{ .committed = testingReceipt() } else null } } } };
+        var page: Self = .{ .init = init_, .state = .{ .page = .{ .saving = .existing } }, .run = .{ .outcome = .{ .published = .{ .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {}, .activation = if (case == .activation_error) error.HostReadinessUnconfirmed else answer, .connection = if (case == .pending) .{ .committed = testingReceipt() } else null } } } };
         const form = try page.ensureForm();
         @memset(&form.key_bank, 's');
         try page.task.start(init_.io, &page, Worker.finish);
@@ -1825,7 +1823,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         const expected: ?anyerror = if (defaults_failed) error.UnsupportedPreferencesVersion else switch (case) {
             .refused => error.HostStartupFailed,
             .activation_error => error.HostReadinessUnconfirmed,
-            .pending => error.ConnectionNotActive,
+            .pending => error.HostRestartFailed,
             .success => null,
         };
         if (expected) |err| try std.testing.expectError(err, ended) else try ended;
@@ -1966,7 +1964,8 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
             result.set(provider_route.nameOf(.codex), .configured);
             return result;
         }
-        fn activate(init_: std.process.Init, _: selection.Intent) !Activation {
+        fn activate(init_: std.process.Init, _: selection.Intent, apply_settings: ?*const Cancellation) !Activation {
+            try std.testing.expect(apply_settings == null);
             if (std.mem.eql(u8, init_.environ_map.get("LATER").?, "failed")) return error.HostReadinessUnconfirmed;
             return testingActivation(init_);
         }
@@ -2373,10 +2372,11 @@ test "Sign-in pending and uncertain API receipts survive replacement by a ChatGP
         defer rig.close();
         const page = &rig.page;
         var activation = try testingActivation(page.init.?);
-        activation.launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } };
+        activation.launch = .failed(.setup, error.HostRestartFailed);
+        host_start.handoverFailed(&activation.launch.?, .{ .outcome = .{ .failed = .starting } });
         page.attempt = .key;
         page.state = .{ .page = .{ .saving = .key } };
-        page.run.outcome = .{ .published = .{ .defaults = {}, .activation = activation, .guided_key = true, .connection = if (uncertain) .{ .unconfirmed = .{ .receipt = testingReceipt(), .cause = error.DirectorySyncFailed } } else .{ .committed = testingReceipt() } } };
+        page.run.outcome = .{ .published = .{ .defaults = {}, .activation = activation, .connection = if (uncertain) .{ .unconfirmed = .{ .receipt = testingReceipt(), .cause = error.DirectorySyncFailed } } else .{ .committed = testingReceipt() } } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .pending and page.run.saved != null);
         try page.stageReceipt(null);
@@ -2385,11 +2385,11 @@ test "Sign-in pending and uncertain API receipts survive replacement by a ChatGP
         try page.beginWithFault(&rig.ctx, .browser, .worker_start);
         try std.testing.expect(page.run.saved == null and page.state.page == .failed);
         var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
-        try std.testing.expectError(if (uncertain) error.DirectorySyncFailed else error.ConnectionNotActive, page.stopTo(&report.writer));
+        try std.testing.expectError(if (uncertain) error.DirectorySyncFailed else error.HostRestartFailed, page.stopTo(&report.writer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "InjectedWorkerStartFailure"));
         if (uncertain) {
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "DirectorySyncFailed"));
-        } else try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "Connection saved, not active"));
+        } else try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "Host handover:"));
     }
 }
 
@@ -2416,7 +2416,7 @@ test "Sign-in API form setup retains inspect and map causes across recovery with
 test "Sign-in reuses the current working OpenAI source but only edits the revision shown" {
     const Hooks = struct {
         var activations: std.atomic.Value(u32) = .init(0);
-        fn activate(init_: std.process.Init, _: selection.Intent) !Activation {
+        fn activate(init_: std.process.Init, _: selection.Intent, _: ?*const Cancellation) !Activation {
             _ = activations.fetchAdd(1, .monotonic);
             return testingActivation(init_);
         }
@@ -2473,7 +2473,7 @@ test "Sign-in reuses the current working OpenAI source but only edits the revisi
 test "Sign-in matching recheck keeps original uncertainty authority and never activates before confirmed durability" {
     const Hooks = struct {
         var activations: usize = 0;
-        fn activate(init_: std.process.Init, _: selection.Intent) !Activation {
+        fn activate(init_: std.process.Init, _: selection.Intent, _: ?*const Cancellation) !Activation {
             activations += 1;
             return testingActivation(init_);
         }
@@ -2553,7 +2553,7 @@ test "Anthropic onboarding masks and cancels a key, retries a refused listing an
             return model;
         }
         var calls: usize = 0;
-        fn activate(_: std.process.Init, intent: selection.Intent) !Activation {
+        fn activate(_: std.process.Init, intent: selection.Intent, _: ?*const Cancellation) !Activation {
             try std.testing.expectEqualStrings("anthropic", intent.provider.?);
             try std.testing.expectEqualStrings("claude-fixture", intent.model.?);
             calls += 1;
@@ -2733,14 +2733,15 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         const Saved = enum { none, standard, gateway, messages, keyless };
         const Choice = enum { openai, custom, reuse };
         var activated: ?Activation = null;
-        var adopted: bool = false;
+        var fail_restart: bool = false;
 
-        fn activate(_: std.process.Init, intent: selection.Intent) !Activation {
+        fn activate(_: std.process.Init, intent: selection.Intent, apply_settings: ?*const Cancellation) !Activation {
+            try std.testing.expect(apply_settings != null);
             var answer: Activation = .{ .binding = .{}, .store = .{} };
             try answer.binding.provider.set(intent.provider.?);
             try answer.binding.model.set(intent.model.?);
             try answer.store.set(intent.store.?);
-            answer.launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = adopted } } };
+            answer.launch = if (fail_restart) .failed(.setup, error.HostRestartFailed) else .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } };
             activated = answer;
             return answer;
         }
@@ -2801,7 +2802,7 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
             else => "openai",
         };
         Fixture.activated = null;
-        Fixture.adopted = prior == .standard;
+        Fixture.fail_restart = prior == .standard;
         page.activate = Fixture.activate;
         try rig.send(if (custom) "\t\t\t\r" else "\t\r");
         const text = try testingText(try testingDraw(page, alloc, 90, 28), alloc);
@@ -2811,16 +2812,17 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         try rig.send("\tchosen-model\t\r");
         try rig.wait(testingCompleted);
         try page.advance(&rig.ctx);
-        if (Fixture.adopted) {
-            for ([_]bool{ true, false }) |adopted| {
+        if (Fixture.fail_restart) {
+            if (choice == .reuse) {
+                try std.testing.expect(page.state.page == .failed and page.state.page.failed.failure == .host and page.state.page.failed.retry == .existing);
+            } else {
                 try std.testing.expect(page.state.page == .pending);
-                Fixture.adopted = adopted;
-                Fixture.activated = null;
-                try rig.send("\r");
-                try rig.wait(testingCompleted);
-                try page.advance(&rig.ctx);
-                try std.testing.expect(Fixture.activated != null);
             }
+            Fixture.fail_restart = false;
+            Fixture.activated = null;
+            try rig.send("\r");
+            try rig.wait(testingCompleted);
+            try page.advance(&rig.ctx);
         }
         try std.testing.expect(page.state.page == .connected);
         const active = Fixture.activated orelse return error.MissingActivation;
@@ -2830,7 +2832,7 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(@import("host_settings.zig").max_document_bytes));
         if (prior == .standard) {
             var report: std.Io.Writer.Allocating = .init(alloc);
-            try std.testing.expectError(error.ConnectionNotActive, page.stopTo(&report.writer));
+            try std.testing.expectError(error.HostRestartFailed, page.stopTo(&report.writer));
         }
         if (choice == .reuse) {
             try std.testing.expectEqualStrings(before, after);

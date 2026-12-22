@@ -157,8 +157,12 @@ pub const StoreRestart = struct {
     }
 };
 
+pub fn restartChosen(init: std.process.Init, allocator: std.mem.Allocator, home: []const u8, store: []const u8, cancellation: ?*const client.Cancellation) !Batch {
+    return restart(init, allocator, .{ .home = home, .scope = .{ .chosen = store }, .cancellation = cancellation });
+}
+
 pub fn restartSelected(init: std.process.Init, allocator: std.mem.Allocator, home: []const u8, store: []const u8, cancellation: ?*const client.Cancellation) !StoreRestart {
-    var batch = try restart(init, allocator, .{ .home = home, .scope = .{ .chosen = store }, .cancellation = cancellation });
+    var batch = try restartChosen(init, allocator, home, store, cancellation);
     defer batch.deinit(allocator);
     const selected = batch.selected(store);
     var out: StoreRestart = .{ .category = switch (selected) {
