@@ -4,13 +4,12 @@ const Transport = @import("Transport.zig");
 const Connection = @import("Connection.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");
+const tool_name = @import("../tool_name.zig");
 const shape = @import("../tool_schema.zig");
 const document = @import("../codecs/json_document.zig");
 const stderr = @import("../stderr.zig");
 
 const Listing = @This();
-
-pub const max_name_bytes = 64;
 
 pub const Entry = struct {
     name: []const u8,
@@ -237,20 +236,21 @@ noinline fn stage(self: *Listing, list: reply.ListPage) !?[]const u8 {
     while (tools.next()) |listed| switch (listed) {
         .left_out => |left| self.leave(left.name, "bad definition"),
         .tool => |tool| {
-            if (!functionName(tool.name)) {
+            var name_buffer: [tool_name.max_bytes]u8 = undefined;
+            const name = listedName(tool.name, &name_buffer) orelse {
                 self.leave(tool.name, "bad definition");
                 continue;
-            }
+            };
             shape.writeSchema(writer, tool.input_schema) catch |err| switch (err) {
                 error.WriteFailed => return err,
                 error.NameTaken, error.Malformed => {
-                    self.leave(tool.name, "bad definition");
+                    self.leave(name, "bad definition");
                     continue;
                 },
             };
-            try writer.writeAll(tool.name);
+            try writer.writeAll(name);
             if (tool.description) |text| try writer.writeAll(text);
-            try spans.append(allocator, .{ .name = tool.name.len, .description = if (tool.description) |d| d.len else null, .end = @intCast(page.progress().received) });
+            try spans.append(allocator, .{ .name = name.len, .description = if (tool.description) |d| d.len else null, .end = @intCast(page.progress().received) });
         },
     };
     if (list.next_cursor) |cursor| try writer.writeAll(cursor);
@@ -277,10 +277,11 @@ fn leave(self: *Listing, name: ?[]const u8, reason: []const u8) void {
     stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.label, name orelse "(unnamed)", reason });
 }
 
-fn functionName(name: []const u8) bool {
-    if (name.len == 0 or name.len > max_name_bytes) return false;
-    for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
-    return true;
+fn listedName(written: []const u8, buffer: *[tool_name.max_bytes]u8) ?[]const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    document.writeDecoded(&writer, written) catch return null;
+    const name = writer.buffered();
+    return if (tool_name.valid(name)) name else null;
 }
 
 const Script = @import("test_server.zig");
@@ -383,14 +384,19 @@ test "MCP malformed tools accumulate across pages beyond 32 bits" {
     try std.testing.expectEqual(@as(u64, 4_294_967_297), listing.leftOut());
 }
 
-test "a tool with a bad definition or name is left out and counted" {
+test "MCP tool names are decoded while bad definitions are left out and counted" {
+    const escaped =
+        \\{"name":"get\u005fweather","inputSchema":{"type":"object"}},
+    ;
     const bad = "{\"name\":\"has.dot\",\"inputSchema\":{\"type\":\"object\"}},{\"inputSchema\":{}},";
-    var script: Script = .{ .reply = pageOf(bad ++ write, null) };
+    var script: Script = .{ .reply = pageOf(bad ++ escaped ++ write, null) };
     var room: TestRoom = .{};
     defer room.catalog.deinit();
     var listing: Listing = undefined;
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
-    try std.testing.expectEqual(@as(usize, 1), listing.entries().len);
+    try std.testing.expectEqual(2, listing.entries().len);
+    try std.testing.expectEqualStrings("get_weather", listing.entries()[0].name);
+    try std.testing.expectEqualStrings("write", listing.entries()[1].name);
     try std.testing.expectEqual(@as(u64, 2), listing.leftOut());
 }
 
@@ -525,4 +531,22 @@ test "MCP discovery outlives page reuse beyond four MiB and releases scratch aft
         }
     }
     try std.testing.expectEqual(0, used.load(.acquire));
+}
+
+test "MCP tool names use decoded JSON strings for identity and byte limits" {
+    const full = @as([tool_name.max_bytes]u8, @splat('a'));
+    const Row = struct { written: []const u8, name: ?[]const u8 };
+    for ([_]Row{
+        .{ .written = "Get_Weather-2", .name = "Get_Weather-2" },
+        .{ .written = "Get\\u005fWeather\\u002d2", .name = "Get_Weather-2" },
+        .{ .written = @as([tool_name.max_bytes - 1]u8, @splat('a')) ++ "\\u0061", .name = &full },
+        .{ .written = full ++ "\\u0061", .name = null },
+        .{ .written = "", .name = null },
+        .{ .written = "bad name", .name = null },
+        .{ .written = "bad\\u0020name", .name = null },
+        .{ .written = "bad\\nname", .name = null },
+    }) |row| {
+        var buffer: [tool_name.max_bytes]u8 = undefined;
+        try std.testing.expectEqualDeep(row.name, listedName(row.written, &buffer));
+    }
 }
