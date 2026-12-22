@@ -1168,13 +1168,8 @@ const Home = struct {
             .page => {
                 const round = &home.round.?;
                 std.debug.assert(std.meta.eql(round.slot.model_preparing.binding, round.owner.binding));
-                unit.finishPage(&round.preparation.page) catch |err| {
-                    round.progress = .{ .failed = err };
-                    home.finishPreparation(native);
-                    return;
-                };
-                run.shared.probes.traceOperation("model_page_end", round.owner.binding);
-                if (!draining) round.progress = round.preparation.proceed();
+                round.pageRead(run.shared.probes, unit.finishPage(&round.preparation.page), draining);
+                if (round.progress == .failed) home.finishPreparation(native);
             },
             .model => |*model| {
                 const entry = &home.link.pending.entries[0];
@@ -3701,6 +3696,15 @@ const LaneRound = struct {
     slot: *ExecutionSlot,
     owner: ModelPreparingSlot,
     progress: model_adapter.PreparationProgress,
+
+    fn pageRead(round: *LaneRound, probes: *server_host.Probes, result: anyerror!void, draining: bool) void {
+        result catch |err| {
+            round.progress = .{ .failed = err };
+            return;
+        };
+        probes.traceOperation("model_page_end", round.owner.binding);
+        if (!draining) round.progress = round.preparation.proceed();
+    }
 };
 
 const LaneBegin = union(enum) { idle, done, advance: LaneRound };
@@ -3810,14 +3814,7 @@ const StorePages = struct {
         }
         if (count == 0) return;
         self.store.readRequestPageSet(request_pages[0..count], results[0..count]);
-        for (which[0..count], results[0..count]) |round, result| {
-            if (result) |_| {
-                self.probes.traceOperation("model_page_end", round.owner.binding);
-                round.progress = round.preparation.proceed();
-            } else |err| {
-                round.progress = .{ .failed = err };
-            }
-        }
+        for (which[0..count], results[0..count]) |round, result| round.pageRead(self.probes, result, false);
     }
 };
 
