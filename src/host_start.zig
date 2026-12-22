@@ -652,7 +652,10 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         .standard_openai, .add, .anthropic => {
             if (addRefusal(revision != null, retired, name)) |refusal| switch (refusal) {
                 .conflict => return .{ .settled = .{ .conflict = revision } },
-                .reserved => if (retired or change != .standard_openai or !intent.name.eql(openai_name)) return .{ .settled = .reserved },
+                .reserved => {
+                    if (retired or change != .standard_openai or !intent.name.eql(openai_name)) return .{ .settled = .reserved };
+                    if (!standardOpenAiProvider(settings)) return .{ .settled = .{ .conflict = revision } };
+                },
             };
         },
         .remove, .edit => {
@@ -1115,6 +1118,12 @@ fn standardOpenAi(connection: *const served_connection.Connection) bool {
     return std.mem.eql(u8, resolved.url, openai_endpoint);
 }
 
+fn standardOpenAiProvider(settings: *const hs.Settings) bool {
+    const provider = if (settings.providers.entries.openai) |*entry| entry else return true;
+    const endpoint = provider.endpoint orelse return true;
+    return std.mem.eql(u8, endpoint.slice(), openai_endpoint);
+}
+
 pub fn requireReusableOpenAi(init: std.process.Init, dir: []const u8) !void {
     if (!(try openAiForm(init, dir)).reusable) return error.ConnectionSuperseded;
 }
@@ -1140,8 +1149,8 @@ pub fn openAiForm(init: ?std.process.Init, dir: []const u8) !OpenAiForm {
         };
     } else if (!settings.retired_connections.contains(openai_name.slice())) {
         try finishSources(host, settings, intent, &failure);
-        const provider = if (settings.providers.entries.openai) |*entry| entry else return .{};
-        if (provider.endpoint == null or std.mem.eql(u8, provider.endpoint.?.slice(), openai_endpoint)) {
+        if (standardOpenAiProvider(settings)) {
+            const provider = if (settings.providers.entries.openai) |*entry| entry else return .{};
             const info = inspectKeySource(host, provider) catch |err| switch (err) {
                 error.HomeUnavailable => return .{},
                 else => return err,
@@ -3461,7 +3470,15 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     settings.* = .{};
     defer settings.deinit();
     var reach_failure: start_report.Failure = .init(.settings_invalid, "settings: could not be read");
-    if (preflight(init, typed, ops, settings, &reach_failure, result) == .settled) return;
+    const placement: ?FrozenPlacement = if (typed.frozen) |bytes| frozen: {
+        _ = decodeStart(init, bytes, typed.dir, settings, &reach_failure) catch |err| {
+            launchFailure(result, .child_refused, err, null);
+            setRefusal(init, result, reach_failure, typed.dir);
+            return;
+        };
+        break :frozen .{ .settings = settings, .bytes = bytes };
+    } else null;
+    if (preflight(init.io, typed.dir, ops, placement, result) == .settled) return;
     var wiping: secret_value.WipingAllocator = .{ .backing = std.heap.c_allocator };
     var anchoring: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer anchoring.deinit();
@@ -3482,19 +3499,19 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     launchChild(init, request, ops, progress, result, &paths, frame_bytes, &pending) catch |err| return launchFailure(result, .setup, err, paths.selector());
 }
 
+pub fn attachVerified(io: std.Io, dir: []const u8, ops: Ops, instance: protocol.InstanceId, result: *HostLaunchResult) void {
+    if (preflight(io, dir, ops, null, result) == .settled) {
+        if (result.outcome == .failed or std.mem.eql(u8, &result.outcome.ready.facts.instance, &instance)) return;
+    }
+    handoverFailed(result, .{ .outcome = .replacement_observed });
+}
+
+const FrozenPlacement = struct { settings: *const hs.Settings, bytes: []const u8 };
 const Preflight = enum { launch, settled };
 
-fn preflight(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.Settings, reach_failure: *start_report.Failure, result: *HostLaunchResult) Preflight {
-    const io = init.io;
-    if (typed.frozen) |bytes| {
-        _ = decodeStart(init, bytes, typed.dir, settings, reach_failure) catch |err| {
-            launchFailure(result, .child_refused, err, null);
-            setRefusal(init, result, reach_failure.*, typed.dir);
-            return .settled;
-        };
-    }
-    const selection = platform.resolveClientSelection(typed.dir);
-    var resolved = selectedPaths(io, typed, settings, selection) catch {
+fn preflight(io: std.Io, dir: []const u8, ops: Ops, frozen: ?FrozenPlacement, result: *HostLaunchResult) Preflight {
+    const selection = platform.resolveClientSelection(dir);
+    var resolved = selectedPaths(io, dir, frozen, selection) catch {
         launchFailure(result, .store_access, error.StoreAccessFailed, null);
         return .settled;
     };
@@ -3560,12 +3577,12 @@ test "a launcher starts a Host only when none answers for a directory Store" {
     }
 }
 
-fn selectedPaths(io: std.Io, typed: Spawn, settings: *hs.Settings, selection: platform.ClientSelection) !?platform.Paths {
-    var resolved: platform.Paths = (if (typed.frozen != null) platform.placementPaths(io, settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, typed.dir)) catch |err| switch (err) {
+fn selectedPaths(io: std.Io, dir: []const u8, frozen: ?FrozenPlacement, selection: platform.ClientSelection) !?platform.Paths {
+    var resolved: platform.Paths = (if (frozen) |frame| platform.placementPaths(io, frame.settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, dir)) catch |err| switch (err) {
         error.FileNotFound, error.SettingsInvalid => return null,
         else => return err,
     };
-    if (typed.frozen) |bytes| resolved.host_directory.set((settings_handoff.inspect(bytes) catch unreachable).directory) catch unreachable;
+    if (frozen) |frame| resolved.host_directory.set((settings_handoff.inspect(frame.bytes) catch unreachable).directory) catch unreachable;
     return resolved;
 }
 
@@ -4658,25 +4675,47 @@ test "a failed handover is unconfirmed only where the old Host may still be runn
     }
 }
 
-test "Anthropic preset plan owns the connection name after the intent expires" {
+test "named connection preset plans own their names and preserve a built-in OpenAI gateway" {
     const gpa = std.testing.allocator;
     const settings = try gpa.create(hs.Settings);
     defer gpa.destroy(settings);
-    settings.* = .{};
-    defer settings.deinit();
     const storage = try gpa.alloc(u8, 64 * 1024);
     defer gpa.free(storage);
-    var scratch = std.heap.FixedBufferAllocator.init(storage);
-    var document: std.json.Value = .{ .object = .{} };
-    var failure: start_report.Failure = undefined;
-    const plan = try planNamedConnection(scratch.allocator(), &document, settings, .{
-        .name = served_connection.Name.parse("anthropic-2").?,
-        .change = .{ .anthropic = "synthetic-key" },
-    }, null, &failure);
-    const entry = plan.write.document.object.get("connections").?.array.items[0];
-    const name = entry.object.get("name").?.string;
-    try std.testing.expect(scratch.ownsSlice(@constCast(name)));
-    try std.testing.expectEqualStrings("anthropic-2", name);
+    const Row = struct {
+        name: []const u8 = "openai",
+        change: ConnectionChange = .{ .standard_openai = "synthetic-key" },
+        saved: []const u8 = "{}",
+        conflict: bool = false,
+    };
+    for ([_]Row{
+        .{ .name = "anthropic-2", .change = .{ .anthropic = "synthetic-key" } },
+        .{},
+        .{ .saved = "{\"providers\":{\"openai\":{}}}" },
+        .{ .saved = "{\"providers\":{\"openai\":{\"endpoint\":\"" ++ openai_endpoint ++ "\"}}}" },
+        .{ .saved = "{\"providers\":{\"openai\":{\"endpoint\":\"https://gateway.example/responses\"}}}", .conflict = true },
+    }) |row| {
+        settings.* = .{};
+        defer settings.deinit();
+        var scratch = std.heap.FixedBufferAllocator.init(storage);
+        const a = scratch.allocator();
+        var failure: start_report.Failure = undefined;
+        try hs.apply(settings, gpa, row.saved, .file, checks, &failure);
+        var document = try parse(a, row.saved, &failure);
+        const plan = try planNamedConnection(a, &document, settings, .{
+            .name = served_connection.Name.parse(row.name).?,
+            .change = row.change,
+        }, null, &failure);
+        if (row.conflict) {
+            try std.testing.expect(plan == .settled and plan.settled == .conflict);
+            try std.testing.expectEqualStrings(row.saved, try encoded(a, document));
+            continue;
+        }
+        try std.testing.expect(plan == .write);
+        const entry = plan.write.document.object.get("connections").?.array.items[0];
+        const name = entry.object.get("name").?.string;
+        try std.testing.expect(scratch.ownsSlice(@constCast(name)));
+        try std.testing.expectEqualStrings(row.name, name);
+    }
 }
 
 test "Anthropic preset keeps the key private and preserves other accounts" {

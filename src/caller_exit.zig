@@ -72,8 +72,8 @@ test "CLI-32 unconfirmed handover preserves exit certainty" {
     const cases = [_]struct { outcome: activation.Outcome, status: ?Status }{
         .{ .outcome = .not_needed, .status = null },
         .{ .outcome = .superseded, .status = null },
-        .{ .outcome = .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } }, .status = null },
-        .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1 } }, .status = null },
+        .{ .outcome = .{ .already_ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = false } }, .status = null },
+        .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = true } }, .status = null },
         .{ .outcome = .{ .client_incompatible = 1 }, .status = null },
         .{ .outcome = .replacement_observed, .status = null },
         .{ .outcome = .cancelled, .status = null },
