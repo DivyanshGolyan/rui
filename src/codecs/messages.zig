@@ -1,10 +1,22 @@
 const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
 const json = @import("json.zig");
+const event_scan = @import("event_scan.zig");
+const rui_document = @import("rui_document.zig");
 const import_transcript = @import("../import_transcript.zig");
 
 const Range = codec_abi.Range;
 const Reason = codec_abi.Reason;
+const Member = event_scan.Member;
+const Buffer = rui_document.Buffer;
+const reasonOf = event_scan.reasonOf;
+const rangeBytes = rui_document.rangeBytes;
+const invalidText = rui_document.invalidText;
+const writeCount = rui_document.writeCount;
+const failure = event_scan.failure;
+const nextKey = rui_document.nextKey;
+const partOf = rui_document.partOf;
+const typeOf = rui_document.typeOf;
 
 pub const dialect: codec_abi.Dialect = .anthropic_messages;
 
@@ -39,23 +51,6 @@ const max_id_bytes = 128;
 const max_category_bytes = 128;
 const max_explanation_bytes = 512;
 const max_completed_bytes = 1536;
-
-fn Buffer(comptime capacity_bytes: usize) type {
-    return struct {
-        const capacity = capacity_bytes;
-        bytes: [capacity_bytes]u8 = undefined,
-        len: u16 = 0,
-
-        fn set(self: *@This(), source: []const u8) void {
-            @memcpy(self.bytes[0..source.len], source);
-            self.len = @intCast(source.len);
-        }
-
-        fn slice(self: *const @This()) []const u8 {
-            return self.bytes[0..self.len];
-        }
-    };
-}
 
 pub const Stop = enum(u8) { none, end_turn, tool_use, refusal, max_tokens, model_context_window_exceeded, pause_turn, schema_enforcement_failed, other };
 
@@ -492,156 +487,41 @@ fn pathOf(slot: Slot) []const []const u8 {
 }
 
 const max_path = 3;
-const max_key_bytes = 32;
-
-const Member = struct {
-    count: u8 = 0,
-    kind: json.Kind = .literal,
-    literal: ?json.Literal = null,
-    start: u64 = 0,
-    range: Range = .{ .start = 0, .length = 0 },
-    digits: json.Digits = .plain,
-    integer: ?u64 = null,
-    text: [json.max_text_bytes]u8 = undefined,
-    text_len: ?u8 = null,
-
-    fn decoded(self: *const Member) ?[]const u8 {
-        if (self.kind != .string) return null;
-        return self.text[0..(self.text_len orelse return null)];
-    }
-
-    fn plainCount(self: *const Member) ?u64 {
-        if (self.count != 1 or self.kind != .number) return null;
-        return json.plainCount(self.digits, self.integer);
-    }
-};
 
 const Scan = struct {
-    const unmatched: u8 = 0xff;
-
-    keys: [max_path + 1][max_key_bytes]u8 = undefined,
-    key_len: [max_path + 1]u8 = @splat(unmatched),
-    current: [max_path + 1]?Slot = @splat(null),
+    trail: event_scan.Trail(Slot, max_path) = .{},
     values: std.enums.EnumArray(Slot, Member) = .initFill(.{}),
 
+    fn value(self: *const Scan, slot: Slot) *const Member {
+        return self.values.getPtrConst(slot);
+    }
+
     pub fn key(self: *Scan, reader: *const json.Reader, depth: u8) void {
-        if (depth == 0 or depth > max_path) return;
-        const text = reader.text() orelse {
-            self.key_len[depth] = unmatched;
-            return;
-        };
-        if (text.len > max_key_bytes) {
-            self.key_len[depth] = unmatched;
-            return;
-        }
-        @memcpy(self.keys[depth][0..text.len], text);
-        self.key_len[depth] = @intCast(text.len);
+        self.trail.key(reader, depth);
     }
 
     pub fn begin(self: *Scan, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
-        if (depth == 0 or depth > max_path) return;
-        if (reader.inArray(depth)) self.key_len[depth] = unmatched;
-        const slot = self.slotAt(depth) orelse {
-            self.current[depth] = null;
-            return;
-        };
-        self.current[depth] = slot;
-        const member = self.values.getPtr(slot);
-        member.count +|= 1;
-        member.kind = kind;
-        member.start = reader.offset;
-        member.literal = null;
+        self.trail.begin(reader, kind, depth, self);
     }
 
     pub fn end(self: *Scan, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
-        if (depth == 0 or depth > max_path) return;
-        const slot = self.current[depth] orelse return;
-        self.current[depth] = null;
-        const member = self.values.getPtr(slot);
-        member.kind = kind;
-        switch (kind) {
-            .string => {
-                member.range = reader.string();
-                member.text_len = null;
-                if (reader.text()) |text| {
-                    @memcpy(member.text[0..text.len], text);
-                    member.text_len = @intCast(text.len);
-                }
-            },
-            .number => {
-                member.range = .{ .start = member.start, .length = reader.offset - member.start };
-                member.digits = reader.digits;
-                member.integer = reader.integer;
-            },
-            .literal => {
-                member.range = .{ .start = member.start, .length = reader.offset + 1 - member.start };
-                member.literal = reader.literalValue();
-            },
-            .object, .array => member.range = .{ .start = member.start, .length = reader.offset + 1 - member.start },
-        }
+        self.trail.end(reader, kind, depth, self);
     }
 
-    fn slotAt(self: *const Scan, depth: u8) ?Slot {
-        inline for (@typeInfo(Slot).@"enum".field_names) |name| {
-            const slot: Slot = @field(Slot, name);
-            const path = comptime pathOf(slot);
-            if (path.len == depth and self.matches(path)) return slot;
-        }
-        return null;
+    pub fn handleAt(self: *const Scan, reader: *const json.Reader, depth: u8) ?Slot {
+        return event_scan.slotAt(Slot, pathOf, 0, &self.trail, reader, depth);
     }
 
-    fn matches(self: *const Scan, path: []const []const u8) bool {
-        for (path, 1..) |name, depth| {
-            const length = self.key_len[depth];
-            if (length == unmatched or length != name.len) return false;
-            if (!std.mem.eql(u8, self.keys[depth][0..length], name)) return false;
-        }
-        return true;
+    pub fn member(self: *Scan, slot: Slot) *Member {
+        return self.values.getPtr(slot);
     }
 };
 
 const reasonError = codec_abi.reasonError;
 
-fn reasonOf(err: anyerror) Reason {
-    @setEvalBranchQuota(100_000);
-    inline for (@typeInfo(Reason).@"enum".field_names) |name| {
-        const reason = @field(Reason, name);
-        if (err == reasonError(reason)) return reason;
-    }
-    return .malformed_provider_output;
-}
-
-fn required(scan: *const Scan, slot: Slot) anyerror!*const Member {
-    const member = scan.values.getPtrConst(slot);
-    return switch (member.count) {
-        0 => reasonError(.missing_provider_field),
-        1 => member,
-        else => reasonError(.duplicate_json_field),
-    };
-}
-
-fn optional(scan: *const Scan, slot: Slot) anyerror!?*const Member {
-    const member = scan.values.getPtrConst(slot);
-    return switch (member.count) {
-        0 => null,
-        1 => member,
-        else => reasonError(.duplicate_json_field),
-    };
-}
-
-fn contents(scan: *const Scan, slot: Slot) anyerror!Range {
-    const member = try required(scan, slot);
-    if (member.kind != .string) return reasonError(.expected_json_string);
-    return member.range;
-}
-
 fn expectIndex(scan: *const Scan, slot: Slot, expected: u64) anyerror!void {
-    const member = try required(scan, slot);
+    const member = try scan.value(slot).required();
     if (member.plainCount() != expected) return reasonError(.invalid_provider_index);
-}
-
-fn rangeBytes(data: []const u8, range: Range) []const u8 {
-    return data[@intCast(range.start)..][0..@intCast(range.length)];
 }
 
 const EventType = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error", ping };
@@ -673,13 +553,6 @@ const Phase = enum(u8) {
         };
     }
 };
-
-fn invalidText(reason: Reason) []const u8 {
-    @setEvalBranchQuota(100_000);
-    return switch (reason) {
-        inline else => |known| std.fmt.comptimePrint("{{\"type\":\"rui.invalid\",\"reason\":\"{s}\"}}", .{@tagName(known)}),
-    };
-}
 
 fn violation(stream: *Stream, out: *codec_abi.Normalized, reason: Reason) void {
     out.* = .{ .discard = stream.phase == .in_block };
@@ -714,7 +587,7 @@ fn normalizeEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8,
     scratch.scan = .{};
     try scratch.reader.read(data, &scratch.scan);
     const scan = &scratch.scan;
-    const type_member = try required(scan, .type);
+    const type_member = try scan.value(.type).required();
     if (type_member.kind != .string) return reasonError(.expected_json_string);
     const event = std.meta.stringToEnum(EventType, type_member.decoded() orelse return false) orelse return false;
     switch (event) {
@@ -748,50 +621,45 @@ fn normalizeEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8,
 
 fn messageStart(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!void {
     const next = stream.phase.next(.message_start) orelse return orderError(stream);
-    const id = try contents(scan, .message_id);
+    const id = try scan.value(.message_id).string();
     if (id.length == 0) return reasonError(.empty_provider_identity);
     if (id.length > max_id_bytes) return reasonError(.provider_value_too_long);
-    const model = try contents(scan, .message_model);
+    const model = try scan.value(.message_model).string();
     if (model.length == 0) return reasonError(.empty_provider_identity);
     if (model.length > codec_abi.max_model_bytes) return reasonError(.provider_value_too_long);
     stream.id.set(rangeBytes(data, id));
     stream.model.set(rangeBytes(data, model));
-    stream.input = (try optionalCount(scan, .message_input));
-    stream.cache_write = try optionalCount(scan, .message_cache_write);
-    stream.cache_read = try optionalCount(scan, .message_cache_read);
+    stream.input = try scan.value(.message_input).optionalCount();
+    stream.cache_write = try scan.value(.message_cache_write).optionalCount();
+    stream.cache_read = try scan.value(.message_cache_read).optionalCount();
     stream.phase = next;
-}
-
-fn optionalCount(scan: *const Scan, slot: Slot) anyerror!?u64 {
-    const member = (try optional(scan, slot)) orelse return null;
-    return member.plainCount();
 }
 
 fn blockStart(stream: *Stream, scan: *const Scan, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
     const next = stream.phase.next(.content_block_start) orelse return orderError(stream);
     try expectIndex(scan, .index, stream.next_index);
-    const block_member = try required(scan, .block_type);
+    const block_member = try scan.value(.block_type).required();
     if (block_member.kind != .string) return reasonError(.expected_json_string);
     const kind = std.meta.stringToEnum(BlockType, block_member.decoded() orelse return reasonError(.unsupported_content_block)) orelse return reasonError(.unsupported_content_block);
     switch (kind) {
         .text => {
-            const body = try contents(scan, .block_text);
+            const body = try scan.value(.block_text).string();
             emitLiteral(stream, out, "{\"type\":\"text\",\"text\":\"");
             emitCopy(stream, out, body);
         },
         .thinking => {
-            const body = try contents(scan, .block_thinking);
+            const body = try scan.value(.block_thinking).string();
             emitLiteral(stream, out, "{\"type\":\"thinking\",\"thinking\":\"");
             emitCopy(stream, out, body);
         },
         .redacted_thinking => {
-            _ = try contents(scan, .block_data);
-            const block = scan.values.getPtrConst(.content_block);
+            _ = try scan.value(.block_data).string();
+            const block = scan.value(.content_block);
             emitCopy(stream, out, block.range);
         },
         .tool_use => {
-            const id = try contents(scan, .block_id);
-            const name = try contents(scan, .block_name);
+            const id = try scan.value(.block_id).string();
+            const name = try scan.value(.block_name).string();
             if (id.length == 0 or name.length == 0) return reasonError(.empty_provider_identity);
             emitLiteral(stream, out, "{\"type\":\"tool_use\",\"id\":\"");
             emitCopy(stream, out, id);
@@ -811,20 +679,20 @@ fn blockStart(stream: *Stream, scan: *const Scan, data: []const u8, out: *codec_
 fn blockDelta(stream: *Stream, scan: *const Scan, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
     stream.phase = stream.phase.next(.content_block_delta) orelse return orderError(stream);
     try expectIndex(scan, .index, stream.block_index);
-    const type_member = try required(scan, .delta_type);
+    const type_member = try scan.value(.delta_type).required();
     if (type_member.kind != .string) return reasonError(.expected_json_string);
     const delta = type_member.decoded() orelse return reasonError(.unsupported_content_block);
     if (std.mem.eql(u8, delta, "citations_delta")) return reasonError(.unsupported_annotation);
     switch (stream.block) {
         .text => {
             if (!std.mem.eql(u8, delta, "text_delta")) return reasonError(.unsupported_content_block);
-            emitCopy(stream, out, try contents(scan, .delta_text));
+            emitCopy(stream, out, try scan.value(.delta_text).string());
         },
         .thinking => {
             if (std.mem.eql(u8, delta, "thinking_delta")) {
-                emitCopy(stream, out, try contents(scan, .delta_thinking));
+                emitCopy(stream, out, try scan.value(.delta_thinking).string());
             } else if (std.mem.eql(u8, delta, "signature_delta")) {
-                const body = try contents(scan, .delta_signature);
+                const body = try scan.value(.delta_signature).string();
                 if (!stream.signature) emitLiteral(stream, out, "\",\"signature\":\"");
                 emitCopy(stream, out, body);
                 stream.signature = true;
@@ -832,7 +700,7 @@ fn blockDelta(stream: *Stream, scan: *const Scan, data: []const u8, out: *codec_
         },
         .tool_use => {
             if (!std.mem.eql(u8, delta, "input_json_delta")) return reasonError(.unsupported_content_block);
-            const body = try contents(scan, .delta_partial_json);
+            const body = try scan.value(.delta_partial_json).string();
             emitCopy(stream, out, body);
             stream.arguments += body.length;
         },
@@ -861,7 +729,7 @@ fn blockStop(stream: *Stream, scan: *const Scan, out: *codec_abi.Normalized) any
 
 fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!void {
     const next = stream.phase.next(.message_delta) orelse return orderError(stream);
-    const stop_member = try required(scan, .delta_stop_reason);
+    const stop_member = try scan.value(.delta_stop_reason).required();
     if (stop_member.kind != .string) return reasonError(.expected_json_string);
     const word = stop_member.decoded() orelse "";
     const stop: Stop = switch (std.meta.stringToEnum(Stop, word) orelse .other) {
@@ -874,18 +742,16 @@ fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!v
         details.explanation = try detailCopy(Buffer(max_explanation_bytes), data, scan, .stop_details_explanation);
     }
     stream.stop = stop;
-    stream.output = try optionalCount(scan, .usage_output);
+    stream.output = try scan.value(.usage_output).optionalCount();
     stream.details = details;
     stream.phase = next;
 }
 
 fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slot) anyerror!?Buf {
-    const member = (try optional(scan, slot)) orelse return null;
-    if (member.kind == .literal and member.literal == .null_value) return null;
-    if (member.kind != .string) return reasonError(.expected_json_string);
-    if (member.range.length > Buf.capacity) return reasonError(.provider_value_too_long);
+    const range = (try scan.value(slot).optionalString()) orelse return null;
+    if (range.length > Buf.capacity) return reasonError(.provider_value_too_long);
     var copy: Buf = .{};
-    copy.set(rangeBytes(data, member.range));
+    copy.set(rangeBytes(data, range));
     return copy;
 }
 
@@ -931,10 +797,6 @@ fn writeDetail(writer: *std.Io.Writer, detail: anytype) std.Io.Writer.Error!void
     } else try writer.writeAll("null");
 }
 
-fn writeCount(writer: *std.Io.Writer, count: ?u64) std.Io.Writer.Error!void {
-    if (count) |value| try writer.print("{d}", .{value}) else try writer.writeAll("null");
-}
-
 pub const InterpretScratch = struct {
     reader: json.Reader = undefined,
     scan: Scan = .{},
@@ -957,12 +819,12 @@ fn verdict(operation: codec_abi.Operation, scratch: *InterpretScratch, data: []c
     scratch.scan = .{};
     try scratch.reader.read(data, &scratch.scan);
     const scan = &scratch.scan;
-    const type_member = try required(scan, .type);
+    const type_member = try scan.value(.type).required();
     if (type_member.kind != .string) return reasonError(.expected_json_string);
     const type_text = type_member.decoded() orelse return reasonError(.unsupported_event_type);
     if (std.mem.eql(u8, type_text, "rui.completed")) return completed(data, scan, at);
     if (std.mem.eql(u8, type_text, "rui.invalid")) {
-        const member = try required(scan, .reason);
+        const member = try scan.value(.reason).required();
         const tag = member.decoded() orelse return reasonError(.malformed_provider_output);
         return reasonError(std.meta.stringToEnum(Reason, tag) orelse return reasonError(.malformed_provider_output));
     }
@@ -974,9 +836,9 @@ fn verdict(operation: codec_abi.Operation, scratch: *InterpretScratch, data: []c
         .thinking, .redacted_thinking => item(data, .reasoning, @splat(zero_range)),
         .tool_use => blk: {
             if (operation == .compaction) return reasonError(.unsupported_provider_output);
-            const name = try contents(scan, .name);
-            const id = try contents(scan, .id);
-            const arguments = try contents(scan, .input_json);
+            const name = try scan.value(.name).string();
+            const id = try scan.value(.id).string();
+            const arguments = try scan.value(.input_json).string();
             break :blk item(data, .function_call, .{ name, id, arguments });
         },
     };
@@ -997,14 +859,14 @@ fn item(data: []const u8, kind: codec_abi.OutputKind, call: [3]Range) Verdict {
 
 fn completed(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Verdict {
     at.* = .{ .stage = .response, .output_index = null };
-    const stop = try required(scan, .stop_reason);
+    const stop = try scan.value(.stop_reason).required();
     if (stop.kind != .string) return reasonError(.expected_json_string);
     const word = stop.decoded() orelse "";
     if (std.mem.eql(u8, word, "refusal")) {
         return .{ .failed = .{
             .reason = .reported_provider_failure,
             .refusal = .policy,
-            .report = .{ .code = report(try optionalRange(scan, .refusal_category)), .message = report(try optionalRange(scan, .refusal_explanation)) },
+            .report = .{ .code = report(try scan.value(.refusal_category).optionalString()), .message = report(try scan.value(.refusal_explanation).optionalString()) },
         } };
     }
     const ending: codec_abi.Ending = if (std.mem.eql(u8, word, "max_tokens")) .length_limit else .whole;
@@ -1017,10 +879,10 @@ fn completed(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Ve
         } };
     }
     if (ending == .whole and !std.mem.eql(u8, word, "end_turn") and !std.mem.eql(u8, word, "tool_use")) return failure(.unsupported_response_status);
-    const id = try contents(scan, .id);
+    const id = try scan.value(.id).string();
     if (id.length == 0) return reasonError(.empty_provider_identity);
-    const model = try contents(scan, .model);
-    const usage = try required(scan, .usage);
+    const model = try scan.value(.model).string();
+    const usage = try scan.value(.usage).required();
     if (usage.kind != .object) return reasonError(.unexpected_json_delimiter);
     _ = data;
     return .{ .completed = .{
@@ -1033,23 +895,12 @@ fn completed(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Ve
     } };
 }
 
-fn failure(reason: Reason) Verdict {
-    return .{ .failed = .{ .reason = reason, .refusal = null, .report = .{ .code = null, .message = null } } };
-}
-
 fn usageCounts(scan: *const Scan) ?codec_abi.Usage {
-    const input = scan.values.getPtrConst(.usage_input).plainCount() orelse return null;
-    const cache_write = scan.values.getPtrConst(.usage_cache_write).plainCount() orelse return null;
-    const cache_read = scan.values.getPtrConst(.usage_cache_read).plainCount() orelse return null;
-    const output = scan.values.getPtrConst(.usage_output).plainCount() orelse return null;
+    const input = scan.value(.usage_input).plainCount() orelse return null;
+    const cache_write = scan.value(.usage_cache_write).plainCount() orelse return null;
+    const cache_read = scan.value(.usage_cache_read).plainCount() orelse return null;
+    const output = scan.value(.usage_output).plainCount() orelse return null;
     return .{ .uncached = input, .cache_read = cache_read, .cache_write = cache_write, .output = output };
-}
-
-fn optionalRange(scan: *const Scan, slot: Slot) anyerror!?Range {
-    const member = (try optional(scan, slot)) orelse return null;
-    if (member.kind == .literal and member.literal == .null_value) return null;
-    if (member.kind != .string) return reasonError(.expected_json_string);
-    return member.range;
 }
 
 fn report(range: ?Range) ?codec_abi.ReportRange {
@@ -1059,9 +910,9 @@ fn report(range: ?Range) ?codec_abi.ReportRange {
 
 fn streamError(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Verdict {
     at.* = .{ .stage = .event, .output_index = null };
-    const kind = try contents(scan, .error_type);
-    const message = try optionalRange(scan, .error_message);
-    const code: ?[]const u8 = if (scan.values.getPtrConst(.error_code).decoded()) |text| text else null;
+    const kind = try scan.value(.error_type).string();
+    const message = try scan.value(.error_message).optionalString();
+    const code: ?[]const u8 = if (scan.value(.error_code).decoded()) |text| text else null;
     const outcome = errorOutcome(rangeBytes(data, kind), code, if (message) |range| rangeBytes(data, range) else "");
     return .{ .failed = .{
         .reason = if (outcome.overflow) .context_overflow else .reported_provider_failure,
@@ -1092,7 +943,7 @@ pub fn nextMember(document: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Me
         },
         .item, .array => {},
     }
-    const variant = blockType(document) orelse return null;
+    const variant = typeOf(BlockType, document) orelse return null;
     while (nextKey(document, cursor.offset)) |found| {
         cursor.offset = found.end;
         const name = rangeBytes(document, found.key);
@@ -1110,38 +961,7 @@ pub fn nextMember(document: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Me
     return null;
 }
 
-fn partOf(cursor: *codec_abi.Cursor, document: []const u8, found: Found, kind: codec_abi.PartKind) codec_abi.Member {
-    cursor.scope = .part;
-    return .{ .part = .{ .array = .content, .kind = kind, .text = json.stringAt(document, @intCast(found.value)).contents } };
-}
-
-const BlockVariant = enum { text, thinking, redacted_thinking, tool_use };
-
-fn blockType(document: []const u8) ?BlockVariant {
-    var offset: u64 = 0;
-    while (nextKey(document, offset)) |found| {
-        offset = found.end;
-        if (!std.mem.eql(u8, rangeBytes(document, found.key), "type")) continue;
-        const value = json.stringAt(document, @intCast(found.value)).contents;
-        return std.meta.stringToEnum(BlockVariant, rangeBytes(document, value));
-    }
-    return null;
-}
-
-const Found = struct { start: u64, key: Range, value: u64, end: u64 };
-
 const zero_range: Range = .{ .start = 0, .length = 0 };
-
-fn nextKey(document: []const u8, from: u64) ?Found {
-    var at: usize = @intCast(from);
-    while (at < document.len and document[at] != '"' and document[at] != '}') at += 1;
-    if (at >= document.len or document[at] == '}') return null;
-    const key = json.stringAt(document, at);
-    var value = json.skipSpace(document, key.end);
-    value = json.skipSpace(document, value + 1);
-    const end = json.valueEnd(document, value);
-    return .{ .start = at, .key = key.contents, .value = value, .end = end };
-}
 
 pub fn hostedCall(document: []const u8, item_value: *const codec_abi.OutputItem) codec_abi.HostedCall {
     _ = .{ document, item_value };
@@ -1162,9 +982,9 @@ pub fn classify(scratch: *ClassifyScratch, body: []const u8, out: *codec_abi.Err
     out.* = .{ .context_overflow = false, .refusal = null, .resets_at = null, .report = .{ .code = null, .message = null } };
     scratch.scan = .{};
     scratch.reader.read(body, &scratch.scan) catch return;
-    const kind = contents(&scratch.scan, .error_type) catch return;
-    const message = optionalRange(&scratch.scan, .error_message) catch return;
-    const code: ?[]const u8 = if (scratch.scan.values.getPtrConst(.error_code).decoded()) |text| text else null;
+    const kind = scratch.scan.value(.error_type).string() catch return;
+    const message = scratch.scan.value(.error_message).optionalString() catch return;
+    const code: ?[]const u8 = if (scratch.scan.value(.error_code).decoded()) |text| text else null;
     const outcome = errorOutcome(rangeBytes(body, kind), code, if (message) |range| rangeBytes(body, range) else "");
     out.context_overflow = outcome.overflow;
     out.refusal = outcome.refusal;
@@ -1212,35 +1032,14 @@ test "MSG-18 a Host summary stream keeps its text and refuses a tool call, which
     }
 }
 
-const Step = struct {
-    header: codec_abi.ItemHeader,
-    strings: [codec_abi.max_handles][]const u8,
-};
-
-const no_strings: [codec_abi.max_handles][]const u8 = .{ "", "", "" };
-
-fn step(value: codec_abi.Item, handles: u8, strings: [codec_abi.max_handles][]const u8) Step {
-    return .{ .header = .{ .item = value, .handles = handles }, .strings = strings };
-}
+const encoding_steps = @import("encoding_steps.zig");
+const Step = encoding_steps.Step;
+const no_strings = encoding_steps.no_strings;
+const step = encoding_steps.step;
+const encodeSteps = encoding_steps.encodeSteps;
 
 fn settingsItem(output_limit: u32) codec_abi.Item {
     return .{ .settings = .{ .effort = null, .session_affinity = @splat(0), .output_limit = output_limit, .model_length = 0 } };
-}
-
-fn encodeSteps(encoder: *Encoder, steps: []const Step, out: *std.Io.Writer) !void {
-    for (steps) |*one| {
-        var pieces: codec_abi.Pieces = .{ .len = 0 };
-        try encoder.encodeItem(&one.header, &pieces);
-        for (pieces.slice()) |piece| switch (piece) {
-            .literal => |bytes| try out.writeAll(bytes),
-            .content => |content| try out.writeAll(one.strings[content.handle]),
-            .object => |handle| try out.writeAll(one.strings[handle]),
-            .base64 => |handle| {
-                var buffer: [64]u8 = undefined;
-                try out.writeAll(std.base64.standard.Encoder.encode(&buffer, one.strings[handle]));
-            },
-        };
-    }
 }
 
 fn expectEncoding(steps: []const Step, expected: []const u8) !void {

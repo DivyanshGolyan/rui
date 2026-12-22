@@ -348,6 +348,19 @@ if sys.argv[2] == 'serve':
         self.assertIsInstance(self.measure("/usr/bin/false", mysql), RuntimeError)
         self.assertTrue(mysql.dropped)
 
+    def test_bash_stays_foreground_for_the_turn_budget(self):
+        host = Path(self.stub).parent / "host"
+        host.write_text(f"""#!{sys.executable}
+import sys
+from pathlib import Path
+Path(__file__).with_suffix('.args').write_text(' '.join(sys.argv))
+sys.exit(1)
+""")
+        host.chmod(0o755)
+        self.measure(host)
+        budget_ms = loop_cost.mixed_workload.TURN_TIMEOUT_S * 1000
+        self.assertIn(f"--set execution.backgroundAfterMs={budget_ms}", host.with_suffix(".args").read_text())
+
     def test_a_host_that_never_starts_is_reported(self):
         self.measure("/usr/bin/false")
 

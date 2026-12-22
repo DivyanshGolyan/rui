@@ -1,22 +1,15 @@
 package run
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"hash"
 	"net/http"
 	"strings"
 
 	"harnessbench/loadgen/codec"
 	"harnessbench/loadgen/core"
 )
-
-const headBytes = 300
-
-type head []byte
-
-func (h *head) Write(p []byte) (int, error) {
-	*h = append(*h, p[:min(len(p), headBytes-len(*h))]...)
-	return len(p), nil
-}
 
 type auxRow struct {
 	Name         string `json:"name"`
@@ -35,9 +28,13 @@ type auxEvent struct {
 	aux *core.Aux
 }
 
-func describe(r *http.Request, req codec.Request, body head) func() string {
+func describe(r *http.Request, route string, req codec.Request, body hash.Hash) func() string {
 	return func() string {
-		return fmt.Sprintf("%s %s model %q tools %d body %q", r.Method, r.URL.RequestURI(), req.Model, req.Tools, body)
+		path := r.URL.Path
+		if path != route {
+			path = fmt.Sprintf("undeclared path sha256=%x", sha256.Sum256([]byte(path)))
+		}
+		return fmt.Sprintf("%s %s tools %d bytes %d body sha256=%x", r.Method, path, req.Tools, req.Bytes, body.Sum(nil))
 	}
 }
 

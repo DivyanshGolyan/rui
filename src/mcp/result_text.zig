@@ -1,6 +1,7 @@
 const std = @import("std");
 const reply = @import("reply.zig");
 const document = @import("../codecs/json_document.zig");
+const json = @import("../codecs/json.zig");
 const result_parts = @import("result_parts.zig");
 const auth_machine = @import("auth_machine.zig");
 
@@ -35,6 +36,85 @@ fn answerCode(code: reply.Code) Code {
 
 pub const Ended = struct { server_name: []const u8, ended: Ending };
 
+const JsonFingerprint = struct {
+    hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
+    scalar: json.Scalar = .{},
+    in_string: bool = false,
+    spaced: bool = false,
+    last: u8 = ',',
+    malformed: bool = false,
+
+    const Digest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+    const string_end = "\xff";
+
+    fn ofValue(value: []const u8) Digest {
+        var self: JsonFingerprint = .{};
+        self.append(value, null);
+        return self.hash.finalResult();
+    }
+
+    fn writeText(out: *std.Io.Writer, contents: []const u8) !?Digest {
+        var tee: Tee = .{ .out = out };
+        json.decodeContents(contents, &tee);
+        try tee.written;
+        return if (tee.read.malformed or tee.read.in_string) null else tee.read.hash.finalResult();
+    }
+
+    const Tee = struct {
+        out: *std.Io.Writer,
+        read: JsonFingerprint = .{},
+        written: std.Io.Writer.Error!void = {},
+
+        pub fn append(self: *Tee, bytes: []const u8, scalar: ?u21) void {
+            self.written catch return;
+            self.written = self.out.writeAll(bytes);
+            self.read.append(bytes, scalar);
+        }
+    };
+
+    pub fn append(self: *JsonFingerprint, bytes: []const u8, _: ?u21) void {
+        if (self.malformed) return;
+        for (bytes) |byte| self.take(byte) catch {
+            self.malformed = true;
+            return;
+        };
+    }
+
+    fn take(self: *JsonFingerprint, byte: u8) !void {
+        if (self.in_string) {
+            if (self.scalar.length != 0 or byte != '"') {
+                var decoded: Decoded = .{ .hash = &self.hash };
+                _ = try self.scalar.push(byte, &decoded);
+                return;
+            }
+            self.in_string = false;
+            self.hash.update(string_end);
+            return;
+        }
+        if (std.mem.indexOfScalar(u8, " \t\r\n", byte) != null) {
+            self.spaced = true;
+            return;
+        }
+        if (self.spaced and !delimits(self.last) and !delimits(byte)) return error.SplitToken;
+        self.hash.update(&.{byte});
+        self.in_string = byte == '"';
+        self.spaced = false;
+        self.last = byte;
+    }
+
+    fn delimits(byte: u8) bool {
+        return std.mem.indexOfScalar(u8, "{}[]:,\"", byte) != null;
+    }
+
+    const Decoded = struct {
+        hash: *std.crypto.hash.sha2.Sha256,
+
+        pub fn append(self: *Decoded, bytes: []const u8, _: ?u21) void {
+            self.hash.update(bytes);
+        }
+    };
+};
+
 fn hasFollowingOutput(remaining: document.Items) bool {
     var rest = remaining;
     const next = rest.next() orelse return false;
@@ -54,20 +134,29 @@ pub fn render(sink: anytype, ended: Ended) !Code {
             .result => |result| {
                 if (result.is_error) try out.writeAll("The tool reported an error:\n");
                 var items = document.Items.init(result.content);
-                var any = false;
-                var previous_image = false;
+                var structured = result.structured;
+                var fingerprint: ?JsonFingerprint.Digest = null;
+                var previous: enum { none, text, image } = .none;
+                var has_text = false;
                 while (items.next()) |block| {
                     const part = result_parts.classify(block);
-                    const is_image = part == .image;
-                    if (any and !previous_image and !is_image) try out.writeByte('\n');
-                    any = true;
-                    previous_image = is_image;
+                    if (previous == .text and part != .image) try out.writeByte('\n');
+                    previous = if (part == .image) .image else .text;
+                    has_text = part != .image and (has_text or part != .text or part.text.len != 0);
                     switch (part) {
-                        .text => |text| try document.writeDecoded(out, text),
+                        .text => |text| {
+                            const value = structured orelse {
+                                try document.writeDecoded(out, text);
+                                continue;
+                            };
+                            const written = try JsonFingerprint.writeText(out, text) orelse continue;
+                            if (fingerprint == null) fingerprint = JsonFingerprint.ofValue(value);
+                            if (std.mem.eql(u8, &written, &fingerprint.?)) structured = null;
+                        },
                         .other => |raw| try out.writeAll(raw),
                         .image => |image| {
                             try out.flush();
-                            try sink.image(image, block, !hasFollowingOutput(items));
+                            try sink.image(image, block, structured == null and !hasFollowingOutput(items));
                         },
                         .bad_image => |reason| {
                             try out.flush();
@@ -75,7 +164,10 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                         },
                     }
                 }
-                if (!any) try out.writeAll(result.structured orelse "(no output)");
+                if (structured) |value| {
+                    if (has_text) try out.writeByte('\n');
+                    try out.writeAll(value);
+                } else if (previous == .none) try out.writeAll("(no output)");
                 return code;
             },
             .server_error => |failure| {
@@ -333,26 +425,73 @@ test "result_text classification covers every ending and certainty boundary" {
     }
 }
 
-test "result_text sink preserves block order and routes malformed images" {
+test "MCP Result renders structured JSON once alongside ordered content blocks" {
     const TestSink = struct {
         out: *std.Io.Writer,
-        pub fn image(self: *@This(), value: result_parts.Image, _: []const u8, _: bool) !void {
-            try self.out.print("<image:{s}:{s}>", .{ value.mime, value.data });
+        pub fn image(self: *@This(), value: result_parts.Image, _: []const u8, last: bool) !void {
+            try self.out.print("<{s}image:{s}:{s}>", .{ if (last) "last " else "", value.mime, value.data });
         }
         pub fn badImage(self: *@This(), reason: []const u8, _: []const u8) !void {
             try self.out.print("<bad:{s}>", .{reason});
         }
     };
-    const ended: Ended = .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{
-        .content = "[{\"type\":\"text\",\"text\":\"a\\nb\"},{\"type\":\"image\",\"data\":\"YQ==\",\"mimeType\":\"image/png\"},{\"type\":\"image\",\"data\":\"Yg==\",\"mimeType\":\"image/jpeg\"},{\"type\":\"image\",\"data\":\"secret\"},{\"type\":\"text\",\"text\":\"end\"},{\"type\":\"audio\"}]",
-        .is_error = true,
-        .structured = null,
-    } } } };
-    var buffer: [1024]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buffer);
-    var sink: TestSink = .{ .out = &out };
-    try std.testing.expectEqual(Code.failed, try render(&sink, ended));
-    try std.testing.expectEqualStrings("The tool reported an error:\na\nb<image:image/png:YQ==><image:image/jpeg:Yg==><bad:missing image MIME type>\nend\n{\"type\":\"audio\"}", out.buffered());
+    const summary =
+        \\{"type":"text","text":"Found 2 users"}
+    ;
+    const users =
+        \\[{"id":1},{"id":2}]
+    ;
+    const picture =
+        \\{"type":"image","data":"YQ==","mimeType":"image/png"}
+    ;
+    const copy =
+        \\{"type":"text","text":"{\"x\":1}"}
+    ;
+    const spaced =
+        \\{"type":"text","text":"A"},{"type":"text","text":""},{"type":"text","text":"7"}
+    ;
+    const cases = [_]struct { content: []const u8, structured: ?[]const u8, code: Code = .succeeded, expected: []const u8 }{
+        .{ .content = "[" ++ summary ++ "]", .structured = users, .expected = "Found 2 users\n" ++ users },
+        .{ .content = "[" ++ summary ++ "]", .structured = null, .expected = "Found 2 users" },
+        .{ .content = "[]", .structured = users, .expected = users },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"\"}]", .structured = "null", .expected = "null" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"true\"}]", .structured = "false", .expected = "true\nfalse" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}]", .structured = "7", .expected = "7" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}]", .structured = "72", .expected = "7\n72" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}]", .structured = "\"7\"", .expected = "7\n\"7\"" },
+        .{ .content = "[" ++ copy ++ "," ++ summary ++ "]", .structured = "{\"x\":1}", .expected = "{\"x\":1}\nFound 2 users" },
+        .{ .content = "[" ++ copy ++ "]", .structured = "{\"x\":2}", .code = .failed, .expected = "The tool reported an error:\n{\"x\":1}\n{\"x\":2}" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"{\\n  \\\"x\\\": [1, \\\"a b\\\"]\\n}\"}]", .structured = "{\"x\":[1,\"a b\"]}", .expected = "{\n  \"x\": [1, \"a b\"]\n}" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"[\\\"ab\\\"]\"}]", .structured = "[ \"a b\" ]", .expected = "[\"ab\"]\n[ \"a b\" ]" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"{\\\"caf\\\\u00e9\\\":\\\"a\\\\/\\\\\\\"b\\\"}\"}]", .structured = "{\"café\":\"a/\\u0022b\"}", .expected = "{\"caf\\u00e9\":\"a\\/\\\"b\"}" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"[\\\"a,b\\\"]\"}]", .structured = "[\"a\",\"b\"]", .expected = "[\"a,b\"]\n[\"a\",\"b\"]" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"[\\\"a\"}]", .structured = "[\"a\"]", .expected = "[\"a\n[\"a\"]" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7 2\"}]", .structured = "72", .expected = "7 2\n72" },
+        .{ .content = "[" ++ spaced ++ "]", .structured = null, .expected = "A\n\n7" },
+        .{ .content = "[" ++ spaced ++ "]", .structured = "7", .expected = "A\n\n7" },
+        .{ .content = "[" ++ spaced ++ "]", .structured = "8", .expected = "A\n\n7\n8" },
+        .{ .content = "[" ++ summary ++ "," ++ picture ++ ",{\"type\":\"text\",\"text\":\"\"}]", .structured = users, .expected = "Found 2 users<image:image/png:YQ==>" ++ users },
+        .{ .content = "[" ++ picture ++ "," ++ summary ++ "]", .structured = users, .expected = "<image:image/png:YQ==>Found 2 users\n" ++ users },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"1.0\"}]", .structured = "1", .expected = "1.0\n1" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"1e0\"}]", .structured = "1", .expected = "1e0\n1" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"{\\\"b\\\":2,\\\"a\\\":1}\"}]", .structured = "{\"a\":1,\"b\":2}", .expected = "{\"b\":2,\"a\":1}\n{\"a\":1,\"b\":2}" },
+        .{ .content = "[" ++ picture ++ "]", .structured = users, .expected = "<image:image/png:YQ==>" ++ users },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}," ++ picture ++ "]", .structured = "7", .expected = "7<last image:image/png:YQ==>" },
+        .{
+            .content = "[{\"type\":\"text\",\"text\":\"a\\nb\"}," ++ picture ++ ", {\"type\":\"image\",\"data\":\"Yg==\",\"mimeType\":\"image/jpeg\"},{\"type\":\"image\",\"data\":\"secret\"},{\"type\":\"text\",\"text\":\"end\"},{\"type\":\"audio\"}]",
+            .structured = null,
+            .code = .failed,
+            .expected = "The tool reported an error:\na\nb<image:image/png:YQ==><image:image/jpeg:Yg==><bad:missing image MIME type>\nend\n{\"type\":\"audio\"}",
+        },
+    };
+    for (cases) |case| {
+        var buffer: [1024]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        var sink: TestSink = .{ .out = &out };
+        const result: reply.CallResult = .{ .content = case.content, .structured = case.structured, .is_error = case.code == .failed };
+        try std.testing.expectEqual(case.code, try render(&sink, .{ .server_name = "test", .ended = .{ .outcome = .{ .result = result } } }));
+        try std.testing.expectEqualStrings(case.expected, out.buffered());
+    }
 }
 
 test "result_text sink propagates image callback errors" {

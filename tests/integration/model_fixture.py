@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_process, wait_for, wait_for_execution_release
+from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_host_cleanly, stop_process, wait_for, wait_for_execution_release
 from host_process import dispose_all
 from host_process import fixture_workspace
 

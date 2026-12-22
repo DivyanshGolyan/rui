@@ -48,6 +48,7 @@ const CallHit = struct { rows: usize, operation: u64 };
 view: View = .{},
 note_drawn: bool = false,
 call_hit: ?CallHit = null,
+drawn_clock: ?struct { row: u16, at_ms: u64 } = null,
 
 pub fn present(self: *Self, view: View) void {
     self.view = view;
@@ -189,6 +190,7 @@ fn draw(raw: *anyopaque, frame: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
     const self: *Self = @ptrCast(@alignCast(raw));
     const ctx = frame.withWidthMethod(self.view.method);
     self.call_hit = null;
+    self.drawn_clock = null;
     const max = ctx.max.size();
     const kept = self.plan(max.height, max.width);
     self.note_drawn = kept.queued_note_rows != 0;
@@ -215,7 +217,10 @@ fn draw(raw: *anyopaque, frame: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
             const row = index - skip;
             const buffer = try ctx.arena.create([session_view.Live.line_bytes]u8);
             const words = self.view.live.line(at, buffer, "") catch unreachable;
-            const running = if (at == call) if (self.view.work) |work| work_line.clockText(clock, work.clock, .conversation, self.view.script) else "" else "";
+            const running = if (at == call) if (self.view.work) |work| running: {
+                self.drawClock(row, work);
+                break :running work_line.clockText(clock, work.clock, .conversation, self.view.script);
+            } else "" else "";
             const look = self.style(self.view.live.style(at));
             self.printFitted(ctx, surface, row, 0, work_line.fitWords(words, running, width, self.view.script, self.view.method), look, width);
         }
@@ -237,6 +242,7 @@ fn draw(raw: *anyopaque, frame: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
                 column = Chip.print(surface, ctx, column, row, " ", self.view.styles.normal, width);
             }
             self.printFitted(ctx, surface, row, column, fitted, words, width);
+            self.drawClock(row, line);
         }
     };
     for ([_]?queued_line.Waiting{ self.view.queued, self.view.local_queued }) |held| if (held) |waiting| {
@@ -298,6 +304,10 @@ fn printFitted(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, 
     var at = Chip.print(surface, ctx, column, row, fitted.words.kept, words, width);
     at = Chip.print(surface, ctx, at, row, fitted.words.mark, words, width);
     _ = Chip.print(surface, ctx, at, row, fitted.clock, self.view.styles.quiet, width);
+}
+
+fn drawClock(self: *Self, row: u16, line: work_line.Line) void {
+    if (line.next_ms) |ms| self.drawn_clock = .{ .row = row, .at_ms = ms };
 }
 
 fn style(self: *const Self, value: session_view.Style) vaxis.Style {
@@ -639,7 +649,28 @@ fn groupDomain() !void {
     };
 }
 
+fn clockRowDomain() !void {
+    for ([_]bool{ false, true }) |open| for (1..4) |members| for (0..members) |running| for (1..5) |height| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var block: Self = .{ .view = .{
+            .open_group = .{ .operation = if (open) 7 else null },
+            .work = .{ .mark = "", .tone = .normal, .words = "", .clock = .{ .elapsed = 83 }, .next_ms = 9_000, .call = .{ .operation = 7, .ordinal = @intCast(running + 1) } },
+        } };
+        for (0..members) |member| block.view.live.entries[member] = entry(7, @intCast(member + 1), "Build", if (member == running) .unresolved else .succeeded);
+        block.view.live.count = members;
+        block.view.live.total = members;
+        const drawn = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = @intCast(height) }, .cell_size = .{} });
+        const clock_row = for (0..drawn.size.height) |row| {
+            if (std.mem.indexOf(u8, try rowText(drawn, @intCast(row)), "1m 23s") != null) break row;
+        } else return error.ClockNotDrawn;
+        try std.testing.expectEqual(clock_row, block.drawn_clock.?.row);
+        try std.testing.expectEqual(9_000, block.drawn_clock.?.at_ms);
+    };
+}
+
 pub fn testActivityDomain() !void {
+    try clockRowDomain();
     try groupDomain();
     try tailPriorityDomain();
     try wideClusterDomain();

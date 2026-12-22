@@ -3,7 +3,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from caller_errors import git
+import trusted_main
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCES = "src"
@@ -30,7 +30,7 @@ def trusted_marks(root, base, fields):
     if not patterns:
         return 0
     try:
-        found = git(root, "grep", "-h", "-F", *patterns, base, "--", SOURCES)
+        found = trusted_main.git(root, "grep", "-h", "-F", *patterns, base, "--", SOURCES).decode()
     except subprocess.CalledProcessError as failure:
         if failure.returncode == 1:
             return 0
@@ -43,8 +43,10 @@ def growth(trusted, current):
 
 
 def debt_growth(root=ROOT):
-    base = git(root, "merge-base", "HEAD", "origin/main")
-    rule = git(root, "show", f"{base}:{RULE}")
+    base = trusted_main.merge_base(root)
+    rule = trusted_main.text(root, base, RULE)
+    if rule is None:
+        raise trusted_main.missing(base, RULE)
     fields = tuple(field for field in MARKS if field in rule)
     return growth(trusted_marks(root, base, fields), current_marks(fields, root))
 
