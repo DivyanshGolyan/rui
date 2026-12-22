@@ -1569,7 +1569,7 @@ fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native
         .now_ns = server_host.nowNs(run.shared.io),
         .until_ns = until,
         .idle = outcome == .wait and !native.workInFlight(),
-        .running = run.slots.status().running,
+        .running = run.slots.running(),
         .retry = if (native.dispatchFenced()) .none else workspace.turn_state.retryOutlook(native.unixMilliseconds()),
     });
     switch (decision) {
