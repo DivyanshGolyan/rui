@@ -1245,19 +1245,20 @@ pub fn Answer(comptime Sink: type) type {
         renderer: Renderer,
         failure: ?anyerror = null,
         pub fn init(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination) void {
-            self.initWithCommands(sink, home, colour, destination, null);
-        }
-        fn initWithCommands(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination, commands: ?*Commands) void {
             self.* = .{ .sink = sink, .writer = undefined, .renderer = undefined };
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.storage };
             self.renderer = .{
                 .out = &self.writer,
-                .commands = commands,
                 .home = home,
                 .colour = colour,
                 .destination = destination,
                 .diagrams = if (@typeInfo(Sink) == .pointer and @hasDecl(@TypeOf(sink.*), "diagramCapture")) sink.diagramCapture() else null,
             };
+        }
+        fn initActivity(self: *@This(), sink: Sink, format: Format, item: *const protocol.ActivityItem, commands: ?*Commands) void {
+            self.init(sink, format.home, format.colour, format.destination);
+            self.renderer.assistant = item.value == .assistant;
+            self.renderer.commands = commands;
         }
         pub fn feed(self: *@This(), bytes: []const u8) anyerror!void {
             if (self.failure) |err| return err;
@@ -1552,7 +1553,7 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
             if (buffered) try stream(reads, &opened, &body);
             if (value.origin == .person) {
                 if (format.captures) |captures| try captures.collect(reads, &item, &commands, if (buffered) body.small[0..body.received] else null);
-                answer.initWithCommands(body.output(), format.home, format.colour, format.destination, if (commands.count != 0) &commands else null);
+                answer.initActivity(body.output(), format, &item, if (commands.count != 0) &commands else null);
                 body.markdown = &answer;
             }
             if (!buffered) try stream(reads, &opened, &body);
@@ -2360,7 +2361,7 @@ fn renderAnswer(reads: client.SessionReads, scratch: std.Io.File, item: protocol
     switch (shown) {
         .value => |value| {
             var answer: Answer(@TypeOf(sink)) = undefined;
-            answer.init(sink, format.home, format.colour, format.destination);
+            answer.initActivity(sink, format, &item, null);
             const display = try open(reads, scratch, item, value, tiles);
             try imageStrip(&display, sink);
             try stream(reads, &display, &answer);

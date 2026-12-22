@@ -1830,7 +1830,7 @@ test "SUI-164 one observation read settles an accepted Message on the Store that
 }
 
 test "whole message source copies the selected Activity Markdown without reading the latest answer" {
-    const markdown = "# Heading\n\n**bold** [link](https://example.org)\n";
+    const markdown = "# Heading 【0†source】\n\n**bold** [link](https://example.org)\n";
     const texts = [_][]const u8{ "other", markdown, "latest" };
     const content: content_value.Value = .{ .text = .{ .length = markdown.len, .digest = protocol.contentDigest(markdown) } };
     var message = FakeHost.message(1).admission;
@@ -1848,6 +1848,15 @@ test "whole message source copies the selected Activity Markdown without reading
         try std.testing.expectEqualStrings(markdown, host.shown);
         try std.testing.expectEqual(markdown.len, job.result.copied.clipboard.length);
         try std.testing.expectEqual(1, host.pages);
+
+        var tools: feed_window.Tools = .{};
+        defer tools.deinit();
+        if (value == .received) try tools.set(.{ .position = 1 }, .{ .open = true });
+        var view: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 }, .expansions = tools.read() } };
+        host = .{ .history = 0, .tail = &.{.{ .value = value }}, .end = 1, .content_texts = &.{markdown} };
+        try host.read(&view);
+        try std.testing.expect(std.mem.indexOf(u8, host.shown, "Heading") != null);
+        try std.testing.expectEqual(value != .assistant, std.mem.indexOf(u8, host.shown, "【0†source】") != null);
     }
 }
 

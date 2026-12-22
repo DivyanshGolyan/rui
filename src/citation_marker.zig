@@ -106,6 +106,63 @@ fn idByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-';
 }
 
+const printable_limit = 96;
+pub const printable_capacity = " ".len + printable_limit + 1;
+const Match = enum { keep, drop, reject };
+
+pub fn startsPrintable(byte: u8) bool {
+    return byte == ' ' or byte == "【"[0];
+}
+
+pub fn printable(bytes: []const u8) Match {
+    const text = if (bytes[0] == ' ') bytes[1..] else bytes;
+    if (text.len > printable_limit) return .reject;
+    const patterns = [_][]const []const u8{
+        &.{ "【", "†source】" },
+        &.{ "【", "†L", "】" },
+        &.{ "【", "†L", "-L", "】" },
+    };
+    for (patterns) |parts| {
+        var rest = text;
+        for (parts, 0..) |part, index| {
+            if (rest.len == 0) return .keep;
+            if (index != 0) {
+                if (!std.ascii.isDigit(rest[0])) break;
+                rest = std.mem.trimStart(u8, rest, "0123456789");
+            }
+            if (!std.mem.startsWith(u8, rest, part)) {
+                if (std.mem.startsWith(u8, part, rest)) return .keep;
+                break;
+            }
+            rest = rest[part.len..];
+        } else if (rest.len == 0) return .drop;
+    }
+    return .reject;
+}
+
+test "SUI-167 printable citations require complete bounded source or line references" {
+    const digits: [printable_limit - "【†source】".len]u8 = @splat('0');
+    const accepted = [_][]const u8{ "【0†source】", "【12†L003】", "【4†L5-L67】", "【" ++ digits ++ "†source】" };
+    for (accepted) |marker| {
+        for (1..marker.len) |end| try std.testing.expectEqual(Match.keep, printable(marker[0..end]));
+        try std.testing.expectEqual(Match.drop, printable(marker));
+    }
+    const literal = [_][]const u8{
+        "【†source】",
+        "【１†source】",
+        "【0‡source】",
+        "【0†Source】",
+        "【0†source ]",
+        "【1†L】",
+        "【1†L2-3】",
+        "【1†L2-L】",
+        "【1†L2-L３】",
+        "【1†L2-L3-L4】",
+        "【" ++ digits ++ "1†source】",
+    };
+    for (literal) |text| try std.testing.expectEqual(Match.reject, printable(text));
+}
+
 const Collect = struct {
     items: [2 * max_held]u8 = undefined,
     len: usize = 0,

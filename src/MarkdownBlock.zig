@@ -18,6 +18,7 @@ pub const Prefix = union(enum) {
 
     paragraph,
     prose,
+    indented,
     indentation,
     literal,
     setext,
@@ -100,7 +101,8 @@ pub fn classify(self: *Block, bytes: []const u8, end: End) Prefix {
         return .{ .list = marker };
     }
     if (content[0] == '>') self.container = .{ .indent = 1 };
-    if (self.container != null or indentation > 3 or bytes[0] == '\t') return .prose;
+    if (indentation > 3 or bytes[0] == '\t') return .indented;
+    if (self.container != null) return .prose;
     return .paragraph;
 }
 

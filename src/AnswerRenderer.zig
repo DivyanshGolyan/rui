@@ -216,7 +216,9 @@ destination: Destination = .terminal,
 colour: bool = true,
 home: []const u8 = "",
 commands: ?*Commands = null,
-prefix: [prefix_limit]u8 = undefined,
+line_scratch: [@max(prefix_limit, citation_marker.printable_capacity)]u8 = undefined,
+printable_len: u8 = 0,
+assistant: bool = true,
 prefix_len: u8 = 0,
 span: [span_limit]u8 = undefined,
 span_len: u16 = 0,
@@ -255,7 +257,7 @@ label_parent: Style = .{},
 active_style: Style = .{},
 line_start: bool = true,
 block: Block = .{},
-line_mode: enum { prose, literal, indentation } = .prose,
+line_mode: enum { prose, literal, indentation, indented } = .prose,
 terminal_text: TerminalText = .{ .mode = .multiline },
 citations: citation_marker.Filter = .{},
 
@@ -324,9 +326,9 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
     if (self.fence != null) return self.fencedByte(byte);
     if (self.line_start) {
         if (byte != '\n') {
-            self.prefix[self.prefix_len] = byte;
+            self.line_scratch[self.prefix_len] = byte;
             self.prefix_len += 1;
-            if (Block.holdPrefix(self.prefix[0..self.prefix_len])) return;
+            if (Block.holdPrefix(self.line_scratch[0..self.prefix_len])) return;
             return self.flushPrefix(.held);
         }
         try self.flushPrefix(.line_end);
@@ -343,7 +345,7 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
             self.fence_line_start = self.fence_len;
         } else try self.safe(byte);
     } else switch (self.line_mode) {
-        .prose => return self.sourceByte(byte),
+        .prose, .indented => return self.sourceByte(byte),
         .literal => {
             self.skipSource(&.{byte});
             return self.safe(byte);
@@ -351,7 +353,7 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
         .indentation => {
             if (byte == ' ' or byte == '\t') return self.safe(byte);
             self.block.endIndentation(false);
-            self.line_mode = .prose;
+            self.line_mode = .indented;
             return self.sourceByte(byte);
         },
     }
@@ -426,7 +428,8 @@ pub fn finish(self: *Renderer) !void {
 
 fn flushPrefix(self: *Renderer, end: Block.End) !void {
     self.line_start = false;
-    const prefix = self.prefix[0..self.prefix_len];
+    const saved = self.line_scratch;
+    const prefix = saved[0..self.prefix_len];
     self.prefix_len = 0;
     const kind = self.block.classify(prefix, end);
     if (kind == .paragraph) return self.appendParagraph(prefix);
@@ -434,7 +437,10 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
     switch (kind) {
         .paragraph => unreachable,
         .setext => {},
-        .prose => try self.sourceSlice(prefix),
+        .prose, .indented => {
+            if (kind == .indented) self.line_mode = .indented;
+            try self.sourceSlice(prefix);
+        },
         .literal, .indentation => {
             self.line_mode = if (kind == .literal) .literal else .indentation;
             self.skipSource(prefix);
@@ -923,7 +929,7 @@ fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io
             .literal_emphasis = mode == .literal_emphasis,
             .code_bytes = if (self.label_style == .none) &self.code_bytes else null,
         } }) != .prose) return;
-    if (self.label_style != .none) return self.safe(byte);
+    if (self.label_style != .none) return self.proseText(byte);
     const local = (mode == .normal or mode == .bare_only or mode == .literal_emphasis) and before.beforeLocal();
     switch (byte) {
         '[', '!' => if (mode != .bare_only and mode != .bare_web) {
@@ -940,7 +946,7 @@ fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io
         },
         else => {},
     }
-    return self.safe(byte);
+    return self.proseText(byte);
 }
 
 fn renderInlineCode(self: *Renderer, width: usize) !void {
@@ -1013,7 +1019,7 @@ fn renderRetained(self: *Renderer, outer: Style, start: usize, end: usize) !void
         var style = outer;
         style.code = Inline.bit(&self.code_bytes, i);
         try self.transition(style);
-        try self.safe(self.span[i]);
+        if (style.code) try self.safe(self.span[i]) else try self.proseText(self.span[i]);
     }
     try self.transition(outer);
 }
@@ -1416,6 +1422,7 @@ fn showLabel(self: *Renderer, bytes: []const u8, in_alt: bool) !void {
 const Target = union(enum) { local: LocalParts, address: MarkdownLink.Address, session: []const u8 };
 
 fn openTarget(self: *Renderer, target: Target) !void {
+    try self.flushPrintable();
     try self.terminal_text.finish(self.out);
     try self.out.writeAll(TerminalText.link_open);
     switch (target) {
@@ -1448,6 +1455,7 @@ fn finishLabel(self: *Renderer, last_byte: u8) !void {
 
 fn transition(self: *Renderer, requested: Style) !void {
     if (std.meta.eql(self.active_style, requested)) return;
+    try self.flushPrintable();
     try self.terminal_text.finish(self.out);
     var previous = self.active_style;
     var next = requested;
@@ -1500,12 +1508,8 @@ fn applyInline(self: *Renderer, input: Inline.Input) (std.Io.Writer.Error || err
             },
             .emit_literal => try self.emitLiteralSpan(),
             .emit_unmatched_emphasis => {
-                if (std.mem.allEqual(u8, &self.syntax_bytes, 0)) {
-                    try self.emitLiteralSpan();
-                } else {
-                    try self.renderRetained(self.base(), 0, self.span_len);
-                    self.clearSpan();
-                }
+                try self.renderRetained(self.base(), 0, self.span_len);
+                self.clearSpan();
             },
             .render_emphasis => |width| {
                 try self.renderInlineEmphasis(width);
@@ -1559,6 +1563,7 @@ fn resetProseContext(self: *Renderer) void {
 fn finishProse(self: *Renderer) !void {
     try self.endLink();
     _ = try self.applyInline(.{ .span_end = .prose });
+    try self.flushPrintable();
 }
 
 fn replaySpanLinks(self: *Renderer, width: u3, mode: LinkMode) !void {
@@ -1603,11 +1608,39 @@ fn replayLiteralTicks(self: *Renderer, bytes: []const u8) !usize {
     return width;
 }
 
+fn proseText(self: *Renderer, byte: u8) !void {
+    if (self.destination != .viewport or !self.assistant or self.line_mode == .indented or
+        (self.printable_len == 0 and !citation_marker.startsPrintable(byte))) return self.safe(byte);
+    self.line_scratch[self.printable_len] = byte;
+    self.printable_len += 1;
+    var pending = self.line_scratch[0..self.printable_len];
+    while (pending.len != 0) switch (citation_marker.printable(pending)) {
+        .keep => break,
+        .drop => {
+            self.printable_len = 0;
+            return;
+        },
+        .reject => pending = pending[1..],
+    };
+    const emitted = self.printable_len - pending.len;
+    if (emitted == 0) return;
+    try self.terminal_text.feed(self.out, self.line_scratch[0..emitted]);
+    std.mem.copyForwards(u8, &self.line_scratch, pending);
+    self.printable_len = @intCast(pending.len);
+}
+
+fn flushPrintable(self: *Renderer) !void {
+    if (self.printable_len == 0) return;
+    try self.terminal_text.feed(self.out, self.line_scratch[0..self.printable_len]);
+    self.printable_len = 0;
+}
+
 fn safeSlice(self: *Renderer, bytes: []const u8) !void {
     for (bytes) |byte| try self.safe(byte);
 }
 
 fn safe(self: *Renderer, byte: u8) !void {
+    try self.flushPrintable();
     try self.terminal_text.feed(self.out, &.{byte});
 }
 
@@ -1827,14 +1860,44 @@ test "SUI-167 an answer is drawn without the provider's citation markers" {
         var without: [256]u8 = undefined;
         const marked = try replaceAll(&with, template, marker);
         const bare = try replaceAll(&without, template, "");
-        var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer expected.deinit();
-        var plain: Renderer = .{ .out = &expected.writer, .destination = .{ .viewport = .wcwidth } };
-        try plain.feed(bare);
-        try plain.finish();
-        try expectRendered(marked, expected.written());
+        try expectSameDrawing(marked, bare);
     }
     try expectRendered("a\u{e200}cite and \u{e200}cite\u{e202}turn0", "a\u{e200}cite and \u{e200}cite\u{e202}turn0");
+
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "Example. 【0†source】 ([clove.fast](https://example.org))", "Example. ([clove.fast](https://example.org))" },
+        .{ "a 【0†source】 b", "a b" },
+        .{ "a 【12†L34】.", "a." },
+        .{ "a 【1†L2-L30】\nb 【0†source】", "a\nb" },
+        .{ "【0†source】", "" },
+        .{ "# Title 【0†source】 here", "# Title here" },
+        .{ "**Bold 【0†source】**", "**Bold**" },
+        .{ "[link 【0†source】](https://example.org)", "[link](https://example.org)" },
+        .{ "| A 【0†source】 |\n| --- |\n| b【1†L2】 |\n", "| A |\n| --- |\n| b |\n" },
+        .{ "`unclosed 【0†source】 text", "`unclosed text" },
+        .{ "*unclosed 【0†source】 text", "*unclosed text" },
+        .{ "a 【0†source】【2†L3】 b", "a b" },
+        .{ "a 【0†source【2†L3】 b", "a 【0†source b" },
+        .{ "a 【0†source】\n# Head\n- item 【1†L3】", "a\n# Head\n- item" },
+    };
+    for (cases) |case| try expectSameDrawing(case[0], case[1]);
+    try expectRendered("`【0†source】`", "\x1b[94m【0†source】\x1b[0m");
+    try expectRendered("```\n【0†source】\n```", TerminalText.full_width_on ++ "\x1b[40m【0†source】\n\x1b[0m" ++ TerminalText.full_width_off);
+    try expectRendered("**`【0†source】`**", "\x1b[1m\x1b[0m\x1b[1m\x1b[94m【0†source】\x1b[0m\x1b[1m\x1b[0m");
+    try expectRendered("    【0†source】", "    【0†source】");
+    try expectRendered("\t【0†source】", "\t【0†source】");
+    try expectRendered("a 【0†source", "a 【0†source");
+    try expectRendered("a 【0†L1-L】 b", "a 【0†L1-L】 b");
+    try expectSplitRendering("a 【0†source】 b", "a 【0†source】 b");
+}
+
+fn expectSameDrawing(marked: []const u8, bare: []const u8) !void {
+    var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer expected.deinit();
+    var plain: Renderer = .{ .out = &expected.writer, .destination = .{ .viewport = .wcwidth } };
+    try plain.feed(bare);
+    try plain.finish();
+    try expectRendered(marked, expected.written());
 }
 
 fn replaceAll(buffer: []u8, template: []const u8, with: []const u8) ![]const u8 {
