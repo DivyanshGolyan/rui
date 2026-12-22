@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { Rui, type ClientOptions, type HostSettings } from "../client.ts";
 import type { SessionCreate } from "../sessions.ts";
 import type { PiStorage } from "./storage.ts";
-import { importAll, type PiConversationImport, type PiImportAll } from "./import.ts";
+import { importAll, RESUME_GUIDANCE, type PiConversationImport, type PiImportAll } from "./import.ts";
 import { ENTRY_SKIPS, PART_SKIPS, type PiSkipped } from "./transcript.ts";
 
 /** What a plan module's default export returns: everything one import run needs. */
@@ -34,8 +34,7 @@ type PlanModule = { readonly default?: PiImportPlan | (() => PiImportPlan | Prom
 const USAGE = `Usage: npx ruicode-pi-durable-import --plan <file> [--namespace <name>] [--json]
 
 Imports every conversation of a pi-durable storage into its own Rui Session, once per
-namespace. Each conversation keeps its Session on every later run, so a run that stopped
-resumes where it left off.
+namespace. ${RESUME_GUIDANCE}
 
   --plan <file>         A module whose default export is the import plan, or a function
                         that opens one: { storage, context, settings, session, namespace }.

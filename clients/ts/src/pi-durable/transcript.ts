@@ -4,7 +4,6 @@ import {
 	type PiAssistantMessage,
 	type PiEntryRecord,
 	type PiImageContent,
-	type PiMessage,
 	type PiSystemMessage,
 	type PiTextContent,
 	type PiThinkingContent,
@@ -27,11 +26,12 @@ export interface PiSkipped {
 	emptyItem: number;
 	/** Source: an unconsumed entry containing a result with no matching call. */
 	unmatchedResult: number;
-	/** Thinking omitted from a summary or lacking a replayable payload for this item's dialect and model. */
+	/** Thinking lacking a replayable payload for this item's dialect and model. */
 	reasoning: number;
-	/** Calls omitted from a summary, unnamed calls and duplicate call ids. */
+	/** Calls with a missing name, missing id or duplicate id. */
 	call: number;
-	/** Images omitted from a summary or in a format other than PNG or JPEG. */
+	/** Source: an image part whose `mimeType` is neither `image/png` nor `image/jpeg`, the only
+	 * two the hub carries. */
 	foreignImage: number;
 	/** Source: one `EntryRecord.edits` override, which changes what an earlier entry gave the
 	 * model. The hub has no member for one. */
@@ -79,11 +79,6 @@ const DIALECTS: Readonly<Record<string, string>> = {
 
 type Call = Extract<TranscriptReply, { kind: "call" }>;
 
-interface Mark {
-	readonly entry: number;
-	readonly ordinal: number;
-}
-
 interface Held {
 	entry: number;
 	readonly ordinal: number;
@@ -92,6 +87,11 @@ interface Held {
 	readonly replies: TranscriptReply[];
 	readonly calls: Map<string, Call>;
 	readonly items: TranscriptItem[];
+}
+
+interface Mark {
+	readonly entry: number;
+	readonly ordinal: number;
 }
 
 /**
@@ -132,58 +132,53 @@ export class PiTranslator {
 		}
 
 		const ready: TranscriptItem[] = [];
-		const messages = model.filter((message) =>
-			message.role !== "assistant" || message.stopReason === undefined || !EXCLUDED_STOP_REASONS.has(message.stopReason));
-		if (head !== undefined && this.#hasUser) {
-			const held = this.#held;
-			if (held && (held.calls.size === 0 || held.entry < head)) this.#flush(ready);
-			const first_kept = this.#firstKept(head);
-			const summary = summaryOf(messages, this.skipped);
-			(this.#held?.items ?? ready).push({ kind: "head", first_kept, ...(summary ? { summary } : {}) });
-			this.#next += 1;
-			this.#consumed += 1;
-			return ready;
-		}
-
-		let first = this.#next;
 		let skipped: "emptyItem" | "unmatchedResult" | undefined = "emptyItem";
 		const take = (item: TranscriptItem) => {
+			if (this.#held?.calls.size === 0) this.#flush(ready);
+			if (item.kind === "user") this.#hasUser = true;
 			skipped = undefined;
 			this.#next += 1;
 			(this.#held?.items ?? ready).push(item);
 		};
-		for (const message of messages) {
-			switch (message.role) {
-				case "user": {
-					const parts = this.#parts(typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content);
-					if (parts.length === 0) break;
-					if (this.#held?.calls.size === 0) this.#flush(ready);
-					this.#hasUser = true;
-					take({ kind: "user", parts });
-					break;
-				}
-				case "system": {
-					const text = instructionsOf(message);
-					if (text.length !== 0) take({ kind: "instructions", text });
-					break;
-				}
-				case "assistant": {
-					if (this.#held?.calls.size) this.#flush(ready);
-					const ordinal = this.#assistant(entry.id, message);
-					if (ordinal !== undefined) {
-						first = Math.min(first, ordinal);
-						skipped = undefined;
+		if (head !== undefined) {
+			const summary = summaryOf(entry);
+			if (this.#hasUser) {
+				if (this.#held && this.#held.entry < head) this.#flush(ready);
+				take({ kind: "head", first_kept: this.#firstKept(head), ...(summary ? { summary } : {}) });
+			} else if (summary) take({ kind: "user", parts: [{ kind: "text", text: summary }] });
+		} else {
+			let first = this.#next;
+			for (const message of model) {
+				switch (message.role) {
+					case "user": {
+						const parts = this.#parts(typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content);
+						if (parts.length !== 0) take({ kind: "user", parts });
+						break;
 					}
-					break;
-				}
-				case "toolResult": {
-					if (this.#result(message, ready)) skipped = undefined;
-					else if (skipped !== undefined) skipped = "unmatchedResult";
-					break;
+					case "system": {
+						const text = instructionsOf(message);
+						if (text.length !== 0) take({ kind: "instructions", text });
+						break;
+					}
+					case "assistant": {
+						if (message.stopReason !== undefined && EXCLUDED_STOP_REASONS.has(message.stopReason)) break;
+						if (this.#held?.calls.size) this.#flush(ready);
+						const ordinal = this.#assistant(entry.id, message);
+						if (ordinal !== undefined) {
+							first = Math.min(first, ordinal);
+							skipped = undefined;
+						}
+						break;
+					}
+					case "toolResult": {
+						if (this.#result(message, ready)) skipped = undefined;
+						else if (skipped !== undefined) skipped = "unmatchedResult";
+						break;
+					}
 				}
 			}
+			if (this.#next !== first) this.#marks.push({ entry: entry.id, ordinal: first });
 		}
-		if (this.#next !== first) this.#marks.push({ entry: entry.id, ordinal: first });
 		if (skipped === undefined) this.#consumed += 1;
 		else this.skipped[skipped] += 1;
 		return ready;
@@ -290,21 +285,15 @@ function instructionsOf(message: PiSystemMessage): string {
 	return parts.filter((part) => part.length !== 0).join("\n\n");
 }
 
-function summaryOf(messages: readonly PiMessage[], skipped: PiSkipped): string {
-	const parts: string[] = [];
-	for (const message of messages) {
-		if (message.role === "system") parts.push(instructionsOf(message));
-		else if (typeof message.content === "string") parts.push(message.content);
-		else for (const block of message.content) {
-			switch (block.type) {
-				case "text": parts.push(block.text); break;
-				case "image": skipped.foreignImage += 1; break;
-				case "thinking": skipped.reasoning += 1; break;
-				case "toolCall": skipped.call += 1; break;
-			}
-		}
+function summaryOf({ id, model = [] }: PiEntryRecord): string | undefined {
+	if (model.length === 0) return undefined;
+	const message = model[0];
+	if (model.length === 1 && message?.role === "user") {
+		const { content } = message;
+		if (typeof content === "string") return content;
+		if (content.length === 1 && content[0]?.type === "text") return content[0].text;
 	}
-	return parts.filter((part) => part.length !== 0).join("\n\n");
+	throw new Error(`Rui cannot represent the head at pi-durable entry ${id}. Expected no messages or one user text summary. Earlier pages may have landed. The import remains unsealed.`);
 }
 
 function bagOf(dialect: string, block: PiThinkingContent): string | undefined {
