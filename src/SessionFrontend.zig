@@ -8883,7 +8883,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
         fn command(_: std.process.Init, read: client.ReadContext, store: []const u8, session: []const u8, _: []u8) !void {
             const requests = read.requests();
             try std.testing.expect(requests.cancellation != null);
-            _ = try requests.activityPage(store, session, .{});
+            _ = try requests.activityPage(.{ .selected = store }, session, .{});
             return error.TestUnexpectedResult;
         }
     };
