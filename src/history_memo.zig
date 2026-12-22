@@ -4,9 +4,8 @@ const protocol = @import("protocol.zig");
 const named_scratch = @import("named_scratch.zig");
 const codecs = @import("codecs.zig");
 const replay_binding = @import("replay_binding.zig");
-const Reserved = @import("os").reserved.Reserved;
-
-pub const default_byte_limit: u64 = 1024 * 1024 * 1024;
+const os = @import("os");
+const Reserved = os.reserved.Reserved;
 
 pub const Hasher = std.hash.Wyhash;
 
@@ -78,7 +77,6 @@ pub const Write = struct {
     memo: Memo,
     span_start: u64,
     written: u64,
-    peak: u64,
     hasher: Hasher,
 
     pub fn done(self: *const Write) bool {
@@ -108,6 +106,7 @@ pub const Table = struct {
     pub const Entry = struct {
         memo: ?Memo = null,
         file_bytes: u64 = 0,
+        last_use_s: u32 = 0,
         place: Place = .free,
         links: Links = .{},
     };
@@ -153,9 +152,12 @@ pub const Table = struct {
     };
 
     region: Reserved(Entry) = .empty,
-    byte_limit: u64 = default_byte_limit,
+    byte_limit: u64 = 0,
+    now_s: u32 = 0,
+    refresh_s: u32 = 0,
     scratch_path: []const u8 = "",
     bytes: u64 = 0,
+    reserved: u64 = 0,
     lru: List = .{},
     stranded: List = .{},
     writing: List = .{},
@@ -168,7 +170,7 @@ pub const Table = struct {
     }
 
     pub fn of(given: []Entry, scratch_path: []const u8) Table {
-        var table: Table = .{ .region = .fixed(given), .scratch_path = scratch_path };
+        var table: Table = .{ .region = .fixed(given), .scratch_path = scratch_path, .byte_limit = std.math.maxInt(u64) };
         table.admit(0);
         return table;
     }
@@ -212,6 +214,8 @@ pub const Table = struct {
             file.close(io);
             return self.drop(io, slot);
         }
+        self.entries()[slot].last_use_s = self.now_s;
+        self.park(.held, slot);
         return file;
     }
 
@@ -219,63 +223,77 @@ pub const Table = struct {
         if (self.slotOf(memo)) |slot| _ = self.drop(io, slot);
     }
 
+    const idle_s = 120;
+    const store_reserve = 1024 * 1024 * 1024;
+
+    fn refresh(self: *Table, observed: ?os.ScratchSpace) void {
+        const disk = observed orelse {
+            self.byte_limit = @min(self.byte_limit, self.bytes);
+            return;
+        };
+        self.byte_limit = if (disk.memory) 0 else (disk.available +| (self.bytes - self.reserved)) -| store_reserve;
+    }
+
+    pub fn maintain(self: *Table, io: std.Io, now_ns: u64) void {
+        self.now_s = @intCast(now_ns / std.time.ns_per_s);
+        if (self.now_s >= self.refresh_s) {
+            self.refresh_s = self.now_s +| 10;
+            self.refresh(os.scratchSpace(self.scratch_path));
+        }
+        const max_drops_per_pass = 16;
+        for (0..max_drops_per_pass) |i| {
+            if (i == 0) if (self.stranded.head) |slot| {
+                _ = self.drop(io, slot);
+                continue;
+            };
+            const oldest = self.lru.head orelse break;
+            if (self.bytes <= self.byte_limit and self.now_s -| self.entries()[oldest].last_use_s < idle_s) break;
+            _ = self.drop(io, oldest);
+        }
+    }
+
     pub fn begin(self: *Table, io: std.Io, next: Memo, span_start: u64, prefix: ?*const Prefix) ?Write {
-        self.sweepStranded(io);
         const current = self.sessionSlot(next.key.session.slice());
         const held_memo: ?*const Memo = if (current) |slot| &self.entries()[slot].memo.? else null;
-        if (prefix) |value| std.debug.assert(held_memo != null and held_memo.?.identical(&value.memo));
         const resumed: Resume = .from(held_memo, prefix);
-        if (self.entries().len == 0) return null;
-        if (next.length > self.byte_limit) {
-            if (current) |stale| _ = self.drop(io, stale);
-            return null;
-        }
-        const slot = current orelse self.free.head orelse self.stranded.head orelse self.added() orelse self.lru.head orelse return null;
+        const existing = if (current) |slot| self.entries()[slot].file_bytes else 0;
+        const other = self.bytes - existing;
+        if (other > self.byte_limit or next.length > self.byte_limit - other) return null;
+        const slot = current orelse self.free.head orelse self.added() orelse return null;
         self.unhold(slot);
         self.park(.writing, slot);
-        const old = self.entries()[slot].file_bytes;
-        const peak = @max(old, next.length);
-        while (self.bytes - old + peak > self.byte_limit) {
-            const victim = self.lru.head orelse {
-                _ = self.drop(io, slot);
-                return null;
-            };
-            _ = self.drop(io, victim);
-            if (self.entries()[victim].file_bytes != 0) {
-                _ = self.drop(io, slot);
-                return null;
-            }
-        }
-        self.bytes = self.bytes - old + peak;
-        self.entries()[slot].file_bytes = peak;
         var write: Write = .{
             .slot = slot,
             .file = undefined,
             .memo = next,
             .span_start = span_start,
             .written = resumed.written,
-            .peak = peak,
             .hasher = resumed.hasher,
         };
         write.file = self.openWrite(io, &write) catch {
             _ = self.drop(io, slot);
             return null;
         };
+        self.bytes = other + next.length;
+        self.entries()[slot].file_bytes = next.length;
+        self.reserved += next.length - write.written;
         return write;
     }
 
-    pub fn writeChunk(_: *const Table, io: std.Io, write: *Write, request: std.Io.File, limit: usize, window: []u8) !usize {
+    pub fn writeChunk(self: *Table, io: std.Io, write: *Write, request: std.Io.File, limit: usize, window: []u8) !usize {
         const count: usize = @intCast(@min(write.memo.length - write.written, limit, window.len));
         if (try request.readPositionalAll(io, window[0..count], write.span_start + write.written) != count) return error.EndOfStream;
-        try appendChunk(io, write, window[0..count]);
+        try self.appendChunk(io, write, window[0..count]);
         return count;
     }
 
-    pub fn appendChunk(io: std.Io, write: *Write, bytes: []const u8) !void {
+    pub fn appendChunk(self: *Table, io: std.Io, write: *Write, bytes: []const u8) !void {
         std.debug.assert(bytes.len <= write.memo.length - write.written);
         write.hasher.update(bytes);
-        try write.file.writePositionalAll(io, bytes, write.written);
+        const offset = write.written;
         write.written += bytes.len;
+        self.reserved -= bytes.len;
+        try write.file.writePositionalAll(io, bytes, offset);
     }
 
     pub fn commit(self: *Table, io: std.Io, write: *Write) void {
@@ -288,9 +306,8 @@ pub const Table = struct {
             _ = self.drop(io, slot);
             return;
         };
-        self.bytes -= write.peak - write.memo.length;
         const entry = &self.entries()[slot];
-        entry.file_bytes = write.memo.length;
+        entry.last_use_s = self.now_s;
         entry.memo = write.memo;
         entry.memo.?.digest = write.hasher.final();
         self.park(.held, slot);
@@ -299,13 +316,16 @@ pub const Table = struct {
 
     pub fn abandon(self: *Table, io: std.Io, write: *Write) void {
         write.file.close(io);
+        const unwritten = write.memo.length - write.written;
+        self.reserved -= unwritten;
+        self.bytes -= unwritten;
+        self.entries()[write.slot].file_bytes = write.written;
         _ = self.drop(io, write.slot);
     }
 
     pub fn deinit(self: *Table, io: std.Io) void {
         while (self.writing.head) |slot| _ = self.drop(io, slot);
         while (self.lru.head) |slot| _ = self.drop(io, slot);
-        self.sweepStranded(io);
         self.index.deinit(std.heap.c_allocator);
         self.region.release();
         self.* = .{};
@@ -324,17 +344,6 @@ pub const Table = struct {
     fn slotOf(self: *Table, memo: *const Memo) ?u32 {
         const slot = self.sessionSlot(memo.key.session.slice()) orelse return null;
         return if (self.entries()[slot].memo.?.identical(memo)) slot else null;
-    }
-
-    fn sweepStranded(self: *Table, io: std.Io) void {
-        const last = self.stranded.tail orelse return;
-        var cursor = self.stranded.head;
-        while (cursor) |slot| {
-            const next = self.entries()[slot].links.next;
-            _ = self.drop(io, slot);
-            if (slot == last) break;
-            cursor = next;
-        }
     }
 
     fn unhold(self: *Table, slot: u32) void {
@@ -402,22 +411,20 @@ pub const Table = struct {
     fn drop(self: *Table, io: std.Io, slot: u32) ?std.Io.File {
         self.unhold(slot);
         const entry = &self.entries()[slot];
-        if (entry.file_bytes != 0) {
-            var path_buffer: [path_capacity]u8 = undefined;
-            const file_path = self.filePath(&path_buffer, slot) catch {
+        var path_buffer: [path_capacity]u8 = undefined;
+        const file_path = self.filePath(&path_buffer, slot) catch {
+            self.park(.stranded, slot);
+            return null;
+        };
+        std.Io.Dir.cwd().deleteFile(io, file_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
                 self.park(.stranded, slot);
                 return null;
-            };
-            std.Io.Dir.cwd().deleteFile(io, file_path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => {
-                    self.park(.stranded, slot);
-                    return null;
-                },
-            };
-            self.bytes -= entry.file_bytes;
-            entry.file_bytes = 0;
-        }
+            },
+        };
+        self.bytes -= entry.file_bytes;
+        entry.file_bytes = 0;
         self.park(.free, slot);
         return null;
     }
@@ -513,6 +520,17 @@ fn testFileBytes(table: *Table, session: []const u8, buffer: []u8) ![]const u8 {
     return bytes;
 }
 
+fn touch(table: *Table, session: []const u8) void {
+    table.now_s = 1;
+    const memo = table.held(session).?;
+    table.open(std.testing.io, &memo).?.close(std.testing.io);
+}
+
+fn age(table: *Table, seconds: u32) void {
+    table.refresh_s = std.math.maxInt(u32);
+    table.maintain(std.testing.io, @as(u64, seconds) * std.time.ns_per_s);
+}
+
 fn testKeep(table: *Table, memo: Memo, request: std.Io.File, span_start: u64, prefix: ?*const Prefix) !void {
     var write = table.begin(std.testing.io, memo, span_start, prefix) orelse return;
     var window: [8]u8 = undefined;
@@ -523,7 +541,7 @@ fn testKeep(table: *Table, memo: Memo, request: std.Io.File, span_start: u64, pr
     table.commit(std.testing.io, &write);
 }
 
-test "a Session's slot, a free slot, a stranded slot, then the least recently committed memo are claimed in that order" {
+test "admission preserves other Sessions until maintenance releases their slots" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -541,12 +559,17 @@ test "a Session's slot, a free slot, a stranded slot, then the least recently co
     try std.testing.expect(table.held("a") != null);
     try std.testing.expectEqual(@as(u64, 8), table.bytes);
 
+    touch(&table, "b");
+    table.now_s = Table.idle_s;
+    try std.testing.expect(table.begin(std.testing.io, try testMemo("c", "m", null, 2, 4), 0, null) == null);
+    age(&table, Table.idle_s);
     try testKeep(&table, try testMemo("c", "m", null, 2, 4), request, 8, null);
     try std.testing.expect(table.held("a") == null);
     try std.testing.expect(table.held("b") != null);
     try std.testing.expect(table.held("c") != null);
     try std.testing.expectEqual(@as(u64, 8), table.bytes);
 
+    age(&table, Table.idle_s + 1);
     var pending = table.begin(std.testing.io, try testMemo("d", "m", null, 2, 4), 0, null).?;
     try std.testing.expect(table.held("b") == null);
     try std.testing.expectEqual(@as(u64, 8), table.bytes);
@@ -566,11 +589,11 @@ test "a Session's slot, a free slot, a stranded slot, then the least recently co
     try std.testing.expectEqual(@as(u64, 4), table.bytes);
 
     try testKeep(&table, try testMemo("e", "m", null, 4, 11), request, 0, null);
-    try std.testing.expect(table.held("e") == null);
-    try std.testing.expectEqual(@as(u64, 0), table.bytes);
+    try std.testing.expectEqual(@as(u64, 4), table.held("e").?.length);
+    try std.testing.expectEqual(@as(u64, 4), table.bytes);
 }
 
-test "a new memo claims a stranded slot before the least recent memo, and skips when every slot is writing" {
+test "stranded files cannot starve expiry or be reclaimed by admission" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -597,8 +620,16 @@ test "a new memo claims a stranded slot before the least recent memo, and skips 
     try std.testing.expect(table.begin(std.testing.io, try testMemo("c", "m", null, 2, 2), 8, null) == null);
     try std.testing.expectEqual(Table.Place.stranded, entries[0].place);
     try std.testing.expect(table.held("b") != null);
+    age(&table, Table.idle_s);
+    try std.testing.expect(table.held("b") == null);
+    try std.testing.expectEqual(Table.Place.stranded, entries[0].place);
     try tmp.dir.deleteFile(std.testing.io, inner);
     try tmp.dir.deleteDir(std.testing.io, name);
+    try std.testing.expectEqual(@as(u64, 4), table.bytes);
+    try std.testing.expect(table.begin(std.testing.io, try testMemo("c", "m", null, 2, 7), 0, null) == null);
+    age(&table, Table.idle_s + 1);
+    try std.testing.expectEqual(@as(u64, 0), table.bytes);
+    try std.testing.expectEqual(Table.Place.free, entries[0].place);
 
     var one: [1]Table.Entry = @splat(.{});
     var busy = Table.of(&one, root);
@@ -645,6 +676,7 @@ test "a write in progress keeps its slot while other Preparations begin, sweep a
     defer table.deinit(std.testing.io);
     var first = table.begin(std.testing.io, try testMemo("a", "m", null, 2, 1), 0, null).?;
     try testKeep(&table, try testMemo("b", "m", null, 2, 1), request, 1, null);
+    age(&table, Table.idle_s);
     var third = table.begin(std.testing.io, try testMemo("c", "m", null, 2, 1), 1, null).?;
     try std.testing.expect(third.slot != first.slot);
     try std.testing.expectEqual(@as(?u32, null), table.sessionSlot("b"));
@@ -665,6 +697,7 @@ test "memo slots grow past the first size and keep held Sessions findable" {
     defer request.close(std.testing.io);
     try request.writePositionalAll(std.testing.io, "abcd", 0);
     var table = try Table.reserve(70, root);
+    table.byte_limit = 70;
     defer table.deinit(std.testing.io);
     try table.grow(2);
     try testKeep(&table, try testMemo("a", "m", null, 2, 1), request, 0, null);
@@ -679,6 +712,10 @@ test "memo slots grow past the first size and keep held Sessions findable" {
     try std.testing.expect(table.held("b") != null);
     try std.testing.expect((table.sessionSlot("s67") orelse 0) >= 64);
     try std.testing.expectEqual(@as(u64, 70), table.bytes);
+    age(&table, Table.idle_s);
+    try std.testing.expectEqual(@as(u64, 54), table.bytes);
+    try std.testing.expect(table.begin(std.testing.io, try testMemo("new", "m", null, 2, 70), 0, null) == null);
+    try std.testing.expectEqual(@as(u64, 54), table.bytes);
 }
 
 test "a Session's memo grows the table toward its capacity before it evicts another Session's memo" {
@@ -690,49 +727,18 @@ test "a Session's memo grows the table toward its capacity before it evicts anot
     defer request.close(std.testing.io);
     try request.writePositionalAll(std.testing.io, "abcd", 0);
     var table = try Table.reserve(3, root);
+    table.byte_limit = 3;
     defer table.deinit(std.testing.io);
     try table.grow(1);
     for ([_][]const u8{ "a", "b", "c" }) |session| try testKeep(&table, try testMemo(session, "m", null, 2, 1), request, 0, null);
     try std.testing.expectEqual(@as(usize, 3), table.entries().len);
     for ([_][]const u8{ "a", "b", "c" }) |session| try std.testing.expect(table.held(session) != null);
+    touch(&table, "b");
+    touch(&table, "c");
+    age(&table, Table.idle_s);
     try testKeep(&table, try testMemo("d", "m", null, 2, 1), request, 0, null);
     try std.testing.expect(table.held("a") == null);
     for ([_][]const u8{ "b", "c", "d" }) |session| try std.testing.expect(table.held(session) != null);
-}
-
-test "an unconfirmed removal stays counted until a retry confirms it" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
-    defer request.close(std.testing.io);
-    try request.writePositionalAll(std.testing.io, "aaaabbbbbb", 0);
-    var entries: [2]Table.Entry = @splat(.{});
-    var table = Table.of(&entries, root);
-    table.byte_limit = 10;
-    defer table.deinit(std.testing.io);
-    try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 0, null);
-    const memo = table.held("a").?;
-    var name_buffer: [64]u8 = undefined;
-    const name = try named_scratch.NumericName.@"history-memo".format(&name_buffer, 1, 1);
-    try tmp.dir.deleteFile(std.testing.io, name);
-    try tmp.dir.createDir(std.testing.io, name, .fromMode(0o700));
-    var inner_buffer: [96]u8 = undefined;
-    const inner = try std.fmt.bufPrint(&inner_buffer, "{s}/x", .{name});
-    (try tmp.dir.createFile(std.testing.io, inner, .{})).close(std.testing.io);
-    try std.testing.expect(table.open(std.testing.io, &memo) == null);
-    try std.testing.expect(table.held("a") == null);
-    try std.testing.expectEqual(@as(u64, 4), table.bytes);
-    try std.testing.expectEqual(@as(u64, 4), entries[0].file_bytes);
-    try testKeep(&table, try testMemo("b", "m", null, 2, 7), request, 0, null);
-    try std.testing.expect(table.held("b") == null);
-    try std.testing.expectEqual(@as(u64, 4), table.bytes);
-    try tmp.dir.deleteFile(std.testing.io, inner);
-    try tmp.dir.deleteDir(std.testing.io, name);
-    try testKeep(&table, try testMemo("b", "m", null, 2, 7), request, 0, null);
-    try std.testing.expectEqual(@as(u64, 7), table.held("b").?.length);
-    try std.testing.expectEqual(@as(u64, 7), table.bytes);
 }
 
 test "the table keeps span files bounded by capacity and bytes and removes them" {
@@ -750,11 +756,14 @@ test "the table keeps span files bounded by capacity and bytes and removes them"
     try std.testing.expect(table.held("a") == null);
     try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 1, null);
     try testKeep(&table, try testMemo("b", "m", null, 2, 4), request, 5, null);
+    touch(&table, "b");
+    age(&table, Table.idle_s);
     try testKeep(&table, try testMemo("c", "m", null, 2, 2), request, 9, null);
     try std.testing.expect(table.held("a") == null);
     try std.testing.expectEqual(@as(u64, 6), table.bytes);
     var buffer: [16]u8 = undefined;
     try std.testing.expectEqualStrings("cc", try testFileBytes(&table, "c", &buffer));
+    age(&table, Table.idle_s + 1);
     try testKeep(&table, try testMemo("d", "m", null, 2, 6), request, 11, null);
     try std.testing.expect(table.held("b") == null);
     try std.testing.expectEqualStrings("dddddd", try testFileBytes(&table, "d", &buffer));
@@ -797,6 +806,8 @@ test "an abandoned span keeps no memo and releases its bytes" {
     try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 0, null);
     try testKeep(&table, try testMemo("b", "m", null, 2, 4), request, 4, null);
     var window: [8]u8 = undefined;
+    touch(&table, "b");
+    age(&table, Table.idle_s);
     var cold = table.begin(std.testing.io, try testMemo("c", "m", null, 2, 8), 4, null).?;
     try std.testing.expectEqual(@as(usize, 3), try table.writeChunk(std.testing.io, &cold, request, 3, &window));
     try std.testing.expectEqual(@as(u64, 4 + 8), table.bytes);
@@ -816,4 +827,134 @@ test "an abandoned span keeps no memo and releases its bytes" {
     var buffer: [16]u8 = undefined;
     try std.testing.expectEqualStrings("bbbbbbbbbb", try testFileBytes(&table, "b", &buffer));
     try std.testing.expectEqual(@as(u64, 10), table.bytes);
+}
+
+test "history memo policy protects two active Sessions through a three-Session cycle" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "abcd", 0);
+    for ([_]usize{ 2, 3 }) |slots| {
+        var entries: [3]Table.Entry = @splat(.{});
+        var table = Table.of(entries[0..slots], root);
+        defer table.deinit(std.testing.io);
+        table.byte_limit = 8;
+        for ([_]usize{ 0, 2, 2, 2 }) |expected| {
+            var hits: usize = 0;
+            for ([_][]const u8{ "a", "b", "c" }) |session| {
+                if (table.held(session) != null) hits += 1;
+                try testKeep(&table, try testMemo(session, "m", null, 2, 4), request, 0, null);
+            }
+            try std.testing.expectEqual(expected, hits);
+        }
+    }
+}
+
+test "history memo policy lets an incumbent grow and an idle entry yield" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "abcdef", 0);
+    var entries: [3]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, root);
+    defer table.deinit(std.testing.io);
+    table.byte_limit = 8;
+    for ([_][]const u8{ "a", "b" }) |session| try testKeep(&table, try testMemo(session, "m", null, 2, 4), request, 0, null);
+    try testKeep(&table, try testMemo("a", "m", null, 3, 6), request, 0, null);
+    try std.testing.expectEqual(@as(u64, 4), table.held("a").?.length);
+    try std.testing.expect(table.held("b") != null);
+    table.now_s = 119;
+    var buffer: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("abcd", try testFileBytes(&table, "a", &buffer));
+    age(&table, 121);
+    try std.testing.expect(table.held("a") != null);
+    try std.testing.expect(table.held("b") == null);
+    table.byte_limit = 8;
+    try testKeep(&table, try testMemo("a", "m", null, 4, 6), request, 0, null);
+    try std.testing.expectEqualStrings("abcdef", try testFileBytes(&table, "a", &buffer));
+    age(&table, 242);
+    try std.testing.expectEqual(@as(u64, 0), table.bytes);
+    try std.testing.expect(table.held("a") == null);
+}
+
+test "history memo policy reserves disk, counts its files once and freezes on query error" {
+    const gib = 1024 * 1024 * 1024;
+    const cases = [_]struct { held: u64, available: ?u64, memory: bool = false, expected: u64 }{
+        .{ .held = 0, .available = 80 * gib, .expected = 79 * gib },
+        .{ .held = 2 * gib, .available = 6 * gib, .expected = 7 * gib },
+        .{ .held = 0, .available = 2 * gib, .expected = gib },
+        .{ .held = 0, .available = gib + gib / 2, .expected = gib / 2 },
+        .{ .held = 0, .available = 80 * gib, .memory = true, .expected = 0 },
+        .{ .held = 0, .available = gib / 2, .memory = true, .expected = 0 },
+        .{ .held = 123, .available = null, .expected = 123 },
+        .{ .held = 0, .available = null, .expected = 0 },
+    };
+    for (cases) |case| {
+        var table: Table = .{ .bytes = case.held, .byte_limit = 200 * gib };
+        table.refresh(if (case.available) |free| .{ .available = free, .memory = case.memory } else null);
+        try std.testing.expectEqual(case.expected, table.byte_limit);
+    }
+}
+
+test "history memo policy sheds files on a shrinking disk without cancelling a write" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const request = try tmp.dir.createFile(std.testing.io, "request", .{ .read = true });
+    defer request.close(std.testing.io);
+    try request.writePositionalAll(std.testing.io, "abcd", 0);
+    var entries: [2]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, root);
+    defer table.deinit(std.testing.io);
+    try std.testing.expect(os.scratchSpace(root) != null);
+    try testKeep(&table, try testMemo("a", "m", null, 2, 4), request, 0, null);
+    var prefix: Prefix = .{ .memo = table.held("a").?, .hasher = newHasher() };
+    prefix.hasher.update("abcd");
+    var pending = table.begin(std.testing.io, try testMemo("b", "m", null, 2, 4), 0, null).?;
+    table.refresh(.{ .available = 0, .memory = false });
+    age(&table, 1);
+    try std.testing.expectEqual(@as(u64, 4), table.bytes);
+    try std.testing.expect(table.held("a") == null);
+    try table.appendChunk(std.testing.io, &pending, "abcd");
+    table.commit(std.testing.io, &pending);
+    age(&table, 1);
+    try std.testing.expectEqual(@as(u64, 0), table.bytes);
+    try std.testing.expect(table.begin(std.testing.io, try testMemo("a", "m", null, 3, 4), 0, &prefix) == null);
+    table.refresh(.{ .available = 2 * Table.store_reserve, .memory = false });
+    var replacement = table.begin(std.testing.io, try testMemo("a", "m", null, 3, 4), 0, &prefix).?;
+    try std.testing.expectEqual(@as(u64, 0), replacement.written);
+    table.abandon(std.testing.io, &replacement);
+}
+
+test "history memo policy refresh credits only bytes on disk across concurrent Preparations" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [protocol.max_store_bytes]u8 = undefined;
+    var entries: [4]Table.Entry = @splat(.{});
+    var table = Table.of(&entries, buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)]);
+    defer table.deinit(std.testing.io);
+    const free = Table.store_reserve + 12;
+    table.refresh(.{ .available = free, .memory = false });
+    var writes: [3]Write = undefined;
+    for ([_][]const u8{ "a", "b", "c" }, &writes) |session, *write| {
+        write.* = table.begin(std.testing.io, try testMemo(session, "m", null, 2, 4), 0, null).?;
+    }
+    const next = try testMemo("d", "m", null, 2, 4);
+    table.refresh(.{ .available = free, .memory = false });
+    try std.testing.expect(table.begin(std.testing.io, next, 0, null) == null);
+    try table.appendChunk(std.testing.io, &writes[0], "ab");
+    table.refresh(.{ .available = free - 2, .memory = false });
+    try std.testing.expectEqual(@as(u64, 12), table.byte_limit);
+    table.abandon(std.testing.io, &writes[0]);
+    var replacement = table.begin(std.testing.io, next, 0, null).?;
+    table.abandon(std.testing.io, &replacement);
+    for (writes[1..]) |*write| table.abandon(std.testing.io, write);
+    try std.testing.expectEqual(@as(u64, 0), table.reserved);
 }
