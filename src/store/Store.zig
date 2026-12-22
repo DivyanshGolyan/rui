@@ -2116,22 +2116,23 @@ pub const Store = struct {
     pub const AdmissionUnit = struct {
         const T = model_admission_domain.AdmitModel;
         const Group = T.Group;
+        pub const limit = @min(4, transition.cohort_max);
         timing: ?*Faults.AdmissionTiming,
         run: Group.Resumable,
         entry: Entry,
         starting: ?T.Starting = null,
-        inputs: [transition.cohort_max]T.Input,
-        contexts: [transition.cohort_max]T.Context,
-        picks: [transition.cohort_max]ready_set.Pick,
-        answers: [transition.cohort_max]Group.Answer,
-        admitted: [transition.cohort_max]AttemptAdmission,
+        inputs: [limit]T.Input,
+        contexts: [limit]T.Context,
+        picks: [limit]ready_set.Pick,
+        answers: [limit]Group.Answer,
+        admitted: [limit]AttemptAdmission,
         width: usize = 0,
         n: usize = 0,
         fallback: bool = false,
         result: anyerror!usize = 0,
 
         pub fn begin(slot: *AdmissionUnit, lane: *Lane, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize, start: ?historical_domain.RequestStart, faults: Faults) bool {
-            std.debug.assert(width > 0 and width <= 4);
+            std.debug.assert(width > 0 and width <= limit);
             if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(lane.host.io);
             slot.* = .{ .timing = faults.admission_timing, .run = undefined, .entry = undefined, .inputs = undefined, .contexts = undefined, .picks = undefined, .answers = undefined, .admitted = undefined };
             slot.entry = enter(lane, .none) catch |err| {
@@ -2144,7 +2145,7 @@ pub const Store = struct {
                 return false;
             }
             slot.starting = lane.requestStarting(start);
-            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, null, preparation, if (slot.starting) |*value| value else null, slot.picks[0..@min(width, slot.picks.len)], &slot.inputs, &slot.contexts);
+            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, null, preparation, if (slot.starting) |*value| value else null, slot.picks[0..width], &slot.inputs, &slot.contexts);
             if (members.len == 0) {
                 slot.entry.release();
                 return false;
@@ -2813,11 +2814,10 @@ pub const Store = struct {
         saving: content_parts.Saving,
         stopped: content_parts.Saving,
         captures: agents_md_domain.Saving,
-        input: Settle.Input,
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
             try item.result.value.save(&slot.saving);
             slot.captures = .{ .candidates = item.result.agents_md };
-            slot.input = .{
+            slot.t = .{ .input = .{
                 .binding = item.binding,
                 .code = item.code,
                 .evidence = item.result.evidence,
@@ -2830,8 +2830,7 @@ pub const Store = struct {
                 .captures = &slot.captures,
                 .io = self.io,
                 .claimant = item.result.claimant,
-            };
-            slot.t = .{ .input = slot.input };
+            } };
         }
     };
 
@@ -3809,7 +3808,6 @@ pub const Store = struct {
         run: transition.Run(Settle),
         t: Settle,
         scratch: model_settlement_domain.SettlementScratch,
-        input: Settle.Input,
 
         pub fn finish(slot: *OutputUnit, lane: *Lane) void {
             slot.run.finishUnit();
@@ -3818,15 +3816,14 @@ pub const Store = struct {
 
         pub fn stamp(slot: *OutputUnit, lane: *Lane, at: enum { entry, group }) void {
             if (lane.engine.batches() != (at == .group)) return;
-            const reserved = slot.input.bash orelse return;
+            const reserved = slot.t.input.bash orelse return;
             const result = slot.run.answer catch return;
             _ = bashWatchedFrom(lane, reserved.out, result);
         }
         pub fn init(slot: *OutputUnit, self: *Store, item: SettleItem) !void {
             if (item.bash) |reserved| try action_domain.validateTimeout(reserved.timeout_ms);
             EntryTrace.fromSettlement(item.faults.settlement_trace).mark(.requested);
-            slot.input = .{ .io = self.io, .binding = item.binding, .output = item.output, .faults = item.faults, .scratch = &slot.scratch, .bash = item.bash };
-            slot.t = .{ .input = slot.input };
+            slot.t = .{ .input = .{ .io = self.io, .binding = item.binding, .output = item.output, .faults = item.faults, .scratch = &slot.scratch, .bash = item.bash } };
         }
     };
 

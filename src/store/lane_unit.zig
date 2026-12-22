@@ -94,7 +94,7 @@ pub const Unit = struct {
         admission: Store.AdmissionUnit,
         page: history.PageUnit,
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
-        seal: struct { t: history.RecordSeal, input: history.RecordSeal.Input, run: transition.Run(history.RecordSeal) },
+        seal: struct { t: history.RecordSeal, run: transition.Run(history.RecordSeal) },
         model: Store.OutputUnit,
         action: Store.ActionUnit,
     };
@@ -153,9 +153,9 @@ pub const Unit = struct {
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
-            .model => |*m| .{ .model = .{ .binding = m.input.binding, .result = m.run.provenAnswer(u.lost()) } },
+            .model => |*m| .{ .model = .{ .binding = m.t.input.binding, .result = m.run.provenAnswer(u.lost()) } },
             .bash => |*b| .{ .bash = if (u.lost()) error.StoreFenced else b.result },
-            .action => |*a| .{ .action = .{ .binding = a.input.binding, .result = a.run.provenAnswer(u.lost()) } },
+            .action => |*a| .{ .action = .{ .binding = a.t.input.binding, .result = a.run.provenAnswer(u.lost()) } },
         };
     }
 
@@ -285,8 +285,7 @@ pub const Unit = struct {
         if (question == .record_seal) {
             u.select(.seal);
             const seal = &u.work.seal;
-            seal.input = page.sealInput();
-            seal.t = .{ .input = seal.input };
+            seal.t = .{ .input = page.sealInput() };
             u.beginWrite(seal, .{});
         } else {
             u.select(.query);
@@ -457,9 +456,9 @@ pub const Unit = struct {
         }
         u.enterPhase(.idle);
         switch (u.work) {
-            .action => |*a| lane.releaseSession(a.input.binding.session),
+            .action => |*a| lane.releaseSession(a.t.input.binding.session),
             .model => |*m| {
-                if (m.run.provenAnswer(u.lost()) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.input.binding.session);
+                if (m.run.provenAnswer(u.lost()) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.t.input.binding.session);
             },
             .message => |*m| m.caller.finish(lane.host.io, m.run.provenAnswer(u.lost())),
             .admission => |*slot| slot.resolve(lane, u.lost()),
