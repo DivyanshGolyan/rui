@@ -35,6 +35,19 @@ fn answerCode(code: reply.Code) Code {
 
 pub const Ended = struct { server_name: []const u8, ended: Ending };
 
+fn carriesStructuredContent(text: []const u8, value: []const u8) bool {
+    const Match = struct {
+        remaining: ?[]const u8,
+
+        pub fn append(self: *@This(), bytes: []const u8, _: ?u21) void {
+            self.remaining = std.mem.cutPrefix(u8, self.remaining orelse return, bytes);
+        }
+    };
+    var match: Match = .{ .remaining = value };
+    @import("../codecs/json.zig").decodeContents(text, &match);
+    return (match.remaining orelse return false).len == 0;
+}
+
 fn hasFollowingOutput(remaining: document.Items) bool {
     var rest = remaining;
     const next = rest.next() orelse return false;
@@ -54,20 +67,24 @@ pub fn render(sink: anytype, ended: Ended) !Code {
             .result => |result| {
                 if (result.is_error) try out.writeAll("The tool reported an error:\n");
                 var items = document.Items.init(result.content);
-                var any = false;
-                var previous_image = false;
+                var structured = result.structured;
+                var previous: enum { none, text, image } = .none;
                 while (items.next()) |block| {
                     const part = result_parts.classify(block);
-                    const is_image = part == .image;
-                    if (any and !previous_image and !is_image) try out.writeByte('\n');
-                    any = true;
-                    previous_image = is_image;
+                    if (part == .text and part.text.len == 0 and structured != null) continue;
+                    if (previous == .text and part != .image) try out.writeByte('\n');
+                    previous = if (part == .image) .image else .text;
                     switch (part) {
-                        .text => |text| try document.writeDecoded(out, text),
+                        .text => |text| {
+                            if (structured) |value| {
+                                if (carriesStructuredContent(text, value)) structured = null;
+                            }
+                            try document.writeDecoded(out, text);
+                        },
                         .other => |raw| try out.writeAll(raw),
                         .image => |image| {
                             try out.flush();
-                            try sink.image(image, block, !hasFollowingOutput(items));
+                            try sink.image(image, block, structured == null and !hasFollowingOutput(items));
                         },
                         .bad_image => |reason| {
                             try out.flush();
@@ -75,7 +92,10 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                         },
                     }
                 }
-                if (!any) try out.writeAll(result.structured orelse "(no output)");
+                if (structured) |value| {
+                    if (previous == .text) try out.writeByte('\n');
+                    try out.writeAll(value);
+                } else if (previous == .none) try out.writeAll("(no output)");
                 return code;
             },
             .server_error => |failure| {
@@ -333,26 +353,56 @@ test "result_text classification covers every ending and certainty boundary" {
     }
 }
 
-test "result_text sink preserves block order and routes malformed images" {
+test "MCP Result renders structured JSON once alongside ordered content blocks" {
     const TestSink = struct {
         out: *std.Io.Writer,
-        pub fn image(self: *@This(), value: result_parts.Image, _: []const u8, _: bool) !void {
-            try self.out.print("<image:{s}:{s}>", .{ value.mime, value.data });
+        pub fn image(self: *@This(), value: result_parts.Image, _: []const u8, last: bool) !void {
+            try self.out.print("<{s}image:{s}:{s}>", .{ if (last) "last " else "", value.mime, value.data });
         }
         pub fn badImage(self: *@This(), reason: []const u8, _: []const u8) !void {
             try self.out.print("<bad:{s}>", .{reason});
         }
     };
-    const ended: Ended = .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{
-        .content = "[{\"type\":\"text\",\"text\":\"a\\nb\"},{\"type\":\"image\",\"data\":\"YQ==\",\"mimeType\":\"image/png\"},{\"type\":\"image\",\"data\":\"Yg==\",\"mimeType\":\"image/jpeg\"},{\"type\":\"image\",\"data\":\"secret\"},{\"type\":\"text\",\"text\":\"end\"},{\"type\":\"audio\"}]",
-        .is_error = true,
-        .structured = null,
-    } } } };
-    var buffer: [1024]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buffer);
-    var sink: TestSink = .{ .out = &out };
-    try std.testing.expectEqual(Code.failed, try render(&sink, ended));
-    try std.testing.expectEqualStrings("The tool reported an error:\na\nb<image:image/png:YQ==><image:image/jpeg:Yg==><bad:missing image MIME type>\nend\n{\"type\":\"audio\"}", out.buffered());
+    const summary =
+        \\{"type":"text","text":"Found 2 users"}
+    ;
+    const users =
+        \\[{"id":1},{"id":2}]
+    ;
+    const picture =
+        \\{"type":"image","data":"YQ==","mimeType":"image/png"}
+    ;
+    const copy =
+        \\{"type":"text","text":"{\"x\":1}"}
+    ;
+    const cases = [_]struct { content: []const u8, structured: ?[]const u8, code: Code = .succeeded, expected: []const u8 }{
+        .{ .content = "[" ++ summary ++ "]", .structured = users, .expected = "Found 2 users\n" ++ users },
+        .{ .content = "[" ++ summary ++ "]", .structured = null, .expected = "Found 2 users" },
+        .{ .content = "[]", .structured = users, .expected = users },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"\"}]", .structured = "null", .expected = "null" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"true\"}]", .structured = "false", .expected = "true\nfalse" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}]", .structured = "7", .expected = "7" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}]", .structured = "72", .expected = "7\n72" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}]", .structured = "\"7\"", .expected = "7\n\"7\"" },
+        .{ .content = "[" ++ copy ++ "," ++ summary ++ "]", .structured = "{\"x\":1}", .expected = "{\"x\":1}\nFound 2 users" },
+        .{ .content = "[" ++ copy ++ "]", .structured = "{\"x\":2}", .code = .failed, .expected = "The tool reported an error:\n{\"x\":1}\n{\"x\":2}" },
+        .{ .content = "[" ++ picture ++ "]", .structured = users, .expected = "<image:image/png:YQ==>" ++ users },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}," ++ picture ++ "]", .structured = "7", .expected = "7<last image:image/png:YQ==>" },
+        .{
+            .content = "[{\"type\":\"text\",\"text\":\"a\\nb\"}," ++ picture ++ ", {\"type\":\"image\",\"data\":\"Yg==\",\"mimeType\":\"image/jpeg\"},{\"type\":\"image\",\"data\":\"secret\"},{\"type\":\"text\",\"text\":\"end\"},{\"type\":\"audio\"}]",
+            .structured = null,
+            .code = .failed,
+            .expected = "The tool reported an error:\na\nb<image:image/png:YQ==><image:image/jpeg:Yg==><bad:missing image MIME type>\nend\n{\"type\":\"audio\"}",
+        },
+    };
+    for (cases) |case| {
+        var buffer: [1024]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        var sink: TestSink = .{ .out = &out };
+        const result: reply.CallResult = .{ .content = case.content, .structured = case.structured, .is_error = case.code == .failed };
+        try std.testing.expectEqual(case.code, try render(&sink, .{ .server_name = "test", .ended = .{ .outcome = .{ .result = result } } }));
+        try std.testing.expectEqualStrings(case.expected, out.buffered());
+    }
 }
 
 test "result_text sink propagates image callback errors" {
