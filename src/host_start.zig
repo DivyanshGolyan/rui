@@ -1500,9 +1500,16 @@ pub fn mcpSignIns(environ: *const std.process.Environ.Map, buffer: []u8) ?[]cons
     return credential_location.mcpDirectory(environ, buffer) catch null;
 }
 
-pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution) !void {
+pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, mode: ConnectionResolution) !?start_report.Failure {
     connected.wipe();
-    for (settings.connections.entries) |*entry| try resolveConnection(init, settings, &entry.value, connected, failure, mode, null);
+    for (settings.connections.entries) |*entry| {
+        var failure: start_report.Failure = undefined;
+        resolveConnection(init, settings, &entry.value, connected, &failure, mode, null) catch |err| {
+            if (err == error.SettingsInvalid) return failure;
+            return err;
+        };
+    }
+    return null;
 }
 
 fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, served: *const served_connection.Connection, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution, pasted_key: ?[]const u8) !void {
@@ -2957,7 +2964,7 @@ test "a document without connections adds none: OpenAI stays with the built-in s
     try hs.apply(settings, arena.allocator(), "{}", .file, checks, &failure);
     var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
-    try resolveConnections(init, settings, &connected, &failure, .admission);
+    try std.testing.expect((try resolveConnections(init, settings, &connected, .admission)) == null);
     try std.testing.expectEqual(@as(usize, 0), connected.len);
 }
 
@@ -2981,7 +2988,7 @@ test "SH-176 a connection under a non-built-in name is served at its own URL and
         try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
         var connected: providers.Connected = .{ .allocator = init.gpa };
         defer connected.wipe();
-        try resolveConnections(init, settings, &connected, &failure, .admission);
+        try std.testing.expect((try resolveConnections(init, settings, &connected, .admission)) == null);
         try std.testing.expectEqual(@as(usize, 1), connected.len);
         const entry = &connected.entries[0];
         try std.testing.expectEqualStrings(name, entry.name.slice());

@@ -2653,7 +2653,8 @@ fn admitHost(init: std.process.Init, source: HostAdmissionSource, selected: []co
 fn finishHostAdmission(init: std.process.Init, selected: []const u8, settings: *host_settings.Settings, failure: *start_report.Failure, attempt: host_start.Attempt) !host_settings.Prepared {
     var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
-    host_start.resolveConnections(init, settings, &connected, failure, .admission) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
+    if (try host_start.resolveConnections(init, settings, &connected, .admission)) |refusal|
+        return writeAttemptRefusal(init.io, attempt, &refusal, caller_exit.knownError(error.SettingsInvalid));
     const served = providers.fromSettings(settings, &connected);
     if (try served.proxyRefusal(std.heap.c_allocator)) |reason| {
         var text: [start_report.max_refusal_message_bytes]u8 = undefined;
@@ -2672,6 +2673,51 @@ fn settleHostServe(io: std.Io, outcome: host_serve_runtime.Outcome) !void {
         .refusal => |rejected| writeRefusal(io, &rejected.failure, rejected.status),
         .failure => |err| err,
     };
+}
+
+test "connection allocation failure propagates through Host admission and serving" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const settings = try gpa.create(host_settings.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    settings.providers.entries = .{ .codex = null, .openai = null, .chatgpt = null };
+    settings.connections.entries = &.{.{ .value = .{
+        .name = @import("connection.zig").Name.parse("local").?,
+        .label = "Local",
+        .base_url = "http://127.0.0.1:9/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = false }},
+        .assign = &.{},
+        .models = .{ .list = .openai, .allow = null },
+    }, .document = .{} }};
+    const directory = "/tmp/rui-connection-test";
+    try host_settings.anchor(settings, directory);
+    var failure: start_report.Failure = .init(.settings_invalid, "stale refusal");
+    const prepared = try host_settings.seal(settings, &failure);
+    var vtable = std.testing.io.vtable.*;
+    vtable.operate = std.Io.failingOperate;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = failing.allocator(), .io = io, .environ_map = &environment, .preopens = .empty };
+    const admission = finishHostAdmission(init, directory, settings, &failure, .start);
+    try std.testing.expect(failing.has_induced_failure);
+    failing = .init(gpa, .{ .fail_index = 0 });
+    const serving = host_serve_runtime.run(init, .{ .directory = directory, .prepared = prepared, .tuning = .{} }, struct {
+        fn receive(_: std.Io, outcome: host_serve_runtime.Outcome) host_serve_runtime.Outcome {
+            return outcome;
+        }
+    }.receive);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, admission);
+    try std.testing.expect(serving == .failure);
+    try std.testing.expectEqual(error.OutOfMemory, serving.failure);
 }
 
 test "start report CLI publishes once before settling every Host outcome" {

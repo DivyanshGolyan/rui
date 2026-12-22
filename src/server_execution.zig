@@ -8808,6 +8808,89 @@ const PendingOverflowFixture = struct {
     }
 };
 
+test "prepared requests require the saved family before authentication or dispatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |leased| {
+        for ([_]bool{ false, true }) |supported| {
+            const mapped = try pages.Mapped(PendingOverflowFixture).map();
+            defer mapped.unmap();
+            const fixture = mapped.value;
+            fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+            try fixture.init();
+            defer fixture.deinit();
+            const owner = try fixture.admit(0, "saved-family", false);
+            const run = &fixture.run;
+            const slot = run.slots.at(0);
+            const peer = try http.testing.Peer.start(gpa, .{});
+            defer peer.stop();
+            const name = provider_route.nameOf(.codex);
+            const formats: provider.Formats = if (supported) .testingResponses(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
+            var served: providers.Providers = .{};
+            try served.table.set(name, .{ .formats = formats, .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
+            run.settings.providers = &served;
+            var worker: AuthWorker = .{ .io = io };
+            run.auth_worker = &worker;
+            run.scratch_budget = fixture.budget();
+            run.credentials = .{ .allocator = gpa, .io = io };
+            defer run.credentials.deinit();
+            var endpoints: provider.Endpoints = .{};
+            try endpoints.set(name, formats);
+            var reactor: provider.Reactor = undefined;
+            try reactor.initForTesting(gpa, io, .{ .credentials = &run.credentials, .endpoints = endpoints, .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+            defer reactor.deinit();
+            var preparation: model_adapter.Preparation = undefined;
+            var retained: ?named_scratch.Owner = null;
+            preparation.page.open(owner.binding);
+            try preparation.init(io, fixture.path(), fixture.budget(), protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
+            defer if (preparation.state.active) preparation.cancel();
+            defer if (slot.* == .model_authenticating) {
+                preparation.request.deinit(io, fixture.budget());
+                run.slots.release(slot, &run.shared);
+            } else if (slot.* == .provider) {
+                slot.provider.transfer.deinit();
+                run.slots.release(slot, &run.shared);
+            };
+            var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+            var scratch_written = false;
+            var advances: usize = 0;
+            while (slot.* == .model_preparing) : (advances += 1) {
+                try std.testing.expect(advances < 4096);
+                try std.testing.expect(advanceModelPreparation(run, &reactor, 0, &preparation, .{ .fixed = &preparation.request }, &listings, 64, 4));
+                scratch_written = scratch_written or fixture.host.scratch_used.load(.acquire) != 0;
+            }
+            try std.testing.expect(scratch_written);
+            try std.testing.expect(retained == null);
+            if (supported and leased) {
+                try std.testing.expect(worker.state == .requested);
+                try std.testing.expect(slot.* == .model_authenticating);
+            } else try std.testing.expect(worker.state == .idle);
+            if (supported and !leased) {
+                try std.testing.expect(slot.* == .provider);
+                try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), .{ .peer = peer, .reactor = &reactor }, struct {
+                    fn sent(context: anytype) !bool {
+                        try context.reactor.client.drive(context.reactor);
+                        try context.peer.pump();
+                        return context.peer.seen.requests == 1;
+                    }
+                }.sent);
+            } else {
+                try reactor.client.drive(&reactor);
+                try peer.pump();
+                try std.testing.expectEqual(0, peer.seen.requests);
+            }
+            if (!supported) {
+                try fixture.expectReleased();
+                try std.testing.expect(fixture.host.lifecycle.launchAllowed());
+                var observed: store_module.Observed = undefined;
+                try fixture.storage.observeCommand("saved-family-first", null, &observed);
+                const failed = observed.full.observation.kind.message.?.queue.?.state.failed;
+                try std.testing.expectEqualStrings("incompatible_saved_connection", failed.code.slice());
+            }
+        }
+    }
+}
+
 test "durable launches visit only the calls waiting for a sync" {
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();

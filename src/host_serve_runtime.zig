@@ -23,14 +23,14 @@ pub fn run(init: std.process.Init, request: entry.Request, comptime settle: anyt
 
     var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
-    var preparation_failure: start_report.Failure = undefined;
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
-    host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{
+    const refusal = host_start.resolveConnections(init, settings, &connected, .{
         .serving = .{ .deadline = deadline, .cancel = startup.cancellation() },
     }) catch |err| {
         if (err == error.Cancelled) return settle(io, finish(lifetime, store, null, error.EffectAwareShutdown));
-        return settle(io, finish(lifetime, store, preparation_failure, err));
+        return settle(io, finish(lifetime, store, null, err));
     };
+    if (refusal) |rejected| return settle(io, finish(lifetime, store, rejected, error.SettingsInvalid));
 
     var tuning = request.tuning;
     var sign_ins: [std.Io.Dir.max_path_bytes]u8 = undefined;
