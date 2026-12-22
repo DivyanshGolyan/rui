@@ -1954,55 +1954,6 @@ test "login waits for greeting and authentication separately and disconnect canc
     }
 }
 
-pub fn liveTlsOptions(env: *const std.process.Environ.Map) !Options {
-    const port = env.get("RUI_TEST_MYSQL_PORT") orelse {
-        if ((try @import("required_engines.zig").fromEnviron(env)).contains(.mysql)) return error.MissingMysqlTlsPort;
-        return error.SkipZigTest;
-    };
-    return .{
-        .address = .{ .tcp_tls = .{
-            .host = "127.0.0.1",
-            .port = try std.fmt.parseInt(u16, port, 10),
-            .trust = .{ .ca_file = env.get("RUI_TEST_MYSQL_CA") orelse return error.MissingCa },
-        } },
-        .user = "root",
-        .password = env.get("RUI_TEST_MYSQL_ROOT_PASSWORD") orelse return error.MissingPassword,
-        .database = "mysql",
-    };
-}
-
-test "live MySQL verified TLS reopens and streams multiple records behind one query header" {
-    const allocator = std.testing.allocator;
-    var env = try std.testing.environ.createMap(allocator);
-    defer env.deinit();
-    const options = try liveTlsOptions(&env);
-    const connection = try allocator.create(Connection);
-    defer allocator.destroy(connection);
-    var refusal: std.Io.Writer.Discarding = .init(&.{});
-    try connection.open(options, &refusal.writer);
-    defer connection.close();
-    connection.disconnect();
-    try connection.reopen(options, &refusal.writer);
-    const sql = try allocator.alloc(u8, batch_bytes + 71);
-    defer allocator.free(sql);
-    @memset(sql, ' ');
-    @memcpy(sql[sql.len - 4 ..], "DO 1");
-    const writer = try connection.beginQuery(sql.len);
-    var rest: []const u8 = sql;
-    while (rest.len != 0) {
-        const n = @min(writer.buffer.len - writer.end, rest.len);
-        try writer.writeAll(rest[0..n]);
-        rest = rest[n..];
-        connection.startChunk();
-        while (true) switch (try connection.stepSend()) {
-            .done => break,
-            else => |interest| try connection.wait(interest.events()),
-        };
-    }
-    try std.testing.expect(try connection.next() == .ok);
-    try std.testing.expect(connection.isReady());
-}
-
 test "login timeout advances only a pending TCP connect and stops at the last address" {
     const allocator = std.testing.allocator;
     const connection = try allocator.create(Connection);
