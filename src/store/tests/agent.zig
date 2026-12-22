@@ -1771,7 +1771,7 @@ test "peer Messages enforce the recipient model policy at delivery and preserve 
                 try std.testing.expect(try storage.sendAgentMessage(denied, target, .{}) == .queued);
                 var policy = @import("configuration.zig").catalogPolicy("codex", "openai");
                 policy.models.allow = &.{"model-a"};
-                for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
+                for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.formats = .{ .policy = &policy };
                 const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo" }} } };
                 if (archived) {
                     var tree: @import("../domain/tree_mail.zig").Hook = .{ .served = storage.servedSet(), .captured = &capture };

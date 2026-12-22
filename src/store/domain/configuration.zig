@@ -841,7 +841,7 @@ const selected_names = rsql.Read(.{
         "AND NOT " ++ tool_defs.sql.retired("tool.owner", "tool.name") ++
         " AND (?4=0 OR NOT " ++ tool_defs.sql.privateRead("tool.owner", "tool.name") ++ ") ORDER BY tool.name",
     .Args = struct { session: []const u8, loaded: bool = false, host: u64, inheriting: bool = false },
-    .Row = struct { name: Bounded(tool_defs.max_name_bytes), available: bool, remote_name: Bounded(tool_defs.max_name_bytes), owner: tool_defs.Owner, server: Bounded(tool_defs.max_server_bytes), replay: Bounded(6), restart_limit: u64, wait_ms: u64, description: ?[32]u8, input_schema: ?[32]u8 },
+    .Row = struct { name: Bounded(tool_defs.max_name_bytes), available: bool, remote_name: Bounded(tool_defs.max_remote_bytes), owner: tool_defs.Owner, server: Bounded(tool_defs.max_server_bytes), replay: Bounded(6), restart_limit: u64, wait_ms: u64, description: ?[32]u8, input_schema: ?[32]u8 },
     .cardinality = .each,
 });
 

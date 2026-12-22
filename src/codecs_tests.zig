@@ -579,3 +579,24 @@ test "a summary request asks for the summary after the history and forbids calls
         try std.testing.expect(std.mem.indexOf(u8, bytes, "compaction") == null);
     }
 }
+
+test "still image formats use the original MIME and base64 on each model wire" {
+    const media = @import("input_media.zig");
+    for (std.enums.values(Codec)) |codec| {
+        const dialect = codecs.dialect(codec);
+        inline for (.{ .{ "gif", media.gif_fixture }, .{ "webp", media.webp_fixture } }) |row| {
+            const mime = @field(codec_abi.ImageMime, row[0]);
+            var buffer: [1024]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            var encoder = codecs.resumeFrom(codecs.initialCarry(codec, null));
+            try encodeForTesting(&encoder, null, &.{
+                .{ .item = .{ .image_message_open = .user } },
+                .{ .item = .{ .input_image = mime }, .handles = &.{row[1]} },
+                .{ .item = .image_message_close },
+            }, &out);
+            const data = media.fixtureBase64(row[1]);
+            const expected: []const u8 = if (dialect == .anthropic_messages) "\"media_type\":\"image/" ++ row[0] ++ "\",\"data\":\"" ++ data ++ "\"" else "data:image/" ++ row[0] ++ ";base64," ++ data ++ "\"";
+            try std.testing.expect(std.mem.indexOf(u8, out.buffered(), expected) != null);
+        }
+    }
+}

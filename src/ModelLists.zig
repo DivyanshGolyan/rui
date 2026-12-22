@@ -496,6 +496,34 @@ test "refresh requests coalesce per connection without affecting another" {
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "stale") == null);
 }
 
+test "picker efforts follow the assigned format of the requested model" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const document =
+        \\{"name":"gateway","label":"Gateway","base_url":"https://gateway.example/v1",
+        \\ "credential":{"kind":"key","source":{"kind":"saved"},"placement":"bearer"},"headers":[],"refusals":[],
+        \\ "formats":[{"family":"responses","dialect":"openai-responses/3","web_search":true},
+        \\            {"family":"messages","dialect":"anthropic-messages/1","web_search":false}],
+        \\ "assign":[{"models":"all","family":"messages"}],"models":{"list":"catalog"}}
+    ;
+    var policy = (try connection.parse(arena.allocator(), document, @import("provider.zig").hostField)).ok;
+    var route: providers_module.Served = .{ .formats = .{}, .policy = &policy, .credential = .{ .key_file = .{ .key = "test" } } };
+    var urls: [2][256]u8 = undefined;
+    for (policy.formats, &urls) |format, *url| route.formats.put(try connection.resolveEndpoint(&policy, format, url));
+    var served: providers_module.Providers = .{};
+    try served.table.set(policy.name, route);
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
+    defer lists.deinit();
+    for ([_]bool{ false, true }) |persistent| {
+        if (persistent) policy.assign = &.{};
+        var bytes: [2048]u8 = undefined;
+        var out = std.Io.Writer.fixed(&bytes);
+        _ = try lists.testWrite(&out, &.{}, model_list.unrefused, .{ .resolve = .{ .name = policy.name, .id = catalog.persistent_reasoning_ids[0] } });
+        const reply = try std.json.parseFromSliceLeaky([]const model_list.ProviderReply, arena.allocator(), out.buffered(), .{});
+        try std.testing.expectEqual(persistent, std.mem.indexOfScalar(catalog.ReasoningEffort, reply[0].models[0].efforts, .persistent) != null);
+    }
+}
+
 test "each connection filters every list source and observed refresh by its own model patterns" {
     const alpha = connection.Name.parse("alpha").?;
     const beta = connection.Name.parse("beta").?;
@@ -506,7 +534,7 @@ test "each connection filters every list source and observed refresh by its own 
         .credential = .none,
         .headers = &.{},
         .refusals = &.{},
-        .formats = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = false }},
         .assign = &.{},
         .models = .{ .list = .catalog, .catalog_provider = "openai", .allow = &.{"shared*"} },
     };
@@ -657,7 +685,7 @@ test "an unmapped gateway named openai lists literal choices until the first liv
         .credential = .none,
         .headers = &.{},
         .refusals = &.{},
-        .formats = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = false }},
         .assign = &.{},
         .models = .{ .list = .openai, .allow = &.{ "one", "one", "bad id", "family-*", "two" } },
     };

@@ -175,7 +175,7 @@ const offered = rsql.Read(.{
         action_id: rsql.Positive,
         wait_ms: u64,
         name: Bounded(tool_record.max_name_bytes),
-        remote_name: Bounded(tool_record.max_name_bytes),
+        remote_name: Bounded(tool_record.max_remote_bytes),
         owner: tool_record.Owner,
         server: Bounded(tool_record.max_server_bytes),
         replay: Bounded(6),

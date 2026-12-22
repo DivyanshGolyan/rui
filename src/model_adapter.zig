@@ -388,7 +388,6 @@ test "provider interpretation closes failure variants without granting settlemen
         .{ .bytes = "data: " ++ overflow ++ "\n\n", .code = "malformed_provider_output" },
         .{ .bytes = "data: {\"type\":\"error\",\"code\":\"context_length_exceeded\"}\n\n", .code = "provider_context_overflow", .overflow = true },
         .{ .bytes = "data: {\"type\":\"response.output_item.future\"}\n\n", .code = "unsupported_provider_output" },
-        .{ .bytes = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":\"\"}}\n\n", .code = "continuation_unavailable" },
         .{ .bytes = item, .fault = true, .code = "response_metadata_failed" },
         .{ .bytes = item, .limit = 0, .code = "response_metadata_exhausted" },
     };
@@ -1299,7 +1298,7 @@ pub const Preparation = struct {
                 }
                 if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
                 self.state.replayed_images += 1;
-                break :image self.loadItemHeader(.{ .input_image = contractValue(codec_abi.ImageMime, image.media.format) }, 0b1);
+                break :image self.loadItemHeader(.{ .input_image = image.media.format }, 0b1);
             },
         };
     }
@@ -3837,12 +3836,10 @@ fn replayTextAfterCallForTesting(codec: protocol.Codec, effort: EffortForTesting
     policy.name = connection.Name.parse(provider_name).?;
     if (effort == .model_default) try setup.storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = null, .output_limit = 4321, .efforts = .{}, .provider = "anthropic" }}, null, null);
     try setup.storage.servedSet().put(.{
-        .policy = if (effort == .model_default) &policy else null,
         .name = connection.Name.parse(provider_name).?,
         .label = provider_route.Label.parse("Replay order").?,
         .route = .endpoint,
-        .codec = codec,
-        .web_search = false,
+        .formats = if (effort == .model_default) .{ .policy = &policy } else .{ .fixed = .{ .codec = codec, .web_search = false } },
     });
     var command: wire_request.ConfigureCommand = .{};
     try command.key.set("replay-order-config");
@@ -4323,6 +4320,9 @@ test "a persistent reasoning compaction replays the items after its last anchor,
 
 test "request preparation replays reasoning continuation without its private reasoning text" {
     const cases = [_]struct { saved: []const u8, replayed: []const u8 }{
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}]}", .replayed = "" },
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":null}", .replayed = "" },
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"\"}", .replayed = "" },
         .{
             .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"REASONING-TEXT\"},{\"type\":\"reasoning_text\",\"text\":\"more REASONING-TEXT\"}],\"encrypted_content\":\"opaque\",\"status\":\"completed\"}",
             .replayed = "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}],\"id\":\"r\",\"encrypted_content\":\"opaque\",\"status\":\"completed\"}",
@@ -4362,7 +4362,8 @@ test "request preparation replays reasoning continuation without its private rea
             "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"\",\"input\":[",
             "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"original\"}]}," ++ declared_bash_json ++ ",",
             case.replayed,
-            ",{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
+            if (case.replayed.len == 0) "" else ",",
+            "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
         });
         defer std.testing.allocator.free(body);
         const expected = try requestGolden(setup.workspace, session.slice(), body);
@@ -7216,7 +7217,8 @@ fn expectOrderedPartsForTesting(actual: []const std.json.Value, expected: []cons
         .image => {
             try std.testing.expectEqualStrings("input_image", value.object.get("type").?.string);
             const url = value.object.get("image_url").?.string;
-            const prefix = if (std.mem.startsWith(u8, part.bytes, "\x89PNG")) "data:image/png;base64," else "data:image/jpeg;base64,";
+            var buffer: [64]u8 = undefined;
+            const prefix = try std.fmt.bufPrint(&buffer, "data:{s};base64,", .{part.kind.image.assertion.?.mime()});
             try std.testing.expectStringStartsWith(url, prefix);
             const encoded = url[prefix.len..];
             const decoder = std.base64.standard.Decoder;
@@ -7231,18 +7233,20 @@ fn expectOrderedPartsForTesting(actual: []const std.json.Value, expected: []cons
 
 const responses_image_codecs = [_]protocol.Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" };
 
-test "canonical ordered Message lowers original PNG JPEG and Text parts on every Responses codec" {
+test "canonical ordered Message lowers original images and Text parts on every Responses codec" {
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     const jpeg = @embedFile("testing/fixtures/input-baseline.jpg");
     const progressive = @embedFile("testing/fixtures/input-progressive.jpg");
     const mixed = [_]OrderedTestPart{
         .{ .bytes = "before \"quoted\"\n雪\x00" },
-        .{ .bytes = png, .kind = .{ .image = .{} } },
+        .{ .bytes = png, .kind = .{ .image = .{ .assertion = .png } } },
         .{ .bytes = "between" },
-        .{ .bytes = jpeg, .kind = .{ .image = .{} } },
+        .{ .bytes = jpeg, .kind = .{ .image = .{ .assertion = .jpeg } } },
+        .{ .bytes = @import("input_media.zig").gif_fixture, .kind = .{ .image = .{ .assertion = .gif } } },
+        .{ .bytes = @import("input_media.zig").webp_fixture, .kind = .{ .image = .{ .assertion = .webp } } },
         .{ .bytes = "after" },
     };
-    const image_only = [_]OrderedTestPart{.{ .bytes = progressive, .kind = .{ .image = .{} } }};
+    const image_only = [_]OrderedTestPart{.{ .bytes = progressive, .kind = .{ .image = .{ .assertion = .jpeg } } }};
     const text_only = [_]OrderedTestPart{ .{ .bytes = "first" }, .{ .bytes = "" }, .{ .bytes = "last" } };
     for (responses_image_codecs) |codec| {
         for ([_][]const OrderedTestPart{ &mixed, &image_only, &text_only }) |parts| {
@@ -7566,15 +7570,17 @@ test "canonical ordered Message rejects invalid forms behind warm and cold Text 
     };
 }
 
-test "canonical ordered Action Resolution lowers Text PNG JPEG and one Text on every Responses codec" {
+test "canonical ordered Action Resolution lowers images and Text on every Responses codec" {
     const mixed = [_]OrderedTestPart{
         .{ .bytes = "before \"quoted\"\n雪\x00" },
-        .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
+        .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{ .assertion = .png } } },
         .{ .bytes = "between" },
-        .{ .bytes = @embedFile("testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{} } },
+        .{ .bytes = @embedFile("testing/fixtures/input-baseline.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } },
+        .{ .bytes = @import("input_media.zig").gif_fixture, .kind = .{ .image = .{ .assertion = .gif } } },
+        .{ .bytes = @import("input_media.zig").webp_fixture, .kind = .{ .image = .{ .assertion = .webp } } },
         .{ .bytes = "after" },
     };
-    const image_only = [_]OrderedTestPart{.{ .bytes = @embedFile("testing/fixtures/input-progressive.jpg"), .kind = .{ .image = .{} } }};
+    const image_only = [_]OrderedTestPart{.{ .bytes = @embedFile("testing/fixtures/input-progressive.jpg"), .kind = .{ .image = .{ .assertion = .jpeg } } }};
     const text_only = [_]OrderedTestPart{ .{ .bytes = "first" }, .{ .bytes = "" }, .{ .bytes = "last" } };
     for (responses_image_codecs) |codec| {
         for ([_][]const OrderedTestPart{ &mixed, &image_only, &text_only }) |parts| {
@@ -7784,7 +7790,7 @@ test "canonical ordered Action Resolution background final prefixes the same par
         try std.testing.expect(setup.storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
         const continuation = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         try store.testing.settleItemsForTesting(&setup.storage, &setup.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"background-answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
-        const parts = [_]OrderedTestPart{ .{ .bytes = image_test_png, .kind = .{ .image = .{} } }, .{ .bytes = "final description" } };
+        const parts = [_]OrderedTestPart{ .{ .bytes = image_test_png, .kind = .{ .image = .{ .assertion = .png } } }, .{ .bytes = "final description" } };
         try settleOrderedForTesting(&setup, action, &parts);
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         const result = try prepareMemoForTesting(&setup, binding, null, .{});

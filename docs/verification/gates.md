@@ -93,8 +93,9 @@ Completion-triggered cleanup follows main's cache producers. Pull request checks
 CI uses standard `ubuntu-24.04` and Apple Silicon `macos-15` runners, plus `ubuntu-24.04-arm` for the Linux arm64 release build and the optional [self-hosted Mac runner](#self-hosted-mac-runner) for eligible Selected checks, including promotion's, with no paid host or storage expansion.
 Free eligibility does not prove capacity; report the actual runner outcome and do not raise paid spend silently.
 Automatic test retries are limited to [listed flakes](#listed-flakes) and one failed-batch rerun on a manually dispatched non-promotion run whose diff touches no strict path. Retain both results for a rerun.
-Infrastructure failures are not test execution: [Retry infrastructure failures](../../.github/workflows/infra-retry.yml) reruns a PR run's or a Promote run's failed jobs once when every failure was infrastructure (no runner took or kept the job, or a step that only fetches, installs or starts services failed with a network error such as GitHub's 504) and the PR run still tests the PR's head, or no later Promote run started.
-A build or test step's failure, a later attempt, any check failure in the run or a failed job routed to `rui-mac` (whose hook rejects the bot that triggers the rerun) never reruns, and a rerun job's tests had not run.
+[Retry infrastructure failures](../../.github/workflows/infra-retry.yml) retries failed jobs after the first attempt of a PR at its current head or the latest Promote run if every failure was infrastructure (no runner took or kept the job, or a step that only fetches, installs or starts services failed with a network error such as GitHub's 504).
+On later attempts, only the latest Promote run retries, and only when every failed job outside the aggregates had no runner and no steps.
+Any check failure or failed job routed to `rui-mac` (whose hook rejects the bot that triggers the rerun) prevents automatic retries.
 A promotion's rerun also reruns the tier's `qualify / qualified` verdict and Release, so publication still requires every tier, and Release resumes an interrupted publication rather than publishing twice ([Release publication](release.md#release-publication)).
 
 ## On-demand Linux Store checks

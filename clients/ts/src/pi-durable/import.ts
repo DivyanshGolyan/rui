@@ -8,7 +8,7 @@ import { PI_DURABLE_SYSTEM, PI_DURABLE_TARGET, type PiCursor, type PiStorage } f
 import { addSkipped, noneSkipped, PiTranslator, type PiScan, type PiSkipped } from "./transcript.ts";
 
 const PAGE = 256;
-const TRANSLATION_VERSION = 3;
+const TRANSLATION_VERSION = 4;
 
 export const RESUME_GUIDANCE = `Resuming requires the same pi-durable release and translation version, and a
 conversation that nothing has added to since. If any of them changes, restart only unfinished imports. Call importConversation with each

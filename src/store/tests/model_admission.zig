@@ -3313,7 +3313,7 @@ test "mixed admission freezes the selected provider and model limits on first an
             var routes: protocol.Served = .{};
             try routes.put(protocol.servedEntry(.chatgpt, .endpoint));
             for ([_]*const @import("../../connection.zig").Connection{ &work, &gateway, &mapped }) |entry| {
-                try routes.put(.{ .name = entry.name, .label = .{}, .route = .endpoint, .codec = .@"openai-responses/3", .web_search = true, .policy = entry });
+                try routes.put(.{ .name = entry.name, .label = .{}, .route = .endpoint, .formats = .{ .policy = entry } });
             }
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
