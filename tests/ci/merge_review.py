@@ -69,6 +69,13 @@ def ancestor(api, repo, before, after):
     return result["status"] == "ahead" and result["merge_base_commit"]["sha"] == before
 
 
+def fork(api, repo, head, base):
+    sha = api("GET", f"repos/{repo}/compare/{head}...{base}?per_page=1")["merge_base_commit"]["sha"]
+    if not full_id(sha):
+        raise ValueError("incomplete review comparison")
+    return sha
+
+
 def same_change(api, repo, reviewed, head, base):
     if reviewed == head:
         return True
@@ -102,8 +109,8 @@ def reviewer_refusal(api, repo, prior, verdict, head, base):
             return "--fixed requires a descendant of the immediately preceding posted review with findings."
         verdict = last
     read = verdict.get("base")
-    if not full_id(read) or not (read == base or ancestor(api, repo, read, base)):
-        return "The review does not name a commit in the current base. Request a fresh review."
+    if not full_id(read) or read != base and fork(api, repo, verdict["head"], read) != fork(api, repo, verdict["head"], base):
+        return "The reviewed diff differs on the current base. Request a fresh review."
     return None
 
 

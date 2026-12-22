@@ -102,7 +102,7 @@ class CoverageTest(unittest.TestCase):
         if "/compare/" in path:
             left, right = path.split("?")[0].split("/")[-1].split("...")
             self.compared.append((left, right))
-            fork = left if right != BASE or left == OLD_BASE else (self.fork if left == HEAD else BASE)
+            fork = {OLD_BASE: BASE, GONE_BASE: GONE_BASE, BASE: self.fork if left == HEAD else BASE}.get(right, left)
             tree = self.tree if left == HEAD else TREE
             return {"status": "identical" if left == right else self.status, "merge_base_commit": {"sha": fork},
                     "base_commit": {"sha": left, "commit": {"tree": {"sha": tree}}}}
@@ -257,6 +257,12 @@ class CoverageTest(unittest.TestCase):
             with self.subTest(first=first, last=last):
                 self.comments = [last] if "commit_id" in first else [first, last]
                 self.reviews = [first] if "commit_id" in first else []
+                self.assertEqual(self.reason() is None, accepted)
+
+    def test_a_base_advance_keeps_a_review_only_while_the_reviewed_diff_stays_the_same(self):
+        for fork, accepted in ((BASE, True), ("9" * 40, False)):
+            with self.subTest(fork=fork):
+                self.fork, self.comments = fork, [posted(HEAD, WHEN, base=OLD_BASE)]
                 self.assertEqual(self.reason() is None, accepted)
 
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
