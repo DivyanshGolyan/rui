@@ -14,6 +14,7 @@ PROVENANCE = re.compile(r'\.provenance = \.(\w+),\s*\.source = ')
 PROVENANCES = {'captured', 'captured_redacted', 'documented', 'reconstructed'}
 REFUSAL_ENUM = re.search(r'const RefusalCode = enum \{(.*?)\n\};', CODEC.read_text(), re.DOTALL)
 UNCAPTURED = {
+    'api_key_spend_limit_exceeded', 'organization_usage_limit_exceeded',
     'organization_spend_limit_exceeded', 'project_spend_limit_exceeded', 'subscription_sharing_usage_limit_exceeded',
     'subscription_sharing_usage_unavailable', 'credit_balance_exhausted', 'cyber_policy', 'bio_policy',
     'misalignment_policy_violation', 'invalid_prompt', 'model_not_found',

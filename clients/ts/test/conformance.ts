@@ -292,7 +292,7 @@ function callOf(detail: string): string {
 	return detail.split(": ")[0] ?? "";
 }
 
-function rowsOfContext(request: ScriptedRequest, lost: ReadonlySet<string>): Row[] {
+export function rowsOfContext(request: ScriptedRequest, lost: ReadonlySet<string>): Row[] {
 	const rows: Row[] = [];
 	for (const item of request.input as readonly ContextItem[]) {
 		const text = (item.content ?? []).map((part) => part.text ?? "").join("");
@@ -346,7 +346,7 @@ async function rowsOfFeed(host: ConformanceHost, session: string, t: TestContext
 	return rows;
 }
 
-async function firstModelCall(host: ConformanceHost, provider: ScriptedProvider, session: string, t: TestContext): Promise<ScriptedRequest> {
+export async function firstModelCall(host: ConformanceHost, provider: ScriptedProvider, session: string, t: TestContext): Promise<ScriptedRequest> {
 	const opened = host.rui.getSession(session);
 	let after: string | undefined;
 	for await (const entry of opened.listActivity({ kinds: ["turn_ended"], signal: t.signal })) after = entry.cursor;
@@ -361,7 +361,7 @@ async function firstModelCall(host: ConformanceHost, provider: ScriptedProvider,
 	return request;
 }
 
-async function withHost(t: TestContext, run: (host: ConformanceHost, provider: ScriptedProvider) => Promise<void>): Promise<void> {
+export async function withHost(t: TestContext, run: (host: ConformanceHost, provider: ScriptedProvider) => Promise<void>): Promise<void> {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-conformance-")));
 	t.after(() => rmSync(root, { recursive: true, force: true }));
 	const provider = await ScriptedProvider.start();

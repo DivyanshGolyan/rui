@@ -117,21 +117,22 @@ fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Serve
     if (served.credential.leased()) return error.ListingUnavailable;
     var body: std.Io.Writer.Allocating = .init(allocator);
     defer body.deinit();
-    try encodeRequest(served.codec, model, &body.writer);
+    const format = served.formats.only();
+    try encodeRequest(format.codec, model, &body.writer);
 
     var credentials: provider.Credentials = .{ .allocator = allocator, .io = io };
     defer credentials.deinit();
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    try served.requestHeaders(served.endpoint, ca_file, null, &credentials, &headers);
+    try served.requestHeaders(format.codec, ca_file, null, &credentials, &headers);
     var settings = requestSettings(model);
     var codec_headers: codec_abi.Headers = .{ .count = 0 };
-    codecs.requestHeaders(served.codec, &settings, &codec_headers);
+    codecs.requestHeaders(format.codec, &settings, &codec_headers);
     var fields: [http.max_fields]http.Field = undefined;
-    const sent = try provider.requestFields(served.codec, &codec_headers, headers.fields(), &fields);
+    const sent = try provider.requestFields(format.codec, &codec_headers, headers.fields(), &fields);
 
     var isolated: Isolated = undefined;
-    try isolated.start(allocator, io, ca_file, request_slot_index, served.endpoint, &credentials);
+    try isolated.start(allocator, io, ca_file, request_slot_index, format.url, &credentials);
     defer isolated.stop();
     const response = try allocator.alloc(u8, max_error_bytes);
     defer @import("secret_value.zig").wipeAndFree(allocator, response, .of(u8), @returnAddress());
@@ -142,7 +143,7 @@ fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Serve
     const status = answered.stream.status() orelse return .no_answer;
     if (status / 100 == 2) return .accepted;
     if (answered.stream.end() == null) return .no_answer;
-    return .{ .rejected = .{ .status = status, .report = try readRejection(allocator, served.codec, response[0..@intCast(answered.stream.responseLength())]) } };
+    return .{ .rejected = .{ .status = status, .report = try readRejection(allocator, format.codec, response[0..@intCast(answered.stream.responseLength())]) } };
 }
 
 fn readRejection(allocator: std.mem.Allocator, codec: protocol.Codec, body: []const u8) !failure_report.Report {
@@ -418,7 +419,7 @@ test "Draft Test lists models, sends one test request, and reports the provider'
     }) |answer| {
         const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond, .context = @constCast(&answer) });
         defer peer.stop();
-        const served: providers.Served = .{ .endpoint = peer.url(), .credential = .none, .codec = .@"open-responses/1", .list = .openai };
+        const served: providers.Served = .{ .formats = .one(.{ .url = peer.url(), .codec = .@"open-responses/1" }), .credential = .none, .list = .openai };
         const observed = try runPeerCheck(Result, Fixture.work, peer, &served);
         try std.testing.expectEqual(answer.listing, observed.listing);
         try Fixture.expectRequest(answer.request, observed.request);

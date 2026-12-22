@@ -1260,10 +1260,7 @@ fn serveOpened(
     );
     defer retention.cleanupAll();
     if (served.any()) {
-        for (served.table.values[0..served.table.len]) |value| {
-            try provider.validateEndpoint(value.endpoint);
-            try value.credential.validate(value.endpoint, served.ca_file);
-        }
+        for (served.table.values[0..served.table.len]) |*value| try value.validate(served.ca_file);
         try provider.checkLibraries();
     }
     const started_at = std.Io.Clock.real.now(io).toSeconds();
@@ -1565,7 +1562,7 @@ fn attemptStartup(root: []const u8, interface: ?[]const u8, kind: platform.Kind,
     const prepared = try host_settings.seal(settings, &reason);
     var failure: ?start_report.Failure = null;
     var lifetime: StartupLifetime = .{};
-    const connected: providers.Connected = .{};
+    const connected: providers.Connected = .{ .allocator = std.testing.allocator };
     try serve(std.testing.io, std.testing.allocator, root, prepared, &connected, tuning, &failure, &lifetime);
 }
 
@@ -2019,7 +2016,7 @@ const HeaderReader = struct {
                 if (content_length != null) return error.DuplicateContentLength;
                 content_length = try std.fmt.parseInt(u64, value, 10);
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
-                content_type_ok = std.ascii.eqlIgnoreCase(value, "application/json");
+                content_type_ok = protocol.isJsonContentType(value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
                 wire_ok = std.mem.eql(u8, value, protocol.wire_version);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Environment-Bytes")) {

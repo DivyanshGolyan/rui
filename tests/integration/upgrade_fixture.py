@@ -6,7 +6,7 @@ import tarfile
 import threading
 
 import os_semantics
-from host_process import wait_for
+from host_process import TestHTTPServer, wait_for
 
 
 class Gate:
@@ -96,13 +96,12 @@ class Releases:
             def log_message(self, *args):
                 pass
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = TestHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = False
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
         self.archive_path = f"/releases/download/v{self.version}/{self.name}"
         self.sums_path = f"/releases/download/v{self.version}/SHA256SUMS"
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
+        self.server.start()
 
     def gate_archive(self):
         gate = self.gates[self.archive_path] = Gate()
@@ -111,8 +110,5 @@ class Releases:
     def close(self):
         for gate in self.gates.values():
             gate.release.set()
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=5)
-        assert not self.thread.is_alive(), "release server did not retire"
+        self.server.retire()
         assert not self.errors, self.errors

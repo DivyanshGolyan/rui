@@ -121,8 +121,7 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
     spec = ["--model", "gpt-6-sol", "--tools", "bash", "--loaded-tools", "bash",
             "--permission-mode", "bypass", "--reasoning-effort", "low", "--compaction-trigger", "100000"]
     endpoint = AttachedModel()
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = None
     args = [str(binary), "host", "serve", "--store", str(directory), "--set", "providers={}",
             "--set", f"providers.codex.endpoint=http://127.0.0.1:{endpoint.server_port}/responses",
@@ -352,5 +351,4 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
     finally:
         host_process.dispose_all(endpoint.release.set,
                                  lambda: host_process.stop_process(host) if host is not None else None,
-                                 endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5))
-        assert not thread.is_alive(), "the attached CLI provider did not retire"
+                                 endpoint.retire)

@@ -30,7 +30,7 @@ def size_of(result):
 
 
 def run_levels(harness, seed, levels, box_kind, size, directory, say=print, **options):
-    name = run.load_manifest(harness)['name']
+    name = run.load_manifest(harness, options.get('settings'))['name']
     out = free_directory(directory, seed)
     result = run.run(harness, levels, seed, box_kind, size, out,
                      say=lambda level: say(level_line(name, size, seed, level)), **options)
@@ -42,7 +42,7 @@ def climbed(harness, box_kind, size, directory, choose, once=False, say=print, *
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     options['bin_dir'] = options.get('bin_dir') or directory / 'bin'
-    name = run.load_manifest(harness)['name']
+    name = run.load_manifest(harness, options.get('settings'))['name']
     mine = (name, box_kind, size.vcpus)
     while move := choose(results(directory, mine)):
         result = run_levels(harness, *move, box_kind, size, directory, say, **options)
