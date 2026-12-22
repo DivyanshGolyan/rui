@@ -1024,7 +1024,7 @@ fn selectedColumnsSql(comptime session: []const u8, comptime waiting: []const u8
 }
 
 const waiting_from_sql = " FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND m.turn_id IS NULL AND m.admission_id>=s_state.queue_first";
-const keyed_waiting_sql = "queued.admission_id AS waiting_id,coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref),0) AS message_cutoff," ++
+const keyed_waiting_sql = "queued.admission_id AS waiting_id," ++ action_domain.messageCutoffSql("s.session_ref") ++ " AS message_cutoff," ++
     "CASE WHEN next_input.admission_id IS NULL THEN queued.admission_id ELSE (SELECT max(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_last," ++
     "CASE WHEN queued.admission_id IS NULL THEN 0 WHEN next_input.admission_id IS NULL THEN 1 ELSE (SELECT count(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_count," ++
     "CASE WHEN queued.retry_turn_id IS NOT NULL THEN queued.admission_id WHEN next_input.admission_id IS NOT NULL THEN (SELECT min(m.admission_id)" ++ waiting_from_sql ++ " AND m.retry_turn_id IS NOT NULL) END AS first_retry," ++
@@ -2574,7 +2574,7 @@ pub fn surveyDueRetries(a: anytype, active: ActiveOperationFilter, now_ms: u64, 
 pub const AdmitRetry = struct {
     const facts_writer = @import("diagnostic.zig");
     pub const Read = rsql.Read(.{
-        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms,s.created_seq,coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=k.session),0) AS message_cutoff," ++
+        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms,s.created_seq," ++ action_domain.messageCutoffSql("k.session") ++ " AS message_cutoff," ++
             open_retry_sql ++ " AS open," ++ rsql.session_head_columns ++
             " FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.id AND o.session_ref=k.session " ++
             "JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",

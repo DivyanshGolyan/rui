@@ -4953,7 +4953,8 @@ pub const Lane = struct {
 
     pub fn checkedLaunch(lane: *Lane, check: Launch) void {
         const launch = lane.inbox.launches.getPtr(check.binding).?;
-        launch.watch = check.watch;
+        launch.watch.generation = check.watch.generation;
+        launch.watch.staged = check.watch.staged;
     }
 
     fn watchHolds(lane: *Lane, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
