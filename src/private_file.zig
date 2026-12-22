@@ -159,6 +159,17 @@ fn removeStale(io: std.Io, parent: std.Io.Dir, name: []const u8) !void {
     try parent.deleteFile(io, name);
 }
 
+pub fn createDraft(io: std.Io, arena: std.mem.Allocator, target: []const u8, bytes: []const u8) ![]const u8 {
+    var parent = try openParent(io, target);
+    defer parent.close(io);
+    var random: [16]u8 = undefined;
+    try std.Io.randomSecure(io, &random);
+    const name = try std.fmt.allocPrint(arena, ".edit-{s}-{s}", .{ std.fmt.bytesToHex(random, .lower), std.fs.path.basename(target) });
+    const path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(target).?, name });
+    try writeTemporary(io, parent, name, bytes, null);
+    return path;
+}
+
 fn writeTemporary(io: std.Io, parent: std.Io.Dir, name: []const u8, bytes: []const u8, fault: ?Fault) !void {
     const file = try parent.createFile(io, name, .{
         .read = true,

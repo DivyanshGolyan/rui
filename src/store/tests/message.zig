@@ -1930,7 +1930,7 @@ test "creation image defaults and parent authority match receipts on replay" {
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
                 const policy = @import("configuration.zig").catalogPolicy("codex", "azure");
                 for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| {
-                    if (entry.name.eql(policy.name)) entry.policy = &policy;
+                    if (entry.name.eql(policy.name)) entry.formats = .{ .policy = &policy };
                 }
                 var create = try completeConfiguration("image-default-create", "", workspace, if (images) "unlisted-model" else "gpt-3.5-turbo-0125");
                 create.configuration.compaction_trigger.state = .omitted;
@@ -2018,7 +2018,7 @@ test "fresh Messages enforce connection model policy while committed answers rep
 
             var policy = @import("configuration.zig").catalogPolicy("codex", "openai");
             policy.models.allow = &.{"other-*"};
-            for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
+            for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.formats = .{ .policy = &policy };
             try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}).accepted.replayed);
             try message.key.set("policy-refused");
             const refused = storage.submitMessageWithModel(&message, null, .{});

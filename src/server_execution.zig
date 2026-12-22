@@ -8570,18 +8570,7 @@ const ReloadScript = struct {
     }
 };
 
-fn listOf(comptime names: []const []const u8) []const u8 {
-    const Script = @import("mcp/test_server.zig");
-    const body = comptime blk: {
-        var text: []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[";
-        for (names, 0..) |name, index| {
-            if (index != 0) text = text ++ ",";
-            text = text ++ "{\"name\":\"" ++ name ++ "\",\"inputSchema\":{\"type\":\"object\"}}";
-        }
-        break :blk text ++ "]}}";
-    };
-    return Script.jsonReply(body);
-}
+const listOf = @import("mcp/test_server.zig").listReply;
 
 const reload_asked_one = "Asked 1 MCP server to list its tools again: docs. New tools can be searched for with find_tools after a server answers.";
 
@@ -8612,7 +8601,7 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
-    try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
+    try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta.list" })});
     defer fixture.script.stop();
     var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -8649,13 +8638,13 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     try std.testing.expect(!storage.isFenced());
 
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta")));
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta_list_e0cfaa0e")));
     try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "gamma")));
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try testing.settleItemsForTesting(&storage, &tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
     var search_cwd: [protocol.max_workspace_bytes]u8 = undefined;
     var search_configure = try testing.completeConfiguration("reload-search-config", "", try testing.canonicalCwd(io, &search_cwd), "model-a");
-    search_configure.configuration.tools = try .of(&.{ "beta", "find_tools" });
+    search_configure.configuration.tools = try .of(&.{ "beta_list_e0cfaa0e", "find_tools" });
     search_configure.configuration.loaded_tools = try .of(&.{"find_tools"});
     const search = (try storage.configure(&search_configure, .{})).accepted.session;
     try testing.submitTestMessage(&storage, &tmp, "reload-search-config-message", "reload-search-config-message", search.slice(), "search");
@@ -8665,13 +8654,13 @@ test "a model reload settles in the pass that asks, and a find_tools search find
         .name = "find_tools",
         .encoded_call_id = "call-1",
         .decoded_call_id = "call-1",
-        .encoded_arguments = "{\\\"words\\\":\\\"beta\\\"}",
-        .decoded_arguments = "{\"words\":\"beta\"}",
+        .encoded_arguments = "{\\\"words\\\":\\\"beta.list\\\"}",
+        .decoded_arguments = "{\"words\":\"beta.list\"}",
     }});
     const search_input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &search_input));
     var found: [512]u8 = undefined;
-    try std.testing.expect(std.mem.indexOf(u8, try reloadText(&storage, search, search_input.binding.action_id, &found), "- beta: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try reloadText(&storage, search, search_input.binding.action_id, &found), "- beta_list_e0cfaa0e: ") != null);
 }
 
 test "a reload while a list is in flight folds into the next list, one extra list and not two" {

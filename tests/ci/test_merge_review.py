@@ -1,6 +1,7 @@
 import argparse
 import copy
 import json
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -75,7 +76,8 @@ def summary(sha, findings=False):
 
 def posted(head, when, findings=False, **fields):
     state = {"commit_sha": head, "has_unresolved_findings": findings, **fields}
-    return dict(verdict(findings, when), body=f"<!-- interim-review-state:v1 {json.dumps(state)} -->")
+    reasons = "\n### Reasons\nThe caller handles it.\n\n---\nfooter" if fields.get("answered") else ""
+    return dict(verdict(findings, when), body=f"<!-- interim-review-state:v1 {json.dumps(state)} -->{reasons}")
 
 
 class CoverageTest(unittest.TestCase):
@@ -88,6 +90,7 @@ class CoverageTest(unittest.TestCase):
         self.tree = TREE
         self.forks = {}
         self.compared = []
+        self.files = [{"filename": "src/server.zig"}]
 
     def api(self, method, path, fields=()):
         if path == "graphql":
@@ -98,6 +101,8 @@ class CoverageTest(unittest.TestCase):
             return self.comments
         if "/reviews?" in path:
             return self.reviews
+        if "/files?" in path:
+            return self.files
         if "/compare/" in path:
             left, right = path.split("?")[0].split("/")[-1].split("...")
             self.compared.append((left, right))
@@ -215,25 +220,75 @@ class CoverageTest(unittest.TestCase):
             with self.subTest(prior=prior, fixed=fixed, status=status, changed=changed):
                 self.comments, self.status = list(prior), status
                 self.pr["timelineItems"]["nodes"] = [{"createdAt": changed}] if changed else []
-                sent = []
+                self.check_verdict("fixed" if fixed else "clean", accepted)
 
-                def api(method, path, fields=()):
-                    if method == "POST" and path.endswith("/comments"):
-                        sent.append(dict(fields)["body"])
-                        return {}
-                    return self.api(method, path, fields)
+    def check_verdict(self, kind, accepted, answers=None):
+        sent = []
 
-                args = argparse.Namespace(head=HEAD, base=None if fixed else BASE,
-                                          reviewer="GPT-6.3 Astra", fixed=fixed, findings=None)
-                pr = {"number": 7, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE}}
-                code, message = open_pr.post_review(api, "owner/repo", pr, args, land=lambda *_: "ready")
-                self.assertEqual((code == 0, bool(sent)), (accepted, accepted), message)
-                candidate = posted(HEAD, AFTER, fixed=fixed, base=BASE)
-                if sent:
-                    candidate["body"] = sent[0]
-                self.comments.append(candidate)
-                reason = self.reason()
-                self.assertEqual(reason is None, accepted, reason)
+        def api(method, path, fields=()):
+            if method == "POST" and path.endswith("/comments"):
+                sent.append(dict(fields)["body"])
+                return {}
+            return self.api(method, path, fields)
+
+        args = argparse.Namespace(head=HEAD, base=BASE if kind == "clean" else None, reviewer="GPT-6.3 Astra",
+                                  fixed=kind == "fixed", findings=None, answered=answers, no_race=kind == "answered")
+        pr = {"number": 7, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE}}
+        code, message = open_pr.post_review(api, "owner/repo", pr, args, land=lambda *_: "ready")
+        self.assertEqual((code == 0, bool(sent)), (accepted, accepted), message)
+        candidate = posted(HEAD, AFTER, fixed=args.fixed, answered=args.no_race, no_race=args.no_race, base=BASE)
+        if sent:
+            self.assertIn("ready", message)
+            candidate["body"] = sent[0]
+            if answers:
+                for text in ("author's answers", "not a clean review", "No answered finding concerns a race", answers.read_text()):
+                    self.assertIn(text, sent[0])
+        self.comments.append(candidate)
+        reason = self.reason()
+        self.assertEqual(reason is None, accepted, reason)
+
+    def test_post_and_gate_agree_on_answers_and_store_changes(self):
+        same = posted(HEAD, WHEN, True, base=BASE)
+        earlier = posted(REVIEWED, BEFORE, True, base=BASE)
+        with tempfile.TemporaryDirectory() as folder:
+            answers = Path(folder, "answers.md")
+            answers.write_text("The caller already handles this case.")
+            for prior, kind, path, accepted in (
+                ([same], "answered", "src/server.zig", True), ([earlier], "answered", "build.zig", True),
+                ([same], "answered", "src/store.zig", False), ([earlier], "answered", "src/store/domain/turn.zig", False),
+                ([same], "answered", "src/store/migration_baseline.mysql.sql", False),
+                ([earlier], "fixed", "src/store/migrations.zig", True), ([same], "fixed", "src/store.zig", False),
+                ([same], "clean", "src/server.zig", False), ([earlier], "clean", "src/store.zig", True),
+                ([], "answered", "a", False), ([earlier, summary(HEAD)], "answered", "a", False),
+                ([posted(HEAD, WHEN, True, base=GONE_BASE)], "answered", "a", False),
+            ):
+                with self.subTest(prior=prior, kind=kind, path=path):
+                    self.comments, self.files = list(prior), [{"filename": path}]
+                    self.check_verdict(kind, accepted, answers if kind == "answered" else None)
+
+            self.status = "diverged"
+            self.comments = [earlier]
+            self.check_verdict("answered", False, answers)
+
+    def test_answers_require_current_files_authority_and_the_latest_findings(self):
+        found = posted(HEAD, BEFORE, True, base=BASE)
+        answer = posted(HEAD, WHEN, answered=True, no_race=True, base=BASE)
+        self.comments = [found, answer]
+        self.assertIsNone(self.reason())
+        self.assertFalse(review_outcomes(self.comments, [], 7)[-1]["clean"])
+        self.files = [{"filename": "new.zig", "previous_filename": "src/store/engine/Sqlite.zig"}]
+        self.assertIn("Store", self.reason())
+        self.files = [{"filename": "src/server.zig"}]
+        for comments in ([found, dict(answer, author_association="NONE")],
+                         [found, posted(HEAD, WHEN, answered=True, base=BASE)],
+                         [found, dict(answer, body=answer["body"].partition("\n")[0])],
+                         [found, dict(answer, body=answer["body"].replace("The caller handles it.", " \n"))],
+                         [found, answer, posted(HEAD, AFTER, True, base=BASE)],
+                         [found, answer, posted(HEAD, AFTER, base=BASE)],
+                         [found, answer, posted(HEAD, AFTER, answered=True, no_race=True, base=BASE)]):
+            with self.subTest(comments=comments):
+                self.comments = comments
+                self.assertIsNotNone(self.reason())
 
     def test_findings_block_and_a_review_only_covers_the_same_change(self):
         for head, findings, tree, accepted in ((HEAD, True, TREE, False), (REVIEWED, False, TREE, True),
@@ -261,9 +316,11 @@ class CoverageTest(unittest.TestCase):
     def test_a_base_advance_keeps_a_verdict_only_while_every_diff_it_rests_on_stays_the_same(self):
         clean = [posted(HEAD, WHEN, base=OLD_BASE)]
         corrected = [posted(REVIEWED, WHEN, True, base=OLD_BASE), posted(HEAD, AFTER, fixed=True, base=OLD_BASE)]
+        answered = [corrected[0], posted(HEAD, AFTER, answered=True, no_race=True, base=OLD_BASE)]
         moved = "9" * 40
         for comments, forks, accepted in (
             (clean, {}, True), (clean, {HEAD: moved}, False), (corrected, {}, True),
+            (answered, {}, True), (answered, {HEAD: moved}, False), (answered, {REVIEWED: moved}, False),
             (corrected, {HEAD: moved}, False), (corrected, {REVIEWED: moved}, False),
         ):
             with self.subTest(comments=comments, forks=forks):

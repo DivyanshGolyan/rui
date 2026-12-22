@@ -41,7 +41,9 @@ fn Responses(comptime version: responses.Version) type {
         }
         pub const normalize = responses.normalize;
         pub const interpretEvent = responses.interpretEvent;
-        pub const nextMember = responses.nextMember;
+        pub fn nextMember(data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member {
+            return responses.nextMember(version, data, cursor);
+        }
         pub const hostedCall = responses.hostedCall;
         pub const nextHostedTarget = responses.nextHostedTarget;
         pub const finish = responses.finish;
