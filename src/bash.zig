@@ -1,4 +1,5 @@
 const std = @import("std");
+const os = @import("os");
 const attempt = @import("attempt.zig");
 const named_scratch = @import("named_scratch.zig");
 const output_retention = @import("output_retention.zig");
@@ -148,7 +149,28 @@ extern fn rui_bash_spawn(
     stdout_read: *c_int,
     stderr_read: *c_int,
     stdin_read: c_int,
+    pad: *const LaunchPad,
 ) c_int;
+extern fn rui_bash_pad_open(pad: *LaunchPad) void;
+extern fn rui_bash_pad_close(pad: *LaunchPad) void;
+
+pub const LaunchPad = extern struct {
+    null_device: c_int,
+    slots: [3]c_int,
+    child_stack: ?*anyopaque,
+
+    pub const unopened: LaunchPad = .{ .null_device = -1, .slots = @splat(-1), .child_stack = null };
+
+    pub fn init() LaunchPad {
+        var pad = unopened;
+        rui_bash_pad_open(&pad);
+        return pad;
+    }
+
+    pub fn deinit(self: *LaunchPad) void {
+        rui_bash_pad_close(self);
+    }
+};
 
 pub const LifecycleFault = enum {
     none,
@@ -416,7 +438,7 @@ pub const Prepared = struct {
         self.base = null;
     }
 
-    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, scan: *bash_paths.Places) !Execution {
+    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, scan: *bash_paths.Places, pad: *const LaunchPad) !Execution {
         if (self.faults.spawn) return error.BashSpawnFailed;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
@@ -434,7 +456,7 @@ pub const Prepared = struct {
         var stdout_fd: c_int = undefined;
         var stderr_fd: c_int = undefined;
         const started = std.Io.Clock.Timestamp.now(self.scratch.io, .awake);
-        switch (rui_bash_spawn(path, &argv, environment_block.ptr, cwd, &pid, &stdout_fd, &stderr_fd, if (self.stdin_capture) |input| input.readonly.?.handle else -1)) {
+        switch (rui_bash_spawn(path, &argv, environment_block.ptr, cwd, &pid, &stdout_fd, &stderr_fd, if (self.stdin_capture) |input| input.readonly.?.handle else -1, pad)) {
             0 => {},
             @backingInt(std.posix.E.@"2BIG") => {
                 refused.* = .{ .command = self.command.?.len, .environment = blockBytes(environment_block), .variables = environment_block.len };
@@ -1855,6 +1877,8 @@ test "prepared cleanup reclaims partially and retries through the same owner" {
 }
 
 fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_retention.Queue, ordinal: u64, command: []const u8, out: *TestOutcome, comptime Results: type) !void {
+    var pad = LaunchPad.init();
+    defer pad.deinit();
     const scratch: Scratch = .{ .io = std.testing.io, .path = root, .budget = budget };
     var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
     try workspace.set(root);
@@ -1875,7 +1899,7 @@ fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_ret
     prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", ordinal, 1, .none);
     prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", ordinal, 1, .none);
     var refused: ArgumentSizes = .{};
-    var execution = try prepared.launch(default_facts, null, &refused, &test_places);
+    var execution = try prepared.launch(default_facts, null, &refused, &test_places, &pad);
     var window: [copy_window_bytes]u8 = undefined;
     const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(30)), service, bash_service.retired);
@@ -1884,12 +1908,15 @@ fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_ret
 }
 
 fn inheritableDevNull(buffer: []u8) ![]const u8 {
+    var pad = LaunchPad.init();
+    defer pad.deinit();
+    const passed_below: c_int = if (os.tag == .linux) pad.slots[2] else 1024;
     const null_file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{});
     defer null_file.close(std.testing.io);
     const target = (try null_file.stat(std.testing.io)).inode;
     var writer: std.Io.Writer = .fixed(buffer);
     var fd: c_int = 3;
-    while (fd < 1024) : (fd += 1) {
+    while (fd < passed_below) : (fd += 1) {
         const flags = std.c.fcntl(fd, std.c.F.GETFD);
         if (flags < 0 or flags & std.c.FD_CLOEXEC != 0) continue;
         const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
@@ -1930,6 +1957,8 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
     defer retention.cleanupAll();
     var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{};
     try workspace.set(runtime);
+    var pad = LaunchPad.init();
+    defer pad.deinit();
     for ([_]struct { selector: []const u8, hint: ?[]const u8 }{
         .{ .selector = store_id, .hint = lease.paths.runtimeHint() },
         .{ .selector = runtime, .hint = lease.paths.runtimeHint() },
@@ -1952,7 +1981,7 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
         prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", index + 1, 1, .none);
         prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", index + 1, 1, .none);
         var refused: ArgumentSizes = .{};
-        var execution = try prepared.launch(default_facts, case.hint, &refused, &test_places);
+        var execution = try prepared.launch(default_facts, case.hint, &refused, &test_places, &pad);
         var window: [copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
         try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), service, bash_service.retired);
@@ -1990,6 +2019,12 @@ test "launched Bash starts with default signal actions, an empty mask and no /de
     var previous_hangup: std.posix.Sigaction = undefined;
     std.posix.sigaction(.HUP, &ignore, &previous_hangup);
     defer std.posix.sigaction(.HUP, &previous_hangup, null);
+    var previous_pipe: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.PIPE, &ignore, &previous_pipe);
+    defer std.posix.sigaction(.PIPE, &previous_pipe, null);
+    var previous_terminate: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.TERM, &ignore, &previous_terminate);
+    defer std.posix.sigaction(.TERM, &previous_terminate, null);
     var blocked = std.posix.sigemptyset();
     std.posix.sigaddset(&blocked, .USR2);
     var previous_mask: std.posix.sigset_t = undefined;
@@ -2009,6 +2044,133 @@ test "launched Bash starts with default signal actions, an empty mask and no /de
             return error.TestUnexpectedResult;
         }
         if (case[2].len != 0) std.debug.print("inheritable /dev/null before launch, matched exactly by Bash:\n{s}(end)\n", .{inherited});
+    }
+    if (os.tag != .linux) return;
+    var status: TestOutcome = undefined;
+    try launchForTest(root, budget, &retention, 4, "exec grep -E '^Sig(Ign|Blk):' /proc/self/status", &status, @import("tool_result.zig").Results);
+    const dispositions = "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n";
+    if (std.mem.indexOf(u8, status.text(), dispositions) == null) {
+        std.debug.print("expected an empty mask and no ignored signal; got:\n{s}\n", .{status.text()});
+        return error.TestUnexpectedResult;
+    }
+}
+
+const PadLaunch = struct {
+    path: [*:0]const u8 = "/bin/bash",
+    command: [*:0]const u8,
+    cwd: [*:0]const u8,
+    stdin: c_int = -1,
+    pid: std.c.pid_t = undefined,
+    stdout: c_int = undefined,
+    stderr: c_int = undefined,
+
+    fn start(self: *PadLaunch, pad: *const LaunchPad) c_int {
+        const argv = [_:null]?[*:0]const u8{ "bash", "-c", self.command };
+        const envp = [_:null]?[*:0]const u8{"PATH=/usr/bin:/bin"};
+        return rui_bash_spawn(self.path, &argv, &envp, self.cwd, &self.pid, &self.stdout, &self.stderr, self.stdin, pad);
+    }
+
+    fn expect(self: *PadLaunch, stdout: []const u8, stderr: []const u8) !void {
+        defer _ = std.c.close(self.stdout);
+        defer _ = std.c.close(self.stderr);
+        errdefer std.posix.kill(self.pid, .KILL) catch {};
+        for ([_]struct { c_int, []const u8 }{ .{ self.stdout, stdout }, .{ self.stderr, stderr } }) |stream| {
+            var buffer: [protocol.max_store_bytes + 64]u8 = undefined;
+            var length: usize = 0;
+            while (true) {
+                var entry = [_]std.posix.pollfd{.{ .fd = stream[0], .events = std.posix.POLL.IN, .revents = 0 }};
+                try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&entry, 30_000));
+                const count = try std.posix.read(stream[0], buffer[length..]);
+                if (count == 0) break;
+                length += count;
+            }
+            try std.testing.expectEqualStrings(stream[1], buffer[0..length]);
+        }
+        var status: c_int = undefined;
+        try std.testing.expectEqual(self.pid, std.c.waitpid(self.pid, &status, 0));
+        try std.testing.expectEqual(@as(c_int, 0), status);
+    }
+};
+
+test "launches through one pad carry their streams and directory and close both pipes" {
+    if (os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, root_buffer[0 .. root_buffer.len - 1])];
+    root_buffer[root.len] = 0;
+    const cwd = root_buffer[0..root.len :0];
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = "given\n" });
+    var expected_cwd: [protocol.max_store_bytes + 1]u8 = undefined;
+    const printed_cwd = try std.fmt.bufPrint(&expected_cwd, "{s}\n", .{root});
+    var pad = LaunchPad.init();
+    defer pad.deinit();
+    const captured = "cat; echo failed >&2";
+    for ([_]struct { path: [*:0]const u8 = "/bin/bash", command: [*:0]const u8, input: bool = false, stdout: []const u8, stderr: []const u8 = "" }{
+        .{ .command = captured, .input = true, .stdout = "given\n", .stderr = "failed\n" },
+        .{ .command = "[ /proc/self/fd/0 -ef /dev/null ] && echo null; echo x >&0 && echo writable; cat", .stdout = "null\nwritable\n" },
+        .{ .command = "pwd -P", .stdout = printed_cwd },
+        .{ .path = "bash", .command = "cat input", .stdout = "given\n" },
+        .{ .command = captured, .input = true, .stdout = "given\n", .stderr = "failed\n" },
+    }) |case| {
+        const input = try tmp.dir.openFile(io, "input", .{});
+        defer input.close(io);
+        var launch = PadLaunch{ .path = case.path, .command = case.command, .cwd = cwd, .stdin = if (case.input) input.handle else -1 };
+        try std.testing.expectEqual(@as(c_int, 0), launch.start(&pad));
+        try launch.expect(case.stdout, case.stderr);
+    }
+}
+
+test "a launch through the pad passes on no descriptor opened above it and the Host keeps them all" {
+    if (os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pad = LaunchPad.init();
+    defer pad.deinit();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root_length = try tmp.dir.realPath(io, root_buffer[0 .. root_buffer.len - 1]);
+    root_buffer[root_length] = 0;
+    const marker = try tmp.dir.createFile(io, "marker", .{});
+    defer marker.close(io);
+    var held: [300]c_int = undefined;
+    var opened: usize = 0;
+    defer for (held[0..opened]) |fd| {
+        _ = std.c.close(fd);
+    };
+    while (opened < held.len) : (opened += 1) {
+        held[opened] = std.c.fcntl(marker.handle, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+        try std.testing.expect(held[opened] > pad.slots[2]);
+        if (opened % 2 == 0) try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(held[opened], std.c.F.SETFD, @as(c_int, 0)));
+    }
+    var launch = PadLaunch{ .command = "for f in /proc/self/fd/*; do [ \"$f\" -ef marker ] && echo seen ${f##*/}; done; echo checked", .cwd = root_buffer[0..root_length :0] };
+    try std.testing.expectEqual(@as(c_int, 0), launch.start(&pad));
+    try launch.expect("checked\n", "");
+    for (held) |fd| try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) >= 0);
+}
+
+test "a launch through the pad that fails leaves no child and a usable pad" {
+    if (os.tag != .linux) return error.SkipZigTest;
+    var pad = LaunchPad.init();
+    defer pad.deinit();
+    const long = try std.testing.allocator.allocSentinel(u8, 1 << 20, 0);
+    defer std.testing.allocator.free(long);
+    @memset(long, ':');
+    for ([_]struct { path: [*:0]const u8 = "/bin/bash", command: [*:0]const u8 = "true", cwd: [*:0]const u8 = "/", failure: std.posix.E }{
+        .{ .command = long.ptr, .failure = .@"2BIG" },
+        .{ .cwd = "/rui-no-such-directory", .failure = .NOENT },
+        .{ .path = "/rui-no-such-bash", .failure = .NOENT },
+        .{ .path = "rui-no-such-bash", .failure = .NOENT },
+    }) |case| {
+        var failing = PadLaunch{ .path = case.path, .command = case.command, .cwd = case.cwd };
+        try std.testing.expectEqual(@as(c_int, @backingInt(case.failure)), failing.start(&pad));
+        var status: c_int = undefined;
+        try std.testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(-1, &status, std.c.W.NOHANG));
+        try std.testing.expectEqual(std.c.E.CHILD, std.c.errno(-1));
+        var next = PadLaunch{ .command = "echo next", .cwd = "/" };
+        try std.testing.expectEqual(@as(c_int, 0), next.start(&pad));
+        try next.expect("next\n", "");
     }
 }
 
@@ -2058,7 +2220,9 @@ test "an argument list the OS refuses reports the command and environment sizes"
     prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", 1, 1, .none);
     prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", 1, 1, .none);
     var refused: ArgumentSizes = .{};
-    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, &refused, &test_places));
+    var pad = LaunchPad.init();
+    defer pad.deinit();
+    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, &refused, &test_places, &pad));
     const environment_bytes = "PATH=".len + system_path.fixed.len + 1 + "RUI_ADDRESS=k7m2qx".len + 1 + "RUI_STORE=/s".len + 1 + "RUI_FAULT_PADDING=".len + fault_padding_bytes + 1;
     try std.testing.expectEqual(ArgumentSizes{ .command = 4, .environment = environment_bytes, .variables = 4 }, refused);
     var message: [arguments_message_bytes]u8 = undefined;
