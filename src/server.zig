@@ -589,12 +589,7 @@ const Intake = struct {
         self.started = 0;
     }
 
-    fn deinit(self: *Intake) void {
-        self.finish();
-        for (self.wake) |fd| _ = std.c.close(fd);
-    }
-
-    fn finish(self: *Intake) void {
+    fn deinit(self: *Intake, wake_owner: enum { intake, host }) void {
         self.stopWorkers();
         self.lines.deinit();
         while (true) {
@@ -604,6 +599,9 @@ const Intake = struct {
         }
         self.exchanges.deinit(self.facts.allocator);
         self.polls.deinit(self.facts.allocator);
+        if (wake_owner == .intake) for (self.wake) |fd| {
+            _ = std.c.close(fd);
+        };
     }
 
     fn notify(self: *Intake) void {
@@ -679,7 +677,7 @@ const Intake = struct {
         if (self.store.isFenced()) self.lines.failAll(.store_failed, line_ms) else if (self.lifecycle.stopping()) self.lines.failAll(.host_stopping, line_ms);
     }
 
-    fn run(self: *Intake, listener: *std.Io.net.Server, listener_open: *bool, endpoint: *host_endpoint.Endpoint) !void {
+    fn run(self: *Intake, listener: *std.Io.net.Server, listener_open: *bool, endpoint: *host_endpoint.Endpoint) !server_host.Stop {
         try setNonblocking(listener.socket.handle);
         var failure: ?anyerror = null;
         var accept_retry_at: i128 = 0;
@@ -703,7 +701,7 @@ const Intake = struct {
                 .exchanges = self.exchanges.items.len,
                 .lines = self.lines.count,
             })) {
-                .finish => return server_host.intakeEnding(failure, self.lifecycle.endsAsAsked()),
+                .finish => return self.lifecycle.ending(failure),
                 .accept => try self.acceptBurst(listener, &accept_retry_at, &failure),
                 .again => {},
             }
@@ -1109,7 +1107,7 @@ pub noinline fn serve(
     };
     defer storage.close() catch |err| stderr.print("rui: Store close failed: {s}\n", .{@errorName(err)});
     defer endpoint.retire() catch |err| stderr.print("rui: retained stale socket after cleanup failure: {s}\n", .{@errorName(err)});
-    return finishServing(storage, failure, serveOpened(
+    return finishServing(storage, failure, server_execution.finishCorpus(storage, serveOpened(
         io,
         allocator,
         storage,
@@ -1139,7 +1137,7 @@ pub noinline fn serve(
         diagnostic_open_error,
         &readiness_owned,
         startup_lifetime,
-    ));
+    )));
 }
 
 noinline fn acquireLease(
@@ -1199,7 +1197,7 @@ fn serveOpened(
     diagnostic_open_error: ?anyerror,
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
-) !void {
+) !server_host.Stop {
     if (storage.lanes().len > 1) {
         if (served.anySignIn()) return error.UnsupportedMultiLaneProviderSignIn;
         if (mcp_servers.scratch != null) return error.UnsupportedMultiLaneMcpSignIn;
@@ -1308,7 +1306,7 @@ fn serveOpened(
     replies.serveStore();
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
-    defer intake.finish();
+    defer intake.deinit(.host);
     intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value, &open_lines);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
@@ -1377,6 +1375,62 @@ fn finishServing(storage: *const store_module.Store, failure: *?start_report.Fai
         return error.StoreFenced;
     }
     return result;
+}
+
+test "a Host stopping inside the indexing gap leaves no saved message pending" {
+    const testing = store_module.testing;
+    const corpus = @import("corpus_pace.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try testing.configureTestSession(&storage, "index-stop");
+    var pace: corpus.Pace = .{};
+    try std.testing.expectEqual(corpus.Step.index, pace.step(0, storage.commitGeneration()));
+    try std.testing.expectEqual(corpus.Step.current, pace.finished(try storage.catchUpCorpus()));
+    try testing.submitTestMessage(&storage, &tmp, "saved", "saved", session.slice(), "last message");
+    try std.testing.expect(pace.step(1, storage.commitGeneration()) == .wait_ns);
+    const pending = "SELECT count(*) FROM corpus_publication WHERE key > (SELECT corpus_indexed FROM store)";
+    try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+    try server_execution.finishCorpus(&storage, .forced);
+    try std.testing.expectError(error.EffectAwareShutdown, server_execution.finishCorpus(&storage, error.EffectAwareShutdown));
+    try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+    try server_execution.finishCorpus(&storage, .normal);
+    try std.testing.expectEqual(0, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+}
+
+test "indexing at shutdown stops between batches when its time is up and resumes from there" {
+    const testing = store_module.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try testing.configureTestSession(&storage, "index-budget");
+    while (try storage.catchUpCorpus()) {}
+    const message = try std.testing.allocator.alloc(u8, 300 * 1024);
+    defer std.testing.allocator.free(message);
+    @memset(message, 'x');
+    try testing.submitTestMessage(&storage, &tmp, "long", "long", session.slice(), message);
+    const pending = "SELECT count(*) FROM corpus_publication WHERE key > (SELECT corpus_indexed FROM store)";
+    try server_execution.drainCorpus(&storage, 0);
+    try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+    try std.testing.expect(try testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT corpus_byte_offset FROM store", .{}) > 0);
+    try server_execution.drainCorpus(&storage, std.math.maxInt(u64));
+    try std.testing.expectEqual(0, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+}
+
+test "a search indexing failure during shutdown leaves a normal stop successful" {
+    const testing = store_module.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
+    try server_execution.finishCorpus(&storage, .normal);
+    try std.testing.expect(storage.isFenced());
 }
 
 noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
@@ -3059,7 +3113,7 @@ test "intake teardown releases healthy peers before retrying retained scratch" {
     var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), null, &replies);
     intake.wake = try Intake.openIntakeWake();
     {
-        defer intake.deinit();
+        defer intake.deinit(.intake);
         for (0..2) |_| {
             var sockets: [2]c_int = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
@@ -3284,7 +3338,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
         return err;
     };
     var intake_owned = true;
-    defer if (intake_owned) intake.deinit();
+    defer if (intake_owned) intake.deinit(.intake);
     var sockets: [100][2]std.posix.fd_t = undefined;
     var count: usize = 0;
     defer {
@@ -3304,7 +3358,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 100), intake.exchanges.items.len);
-    intake.deinit();
+    intake.deinit(.intake);
     intake_owned = false;
     for (sockets) |pair| {
         try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(pair[0], std.c.F.GETFL));
@@ -3378,7 +3432,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
                     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &intake.wake));
                     try setNonblocking(intake.wake[0]);
-                    defer intake.deinit();
+                    defer intake.deinit(.intake);
                     var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
                     var open = true;
                     defer if (open) listener.deinit(io);
@@ -3425,7 +3479,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
 
         fn run(intake: *Intake, listener: *std.Io.net.Server, endpoint: *host_endpoint.Endpoint) void {
             var open = true;
-            intake.run(listener, &open, endpoint) catch {};
+            _ = intake.run(listener, &open, endpoint) catch .unasked;
             if (open) listener.deinit(std.testing.io);
         }
 
@@ -3537,7 +3591,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
             for (wake) |fd| _ = std.c.close(fd);
             return err;
         };
-        defer intake.deinit();
+        defer intake.deinit(.intake);
         var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
         const partial_header = try address.connect(std.testing.io);
         defer partial_header.socket.close(std.testing.io);
