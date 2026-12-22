@@ -10190,13 +10190,7 @@ const HostSchedule = struct {
         for (self.sessions, markers) |session, text| {
             try std.testing.expect(session.history and session.launched and session.settled);
             try std.testing.expectEqual(1, session.requests);
-            const digest = protocol.contentDigest(text);
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(
-                storage,
-                "SELECT count(*) FROM model_call m JOIN model_output_item i ON i.operation_id=m.operation_id " ++
-                    "JOIN content c ON c.content_id=i.message_content_id WHERE m.operation_id=?1 AND m.resolution_code='answer' AND m.output_item_count=1 AND c.digest=?2",
-                .{ session.binding.?.operation_id, store_module.testing.Blob{ .bytes = &digest } },
-            ));
+            try mysql.expectAnswer(storage, session.binding.?.operation_id, text);
         }
     }
 
