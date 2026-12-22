@@ -1,7 +1,7 @@
 const std = @import("std");
 const core = @import("sign_in.zig");
 const api_key = @import("api_key.zig");
-const host_start = @import("host_start.zig");
+const connection_form = @import("connection_form.zig");
 const protocol = @import("protocol.zig");
 const Editor = @import("DraftEditor.zig");
 
@@ -12,9 +12,9 @@ pub const Form = struct {
     base: Editor,
     key: Editor,
     model: Editor,
-    openai: host_start.OpenAiForm,
+    openai: connection_form.OpenAiForm,
 
-    pub fn init(self: *Form, openai: host_start.OpenAiForm, model: ?[]const u8) void {
+    pub fn init(self: *Form, openai: connection_form.OpenAiForm, model: ?[]const u8) void {
         self.openai = openai;
         self.base = .initLocked(&self.base_bank, .pastes_only);
         self.key = .initLocked(&self.key_bank, .pastes_only);
@@ -44,20 +44,4 @@ pub const Form = struct {
         std.crypto.secureZero(u8, &self.key_bank);
         self.key = .initLocked(&self.key_bank, .pastes_only);
     }
-    pub fn validKey(self: *Form) bool {
-        return if (self.key.text().len == 0) self.openai.reusable else api_key.valid(self.key.text());
-    }
 };
-
-test "Sign-in accepts an empty key only for a reusable source" {
-    const form = try std.testing.allocator.create(Form);
-    defer std.testing.allocator.destroy(form);
-    for ([_]bool{ true, false }) |reusable| {
-        form.init(.{ .reusable = reusable }, null);
-        try std.testing.expectEqual(reusable, form.validKey());
-        _ = form.key.set("sk-test", 7);
-        try std.testing.expect(form.validKey());
-        _ = form.key.set("sk test", 7);
-        try std.testing.expect(!form.validKey());
-    }
-}

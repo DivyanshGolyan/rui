@@ -12,18 +12,12 @@ pub const Activation = struct {
     default_failed: bool = false,
     launch: ?host_launch.Result = null,
 };
-const Name = @import("connection_name.zig").Name;
 pub const Frozen = struct {
     set_default: bool = true,
     intent: selection.Intent,
-    setup: union(enum) {
-        account: core.Provider,
-        reuse: ?host_start.SavedRevision,
-        save: struct { name: ?Name = null, change: host_start.ConnectionChange },
-        recheck,
-    },
+    setup: @import("sign_in_freeze.zig").Setup,
 };
-pub const Host = union(landing.Host) { failed: anyerror, pending: Activation, active: Activation };
+pub const Host = union(landing.Host) { failed: anyerror, active: Activation };
 pub const Settled = struct { landing: landing.Landing, connected: ?Activation };
 pub const Receipt = struct {
     check: host_start.PublicationCheck,
@@ -76,7 +70,7 @@ pub const Published = struct {
         const activation = self.activation catch |err| return .{ .failed = err };
         if (activation.launch) |launch| switch (launch.outcome) {
             .failed => |failure| return .{ .failed = failure.cause.err },
-            .ready => |ready| if (self.connection != null and ready.adopted) return .{ .pending = activation },
+            .ready => {},
         };
         return .{ .active = activation };
     }
@@ -90,7 +84,7 @@ pub const Published = struct {
                 activation.default_failed = facts.default_failed;
                 break :with_default activation;
             },
-            .failed, .pending => null,
+            .failed => null,
         };
         return .{ .landing = judged, .connected = connected };
     }
@@ -204,14 +198,15 @@ test "a failed save leaves no connection to reuse" {
 test "a published sign-in reads its connection, default and Host as the facts its landing judges" {
     const started: Activation = .{ .binding = .{}, .store = .{}, .launch = .{ .outcome = .{ .ready = .{ .facts = undefined } } } };
     const refused: Activation = .{ .binding = .{}, .store = .{}, .launch = host_launch.Result.failed(.child_refused, error.HostStartupFailed) };
-    const pending: Activation = .{ .binding = .{}, .store = .{}, .launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } } };
+    const adopted: Activation = .{ .binding = .{}, .store = .{}, .launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } } };
     const serving: Activation = .{ .binding = .{}, .store = .{} };
     const Row = struct { published: Published, saved: bool, want: landing.Facts, cause: ?anyerror = null };
     const rows = [_]Row{
         .{ .published = .{ .defaults = {}, .activation = serving }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .active, .saved = false } },
         .{ .published = .{ .defaults = {}, .activation = started }, .saved = true, .want = .{ .connection = null, .default_failed = false, .host = .active, .saved = true } },
-        .{ .published = .{ .defaults = {}, .activation = pending }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .active, .saved = false } },
-        .{ .published = .{ .defaults = {}, .activation = pending, .connection = .{ .committed = openai_receipt } }, .saved = false, .want = .{ .connection = .saved, .default_failed = false, .host = .pending, .saved = false } },
+        .{ .published = .{ .defaults = {}, .activation = adopted }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .active, .saved = false } },
+        .{ .published = .{ .defaults = null, .activation = refused, .connection = .{ .committed = openai_receipt } }, .saved = true, .want = .{ .connection = .saved, .default_failed = false, .host = .failed, .saved = true }, .cause = error.HostStartupFailed },
+        .{ .published = .{ .defaults = {}, .activation = adopted, .connection = .{ .committed = openai_receipt } }, .saved = false, .want = .{ .connection = .saved, .default_failed = false, .host = .active, .saved = false } },
         .{ .published = .{ .defaults = {}, .activation = refused }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .failed, .saved = false }, .cause = error.HostStartupFailed },
         .{ .published = .{ .defaults = error.AccessDenied, .activation = error.HostReadinessUnconfirmed }, .saved = false, .want = .{ .connection = null, .default_failed = true, .host = .failed, .saved = false }, .cause = error.HostReadinessUnconfirmed },
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .committed = openai_receipt } }, .saved = false, .want = .{ .connection = .saved, .default_failed = false, .host = .active, .saved = false } },
@@ -223,7 +218,7 @@ test "a published sign-in reads its connection, default and Host as the facts it
         try std.testing.expectEqual(row.want, row.published.landed(row.saved));
         switch (row.published.host()) {
             .failed => |cause| try std.testing.expectEqual(row.cause.?, cause),
-            .pending, .active => |activation| {
+            .active => |activation| {
                 const source = try row.published.activation;
                 try std.testing.expectEqual(null, row.cause);
                 try std.testing.expectEqual(source.launch != null, activation.launch != null);
@@ -235,7 +230,7 @@ test "a published sign-in reads its connection, default and Host as the facts it
 test "a published sign-in hands on the active Host's activation, marked with the default's failure, only when it connects" {
     const serving: Activation = .{ .binding = .{}, .store = .{} };
     const started: Activation = .{ .binding = .{}, .store = .{}, .launch = .{ .outcome = .{ .ready = .{ .facts = undefined } } } };
-    const pending: Activation = .{ .binding = .{}, .store = .{}, .launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } } };
+    const adopted: Activation = .{ .binding = .{}, .store = .{}, .launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } } };
     const refused: Activation = .{ .binding = .{}, .store = .{}, .launch = host_launch.Result.failed(.child_refused, error.HostStartupFailed) };
     const Row = struct { published: Published, connected: bool, default_failed: bool = false, launched: bool = false };
     const rows = [_]Row{
@@ -245,7 +240,7 @@ test "a published sign-in hands on the active Host's activation, marked with the
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .committed = openai_receipt } }, .connected = true },
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .unconfirmed = .{ .receipt = openai_receipt, .cause = error.InputOutput } } }, .connected = false },
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .failed = .{ .cause = error.AccessDenied } } }, .connected = false },
-        .{ .published = .{ .defaults = {}, .activation = pending, .connection = .{ .committed = openai_receipt } }, .connected = false },
+        .{ .published = .{ .defaults = {}, .activation = adopted, .connection = .{ .committed = openai_receipt } }, .connected = true, .launched = true },
         .{ .published = .{ .defaults = {}, .activation = refused }, .connected = false },
         .{ .published = .{ .defaults = {}, .activation = error.HostReadinessUnconfirmed }, .connected = false },
     };
@@ -285,10 +280,10 @@ test "Anthropic sign-in activates only confirmed publications and rechecks witho
     try std.testing.expect(run.activationPlan(&committed, named).?.defaults == .named);
     try std.testing.expect(run.activationPlan(&committed, add).?.defaults == .keep);
     const active: Activation = .{ .binding = .{}, .store = .{} };
-    const waiting: Activation = .{ .binding = .{}, .store = .{}, .launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } } };
+    const adopted: Activation = .{ .binding = .{}, .store = .{}, .launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } } };
     for ([_]?Publication{ committed, pending }) |publication| {
         for ([_]?(anyerror!void){ null, {}, error.AccessDenied }, [_]bool{ true, false, true }) |defaults, retry| {
-            for ([_]anyerror!Activation{ error.ConnectionNotActive, waiting, active }) |activation| {
+            for ([_]anyerror!Activation{ error.ConnectionNotActive, adopted, active }) |activation| {
                 const first: Published = .{ .connection = committed, .defaults = defaults, .activation = activation };
                 run.saved = first.receipt(null);
                 const recheck: Published = .{ .connection = publication, .defaults = null, .activation = activation };

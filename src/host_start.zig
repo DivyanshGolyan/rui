@@ -10,6 +10,7 @@ const launch_readiness = @import("launch_readiness.zig");
 const cli_args = @import("cli_args.zig");
 const providers = @import("providers.zig");
 const served_connection = @import("connection.zig");
+const connection_form = @import("connection_form.zig");
 const protocol = @import("protocol.zig");
 const api_key = @import("api_key.zig");
 const provider_login = @import("provider_login.zig");
@@ -335,7 +336,7 @@ fn newConnectionKeyPath(init: std.process.Init, gpa: std.mem.Allocator, parent: 
     return std.fmt.allocPrint(gpa, "{s}/.{s}-{s}.key", .{ parent, name, std.fmt.bytesToHex(random, .lower) });
 }
 
-pub const SavedRevision = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+pub const SavedRevision = connection_form.SavedRevision;
 
 pub const SavedConnection = struct {
     name: served_connection.Name,
@@ -401,10 +402,6 @@ pub fn inspectSavedConnections(init: std.process.Init, dir: []const u8, failure:
     const scratch = memory.allocator();
     const settings = try readSavedConnectionSettings(init, dir, scratch, failure);
     defer settings.deinit();
-    return savedConnections(scratch, settings);
-}
-
-fn savedConnections(scratch: std.mem.Allocator, settings: *const hs.Settings) !SavedConnections {
     var result: SavedConnections = .{};
     for (settings.retired_connections.entries, 0..) |name, i| {
         result.retired[i] = served_connection.Name.parse(name).?;
@@ -495,37 +492,12 @@ fn readSavedConnectionSettings(init: std.process.Init, dir: []const u8, scratch:
     return settings;
 }
 
-pub const CredentialEdit = union(enum) {
-    keyless,
-    pasted_key: []const u8,
-    file: []const u8,
-    environment: []const u8,
-    command: []const u8,
-};
-
-pub const ConnectionPatch = struct {
-    label: ?[]const u8 = null,
-    base_url: ?[]const u8 = null,
-    credential: ?CredentialEdit = null,
-    dialect: ?protocol.Codec = null,
-    catalog_provider: union(enum) { keep, clear, set: []const u8 } = .keep,
-};
+pub const CredentialEdit = connection_form.CredentialEdit;
+pub const ConnectionPatch = connection_form.ConnectionPatch;
 
 const anthropic_preset = @embedFile("connection_presets/anthropic.json");
 
-pub const ConnectionChange = union(enum) {
-    standard_openai: []const u8,
-    anthropic: []const u8,
-    add: struct {
-        label: []const u8,
-        base_url: []const u8,
-        credential: CredentialEdit,
-        dialect: protocol.Codec,
-        catalog_provider: ?[]const u8 = null,
-    },
-    edit: struct { expected: SavedRevision, patch: ConnectionPatch },
-    remove: SavedRevision,
-};
+pub const ConnectionChange = connection_form.ConnectionChange;
 
 pub const PublicationCheck = struct {
     name: served_connection.Name,
@@ -1133,11 +1105,7 @@ fn connectionReadiness(init: std.process.Init, served: *const served_connection.
     return .configured;
 }
 
-pub const OpenAiForm = struct {
-    name: served_connection.Name = openai_name,
-    revision: ?SavedRevision = null,
-    reusable: bool = false,
-};
+pub const OpenAiForm = connection_form.OpenAiForm;
 
 fn standardOpenAi(connection: *const served_connection.Connection) bool {
     const format = connection.endpointFor(.responses) orelse return false;
@@ -1145,6 +1113,10 @@ fn standardOpenAi(connection: *const served_connection.Connection) bool {
     var buffer: [providers.Connected.max_url_bytes]u8 = undefined;
     const resolved = served_connection.resolveEndpoint(connection, format, &buffer) catch return false;
     return std.mem.eql(u8, resolved.url, openai_endpoint);
+}
+
+pub fn requireReusableOpenAi(init: std.process.Init, dir: []const u8) !void {
+    if (!(try openAiForm(init, dir)).reusable) return error.ConnectionSuperseded;
 }
 
 pub fn openAiForm(init: ?std.process.Init, dir: []const u8) !OpenAiForm {
@@ -1177,8 +1149,7 @@ pub fn openAiForm(init: ?std.process.Init, dir: []const u8) !OpenAiForm {
             return .{ .reusable = info.reusable() };
         }
     }
-    const existing = try savedConnections(scratch.allocator(), settings);
-    return .{ .name = served_connection.Name.fromLabel("OpenAI", &existing, SavedConnections.admitsNew) orelse return error.NoConnectionName };
+    return .{ .name = null };
 }
 
 pub fn inspectConnection(init: std.process.Init, dir: []const u8) !ConnectionInfo {
@@ -2785,32 +2756,29 @@ test "guided OpenAI connection form edits only a standard Responses entry at its
     const form = try openAiForm(init, dir);
     try std.testing.expectEqualDeep(OpenAiForm{ .revision = missing.expected.entry }, form);
     const paste: ConnectionChange = .{ .edit = .{ .expected = form.revision.?, .patch = .{ .credential = .{ .pasted_key = "second-key" } } } };
-    const edited = (try editSavedConnection(init, dir, form.name, paste, &failure)).committed;
+    const edited = (try editSavedConnection(init, dir, form.name.?, paste, &failure)).committed;
     const settings = try readSavedConnectionSettings(init, dir, arena.allocator(), &failure);
     defer settings.deinit();
     const entry = &settings.connections.entries[0].value;
     try std.testing.expectEqualStrings("My label", entry.label);
     try std.testing.expect(entry.only().?.web_search);
-    const renamed = (try editSavedConnection(init, dir, form.name, .{ .edit = .{
+    const renamed = (try editSavedConnection(init, dir, form.name.?, .{ .edit = .{
         .expected = edited.expected.entry,
         .patch = .{ .label = "Renamed" },
     } }, &failure)).committed;
     try std.testing.expectEqual(renamed.expected.entry, (try confirmSavedConnection(init, dir, edited, &failure)).conflict.?);
-    try std.testing.expectEqual(renamed.expected.entry, (try editSavedConnection(init, dir, form.name, paste, &failure)).conflict.?);
-    _ = try editSavedConnection(init, dir, form.name, .{ .edit = .{
+    try std.testing.expectEqual(renamed.expected.entry, (try editSavedConnection(init, dir, form.name.?, paste, &failure)).conflict.?);
+    _ = try editSavedConnection(init, dir, form.name.?, .{ .edit = .{
         .expected = renamed.expected.entry,
         .patch = .{ .base_url = "https://gateway.example/v1" },
     } }, &failure);
-    const fallback = try openAiForm(init, dir);
-    try std.testing.expectEqualDeep(OpenAiForm{ .name = served_connection.Name.parse("openai-2").? }, fallback);
-    _ = try editSavedConnection(init, dir, fallback.name, add, &failure);
-    try std.testing.expectEqualStrings("openai-3", (try openAiForm(init, dir)).name.slice());
+    try std.testing.expectEqualDeep(OpenAiForm{ .name = null }, try openAiForm(init, dir));
     try savedEdit(init, dir, "connections",
         \\[{"name":"openai","label":"Chat","base_url":"https://api.openai.com/v1",
         \\ "credential":{"kind":"key","source":{"kind":"saved"},"placement":"bearer"},"headers":[],"refusals":[],"assign":[],"models":{"list":"openai"},
         \\ "formats":[{"family":"chat_completions","dialect":"openai-chat-completions/1","path":"/responses","web_search":false}]}]
     , &failure);
-    try std.testing.expectEqualDeep(OpenAiForm{ .name = served_connection.Name.parse("openai-3").? }, try openAiForm(init, dir));
+    try std.testing.expectEqualDeep(OpenAiForm{ .name = null }, try openAiForm(init, dir));
 }
 
 test "named settings retirement suppresses shadowed OpenAI across the frozen settings handoff" {
@@ -2852,7 +2820,7 @@ test "named settings retirement suppresses shadowed OpenAI across the frozen set
     const after = try inspectSavedConnections(init, dir, &failure);
     try std.testing.expectEqual(@as(usize, 0), after.slice().len);
     try std.testing.expect(after.isRetired(name));
-    try std.testing.expectEqualStrings("openai-2", (try openAiForm(init, dir)).name.slice());
+    try std.testing.expectEqual(null, (try openAiForm(init, dir)).name);
     try std.testing.expect((try editSavedConnection(init, dir, name, login, &failure)) == .reserved);
     try std.testing.expect(!after.isRetired(served_connection.Name.parse("codex").?));
     try std.testing.expectEqual(null, try inspectSavedConnection(init, dir, name, gpa, &failure));

@@ -231,14 +231,14 @@ pub const State = struct {
 
     pub const Setup = struct {
         set_default: bool,
-        anthropic: bool,
+        form: ApiDestination,
         switch_method: bool,
     };
 
     pub fn setup(self: State) Setup {
         return .{
             .set_default = self.entry == .onboarding,
-            .anthropic = self.destination == .anthropic,
+            .form = self.destination,
             .switch_method = self.entry != .again,
         };
     }
@@ -255,7 +255,7 @@ pub const State = struct {
                 .add => "Each method replaces its shared login.",
                 .onboarding => "Sets the default for new chats.",
             },
-            .api => if (self.setup().anthropic) "Use the first model listed by api.anthropic.com for new chats." else if (self.setup().set_default) "For new chats in this terminal." else "Updates OpenAI for this Store.",
+            .api => if (self.setup().form == .anthropic) "Use the first model listed by api.anthropic.com for new chats." else if (self.setup().set_default) "For new chats in this terminal." else "Updates OpenAI for this Store.",
             else => null,
         };
     }
