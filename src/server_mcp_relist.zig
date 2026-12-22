@@ -92,15 +92,16 @@ pub const Relist = struct {
         const view = self.status(index);
         const result = self.rows[index].view.result;
         return .{
-            .status = switch (view.last) {
+            .status = if (view.finished == 0) .connecting else switch (result) {
                 .listed => .connected,
-                .never => .connecting,
-                .failed => if (result == .authentication_required) .authentication_required else .disconnected,
+                .authentication_required => .authentication_required,
+                .failed, .sign_in_load => .disconnected,
             },
             .tools = view.tools,
             .left_out = view.left_out,
-            .failure = if (view.last != .failed) null else switch (result) {
-                .listed, .failed => "Could not list MCP tools",
+            .failure = if (view.finished == 0) null else switch (result) {
+                .listed => null,
+                .failed => "Could not list MCP tools",
                 .authentication_required => "Authentication required",
                 .sign_in_load => "Could not load saved MCP sign-in",
             },
@@ -359,8 +360,10 @@ pub const Relist = struct {
         const slot = &self.rows[index].slot;
         const view = &self.rows[index].view;
         view.status.state = slot.state;
-        view.status.last = slot.last;
-        view.status.finished = slot.finished;
+        if (view.status.finished != slot.finished) {
+            view.status.finished = slot.finished;
+            view.status.last = slot.last;
+        }
         view.listen = self.rows[index].listen.line.state;
     }
 
@@ -922,6 +925,34 @@ test "MCP threaded status reads keep wide counts paired across catalog publicati
     try std.testing.expect(reader.coherent);
 }
 
+test "MCP list freshness preserves each reload outcome while another server is pending" {
+    var servers: [2]Server = @splat(.{ .background_after_ms = null });
+    try servers[0].label.set("docs");
+    try servers[1].label.set("notes");
+    var owner = try Relist.init(std.testing.allocator, &servers, 1);
+    defer owner.deinit();
+    const docs = &owner.rows[0].slot;
+    const notes = &owner.rows[1].slot;
+    const docs_generation = docs.want();
+    const notes_generation = notes.want();
+    docs.begin(0);
+    notes.begin(0);
+    docs.end(.{ .listed = .{ .stale_at_ms = 0 } }, 0);
+    owner.publishViews();
+
+    owner.access(1);
+    try std.testing.expect(docs.due(1));
+    docs.begin(1);
+    owner.settle(0, .failed, 1);
+    try std.testing.expect(owner.status(1).finished < notes_generation);
+    try std.testing.expectEqual(.disconnected, owner.inspectServer("docs").?.status);
+    owner.settle(1, .failed, 2);
+    try std.testing.expectEqual(docs_generation, owner.status(0).finished);
+    try std.testing.expectEqual(.listed, owner.status(0).last);
+    try std.testing.expectEqual(notes_generation, owner.status(1).finished);
+    try std.testing.expectEqual(.failed, owner.status(1).last);
+}
+
 test "published status follows each list and keeps its tool count through a failed list" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
@@ -1051,20 +1082,20 @@ fn oneServer(mcp_client: *Transport, name: []const u8, port: u16) !server_mcp_se
 }
 
 test "MCP list freshness waits for a turn after a failed refresh" {
-    try expectTurnRefresh("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", .failed, 65_000);
+    try expectTurnRefresh("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", .disconnected, 65_000);
 }
 
 test "MCP list freshness spaces missing TTL refreshes by a minute from request start" {
-    try expectTurnRefresh(listReply(&.{"alpha"}), .listed, 65_000);
+    try expectTurnRefresh(listReply(&.{"alpha"}), .connected, 65_000);
 }
 
 test "MCP list freshness refreshes a positive TTL on first access at expiry" {
     const Script = @import("mcp/test_server.zig");
     const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"alpha\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    try expectTurnRefresh(timed, .listed, 125_000);
+    try expectTurnRefresh(timed, .connected, 125_000);
 }
 
-fn expectTurnRefresh(reply: []const u8, last: relist.Last, deadline: u64) !void {
+fn expectTurnRefresh(reply: []const u8, health: @FieldType(Relist.Snapshot, "status"), deadline: u64) !void {
     const io = std.testing.io;
     var client: Transport = undefined;
     try client.init(std.testing.allocator, io, .{});
@@ -1085,7 +1116,8 @@ fn expectTurnRefresh(reply: []const u8, last: relist.Last, deadline: u64) !void 
     try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 0));
     owner.access(0);
     try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 5_000));
-    try std.testing.expectEqual(last, owner.status(0).last);
+    try std.testing.expectEqual(health, owner.inspectServer("docs").?.status);
+    try std.testing.expectEqual(.listed, owner.status(0).last);
     try std.testing.expect(try store_module.testing.hasHostTool(&storage, "alpha"));
     try std.testing.expectEqual(null, owner.wakeAt());
     for ([_]u64{ 60_000, deadline - 1 }) |early| {
@@ -1370,6 +1402,8 @@ test "EXR-90 a list that recovers probes a refusing stream again, once" {
     const retry_at = owner.rows[0].slot.retry_at_ms;
 
     try listenUntil(&owner, &storage, retry_at, &script, &listening, .{ .requests = 2, .tool = "alpha", .state = .unsupported });
+    try std.testing.expectEqual(.connected, owner.inspectServer("docs").?.status);
+    try std.testing.expectEqual(.failed, owner.status(0).last);
     try std.testing.expectEqual(opens_before + 1, owner.rows[0].listen.line.opens);
     try std.testing.expectEqual(@as(u64, 0), listening.opens.load(.acquire));
 }

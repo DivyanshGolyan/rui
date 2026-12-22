@@ -8407,7 +8407,7 @@ test "MCP list freshness refreshes on turn opening and fences only on Store fail
         owner.catalog_storage.budget.limit = limit;
         if (turn == 1) {
             try std.testing.expect(run.shared.lifecycle.launchAllowed());
-            try std.testing.expectEqual(.failed, owner.status(0).last);
+            try std.testing.expectEqual(.disconnected, owner.inspectServer("docs").?.status);
             try std.testing.expectEqual(held, used.load(.acquire));
             try std.testing.expect(try testing.hasHostTool(storage, "beta"));
             try std.testing.expect(!try testing.hasHostTool(storage, "gamma"));
