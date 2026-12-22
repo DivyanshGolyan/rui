@@ -2989,7 +2989,7 @@ pub const Store = struct {
             defer lane.inbox.mutex.unlock(self.io);
             if (watch.cutoff != launch.watch.cutoff or !std.mem.eql(u8, &watch.session, &binding.session)) return error.MissingLaunchAuthority;
             try handoff(context, watch);
-            launch.handedOff(lane, event);
+            lane.handedOff(launch, event);
             return;
         }
         const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, lane, .{ binding, ticket, admission });
@@ -3001,7 +3001,7 @@ pub const Store = struct {
         const lane = self.bindTo(&binding.session);
         const launch = try lane.lockLaunch(binding, null, .write);
         defer lane.inbox.mutex.unlock(self.io);
-        if (try send(context)) launch.handedOff(lane, .write);
+        if (try send(context)) lane.handedOff(launch, .write);
     }
 
     fn withActionDispatchHandoffHeld(lane: *Lane, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
@@ -3901,7 +3901,7 @@ pub const Store = struct {
             const original = watch orelse return error.MissingLaunchAuthority;
             if (original.cutoff != launch.watch.cutoff or !std.mem.eql(u8, &original.session, &binding.session)) return error.MissingLaunchAuthority;
             try handoff(context);
-            launch.handedOff(lane, .submit);
+            lane.handedOff(launch, .submit);
             return;
         }
         try self.queue().callHeld(withDispatchHandoffHeld, lane, .{ binding, watch, ticket });
@@ -4442,22 +4442,6 @@ pub const Launch = struct {
         };
     }
 
-    fn handedOff(launch: *Launch, lane: *Lane, event: Event) void {
-        std.debug.assert(launch.accepts(event));
-        const move = !launch.started() and event != .open;
-        launch.state = switch (event) {
-            .submit => .live,
-            .open => .opened,
-            .write => .writing,
-        };
-        if (move) {
-            const saved = launch.*;
-            const protected = &lane.inbox.protected;
-            std.debug.assert(protected.remove(.{ .session = saved.binding.session() }));
-            protected.putAssumeCapacityNoClobber(.live(saved.binding), saved);
-        }
-    }
-
     pub fn started(launch: Launch) bool {
         return launch.state == .live or launch.state == .writing;
     }
@@ -4547,6 +4531,23 @@ pub const Lane = struct {
         lane.inbox.checked = null;
     }
 
+    fn handedOff(lane: *Lane, launch: *Launch, event: Launch.Event) void {
+        std.debug.assert(launch.accepts(event));
+        const move = !launch.started() and event != .open;
+        launch.state = switch (event) {
+            .submit => .live,
+            .open => .opened,
+            .write => .writing,
+        };
+        if (move) {
+            const saved = launch.*;
+            const protected = &lane.inbox.protected;
+            const removed = protected.remove(.{ .session = saved.binding.session() });
+            std.debug.assert(removed);
+            protected.putAssumeCapacityNoClobber(.live(saved.binding), saved);
+        }
+    }
+
     fn authority(lane: *Lane, binding: attempt.LaunchBinding) ?Authority {
         const live = Authority.live(binding);
         if (lane.inbox.protected.contains(live)) return live;
@@ -4570,7 +4571,8 @@ pub const Lane = struct {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         const key = lane.authority(binding) orelse return;
-        std.debug.assert(lane.inbox.protected.remove(key));
+        const removed = lane.inbox.protected.remove(key);
+        std.debug.assert(removed);
         if (successor) |launch| {
             std.debug.assert(std.meta.eql(binding.session(), launch.binding.session()));
             lane.inbox.protected.putAssumeCapacityNoClobber(.{ .session = binding.session() }, launch);
