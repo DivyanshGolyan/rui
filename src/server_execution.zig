@@ -1575,9 +1575,8 @@ fn indexCorpus(storage: *store_module.Store, pace: *corpus_pace.Pace) !corpus_pa
     return pace.finished(try storage.catchUpCorpus());
 }
 
-pub fn drainCorpus(storage: *store_module.Store) !void {
+pub fn drainCorpus(storage: *store_module.Store, until: u64) !void {
     var pace: corpus_pace.Pace = .{};
-    const until = server_host.nowNs(storage.io) +| std.time.ns_per_s;
     while (try indexCorpus(storage, &pace) == .index) {
         if (server_host.nowNs(storage.io) >= until) return;
     }

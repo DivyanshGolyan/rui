@@ -1369,7 +1369,7 @@ fn finishServing(storage: *store_module.Store, failure: *?start_report.Failure, 
     }
     const stop = try result;
     if (stop == .normal and !storage.isFenced()) {
-        server_execution.drainCorpus(storage) catch |err| stderr.print("rui: session search indexing at shutdown failed: {s}\n", .{@errorName(err)});
+        server_execution.drainCorpus(storage, server_host.nowNs(storage.io) +| std.time.ns_per_s) catch |err| stderr.print("rui: session search indexing at shutdown failed: {s}\n", .{@errorName(err)});
     }
 }
 
@@ -1385,10 +1385,7 @@ test "a Host stopping inside the indexing gap leaves no saved message pending" {
     var pace: corpus.Pace = .{};
     try std.testing.expectEqual(corpus.Step.index, pace.step(0, storage.commitGeneration()));
     try std.testing.expectEqual(corpus.Step.current, pace.finished(try storage.catchUpCorpus()));
-    const message = try std.testing.allocator.alloc(u8, 300 * 1024);
-    defer std.testing.allocator.free(message);
-    @memset(message, 'x');
-    try testing.submitTestMessage(&storage, &tmp, "saved", "saved", session.slice(), message);
+    try testing.submitTestMessage(&storage, &tmp, "saved", "saved", session.slice(), "last message");
     try std.testing.expect(pace.step(1, storage.commitGeneration()) == .wait_ns);
     const pending = "SELECT count(*) FROM corpus_publication WHERE key > (SELECT corpus_indexed FROM store)";
     try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
@@ -1397,6 +1394,26 @@ test "a Host stopping inside the indexing gap leaves no saved message pending" {
     try std.testing.expectError(error.EffectAwareShutdown, finishServing(&storage, &failure, error.EffectAwareShutdown));
     try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
     try finishServing(&storage, &failure, .normal);
+    try std.testing.expectEqual(0, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+}
+
+test "indexing at shutdown stops between batches when its time is up and resumes from there" {
+    const testing = store_module.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try testing.configureTestSession(&storage, "index-budget");
+    while (try storage.catchUpCorpus()) {}
+    const message = try std.testing.allocator.alloc(u8, 300 * 1024);
+    defer std.testing.allocator.free(message);
+    @memset(message, 'x');
+    try testing.submitTestMessage(&storage, &tmp, "long", "long", session.slice(), message);
+    const pending = "SELECT count(*) FROM corpus_publication WHERE key > (SELECT corpus_indexed FROM store)";
+    try server_execution.drainCorpus(&storage, 0);
+    try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+    try server_execution.drainCorpus(&storage, std.math.maxInt(u64));
     try std.testing.expectEqual(0, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
 }
 
@@ -1411,7 +1428,7 @@ test "a search indexing failure during shutdown leaves a normal stop successful"
     var failure: ?start_report.Failure = null;
     try finishServing(&storage, &failure, .normal);
     try std.testing.expect(failure == null);
-    try std.testing.expectError(error.CorruptStore, storage.catchUpCorpus());
+    try std.testing.expect(storage.isFenced());
 }
 
 noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
