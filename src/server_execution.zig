@@ -9727,16 +9727,29 @@ test "dispatch recovers deferred MySQL loss and delivers each Message once" {
     try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='succeeded'", .{}));
 }
 
-test "one completion call settles each answer once on its own binding" {
-    try proveCompletions(false);
+test "one completion call settles each answer once on its own binding with or without a lane group" {
+    for ([_]bool{ false, true }) |grouped| {
+        if (grouped and store_module.compiled_lanes < 2) continue;
+        const mapped = try pages.Mapped(PendingOverflowFixture).map();
+        defer mapped.unmap();
+        const fixture = mapped.value;
+        fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+        fixture.initFor(grouped) catch |err| switch (err) {
+            error.SkipZigTest => continue,
+            else => return err,
+        };
+        defer fixture.deinit();
+        defer fixture.work.value.closeLanes(std.testing.io);
+        const owners = try driveCompletions(fixture, grouped);
+        for ([_]struct { owner: AttemptOwner, text: []const u8 }{ .{ .owner = owners[0], .text = "first completed" }, .{ .owner = owners[1], .text = "second completed" } }) |case| {
+            const digest = protocol.contentDigest(case.text);
+            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{case.owner.binding.operation_id}));
+            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id WHERE i.operation_id=?1 AND c.digest=?2 AND c.byte_length=?3", .{ case.owner.binding.operation_id, store_module.testing.Blob{ .bytes = &digest }, case.text.len }));
+        }
+    }
 }
 
-test "a lane group holds both sealed answers and custody through proof" {
-    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
-    try proveCompletions(true);
-}
-
-fn proveCompletions(grouped: bool) !void {
+fn driveCompletions(fixture: *PendingOverflowFixture, grouped: bool) ![2]AttemptOwner {
     var phase: []const u8 = "admit two attempts on lane zero";
     errdefer std.debug.print("settlement phase {s}\n", .{phase});
     const Bodies = struct {
@@ -9750,13 +9763,6 @@ fn proveCompletions(grouped: bool) !void {
         }
     }.body;
     var bodies: Bodies = .{ .first = settleBody("first completed", "first-answer"), .second = settleBody("second completed", "second-answer") };
-    const mapped = try pages.Mapped(PendingOverflowFixture).map();
-    defer mapped.unmap();
-    const fixture = mapped.value;
-    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-    try fixture.initFor(grouped);
-    defer fixture.deinit();
-    defer fixture.work.value.closeLanes(std.testing.io);
     const first = try fixture.admit(0, "settle-first", false);
     const second = try fixture.admit(1, "settle-second", false);
     const peer = try http.testing.Peer.start(std.testing.allocator, .{
@@ -9850,10 +9856,5 @@ fn proveCompletions(grouped: bool) !void {
     try Slots.checkSlotCustodyAgreement(fixture.run.slots.table.entries(), &fixture.execution.custody, null);
     try std.testing.expectEqual(@as(usize, 0), fixture.execution.custody.occupied());
     try std.testing.expect(!fixture.storage.isFenced());
-    phase = "each answer settled on its own binding";
-    for ([_]struct { owner: AttemptOwner, text: []const u8 }{ .{ .owner = first, .text = "first completed" }, .{ .owner = second, .text = "second completed" } }) |case| {
-        const digest = protocol.contentDigest(case.text);
-        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{case.owner.binding.operation_id}));
-        try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id WHERE i.operation_id=?1 AND c.digest=?2 AND c.byte_length=?3", .{ case.owner.binding.operation_id, store_module.testing.Blob{ .bytes = &digest }, case.text.len }));
-    }
+    return .{ first, second };
 }
