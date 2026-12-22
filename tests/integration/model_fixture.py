@@ -369,6 +369,7 @@ class SuccessEndpoint(HeldReplies, TestHTTPServer):
         self.chunk_sizes = (1, 2, 5, 3, 7, 4, 1, 6) if chunk_sizes is None else chunk_sizes
         self.fragmented_bytes = 8 * 1024 if chunk_sizes is None else None
         self.requests = []
+        self.paths = []
         self.request_times = []
         self.lock = threading.Lock()
 
@@ -402,6 +403,7 @@ class SuccessHandler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers["Content-Length"])
         body = self.rfile.read(length)
         with self.server.lock:
+            self.server.paths.append(self.path)
             self.server.requests.append(body)
             self.server.request_times.append(time.monotonic())
             if self.server.responses_by_input is not None:

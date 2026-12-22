@@ -19,7 +19,8 @@ Code and tests own admission and Session configuration; this file keeps only dec
 Possessing or guessing a Session ID grants no access.
 A Skills reload carrying a preset is refused `preset_on_update` before the Store answers `settings_on_reload`, which still refuses one carrying a setting.
 A connection switch exists so a person can move a chat to another account (#2362).
-To use another wire format, create a new Session: V1 has no fork or cross-provider handoff.
+Changing the connection or model can change the API format for the next Message. A reply in progress keeps its original format.
+A Session using a client clock for persistent reasoning requires a connection that supports that same clock (`connection_wire_differs`).
 A fresh Session can import another harness's conversation; until the import is sealed it refuses Messages and new agents under it with `session_importing`, and other agents' messages to it fail.
 The Host transfers that history over three doors (`/v1/history-import-begin`, `-item`, `-seal`), one `transcript/1` item per request, and a reader that crashed resumes from the `next_ordinal` a repeated begin answers.
 An item carries no key of its own: its step, the import and the ordinal, is the key. A reader resumes only through begin: the item at `next_ordinal` lands only what is still missing, and an item before it answers `not_next`.

@@ -585,7 +585,7 @@ def compaction_cases(state, processes, endpoints, releases):
     stop_endpoint(endpoint, endpoints)
 
 
-def host_compaction_case(state, processes, endpoints):
+def host_compaction_case(state, processes, endpoints, releases):
     overflow = encode_sse([{"type": "response.failed", "response": {
         "status": "failed", "error": {"code": "context_length_exceeded"},
     }}], done=False)
@@ -600,13 +600,24 @@ def host_compaction_case(state, processes, endpoints):
     covered, _, _ = sse_answer("host-covered", "host-covered-r", "host-covered-m", "covered answer")
     recovered, _, _ = sse_answer("host-recovered", "host-r", "host-m", "recovered answer")
     switched, _, _ = sse_answer("host-switched", "host-r2", "host-m2", "answer on the new model")
-    endpoint = SuccessEndpoint([covered, overflow, summary, recovered, switched])
+    release = threading.Event()
+    releases.append(release.set)
+    args = {"cmd": "printf ledger-result", "timeout_ms": None, "description": "Print the ledger result"}
+    calls = sse_tool_calls("ledger", [("bash", "ledger-call", json.dumps(args))])
+    running = sse_answer("running", "running-r", "running-m", "finished on Responses")[0]
+    chat = encode_sse([{"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "chat-model",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "answered on Chat"}, "finish_reason": "stop"}]}])
+    back = sse_answer("back", "back-r", "back-m", "back on Responses")[0]
+    endpoint = SuccessEndpoint([covered, overflow, summary, recovered, switched, calls, (running, release), chat, back])
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     endpoints[endpoint] = thread
     thread.start()
-    url = f"http://127.0.0.1:{endpoint.server_port}/responses"
+    base = f"http://127.0.0.1:{endpoint.server_port}"
+    connection = {"name": "chat", "label": "Chat", "base_url": base + "/v1", "credential": {"kind": "none"},
+                  "headers": [], "refusals": [], "assign": [], "models": {"list": "catalog"},
+                  "formats": [{"family": "chat_completions", "dialect": "openai-chat-completions/1", "web_search": False}]}
     store = state / "compaction-host-written"
-    host = start_host(store, url)
+    host = start_host(store, base + "/responses", "--set", "connections=" + json.dumps([connection]))
     processes.append(host)
     session = configure(state, store, "host-config", None, "gpt-6-sol")
     instructions = state / "host-compaction-instructions.txt"
@@ -641,11 +652,56 @@ def host_compaction_case(state, processes, endpoints):
     after = json.loads(endpoint.requests[4])
     assert after["model"] == "gpt-6.1-sol", after
     assert summary_text in texts(after, "assistant") and "covered answer" not in texts(after, "assistant"), after
+
+    def change(key, *args):
+        result = command("session", "configure", "--store", store, "--record", state / f"{key}.json",
+                         "--session", session, "--key", key, *args)
+        assert result["answer"]["status"] == "accepted", result
+
+    change("allow-bash", "--permission-mode", "bypass")
+    message(state, store, "running", session, "check the ledger")
+    wait_for(lambda: len(endpoint.requests) == 7, "Responses continuation after Bash")
+    continuation = history(json.loads(endpoint.requests[6])["input"])
+    output, = [item for item in continuation if item.get("type") == "function_call_output"]
+    assert output["call_id"] == "ledger-call" and "ledger-result" in output["output"], output
+    message(state, store, "queued", session, "next question")
+    assert observe(store, "queued")["state"] == "queued"
+    change("to-chat", "--connection", "chat", "--model", "chat-model")
+    release.set()
+    for key in ("running", "queued"):
+        wait_for(lambda: completed_observation(store, key), key)
+        assert read_result(store, key) == b"answered on Chat"
+    assert endpoint.paths[6:] == ["/responses", "/v1/chat/completions"], endpoint.paths
+    request = json.loads(endpoint.requests[7])
+    assert request["model"] == "chat-model" and "input" not in request, request
+    rows = request["messages"]
+    answers = [part["text"] for row in rows if row["role"] == "assistant" for part in row.get("content") or []]
+    assert summary_text in answers and "covered answer" not in answers, rows
+    assert "finished on Responses" in answers, rows
+    assert [part["text"] for row in rows if row["role"] == "user" for part in row["content"]][-2:] == ["check the ledger", "next question"], rows
+    call, = [call for row in rows for call in row.get("tool_calls", [])]
+    assert call["function"]["name"] == "bash" and json.loads(call["function"]["arguments"]) == args, call
+    assert [row for row in rows if row["role"] == "tool"] == [{"role": "tool", "tool_call_id": call["id"], "content": output["output"]}], rows
+
+    change("back-to-responses", "--connection", "codex", "--model", "gpt-6.1-sol")
+    message(state, store, "back", session, "one more")
+    wait_for(lambda: completed_observation(store, "back"), "answer after switching back")
+    assert read_result(store, "back") == b"back on Responses"
+    assert endpoint.paths[8:] == ["/responses"], endpoint.paths
+    returned = json.loads(endpoint.requests[8])
+    assert returned["model"] == "gpt-6.1-sol" and "answered on Chat" in texts(returned, "assistant"), returned
+    assert summary_text in texts(returned, "assistant") and user_texts(returned)[-1] == "one more", returned
     stop_host(host)
     processes.remove(host)
     with sqlite3.connect(store / "rui.sqlite3") as database:
-        assert database.execute("SELECT purpose,resolution_code FROM model_call ORDER BY operation_id").fetchall() == [
-            (0, "answer"), (0, "context_overflow"), (1, "compacted"), (0, "answer"), (0, "answer")]
+        outcomes = database.execute("SELECT purpose,resolution_code FROM model_call ORDER BY operation_id").fetchall()
+        assert outcomes == [
+            (0, "answer"), (0, "context_overflow"), (1, "compacted"), (0, "answer"), (0, "answer"),
+            (0, "tool_proposals"), (0, "answer"), (0, "answer"), (0, "answer")], outcomes
+        assert database.execute(
+            "SELECT r.codec FROM model_call c JOIN session_revision r ON r.session_ref=c.session_ref "
+            "AND r.revision=c.settings_revision ORDER BY c.operation_id"
+        ).fetchall() == [("openai-responses/2",)] * 7 + [("openai-chat-completions/1",), ("openai-responses/2",)]
     stop_endpoint(endpoint, endpoints)
 
 
@@ -1625,7 +1681,7 @@ def main(mode="all", correlation_case="all"):
                 completed = True
                 return
         if independent or mode == "host-compaction":
-            host_compaction_case(state, processes, endpoints)
+            host_compaction_case(state, processes, endpoints, releases)
             if mode == "host-compaction":
                 completed = True
                 return
