@@ -3984,8 +3984,12 @@ fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admissi
     }
     try std.testing.expect(try unit.admit(.message, preparation, if (current) batch.out.len else 1, null, faults));
     while (!unit.advance()) unit.awaitForTesting();
-    if (unit.lost()) return error.StoreFenced;
     const completed = unit.completion().admission;
+    if (unit.lost()) {
+        try std.testing.expect(lane.host.isFenced());
+        if (attached) return error.StoreFenced;
+        return @import("../queue.zig").Queue.lostAnswer(anyerror!usize, completed.result);
+    }
     for (completed.saved) |saved| batch.add(saved);
     return completed.result;
 }
@@ -4029,6 +4033,8 @@ fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool
     if (faults.attempt_before_commit) {
         try std.testing.expectError(error.InjectedAttemptCommitFailure, admitOnce(&storage, use_unit, faults, mapped.value, &batch));
         try std.testing.expectEqual(@as(usize, 0), batch.items().len);
+        try std.testing.expect(storage.isFenced());
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
         return 0;
     }
     const admitted = try admitOnce(&storage, use_unit, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
