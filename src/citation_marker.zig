@@ -114,6 +114,13 @@ pub fn startsPrintable(byte: u8) bool {
     return byte == ' ' or byte == "【"[0];
 }
 
+pub fn trailingPrintable(bytes: []const u8) ?usize {
+    if (!std.mem.endsWith(u8, bytes, "】")) return null;
+    const from = bytes.len -| printable_limit;
+    const start = from + (std.mem.lastIndexOf(u8, bytes[from..], "【") orelse return null);
+    return if (printable(bytes[start..]) == .drop) start else null;
+}
+
 pub fn printable(bytes: []const u8) Match {
     const text = if (bytes[0] == ' ') bytes[1..] else bytes;
     if (text.len > printable_limit) return .reject;
@@ -146,6 +153,7 @@ test "SUI-167 printable citations require complete bounded source or line refere
     for (accepted) |marker| {
         for (1..marker.len) |end| try std.testing.expectEqual(Match.keep, printable(marker[0..end]));
         try std.testing.expectEqual(Match.drop, printable(marker));
+        try std.testing.expectEqual(@as(?usize, 0), trailingPrintable(marker));
     }
     const literal = [_][]const u8{
         "【†source】",
@@ -160,7 +168,10 @@ test "SUI-167 printable citations require complete bounded source or line refere
         "【1†L2-L3-L4】",
         "【" ++ digits ++ "1†source】",
     };
-    for (literal) |text| try std.testing.expectEqual(Match.reject, printable(text));
+    for (literal) |text| {
+        try std.testing.expectEqual(Match.reject, printable(text));
+        try std.testing.expectEqual(null, trailingPrintable(text));
+    }
 }
 
 const Collect = struct {

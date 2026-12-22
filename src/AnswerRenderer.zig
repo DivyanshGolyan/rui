@@ -328,7 +328,7 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
         if (byte != '\n') {
             self.line_scratch[self.prefix_len] = byte;
             self.prefix_len += 1;
-            if (Block.holdPrefix(self.line_scratch[0..self.prefix_len])) return;
+            if (self.block.holdPrefix(self.line_scratch[0..self.prefix_len])) return;
             return self.flushPrefix(.held);
         }
         try self.flushPrefix(.line_end);
@@ -453,7 +453,7 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
         .thematic_break => try self.safeSlice("───"),
         .list => |marker| {
             const bullet = self.destination == .viewport and marker.unordered;
-            try self.safeSlice(prefix[0..marker.start]);
+            try self.out.writeAll(prefix[0..marker.start]);
             if (bullet) try self.out.writeAll(TerminalText.leader_on);
             try self.transition(.{ .bold = true });
             try self.safeSlice(prefix[marker.start..marker.end]);
@@ -695,7 +695,7 @@ fn flushTable(self: *Renderer) !void {
         if (row != 1) {
             self.table_header = row == 0;
             try self.transition(self.base());
-            try self.safeSlice("  ");
+            try self.out.writeAll("  ");
             try self.transition(.{});
             var cells: Table.Cells = .{ .line = bytes[start..end] };
             var column: usize = 0;
@@ -703,7 +703,7 @@ fn flushTable(self: *Renderer) !void {
                 const width = try self.tableCell(cell, true);
                 if (!cells.done) {
                     try self.transition(self.base());
-                    for (0..widths[column] - width + 2) |_| try self.safe(' ');
+                    try self.out.splatByteAll(' ', widths[column] - width + 2);
                     try self.transition(.{});
                 }
             }
@@ -929,7 +929,7 @@ fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io
             .literal_emphasis = mode == .literal_emphasis,
             .code_bytes = if (self.label_style == .none) &self.code_bytes else null,
         } }) != .prose) return;
-    if (self.label_style != .none) return self.proseText(byte);
+    if (self.label_style != .none) return self.safe(byte);
     const local = (mode == .normal or mode == .bare_only or mode == .literal_emphasis) and before.beforeLocal();
     switch (byte) {
         '[', '!' => if (mode != .bare_only and mode != .bare_web) {
@@ -946,7 +946,7 @@ fn proseByte(self: *Renderer, input: MarkdownLink.Input, mode: LinkMode) (std.Io
         },
         else => {},
     }
-    return self.proseText(byte);
+    return self.safe(byte);
 }
 
 fn renderInlineCode(self: *Renderer, width: usize) !void {
@@ -1009,19 +1009,22 @@ fn renderEmphasizedLabel(self: *Renderer, outer: Style, link: MarkdownLink.Inlin
     } else try self.showText(link.label, target);
 }
 
-fn renderRetained(self: *Renderer, outer: Style, start: usize, end: usize) !void {
-    try self.transition(outer);
+fn renderRetained(self: *Renderer, outer: ?Style, start: usize, end: usize) !void {
+    if (outer) |style| try self.transition(style);
     for (start..end) |i| {
-        if (Inline.bit(&self.syntax_bytes, i)) {
-            try self.transition(outer);
-            continue;
+        const code = Inline.bit(&self.code_bytes, i);
+        if (outer) |parent| {
+            if (Inline.bit(&self.syntax_bytes, i)) {
+                try self.transition(parent);
+                continue;
+            }
+            var style = parent;
+            style.code = code;
+            try self.transition(style);
         }
-        var style = outer;
-        style.code = Inline.bit(&self.code_bytes, i);
-        try self.transition(style);
-        if (style.code) try self.safe(self.span[i]) else try self.proseText(self.span[i]);
+        try self.textByte(self.span[i], code);
     }
-    try self.transition(outer);
+    if (outer) |style| try self.transition(style);
 }
 
 fn base(self: *const Renderer) Style {
@@ -1237,9 +1240,9 @@ fn showBare(self: *Renderer, quoted: bool) !void {
     const length = self.link_len;
     const file = self.link == .local or std.mem.startsWith(u8, self.held[0..length], "file:///");
     const punctuation: []const u8 = if (file) ".,:;!?'\"" else ".,:;!?'\"*";
-    const end = if (quoted) length else trimmedEnd(self.held[0..length], 1, punctuation);
+    const end = if (quoted) length else self.trimmedEnd(self.held[0..length], 1, punctuation);
     const closer = if (quoted) end else self.inline_state.beforeCloser(self.held[0..end]);
-    const label = self.held[0..if (closer < end) trimmedEnd(self.held[0..closer], 1, punctuation) else end];
+    const label = self.held[0..if (closer < end) self.trimmedEnd(self.held[0..closer], 1, punctuation) else end];
     if (self.link == .local and (self.local.route or (self.local.quote != null and !quoted) or LocalCandidate.ambiguous(label))) return self.literalLink(.end);
     if (self.link == .local) if (self.commands) |commands| {
         if (commands.matches(commands.cursor.local, label)) return self.literalLink(.end);
@@ -1256,7 +1259,7 @@ fn showBare(self: *Renderer, quoted: bool) !void {
     for (self.held[label.len..length]) |byte| try self.prose(byte);
 }
 
-fn trimmedEnd(bytes: []const u8, minimum: usize, punctuation: []const u8) usize {
+fn trimmedEnd(self: *const Renderer, bytes: []const u8, minimum: usize, punctuation: []const u8) usize {
     var end = bytes.len;
     const opens = "({[";
     const closes = ")}]";
@@ -1265,14 +1268,18 @@ fn trimmedEnd(bytes: []const u8, minimum: usize, punctuation: []const u8) usize 
         if (std.mem.indexOfScalar(u8, opens, byte)) |index| excess[index] -= 1;
         if (std.mem.indexOfScalar(u8, closes, byte)) |index| excess[index] += 1;
     }
-    while (end > minimum) : (end -= 1) {
+    const filter = self.filtersCitations();
+    while (end > minimum) {
+        if (filter) if (citation_marker.trailingPrintable(bytes[0..end])) |start| {
+            end = start;
+            continue;
+        };
         const last = bytes[end - 1];
         if (std.mem.indexOfScalar(u8, closes, last)) |index| {
             if (excess[index] <= 0) break;
             excess[index] -= 1;
-            continue;
-        }
-        if (std.mem.indexOfScalar(u8, punctuation, last) == null) break;
+        } else if (std.mem.indexOfScalar(u8, punctuation, last) == null) break;
+        end -= 1;
     }
     return end;
 }
@@ -1493,7 +1500,7 @@ fn applyInline(self: *Renderer, input: Inline.Input) (std.Io.Writer.Error || err
                 self.span[self.span_len] = byte;
                 self.span_len += 1;
             },
-            .overflow => if (self.label_style == .none and self.inline_state.streamingEmphasis()) {
+            .overflow => if (self.inline_state.streamingEmphasis()) {
                 const width = self.inline_state.restartEmphasis();
                 self.rewindSource(&.{byte});
                 try self.replaySpanLinks(width, .normal);
@@ -1550,7 +1557,7 @@ fn clearSpan(self: *Renderer) void {
 }
 
 fn emitLiteralSpan(self: *Renderer) !void {
-    try self.safeSlice(self.span[0..self.span_len]);
+    try self.renderRetained(null, 0, self.span_len);
     self.clearSpan();
 }
 
@@ -1608,9 +1615,20 @@ fn replayLiteralTicks(self: *Renderer, bytes: []const u8) !usize {
     return width;
 }
 
-fn proseText(self: *Renderer, byte: u8) !void {
-    if (self.destination != .viewport or !self.assistant or self.line_mode == .indented or
-        (self.printable_len == 0 and !citation_marker.startsPrintable(byte))) return self.safe(byte);
+fn filtersCitations(self: *const Renderer) bool {
+    return self.destination == .viewport and self.assistant and self.line_mode == .prose and
+        self.fence == null and !self.inline_state.streamingCode();
+}
+
+fn safe(self: *Renderer, byte: u8) !void {
+    return self.textByte(byte, self.active_style.code);
+}
+
+fn textByte(self: *Renderer, byte: u8, code: bool) !void {
+    if (code or (self.printable_len == 0 and !citation_marker.startsPrintable(byte)) or !self.filtersCitations()) {
+        try self.flushPrintable();
+        return self.terminal_text.feed(self.out, &.{byte});
+    }
     self.line_scratch[self.printable_len] = byte;
     self.printable_len += 1;
     var pending = self.line_scratch[0..self.printable_len];
@@ -1637,11 +1655,6 @@ fn flushPrintable(self: *Renderer) !void {
 
 fn safeSlice(self: *Renderer, bytes: []const u8) !void {
     for (bytes) |byte| try self.safe(byte);
-}
-
-fn safe(self: *Renderer, byte: u8) !void {
-    try self.flushPrintable();
-    try self.terminal_text.feed(self.out, &.{byte});
 }
 
 test "bounded ordered list prefixes keep their indentation and marker when rendered" {
@@ -1864,6 +1877,8 @@ test "SUI-167 an answer is drawn without the provider's citation markers" {
     }
     try expectRendered("a\u{e200}cite and \u{e200}cite\u{e202}turn0", "a\u{e200}cite and \u{e200}cite\u{e202}turn0");
 
+    const long = @as([span_limit]u8, @splat('x'));
+    const crossing = "*" ++ long[0 .. span_limit - 8].*;
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "Example. 【0†source】 ([clove.fast](https://example.org))", "Example. ([clove.fast](https://example.org))" },
         .{ "a 【0†source】 b", "a b" },
@@ -1879,8 +1894,48 @@ test "SUI-167 an answer is drawn without the provider's citation markers" {
         .{ "a 【0†source】【2†L3】 b", "a b" },
         .{ "a 【0†source【2†L3】 b", "a 【0†source b" },
         .{ "a 【0†source】\n# Head\n- item 【1†L3】", "a\n# Head\n- item" },
+        .{ "10. Item\n    Detail 【0†source】", "10. Item\n    Detail" },
+        .{ "*value 【0†source】**", "*value**" },
+        .{ "- Item\n  \t Detail 【0†source】", "- Item\n  \t Detail" },
+        .{ "10. Item\n\t   Detail 【0†source】", "10. Item\n\t   Detail" },
+        .{ "   12345. Item\n             Detail 【0†source】", "   12345. Item\n             Detail" },
+        .{ "*value 【0†source】 " ++ long ++ " 【1†L2】*", "*value " ++ long ++ "*" },
+        .{ crossing ++ " 【1†L2】 trailing text*", crossing ++ " trailing text*" },
+        .{ "[" ++ crossing ++ " 【1†L2】 trailing text*](/x)", "[" ++ crossing ++ " trailing text*](/x)" },
+        .{ "[*value 【0†source】**](/x)", "[*value**](/x)" },
+        .{ "[*value 【0†source】](/x)", "[*value](/x)" },
+        .{ "[*value 【0†source】 " ++ long ++ " 【1†L2】*](/x)", "[*value " ++ long ++ "*](/x)" },
     };
     for (cases) |case| try expectSameDrawing(case[0], case[1]);
+    inline for (.{ "https://example.org", "/tmp/file.txt" }) |address| {
+        try expectSameDrawing(address ++ "【0†source】", address);
+        try expectSameDrawing(address ++ " 【0†source】 next", address ++ " next");
+        try expectSameDrawing(address ++ "【0†L1】【2†L3-L4】.", address ++ ".");
+        try expectSameDrawing(address ++ ".【0†source】", address ++ ".");
+    }
+    try expectRendered("https://example.org【0†source", "https://example.org【0†source");
+    try expectRendered("/tmp/x【0†source", comptime linked("file:///tmp/x%E3%80%900%E2%80%A0source", "/tmp/x【0†source"));
+    try expectRendered("[x](/tmp/x【0†source】)", comptime linked("file:///tmp/x%E3%80%900%E2%80%A0source%E3%80%91", "x"));
+    try expectRendered("[x](https://example.org【0†source】)", "[x](" ++ comptime linked("https://example.org", "https://example.org") ++ ")");
+    try expectSplitRendering("https://example.org【0†source】", "https://example.org【0†source】");
+    try expectRendered("10. Item\n\t\tCode 【0†source】", "\x1b[1m10.\x1b[0m Item\n\t\tCode 【0†source】");
+    try expectRendered("- Item\n    \tCode 【0†source】", TerminalText.leader_on ++ "\x1b[1m-" ++ TerminalText.leader_off ++ "\x1b[0m Item\n    \tCode 【0†source】");
+    try expectRendered(" \tCode 【0†source】", " \tCode 【0†source】");
+    try expectRendered("*`【0†source】` 【1†L2】", "*\x1b[94m【0†source】\x1b[0m");
+    try expectRendered("[*`【0†source】` 【1†L2】](/x)", comptime linked("file:///x", "*\x1b[0m\x1b[4m\x1b[94m【0†source】\x1b[0m\x1b[4m"));
+    inline for (.{
+        .{ "**", "**" },
+        .{ " " ++ long ++ " `【2†L7】` 【3†L8】*", " " ++ long ++ " `【2†L7】`*" },
+    }) |ending| {
+        const value = "*`【0†source】` 【1†L2】" ++ ending[0];
+        const shown = "*`【0†source】`" ++ ending[1];
+        try expectRendered(value, shown);
+        try expectRendered("[" ++ value ++ "](/x)", comptime linked("file:///x", shown));
+    }
+    try expectRendered(crossing ++ " 【1†L2】 tail*", crossing ++ " tail*");
+    const crossing_code = crossing ++ " `【0†source】` trailing text*";
+    try expectRendered(crossing_code, crossing_code);
+    try expectRendered("[" ++ crossing_code ++ "](/x)", comptime linked("file:///x", crossing_code));
     try expectRendered("`【0†source】`", "\x1b[94m【0†source】\x1b[0m");
     try expectRendered("```\n【0†source】\n```", TerminalText.full_width_on ++ "\x1b[40m【0†source】\n\x1b[0m" ++ TerminalText.full_width_off);
     try expectRendered("**`【0†source】`**", "\x1b[1m\x1b[0m\x1b[1m\x1b[94m【0†source】\x1b[0m\x1b[1m\x1b[0m");
