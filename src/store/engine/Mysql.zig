@@ -638,7 +638,7 @@ fn awaitLanes(lanes: []const *Mysql) Settled {
             const arrived = lane.answered() catch |err| return .{ .lane = index, .failure = err };
             if (arrived) return .{ .lane = index, .failure = null };
         }
-        wire.Connection.awaitAnyReadable(connections[0..lanes.len], .{}) catch {};
+        wire.Connection.awaitAnyReadable(connections[0..lanes.len], null) catch {};
     }
 }
 

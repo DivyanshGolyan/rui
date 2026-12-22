@@ -122,7 +122,7 @@ pub const Connection = struct {
     meter: if (metered) ?Meter else void,
     inbox: [mysql.receive_buffer_min]u8,
     overflow: ?[]u8,
-    probe: ?struct { client: mysql.Client, consumed: usize, deadline_ns: u64 },
+    probe: ?struct { client: mysql.Client, consumed: usize, deadline_ns: ?u64 },
     in_start: usize,
     in_end: usize,
     send_buffer: [prefix_len + batch_bytes]u8,
@@ -450,9 +450,13 @@ pub const Connection = struct {
     }
 
     pub fn arrived(self: *Connection) Error!bool {
+        return self.arrivedAt(Waker.nowNs());
+    }
+
+    fn arrivedAt(self: *Connection, now_ns: u64) Error!bool {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
-        if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0, .deadline_ns = Waker.afterMs(self.deadline_ms) };
+        if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0, .deadline_ns = now_ns + @as(u64, self.deadline_ms) * std.time.ns_per_ms };
         const probe = &self.probe.?;
         while (try self.flushPending(&self.ciphertext) == .done) {
             var rest: []const u8 = self.receiveBuffer()[self.in_start + probe.consumed .. self.in_end];
@@ -460,54 +464,48 @@ pub const Connection = struct {
             probe.consumed = self.in_end - self.in_start - rest.len;
             if (try self.fill() != .done) break;
         }
-        if (Waker.nowNs() >= probe.deadline_ns) return error.DeadlineExceeded;
+        if (probe.deadline_ns) |deadline| if (now_ns >= deadline) return error.DeadlineExceeded;
         return false;
     }
 
     pub fn awaitReadable(self: *Connection) Error!void {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
-        if (self.probe == null) return self.wait(self.receiveInterest().events());
-        try awaitAnyReadable(&.{self}, .{});
+        try self.wait(self.receiveInterest().events());
+        if (self.probe) |*probe| probe.deadline_ns = null;
     }
 
     pub const max_awaited = Waker.max_sockets;
 
-    pub fn awaitAnyReadable(connections: []const *Connection, initial: Waker.Wait) Error!void {
+    pub fn awaitAnyReadable(connections: []const *Connection, dispatch: ?Waker.Wait) Error!void {
         std.debug.assert(connections.len <= max_awaited);
-        var interest = initial;
+        var interest: Waker.Wait = dispatch orelse .{};
         for (connections) |connection| {
             std.debug.assert(!connection.lost);
-            interest.add(connection.fd, connection.receiveInterest().events(), connection.probe.?.deadline_ns);
+            const probe = &connection.probe.?;
+            if (dispatch == null) probe.deadline_ns = null;
+            interest.add(connection.fd, connection.receiveInterest().events(), probe.deadline_ns orelse Waker.afterMs(connection.deadline_ms));
         }
+        errdefer for (connections) |connection| {
+            connection.lost = true;
+        };
+        const ready = try pollAnswers(&interest, connections);
+        if (dispatch == null and !ready) return error.DeadlineExceeded;
+    }
+
+    fn pollAnswers(interest: *Waker.Wait, connections: []const *Connection) Error!bool {
         if (comptime metered) {
             for (connections) |connection| {
                 if (connection.meter) |*meter| {
                     if (meter.wait_ns) |wait_ns| {
                         const started = std.Io.Clock.awake.now(meter.io);
                         defer wait_ns.* += @intCast(started.durationTo(std.Io.Clock.awake.now(meter.io)).toNanoseconds());
-                        return pollAnswers(&interest, connections);
+                        return interest.poll();
                     }
                 }
             }
         }
-        return pollAnswers(&interest, connections);
-    }
-
-    fn pollAnswers(interest: *Waker.Wait, connections: []const *Connection) Error!void {
-        const ready = interest.poll() catch |err| {
-            for (connections) |connection| connection.lost = true;
-            return err;
-        };
-        const now = Waker.nowNs();
-        var expired = false;
-        for (connections) |connection| {
-            if (connection.probe.?.deadline_ns > now) continue;
-            if (ready and interest.isReady(connection.fd)) continue;
-            connection.lost = true;
-            expired = true;
-        }
-        if (expired) return error.DeadlineExceeded;
+        return interest.poll();
     }
 
     pub fn batchRoom(self: *const Connection) usize {
@@ -1479,7 +1477,7 @@ test "an answer on one of two connections wakes the wait, and the other keeps wa
         var lanes = [_]*Connection{ quiet, answering };
         std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         while (!(answering.arrived() catch |err| break :drive err)) {
-            Connection.awaitAnyReadable(&lanes, .{}) catch |err| break :drive err;
+            Connection.awaitAnyReadable(&lanes, null) catch |err| break :drive err;
         }
         std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         break :drive {};
@@ -1524,7 +1522,7 @@ test "a lost connection fails only its lane in the wait" {
         std.testing.expect(!(closing.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         close_now.set(std.testing.io);
-        Connection.awaitAnyReadable(&lanes, .{}) catch |err| break :drive err;
+        Connection.awaitAnyReadable(&lanes, null) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, closing.arrived()) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!holding.lost) catch |err| break :drive err;
@@ -1592,12 +1590,15 @@ test "a silent deadline loses only the expired lane across dispatch wakes" {
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expectEqual(Connection.Progress.readable, second.receiveInterest()) catch |err| break :drive err;
         first.probe.?.deadline_ns = 0;
-        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
-        std.testing.expectError(error.ConnectionLost, first.arrived()) catch |err| break :drive err;
+        Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+        std.testing.expect(!first.lost) catch |err| break :drive err;
+        std.testing.expectError(error.DeadlineExceeded, first.arrived()) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         second.probe.?.deadline_ns = 0;
         wake.wake();
-        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
+        Connection.awaitAnyReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+        std.testing.expect(!second.lost) catch |err| break :drive err;
+        std.testing.expectError(error.DeadlineExceeded, second.arrived()) catch |err| break :drive err;
         std.testing.expect(second.lost) catch |err| break :drive err;
         var still_pending = wake.waitUntil(0);
         std.testing.expect(still_pending.poll() catch |err| break :drive err) catch |err| break :drive err;
@@ -1635,6 +1636,66 @@ test "the end of the stream mid-result loses the connection for every later call
     };
     try peer.join();
     try driven;
+}
+
+test "a fragmented answer renews each synchronous wait and a dispatch rescan reads before expiry" {
+    const query = mysql.cached_tcp.chunks[3][1];
+    const answer = mysql.cached_tcp.chunks[4][1];
+    for ([_]enum { single, set, dispatch }{ .single, .set, .dispatch }) |driver| {
+        var parts: [3]std.Io.Event = @splat(.unset);
+        const steps = cached_login ++ [_]Peer.Step{
+            .{ .expect = query },
+            .{ .hold = &parts[0] },
+            .{ .send = answer[0..1] },
+            .{ .hold = &parts[1] },
+            .{ .send = answer[1 .. answer.len - 1] },
+            .{ .hold = &parts[2] },
+            .{ .send = answer[answer.len - 1 ..] },
+            .{ .expect = &quit },
+        };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [128]u8 = undefined;
+        const path = try tmpSocket(&tmp, &buffer);
+        var peer = try Peer.unix(path, &steps);
+        const connection = try std.testing.allocator.create(Connection);
+        defer std.testing.allocator.destroy(connection);
+        try peer.start();
+        const driven: anyerror!void = drive: {
+            defer for (&parts) |*part| part.set(std.testing.io);
+            openCached(connection, path, 10_000) catch |err| break :drive err;
+            defer connection.close();
+            connection.query(query[5..]) catch |err| break :drive err;
+            std.testing.expect(!(connection.arrivedAt(0) catch |err| break :drive err)) catch |err| break :drive err;
+            var fds = [_]std.c.pollfd{.{ .fd = connection.fd, .events = std.c.POLL.IN, .revents = 0 }};
+            for ([_]usize{ 1, answer.len - 1 }, 1..) |end, index| {
+                parts[index - 1].set(std.testing.io);
+                while (connection.in_end - connection.in_start < end) {
+                    switch (driver) {
+                        .single => connection.awaitReadable() catch |err| break :drive err,
+                        .set => Connection.awaitAnyReadable(&.{connection}, null) catch |err| break :drive err,
+                        .dispatch => if (std.c.poll(&fds, 1, 10_000) != 1) break :drive error.NoAnswer,
+                    }
+                    const seconds: u64 = if (driver == .dispatch) 3 else 6;
+                    std.testing.expect(!(connection.arrivedAt(index * seconds * std.time.ns_per_s) catch |err| break :drive err)) catch |err| break :drive err;
+                }
+            }
+            if (driver == .dispatch) {
+                var wake = Waker.init() catch |err| break :drive err;
+                defer wake.deinit();
+                wake.wake();
+                Connection.awaitAnyReadable(&.{connection}, wake.waitUntil(0)) catch |err| break :drive err;
+                std.testing.expect(!connection.lost) catch |err| break :drive err;
+            }
+            parts[2].set(std.testing.io);
+            if (std.c.poll(&fds, 1, 10_000) != 1) break :drive error.NoAnswer;
+            std.testing.expect(connection.arrivedAt(18 * std.time.ns_per_s) catch |err| break :drive err) catch |err| break :drive err;
+            while (!connection.isReady()) _ = connection.next() catch |err| break :drive err;
+            break :drive {};
+        };
+        try peer.join();
+        try driven;
+    }
 }
 
 test "an answer has arrived only once its last packet is buffered, read without waiting" {
