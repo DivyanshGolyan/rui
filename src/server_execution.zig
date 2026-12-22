@@ -1068,7 +1068,7 @@ const Home = struct {
         const kind: store_module.ModelAdmissionKind = if (found.message and (home.prefer_message or !found.continuation))
             (if (paused) .open_turn_message else .message)
         else if (found.continuation) .tool_continuation else return false;
-        home.tokens = AdmissionLanes.reserveWidth(run, @min(4, store_module.cohort_max));
+        home.tokens = AdmissionLanes.reserveWidth(run, store_module.Store.AdmissionUnit.limit);
         if (home.tokens.width == 0) return false;
         var started = false;
         defer if (!started) home.tokens.settle(run, &.{}, &home.scratch.model_preparation, .retire);

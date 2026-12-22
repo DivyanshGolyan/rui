@@ -1327,3 +1327,71 @@ test "store.mysql lane settlement refuses a stale binding on one lane and leaves
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
     try std.testing.expect(!storage.isFenced());
 }
+
+test "a one-lane model write finishes before a waiting client succeeds or fails" {
+    const Jobs = struct {
+        storage: *Store,
+        settlement: ?AttemptBinding,
+        output: *shared_fixtures.TestOutput,
+        command: *const wire_request.ConfigureCommand,
+        fail_client: bool,
+        host_result: anyerror!void = undefined,
+        client_result: anyerror!void = undefined,
+
+        fn host(jobs: *@This()) void {
+            const deferred = jobs.storage.queue().deferOnThisThread();
+            defer deferred.end();
+            jobs.host_result = jobs.writeModel();
+        }
+
+        fn writeModel(jobs: *@This()) !void {
+            if (jobs.settlement) |binding| return jobs.storage.settleModelSuccess(binding, &jobs.output.output, .{});
+            try std.testing.expect(try jobs.storage.admitModelAttempt(.message, .{}) != null);
+        }
+
+        fn client(jobs: *@This()) void {
+            jobs.client_result = jobs.configure();
+        }
+
+        fn configure(jobs: *@This()) !void {
+            const reply = try jobs.storage.configure(jobs.command, .{ .before_commit = jobs.fail_client, .rollback_failure = jobs.fail_client });
+            try std.testing.expect(if (jobs.fail_client) reply == .infrastructure_failure else reply == .accepted);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |settle| for ([_]bool{ false, true }) |fail_client| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch {};
+                const session = try configureTestSession(&storage, "host-write");
+                try submitTestMessage(&storage, &tmp, "host-message", "host-message", session.slice(), "run");
+                const binding = if (settle) (try storage.admitNextModelAttempt(.{})).?.permit.binding else null;
+                var output: shared_fixtures.TestOutput = .{};
+                try output.openMessage(&tmp, "host-output", "done");
+                defer output.close();
+                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+                const command = try completeConfiguration("waiting-client", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
+                var jobs: @This() = .{ .storage = &storage, .settlement = binding, .output = &output, .command = &command, .fail_client = fail_client };
+                const generation = storage.commitGeneration();
+                const queue = storage.queue();
+                queue.borrow();
+                const first = try std.Thread.spawn(.{}, host, .{&jobs});
+                @import("../queue.zig").waitQueued(queue, 1);
+                const second = try std.Thread.spawn(.{}, client, .{&jobs});
+                @import("../queue.zig").waitQueued(queue, 2);
+                queue.giveBack();
+                first.join();
+                second.join();
+                try jobs.host_result;
+                try jobs.client_result;
+                try std.testing.expectEqual(fail_client, storage.isFenced());
+                try std.testing.expectEqual(generation + 1 + @as(u64, @intFromBool(!fail_client)), storage.commitGeneration());
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(settle)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+            };
+        }
+    };
+    try store_testing.forEachEngine(Jobs.run);
+}

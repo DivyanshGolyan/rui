@@ -2116,22 +2116,23 @@ pub const Store = struct {
     pub const AdmissionUnit = struct {
         const T = model_admission_domain.AdmitModel;
         const Group = T.Group;
+        pub const limit = @min(4, transition.cohort_max);
         timing: ?*Faults.AdmissionTiming,
         run: Group.Resumable,
         entry: Entry,
         starting: ?T.Starting = null,
-        inputs: [transition.cohort_max]T.Input,
-        contexts: [transition.cohort_max]T.Context,
-        picks: [transition.cohort_max]ready_set.Pick,
-        answers: [transition.cohort_max]Group.Answer,
-        admitted: [transition.cohort_max]AttemptAdmission,
+        inputs: [limit]T.Input,
+        contexts: [limit]T.Context,
+        picks: [limit]ready_set.Pick,
+        answers: [limit]Group.Answer,
+        admitted: [limit]AttemptAdmission,
         width: usize = 0,
         n: usize = 0,
         fallback: bool = false,
         result: anyerror!usize = 0,
 
         pub fn begin(slot: *AdmissionUnit, lane: *Lane, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize, start: ?historical_domain.RequestStart, faults: Faults) bool {
-            std.debug.assert(width > 0 and width <= 4);
+            std.debug.assert(width > 0 and width <= limit);
             if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(lane.host.io);
             slot.* = .{ .timing = faults.admission_timing, .run = undefined, .entry = undefined, .inputs = undefined, .contexts = undefined, .picks = undefined, .answers = undefined, .admitted = undefined };
             slot.entry = enter(lane, .none) catch |err| {
@@ -2144,7 +2145,7 @@ pub const Store = struct {
                 return false;
             }
             slot.starting = lane.requestStarting(start);
-            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, null, preparation, if (slot.starting) |*value| value else null, slot.picks[0..@min(width, slot.picks.len)], &slot.inputs, &slot.contexts);
+            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, null, preparation, if (slot.starting) |*value| value else null, slot.picks[0..width], &slot.inputs, &slot.contexts);
             if (members.len == 0) {
                 slot.entry.release();
                 return false;
@@ -2230,7 +2231,7 @@ pub const Store = struct {
         var work = first_work;
         while (true) {
             const lane = try self.modelLane(work);
-            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
+            switch (try self.queue().writeOwned(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
                 .done => |n| {
                     if (n != 0) try self.markTurnServed(lane);
                     if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
@@ -2813,11 +2814,10 @@ pub const Store = struct {
         saving: content_parts.Saving,
         stopped: content_parts.Saving,
         captures: agents_md_domain.Saving,
-        input: Settle.Input,
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
             try item.result.value.save(&slot.saving);
             slot.captures = .{ .candidates = item.result.agents_md };
-            slot.input = .{
+            slot.t = .{ .input = .{
                 .binding = item.binding,
                 .code = item.code,
                 .evidence = item.result.evidence,
@@ -2830,8 +2830,7 @@ pub const Store = struct {
                 .captures = &slot.captures,
                 .io = self.io,
                 .claimant = item.result.claimant,
-            };
-            slot.t = .{ .input = slot.input };
+            } };
         }
     };
 
@@ -3814,11 +3813,10 @@ pub const Store = struct {
         run: transition.Run(Settle),
         t: Settle,
         scratch: model_settlement_domain.SettlementScratch,
-        input: Settle.Input,
 
         pub fn finish(slot: *OutputUnit, lane: *Lane) void {
             slot.run.finishUnit();
-            if (!lane.engine.batches()) if (slot.input.bash) |reserved| {
+            if (!lane.engine.batches()) if (slot.t.input.bash) |reserved| {
                 _ = bashWatchedFrom(lane, reserved.out, slot.run.answer catch return);
             };
         }
@@ -3826,14 +3824,16 @@ pub const Store = struct {
         pub fn init(slot: *OutputUnit, self: *Store, item: SettleItem) !void {
             if (item.bash) |reserved| try action_domain.validateTimeout(reserved.timeout_ms);
             EntryTrace.fromSettlement(item.faults.settlement_trace).mark(.requested);
-            slot.input = .{ .io = self.io, .binding = item.binding, .output = item.output, .faults = item.faults, .scratch = &slot.scratch, .bash = item.bash };
-            slot.t = .{ .input = slot.input };
+            slot.t = .{ .input = .{ .io = self.io, .binding = item.binding, .output = item.output, .faults = item.faults, .scratch = &slot.scratch, .bash = item.bash } };
         }
     };
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?action_domain.BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessWatched, self.bindTo(&binding.session), .{ binding, output, imported, faults, reservation });
+        const lane = self.bindTo(&binding.session);
+        const args = .{ binding, output, imported, faults, reservation };
+        if (imported != null) return self.queue().write(settleModelSuccessWatched, lane, args);
+        return self.queue().writeOwned(settleModelSuccessWatched, lane, args, null);
     }
 
     fn settleModelSuccessWatched(

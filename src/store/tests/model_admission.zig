@@ -4003,10 +4003,10 @@ fn loseWarmAdmission(lane: *store_core.Lane, preparation: *model_admission_domai
     attempts.* += 1;
     if (attempts.* > 1) return;
     const T = model_admission_domain.AdmitModel;
-    var picks: [4]ready_set.Pick = undefined;
-    var contexts: [4]T.Context = undefined;
-    var inputs: [4]T.Input = undefined;
-    var answers: [4]T.Group.Answer = undefined;
+    var picks: [Store.AdmissionUnit.limit]ready_set.Pick = undefined;
+    var contexts: [Store.AdmissionUnit.limit]T.Context = undefined;
+    var inputs: [Store.AdmissionUnit.limit]T.Input = undefined;
+    var answers: [Store.AdmissionUnit.limit]T.Group.Answer = undefined;
     const cohort = T.Input.cohort(lane, .message, null, preparation, null, picks[0..width], &inputs, &contexts);
     try std.testing.expectEqual(width, cohort.len);
     _ = try @import("../transition.zig").applyGroup(lane, T, cohort, &answers, T.Input.options(cohort, .{}));
@@ -4136,11 +4136,11 @@ test "a warm one-lane unit admission matches the single-lane batch admission" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const width = @import("../transition.zig").cohort_max;
-            for ([_]usize{ 1, 2, @min(width, 4) }) |count| {
+            for ([_]usize{ 1, 2, Store.AdmissionUnit.limit }) |count| {
                 const admitted = try expectUnitMatchesBatch(case, count, .warm, .{});
                 try std.testing.expect(admitted >= 1 and admitted <= count);
             }
-            if (width > 4) {
+            if (width > Store.AdmissionUnit.limit) {
                 var ids: [width]change_ring.Id = undefined;
                 var out: [width]model_admission_domain.AttemptAdmission = undefined;
                 const admitted = try admitFixture(case, width, false, .warm, .{}, &ids, &out);
@@ -4315,4 +4315,59 @@ test "store.mysql cohort write binds each lane's pending admissions through the 
     errdefer std.debug.print("MySQL plan for the cohort bind:\n{s}", .{plan});
     try std.testing.expect(std.mem.indexOf(u8, plan, "Index lookup on admission using admission_session_order (session_ref=batch.`session`") != null);
     try std.testing.expect(std.mem.indexOf(u8, plan, "scan on admission") == null);
+}
+
+test "store.mysql registered unit admission keeps only proven Session reservations" {
+    if (store_core.compiled_lanes < 2 or Store.AdmissionUnit.limit < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    const Case = enum { full, partial, stale, failed, lost };
+    for (std.enums.values(Case)) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch {};
+        const first = try configurePendingSession(&storage, &tmp, 0, "reserved-first");
+        const second = try configurePendingSession(&storage, &tmp, 0, "reserved-second");
+        const lane = &storage.lanes()[0];
+        _ = try storage.dispatchWork(false, .fromFree(2, true));
+        if (case == .stale) {
+            try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{first.slice()});
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+        }
+        if (case == .partial) storage.passAlone(true);
+        if (case == .lost) store_testing.engineOf(lane).mysql.state.testing_drop = .before_commit;
+        var wake = try @import("../../DispatchWake.zig").init();
+        defer wake.deinit();
+        var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+        unit.attach(wake.sender());
+        defer {
+            unit.stop();
+            unit.detach();
+        }
+        var prep: model_admission_domain.AdmissionPreparation = .{};
+        defer prep.deinit();
+        try std.testing.expect(try unit.admit(.message, &prep, 2, null, .{ .attempt_before_commit = case == .failed }));
+        const both_reserved = storage.messageAvailability(first.slice()) == .busy and storage.messageAvailability(second.slice()) == .busy;
+        while (!unit.advance()) unit.awaitForTesting();
+        try std.testing.expect(both_reserved);
+        const completed = unit.completion().admission;
+        const lost = case == .failed or case == .lost;
+        try std.testing.expectEqual(lost, unit.lost());
+        try std.testing.expectEqual(lost, storage.isFenced());
+        if (case == .failed) try std.testing.expectError(error.InjectedAttemptCommitFailure, completed.result);
+        const expected: usize = switch (case) {
+            .full => 2,
+            .partial, .stale => 1,
+            .failed, .lost => 0,
+        };
+        try std.testing.expectEqual(expected, lane.inbox.protected.count());
+        try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+        if (!lost) {
+            try std.testing.expectEqual(expected, try completed.result);
+            try std.testing.expectEqual(expected, completed.saved.len);
+            try std.testing.expectEqual(case != .stale, storage.messageAvailability(first.slice()) == .busy);
+            try std.testing.expectEqual(case != .partial, storage.messageAvailability(second.slice()) == .busy);
+        }
+        for (completed.saved) |answer| try std.testing.expectEqual(!lost, lane.authorized(answer.permit.binding));
+    }
 }

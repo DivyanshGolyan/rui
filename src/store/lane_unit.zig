@@ -174,7 +174,7 @@ pub const Unit = struct {
         admission: Store.AdmissionUnit,
         page: history.PageUnit,
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
-        seal: struct { t: history.RecordSeal, input: history.RecordSeal.Input, run: transition.Run(history.RecordSeal) },
+        seal: struct { t: history.RecordSeal, run: transition.Run(history.RecordSeal) },
         model: Store.OutputUnit,
         action: Store.ActionUnit,
     };
@@ -379,8 +379,7 @@ pub const Unit = struct {
         if (question == .record_seal) {
             u.select(.seal);
             const seal = &u.work.seal;
-            seal.input = page.sealInput();
-            seal.t = .{ .input = seal.input };
+            seal.t = .{ .input = page.sealInput() };
             u.beginWrite(seal, .{});
         } else {
             u.select(.query);
