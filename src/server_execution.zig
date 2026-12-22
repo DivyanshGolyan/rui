@@ -5262,7 +5262,7 @@ test "cancelled authentication holds custody until the worker answers" {
         try std.testing.expectEqual(@as(u64, 4), host.scratch_used.load(.acquire));
         try std.testing.expect(execution_state.custody.reserve() == null);
         if (ready) {
-            try auth.testing.lease(&worker, path, scratch);
+            try auth.testing.lease(&worker, credentials, path, scratch);
         } else auth.testing.stage(&worker, .{ .failed = .{ .err = error.AuthenticationFailed } });
         try std.testing.expect(advanceAuthentication(&run, &reactor, .{ .slot = slot, .active = &slot.model_authenticating }, &request));
         try std.testing.expect(slot.* == .free);
@@ -5592,7 +5592,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try auth.testing.lease(&worker, path, scratch);
+    try auth.testing.lease(&worker, credentials, path, scratch);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(auth.testing.idle(&worker) and work.auth == .none);
     try std.testing.expect(reactor.listings.get(kind) != null and work.credential != null);
@@ -5607,7 +5607,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try auth.testing.lease(&worker, path, scratch);
+    try auth.testing.lease(&worker, credentials, path, scratch);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(auth.testing.idle(&worker) and work.auth == .none and !reactor.listingPending());
     try std.testing.expect(work.credential == null and work.response == null);
