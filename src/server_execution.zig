@@ -980,7 +980,7 @@ test {
 
 const SettlementLoan = union(enum) {
     model: ?SettleEntry,
-    action: struct { slot: usize, result: *tool_result.Result, arena: std.heap.ArenaAllocator },
+    action: struct { slot: usize, result: *tool_result.Result, instructions: agents_md.Unshown },
 
     fn finish(loan: *SettlementLoan, native: *NativeTurn, completed: store_module.LaneUnit.Result, lost: bool, draining: bool) !void {
         const run = native.run;
@@ -1002,7 +1002,7 @@ const SettlementLoan = union(enum) {
             .action => |*a| {
                 const slot = run.slots.at(loan.action.slot);
                 std.debug.assert(std.meta.eql(a.binding, slot.bash.attempt.binding));
-                defer loan.action.arena.deinit();
+                defer loan.action.instructions.deinit();
                 defer loan.action.result.destroy();
                 const settled = a.result;
                 loan.action.result.settleRetention(if (settled) |resolved| resolved.kept else |_| false);
@@ -1189,9 +1189,9 @@ const Home = struct {
         var parked = false;
         defer if (!parked) result.destroy();
         const saved = materializeBashResult(run, slot, result) orelse return true;
-        loan.* = .{ .action = .{ .slot = active.attempt.token.index, .result = result, .arena = .init(run.shared.allocator) } };
-        defer if (!parked) loan.action.arena.deinit();
-        const reached = reachedAgentsMd(run, loan.action.arena.allocator(), active.execution.session.slice(), &active.execution.named);
+        loan.* = .{ .action = .{ .slot = active.attempt.token.index, .result = result, .instructions = .init(run.shared.allocator) } };
+        defer if (!parked) loan.action.instructions.deinit();
+        const reached = reachedAgentsMd(run, &loan.action.instructions, &active.execution.named);
         errdefer {
             result.settleRetention(false);
             closeBashDelivery(run, slot);
@@ -1201,7 +1201,8 @@ const Home = struct {
             .binding = binding,
             .code = saved.code,
             .faults = run.shared.probes.storeFaults(.action_result),
-            .result = .{ .value = saved.value, .agents_md = reached, .evidence = bashResultEvidence(saved.code) },
+            .reached = reached,
+            .result = .{ .value = saved.value, .evidence = bashResultEvidence(saved.code) },
         } });
         parked = true;
         return true;
@@ -3313,9 +3314,12 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const materialized = materializeBashResult(run, slot, result) orelse return;
     const code = materialized.code;
     const value = materialized.value;
-    var reached_memory: std.heap.ArenaAllocator = .init(run.shared.allocator);
-    defer reached_memory.deinit();
-    const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &active.execution.named);
+    var instructions = agents_md.Unshown.init(run.shared.allocator);
+    defer instructions.deinit();
+    const reached = if (reachedAgentsMd(run, &instructions, &active.execution.named) != null)
+        instructions.collect(run.shared.store, active.execution.session.slice()) catch &.{}
+    else
+        &.{};
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
     const resolution: action_attempt.Resolution = .{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached, .evidence = bashResultEvidence(code) } };
@@ -3328,14 +3332,12 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     closeBashDelivery(run, slot);
 }
 
-fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Named) []const store_module.AgentsMdCandidate {
+fn reachedAgentsMd(run: *Run, instructions: *agents_md.Unshown, named: *const bash_paths.Named) ?*store_module.ReachedAgentsMd {
     var out: [bash_paths.max_paths][]const u8 = undefined;
     const places = named.list(&out);
-    if (places.len == 0 or !run.shared.lifecycle.launchAllowed()) return &.{};
+    if (places.len == 0 or !run.shared.lifecycle.launchAllowed()) return null;
     const io = run.shared.io;
-    const limits = agents_md.bashLimits(io);
-    if (run.homes.len != 0) return agents_md.candidates(arena, io, places, .{ .deadline = limits.deadline }) catch &.{};
-    return (agents_md.unshown(arena, io, run.shared.store, session, places, limits) catch null) orelse &.{};
+    return instructions.prepare(io, places, agents_md.bashLimits(io)) catch null;
 }
 
 const MaterializedBashResult = struct {
@@ -10096,7 +10098,7 @@ fn driveCompletions(fixture: *PendingOverflowFixture, grouped: bool) ![17]Attemp
     return owners;
 }
 
-fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_module.ActionAttemptBinding, comptime label: []const u8) !void {
+fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_module.ActionAttemptBinding, comptime label: []const u8, line: []const u8) !void {
     const io = std.testing.io;
     const run = &fixture.run;
     const token = run.slots.take().?;
@@ -10113,7 +10115,7 @@ fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_
     try command.checkRetired();
     try command.session.set(&binding.session);
     var places: bash_paths.Places = .{};
-    places.scan("cat sub/AGENTS.md", fixture.path(), null);
+    places.scan(line, fixture.path(), null);
     command.named = try .keep(std.testing.allocator, &places);
     const output = try fixture.tmp.dir.createFile(io, label ++ ".out", .{ .read = true });
     const bytes: [24_000]u8 = @splat('x');
@@ -10153,7 +10155,24 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
         const first = try testing.hostSchedule.admitBash(db, tmp, one.slice(), "first");
         const second = try testing.hostSchedule.admitBash(db, tmp, two.slice(), "second");
         const other = try testing.hostSchedule.admitBash(db, tmp, peer.slice(), "other");
-        try testing.submitTestMessageBound(db, tmp, "seen", "seen", two.slice(), "meanwhile", .{ .agents_md = &.{.{ .directory = fixture.path(), .text = "previous" }} });
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var seen: [14]store_module.AgentsMdCandidate = undefined;
+        seen[0] = .{ .directory = fixture.path(), .text = "previous" };
+        var line: std.Io.Writer.Allocating = .init(arena);
+        try line.writer.writeAll("cat");
+        const large = try arena.alloc(u8, agents_md.max_file_bytes);
+        @memset(large, 'x');
+        for (seen[1..], 0..) |*file, i| {
+            const name = try std.fmt.allocPrint(arena, "seen{d}", .{i});
+            try tmp.dir.createDir(io, name, .fromMode(0o700));
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ name, agents_md.file_name }), .data = large });
+            file.* = .{ .directory = try std.fs.path.join(arena, &.{ fixture.path(), name }), .text = "previous" };
+            try line.writer.print(" {s}/AGENTS.md", .{name});
+        }
+        try line.writer.writeAll(" sub/AGENTS.md");
+        try testing.submitTestMessageBound(db, tmp, "seen", "seen", two.slice(), "meanwhile", .{ .agents_md = &seen });
         const home = try std.testing.allocator.create(Home);
         defer std.testing.allocator.destroy(home);
         home.* = .{ .link = .{ .unit = .{ .lane = &db.lanes()[0] } }, .scratch = &fixture.work.value.lane0 };
@@ -10175,8 +10194,8 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
         const Delay = @TypeOf(unit.closing.delay);
         Delay.watch(@TypeOf(unit.closing));
         defer _ = Delay.stop();
-        try stageGroupBash(fixture, home, first, "first");
-        try stageGroupBash(fixture, home, second, "second");
+        try stageGroupBash(fixture, home, first, "first", "cat sub/AGENTS.md");
+        try stageGroupBash(fixture, home, second, "second", line.written());
         for (0..2) |_| {
             try std.testing.expect(try home.complete(&native));
             while (unit.phase == .running) {
@@ -10185,6 +10204,8 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
             }
             try std.testing.expect(unit.held());
         }
+        const reached = unit.retained.members()[1].action.input.reached.?;
+        try tmp.dir.writeFile(io, .{ .sub_path = "sub/AGENTS.md", .data = "edited after settlement" });
         const ticket = unit.retained.ticket.?;
         if (case == .own_loss) testing.engineOf(unit.lane).mysql.state.testing_drop = .before_commit;
         try std.testing.expect(!unit.advance());
@@ -10197,6 +10218,9 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
             try std.testing.expect(sibling.lost() and db.isFenced());
         }
         while (!unit.advance()) unit.awaitForTesting();
+        const frozen = try reached.files();
+        try std.testing.expectEqual(1, frozen.len);
+        try std.testing.expect(std.mem.indexOf(u8, frozen[0].text, "unseen") != null);
         const saved = case != .own_loss;
         try std.testing.expectEqual(saved, db.ticketState(ticket) == .durable);
         if (saved) try home.finish(&native, db.isFenced()) else try std.testing.expectError(error.StoreFenced, home.finish(&native, true));
@@ -10212,7 +10236,7 @@ test "lane group saves unseen Bash instructions and keeps spills according to it
         try std.testing.expectEqual(0, fixture.execution.custody.occupied());
         try std.testing.expectEqual(if (saved) @as(usize, 2) else 0, fixture.retention.occupied());
         try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try testing.queryU64(db, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='succeeded'", .{second.action_id}));
-        try std.testing.expectEqual(if (saved) @as(u64, 2) else 1, try testing.queryU64(db, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{two.slice()}));
+        try std.testing.expectEqual(@as(u64, seen.len) + @as(u64, @intFromBool(saved)), try testing.queryU64(db, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND kind='agents_md'", .{two.slice()}));
         try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(db, "SELECT count(*) FROM context_capture WHERE session_ref=?1 AND directory=?2", .{ two.slice(), fixture.path() }));
         const child = try std.fs.path.join(std.testing.allocator, &.{ fixture.path(), "sub" });
         defer std.testing.allocator.free(child);

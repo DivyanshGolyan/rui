@@ -77,40 +77,83 @@ const query_batch = 256;
 
 pub fn hasGoverningFile(arena: Allocator, io: std.Io, paths: []const []const u8) !bool {
     for (try governingDirectories(arena, io, paths)) |directory| {
-        if (try holdsFile(arena, io, directory)) return true;
+        if (try holdsFile(io, directory)) return true;
     }
     return false;
 }
 
 pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8, places: ?[]const []const u8, limits: Limits) !?[]const store.AgentsMdCandidate {
-    const query = try arena.create(store.Store.AgentsMdQuery);
-    query.* = .{};
     const paths = places orelse paths: {
+        const query = try arena.create(store.Store.AgentsMdQuery);
+        query.* = .{};
         database.readAgentsMd(session, query) catch |err| switch (err) {
             error.SessionNotFound => return null,
             else => return err,
         };
         break :paths &.{try arena.dupe(u8, query.workspace.slice())};
     };
-    const directories = try withFiles(arena, io, try governingDirectories(arena, io, paths));
-    const batch_len = @min(directories.len, query_batch);
-    const digests = try arena.alloc([32]u8, batch_len);
-    const captured = try arena.alloc(store.Store.AgentsMdCaptured, batch_len);
-    var unseen: std.ArrayList([]const u8) = .empty;
-    var start: usize = 0;
-    while (start < directories.len) : (start += batch_len) {
-        const batch = directories[start..@min(start + batch_len, directories.len)];
-        for (batch, digests[0..batch.len]) |directory, *digest| digest.* = store.agentsMdDigest(directory);
-        query.directories = digests[0..batch.len];
-        query.captured = captured[0..batch.len];
-        database.readAgentsMd(session, query) catch |err| switch (err) {
-            error.SessionNotFound => return null,
-            else => return err,
-        };
-        for (batch, 0..) |directory, index| if (!query.isCaptured(index)) try unseen.append(arena, directory);
-    }
-    return try read(arena, io, unseen.items, limits);
+    var files = Unshown.init(arena);
+    defer files.discovery.deinit();
+    _ = try files.prepare(io, paths, limits) orelse return &.{};
+    return files.collect(database, session) catch |err| switch (err) {
+        error.SessionNotFound => return null,
+        else => return err,
+    };
 }
+
+pub const Unshown = struct {
+    allocator: Allocator,
+    discovery: std.heap.ArenaAllocator,
+    directories: []const []const u8 = &.{},
+    io: std.Io = undefined,
+    limits: Limits = .{},
+    reached: store.ReachedAgentsMd = .{ .selected = &.{} },
+
+    pub fn init(allocator: Allocator) Unshown {
+        return .{ .allocator = allocator, .discovery = .init(allocator) };
+    }
+
+    pub fn deinit(self: *Unshown) void {
+        self.discovery.deinit();
+        if (self.reached == .selected) freeFiles(self.allocator, self.reached.selected);
+    }
+
+    pub fn prepare(self: *Unshown, io: std.Io, paths: []const []const u8, limits: Limits) !?*store.ReachedAgentsMd {
+        defer if (self.reached == .selected) {
+            _ = self.discovery.reset(.free_all);
+        };
+        const scratch = self.discovery.allocator();
+        const directories = try withFiles(scratch, io, try governingDirectories(scratch, io, paths));
+        if (directories.len == 0) return null;
+        const digests = try scratch.alloc([32]u8, directories.len);
+        for (directories, digests) |directory, *digest| digest.* = store.agentsMdDigest(directory);
+        self.directories = directories;
+        self.io = io;
+        self.limits = limits;
+        self.reached = .{ .pending = .{
+            .checks = .{ .directories = digests, .shown = try scratch.alloc(store.Store.AgentsMdCaptured, directories.len) },
+            .read = load,
+        } };
+        return &self.reached;
+    }
+
+    pub fn collect(self: *Unshown, database: *store.Store, session: []const u8) ![]const store.AgentsMdCandidate {
+        const query = try self.discovery.allocator().create(store.Store.AgentsMdQuery);
+        var offset: usize = 0;
+        while (self.reached.pending.checks.batch(offset, query_batch)) |batch| {
+            query.* = .{ .directories = batch.directories, .captured = batch.shown };
+            try database.readAgentsMd(session, query);
+            offset += batch.directories.len;
+        }
+        return self.reached.files();
+    }
+
+    fn load(reached: *store.ReachedAgentsMd) Allocator.Error![]const store.AgentsMdCandidate {
+        const self: *Unshown = @alignCast(@fieldParentPtr("reached", reached));
+        defer _ = self.discovery.reset(.free_all);
+        return readSelected(self.allocator, self.io, self.directories, self.reached.pending.checks.shown, self.limits);
+    }
+};
 
 pub fn candidates(arena: Allocator, io: std.Io, paths: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
     return read(arena, io, try governingDirectories(arena, io, paths), limits);
@@ -135,13 +178,15 @@ fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8)
 fn withFiles(arena: Allocator, io: std.Io, directories: []const []const u8) ![]const []const u8 {
     var kept: std.ArrayList([]const u8) = .empty;
     for (directories) |directory| {
-        if (try holdsFile(arena, io, directory)) try kept.append(arena, directory);
+        if (try holdsFile(io, directory)) try kept.append(arena, directory);
     }
     return kept.items;
 }
 
-fn holdsFile(arena: Allocator, io: std.Io, directory: []const u8) !bool {
-    const opened = openGoverning(arena, io, directory) catch |err| switch (err) {
+fn holdsFile(io: std.Io, directory: []const u8) !bool {
+    var path: [std.fs.max_path_bytes + file_name.len + 1]u8 = undefined;
+    var scratch: std.heap.FixedBufferAllocator = .init(&path);
+    const opened = openGoverning(scratch.allocator(), io, directory) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     } orelse return false;
@@ -150,20 +195,49 @@ fn holdsFile(arena: Allocator, io: std.Io, directory: []const u8) !bool {
 }
 
 fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
-    var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
-    var bytes: usize = 0;
-    for (directories) |directory| {
-        if (found.items.len > 0 and limits.reached(io, bytes)) break;
-        const file = try governing(arena, io, directory) orelse continue;
-        const text = try render(arena, file);
-        if (!limits.charge(&bytes, text.len)) break;
-        try found.append(arena, .{ .directory = file.directory, .text = text });
+    return readSelected(arena, io, directories, null, limits);
+}
+
+fn freeFiles(allocator: Allocator, files: []const store.AgentsMdCandidate) void {
+    for (files) |file| {
+        allocator.free(file.directory);
+        allocator.free(file.text);
     }
-    return found.items;
+    allocator.free(files);
+}
+
+fn readSelected(allocator: Allocator, io: std.Io, directories: []const []const u8, shown: ?[]const store.Store.AgentsMdCaptured, limits: Limits) ![]const store.AgentsMdCandidate {
+    var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
+    errdefer {
+        for (found.items) |file| {
+            allocator.free(file.directory);
+            allocator.free(file.text);
+        }
+        found.deinit(allocator);
+    }
+    var bytes: usize = 0;
+    var buffer: []u8 = &.{};
+    defer allocator.free(buffer);
+    for (directories, 0..) |directory, i| {
+        if (shown) |checked| if (checked[i] != null) continue;
+        if (found.items.len > 0 and limits.reached(io, bytes)) break;
+        if (buffer.len == 0) buffer = try allocator.alloc(u8, 2 * max_file_bytes + 4 * std.fs.max_path_bytes + 512);
+        var scratch: std.heap.FixedBufferAllocator = .init(buffer);
+        const file = try governing(scratch.allocator(), io, directory) orelse continue;
+        const text = try render(scratch.allocator(), file);
+        if (!limits.charge(&bytes, text.len)) break;
+        try found.ensureUnusedCapacity(allocator, 1);
+        const owned = try allocator.dupe(u8, directory);
+        errdefer allocator.free(owned);
+        found.appendAssumeCapacity(.{ .directory = owned, .text = try allocator.dupe(u8, text) });
+    }
+    return found.toOwnedSlice(allocator);
 }
 
 fn chainDirectories(arena: Allocator, io: std.Io, path: []const u8) ![]const []const u8 {
-    const canonical = try repository.canonical(arena, io, path);
+    var buffer: [2 * std.fs.max_path_bytes]u8 = undefined;
+    var scratch: std.heap.FixedBufferAllocator = .init(&buffer);
+    const canonical = try arena.dupe(u8, try repository.canonical(scratch.allocator(), io, path));
     const stat = try std.Io.Dir.cwd().statFile(io, canonical, .{});
     const directory = if (stat.kind == .directory) canonical else std.fs.path.dirname(canonical) orelse return &.{};
     const root = try repository.root(arena, io, directory);
@@ -179,16 +253,16 @@ fn chainDirectories(arena: Allocator, io: std.Io, path: []const u8) ![]const []c
 
 pub fn render(allocator: Allocator, file: File) ![]const u8 {
     return switch (file.text) {
-        .bytes => |bytes| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\n{s}\n</INSTRUCTIONS>", .{ file.directory, bytes }),
+        .bytes => |bytes| std.mem.concat(allocator, u8, &.{ "# AGENTS.md instructions for ", file.directory, "\n\n<INSTRUCTIONS>\n", bytes, "\n</INSTRUCTIONS>" }),
         .too_large => |size| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\nRui did not load {s}: it is {d} bytes, over the {d} byte limit. Read it with Bash before working in {s}.\n</INSTRUCTIONS>", .{ file.directory, file.path, size, max_file_bytes, file.directory }),
         .invalid_utf8 => |size| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\nRui did not load {s}: its {d} bytes are not UTF-8 text. Read it with Bash before working in {s}.\n</INSTRUCTIONS>", .{ file.directory, file.path, size, file.directory }),
         .removed => std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\n{s} was removed. Its earlier instructions for {s} no longer apply.\n</INSTRUCTIONS>", .{ file.directory, file.path, file.directory }),
     };
 }
 
-fn governing(arena: Allocator, io: std.Io, directory: []const u8) !?File {
+fn governing(arena: Allocator, io: std.Io, directory: []const u8) Allocator.Error!?File {
     return readGoverning(arena, io, directory) catch |err| switch (err) {
-        error.OutOfMemory => return err,
+        error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
 }
@@ -518,6 +592,55 @@ test "agents md reads take the first unseen file, then stop between files at the
     const past_plain = try read(arena, io, &.{ plain, sub, root }, .{ .deadline = passed });
     try std.testing.expectEqual(@as(usize, 1), past_plain.len);
     try std.testing.expectEqualStrings(sub, past_plain[0].directory);
+}
+
+test "reached instructions charge only unseen rendered bytes and freeze the selected files" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var fixture: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer fixture.deinit();
+    const arena = fixture.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    const body = try arena.alloc(u8, max_file_bytes);
+    @memset(body, 'r');
+    var paths: [32][]const u8 = undefined;
+    const root = try skills.fixturePath(arena, tmp.dir);
+    for (&paths, 0..) |*path, i| {
+        const name = try std.fmt.allocPrint(arena, "d{d}", .{i});
+        try writeFixture(tmp.dir, try std.fs.path.join(arena, &.{ name, file_name }), body);
+        path.* = try std.fs.path.join(arena, &.{ root, name });
+    }
+    const exact = 2 * (try render(arena, .{ .path = "", .directory = paths[0], .text = .{ .bytes = body } })).len;
+    const Case = struct { shown: u32, limits: Limits = .{ .bytes = door_bytes }, expected: []const usize };
+    for ([_]Case{
+        .{ .shown = 0, .expected = &.{ 0, 1, 2 } },
+        .{ .shown = 0xffffffff, .expected = &.{} },
+        .{ .shown = 0x7fffffff, .expected = &.{31} },
+        .{ .shown = 0b10101, .expected = &.{ 1, 3, 5 } },
+        .{ .shown = 0b101, .limits = .{ .bytes = exact }, .expected = &.{ 1, 3 } },
+        .{ .shown = 0b101, .limits = .{ .bytes = exact - 1 }, .expected = &.{1} },
+        .{ .shown = 0b11, .limits = .{ .deadline = .now(io, .awake) }, .expected = &.{2} },
+    }) |case| {
+        var meter: skills.TestHighWaterAllocator = .{ .child = std.testing.allocator };
+        var files = Unshown.init(meter.allocator());
+        defer files.deinit();
+        const reached = (try files.prepare(io, &paths, case.limits)).?;
+        for (reached.pending.checks.shown, 0..) |*shown, i| {
+            shown.* = if (case.shown & (@as(u32, 1) << @intCast(i)) != 0) .{ .captured = true } else null;
+        }
+        const found = try reached.files();
+        try std.testing.expectEqual(case.expected.len, found.len);
+        var retained: usize = found.len * @sizeOf(store.AgentsMdCandidate);
+        for (case.expected, found) |index, file| {
+            try std.testing.expectEqualStrings(paths[index], file.directory);
+            try std.testing.expectEqualStrings(try render(arena, .{ .path = "", .directory = paths[index], .text = .{ .bytes = body } }), file.text);
+            retained += file.directory.len + file.text.len;
+        }
+        try std.testing.expectEqual(retained, meter.live);
+        try std.testing.expect(meter.peak < 2 * door_bytes);
+        if (case.shown == 0) std.debug.print("reached instructions peak={d} retained={d}\n", .{ meter.peak, meter.live });
+    }
 }
 
 test "agents md unshown asks the Store about every directory holding a file that a door visits, past one batch, from either door" {

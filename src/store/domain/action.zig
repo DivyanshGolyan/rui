@@ -1210,7 +1210,7 @@ const resolve_action = rsql.Write(.{
 });
 
 pub const SettleAttempt = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const SettleAttempt) transition.Owner {
@@ -1224,6 +1224,8 @@ pub const SettleAttempt = struct {
     pub const Declined = error{};
 
     input: Input,
+    reached: ?*agents_md.Reached = null,
+    checked: usize = 0,
     unshown_bytes: ?usize = null,
     final_input: sourced_input.Final = .{},
     facts: held_facts.Result = undefined,
@@ -1242,7 +1244,11 @@ pub const SettleAttempt = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.parent_operation_id.get() != binding.parent_operation_id) return error.StaleActionAttemptBinding;
         switch (at) {
-            .facts => {
+            .facts, .directories => {
+                if (t.reached) |reached| {
+                    if (reached.lookup(r, &t.input.binding.session, &t.checked)) return .{ .round = .directories };
+                }
+                t.input.captures.begin(&found.session, t.reached);
                 const facts: attempt_settlement.Facts = .{
                     .turn_id = found.turn_id.get(),
                     .runner = found.runner,
@@ -1306,7 +1312,6 @@ pub const SettleAttempt = struct {
         try t.final_input.admit(r, &found.session, binding.action_id, content_id, saved.sized(), .{ .background = found.background, .stopped = found.stopped });
         try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
         try turn_domain.queueContinuation(r, binding.turn_id, found.session);
-        t.input.captures.begin(&found.session);
         return .saved;
     }
 
