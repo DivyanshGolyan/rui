@@ -3740,7 +3740,7 @@ test "store.mysql independent lane resurveys a gone Bash pick and admits the nex
     defer storage.close() catch unreachable;
     const stale = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "stale");
     const live = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "live");
-    const earlier = try action_set.admitSetBash(&storage, &tmp, stale.slice(), "earlier");
+    try action_set.queueSetBash(&storage, &tmp, stale.slice(), "earlier");
     try action_set.queueSetBash(&storage, &tmp, live.slice(), "later");
     var wake = try Wake.init();
     defer wake.deinit();
@@ -3748,9 +3748,12 @@ test "store.mysql independent lane resurveys a gone Bash pick and admits the nex
     unit.attach(wake.sender());
     defer detachIndependent(&unit);
     try surveyIndependent(&unit);
-    var row: @import("../ready_set.zig").Readiness = .{ .provider = null };
-    row.actions.set(.bash, .{ .key = earlier.action_id, .gone = false });
-    try unit.lane.ready.set.apply(std.testing.allocator, earlier.session, row);
+    var picks: [2]@import("../ready_set.zig").ActionPick = undefined;
+    const queued = unit.lane.ready.oldestBash(.fromFree(2, true), &picks);
+    try std.testing.expectEqual(2, queued.len);
+    try std.testing.expectEqualSlices(u8, stale.slice(), &queued[0].session);
+    try exec(&storage, "UPDATE action_operation SET authorized=0 WHERE action_id=?1", .{queued[0].key});
+    try std.testing.expect(unit.lane.current());
     var input: action_domain.ActionExecutionInput = undefined;
     const offer: action_domain.BashReservation = .{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 };
     try std.testing.expect(try unit.pickBash(offer, .{}));
