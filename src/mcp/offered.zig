@@ -47,6 +47,7 @@ const Item = struct {
     source: ?usize,
     remote: []const u8,
     name: []const u8 = "",
+    kind: tool_name.McpAlias.Kind = .literal,
     origin: union(enum) { saved: *const tools.Record, fresh: *const Listing.Entry },
     reason: ?Drop.Reason = null,
 
@@ -86,21 +87,28 @@ fn resolveNames(memory: std.mem.Allocator, items: []Item, sources: []const Sourc
                 continue;
             };
             var buffer: [tool_name.max_bytes]u8 = undefined;
-            const name = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1, &buffer) orelse return error.InvalidToolName;
-            item.name = if (std.mem.eql(u8, name, item.remote)) item.remote else try memory.dupe(u8, name);
+            const alias = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1, &buffer) orelse return error.InvalidToolName;
+            item.kind = alias.kind;
+            item.name = if (alias.kind == .literal) item.remote else try memory.dupe(u8, alias.name);
         }
         start = end;
     }
     std.mem.sortUnstable(Item, items, {}, byName);
     for (items, 0..) |*item, i| {
-        if (item.reason != null or std.mem.eql(u8, item.name, item.remote)) continue;
-        if ((i > 0 and std.mem.eql(u8, items[i - 1].name, item.name)) or
-            (i + 1 < items.len and std.mem.eql(u8, items[i + 1].name, item.name))) item.reason = .clashes;
+        if (i == 0 or item.reason != null) continue;
+        const previous = &items[i - 1];
+        if (!std.mem.eql(u8, previous.name, item.name)) continue;
+        if (previous.kind == item.kind) previous.reason = .clashes;
+        item.reason = .clashes;
     }
 }
 
 fn byName(_: void, a: Item, b: Item) bool {
-    return std.mem.order(u8, a.name, b.name) == .lt;
+    return switch (std.mem.order(u8, a.name, b.name)) {
+        .eq => @backingInt(a.kind) < @backingInt(b.kind),
+        .lt => true,
+        .gt => false,
+    };
 }
 
 pub noinline fn publish(arena: std.mem.Allocator, output: std.mem.Allocator, saved: ?*const tools.HostToolSet, sources: []const Source, report: *Report) !tools.HostToolSet {
@@ -337,20 +345,35 @@ test "MCP aliases keep both tools when qualification exceeds the provider limit"
     try std.testing.expectEqualStrings(raw, offeredOwner(&merged, long_b_bytes ++ "__" ++ raw_bytes[0..13] ++ "_8e3e1e30").?.remoteName());
 }
 
-test "MCP aliases leave a taken spelling to its literal owner even at equal lengths" {
+test "MCP aliases yield to literal and qualified names and drop both tied hashes in either source order" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
     const remote = @as([63]u8, @splat('r')) ++ ".";
     const literal = remote[0..55] ++ "_c9180c73";
-    var report: Report = .{};
-    const merged = try publish(memory.allocator(), memory.allocator(), null, &.{
+    const tied = [_]Listing.Entry{listed("same.tool")};
+    var sources = [_]Source{
         .{ .server = "srv", .listed = &.{listed(remote)} },
-        .{ .server = "other", .listed = &.{listed(literal)} },
-    }, &report);
-    try std.testing.expect(merged.valid());
-    try std.testing.expectEqualStrings("other", offeredOwner(&merged, literal).?.server);
-    try std.testing.expectEqual(1, report.drops.len);
-    try std.testing.expectEqual(Drop.Reason.clashes, report.drops[0].reason);
+        .{ .server = "other", .listed = &.{ listed(literal), listed("2d91d313") } },
+        .{ .server = "fetch_page", .listed = &.{listed("2d91d313")} },
+        .{ .server = "docs", .listed = &.{listed("fetch_page.")} },
+        .{ .server = "same", .listed = &tied },
+        .{ .server = "same", .listed = &tied },
+    };
+    for (0..2) |_| {
+        var report: Report = .{};
+        const merged = try publish(memory.allocator(), memory.allocator(), null, &sources, &report);
+        try std.testing.expect(merged.valid());
+        try std.testing.expectEqualStrings("other", offeredOwner(&merged, literal).?.server);
+        const qualified = offeredOwner(&merged, "fetch_page__2d91d313") orelse return error.MissingQualifiedTool;
+        try std.testing.expectEqualStrings("fetch_page", qualified.server);
+        try std.testing.expectEqualStrings("2d91d313", qualified.remoteName());
+        try std.testing.expectEqual(4, report.drops.len);
+        for (report.drops) |drop| {
+            try std.testing.expectEqual(Drop.Reason.clashes, drop.reason);
+            try std.testing.expectEqualStrings(sources[drop.source].listed.?[0].name, drop.name);
+        }
+        std.mem.reverse(Source, &sources);
+    }
 }
 
 test "EXR-69 a prefixed name that clashes leaves its tool out while the other tool keeps its name" {

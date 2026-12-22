@@ -479,8 +479,8 @@ pub fn validRemoteName(each: *const Record) bool {
     if (each.owner != .mcp) return false;
     var buffer: [tool_name.max_bytes]u8 = undefined;
     for ([_]bool{ false, true }) |qualified| {
-        const name = tool_name.mcpAlias(each.server, each.remote_name, qualified, &buffer) orelse return false;
-        if (std.mem.eql(u8, each.name, name)) return true;
+        const alias = tool_name.mcpAlias(each.server, each.remote_name, qualified, &buffer) orelse return false;
+        if (std.mem.eql(u8, each.name, alias.name)) return true;
     }
     return false;
 }

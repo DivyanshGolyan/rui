@@ -41,7 +41,14 @@ pub fn validRemote(name: []const u8) bool {
     return true;
 }
 
-pub fn mcpAlias(server: []const u8, remote: []const u8, qualified: bool, buffer: *[max_bytes]u8) ?[]const u8 {
+pub const McpAlias = struct {
+    name: []const u8,
+    kind: Kind,
+
+    pub const Kind = enum { literal, qualified, hashed };
+};
+
+pub fn mcpAlias(server: []const u8, remote: []const u8, qualified: bool, buffer: *[max_bytes]u8) ?McpAlias {
     if (!valid(server) or !validRemote(remote)) return null;
 
     var full: [max_bytes + 2 + max_remote_bytes]u8 = undefined;
@@ -50,9 +57,9 @@ pub fn mcpAlias(server: []const u8, remote: []const u8, qualified: bool, buffer:
     else
         remote;
     if (valid(candidate)) {
-        if (!qualified) return remote;
+        if (!qualified) return .{ .name = remote, .kind = .literal };
         @memcpy(buffer[0..candidate.len], candidate);
-        return buffer[0..candidate.len];
+        return .{ .name = buffer[0..candidate.len], .kind = .qualified };
     }
 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -65,7 +72,7 @@ pub fn mcpAlias(server: []const u8, remote: []const u8, qualified: bool, buffer:
     for (candidate[0..n], buffer[0..n]) |byte, *out| out.* = if (byte == '.') '_' else byte;
     buffer[n] = '_';
     @memcpy(buffer[n + 1 ..][0..suffix.len], &suffix);
-    return buffer[0 .. n + 1 + suffix.len];
+    return .{ .name = buffer[0 .. n + 1 + suffix.len], .kind = .hashed };
 }
 
 test "MCP aliases keep provider names and distinguish remote spellings within provider limits" {
@@ -94,6 +101,7 @@ test "MCP aliases keep provider names and distinguish remote spellings within pr
         .{ .remote = "a/b", .expected = null },
     }) |row| {
         var buffer: [64]u8 = undefined;
-        try std.testing.expectEqualDeep(row.expected, mcpAlias(row.server, row.remote, row.qualified, &buffer));
+        const alias = mcpAlias(row.server, row.remote, row.qualified, &buffer);
+        try std.testing.expectEqualDeep(row.expected, if (alias) |a| a.name else null);
     }
 }
