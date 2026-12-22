@@ -20,8 +20,7 @@ Backup sidecars block migration because an interrupted older backup can leave a 
 To retry, stop every process using the Store or backup, move the backup and all its sidecars together into a separate directory keeping their filenames, then start the Host again.
 On MySQL, backup and schema application are the DB team's job (D203).
 
-Every table carries `created_at` and `updated_at`.
-MySQL indexes each of them alone, a database team's rule; SQLite indexes neither, because no SQLite statement filters or orders by them and each index costs a write per row.
+MySQL indexes `created_at` and `updated_at` alone on every table that carries them, a database team's rule; SQLite indexes neither, because no SQLite statement filters or orders by them and each index costs a write per row.
 MySQL generated-leading and functional partial indexes stay unhinted, since forcing their lowered keys can turn a lookup into a full index scan.
 The MySQL admission digest is computed, not stored, so tightening its comparison changes no format.
 Unit tests create strict Stores so CI still runs the Host against every constraint.
