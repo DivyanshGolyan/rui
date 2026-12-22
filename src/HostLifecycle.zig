@@ -97,7 +97,7 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
     defer if (sources) |value| value.deinit(allocator);
     while (true) switch (activation.eligibility(seen)) {
         .read => |read| switch (read) {
-            .status => seen.status = switch (client.hostStatus(io, directory)) {
+            .status => seen.status = switch (client.hostStatus(io, .{ .selected = directory }, null)) {
                 .unavailable => .unavailable,
                 .fenced, .owned_unavailable => .owned_unavailable,
                 .access_failure => .access_failure,
@@ -215,7 +215,7 @@ const DraftCheckContext = union(enum) {
 
     fn stillSelected(self: DraftCheckContext, init: std.process.Init, dir: []const u8) bool {
         return switch (self) {
-            .absent => client.hostStatus(init.io, dir) == .unavailable,
+            .absent => client.hostStatus(init.io, .{ .selected = dir }, null) == .unavailable,
             .running => |before| confirmation(before.host, client.observeLocalHostControl(init.io, dir), identity.generation(before.host.pid), before.started) == null,
         };
     }
@@ -231,7 +231,7 @@ fn proveDraftCheckContext(init: std.process.Init, dir: []const u8, env_name: ?[]
         .home = .{ .inherited = inherited("HOME"), .given = init.environ_map.get("HOME") },
         .credential = if (credential) |name| .{ .inherited = inherited(name), .given = init.environ_map.get(name) } else null,
     })) return error.UnsupportedConnectionCheckScope;
-    switch (client.hostStatus(init.io, dir)) {
+    switch (client.hostStatus(init.io, .{ .selected = dir }, null)) {
         .unavailable => return .absent,
         .ready => {},
         else => return error.UnsupportedConnectionCheckScope,
@@ -448,7 +448,7 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
                 break :version .{ .order = actual.order(version) };
             },
             .own => probe.own = own: {
-                own = client.hostStatus(init.io, directory);
+                own = client.hostStatus(init.io, .{ .selected = directory }, null);
                 break :own switch (own) {
                     .ready => |*ready| .{ .ready = .{ .instance = ready.instance, .store = ready.store.slice() } },
                     .incompatible => .incompatible,

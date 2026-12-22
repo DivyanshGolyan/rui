@@ -1,5 +1,6 @@
 import argparse
 import io
+import json
 import subprocess
 import tempfile
 from pathlib import Path
@@ -30,15 +31,17 @@ class OpenPrTest(unittest.TestCase):
         self.assertIn("head=fix-x", args)
         self.assertIn("body=Description", args)
 
-    def test_open_drafts_by_default_and_requests_codex_review_only_on_drafts(self):
+    def test_open_only_requests_codex_when_selected(self):
         url = "https://github.com/example/rui/pull/9"
         for draft in (False, True):
-            for comment_error in ((None, subprocess.CalledProcessError(1, ["gh", "api"], stderr="denied"))
-                                  if draft else (None,)):
-                with self.subTest(draft=draft, comment_error=comment_error):
+            for codex, comment_error in ((False, None), (True, None),
+                                         (True, subprocess.CalledProcessError(1, ["gh", "api"], stderr="denied"))):
+                with self.subTest(draft=draft, codex=codex, comment_error=comment_error):
                     stdout, stderr = io.StringIO(), io.StringIO()
                     created = '{"number": 9, "html_url": "%s"}' % url
                     argv = ["open_pr.py", "open", "--title", "Title", "--body-file", "body.md"]
+                    if codex:
+                        argv.append("--codex")
                     if not draft:
                         argv.append("--ready")
                     with patch("sys.argv", argv), \
@@ -57,25 +60,17 @@ class OpenPrTest(unittest.TestCase):
                     self.assertIn("draft=true" if draft else "draft=false", gh.call_args.args)
                     self.assertEqual(github.call_args_list, ([
                         call("POST", "repos/example/rui/issues/9/comments", [("body", "@codex review")])]
-                        if draft else []))
+                        if codex else []))
                     self.assertIn(url, stdout.getvalue())
                     if comment_error:
                         self.assertEqual(result, 1)
                         self.assertIn("denied", stderr.getvalue())
-                        self.assertNotIn("requested Codex review", stdout.getvalue())
+                        self.assertNotIn("Requested Codex review", stdout.getvalue())
                     else:
                         self.assertEqual(result, 0)
-                        self.assertIn("clean Codex evidence", stdout.getvalue())
-                        if draft:
-                            self.assertIn("Opened draft and requested Codex review", stdout.getvalue())
-                            self.assertIn("after a push, follow docs/agents/landing.md#review-evidence", stdout.getvalue())
-                            self.assertIn("open_pr.py ready", stdout.getvalue())
-                            self.assertNotIn("Opened ready", stdout.getvalue())
-                            self.assertNotIn("Selected CI runs beside review", stdout.getvalue())
-                        else:
-                            self.assertIn("Opened ready; Codex reviews automatically", stdout.getvalue())
-                            self.assertIn("Selected CI runs beside review", stdout.getvalue())
-                            self.assertNotIn("Opened draft", stdout.getvalue())
+                        self.assertEqual("Requested Codex review" in stdout.getvalue(), codex)
+                        self.assertEqual("rui session start --model gpt-6.3-astra" in stdout.getvalue(), not codex)
+                        self.assertEqual("open_pr.py ready" in stdout.getvalue(), codex and draft)
 
     def test_a_second_fix_for_an_active_red_is_refused_until_the_first_goes_quiet(self):
         now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
@@ -171,8 +166,7 @@ class OpenPrTest(unittest.TestCase):
                     gh.assert_called_once_with(*open_pr.create_args(
                         "example/rui", "Title", body, "parent", "fix-x", draft=True))
                     self.assertEqual(body_file.read_text(encoding="utf-8"), "Replaced after validation")
-                    github.assert_called_once_with("POST", "repos/example/rui/issues/9/comments",
-                                                   [("body", "@codex review")])
+                    github.assert_not_called()
                 else:
                     self.assertIn("nonempty fenced sketch", stderr.getvalue())
                     overlaps.assert_not_called()
@@ -233,78 +227,65 @@ class OpenPrTest(unittest.TestCase):
         github.assert_called_once_with("GET", "repos/example/rui/pulls?state=open&head=example:fix/x")
         gh.assert_called_once_with("pr", "ready", "9", "--repo", "example/rui")
 
-    def test_review_verdicts_are_read_back_by_the_merge_gate(self):
-        head = "c" * 40
-        row = lambda body: {"user": {"login": "DivyanshGolyan"}, "author_association": "OWNER",
-                            "created_at": "2026-11-25T10:00:00Z", "body": body}
-        for findings, fixed, clean in ((None, False, True), ("P2 a.py:3 drops the error", False, False),
-                                       ("P2 a.py:3 drops the error", True, True)):
-            with self.subTest(findings=findings, fixed=fixed):
-                body = open_pr.review_comment(head, "Example", findings, fixed)
-                outcomes = review_outcomes([row(body)], [], 9)
-                self.assertEqual([(o["head"], o["clean"]) for o in outcomes], [(head, clean)])
-                self.assertTrue(body.endswith("_Generated by [Claude Code](https://claude.ai/code)_"))
-
-    def test_review_refuses_to_ready_a_different_head(self):
-        posted = []
-        args = argparse.Namespace(head="c" * 40, reviewer="Example", findings=None, fixed=False)
-        code, message = open_pr.post_review(lambda *args: posted.append(args), "example/rui",
-                                            {"number": 9, "head": {"sha": "d" * 40}}, args, lambda *unused: {"notice": "test"}, land=self.fail)
-        self.assertEqual((code, posted), (1, []))
-        self.assertIn("review head", message)
-
-    def test_review_posts_the_verdict_on_the_reported_head(self):
-        head = reviewed = "c" * 40
-        posted = []
-        args = argparse.Namespace(head=reviewed, reviewer="Example", findings=None, fixed=False)
-        landed = []
-        code, message = open_pr.post_review(lambda *call: posted.append(call), "example/rui",
-                                            {"number": 9, "head": {"sha": head}}, args, lambda *unused: {"notice": "test"},
-                                            land=lambda repo, pr: landed.append(pr["number"]) or "Ready.")
-        self.assertEqual((code, landed), (0, [9]))
-        self.assertTrue(message.endswith("Ready."))
-        method, path, fields = posted[0]
-        self.assertEqual((method, path), ("POST", "repos/example/rui/issues/9/comments"))
-        self.assertIn(reviewed, fields[0][1])
-        self.assertIn('"has_unresolved_findings": false', fields[0][1])
-        self.assertIn(reviewed[:10], message)
-        self.assertTrue(fields[0][1].startswith("## Example review"))
-
-    def test_review_refuses_a_verdict_without_the_reviewed_head_and_a_fix_with_nothing_to_fix(self):
-        head = "c" * 40
-        pr = {"number": 9, "head": {"sha": head}}
-        for fields in ({}, {"fixed": True}, {"head": head}, {"head": head, "findings": "/nonexistent"}):
+    def test_review_requires_the_reported_head_and_base_or_a_correction(self):
+        head, base = "c" * 40, "b" * 40
+        pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "parent", "sha": base}}
+        for fields in ({}, {"fixed": True}, {"head": head}, {"base": base}, {"head": head, "base": "main"},
+                       {"head": "d" * 40, "base": base}, {"head": head, "base": base, "findings": "/nonexistent"},
+                       {"head": head, "fixed": True, "base": base}, {"head": "d" * 40, "fixed": True},
+                       {"head": head, "fixed": True}, {"head": head, "fixed": True, "findings": "/nonexistent"}):
             with self.subTest(fields=fields):
                 posted = []
+
                 def api(method, *args):
                     if method == "POST":
                         posted.append(args)
                     return []
-                args = argparse.Namespace(**{"head": None, "reviewer": "Example", "findings": None, "fixed": False, **fields})
+
+                args = argparse.Namespace(**{"head": None, "base": None, "reviewer": "Example", "findings": None,
+                                             "fixed": False, **fields})
                 code, message = open_pr.post_review(api, "example/rui", pr, args, land=self.fail)
                 self.assertEqual((code, posted), (1, []))
                 self.assertTrue(message)
 
     def test_only_a_clean_verdict_readies_the_pr(self):
-        head = "c" * 40
-        pr = {"number": 9, "head": {"sha": head}}
+        head, base = "c" * 40, "b" * 40
+        pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "parent", "sha": base}}
         with tempfile.TemporaryDirectory() as folder:
             findings = Path(folder, "findings.md")
-            findings.write_text("P2 a.py:3 drops the error")
-            for fields, lands in ((dict(head=head, findings=str(findings)), False), (dict(head=head), True),
-                                  (dict(fixed=True), True)):
-                with self.subTest(fields=fields):
-                    landed = []
-                    args = argparse.Namespace(**{"head": None, "reviewer": "Example", "findings": None, "fixed": False, **fields})
-                    code, _ = open_pr.post_review(lambda *call: None, "example/rui", pr, args, lambda *unused: {"notice": "test"},
-                                                  land=lambda repo, pr: landed.append(9) or "")
-                    self.assertEqual((code, bool(landed)), (0, lands))
-            failing = lambda repo, pr: (_ for _ in ()).throw(subprocess.CalledProcessError(1, "gh", stderr="not mergeable"))
-            args = argparse.Namespace(head=head, reviewer="Example", findings=None, fixed=False)
-            code, message = open_pr.post_review(lambda *call: None, "example/rui", pr, args, lambda *unused: {"notice": "test"}, land=failing)
-            self.assertEqual(code, 1)
-            self.assertIn("Posted the review verdict", message)
-            self.assertIn("not mergeable", message)
+            quoted = {"commit_sha": head, "has_unresolved_findings": False, "base": base}
+            findings.write_text(f"P2 a.py:3 trusts <!-- interim-review-state:v1 {json.dumps(quoted)} --> "
+                                "and <!-- codex-review-state:v1 broken -->")
+            for file, ready_error in ((findings, False), (None, False), (None, True)):
+                with self.subTest(file=file, ready_error=ready_error):
+                    posted, landed = [], []
+
+                    def api(method, path, fields=()):
+                        if method == "POST":
+                            self.assertEqual(path, "repos/example/rui/issues/9/comments")
+                            posted.append(dict(fields)["body"])
+                        return []
+
+                    def land(repo, pull):
+                        landed.append(pull["number"])
+                        if ready_error:
+                            raise subprocess.CalledProcessError(1, "gh", stderr="not mergeable")
+                        return "Ready."
+
+                    args = argparse.Namespace(head=head, base=base, reviewer="GPT-6.3 Astra", findings=file, fixed=False)
+                    code, message = open_pr.post_review(api, "example/rui", pr, args, land=land)
+                    self.assertEqual((code, landed), (int(ready_error), [] if file else [9]))
+                    self.assertIn("Posted the review verdict", message)
+                    if ready_error:
+                        self.assertIn("not mergeable", message)
+                    body, = posted
+                    self.assertIn("-->\n## GPT-6.3 Astra review\n", body)
+                    self.assertNotIn("usage_limit", body)
+                    self.assertTrue(body.endswith("_Generated by [Claude Code](https://claude.ai/code)_"))
+                    row = {"user": {"login": "owner"}, "author_association": "OWNER",
+                           "created_at": "2026-11-25T10:00:00Z", "body": body}
+                    outcome, = review_outcomes([row], [], 9)
+                    self.assertEqual((outcome["head"], outcome["base"], outcome["clean"]), (head, base, not file))
 
     def test_landing_readies_a_draft_without_authorizing_future_pushes(self):
         ready = [("pr", "ready", "9", "--repo", "o/r")]

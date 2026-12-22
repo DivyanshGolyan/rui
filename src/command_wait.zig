@@ -83,7 +83,7 @@ const Waiter = struct {
     }
 
     fn observe(self: *Waiter, instance: ?*const protocol.InstanceId) !Observed {
-        const reply = self.requests.observeCommandAt(self.paths, self.key, self.since, &self.buffer, self.until, instance) catch |err| {
+        const reply = self.requests.observeCommand(.{ .bound = self.paths }, self.key, self.since, &self.buffer, self.until, instance) catch |err| {
             if (settlesLater(err, nowNs(self.io) >= self.until)) return .{ .settled = self.later() };
             return err;
         };
@@ -222,7 +222,7 @@ const Waiter = struct {
 };
 
 fn hostRead(io: std.Io, paths: *const platform.Paths, ticket: host_link.Ticket, until: i128) host_link.HostRead {
-    const status = client.hostStatusAt(io, paths, until);
+    const status = client.hostStatus(io, .{ .bound = paths }, until);
     return .{
         .ticket = ticket,
         .seen = client.restartSeen(io, paths, status),
