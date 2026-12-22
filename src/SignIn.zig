@@ -1262,7 +1262,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             gate.released.waitUncancelable(task.io);
             const frozen = gate.page.run.frozen.?;
             try gate.key.set(frozen.setup.key_login.key.provided);
-            try gate.endpoint.set(frozen.setup.key_login.endpoint.url);
+            try gate.endpoint.set(frozen.setup.key_login.endpoint.base);
             try gate.model.set(frozen.intent.model.?);
         }
     };
@@ -1301,7 +1301,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
         gate.released.set(std.testing.io);
         try page.task.join();
         try std.testing.expectEqualStrings("sk-before", gate.key.slice());
-        try std.testing.expectEqualStrings("https://before.example/v1/responses", gate.endpoint.slice());
+        try std.testing.expectEqualStrings("https://before.example/v1", gate.endpoint.slice());
         try std.testing.expectEqualStrings("model-before", gate.model.slice());
         page.state.page = .api;
         page.state.focus = .key;
@@ -1883,7 +1883,7 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     const connection = try host_start.Connection.forTest(endpoint, key_file);
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .url = endpoint } } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .base = "https://custom.invalid" } } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
     };
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
@@ -1895,7 +1895,7 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.setup.account);
 }
 
-test "Sign-in validates the model against the same custom Responses URL it submits" {
+test "Sign-in requires a custom model when the submitted base matches OpenAI on a custom path" {
     var rig: BrowserRig = undefined;
     try rig.open();
     defer rig.close();
@@ -1919,7 +1919,7 @@ test "Sign-in validates the model against the same custom Responses URL it submi
     try std.testing.expectEqual(core.Control.model, page.state.focus);
     _ = form.model.set("custom-model", "custom-model".len);
     try std.testing.expect(try page.freeze(.key, .connect));
-    try std.testing.expectEqualStrings(base ++ "/custom", page.run.frozen.?.setup.key_login.endpoint.url);
+    try std.testing.expectEqualStrings(base, page.run.frozen.?.setup.key_login.endpoint.base);
 }
 
 test "Sign-in URL validation distinguishes invalid input from allocation failure" {
@@ -1962,7 +1962,7 @@ test "Connect on the API form stops at the field the sign-in core names, with it
         .{ .base = "http://plain.invalid/v1", .key = "", .field = .base, .words = "Use an HTTPS base URL without credentials, query or fragment." },
         .{ .base = "https://custom.invalid/v1", .key = "", .field = .key, .words = "Enter one API key without spaces. Pasted keys stay masked." },
         .{ .base = "https://custom.invalid/v1", .key = "sk-private-key", .field = .model, .words = "Enter the model ID served by this custom Responses API." },
-        .{ .base = form.initialBase(), .key = "sk-private-key", .field = null },
+        .{ .base = form.original.initialBase(), .key = "sk-private-key", .field = null },
     }) |step| {
         errdefer std.debug.print("step {any}\n", .{step});
         _ = form.base.set(step.base, step.base.len);
@@ -2505,7 +2505,7 @@ test "Sign-in stale blank key cannot activate a superseded connection, and retry
     try rig.send("\t\t\t\r");
     try std.testing.expect(page.state.page == .api and page.form.?.value.original.reusable());
     const endpoint = (try first.committed.intended.?.identity(rig.arena.allocator())).endpoint;
-    const other = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .url = endpoint }, .key = .{ .provided = "second-key" }, .publish = Hooks.yes } }, &failure);
+    const other = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://first.example/v1" }, .key = .{ .provided = "second-key" }, .publish = Hooks.yes } }, &failure);
     try std.Io.Dir.cwd().deleteFile(page.init.?.io, (try other.committed.intended.?.identity(rig.arena.allocator())).key_file);
     page.state.focus = .connect;
     try rig.send("\r");
@@ -2544,7 +2544,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         const connection = try host_start.Connection.forTest(endpoint, key_file);
         const form = try page.ensureForm();
         _ = form.model.set("custom-model", "custom-model".len);
-        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = .{ .url = endpoint } } } };
+        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = .{ .base = "https://custom.example" } } } };
         page.state.page = .{ .saving = .key };
         page.run.outcome = .{ .published = page.activatePublished(.{ .unconfirmed = .{ .receipt = testingReceipt(connection), .cause = error.DirectorySyncFailed } }) };
         try page.settle(.{ .screen = &rig.ctx });

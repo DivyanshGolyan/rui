@@ -14,7 +14,7 @@ pub const Form = struct {
     model: Editor,
     original: host_start.ConnectionInfo,
     destination: core.ApiDestination,
-    resolved_endpoint: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
+    frozen_base: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
 
     pub fn init(self: *Form, original: host_start.ConnectionInfo, model: ?[]const u8) void {
         self.original = original;
@@ -22,23 +22,17 @@ pub const Form = struct {
         self.base = .initLocked(&self.base_bank, .pastes_only);
         self.key = .initLocked(&self.key_bank, .pastes_only);
         self.model = .initLocked(&self.model_bank, .pastes_only);
-        self.resolved_endpoint = .{};
-        const base = self.initialBase();
+        self.frozen_base = .{};
+        const base = self.original.initialBase();
         _ = self.base.set(base, base.len);
         if (model) |chosen| _ = self.model.set(chosen, chosen.len);
     }
-    pub fn initialBase(self: *const Form) []const u8 {
-        const endpoint = self.original.endpoint.slice();
-        return std.mem.cutSuffix(u8, endpoint, self.original.responsesPath()) orelse endpoint;
-    }
-    const builtin_base = std.mem.cutSuffix(u8, host_start.openai_endpoint, host_start.default_responses_path).?;
-
     pub fn chooseEndpoint(self: *Form, destination: core.ApiDestination) void {
         self.destination = destination;
         const next = switch (destination) {
             .anthropic => return,
-            .builtin => builtin_base,
-            .custom => if (self.original.custom()) self.initialBase() else "",
+            .builtin => host_start.openai_base,
+            .custom => if (self.original.custom()) self.original.initialBase() else "",
         };
         self.base.restore(next, next.len, null);
     }
@@ -56,7 +50,7 @@ pub const Form = struct {
     }
     pub fn label(self: *Form, field: core.Field) []const u8 {
         return switch (field) {
-            .base => if (self.keepsEndpoint() and self.initialBase().len == self.original.endpoint.slice().len) "Endpoint (kept)" else "Base URL",
+            .base => if (self.keepsEndpoint() and self.original.initialBase().len == self.original.endpoint.slice().len) "Endpoint (kept)" else "Base URL",
             .key => "API key",
             .model => "Model ID",
         };
@@ -66,20 +60,23 @@ pub const Form = struct {
         self.key = .initLocked(&self.key_bank, .pastes_only);
     }
     fn usesBuiltin(self: *Form) bool {
-        return self.destination == .builtin and std.mem.eql(u8, std.mem.trimEnd(u8, self.base.text(), "/"), builtin_base);
+        return self.destination == .builtin and std.mem.eql(u8, std.mem.trimEnd(u8, self.base.text(), "/"), host_start.openai_base);
     }
     fn keepsEndpoint(self: *Form) bool {
         if (self.usesBuiltin()) return !self.original.custom();
-        return std.mem.eql(u8, self.initialBase(), self.base.text());
+        return std.mem.eql(u8, self.original.initialBase(), self.base.text());
     }
     pub fn freezeEndpoint(self: *Form, gpa: std.mem.Allocator) !host_start.EndpointEdit {
         if (self.usesBuiltin()) return .builtin;
-        if (self.keepsEndpoint()) return .{ .url = self.original.endpoint.slice() };
-        const edit: host_start.EndpointEdit = .{ .base = self.base.text() };
-        const endpoint = try edit.resolve(gpa, self.original.responsesPath());
-        defer gpa.free(endpoint);
-        try self.resolved_endpoint.set(endpoint);
-        return .{ .url = self.resolved_endpoint.slice() };
+        if (self.keepsEndpoint()) {
+            if (self.original.savedBase()) |base| return .{ .base = try host_start.validatedBase(gpa, base, self.original.responsesPath()) };
+            const endpoint = self.original.endpoint.slice();
+            @import("endpoint_value.zig").validateEndpointUrl(endpoint) catch return error.InvalidBaseUrl;
+            return .{ .url = endpoint };
+        }
+        const base = try host_start.validatedBase(gpa, self.base.text(), self.original.responsesPath());
+        try self.frozen_base.set(base);
+        return .{ .base = self.frozen_base.slice() };
     }
     pub fn keepsSource(self: *Form) bool {
         return self.keepsEndpoint() and self.original.reusable();
