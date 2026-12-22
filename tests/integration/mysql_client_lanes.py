@@ -1,4 +1,3 @@
-"""Run under mysql_native.py with the two-lane Debug Host binary as argv[1]."""
 import contextlib
 import json
 import os
@@ -11,6 +10,7 @@ import time
 
 import h2_fixture
 import host_process
+import os_semantics
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'ci'))
 import loop_cost
@@ -38,7 +38,7 @@ def exercise(mysql, ready, diagnostics, root):
         routes.append(kind)
         payload = json.dumps(dict(version=host_process.WIRE_VERSION, kind=kind if kind != 'inspect' else 'inspect_session',
                                   store=ready['store'], **fields), separators=(',', ':')).encode()
-        conn = socket.socket(socket.AF_UNIX)
+        conn = os_semantics.unix_stream()
         conn.settimeout(6)
         conn.connect(ready['socket'])
         conn.sendall((f'POST /v1/{route} HTTP/1.1\r\nContent-Type: application/json\r\n'
