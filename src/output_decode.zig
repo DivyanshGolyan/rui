@@ -1316,7 +1316,7 @@ test "a malformed number makes a body not JSON, which narrows nothing" {
         try std.testing.expectEqual(@as(?transport_policy.Refusal, null), classified.failure.refusal);
         try std.testing.expect(classified.failure.report.isEmpty());
         const disposition: transport_policy.Disposition = if (case.status == 429) .temporary_http else .permanent_http;
-        const failure = execution.transferDecision(.{ .transport_finished = .{ .disposition = disposition, .http_status = case.status, .retry_after_ms = 9_000 } }, classified.response).fail;
+        const failure = execution.transferDecision(.{ .transport_finished = .{ .disposition = disposition, .http_status = case.status, .retry_after_ms = 9_000 } }, classified.response, null).fail;
         try std.testing.expectEqual(if (case.status == 429) execution.FailureKind.temporary else .permanent, failure.kind);
         try std.testing.expect(failure.quota == null);
     }

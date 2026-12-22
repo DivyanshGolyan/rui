@@ -4180,7 +4180,7 @@ fn completeTransfer(
     var answered_response: ?provider.SealedResponse = null;
     defer retireAnsweredResponse(&answered_response);
     const read = readErrorResponse(run, workspace, active, completion.outcome, &answered_response);
-    const decision = execution.transferDecision(completion.outcome, read.error_response);
+    const decision = execution.transferDecision(completion.outcome, read.error_response, active.transfer.rateLimit());
     var code_buffer: [96]u8 = undefined;
     var diagnostic_buffer: [512]u8 = undefined;
     const diagnostic = execution.quotaDetail(decision, &diagnostic_buffer);
@@ -4280,7 +4280,7 @@ fn failTransfer(
         .may_refresh = active.rejection == .refresh_once,
         .words = transport_policy.unansweredWords(outcome),
     });
-    if (plan.pause) |name| pauseRateLimited(run, name, failure);
+    if (plan.pause) |pause| pauseRateLimited(run, pause.connection, pause.delay);
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
         .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response, observation),
@@ -4347,12 +4347,12 @@ test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
-fn pauseRateLimited(run: *Run, name: []const u8, failure: execution.TransferFailure) void {
+fn pauseRateLimited(run: *Run, name: []const u8, delay: provider.RetryDelay) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
     run.shared.store.connectionPauses().pause(name, retry_policy.restUntil(.{
         .waits_ms = run.settings.limits.retry_waits_ms,
-        .retry_after_ms = failure.retry_after_ms,
-        .retry_after_deadline_ms = failure.retry_after_deadline_ms,
+        .retry_after_ms = delay.ms,
+        .retry_after_deadline_ms = delay.deadline_ms,
     }, now_ms));
 }
 
@@ -9772,7 +9772,7 @@ const HostSchedule = struct {
         id: change_ring.Id,
         binding: ?store_module.AttemptBinding = null,
         page_stages: std.EnumSet(PageStage) = .empty,
-        launched: bool = false,
+        began: bool = false,
         requests: usize = 0,
         settled: bool = false,
     };
@@ -9908,7 +9908,7 @@ const HostSchedule = struct {
             },
             .model => if (self.settlement == null) {
                 const session = try self.sessionFor(unit.work.model.t.input.binding);
-                try std.testing.expect(session.launched and session.requests == 1 and !session.settled);
+                try std.testing.expect(session.began and session.requests == 1 and !session.settled);
                 self.settlement = .{ .proof = unit.lane.pendingTicketForTesting(), .session = session };
             },
             .message => if (self.message == null) {
@@ -9944,7 +9944,7 @@ const HostSchedule = struct {
         while (walk.next()) |slot| {
             const session = try self.sessionFor(slot.provider.owner.binding);
             try std.testing.expect(session.page_stages.count() != 0 and storage.durable(self.admission.?));
-            session.launched = true;
+            session.began = true;
         }
     }
 
@@ -10071,7 +10071,7 @@ const HostSchedule = struct {
 
     fn checkAnswers(self: *HostSchedule, storage: *store_module.Store) !void {
         for (self.sessions, markers[0..self.sessions.len]) |session, text| {
-            try std.testing.expect(session.page_stages.count() != 0 and session.launched and session.settled);
+            try std.testing.expect(session.page_stages.count() != 0 and session.began and session.settled);
             if (self.stall == .page) try std.testing.expect(session.page_stages.count() > 1);
             try std.testing.expectEqual(1, session.requests);
             try mysql.expectAnswer(storage, session.binding.?.operation_id, text);

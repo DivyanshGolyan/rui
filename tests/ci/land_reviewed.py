@@ -15,18 +15,18 @@ def owned(pr):
             and (pr["head"]["repo"] or {}).get("full_name") == REPO and pr["head"]["ref"] not in GENERATED)
 
 
-def missing_parents(api, pr):
+def missing_parents(api, pr, repo=REPO):
     number, head = pr["number"], pr["head"]["sha"]
     parents = {}
-    commits = list(pages(api, f"repos/{REPO}/pulls/{number}/commits?"))
+    commits = list(pages(api, f"repos/{repo}/pulls/{number}/commits?"))
     if len(commits) != pr["commits"] or not commits or commits[-1]["sha"] != head:
         raise ValueError("incomplete commit list")
     for commit in commits:
-        for other in pages(api, f"repos/{REPO}/commits/{commit['sha']}/pulls?"):
+        for other in pages(api, f"repos/{repo}/commits/{commit['sha']}/pulls?"):
             if other["number"] != number and other["merged_at"]:
                 parents[other["number"]] = other["head"]["sha"]
     return [parent for parent, final in sorted(parents.items())
-            if api("GET", f"repos/{REPO}/compare/{final}...{head}")["status"] not in ("ahead", "identical")]
+            if api("GET", f"repos/{repo}/compare/{final}...{head}")["status"] not in ("ahead", "identical")]
 
 
 def admitted(api, number, head):
