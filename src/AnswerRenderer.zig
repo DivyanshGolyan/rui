@@ -268,7 +268,7 @@ pub fn feed(self: *Renderer, bytes: []const u8) !void {
     var drawn: Drawn = .{ .renderer = self };
     if (self.diagrams != null and self.destination == .viewport) {
         for (bytes) |byte| {
-            if (self.mermaid) try self.fencedByte(byte) else try self.citations.feed(byte, &drawn);
+            try self.citations.feed(byte, &drawn);
             self.raw_line_len = if (byte == '\n') 0 else self.raw_line_len +| 1;
         }
         return;
@@ -1878,6 +1878,31 @@ test "SUI-167 an assistant answer leaves out printable citations wherever they s
         try renderer.finish();
         try std.testing.expect(std.mem.indexOf(u8, kept.written(), marker) != null);
     }
+
+    const Capture = struct {
+        body: [64]u8 = undefined,
+        len: usize = 0,
+
+        fn capture(raw: *anyopaque, body: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            @memcpy(self.body[0..body.len], body);
+            self.len = body.len;
+        }
+    };
+    const viewport: Destination = .{ .viewport = .unicode };
+    const diagram = "```mermaid\nA -->" ++ marker ++ " B\n```" ++ marker ++ "\nafter " ++ marker ++ " it";
+    for (0..diagram.len + 1) |split| {
+        var captured: Capture = .{};
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: Renderer = .{ .out = &output.writer, .destination = viewport, .citations = citationFilter(viewport, true), .diagrams = .{ .context = &captured, .capture = Capture.capture } };
+        try renderer.feed(diagram[0..split]);
+        try renderer.feed(diagram[split..]);
+        try renderer.finish();
+        try std.testing.expectEqualStrings("A --> B\n", captured.body[0..captured.len]);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "after it") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), marker) == null);
+    }
 }
 
 fn expectCited(destination: Destination, assistant: bool, input: []const u8, expected: []const u8) !void {
@@ -3151,7 +3176,7 @@ test "nested angle candidates follow opener ancestry across image boundaries" {
     }
 }
 
-test "Mermaid captures only complete bounded fences with unchanged source across feed splits" {
+test "Mermaid captures only complete bounded fences with the source as drawn across feed splits" {
     const Probe = struct {
         seen: ?[]const u8 = null,
         fn capture(context: *anyopaque, bytes: []const u8) void {
@@ -3171,16 +3196,16 @@ test "Mermaid captures only complete bounded fences with unchanged source across
             try renderer.finish();
             if (expected) |source| {
                 try std.testing.expectEqualStrings(source, probe.seen orelse return error.MissingSource);
-                var copy: LastCode = .{};
-                copy.feed(input);
-                const range = copy.finish().?;
-                try std.testing.expectEqualStrings(source[0 .. source.len - 1], input[range.start..][0..range.length]);
             } else try std.testing.expect(probe.seen == null);
         }
     };
     const raw = "  flowchart LR\n  A-->B \u{e200}cite\u{e202}ref1\u{e201}\x1b\n";
     const input = "  ~~~~\tMeRmAiD extra\n" ++ raw ++ "~~~~~";
-    for (0..input.len + 1) |split| try Probe.check(input, split, raw);
+    for (0..input.len + 1) |split| try Probe.check(input, split, "  flowchart LR\n  A-->B \x1b\n");
+    var copy: LastCode = .{};
+    copy.feed(input);
+    const range = copy.finish().?;
+    try std.testing.expectEqualStrings(raw[0 .. raw.len - 1], input[range.start..][0..range.length]);
     for ([_][]const u8{ "```mermaid-js\nx\n```", "```text mermaid\nx\n```", "~~~mermaid\nx\n```", "```mermaid\nx", "```mermaid\nx\n```junk" }) |bad| try Probe.check(bad, 2, null);
     const open = "```mermaid\n";
     for (4095..4098) |n| for ([_][]const u8{ "\n```", "\n```\n" }) |end| {
