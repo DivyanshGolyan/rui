@@ -50,6 +50,7 @@ fn Responses(comptime version: responses.Version) type {
         pub fn frameImport(arena: std.mem.Allocator, writer: *std.Io.Writer, model: []const u8, replies: []const import_transcript.Reply) codec_abi.FrameError!void {
             return responses.frameImport(version, arena, writer, model, replies);
         }
+        pub const carries_effort = version.carriesEffort();
         pub const compacts = version.compacts();
         pub const summarizes = !version.compacts();
         pub const text_before_calls = responses.text_before_calls;
@@ -64,7 +65,7 @@ fn Responses(comptime version: responses.Version) type {
         }
 
         pub fn effortChangeRefused(scratch: *const responses.ClassifyScratch, status: u16, body: []const u8) bool {
-            return version.carriesEffort() and responses.effortChangeRefused(scratch, status, body);
+            return version.compacts() and !version.codec().clientClock() and responses.effortChangeRefused(scratch, status, body);
         }
     };
 }
@@ -87,6 +88,12 @@ pub fn dialect(codec: Codec) codec_abi.Dialect {
 pub fn declaresTools(codec: Codec) bool {
     return switch (codec) {
         inline else => |tag| module(tag).declaresTools(),
+    };
+}
+
+pub fn carriesEffort(codec: Codec) bool {
+    return switch (codec) {
+        inline else => |tag| module(tag).carries_effort,
     };
 }
 

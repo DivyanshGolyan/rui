@@ -118,6 +118,7 @@ pub const Evidence = struct {
 pub const Rejection = @import("output_rejection.zig").Location;
 
 pub const Validated = struct {
+    returned_effort: ?codec_abi.ReplayEffort = null,
     source: std.Io.File,
     source_length: u64,
     item_count: u64,
@@ -381,6 +382,7 @@ fn read(
     try event_data.seal();
     validated.source_length = event_data.length;
     validated.item_count = grammar.item_count;
+    validated.returned_effort = grammar.returned_effort;
     validated.call_count = grammar.call_count;
     validated.answer_item_ordinal = grammar.answer.ordinal;
     validated.answer_length = grammar.answer.length;
@@ -984,7 +986,7 @@ const ItemRecords = struct {
             .function_call => .{ .fields = 0 },
             .message => .text,
             .web_search_call => .action,
-            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => .done,
+            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => .done,
         };
         return record;
     }
@@ -1151,7 +1153,8 @@ const Grammar = struct {
     item_count: u64,
     transcript: Transcript,
     call_count: u64,
-    compacted: bool,
+    anchor: ?u64,
+    returned_effort: ?codec_abi.ReplayEffort,
     answer: AnswerSelection,
     ending: codec_abi.Ending,
     evidence: *Evidence,
@@ -1170,7 +1173,8 @@ const Grammar = struct {
         self.item_count = 0;
         self.transcript = .{};
         self.call_count = 0;
-        self.compacted = false;
+        self.anchor = null;
+        self.returned_effort = null;
         self.answer = .{ .digest = protocol.contentDigest("") };
         self.ending = .whole;
         self.evidence = evidence;
@@ -1217,13 +1221,20 @@ const Grammar = struct {
 
     noinline fn closeItem(self: *Grammar, data: []const u8, item: *const codec_abi.OutputItem) !void {
         const kind = outputKind(item.kind);
-        if (kind == .compaction and self.operation == .compaction and self.compacted) try self.supersede();
+        if (kind == .compaction and self.operation == .compaction and self.anchor != null) try self.supersede();
         const ordinal = self.item_count;
         var records: ItemRecords = .start(self, data, item, ordinal);
         const id_digest = itemIdentity(data, item.id, self.transcript.count);
         try self.transcript.recordItem(&records, id_digest, self.metadata);
         switch (kind) {
-            .compaction => self.compacted = true,
+            .compaction => {
+                self.anchor = ordinal;
+                self.returned_effort = null;
+            },
+            .configuration_update => {
+                if (self.anchor == null or ordinal != self.anchor.? + 1) return error.UnsupportedProviderOutput;
+                self.returned_effort = item.returned_effort;
+            },
             .message => self.answer.accept(&.{ .ordinal = ordinal, .phase = item.answer_phase, .length = records.text_length, .digest = records.text_digest, .non_whitespace = records.non_whitespace }),
             .function_call => self.call_count += 1,
             .reasoning, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => {},
@@ -1251,7 +1262,7 @@ const Grammar = struct {
         if (self.answer.finals > 1) return error.MultipleFinalAnswers;
         switch (self.operation) {
             .assistant_response => if (self.answer.ordinal == null and self.call_count == 0) return error.MissingAssistantAnswer,
-            .compaction => if (!self.compacted) return error.MissingCompactionItem,
+            .compaction => if (self.anchor == null) return error.MissingCompactionItem,
         }
         if (completed.check) |reason| return reasonError(reason);
         _ = Decoded.of(data, completed.response_id, null, &self.evidence.response_id);
@@ -1939,6 +1950,7 @@ test "a later compaction item supersedes everything before it, and a first one n
     const reminder = "{\"type\":\"current_time_reminder\",\"id\":\"ctr\",\"current_time\":\"2026-12-12T02:07:50.144282885Z\"}";
     const clock = "{\"type\":\"clock_call\",\"id\":\"cc\",\"call_id\":\"k\"}";
     const clock_output = "{\"type\":\"clock_call_output\",\"id\":\"cco\",\"call_id\":\"k\",\"output\":\"2026-12-12T02:07:51Z\"}";
+    const settings = "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"high\"}}";
     const Kept = struct { first: []const u8, items: u64, answer: u64 };
     const cases = [_]struct { items: []const []const u8, kept: anyerror!Kept }{
         .{ .items = &.{last}, .kept = .{ .first = last, .items = 1, .answer = 0 } },
@@ -1951,6 +1963,9 @@ test "a later compaction item supersedes everything before it, and a first one n
         .{ .items = &.{ first, between, last, after }, .kept = .{ .first = last, .items = 2, .answer = "after".len } },
         .{ .items = &.{ first, deadline, reminder, reasoning, last, deadline, reminder, reasoning, after }, .kept = .{ .first = last, .items = 5, .answer = "after".len } },
         .{ .items = &.{ deadline, reminder, first, clock, clock_output }, .kept = .{ .first = deadline, .items = 5, .answer = 0 } },
+        .{ .items = &.{ settings, first }, .kept = error.UnsupportedProviderOutput },
+        .{ .items = &.{ first, between, settings }, .kept = error.UnsupportedProviderOutput },
+        .{ .items = &.{ first, settings, settings }, .kept = error.UnsupportedProviderOutput },
         .{ .items = &.{between}, .kept = error.MissingCompactionItem },
         .{ .items = &.{ reasoning, between }, .kept = error.MissingCompactionItem },
         .{ .items = &.{ call, first, between, last }, .kept = error.UnsupportedProviderOutput },
@@ -3644,6 +3659,42 @@ test "provider reasoning displays summaries independently of continuation state"
         const result = try validateTestingSse(&tmp, sse, 64 * 1024);
         try std.testing.expectEqual(output_format.PartKind.summary_text, result.first_part.?.part_kind);
         try std.testing.expectEqualSlices(u8, &protocol.contentDigest("plan"), &result.first_part.?.content_digest);
+    }
+}
+
+test "configuration updates after compaction retain their identity and settings" {
+    const anchor = "{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"summary\"}";
+    const cases = [_]struct { []const u8, ?anyerror }{
+        .{ "{\"type\":\"configuration_update\",\"id\":\"cfg\",\"reasoning\":{\"effort\":\"high\"}}", null },
+        .{ "{\"type\":\"configuration_update\",\"id\":null,\"text\":{\"format\":{\"type\":\"json_object\"}}}", null },
+        .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"medium\"}}", null },
+        .{ "{\"type\":\"configuration_update\",\"id\":5}", error.ExpectedJsonString },
+        .{ "{\"type\":\"unknown_update\",\"id\":\"cfg\"}", error.UnsupportedItemType },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (cases) |row| {
+        const sse = try std.mem.concat(std.testing.allocator, u8, &.{
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ anchor ++ "}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":",
+            row[0],
+            "}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":",
+            row[0],
+            "}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[" ++ anchor ++ ",",
+            row[0],
+            "]}}\n\n",
+        });
+        defer std.testing.allocator.free(sse);
+        const result = validateTestingOperation(&tmp, sse, 64 * 1024, .compaction);
+        if (row[1]) |err| {
+            try std.testing.expectError(err, result);
+        } else {
+            const accepted = try result;
+            try std.testing.expectEqual(@as(u64, 2), accepted.output.item_count);
+            try std.testing.expect(std.mem.indexOf(u8, accepted.items(), row[0]) != null);
+        }
     }
 }
 

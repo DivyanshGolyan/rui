@@ -906,6 +906,7 @@ pub const Preparation = struct {
         tool_results,
         covered_tool_results,
         current_operation,
+        turn_guidance,
         declarations,
         declared_tool,
         compaction_trigger,
@@ -1106,6 +1107,11 @@ pub const Preparation = struct {
                 self.state.stage = .history;
             },
             .current_operation => return self.currentOperationItem(),
+            .turn_guidance => {
+                self.handles[0] = .{ .text = try codecs.turnGuidance(self.settings.codec, try self.page.turnStart(), &self.memo_window) };
+                self.state.stage = .compaction_trigger;
+                return self.loadItemHeader(.{ .message = .instruction }, 1);
+            },
             .declarations => return self.declarationItem(),
             .declared_tool => {
                 self.state.stage = .declarations;
@@ -1256,6 +1262,7 @@ pub const Preparation = struct {
         self.state.stage = .output_parts;
         return self.loadItemHeader(.{ .output_open = .{
             .kind = contractValue(codec_abi.OutputKind, output.kind),
+            .returned_effort = output.returned_effort,
             .phase = contractValue(codec_abi.Phase, output.phase),
             .omit_reasoning_text = output.omit_reasoning_text,
         } }, handles);
@@ -1327,13 +1334,8 @@ pub const Preparation = struct {
     }
 
     fn currentOperationItem(self: *Preparation) !Next {
-        if (@import("tool_record.zig").requiredRead(self.settings.codec) != null) {
-            self.handles[0] = .{ .text = try codecs.turnGuidance(self.settings.codec, try self.page.turnStart(), &self.memo_window) };
-            self.state.stage = .compaction_trigger;
-            return self.loadItemHeader(.{ .message = .instruction }, 1);
-        }
-        self.state.stage = .compaction_trigger;
-        if (codecs.declaresTools(self.settings.codec)) if (self.page.currentDeclaration()) |declaration| self.declare(declaration, .compaction_trigger);
+        self.state.stage = if (@import("tool_record.zig").requiredRead(self.settings.codec) != null) .turn_guidance else .compaction_trigger;
+        if (codecs.declaresTools(self.settings.codec)) if (self.page.currentDeclaration()) |declaration| self.declare(declaration, self.state.stage);
         return self.loadItemHeader(if (self.settings.effort_update)
             .{ .effort_update = effortOf(self.settings.reasoning_effort) orelse return error.SessionDamaged }
         else
@@ -3691,7 +3693,7 @@ test "switching back never replays an older unselected compaction" {
     for ([_][]const u8{ "model-b", "model-a" }, 0..) |model, index| {
         try setup.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
         const compact = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
-        try store.settleCompactionForTesting(&setup.storage, &setup.tmp, compact, &.{.compaction});
+        try settleStreamForTesting(&setup, compact, "switched", automaticCompactionForTesting("high"), .@"openai-responses/2", .compaction);
         try revision.key.set(if (index == 0) "switch-back-b" else "switch-back-a");
         try revision.configuration.model.value.set(model);
         try std.testing.expect(try setup.storage.configure(&revision, .{}) == .accepted);
@@ -3704,6 +3706,7 @@ test "switching back never replays an older unselected compaction" {
     defer std.testing.allocator.free(request.bytes);
     try expectInputTexts(request.bytes, &.{ "visible original", "additional_tools" });
     try std.testing.expect(std.mem.indexOf(u8, request.bytes, "\"type\":\"compaction\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, request.bytes, "configuration_update") == null);
     try std.testing.expect(std.mem.indexOf(u8, request.bytes, "\"encrypted_content\"") == null);
 }
 
@@ -4226,6 +4229,7 @@ fn settleStreamForTesting(setup: *PreparationTestSetup, binding: store.AttemptBi
         .metadata = metadata.file,
         .item_count = result.item_count,
         .call_count = result.call_count,
+        .returned_effort = result.returned_effort,
         .answer_item_ordinal = result.answer_item_ordinal,
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
@@ -4288,12 +4292,78 @@ test "a persistent reasoning turn replays every item OpenAI sent, in order" {
     try std.testing.expectEqualStrings("function_call_output", history[sent.len + 2].object.get("type").?.string);
 }
 
-test "a persistent reasoning compaction replays the items after its last anchor, in order" {
-    const sse = @embedFile("codecs/fixtures/persistent-reasoning/compaction.sse") ++ "\n";
+test "a saved Responses Session applies its effort after replay" {
+    for (responses_image_codecs) |codec| for ([_]protocol.ReasoningEffort{ .low, .persistent }) |chosen| {
+        if (chosen == .persistent and !codec.reasonsPersistently()) continue;
+        for ([_]protocol.ReasoningEffort{ .low, .high, .persistent }) |returned| {
+            if (returned == .persistent and !codec.reasonsPersistently()) continue;
+            errdefer std.debug.print("{t} returned {t}, chosen {t}\n", .{ codec, returned, chosen });
+            var setup: PreparationTestSetup = undefined;
+            try setup.init();
+            defer setup.close();
+            const session = try configureMemoSessionModelForTesting(&setup, if (chosen == .persistent) "gpt-6.3-astra" else "model-a", chosen);
+            try store.testing.exec(&setup.storage, "UPDATE session_revision SET codec=?1 WHERE session_ref=?2", .{ @tagName(codec), session.slice() });
+            try setup.submit("first", "first", session.slice(), "start");
+            const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try setup.storage.settleModelAttemptFailure(first, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+            const compact = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const stream = switch (returned) {
+                .high => automaticCompactionForTesting("high"),
+                .low => automaticCompactionForTesting("low"),
+                .persistent => automaticCompactionForTesting("persistent"),
+                else => unreachable,
+            };
+            try settleStreamForTesting(&setup, compact, "returned", stream, codec, .compaction);
+            const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const request = try prepareMemoForTesting(&setup, binding, null, .{});
+            defer std.testing.allocator.free(request.bytes);
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+            defer parsed.deinit();
+            var updates: usize = 0;
+            var effective: ?protocol.ReasoningEffort = null;
+            for (requestHistory(parsed.value)) |item| {
+                const reasoning = item.object.get("reasoning") orelse continue;
+                updates += 1;
+                effective = if (reasoning.object.get("effort")) |value| std.meta.stringToEnum(protocol.ReasoningEffort, value.string) else .persistent;
+            }
+            const expected: usize = if (chosen == returned) 1 else 2;
+            try std.testing.expectEqual(expected, updates);
+            try std.testing.expectEqual(chosen, effective.?);
+        }
+    };
+}
+
+fn automaticCompactionForTesting(comptime effort: []const u8) []const u8 {
+    const setting = comptime if (std.mem.eql(u8, effort, "persistent")) "\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}" else "\"reasoning\":{\"effort\":\"" ++ effort ++ "\"}";
+    return "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"summary\"}}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"configuration_update\",\"text\":{\"format\":{\"type\":\"json_object\"}}," ++ setting ++ "}}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n";
+}
+
+test "compaction replays items after its last anchor in order" {
+    try expectCompactionReplay(@embedFile("codecs/fixtures/persistent-reasoning/compaction.sse") ++ "\n", 9, 4, null);
+    try expectCompactionReplay(automaticCompactionForTesting("high"), 2, 0, "low");
+    try expectCompactionReplay(automaticCompactionForTesting("minimal"), 2, 0, "low");
+    try expectCompactionReplay(
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","id":"old","encrypted_content":"old"}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"type":"configuration_update","reasoning":{"effort":"high"}}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":2,"item":{"type":"compaction","id":"new","encrypted_content":"new"}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":3,"item":{"type":"configuration_update","text":{"format":{"type":"text"}}}}
+        \\
+        \\data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}
+        \\
+        \\
+    , 4, 2, null);
+}
+
+fn expectCompactionReplay(sse: []const u8, count: usize, anchor: usize, correction: ?[]const u8) !void {
     var items: [16][]const u8 = undefined;
     const sent = sentItemsForTesting(sse, &items);
-    try std.testing.expectEqual(@as(usize, 9), sent.len);
-    const kept = sent[4..];
+    try std.testing.expectEqual(count, sent.len);
+    const kept = sent[anchor..];
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
@@ -4313,9 +4383,14 @@ test "a persistent reasoning compaction replays the items after its last anchor,
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
     defer parsed.deinit();
     const history = requestHistory(parsed.value);
-    try std.testing.expectEqual(kept.len + 3, history.len);
+    try std.testing.expectEqual(kept.len + 3 + @intFromBool(correction != null), history.len);
+    if (correction) |effort| {
+        const update = history[history.len - 2].object;
+        try std.testing.expectEqualStrings("configuration_update", update.get("type").?.string);
+        try std.testing.expectEqualStrings(effort, update.get("reasoning").?.object.get("effort").?.string);
+    }
     try expectReplayedForTesting(request.bytes, history, 1, kept);
-    for (sent[0..4]) |discarded| try std.testing.expect(std.mem.indexOf(u8, request.bytes, discarded) == null);
+    for (sent[0..anchor]) |discarded| try std.testing.expect(std.mem.indexOf(u8, request.bytes, discarded) == null);
 }
 
 test "request preparation replays reasoning continuation without its private reasoning text" {
@@ -4467,6 +4542,7 @@ test "compaction preparation appends request only trigger and replays asymmetric
         .metadata = metadata.file,
         .item_count = result.item_count,
         .call_count = result.call_count,
+        .returned_effort = result.returned_effort,
         .answer_item_ordinal = result.answer_item_ordinal,
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
@@ -5078,11 +5154,14 @@ test "an unadmitted effort cycle emits no update and cannot refuse an Operation 
 }
 
 test "Operation effort emission and refused restoration agree after a compaction base" {
-    for ([_][]const u8{ "high", "low", "xhigh" }) |chosen| {
+    for (responses_image_codecs) |codec| for ([_]?[]const u8{ "high", "low", null }) |returned| for ([_][]const u8{ "low", "high", "xhigh" }) |chosen| {
+        if (returned == null and !codecs.carriesEffort(codec)) continue;
+        errdefer std.debug.print("{t} returned {?s}, chosen {s}\n", .{ codec, returned, chosen });
         var setup: PreparationTestSetup = undefined;
         try setup.init();
         defer setup.close();
         const session = try configureMemoSessionForTesting(&setup);
+        try store.testing.exec(&setup.storage, "UPDATE session_revision SET codec=?1 WHERE session_ref=?2", .{ @tagName(codec), session.slice() });
         var change: wire_request.ConfigureCommand = .{};
         change.session = session;
         change.configuration.reasoning_effort.state = .value;
@@ -5105,25 +5184,35 @@ test "Operation effort emission and refused restoration agree after a compaction
         try setup.storage.settleModelAttemptFailure(second, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
         const compact = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         _ = try expectMemoRebuildEqual(&setup, compact, &memos, .{});
-        try store.settleCompactionForTesting(&setup.storage, &setup.tmp, compact, &.{.compaction});
+        if (returned) |effort| {
+            const stream = if (std.mem.eql(u8, effort, "high")) automaticCompactionForTesting("h\\u0069gh") else automaticCompactionForTesting("low");
+            try settleStreamForTesting(&setup, compact, "returned-settings", stream, codec, .compaction);
+        } else try store.settleCompactionForTesting(&setup.storage, &setup.tmp, compact, &.{.compaction});
         try change.key.set("base-effort-choice");
         try change.configuration.reasoning_effort.value.set(chosen);
         _ = (try setup.storage.configure(&change, .{})).accepted;
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
-        _ = try expectMemoRebuildEqual(&setup, binding, &memos, .{});
-        var previous: ?[]u8 = null;
-        defer if (previous) |bytes| std.testing.allocator.free(bytes);
-        {
-            const request = try prepareMemoForTesting(&setup, binding, null, .{});
-            defer std.testing.allocator.free(request.bytes);
-            const emitted: usize = if (std.mem.eql(u8, chosen, "low")) 0 else 1;
-            try std.testing.expectEqual(emitted, std.mem.count(u8, request.bytes, "configuration_update"));
-            const input_end = std.mem.indexOf(u8, request.bytes, "],\"tools\":[").?;
-            previous = try std.testing.allocator.dupe(u8, request.bytes[0..input_end]);
+        const prepared = try prepareMemoForTesting(&setup, binding, &memos, .{});
+        defer std.testing.allocator.free(prepared.bytes);
+        try std.testing.expect(try expectMemoRebuildEqual(&setup, binding, &memos, .{}) > 0);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, prepared.bytes, .{});
+        defer parsed.deinit();
+        var effective = parsed.value.object.get("reasoning").?.object.get("effort").?.string;
+        var updates: usize = 0;
+        for (requestHistory(parsed.value)) |item| {
+            const reasoning = item.object.get("reasoning") orelse continue;
+            effective = reasoning.object.get("effort").?.string;
+            updates += 1;
         }
+        const emitted: usize = @intFromBool(!std.mem.eql(u8, chosen, returned orelse "low"));
+        try std.testing.expectEqual(emitted + @intFromBool(returned != null), updates);
+        try std.testing.expectEqualStrings(chosen, effective);
+        const end = std.mem.indexOf(u8, prepared.bytes, "],\"tools\":[").?;
+        var previous = try std.testing.allocator.dupe(u8, prepared.bytes[0..end]);
+        defer std.testing.allocator.free(previous);
         try setup.storage.settleModelAttemptFailure(binding, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("unsupported_value: reasoning.effort") } }, .effort_change_refused, .{});
-        const genuine = std.mem.eql(u8, chosen, "xhigh");
-        const expected: protocol.ReasoningEffort = if (std.mem.eql(u8, chosen, "low")) .low else .high;
+        const genuine = emitted != 0 and !std.mem.eql(u8, chosen, "high");
+        const expected: protocol.ReasoningEffort = if (genuine) .high else std.meta.stringToEnum(protocol.ReasoningEffort, chosen).?;
         try std.testing.expectEqual(@as(?protocol.ReasoningEffort, expected), (try setup.storage.inspectSessionForTesting(session.slice())).reasoning_effort);
         if (genuine) {
             var retry = (try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
@@ -5131,12 +5220,13 @@ test "Operation effort emission and refused restoration agree after a compaction
             _ = try expectMemoRebuildEqual(&setup, completed, &memos, .{});
             const request = try prepareMemoForTesting(&setup, completed, null, .{});
             defer std.testing.allocator.free(request.bytes);
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request.bytes, "configuration_update"));
-            try std.testing.expect(std.mem.indexOf(u8, request.bytes, "\"effort\":\"xhigh\"") == null);
-            try std.testing.expect(std.mem.indexOf(u8, request.bytes, "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"high\"}}") != null);
+            const restores = !std.mem.eql(u8, returned orelse "low", "high");
+            const count: usize = @intFromBool(returned != null);
+            try std.testing.expectEqual(count + @intFromBool(restores), std.mem.count(u8, request.bytes, "configuration_update"));
+            try std.testing.expectEqual(restores, std.mem.indexOf(u8, request.bytes, "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"high\"}}") != null);
             const input_end = std.mem.indexOf(u8, request.bytes, "],\"tools\":[").?;
             const replacement = try std.testing.allocator.dupe(u8, request.bytes[0..input_end]);
-            std.testing.allocator.free(previous.?);
+            std.testing.allocator.free(previous);
             previous = replacement;
             try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, completed, &.{"{\"type\":\"message\",\"id\":\"base-retry-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"}, "ok");
         } else try std.testing.expect(try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null) == null);
@@ -5145,9 +5235,9 @@ test "Operation effort emission and refused restoration agree after a compaction
         _ = try expectMemoRebuildEqual(&setup, next, &memos, .{});
         const request = try prepareMemoForTesting(&setup, next, null, .{});
         defer std.testing.allocator.free(request.bytes);
-        try std.testing.expectStringStartsWith(request.bytes, previous.?);
+        try std.testing.expectStringStartsWith(request.bytes, previous);
         try std.testing.expectEqual(@as(?protocol.ReasoningEffort, expected), (try setup.storage.inspectSessionForTesting(session.slice())).reasoning_effort);
-    }
+    };
 }
 
 test "Persistent keeps the same local clock through two compactions on every OpenAI route" {
@@ -5197,14 +5287,17 @@ test "Persistent keeps the same local clock through two compactions on every Ope
             const guide = items[items.len - 1 - @as(usize, @intFromBool(explicit))].object.get("content").?.array.items[0].object.get("text").?.string;
             try std.testing.expect(std.mem.indexOf(u8, guide, "clock.curr_time") != null);
             if (deadline) |original| try std.testing.expectEqualStrings(original, guide) else deadline = try std.testing.allocator.dupe(u8, guide);
-            try std.testing.expect(std.mem.indexOf(u8, request.bytes, "configuration_update") == null);
+            const updates: usize = if (index < 2) 0 else if (index == 4) 1 else 2;
+            try std.testing.expectEqual(updates, std.mem.count(u8, request.bytes, "configuration_update"));
+            try std.testing.expectEqual(@as(usize, if (index < 2) 1 else 2), std.mem.count(u8, request.bytes, "\"effort\":\"disabled\""));
             var anchors: usize = 0;
             for (items) |item| if (item.object.get("type")) |kind| {
                 if (std.mem.eql(u8, kind.string, "compaction")) anchors += 1;
             };
             try std.testing.expectEqual(@as(usize, @intFromBool(index >= 2)), anchors);
             if (compact) {
-                try store.settleCompactionForTesting(&setup.storage, &setup.tmp, binding, &.{ .compaction, .reasoning });
+                const stream = if (index == 1) automaticCompactionForTesting("high") else automaticCompactionForTesting("disabled");
+                try settleStreamForTesting(&setup, binding, "clock-compaction", stream, codec, .compaction);
             } else if (index < 4) {
                 const pressure = struct {
                     fn event(comptime id: []const u8) []const u8 {
@@ -6504,6 +6597,7 @@ test "historical accepted assistant output a database team deleted or moved read
                 .metadata = metadata.file,
                 .item_count = validated.item_count,
                 .call_count = validated.call_count,
+                .returned_effort = validated.returned_effort,
                 .answer_item_ordinal = validated.answer_item_ordinal,
                 .answer_length = validated.answer_length,
                 .answer_digest = validated.answer_digest,

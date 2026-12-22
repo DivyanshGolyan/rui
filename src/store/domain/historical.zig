@@ -1,3 +1,4 @@
+const ReplayEffort = @import("../../codec_abi.zig").ReplayEffort;
 const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
@@ -173,6 +174,7 @@ pub const Declaration = struct {
 };
 
 pub const HistoricalOutput = struct {
+    returned_effort: ?ReplayEffort = null,
     kind: OutputItemKind,
     phase: output_format.NeutralPhase,
     omit_reasoning_text: bool,
@@ -209,6 +211,7 @@ pub const RequestPage = struct {
     outputs_validated: bool = false,
     output_frontier: ?u64 = null,
     selected_base: u64 = 0,
+    returned_effort: ?ReplayEffort = null,
     floor: Floor = .{},
     anchor: ?u64 = null,
     output_boundary: u64 = 0,
@@ -500,13 +503,14 @@ pub const RequestPage = struct {
 
     pub fn replayOutput(self: *RequestPage, entry: *const HistoricalEntry, request: replay_binding.Binding) !?HistoricalOutput {
         var output = try self.openOutput(entry.position);
-        const use: replay_binding.Use = if (self.anchor == entry.position) .selected_base else .history;
+        const use: replay_binding.Use = if (self.output_parts.?.operation_id == self.selected_base) .selected_base else .history;
         const producer = entry.producerBinding() orelse return error.CorruptStore;
         const replay = replay_binding.decide(output.kind, producer, request, use);
         if (replay == .omit or (output.kind == .reasoning and output.bag == null)) {
             self.output_parts = null;
             return null;
         }
+        if (output.kind == .configuration_update) output.returned_effort = self.returned_effort;
         self.output_parts.?.replay = replay;
         if (replay == .neutral) output.bag = null;
         return output;
@@ -1458,7 +1462,7 @@ const first_message_sql = "CASE WHEN coalesce(o.history_floor,base.history_floor
 fn boundaryColumns(comptime compound: []const u8) []const u8 {
     return "o.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
         "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", null) ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
-        "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
+        "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position,base.returned_effort," ++
         first_message_sql ++ " AS first_message," ++ compound ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("o.tool_set_id", previousToolSetSql("o.session_ref", "o.admission_position", "0")) ++ ") AS declares_after_previous," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("o.tool_set_id", previousToolSetSql("o.session_ref", "0", "0")) ++ ") AS declares_alone," ++
@@ -1483,7 +1487,7 @@ const base_oracle_sql = if (@import("builtin").is_test) "CASE WHEN state.context
 
 const stored_boundary_columns = "o.admission_position,state.context_base_position AS stored_base," ++ base_oracle_sql ++ " AS oracle_base,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
     "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", "base_revision") ++ " AS base_host," ++
-    replay_wire.operationBindingAsSql("base_revision", "base") ++ ",CASE WHEN bag.content_id IS NOT NULL THEN anchor.session_position END AS anchor_position," ++
+    replay_wire.operationBindingAsSql("base_revision", "base") ++ ",CASE WHEN bag.content_id IS NOT NULL THEN anchor.session_position END AS anchor_position,base.returned_effort," ++
     first_message_sql ++ " AS first_message," ++ compound_oracle_sql ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
     previousToolSetSql("o.session_ref", "o.admission_position", "0") ++ " AS previous_tool_set," ++
     tool_set.declarableCountSql("tool_set") ++ " AS declarable," ++
@@ -1507,6 +1511,7 @@ const StoredBoundary = struct {
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
     anchor_position: ?rsql.Positive,
+    returned_effort: ?ReplayEffort,
     first_message: u64,
     compound_inputs: bool,
     first_parts: ?u64,
@@ -1543,6 +1548,7 @@ const Boundary = struct {
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
     anchor_position: ?rsql.Positive,
+    returned_effort: ?ReplayEffort,
     first_message: u64,
     compound_inputs: bool,
     first_parts: ?u64,
@@ -1601,6 +1607,7 @@ fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.
         view.output_frontier = 0;
         view.anchor = null;
     }
+    view.returned_effort = if (compatible) row.returned_effort else null;
     view.outputs_validated = true;
     const base_floor: u64 = if (compatible) (if (row.base_floor) |floor| floor.get() else 0) else 0;
     const own_floor: u64 = if (row.own_floor) |floor| floor.get() else 0;
@@ -2777,7 +2784,7 @@ fn partFits(item: OutputItemKind, array: output_format.PartArray, kind: output_f
             .content => kind == .opaque_block or kind == .reasoning_text,
             .none => false,
         },
-        .function_call, .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => false,
+        .function_call, .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => false,
     };
 }
 
