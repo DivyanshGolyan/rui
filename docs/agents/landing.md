@@ -6,6 +6,7 @@
 ## Publish and merge
 
 A PR body has Goal, Summary, Evidence and Merge danger sections; `pr_shape.py` checks only Goal and Summary.
+Evidence names the test commands run and their results, once for the PR.
 The Summary lists every behavior change in the diff, small ones included, so the summary and the diff agree.
 PRs changing `src/` follow [Shape before code](../../CODING_STANDARDS.md#shape-before-code); review checks the shape.
 Open every PR with `python3 tests/ci/open_pr.py open` (see its `--help`).
@@ -56,7 +57,7 @@ A change that renames, removes or changes the signature of a name other files us
 Run `python3 tests/ci/pr_overlap.py` again and search open PRs' diffs for each changed signature, since it does not detect signature changes.
 Fix each dependent PR on its branch, with its owner's lane told, or wait until it lands.
 PRs sharing source, API or operational ownership stack on that dependency, including across lanes.
-Documentation-only overlap needs no stacking. The second PR to land resolves it.
+Documentation-only overlap needs no stacking. The owner of the second PR to land fixes any contradiction in the shared sections, without waiting for the other owner.
 Keep sole-writer worktrees and actual source/API dependency order; a textual non-conflict does not establish semantic independence.
 Land a stack in order; only its front PR takes `origin/main`. When a PR lands, GitHub deletes its branch and retargets the next PR to `main`.
 Before landing the child, check that its head includes each merged parent’s final head (`git merge-base --is-ancestor PARENT_HEAD CHILD_HEAD`). Otherwise merge the missing head into it, or `origin/main` on a conflict, and wait for the new head’s CI. A squash gives `main` new commits, so a clean merge can still undo a parent’s last fix.
