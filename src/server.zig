@@ -524,7 +524,7 @@ const Intake = struct {
 
         fn prepare(self: *Exchange) !void {
             const reply = try self.ensureReply();
-            if (self.owner.replies.multi_lane and self.client == null) {
+            if (!self.owner.replies.supportsGeneralRequests() and self.client == null) {
                 self.client = .init(self.owner.replies, .{ .context = self.owner, .notify = notifyIntake });
             }
             defer if (self.client == null or !self.client.?.pending()) {
@@ -1331,7 +1331,6 @@ fn serveOpened(
         .bash_home = bash_facts.home,
     };
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
-    replies.serveStore();
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
     defer intake.deinit(.host);
@@ -5698,7 +5697,7 @@ const LaneMessageTest = struct {
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&.{}, null, &parts.lifecycle, &host.scratch_used, null);
         var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
-        replies.serveStore();
+        try std.testing.expect(!replies.supportsGeneralRequests());
         var wake = try Wake.init();
         defer wake.deinit();
         var client: LaneMessageTest = .{ .replies = &replies, .wake = &wake, .request = try std.testing.allocator.create(wire_request.Request) };

@@ -304,14 +304,8 @@ pub const Replies = struct {
     bash_home: ?[]const u8,
     open_lines: ?*const line_intake.OpenLines,
 
-    multi_lane: bool = false,
-
-    pub fn serveStore(self: *Replies) void {
-        self.multi_lane = self.store.lanes().len > 1;
-    }
-
     pub fn supportsGeneralRequests(self: *const Replies) bool {
-        return !self.multi_lane;
+        return self.store.lanes().len <= 1;
     }
 
     fn fenceIfStoreFailed(self: *Replies, phase: []const u8, err: anyerror) void {
@@ -369,7 +363,7 @@ pub const Replies = struct {
         if (prepared.drop == .during_admission and socket_os.shutdown(prepared.socket, std.c.SHUT.RDWR) == .failed) {
             return error.InjectedDisconnectFailed;
         }
-        if (self.multi_lane) switch (request.*) {
+        if (!self.supportsGeneralRequests()) switch (request.*) {
             .inspect_session => |*inspect| {
                 if (inspect.profile != .current or inspect.failed_response != null) return denied(reply, 501, .unsupported, "multi_lane_report_unsupported");
                 if (self.store.clientAvailability("", inspect.session.slice()) != .ready) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
@@ -549,7 +543,7 @@ pub const Replies = struct {
 
     fn mutationAnswer(self: *Replies, allocator: std.mem.Allocator, drop: DropMode, comptime kind: command_spec.CommandKind, subject: host_reply.MutationSubject(kind), result: host_reply.MutationResult(kind)) !?Answer {
         if (result == .infrastructure_failure) {
-            if (self.multi_lane and !self.store.isFenced()) return try Answer.json(allocator, 503, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ protocol.ErrorType.host_unavailable, "multi_lane_dispatch_unavailable" });
+            if (!self.supportsGeneralRequests() and !self.store.isFenced()) return try Answer.json(allocator, 503, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ protocol.ErrorType.host_unavailable, "multi_lane_dispatch_unavailable" });
             self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
         }
         if (drop == .after_commit and result != .infrastructure_failure) return null;
@@ -798,7 +792,7 @@ pub const Replies = struct {
             .request = request_value,
             .reply = &state.reply,
         }) catch |err| {
-            if (self.multi_lane and err == error.PartsPressureRequired) return refuse(fd, 501, .unsupported, "multi_lane_compound_report_unsupported");
+            if (!self.supportsGeneralRequests() and err == error.PartsPressureRequired) return refuse(fd, 501, .unsupported, "multi_lane_compound_report_unsupported");
             if (err == error.ReportScratchCleanupFailed) return ReportScratch.cleanupFailed(self, fd, "session report scratch cleanup", err);
             return Replies.refuseRead(self, fd, "session inspection", err);
         };
