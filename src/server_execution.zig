@@ -446,7 +446,7 @@ const BashLaneUses = struct {
 fn freeBashLanes(run: *Run, into: *[store_module.cohort_max]u8) []u8 {
     var found = BashLaneUses.of(run);
     for (run.homes) |home| {
-        const buffer = home.buffer orelse continue;
+        const buffer = home.reservedBuffer() orelse continue;
         found.uses[found.len] = .{ .lane = buffer, .stage = .parked };
         found.len += 1;
     }
@@ -964,17 +964,23 @@ test {
 const LaneLink = struct {
     unit: store_module.LaneUnit,
     ready: std.DoublyLinkedList = .{},
-    buffer: ?u8 = null,
+    pending: SettlePending = .{},
+    bash: ?struct { token: execution.CustodyToken, buffer: u8 } = null,
+
+    fn reservedBuffer(link: *const LaneLink) ?u8 {
+        if (link.bash) |held| return held.buffer;
+        if (link.pending.len == 0) return null;
+        const entry = &link.pending.entries[0];
+        return if (entry.bash != null) entry.bash_lane else null;
+    }
 };
 
 const Home = struct {
     link: LaneLink,
     scratch: *LaneScratch,
-    pending: SettlePending = .{},
     round: ?LaneRound = null,
     prep: store_module.ModelAdmissionPreparation = .{},
     tokens: AdmissionLanes = undefined,
-    bash: ?struct { token: execution.CustodyToken, buffer: u8 } = null,
     delivery: struct { slot: usize, result: *tool_result.Result, arena: std.heap.ArenaAllocator } = undefined,
     rotation: independent.Rotation = .{},
     prefer_message: bool = true,
@@ -1034,10 +1040,9 @@ const Home = struct {
         if (buffers.len == 0 or !coverNextCall(run)) return false;
         const token = run.slots.take() orelse return false;
         const buffer = buffers[0];
-        defer if (home.bash == null) run.slots.giveBack(&.{token});
+        defer if (home.link.bash == null) run.slots.giveBack(&.{token});
         if (!try home.link.unit.submit(.{ .bash = .{ .reservation = .{ .out = &native.workspace.bash_lanes.at(buffer).input, .capacity = capacity, .timeout_ms = run.settings.bash_timeout_ms }, .faults = run.shared.probes.storeFaults(.attempt_admission) } })) return false;
-        home.link.buffer = buffer;
-        home.bash = .{ .token = token, .buffer = buffer };
+        home.link.bash = .{ .token = token, .buffer = buffer };
         return true;
     }
 
@@ -1076,13 +1081,13 @@ const Home = struct {
         std.debug.assert(completion.transfer == &slot.provider.transfer);
         const binding = slot.provider.owner.binding;
         slot.provider.completion = null;
-        completeTransfer(run, native.workspace, slot, completion, &home.pending);
-        if (home.pending.len == 0) {
+        completeTransfer(run, native.workspace, slot, completion, &home.link.pending);
+        if (home.link.pending.len == 0) {
             if (try home.link.unit.startFailure()) return true;
             return error.UnsupportedMultiLaneModelOutcome;
         }
-        std.debug.assert(home.pending.len == 1);
-        const entry = &home.pending.entries[0];
+        std.debug.assert(home.link.pending.len == 1);
+        const entry = &home.link.pending.entries[0];
         var offered = false;
         const output = settleItemOf(run, native.workspace, entry, &offered);
         std.debug.assert(std.meta.eql(binding, output.binding));
@@ -1090,10 +1095,9 @@ const Home = struct {
             if (entry.bash) |token| run.slots.giveBack(&.{token});
             entry.scratch.closeSettling();
             run.slots.release(slot, &run.shared);
-            home.pending = .{};
+            home.link.pending = .{};
         }
         _ = try home.link.unit.submit(.{ .model = output });
-        if (entry.bash != null) home.link.buffer = entry.bash_lane;
         return true;
     }
 
@@ -1167,8 +1171,7 @@ const Home = struct {
                 if (!draining) round.progress = round.preparation.proceed();
             },
             .model => |*model| {
-                home.link.buffer = null;
-                const entry = &home.pending.entries[0];
+                const entry = &home.link.pending.entries[0];
                 const binding = model.binding;
                 std.debug.assert(std.meta.eql(binding, run.slots.at(entry.slot).provider.owner.binding));
                 const outcome = model.result;
@@ -1176,18 +1179,17 @@ const Home = struct {
                     if (entry.bash) |token| run.slots.giveBack(&.{token});
                     entry.scratch.closeSettling();
                     run.slots.release(run.slots.at(entry.slot), &run.shared);
-                    home.pending = .{};
+                    home.link.pending = .{};
                     if (lost) return error.StoreFenced;
                     return;
                 }
                 finishSettled(run, native.workspace, entry, outcome);
-                home.pending = .{};
+                home.link.pending = .{};
                 if (home.link.unit.failures.first == null) _ = try outcome;
             },
             .bash => |bash_answer| {
-                const held = home.bash.?;
-                home.bash = null;
-                home.link.buffer = null;
+                const held = home.link.bash.?;
+                home.link.bash = null;
                 if (try action_attempt.attachSettled(native.attempts, held.token, bash_labels, bash_answer)) |attempt| queueBashAttempt(run, native.workspace, held.buffer, attempt);
             },
             .action => |*a| {
@@ -10296,4 +10298,28 @@ test "independent lane Host admits four Sessions, reads history, launches, settl
             try mapped.value.exercise();
         }
     }
+}
+
+test "independent Bash buffers follow queued and direct owners through declines, failure and drain" {
+    var links = [_]LaneLink{ .{ .unit = undefined }, .{ .unit = undefined } };
+    var entries: [1]Slots.Entry = undefined;
+    var run: Run = .{ .shared = undefined, .settings = .{}, .execution = undefined, .homes = &.{ &links[0], &links[1] }, .slots = .{ .pool = undefined, .table = Slots.testSlots(&entries, &.{}) } };
+    var free: [store_module.cohort_max]u8 = undefined;
+    const token: execution.CustodyToken = .{ .index = 0, .generation = 1 };
+    links[0].bash = .{ .token = token, .buffer = 0 };
+    links[1].pending.len = 1;
+    const direct = &links[1].pending.entries[0];
+    direct.bash_lane = 1;
+    direct.bash = token;
+    run.slots.table.set(run.slots.at(0), .{ .bash_preparing = .{ .attempt = undefined, .lane = 2, .stage = .preparing } });
+    try std.testing.expectEqual(store_module.cohort_max - 3, freeBashLanes(&run, &free).len);
+    try std.testing.expectEqual(3, free[0]);
+    direct.bash = null;
+    try std.testing.expectEqual(1, freeBashLanes(&run, &free)[0]);
+    direct.bash = token;
+    links[1].pending = .{};
+    try std.testing.expectEqual(1, freeBashLanes(&run, &free)[0]);
+    links[0].bash = null;
+    run.slots.table.set(run.slots.at(0), .free);
+    try std.testing.expectEqual(store_module.cohort_max, freeBashLanes(&run, &free).len);
 }
