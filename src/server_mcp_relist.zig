@@ -552,7 +552,7 @@ pub const Relist = struct {
     fn settle(self: *Relist, index: usize, result: Result, now_ms: u64) void {
         const server = self.servers.entries[index];
         const pending = self.rows[index].pending;
-        const refusal = if (pending) |list| list.listing.auth_refusal else null;
+        const refusal = if (pending) |list| list.listing.authRefusal() else null;
         const outcome: relist.Outcome = switch (result) {
             .listed => listed: {
                 if (self.rows[index].slot.last == .failed) self.rows[index].listen.reset(self.allocator, .reprobe);

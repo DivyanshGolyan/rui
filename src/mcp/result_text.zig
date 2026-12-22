@@ -190,6 +190,12 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                 return code;
             },
             .task_lost => |lost| switch (lost) {
+                .refused => |answer| {
+                    try out.print("Outcome unknown: MCP server {s} refused access to the task result (HTTP {d}). The task may still be running or may have finished.", .{ name, answer.status });
+                    if (answer.extent == .cut) try out.writeAll(" The retained prefix follows.");
+                    if (answer.bytes.len != 0) try out.print("\n{s}", .{answer.bytes});
+                    return code;
+                },
                 .rpc_error => |failure| {
                     try out.print("Outcome unknown: MCP server {s} no longer reports the task running this call (error {d}: ", .{ name, failure.code });
                     try document.writeDecoded(out, failure.message);

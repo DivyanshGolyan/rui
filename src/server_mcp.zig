@@ -483,7 +483,12 @@ pub fn runDocsCallForTesting(replies: []const []const u8, token: []const u8, sig
     var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
     try std.testing.expectEqual(replies.len, script.requests.load(.acquire));
-    if (replies.len > 1) try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed'", .{}));
+    if (replies.len > 1) {
+        try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='indeterminate'", .{}));
+        const report = try store.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 128 * 1024, .full);
+        defer gpa.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "refused access to the task result") != null);
+    }
     const seen = script.seen[0..script.seen_len];
     @memcpy(sent[0..seen.len], seen);
     return sent[0..seen.len];
@@ -498,14 +503,18 @@ test "MCP call of a prefixed tool sends the name its server listed" {
 }
 
 test "MCP calls report authentication refusals regardless of body completion" {
-    try checkRefusals(false);
+    try checkRefusals(.call);
 }
 
 test "MCP polls without a TTL settle authentication refusals and report them to sign-in" {
-    try checkRefusals(true);
+    try checkRefusals(.poll);
 }
 
-fn checkRefusals(task: bool) !void {
+test "MCP ordinary 403 leaves the sign-in available to a permitted call" {
+    try checkRefusals(.ordinary);
+}
+
+fn checkRefusals(kind: enum { call, poll, ordinary }) !void {
     const auth_file = @import("mcp/auth_file.zig");
     const auth_record = @import("mcp/auth_record.zig");
     const gpa = std.testing.allocator;
@@ -522,6 +531,16 @@ fn checkRefusals(task: bool) !void {
     try signed.state.init(try std.fmt.bufPrint(&directory, "{s}/mcp", .{root[0..root_len]}), "https://mcp.example.test/mcp");
     defer signed.state.deinit();
     var record = try auth_record.testing("access.one", "", 0, "https://auth.example.test/token");
+    if (kind == .ordinary) {
+        _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
+        var buffer: [4096]u8 = undefined;
+        _ = try runDocsCallForTesting(&.{"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"}, "", &signed, &buffer);
+        try std.testing.expect((try signed.state.load(scratch, 0)) == .token);
+        const ok = @import("mcp/test_server.zig").jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}");
+        const sent = try runDocsCallForTesting(&.{ok}, "", &signed, &buffer);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
+        return;
+    }
     const held = @import("mcp/test_server.zig").jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":null}}");
     const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
     const oversized = try gpa.alloc(u8, 2 * Running.window_bytes + 1);
@@ -535,7 +554,7 @@ fn checkRefusals(task: bool) !void {
             const response = try std.fmt.allocPrint(gpa, "HTTP/1.1 {d} Denied\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, challenge, length, body });
             defer gpa.free(response);
             var buffer: [4096]u8 = undefined;
-            const sent = try runDocsCallForTesting(if (task) &.{ held, response } else &.{response}, "", &signed, &buffer);
+            const sent = try runDocsCallForTesting(if (kind == .poll) &.{ held, response } else &.{response}, "", &signed, &buffer);
             try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
             const expected: @import("server_mcp_auth.zig").Bearer = .{ .refused = if (status == 401) .refused else .more_scope };
             try std.testing.expectEqual(expected, try signed.state.load(scratch, 0));

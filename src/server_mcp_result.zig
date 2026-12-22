@@ -80,19 +80,21 @@ const ResultSink = struct {
 };
 
 fn outcomeEvidence(ending: result_text.Ending, code: result_text.Code) @import("diagnostic.zig").Evidence {
-    return switch (ending) {
-        .not_sent => .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .excluded } },
-        .lost => .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .possible } },
-        .timed_out => |timeout| .{ .primary = .{ .cause = .{ .transport = .timeout }, .effect = if (timeout.sent) .possible else .excluded } },
-        .truncated => |answer| .{
-            .primary = .{ .cause = if (answer.interruption) |cause| .{ .transport = if (cause == error.Timeout) .timeout else .connection } else .unknown, .effect = if (code == .indeterminate) .possible else .answered },
-            .capture = .partial,
-        },
-        .outcome, .oversized => .{
-            .primary = .{ .cause = if (code == .cancelled) .interrupted else .unknown, .effect = if (code == .indeterminate) .possible else .answered },
-            .capture = if (ending == .outcome) .unknown else .partial,
-        },
+    const partial: ?@import("mcp/reply.zig").Answer = switch (ending) {
+        .not_sent => return .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .excluded } },
+        .lost => return .{ .primary = .{ .cause = .{ .tool = .disconnected }, .effect = .possible } },
+        .timed_out => |timeout| return .{ .primary = .{ .cause = .{ .transport = .timeout }, .effect = if (timeout.sent) .possible else .excluded } },
+        .truncated, .oversized => |answer| answer,
+        .outcome => |outcome| if (outcome == .task_lost and outcome.task_lost == .refused and outcome.task_lost.refused.extent == .cut) outcome.task_lost.refused else null,
     };
+    var evidence: @import("diagnostic.zig").Evidence = .{
+        .primary = .{ .cause = if (code == .cancelled) .interrupted else .unknown, .effect = if (code == .indeterminate) .possible else .answered },
+    };
+    if (partial) |answer| {
+        evidence.capture = .partial;
+        if (answer.interruption) |cause| evidence.primary.cause = .{ .transport = if (cause == error.Timeout) .timeout else .connection };
+    }
+    return evidence;
 }
 
 test "Action diagnostics distinguish unsent MCP calls from lost replies" {
@@ -100,6 +102,11 @@ test "Action diagnostics distinguish unsent MCP calls from lost replies" {
     try std.testing.expectEqual(.answered, partial.primary.effect);
     try std.testing.expectEqual(.timeout, partial.primary.cause.transport);
     try std.testing.expectEqual(.partial, partial.capture);
+    const refused: result_text.Ending = .{ .outcome = @import("mcp/reply.zig").readTaskAnswer(.{ .bytes = "", .id = 7, .status = 403, .extent = .cut, .interruption = error.Timeout }, "t") };
+    const poll = outcomeEvidence(refused, result_text.classify(refused));
+    try std.testing.expectEqual(.possible, poll.primary.effect);
+    try std.testing.expectEqual(.timeout, poll.primary.cause.transport);
+    try std.testing.expectEqual(.partial, poll.capture);
     const before = outcomeEvidence(.{ .not_sent = error.ConnectFailed }, .spawn_failed);
     try std.testing.expectEqual(.excluded, before.primary.effect);
     const after = outcomeEvidence(.{ .lost = error.ConnectionResetByPeer }, .indeterminate);

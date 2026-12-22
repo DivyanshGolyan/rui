@@ -71,20 +71,17 @@ pub fn requestSent(self: *const Request) bool {
 
 pub fn authRefusal(self: *const Request, storage: []u8) ?@import("auth_machine.zig").Refusal {
     if (self.reading != .failed) return null;
-    return switch (self.reading.failed) {
-        401 => .unauthorized,
-        403 => .{ .insufficient_scope = self.stepUpScope(storage) },
-        else => null,
-    };
-}
-
-fn stepUpScope(self: *const Request, storage: []u8) ?[]const u8 {
+    if (self.reading.failed == 401) return .unauthorized;
+    if (self.reading.failed != 403) return null;
     const challenge = self.challenge orelse return null;
     if (challenge.refusal != .insufficient_scope) return null;
-    const scope = challenge.scope orelse return null;
-    if (scope.len > storage.len) return null;
-    @memcpy(storage[0..scope.len], scope);
-    return storage[0..scope.len];
+    if (challenge.scope) |scope| {
+        if (scope.len <= storage.len) {
+            @memcpy(storage[0..scope.len], scope);
+            return .{ .insufficient_scope = storage[0..scope.len] };
+        }
+    }
+    return .{ .insufficient_scope = null };
 }
 
 pub fn answerEvidence(self: *const Request, extent: reply.Extent) reply.Answer {

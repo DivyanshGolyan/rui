@@ -62,10 +62,10 @@ pub const SignIn = struct {
             .unauthorized => .{ .unauthorized = generation },
             .insufficient_scope => .{ .insufficient_scope = generation },
         }, now_seconds);
-        if (refusal == .insufficient_scope and self.slot.generation == generation and self.slot.reason == .more_scope) {
+        if (refusal == .insufficient_scope) {
             const scope = refusal.insufficient_scope orelse return;
             const saved = auth_file.change(self.path.slice(), scratch, generation, .{ .scope_requested = scope }, now_seconds) catch |err| switch (err) {
-                error.Superseded, error.NotSignedIn => return,
+                error.Superseded, error.NotSignedIn, error.SignedOut => return,
                 else => return err,
             };
             if (saved == .unconfirmed) return saved.unconfirmed;
@@ -99,14 +99,7 @@ fn testRecord(access_token: []const u8, expires_at: i64) !auth_record.Record {
     return auth_record.testing(access_token, "refresh-one", expires_at, "https://auth.example.test/token");
 }
 
-test "a server's sign-in follows its record file: token, refusal, refresh and sign-out" {
-    const gpa = std.testing.allocator;
-    const scratch = try gpa.create(auth_file.Scratch);
-    defer gpa.destroy(scratch);
-    const sign_in = try gpa.create(SignIn);
-    defer gpa.destroy(sign_in);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+fn initTestSignIn(sign_in: *SignIn, tmp: *std.testing.TmpDir) !void {
     var private = try tmp.dir.createDirPathOpen(io, "mcp", .{ .permissions = .fromMode(0o700) });
     private.close(io);
     var root: [max_path_bytes]u8 = undefined;
@@ -115,6 +108,41 @@ test "a server's sign-in follows its record file: token, refusal, refresh and si
     const directory = try std.fmt.bufPrint(&directory_buffer, "{s}/mcp", .{root[0..root_len]});
 
     try sign_in.init(directory, "https://mcp.example.test/mcp");
+}
+
+test "MCP scope requests survive a concurrent 401 in either order only for the current generation" {
+    const scratch = try std.testing.allocator.create(auth_file.Scratch);
+    defer std.testing.allocator.destroy(scratch);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sign_in: SignIn = undefined;
+    try initTestSignIn(&sign_in, &tmp);
+    defer sign_in.deinit();
+    const path = sign_in.path.slice();
+    var fresh = try auth_record.testing("access.one", "", 0, "https://auth.example.test/token");
+    const refusals = [_]Refusal{ .unauthorized, .{ .insufficient_scope = "write" } };
+    for (0..2) |first| {
+        _ = try auth_file.signIn(path, scratch, &fresh);
+        const generation = (try sign_in.load(scratch, 0)).token.generation;
+        try sign_in.refused(scratch, generation, refusals[first], 0);
+        try sign_in.refused(scratch, generation, refusals[1 - first], 0);
+        try std.testing.expectEqualStrings("write", (try auth_file.read(path, scratch)).?.required_scope.slice());
+        _ = try auth_file.signIn(path, scratch, &fresh);
+        try sign_in.refused(scratch, generation, refusals[1], 0);
+        try std.testing.expect(sign_in.bearer(0) == .token);
+        try std.testing.expectEqualStrings("", (try auth_file.read(path, scratch)).?.required_scope.slice());
+    }
+}
+
+test "a server's sign-in follows its record file: token, refusal, refresh and sign-out" {
+    const gpa = std.testing.allocator;
+    const scratch = try gpa.create(auth_file.Scratch);
+    defer gpa.destroy(scratch);
+    const sign_in = try gpa.create(SignIn);
+    defer gpa.destroy(sign_in);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try initTestSignIn(sign_in, &tmp);
     defer sign_in.deinit();
     try std.testing.expectEqual(Bearer.none, try sign_in.load(scratch, 0));
 
@@ -159,14 +187,7 @@ test "a removed record file leaves the sign-in with no token and wiped token byt
     defer gpa.destroy(sign_in);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var private = try tmp.dir.createDirPathOpen(io, "mcp", .{ .permissions = .fromMode(0o700) });
-    private.close(io);
-    var root: [max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &root);
-    var directory_buffer: [max_path_bytes]u8 = undefined;
-    const directory = try std.fmt.bufPrint(&directory_buffer, "{s}/mcp", .{root[0..root_len]});
-
-    try sign_in.init(directory, "https://mcp.example.test/mcp");
+    try initTestSignIn(sign_in, &tmp);
     defer sign_in.deinit();
     var fresh = try testRecord("access.one", 1_000);
     _ = try auth_file.signIn(sign_in.path.slice(), scratch, &fresh);

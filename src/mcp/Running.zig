@@ -269,13 +269,15 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
 }
 
 fn interrupted(self: *Running, answer: reply.Answer, cause: Cause) Step {
-    if (self.task != null and !reply.authRefusal(answer.status)) return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption.?);
+    if (self.task != null and !reply.accessDenied(answer.status)) return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption.?);
     return self.finishReply(answer, .truncated);
 }
 
 fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExtent) Step {
-    const ending: result_text.Ending = switch (extent) {
-        .complete => .{ .outcome = if (self.task) |task| reply.readTaskAnswer(answer, task.task_id) else reply.readCallAnswer(answer) },
+    const ending: result_text.Ending = if (self.task != null and (extent == .complete or reply.accessDenied(answer.status)))
+        .{ .outcome = reply.readTaskAnswer(answer, self.task.?.task_id) }
+    else switch (extent) {
+        .complete => .{ .outcome = reply.readCallAnswer(answer) },
         .truncated => .{ .truncated = answer },
         .oversized => .{ .oversized = answer },
     };
@@ -687,10 +689,11 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
             const answer = running.poll(running.deadlineMs()).?;
             try std.testing.expectEqualStrings("write", answer.auth_refusal.?.insufficient_scope.?);
             const ended = answer.ended;
-            try std.testing.expectEqual(result_text.Code.failed, result_text.classify(ended));
-            try std.testing.expect(ended == .truncated);
-            try std.testing.expectEqual(403, ended.truncated.status);
-            try std.testing.expectEqual(error.Timeout, ended.truncated.interruption.?);
+            try std.testing.expectEqual(if (case == .poll) result_text.Code.indeterminate else result_text.Code.failed, result_text.classify(ended));
+            const partial = if (case == .poll) ended.outcome.task_lost.refused else ended.truncated;
+            try std.testing.expectEqual(.cut, partial.extent);
+            try std.testing.expectEqual(403, partial.status);
+            try std.testing.expectEqual(error.Timeout, partial.interruption.?);
         } else {
             const ended = (try drive(&running)).ended;
             try std.testing.expect(ended == .truncated);
