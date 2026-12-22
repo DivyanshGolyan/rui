@@ -2,6 +2,7 @@ const std = @import("std");
 const Translator = @import("translate_c").Translator;
 const darwin = @import("darwin.zig");
 const code_digest = @import("../src/code_digest.zig");
+const store_sources = @import("store_sources.zig");
 
 pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled: bool) void {
     configureOptions(b, compile, enabled, "");
@@ -63,6 +64,14 @@ fn rsqlKeys(b: *std.Build) RsqlKeys {
     if (rsql_keys) |known| return known;
     rsql_keys = .{ .checker = codeKey(b, .checker), .schema = codeKey(b, .schema) };
     return rsql_keys.?;
+}
+
+pub fn addRsqlKeysStep(b: *std.Build) void {
+    const keys = rsqlKeys(b);
+    const printed = b.addSystemCommand(&.{"cat"});
+    printed.addFileArg(b.addWriteFiles().add("rsql-keys.txt", b.fmt("checker {s}\nschema {s}\n", .{ keys.checker, keys.schema })));
+    printed.has_side_effects = true;
+    b.step("rsql-keys", "Print the statement table's checker and schema keys, compiling no product code").dependOn(&printed.step);
 }
 
 const KeyScope = enum { checker, schema };
@@ -144,6 +153,7 @@ pub fn configureUnitRoot(
     options: *std.Build.Step.Options,
 ) void {
     compile.root_module.addOptions("unit_test_options", options);
+    compile.root_module.addImport("store_sources", store_sources.add(b));
     configurePauses(b, compile, true);
     configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?, true);
     configureYaml(b, compile, true);

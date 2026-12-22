@@ -19,66 +19,10 @@ fn module(comptime codec: Codec) type {
         .@"openai-plan-clock/1" => Responses(.plan_clock),
         .@"openai-responses/3" => Responses(.three),
         .@"open-responses/1" => Responses(.open),
-        .@"anthropic-messages/1" => Messages,
-        .@"openai-chat-completions/1" => ChatCompletions,
+        .@"anthropic-messages/1" => messages,
+        .@"openai-chat-completions/1" => chat_completions,
     };
 }
-
-const Messages = struct {
-    pub const dialect = messages.dialect;
-    pub const manifest = messages.manifest;
-    pub const RequestHeader = messages.RequestHeader;
-    pub const requestHeaders = messages.requestHeaders;
-    pub const Encoder = messages.Encoder;
-    pub const Carry = messages.Carry;
-    pub const ClassifyScratch = messages.ClassifyScratch;
-    pub const classify = messages.classify;
-    pub const Stream = messages.Stream;
-    pub const InterpretScratch = messages.InterpretScratch;
-    pub const begin = messages.begin;
-    pub const normalize = messages.normalize;
-    pub const interpretEvent = messages.interpretEvent;
-    pub const nextMember = messages.nextMember;
-    pub const hostedCall = messages.hostedCall;
-    pub const nextHostedTarget = messages.nextHostedTarget;
-    pub const finish = messages.finish;
-    pub const compacts = messages.compacts;
-    pub const summarizes = messages.summarizes;
-    pub const text_before_calls = messages.text_before_calls;
-    pub const tool_result_images = messages.tool_result_images;
-    pub const initial = messages.initial;
-    pub const declaresTools = messages.declaresTools;
-    pub const effortChangeRefused = messages.effortChangeRefused;
-    pub const frameImport = messages.frameImport;
-};
-
-const ChatCompletions = struct {
-    pub const dialect = chat_completions.dialect;
-    pub const manifest = chat_completions.manifest;
-    pub const RequestHeader = chat_completions.RequestHeader;
-    pub const requestHeaders = chat_completions.requestHeaders;
-    pub const Encoder = chat_completions.Encoder;
-    pub const Carry = chat_completions.Carry;
-    pub const ClassifyScratch = chat_completions.ClassifyScratch;
-    pub const classify = chat_completions.classify;
-    pub const Stream = chat_completions.Stream;
-    pub const InterpretScratch = chat_completions.InterpretScratch;
-    pub const begin = chat_completions.begin;
-    pub const normalize = chat_completions.normalize;
-    pub const interpretEvent = chat_completions.interpretEvent;
-    pub const nextMember = chat_completions.nextMember;
-    pub const hostedCall = chat_completions.hostedCall;
-    pub const nextHostedTarget = chat_completions.nextHostedTarget;
-    pub const finish = chat_completions.finish;
-    pub const compacts = chat_completions.compacts;
-    pub const summarizes = chat_completions.summarizes;
-    pub const text_before_calls = chat_completions.text_before_calls;
-    pub const tool_result_images = chat_completions.tool_result_images;
-    pub const initial = chat_completions.initial;
-    pub const declaresTools = chat_completions.declaresTools;
-    pub const effortChangeRefused = chat_completions.effortChangeRefused;
-    pub const frameImport = chat_completions.frameImport;
-};
 
 fn Responses(comptime version: responses.Version) type {
     return struct {

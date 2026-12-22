@@ -125,7 +125,7 @@ class PlatformBoundaryTest(unittest.TestCase):
             root = Path(scratch)
             (root / "src").mkdir()
             for module, methods in (
-                    ("HostLifecycle.zig", ("observe", "activate", "awaitRetirement")),
+                    ("HostLifecycle.zig", ("observe", "activate")),
                     ("host_coordinator.zig", ("restart", "restartAll", "run")),
                     ("host_restart_all.zig", ("discover", "restart", "run")),
                     ("host_identity.zig", ("generation", "peer", "retired", "snapshot")),

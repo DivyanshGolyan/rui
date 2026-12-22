@@ -1,5 +1,6 @@
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
+const store_sources = @import("store_sources");
 const protocol = @import("../../protocol.zig");
 const wire_request = @import("../../wire_request.zig");
 const store_core = @import("../Store.zig");
@@ -43,127 +44,12 @@ const entering_fixtures = [_][]const u8{ "attemptHeadForTesting", "deriveHeadsFo
 const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessionList, .settleModelSuccessForBash, .declineForMessage };
 
 test "every function that enters the Store has a round budget" {
-    const sources = .{
-        @embedFile("../Store.zig"),
-        @embedFile("../opening.zig"),
-        @embedFile("../access.zig"),
-        @embedFile("../archive_tests.zig"),
-        @embedFile("../pin_tests.zig"),
-        @embedFile("../retry_tests.zig"),
-        @embedFile("../creator_tests.zig"),
-        @embedFile("../engine.zig"),
-        @embedFile("../engine/Sqlite.zig"),
-        @embedFile("../engine/Mysql.zig"),
-        @embedFile("../engine/mysql_commit.zig"),
-        @embedFile("../engine/mysql_content.zig"),
-        @embedFile("../engine/mysql_metrics.zig"),
-        @embedFile("../engine/mysql_open.zig"),
-        @embedFile("../engine/mysql_prepared.zig"),
-        @embedFile("../engine/mysql_refusal.zig"),
-        @embedFile("../domain/action.zig"),
-        @embedFile("../domain/action_control.zig"),
-        @embedFile("../domain/action_stop.zig"),
-        @embedFile("../domain/action_task.zig"),
-        @embedFile("../domain/history_import.zig"),
-        @embedFile("../domain/import_open.zig"),
-        @embedFile("../domain/import_result.zig"),
-        @embedFile("../domain/app_call.zig"),
-        @embedFile("../domain/app_call_steps.zig"),
-        @embedFile("../domain/action_read.zig"),
-        @embedFile("../domain/action_value.zig"),
-        @embedFile("../domain/archive_membership.zig"),
-        @embedFile("../domain/command.zig"),
-        @embedFile("../domain/compaction_writer.zig"),
-        @embedFile("../domain/configuration.zig"),
-        @embedFile("../domain/creation.zig"),
-        @embedFile("../domain/birth_claim.zig"),
-        @embedFile("../domain/frozen_creation.zig"),
-        @embedFile("../domain/creation_mail.zig"),
-        @embedFile("../domain/saved_configuration.zig"),
-        @embedFile("../domain/content.zig"),
-        @embedFile("../content_sql.zig"),
-        @embedFile("../domain/content_parts.zig"),
-        @embedFile("../domain/diagnostic.zig"),
-        @embedFile("../domain/diagnostic_read.zig"),
-        @embedFile("../domain/public_parts.zig"),
-        @embedFile("../domain/find_tools.zig"),
-        @embedFile("../domain/head_derivation.zig"),
-        @embedFile("../domain/historical.zig"),
-        @embedFile("../domain/history_floor.zig"),
-        @embedFile("../domain/model_admission.zig"),
-        @embedFile("../domain/model_facts.zig"),
-        @embedFile("../domain/model_attempt.zig"),
-        @embedFile("../domain/model_settlement.zig"),
-        @embedFile("../domain/operation_effort.zig"),
-        @embedFile("../domain/output_fields.zig"),
-        @embedFile("../domain/replay_wire.zig"),
-        @embedFile("../domain/readiness.zig"),
-        @embedFile("../domain/reads.zig"),
-        @embedFile("../domain/report.zig"),
-        @embedFile("../domain/mail.zig"),
-        @embedFile("../domain/mail_activity.zig"),
-        @embedFile("../domain/tree_mail.zig"),
-        @embedFile("../domain/session_child.zig"),
-        @embedFile("../domain/session_inbox.zig"),
-        @embedFile("../domain/session_list_read.zig"),
-        @embedFile("../domain/session_obligation.zig"),
-        @embedFile("../domain/session_report_read.zig"),
-        @embedFile("../domain/session_facts.zig"),
-        @embedFile("../domain/skills.zig"),
-        @embedFile("../domain/agents_md.zig"),
-        @embedFile("../domain/sourced_input.zig"),
-        @embedFile("../domain/tool_fulfillment.zig"),
-        @embedFile("../domain/tool_offer.zig"),
-        @embedFile("../domain/tool_set.zig"),
-        @embedFile("../domain/turn.zig"),
-        @embedFile("../mysql_literal.zig"),
-        @embedFile("../mysql_row.zig"),
-        @embedFile("../rsql.zig"),
-        @embedFile("../rsql_inputs.zig"),
-        @embedFile("../rsql_table.zig"),
-        @embedFile("../schema.zig"),
-        @embedFile("../migrations.zig"),
-        @embedFile("../catalog.zig"),
-        @embedFile("../store_check.zig"),
-        @embedFile("../check_run.zig"),
-        @embedFile("../gone.zig"),
-        @embedFile("../lane_turns.zig"),
-        @embedFile("../rules/char_set.zig"),
-        @embedFile("../rules/eval.zig"),
-        @embedFile("../rules/rule.zig"),
-        @embedFile("../rules/row.zig"),
-        @embedFile("../sqlite.zig"),
-        @embedFile("../testing.zig"),
-        @embedFile("../column_rules.zig"),
-        @embedFile("../command_replay.zig"),
-        @embedFile("../corpus_schema.zig"),
-        @embedFile("../mail_ready.zig"),
-        @embedFile("../mail_pump.zig"),
-        @embedFile("../mail_round.zig"),
-        @embedFile("../mail_seat.zig"),
-        @embedFile("../migration_step.zig"),
-        @embedFile("../mail_upgrade.zig"),
-        @embedFile("../mail_upgrade_value.zig"),
-        @embedFile("../mail_value.zig"),
-        @embedFile("../page_slots.zig"),
-        @embedFile("../pass_plan.zig"),
-        @embedFile("../queue.zig"),
-        @embedFile("../syncer.zig"),
-        @embedFile("../ticket_timing.zig"),
-        @embedFile("../round_order.zig"),
-        @embedFile("../row_value.zig"),
-        @embedFile("../schema_catalog.zig"),
-        @embedFile("../session_mail.zig"),
-        @embedFile("../sqlite_cell.zig"),
-        @embedFile("../write_batch.zig"),
-        @embedFile("../unit.zig"),
-        @embedFile("../transition.zig"),
-    };
     var found: std.EnumSet(EntryPoint) = .empty;
     var fixtures: [entering_fixtures.len]bool = @splat(false);
-    const runner = sources[sources.len - 1];
-    try std.testing.expect(std.mem.indexOf(u8, runner, "pub fn apply" ++ "(lane: *store_core.Lane") != null);
-    inline for (sources) |source| inline for (.{ "enter", "transition.apply" }) |callee| {
+    const runner = store_sources.file("transition.zig");
+    try std.testing.expect(std.mem.indexOf(u8, runner.source, "pub fn apply" ++ "(lane: *store_core.Lane") != null);
+    for (store_sources.production) |file| inline for (.{ "enter", "transition.apply" }) |callee| {
+        const source = file.source;
         var at: usize = 0;
         while (std.mem.indexOfPos(u8, source, at, callee ++ "(")) |index| : (at = index + 1) {
             if (index > 0 and (std.ascii.isAlphanumeric(source[index - 1]) or source[index - 1] == '_')) continue;
@@ -176,7 +62,7 @@ test "every function that enters the Store has a round budget" {
             const fn_at = @max(std.mem.lastIndexOf(u8, before, " fn ") orelse 0, std.mem.lastIndexOf(u8, before, "\nfn ") orelse 0) + " fn ".len;
             var end = fn_at;
             while (std.ascii.isAlphanumeric(source[end]) or source[end] == '_') end += 1;
-            if (source.ptr == runner.ptr and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup") or std.mem.eql(u8, source[fn_at..end], "enter"))) continue;
+            if (std.mem.eql(u8, file.name, runner.name) and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup") or std.mem.eql(u8, source[fn_at..end], "enter"))) continue;
             const held = std.mem.endsWith(u8, source[fn_at..end], "Held");
             const name = if (held) source[fn_at .. end - "Held".len] else source[fn_at..end];
             if (!held and !std.mem.endsWith(u8, name, "ForTesting")) {

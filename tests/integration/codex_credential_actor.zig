@@ -9,6 +9,7 @@ pub fn main(init: std.process.Init) !void {
     var storage: credentials.Scratch = undefined;
     const scratch = &storage;
     var record_storage: credentials.Record = undefined;
+    var evidence: credentials.Evidence = .{};
     if (std.mem.eql(u8, action, "inspect")) {
         const record = &record_storage;
         try credentials.loadInto(path, record, scratch);
@@ -23,7 +24,7 @@ pub fn main(init: std.process.Init) !void {
         const ready_text = init.environ_map.get("RUI_CREDENTIAL_ACTOR_READY_FD") orelse return error.MissingReadyPipe;
         const ready_fd = try std.fmt.parseInt(std.posix.fd_t, ready_text, 10);
         if (std.c.write(ready_fd, "1", 1) != 1) return error.ReadyPipeFailed;
-        const claimed = try credentials.exchangeRefresh(path, 1, scratch, &record_storage, {}, struct {
+        const claimed = try credentials.exchangeObserved(path, 1, scratch, &record_storage, &evidence, {}, struct {
             fn exchange(_: void, current: *const credentials.Record, replacement: *credentials.Record) !void {
                 replacement.* = current.*;
                 replacement.state = .ready;
@@ -35,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
         const ready_fd = try std.fmt.parseInt(std.posix.fd_t, init.environ_map.get("RUI_CREDENTIAL_ACTOR_READY_FD") orelse return error.MissingReadyPipe, 10);
         const release_fd = try std.fmt.parseInt(std.posix.fd_t, init.environ_map.get("RUI_CREDENTIAL_ACTOR_RELEASE_FD") orelse return error.MissingReleasePipe, 10);
         const Pipes = struct { ready_fd: std.posix.fd_t, release_fd: std.posix.fd_t };
-        const claimed = try credentials.exchangeRefresh(path, 1, scratch, &record_storage, Pipes{ .ready_fd = ready_fd, .release_fd = release_fd }, struct {
+        const claimed = try credentials.exchangeObserved(path, 1, scratch, &record_storage, &evidence, Pipes{ .ready_fd = ready_fd, .release_fd = release_fd }, struct {
             fn exchange(pipes: Pipes, current: *const credentials.Record, replacement: *credentials.Record) !void {
                 if (std.c.write(pipes.ready_fd, "1", 1) != 1) return error.ReadyPipeFailed;
                 var release: [1]u8 = undefined;

@@ -158,3 +158,22 @@ test "GitHub pages reject conflicting repository inputs before named or numeric 
     const other = try parse("https://github.com/a/c");
     try std.testing.expectError(error.InvalidTarget, Pages.init(a, other, Fixture.path));
 }
+
+test "GitHub GraphQL replies separate a rate limit from other errors and malformed roots" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const Client = struct {
+        body: Text,
+
+        fn graphql(self: @This(), arena: Allocator, _: transport.GraphqlRequest) !transport.Response {
+            return .{ .status = 200, .body = try arena.dupe(u8, self.body) };
+        }
+    };
+    const request: transport.GraphqlRequest = .{ .merge_queue = .{ .owner = "a", .repo = "b", .number = 1 } };
+    for ([_]struct { body: Text, err: anyerror }{
+        .{ .body = "{\"errors\":[{\"type\":\"RATE_LIMITED\"}]}", .err = error.RateLimited },
+        .{ .body = "{\"data\":{},\"errors\":[{\"type\":\"FORBIDDEN\"}]}", .err = invalid },
+        .{ .body = "[]", .err = invalid },
+    }) |case| try std.testing.expectError(case.err, graphql(a, Client{ .body = case.body }, request));
+}

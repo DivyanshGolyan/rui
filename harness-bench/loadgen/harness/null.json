@@ -1,0 +1,11 @@
+{"version": 1, "name": "null", "wire": "openai-responses",
+ "transport": {"tls": true, "http2": true, "max_streams": 100},
+ "route": "/responses",
+ "tools": {
+  "shell": {"name": "bash", "arguments": "{\"cmd\":${command},\"timeout_ms\":null,\"description\":${description}}", "result_contains": "Bash succeeded. Exit code: 0."},
+  "read": {"name": "read", "arguments": "{\"path\":${path}}"},
+  "edit": {"name": "edit", "arguments": "{\"path\":${path},\"old\":${old},\"new\":${new}}", "result_contains": "ok"},
+  "skill": {"name": "skill", "arguments": "{\"operation\":\"invoke\",\"name\":\"demo\"}"},
+  "read_transcript": {"name": "read_transcript", "arguments": "{\"kinds\":[\"received\"],\"limit\":2}"}},
+ "aux": [],
+ "users": "line"}

@@ -27,7 +27,7 @@ A local path or CI artifact pointer alone does not meet the evidence requirement
 Keep published commits unchanged so their CI evidence keeps its SHA.
 
 Green means `admission` succeeded on the PR's current head; it need not rerun after `main` moves.
-When `admission` fails, the [Admission notice](../../.github/workflows/admission-notice.yml) comments the errors; editing the PR body reruns `plan` and `admission` when only those failed.
+When `admission` fails, [Retry infrastructure failures](../../.github/workflows/infra-retry.yml) comments the errors; editing the PR body reruns `plan` and `admission` when only those failed ([Admission notice](../../.github/workflows/admission-notice.yml)).
 The live main ruleset must keep matching [main-ruleset.json](../../.github/main-ruleset.json); no check compares them yet.
 Follow [Review](../../CODING_STANDARDS.md#review) for Codex requests and findings.
 Ship later fixes as follow-up PRs.
