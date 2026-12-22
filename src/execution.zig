@@ -22,6 +22,7 @@ pub const TransferFailure = struct {
     kind: FailureKind = .permanent,
     retry_after_ms: ?u64 = null,
     retry_after_deadline_ms: ?i64 = null,
+    refused: bool = false,
     quota: ?transport_policy.Quota = null,
 
     pub fn codeText(self: TransferFailure, buffer: *[96]u8) []const u8 {
@@ -59,15 +60,18 @@ pub fn transferDecision(
         .context_overflow => return .{ .fail = .{
             .code = .{ .named = "provider_context_overflow" },
             .answered = true,
+            .refused = true,
             .kind = .context_overflow,
         } },
         .quota => |quota| return .{ .fail = .{
             .code = .{ .named = quota.failureCode() },
             .answered = true,
+            .refused = true,
             .quota = quota,
         } },
         .refusal => |refusal| return .{ .fail = .{
             .code = .{ .named = transport_policy.refusalCode(refusal) },
+            .refused = true,
             .answered = true,
         } },
         .credential => |refused| return .{ .fail = .{
@@ -75,6 +79,7 @@ pub fn transferDecision(
                 .key_rejected => failure_class.api_key_rejected,
                 .sign_in_required => failure_class.sign_in_required,
             } },
+            .refused = true,
             .answered = true,
         } },
         .unreadable => return .{ .fail = .{
@@ -138,7 +143,7 @@ pub fn partialEnding(partial_bytes: u64, capture_failed: bool) ?failed_response_
 }
 
 pub fn failurePlan(failure: TransferFailure, facts: FailureFacts) FailurePlan {
-    const pause = if (facts.rate_limited and failure.quota == null) facts.routed else null;
+    const pause = if (facts.rate_limited and !failure.refused) facts.routed else null;
     if (failure.answered) return .{ .pause = pause, .settle = .{ .answered = .{
         .refresh_first = facts.may_refresh and rejectsCredential(failure),
         .rejected = failure.quota != null,
@@ -159,7 +164,8 @@ test "a failed transfer's plan over its whole domain" {
         .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = limited, .want = .{ .pause = "work", .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = .{ .routed = null, .rate_limited = true, .may_refresh = true, .words = null }, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .http = 429 }, .answered = true }, .facts = limited, .want = .{ .pause = "work", .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .named = "provider_quota" }, .answered = true, .quota = quota }, .facts = limited, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = true } } } },
+        .{ .failure = .{ .code = .{ .named = "provider_quota" }, .answered = true, .refused = true, .quota = quota }, .facts = limited, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = true } } } },
+        .{ .failure = .{ .code = .{ .named = "provider_policy" }, .answered = true, .refused = true }, .facts = limited, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .named = "response_read_failed" }, .answered = true }, .facts = limited, .want = .{ .pause = "work", .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .named = "response_seal_failed" } }, .facts = limited, .want = .{ .pause = "work", .settle = .{ .unanswered = .{ .words = null } } } },
         .{ .failure = .{ .code = .{ .temporary_http = 503 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
@@ -260,6 +266,7 @@ test "HTTP quota refusal overrides rate limit retry evidence and retains reset d
         try std.testing.expectEqualStrings(expected, decision.fail.codeText(&buffer));
         try std.testing.expectEqual(.permanent, decision.fail.kind);
         try std.testing.expect(decision.fail.answered);
+        try std.testing.expect(decision.fail.refused);
         try std.testing.expect(decision.fail.retry_after_ms == null);
         try std.testing.expect(decision.fail.retry_after_deadline_ms == null);
         try std.testing.expectEqualStrings(detail, decision.fail.quota.?.format(&diagnostic));
@@ -310,6 +317,7 @@ test "transfer decisions exhaust transport dispositions and error response prece
             try std.testing.expectEqualStrings(expected_code, failure.codeText(&buffer));
             try std.testing.expectEqual(case.answered, failure.answered);
             try std.testing.expectEqual(overflow, failure.kind == .context_overflow);
+            try std.testing.expectEqual(overflow or refused, failure.refused);
             try std.testing.expectEqual(temporary, failure.kind == .temporary);
             try std.testing.expectEqual(effort_refused, failure.kind == .effort_change_refused);
             try std.testing.expectEqual(!overflow and !temporary and !effort_refused, failure.kind == .permanent);
