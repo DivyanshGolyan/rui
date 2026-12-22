@@ -13,29 +13,28 @@ pub const Form = struct {
     key: Editor,
     model: Editor,
     original: host_start.ConnectionInfo,
-    initial_base: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
+    resolved_endpoint: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
 
     pub fn init(self: *Form, original: host_start.ConnectionInfo, model: ?[]const u8) void {
         self.original = original;
         self.base = .initLocked(&self.base_bank, .pastes_only);
         self.key = .initLocked(&self.key_bank, .pastes_only);
         self.model = .initLocked(&self.model_bank, .pastes_only);
-        self.initial_base = .{};
-        const endpoint = original.endpoint.slice();
-        const base = responseBase(endpoint);
-        self.initial_base.set(base) catch unreachable;
+        self.resolved_endpoint = .{};
+        const base = self.initialBase();
         _ = self.base.set(base, base.len);
         if (model) |chosen| _ = self.model.set(chosen, chosen.len);
     }
-    fn responseBase(endpoint: []const u8) []const u8 {
-        return if (std.mem.endsWith(u8, endpoint, "/responses")) endpoint[0 .. endpoint.len - "/responses".len] else endpoint;
+    pub fn initialBase(self: *const Form) []const u8 {
+        const endpoint = self.original.endpoint.slice();
+        return std.mem.cutSuffix(u8, endpoint, self.original.responsesPath()) orelse endpoint;
     }
     pub fn chooseEndpoint(self: *Form, destination: core.ApiDestination) void {
-        const base = responseBase(host_start.openai_endpoint);
+        const base = std.mem.cutSuffix(u8, host_start.openai_endpoint, host_start.default_responses_path).?;
         const next = switch (destination) {
             .anthropic => return,
             .builtin => base,
-            .custom => if (self.original.custom()) self.initial_base.slice() else "",
+            .custom => if (self.original.custom()) self.initialBase() else "",
         };
         self.base.restore(next, next.len, null);
     }
@@ -53,7 +52,7 @@ pub const Form = struct {
     }
     pub fn label(self: *Form, field: core.Field) []const u8 {
         return switch (field) {
-            .base => if (self.endpointEdit() == .unchanged and !std.mem.endsWith(u8, self.original.endpoint.slice(), "/responses")) "Endpoint (kept)" else "Base URL",
+            .base => if (self.keepsEndpoint() and self.initialBase().len == self.original.endpoint.slice().len) "Endpoint (kept)" else "Base URL",
             .key => "API key",
             .model => "Model ID",
         };
@@ -62,14 +61,19 @@ pub const Form = struct {
         std.crypto.secureZero(u8, &self.key_bank);
         self.key = .initLocked(&self.key_bank, .pastes_only);
     }
-    pub fn endpointEdit(self: *Form) host_start.EndpointEdit {
-        return if (std.mem.eql(u8, self.initial_base.slice(), self.base.text()))
-            .{ .unchanged = self.original.endpoint.slice() }
-        else
-            .{ .base = self.base.text() };
+    fn keepsEndpoint(self: *Form) bool {
+        return std.mem.eql(u8, self.initialBase(), self.base.text());
+    }
+    pub fn freezeEndpoint(self: *Form, gpa: std.mem.Allocator) ![]const u8 {
+        if (self.keepsEndpoint()) return self.original.endpoint.slice();
+        const edit: host_start.EndpointEdit = .{ .base = self.base.text() };
+        const endpoint = try edit.resolve(gpa, self.original.responsesPath());
+        defer gpa.free(endpoint);
+        try self.resolved_endpoint.set(endpoint);
+        return self.resolved_endpoint.slice();
     }
     pub fn keepsSource(self: *Form) bool {
-        return self.endpointEdit() == .unchanged and self.original.reusable();
+        return self.keepsEndpoint() and self.original.reusable();
     }
     pub fn submittedKey(self: *Form) ?host_start.ConnectionKey {
         if (self.key.text().len == 0 and self.keepsSource()) return .{ .existing = &self.original };

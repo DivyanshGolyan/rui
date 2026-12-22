@@ -19,7 +19,7 @@ pub const Frozen = struct {
     intent: selection.Intent,
     setup: union(enum) {
         account: core.Provider,
-        key_login: struct { key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit },
+        key_login: struct { key: host_start.ConnectionKey, endpoint: []const u8 },
         anthropic: []const u8,
         recheck: Target,
     },
