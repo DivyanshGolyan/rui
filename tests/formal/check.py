@@ -36,11 +36,19 @@ SESSION = BACKGROUND.with_name("SessionDelivery.tla")
 PEER = ("Proof", "Causal", "OnlyActivity", "Once", "PairOrder", "OrdinaryInput")
 HOST_LINK = HERE / "host_link" / "HostLink.tla"
 COHORT = HERE / "cohort_group" / "CohortGroup.tla"
+RECOVERY = HERE / "mysql_lanes" / "LaneRecovery.tla"
 LANES = HERE / "mysql_lanes" / "MysqlLanes.tla"
 DELIVERY = ("DeliveredAtMostOnce", "ResolvedOnce", "CreditsHeld")
 SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "NoGapInSavedWork", "OnlyLatestOwnerWrites")
 
+RECOVERY_RULES = (
+    "LaunchAfterProof", "ToolAfterProof", "ReplyAfterProof", "AcknowledgedSaved", "PermitOnce",
+    "CurrentAtLaunch", "NoAmbiguousReplay", "KeepLiveWork", "AllLossesCovered", "GroupLimit",
+)
+
 CHECKS = (
+    ("mysql lanes, independent recovery", RECOVERY, "Recovery.cfg", RECOVERY_RULES, ()),
+    ("mysql lanes, full group", RECOVERY, "FullGroup.cfg", RECOVERY_RULES, ()),
     ("mysql ownership, exact lock", OWNERSHIP, "ExactLock.cfg",
      SAFETY + ("NotSavedMeansNotSaved", "RefusedMeansNotSaved", "RerunOnlyUnsaved"), ()),
     ("mysql ownership, advisory lock", OWNERSHIP, "AdvisoryLock.cfg",
@@ -66,6 +74,19 @@ CHECKS = (
 )
 
 MUTATIONS = (
+    (RECOVERY, "BreakLaunch", "Recovery.cfg", "LaunchAfterProof"),
+    (RECOVERY, "BreakTool", "Recovery.cfg", "ToolAfterProof"),
+    (RECOVERY, "BreakReply", "Recovery.cfg", "ReplyAfterProof"),
+    (RECOVERY, "BreakAck", "Recovery.cfg", "AcknowledgedSaved"),
+    (RECOVERY, "BreakConsume", "Recovery.cfg", "PermitOnce"),
+    (RECOVERY, "BreakStop", "Recovery.cfg", "CurrentAtLaunch"),
+    (RECOVERY, "BreakMessage", "Recovery.cfg", "CurrentAtLaunch"),
+    (RECOVERY, "BreakReplay", "Recovery.cfg", "NoAmbiguousReplay"),
+    (RECOVERY, "BreakSibling", "Recovery.cfg", "KeepLiveWork"),
+    (RECOVERY, "BreakGate", "Recovery.cfg", "AllLossesCovered"),
+    (RECOVERY, "BreakHandoff", "Recovery.cfg", "StartAllowed"),
+    (RECOVERY, "BreakLimit", "FullGroup.cfg", "GroupLimit"),
+    (RECOVERY, "BreakProgress", "Recovery.cfg", "a temporal property"),
     (OWNERSHIP, "BreakFenceEpoch", "AdvisoryLock.cfg", "OnlyLatestOwnerWrites"),
     (OWNERSHIP, "BreakLockWait", "ExactLock.cfg", "RerunOnlyUnsaved"),
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
@@ -139,7 +160,7 @@ def run(spec, config, invariants, *, jar, switch=None, properties=True):
              spec.name],
             capture_output=True, text=True, cwd=scratch, timeout=600)
     output = result.stdout + result.stderr
-    broken = re.search(r"Invariant (\w+) is violated", output)
+    broken = re.search(r"(?:Invariant|Action property) (\w+) is violated", output)
     if broken:
         return broken.group(1), output
     if "Temporal properties were violated" in output:

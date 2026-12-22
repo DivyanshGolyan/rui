@@ -22,6 +22,8 @@ import subprocess
 import sys
 from typing import NamedTuple
 
+import trusted_main
+
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = "src/caller_error.zig"
 CALLER = {"src/cli.zig", "src/cli_args.zig", "src/cli_grammar.zig"}
@@ -212,19 +214,13 @@ def check(sources):
     return failures
 
 
-def git(root, *args):
-    return subprocess.check_output(["git", "-C", str(root), *args], text=True, stderr=subprocess.PIPE).strip()
-
-
 def allowance_growth(root=ROOT):
-    base = git(root, "merge-base", "HEAD", "origin/main")
-    paths = git(root, "ls-tree", "-r", "--name-only", base, "--", "src").splitlines()
-    trusted = (git(root, "show", f"{base}:{path}") for path in paths if inventory_path(path))
-    inventory = {name for source in trusted for name, _ in error_sites(production(lex(source)))}
-    before = pending_names(git(root, "show", f"{base}:{CATALOG}")) if CATALOG in paths else None
+    base = trusted_main.merge_base(root)
+    sources = trusted_main.sources(root, base, inventory_path)
+    before = pending_names(sources.get(CATALOG, ""))
     if before is None:
-        raise ValueError(f"merge base {base} has no {CATALOG} pending tuple to compare against; "
-                         "rebase onto current origin/main")
+        raise trusted_main.missing(base, f"{CATALOG} pending tuple")
+    inventory = {name for source in sources.values() for name, _ in error_sites(production(lex(source)))}
     current = pending_names((root / CATALOG).read_text())
     if current is None:
         raise ValueError("caller_error.zig: missing pending tuple")

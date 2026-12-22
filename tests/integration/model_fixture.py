@@ -559,6 +559,13 @@ def start_azure_image_host(store, endpoint):
     return process
 
 
+def stop_host_cleanly(process):
+    process.terminate()
+    status = process.wait(timeout=10)
+    assert status == 0, status
+    stop_host(process)
+
+
 def stop_host(process):
     stop_process(process)
 

@@ -662,6 +662,45 @@ fn bashPlanOracle(cases: BashCases, case: *store_testing.Case) !void {
     }
 }
 
+fn expectLatestAdmissionSeek(plan: []const u8) !void {
+    var previous: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, plan, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "Covering index lookup on m using admission_session_id (session_ref=") != null) {
+            try std.testing.expect(std.mem.indexOf(u8, line, "(reverse)") != null);
+            try std.testing.expect(std.mem.indexOf(u8, previous, "-> Limit: 1 row(s)") != null);
+            return;
+        }
+        previous = line;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "MySQL queued Bash plans keep readiness probes separate and seek the latest admission and stop keys" {
+    if (!try mt.available()) return error.SkipZigTest;
+    var case: store_testing.Case = .{ .engine = .mysql };
+    var seed: PlanSnapshot = undefined;
+    try seed.configure(&case, 2, true);
+    defer seed.close();
+    var buffer: [32768]u8 = undefined;
+    {
+        const Read = action_domain.AdmitNextBash.Read;
+        var keys: Read.Args.Buffer = .{};
+        for (seed.actions[0..2], seed.sessions[0..2]) |id, session| keys.add(.{ .id = id, .session = session });
+        const plan = try mt.planStatement(&seed.storage, Read, .{keys.args().rows}, &buffer);
+        errdefer std.debug.print("Bash plan:\n{s}", .{plan});
+        for ([_][]const u8{ "semijoin", "antijoin", "scan on action ", "scan on s ", "Sort:" }) |bad|
+            try std.testing.expect(std.mem.indexOf(u8, plan, bad) == null);
+        try expectLatestAdmissionSeek(plan);
+    }
+    const Stops = action_domain.SupersedingStops;
+    var attempts: Stops.Args.Buffer = .{};
+    attempts.add(.{ .id = 0, .action_id = seed.actions[0], .parent_operation_id = 1, .session = seed.sessions[0] });
+    const stops = try mt.planStatement(&seed.storage, Stops, .{attempts.args().rows}, &buffer);
+    errdefer std.debug.print("Bash stop plan:\n{s}", .{stops});
+    try std.testing.expectEqual(2, std.mem.count(u8, stops, "Index lookup on source_stop using command_stop_position (session_ref="));
+}
+
 test "Bash cohort oracle compares ordered pairs with serial admission" {
     try store_testing.forEachEngineWith(.{BashCases.pairs}, bashPlanOracle);
 }
