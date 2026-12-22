@@ -2899,6 +2899,7 @@ pub const Store = struct {
     }
 
     pub const ActionSettleItem = struct {
+        reached: ?*agents_md_domain.Reached = null,
         binding: ActionAttemptBinding,
         code: ActionResolutionCode,
         result: AttemptResult,
@@ -2915,7 +2916,7 @@ pub const Store = struct {
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
             try item.result.value.save(&slot.saving);
             slot.captures = .{ .candidates = item.result.agents_md };
-            slot.t = .{ .unshown_bytes = 0, .input = .{
+            slot.t = .{ .unshown_bytes = 0, .reached = item.reached, .input = .{
                 .binding = item.binding,
                 .code = item.code,
                 .evidence = item.result.evidence,

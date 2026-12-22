@@ -377,6 +377,10 @@ pub const HistoryStats = enum {
         try mysql_testing.analyzeTables(storage);
     }
 
+    pub fn reopenPublications(storage: *Store) !void {
+        if (storage.kind() == .mysql) try mysql_testing.reopenPublications(storage);
+    }
+
     pub fn restore(storage: *Store) void {
         if (storage.kind() == .mysql) mysql_testing.historyStatistics(storage, false) catch @panic("failed to restore table statistics defaults");
     }

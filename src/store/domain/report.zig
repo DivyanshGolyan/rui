@@ -1864,7 +1864,7 @@ const full_conversation = rsql.Page(.{
 
 const conversation_sources = rsql.Read(.{
     .sql = "SELECT " ++ skills_domain.sourcesConsistentSql("?1", "1=1") ++ " AS catalogs_consistent,NOT EXISTS(" ++
-        reads_domain.missing_assistant_entry.sql ++ ") AS assistants_consistent",
+        reads_domain.missing_assistant_entry.made_from.sql ++ ") AS assistants_consistent",
     .Args = struct { session: []const u8, lower: u64, upper: u64 },
     .Row = struct { catalogs_consistent: bool, assistants_consistent: bool },
     .cardinality = .one,

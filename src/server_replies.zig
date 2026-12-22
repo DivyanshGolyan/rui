@@ -118,16 +118,19 @@ pub const Client = struct {
     configuration: *const wire_request.ConfigureCommand = undefined,
     preset: ?*store_module.PresetDecision = null,
     reload: ?*store_module.CapturedSkill = null,
-    scan: agents_md.Unshown = undefined,
-    directories: *store_module.Store.AgentsMdQuery = undefined,
+    scan: agents_md.Unshown,
     candidates: []const store_module.AgentsMdCandidate = &.{},
 
     pub fn init(replies: *Replies, wake: store_module.ClientRequest.Wake) Client {
-        return .{ .request = .{ .store = replies.store, .wake = wake, .memory = .init(replies.allocator) } };
+        return .{
+            .request = .{ .store = replies.store, .wake = wake, .memory = .init(replies.allocator) },
+            .scan = .init(replies.allocator),
+        };
     }
 
     pub fn deinit(client: *Client) void {
         if (client.report) |state| state.capture.deinit();
+        client.scan.deinit();
         client.request.deinit();
     }
 
@@ -259,12 +262,12 @@ pub const Client = struct {
             .preflight, .agents => {
                 if (result == .preflight) {
                     const workspace = result.preflight orelse return client.saveMessage(replies, command, prepared, input);
-                    client.scan = try .init(alloc, replies.io, &.{workspace});
-                    client.directories = try alloc.create(store_module.Store.AgentsMdQuery);
-                    client.directories.* = .{};
-                } else try client.scan.collect(client.directories);
-                if (client.scan.next(client.directories)) return request.submitRead(.{ .agents = .{ .session = session, .query = client.directories } });
-                client.candidates = try client.scan.finish(replies.io, .{});
+                    _ = try client.scan.prepare(replies.io, &.{workspace}, .{});
+                }
+                switch (try client.scan.next()) {
+                    .query => |query| return request.submitRead(.{ .agents = .{ .session = session, .query = query } }),
+                    .files => |files| client.candidates = files,
+                }
                 if (try skill_owner.hasReferences(alloc, replies.io, text)) return request.submitRead(.{ .skills = session });
                 input.captured = skill_owner.with(null, client.candidates);
             },

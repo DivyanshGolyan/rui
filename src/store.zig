@@ -30,6 +30,7 @@ pub const MessageSkillFailure = @import("store/domain/skills.zig").MessageFailur
 pub const BoundSkill = @import("store/domain/skills.zig").BoundSkill;
 pub const AgentsMdLatest = @import("store/domain/agents_md.zig").Latest;
 pub const ClientRequest = @import("store/client_request.zig");
+pub const ReachedAgentsMd = @import("store/domain/agents_md.zig").Reached;
 pub const AgentsMdCandidate = @import("store/domain/agents_md.zig").Candidate;
 pub const agentsMdDigest = @import("store/domain/agents_md.zig").directoryDigest;
 pub const InitialSkills = @import("store/domain/skills.zig").Initial;
