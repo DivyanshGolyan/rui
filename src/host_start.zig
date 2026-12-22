@@ -103,7 +103,7 @@ fn input(init: std.process.Init, settings: *hs.Settings, path: []const u8, value
     try assign(settings, init.gpa, path, bytes, failure);
 }
 
-fn savedPath(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8) ![]const u8 {
+pub fn savedPath(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8) ![]const u8 {
     var canonical: [protocol.max_store_bytes]u8 = undefined;
     const host = try platform.canonicalStoreDestination(init.io, dir, &canonical);
     return std.fs.path.join(gpa, &.{ host, "host.json" });
@@ -434,7 +434,10 @@ pub const SavedCredentialKind = enum {
     }
 };
 
+const FormatRule = @import("connection_form.zig").Rule;
+
 pub const SavedConnectionDetail = struct {
+    rules: []const FormatRule = &.{},
     name: served_connection.Name,
     label: []const u8,
     base_url: []const u8,
@@ -445,6 +448,8 @@ pub const SavedConnectionDetail = struct {
     credential: SavedCredentialKind,
 
     pub fn deinit(self: *SavedConnectionDetail, allocator: std.mem.Allocator) void {
+        for (self.rules) |rule| allocator.free(rule.pattern);
+        allocator.free(self.rules);
         allocator.free(self.label);
         allocator.free(self.base_url);
         self.* = undefined;
@@ -465,16 +470,31 @@ pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: ser
     for (settings.connections.entries) |*entry| {
         if (!entry.value.name.eql(name)) continue;
         const revision = try entryRevision(scratch, .{ .object = entry.document });
-        const format = editableFormat(&entry.value);
+        var rules: std.ArrayList(FormatRule) = .empty;
+        errdefer {
+            for (rules.items) |rule| allocator.free(rule.pattern);
+            rules.deinit(allocator);
+        }
+        for (entry.value.assign, 0..) |assignment, group| {
+            try rules.ensureUnusedCapacity(allocator, assignment.models.len);
+            for (assignment.models) |pattern| rules.appendAssumeCapacity(.{
+                .pattern = try allocator.dupe(u8, pattern),
+                .dialect = entry.value.endpointFor(assignment.family).?.dialect,
+                .assignment = group,
+            });
+        }
         const label = try allocator.dupe(u8, entry.value.label);
         errdefer allocator.free(label);
+        const base_url = try allocator.dupe(u8, entry.value.base_url);
+        errdefer allocator.free(base_url);
         return .{
             .name = name,
             .label = label,
-            .request_path = if (entry.value.only()) |endpoint| try .from(endpoint.requestPath()) else null,
-            .dialect = if (format) |endpoint| endpoint.dialect else null,
+            .request_path = try .from(entry.value.formats[0].requestPath()),
+            .dialect = entry.value.formats[0].dialect,
             .catalog_provider = try .from(entry.value.models.catalog_provider orelse ""),
-            .base_url = try allocator.dupe(u8, entry.value.base_url),
+            .base_url = base_url,
+            .rules = try rules.toOwnedSlice(allocator),
             .revision = revision,
             .credential = .fromAccess(entry.value.access()),
         };
@@ -500,6 +520,7 @@ pub const CredentialEdit = union(enum) {
 };
 
 pub const ConnectionPatch = struct {
+    rules: ?[]const FormatRule = null,
     label: ?[]const u8 = null,
     base_url: ?[]const u8 = null,
     credential: ?CredentialEdit = null,
@@ -517,6 +538,7 @@ pub const ConnectionChange = union(enum) {
         base_url: []const u8,
         credential: CredentialEdit,
         dialect: protocol.Codec,
+        rules: ?[]const FormatRule = null,
         catalog_provider: ?[]const u8 = null,
     },
     edit: struct { expected: SavedRevision, patch: ConnectionPatch },
@@ -726,11 +748,12 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
             .base_url = change.add.base_url,
             .credential = change.add.credential,
             .dialect = change.add.dialect,
+            .rules = change.add.rules,
         };
         const entry = if (index) |i| edit: {
             const slot = &list.array.items[i];
             slot.object = try slot.object.clone(gpa);
-            if (patch.dialect) |dialect| try putDialect(gpa, slot, &settings.connections.entries[i].value, dialect, failure);
+
             if (patch.catalog_provider != .keep) {
                 const models = slot.object.getPtr("models").?;
                 models.object = try models.object.clone(gpa);
@@ -756,6 +779,12 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
             }, failure));
             break :add &list.array.items[list.array.items.len - 1];
         };
+        const previous = if (index) |i| &settings.connections.entries[i].value else null;
+        if (patch.rules) |rules| {
+            try putRules(gpa, entry, previous, patch.dialect orelse previous.?.formats[0].dialect, rules, failure);
+        } else if (previous) |saved_entry| {
+            if (patch.dialect) |dialect| try putDialect(gpa, entry, saved_entry, dialect, failure);
+        }
         if (patch.label) |label| try put(gpa, entry, "label", .{ .string = label });
         if (patch.base_url) |url| try put(gpa, entry, "base_url", .{ .string = url });
         if (patch.credential) |credential| {
@@ -771,14 +800,47 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
 }
 
 fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, prior: *const served_connection.Connection, dialect: protocol.Codec, failure: *start_report.Failure) !void {
-    const editable = editableFormat(prior) orelse return invalid(failure, "formats", "edit multiple formats or assignment rules in Host settings");
-    if (editable.family != served_connection.codecFamily(dialect))
-        return invalid(failure, "formats", "a request format changes only within its family; add a new connection for another");
-    var format: std.json.Value = .{ .object = try entry.object.get("formats").?.array.items[0].object.clone(gpa) };
-    try put(gpa, &format, "dialect", .{ .string = @tagName(dialect) });
-    var list: std.json.Array = .init(gpa);
-    try list.append(format);
-    try put(gpa, entry, "formats", .{ .array = list });
+    const editable = editableFormat(prior) orelse return invalid(failure, "formats", "choose the rules for the new format");
+    if (editable.family != served_connection.codecFamily(dialect)) return invalid(failure, "formats", "choose the rules for the new family");
+    try putRules(gpa, entry, prior, dialect, &.{}, failure);
+}
+
+fn putRules(a: std.mem.Allocator, entry: *std.json.Value, prior: ?*const served_connection.Connection, base: protocol.Codec, rules: []const FormatRule, failure: *start_report.Failure) !void {
+    var formats: std.json.Array = .init(a);
+    var seen: std.EnumMap(served_connection.Family, protocol.Codec) = .empty;
+    for (0..rules.len + 1) |i| {
+        const dialect = if (i == 0) base else rules[i - 1].dialect;
+        const family = served_connection.codecFamily(dialect);
+        if (seen.get(family)) |other| {
+            if (other != dialect) return invalid(failure, "formats", "choose one dialect per family");
+            continue;
+        }
+        seen.put(family, dialect);
+        const old = if (prior) |saved_entry| saved_entry.endpointFor(family) else null;
+        try formats.append(try jsonValue(a, served_connection.Endpoint{
+            .family = family,
+            .dialect = dialect,
+            .web_search = if (old) |endpoint| endpoint.web_search else false,
+            .path = if (old) |endpoint| endpoint.path else null,
+        }, failure));
+    }
+    var assignments: std.json.Array = .init(a);
+    var i: usize = 0;
+    while (i < rules.len) {
+        const first = rules[i];
+        var patterns: std.json.Array = .init(a);
+        while (true) {
+            try patterns.append(.{ .string = rules[i].pattern });
+            i += 1;
+            if (i == rules.len or first.assignment == null or rules[i].assignment != first.assignment or rules[i].dialect != first.dialect) break;
+        }
+        var assignment: std.json.Value = .{ .object = .{} };
+        try put(a, &assignment, "models", .{ .array = patterns });
+        try put(a, &assignment, "family", .{ .string = @tagName(served_connection.codecFamily(first.dialect)) });
+        try assignments.append(assignment);
+    }
+    try put(a, entry, "formats", .{ .array = formats });
+    try put(a, entry, "assign", .{ .array = assignments });
 }
 
 const check_worker = @import("connection_check_worker.zig");
@@ -890,7 +952,7 @@ fn evaluateDraftConnection(init: std.process.Init, payload: check_worker.Candida
     resolveConnection(init, settings, entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, pasted) catch return .credential_unavailable;
     const served = connected.served(entry) orelse return .invalid;
     const ca_file = if (settings.network.ca_file) |*ca| ca.slice() else null;
-    const observed = @import("connection_check.zig").probe(init.gpa, init.io, &served, ca_file, deadline, cancel) catch return .credential_unavailable;
+    const observed = @import("connection_check.zig").probe(init.gpa, init.io, &served, ca_file, deadline, cancel, payload.find) catch return .credential_unavailable;
     return .{ .observed = observed };
 }
 
@@ -2565,7 +2627,12 @@ test "format rules and ordered families survive edits, draft checks and guided k
         try savedEdit(init, dir, "connections", raw, &failure);
         var detail = (try inspectSavedConnection(init, dir, openai_name, gpa, &failure)).?;
         defer detail.deinit(gpa);
-        try std.testing.expectEqual(null, detail.dialect);
+        try std.testing.expectEqual(if (case.extra.len == 0) protocol.Codec.@"open-responses/1" else protocol.Codec.@"anthropic-messages/1", detail.dialect.?);
+        if (case.rules.len != 0) {
+            try std.testing.expectEqualStrings("group-*", detail.rules[0].pattern);
+            try std.testing.expectEqualStrings("exact", detail.rules[1].pattern);
+            try std.testing.expectEqual(detail.rules[0].assignment, detail.rules[1].assignment);
+        }
         try std.testing.expectError(error.SettingsInvalid, editSavedConnection(init, dir, openai_name, .{ .edit = .{
             .expected = detail.revision,
             .patch = .{ .dialect = .@"openai-responses/2" },

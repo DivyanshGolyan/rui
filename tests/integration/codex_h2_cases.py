@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import pathlib
@@ -450,6 +451,8 @@ def multi_format_gateway_run():
 
     def reply(request, stream):
         model = request["model"]
+        if model == "claude-alt" and "input" in request:
+            return "404", b'{"error":{"message":"Unknown path"}}'
         if model == "plain":
             return fixture.sse_answer(f"response-{stream}", f"reason-{stream}", f"message-{stream}",
                                       "Responses answer", served_model=model)[0]
@@ -474,11 +477,75 @@ def multi_format_gateway_run():
                            {"family": "messages", "dialect": "anthropic-messages/1", "web_search": False}],
                "assign": [{"models": ["claude-*"], "family": "messages"}]}
 
-    def start():
-        subprocess.run([fixture.RUI, "host", "set", "--store", store, "connections", json.dumps([gateway])],
-                       check=True, timeout=15, stdout=subprocess.DEVNULL)
-        subprocess.run([fixture.RUI, "host", "set", "--store", store, "network.caFile", root / "cert.pem"],
-                       check=True, timeout=15, stdout=subprocess.DEVNULL)
+    def discover():
+        from human_cli_fixture import composer_ready, draining, settled_frame, terminal_capture
+        from terminal_screen import ESCAPE
+        from terminal_process import terminal_process
+
+        env = {**os.environ, "HOME": str(root), "GATEWAY_KEY": key, "VISUAL": "touch editor-visited && true"}
+        single = dict(gateway, formats=gateway["formats"][:1], assign=[])
+        for field, value in (("connections", json.dumps([single])), ("network.caFile", root / "cert.pem"),
+                             ("models.catalogUrl", "http://127.0.0.1:1/api.json")):
+            subprocess.run([fixture.RUI, "host", "set", "--store", store, field, value],
+                           env=env, check=True, timeout=15, stdout=subprocess.DEVNULL)
+        subprocess.run([fixture.RUI, "host", "start", "--store", store], check=True, timeout=30, env=env)
+        try:
+            session = configure("settings", "plain")
+            with terminal_process([fixture.RUI, "session", "resume", "--store", store, "--", session],
+                                  env=env, cwd=root, columns=46, rows=30) as (_, master):
+                capture = terminal_capture(master)
+
+                def show(marker, keys):
+                    screen = settled_frame(master, keys, timeout=30)
+                    assert marker in screen, (marker, screen)
+                    return screen
+
+                def click(label):
+                    for y, row in enumerate(capture.settled_frame.splitlines()):
+                        if label in row:
+                            x = row.index(label)
+                            return capture.mouse("press", x, y) + capture.mouse("release", x, y)
+                    raise AssertionError((label, capture.settled_frame))
+
+                fixture.wait_for(draining(master, lambda: capture.alternate), "Rui entered the alternate screen")
+                initial = settled_frame(master)
+                assert composer_ready(initial, capture.screen.cursor.x, capture.screen.cursor.y), initial
+                show("Settings", b"\x1b[D")
+                show("Notifications", b"\x1b[F\r")
+                show("Gateway", b"\x1b[B" * 7 + b"\r")
+                show("Test connection", click("Gateway"))
+                show("Settings file", click("Edit settings file"))
+                show("Copied", click("Copy command"))
+                sequence = capture.clipboard[-1]
+                command = base64.b64decode(sequence.split(";", 2)[2][:-2]).decode()
+                assert command == f"rui host settings --edit --store $'{store}'", command
+                returned = show("Open file", click("Open file"))
+                assert "Copied" not in returned and "Settings file" in returned, returned
+                assert (root / "editor-visited").exists()
+                show("Test connection", ESCAPE)
+                found = show("claude-*", click("Test connection"))
+                assert "By model" in found and "Other models" in found and found.count("Accepted") == 2, found
+                paths = [h[b":path"] for h in endpoint.request_headers if h[b":method"] == b"POST"]
+                assert paths == [b"/v1/responses", b"/v1/responses", b"/v1/messages"], paths
+                show("Remove rule", click("Anthropic Messages"))
+                show("Use *", b"\x1b[A\r")
+                failed = show("Find formats", click("Test connection"))
+                assert "HTTP 404" in failed and "Anthropic Messages" not in failed, failed
+                assert [h[b":path"] for h in endpoint.request_headers if h[b":method"] == b"POST"] == paths + [b"/v1/responses"] * 2
+                found = show("Anthropic Messages", click("Find formats"))
+                assert "claude-*" in found and found.count("Accepted") == 2, found
+                show("Changes saved.", click("Save changes"))
+                saved = fixture.command("host", "settings", "--store", store)["connections"]
+                assert saved == [gateway], saved
+        finally:
+            subprocess.run([fixture.RUI, "host", "pause", "--store", store], check=True, timeout=30, env=env)
+
+    def start(*, saved=False):
+        if not saved:
+            subprocess.run([fixture.RUI, "host", "set", "--store", store, "connections", json.dumps([gateway])],
+                           check=True, timeout=15, stdout=subprocess.DEVNULL)
+            subprocess.run([fixture.RUI, "host", "set", "--store", store, "network.caFile", root / "cert.pem"],
+                           check=True, timeout=15, stdout=subprocess.DEVNULL)
         saved = fixture.command("host", "settings", "--store", store)["connections"]
         assert saved == [gateway], saved
         host, _ = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--test-call-ceiling", "1",
@@ -520,7 +587,8 @@ def multi_format_gateway_run():
     host = None
     complete = False
     try:
-        host = start()
+        discover()
+        host = start(saved=True)
         plain = configure("first", "plain")
         alternate = configure("second", "claude-alt")
         send("default", plain, "plain")

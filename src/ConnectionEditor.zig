@@ -17,7 +17,15 @@ const form_core = @import("connection_form.zig");
 const Request = @import("connection_edit_job.zig").Request;
 const Self = @This();
 
+pub const SettingsFile = struct {
+    init: std.process.Init,
+    store: []const u8,
+    home: []const u8,
+    clipboard: *const @import("Clipboard.zig"),
+};
+
 pub const Backend = struct {
+    file: ?SettingsFile = null,
     context: *anyopaque,
     submit: *const fn (*anyopaque, *Request) anyerror!void,
     cancel: *const fn (*anyopaque) void,
@@ -31,18 +39,26 @@ pub const Backend = struct {
 pub const Look = struct { style: Panel.Style = .{}, unicode: bool = true };
 
 const Field = form_core.Field;
+const Row = form_core.Row;
 const Authentication = form_core.Authentication;
 const RequestFormat = form_core.RequestFormat;
-const Action = enum { save, check, ask_removal, cancel_removal, remove };
-const Submission = enum { save, check };
+const Action = enum { save, check, find, ask_removal, cancel_removal, remove, file, open, copy };
+const Submission = enum { save, check, find, save_open };
 
 form: form_core.State,
 gpa: std.mem.Allocator,
 backend: Backend,
 look: Look,
 panel: Panel = .{},
-fields: [std.enums.values(Field).len]Panel.Field = undefined,
-action_words: [3][]const u8 = undefined,
+fields: []Panel.Field = &.{},
+memory: std.heap.ArenaAllocator,
+pattern_memory: std.heap.ArenaAllocator,
+patterns: []Editor = &.{},
+file: form_core.File = .hidden,
+file_path: []const u8 = "",
+command: []const u8 = "",
+action_words: [5][]const u8 = undefined,
+action_list: [5]Action = undefined,
 drawn_actions: ?[]const Action = null,
 opening_key: bool = false,
 label_bank: [connection.max_label_bytes]u8 = undefined,
@@ -61,7 +77,7 @@ failure: ?Failure = null,
 pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend, look: Look) !*Self {
     const self = try gpa.create(Self);
     errdefer self.destroy(gpa);
-    self.* = .{ .form = .opened(screen), .gpa = gpa, .backend = backend, .look = look };
+    self.* = .{ .form = .opened(screen), .memory = .init(gpa), .pattern_memory = .init(gpa), .gpa = gpa, .backend = backend, .look = look };
     self.label = .initLocked(&self.label_bank, .pastes_only);
     self.url = .initLocked(&self.url_bank, .pastes_only);
     self.catalog_provider = .initLocked(&self.catalog_bank, .pastes_only);
@@ -70,14 +86,17 @@ pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend
         self.panel.place(@backingInt(Field.source));
         self.opening_key = true;
     }
-    if (self.form.screen.target()) |target| {
-        self.panel.place(if (screen == .remove) self.fields.len else @backingInt(Field.label));
+    if (self.form.target()) |target| {
+        self.panel.place(if (screen == .remove) Row.count(&self.form) else @backingInt(Field.label));
         if (screen == .edit) {
             const label = target.label.slice();
             self.label_kept_outside_editor = self.label.set(label, label.len) != null;
         }
     }
     if (screen == .edit) {
+        const a = self.memory.allocator();
+        self.form.screen.edit.rules = try form_core.Rule.copy(a, screen.edit.rules);
+        try self.loadPatterns(self.form.screen.edit.rules);
         const url = self.form.screen.edit.base_url.slice();
         if (self.url.set(url, url.len) != null) return error.InvalidConnectionUrl;
         const provider = self.form.screen.edit.catalog_provider.slice();
@@ -89,6 +108,8 @@ pub fn create(gpa: std.mem.Allocator, screen: form_core.Screen, backend: Backend
 pub fn destroy(self: *Self, gpa: std.mem.Allocator) void {
     self.updateCheck(.invalidate);
     self.wipeSource();
+    self.pattern_memory.deinit();
+    self.memory.deinit();
     gpa.destroy(self);
 }
 
@@ -96,6 +117,42 @@ pub fn reject(self: *Self, failure: Failure) void {
     self.issue = null;
     self.failure = failure;
     self.form.submitted = false;
+    self.file.step(.close);
+}
+
+fn loadPatterns(self: *Self, source: []const form_core.Rule) !void {
+    var memory: std.heap.ArenaAllocator = .init(self.gpa);
+    errdefer memory.deinit();
+    const a = memory.allocator();
+    const rules = try a.dupe(form_core.Rule, source);
+    const patterns = try a.alloc(Editor, rules.len);
+    for (patterns, rules) |*input, *rule| {
+        input.* = .initLocked(try a.alloc(u8, @max(@import("protocol.zig").max_model_bytes + 1, rule.pattern.len)), .pastes_only);
+        if (input.set(rule.pattern, rule.pattern.len) != null) return error.InvalidPattern;
+        rule.pattern = input.text();
+    }
+    self.pattern_memory.deinit();
+    self.pattern_memory = memory;
+    self.patterns = patterns;
+    self.form.rules = rules;
+    self.drawn_actions = null;
+}
+
+pub fn observed(self: *Self, result: @import("connection_check_frame.zig").Result) void {
+    if (!self.form.check.running()) return;
+    self.applyResults(result) catch self.checked("Could not apply the connection test.");
+}
+
+fn applyResults(self: *Self, result: @import("connection_check_frame.zig").Result) !void {
+    var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+    defer scratch.deinit();
+    var next = self.form;
+    try next.observe(scratch.allocator(), result);
+    if (next.rules.ptr != self.form.rules.ptr or next.rules.len != self.form.rules.len) try self.loadPatterns(next.rules);
+    self.form.check = next.check;
+    self.form.format = next.format;
+    self.drawn_actions = null;
+    self.panel.place(Row.count(&self.form) + self.actionIndex(if (form_core.Check.canFind(&self.form)) .find else .save));
 }
 
 pub fn checked(self: *Self, words: ?[]const u8) void {
@@ -116,8 +173,13 @@ fn wipeSource(self: *Self) void {
     self.source = .initLocked(&self.source_bank, .pastes_only);
 }
 
-fn editor(self: *Self, field: Field) ?*Editor {
-    if (self.form.submitted or self.form.screen == .remove) return null;
+fn editor(self: *Self, at: usize) ?*Editor {
+    if (self.form.submitted or self.form.screen == .remove or self.file != .hidden) return null;
+    const field = switch (Row.atIndex(&self.form, at)) {
+        .rule => |i| return &self.patterns[i],
+        .field => |field| field,
+        else => return null,
+    };
     if (self.form.screen == .anthropic and field != .source) return null;
     return switch (field) {
         .label => &self.label,
@@ -128,18 +190,21 @@ fn editor(self: *Self, field: Field) ?*Editor {
     };
 }
 
-fn activeEditor(self: *Self) ?Field {
+fn activeEditor(self: *Self) ?usize {
     const selected = self.panel.selectedIndex();
-    if (self.panel.choosing() or selected >= self.fields.len) return null;
-    const field: Field = @fromBackingInt(@intCast(selected));
-    return if (self.editor(field) != null) field else null;
+    if (self.panel.choosing() or selected >= Row.count(&self.form)) return null;
+    return if (self.editor(selected) != null) selected else null;
 }
 
-fn edit(self: *Self, field: Field, input: vxfw.Event, pasting: bool) Editor.KeyOutcome {
+fn edit(self: *Self, field: usize, input: vxfw.Event, pasting: bool) Editor.KeyOutcome {
     const field_editor = self.editor(field).?;
     const edits = field_editor.edits;
     const change = panel_editor.event(field_editor, input, pasting, &self.issue);
-    if (field_editor.edits != edits) self.updateCheck(.invalidate);
+    if (field_editor.edits != edits) {
+        self.updateCheck(.invalidate);
+        const slot = Row.atIndex(&self.form, field);
+        if (slot == .rule) self.form.rules[slot.rule].pattern = field_editor.text();
+    }
     switch (change) {
         .redraw, .append => self.failure = null,
         else => {},
@@ -148,12 +213,18 @@ fn edit(self: *Self, field: Field, input: vxfw.Event, pasting: bool) Editor.KeyO
 }
 
 pub fn back(self: *Self) void {
-    if (self.form.submitted or self.form.paste != .idle) return;
+    if (self.file == .opening or self.form.submitted or self.form.paste != .idle) return;
     if (self.panel.choosing()) return self.panel.closeChoice();
+    if (self.file != .hidden) {
+        self.file.step(.close);
+        self.drawn_actions = null;
+        self.panel.place(Row.count(&self.form) + self.offeredActions().len - 1);
+        return;
+    }
     const form = self.before_removal orelse return self.cancel();
     self.before_removal = null;
     self.replaceForm(form);
-    self.panel.place(self.fields.len + self.offeredActions().len - 1);
+    self.panel.place(Row.count(&self.form) + self.actionIndex(.ask_removal));
 }
 
 fn cancel(self: *Self) void {
@@ -166,7 +237,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (input == .mouse_enter or input == .mouse_leave) return self.panel.widget().handleEvent(ctx, input);
     if (self.form.screen == .anthropic and self.form.paste != .discard) {
-        const focused = (self.opening_key or self.drawn_actions != null) and self.activeEditor() == .source;
+        const focused = (self.opening_key or self.drawn_actions != null) and self.activeEditor() == @backingInt(Field.source);
         const paste = panel_editor.KeyPaste.check(input, self.form.paste == .field, focused, &self.issue);
         if (paste == .cancel) {
             self.updateCheck(.invalidate);
@@ -198,14 +269,14 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         if (input == .key_press and self.form.paste == .field) _ = self.edit(self.form.paste.field, input, true);
         return ctx.consumeAndRedraw();
     }
-    if (self.form.submitted) return ctx.consumeEvent();
+    if (self.file == .opening or self.form.submitted) return ctx.consumeEvent();
     if (input == .key_press and (input.key_press.matchExact(vaxis.Key.escape, .{}) or input.key_press.matchExact('g', .{ .ctrl = true }))) {
         self.back();
         return ctx.consumeAndRedraw();
     }
     if (self.drawn_actions == null) {
         if (self.opening_key and input == .key_press and @import("keypress.zig").classify(input.key_press) == .text) {
-            _ = self.edit(.source, input, false);
+            _ = self.edit(@backingInt(Field.source), input, false);
         }
         return ctx.consumeAndRedraw();
     }
@@ -215,7 +286,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             return self.move(ctx, key.mods.shift);
         }
         if (self.activeEditor()) |field| {
-            if (key.matchExact(vaxis.Key.enter, .{})) {
+            if (key.matchExact(vaxis.Key.enter, .{}) and Row.atIndex(&self.form, field) != .rule) {
                 if (self.edit(field, input, false) == .submit) return self.move(ctx, false);
                 return ctx.consumeAndRedraw();
             }
@@ -232,6 +303,14 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             } else return ctx.consumeEvent();
         }
     }
+    if (input == .mouse and !self.panel.choosing() and input.mouse.button == .left and input.mouse.type == .press and input.mouse.col < Panel.value_column) {
+        for (self.panel.targets) |target| {
+            if (target.row == input.mouse.row and target.index < self.fields.len and Row.atIndex(&self.form, target.index) == .rule) {
+                self.panel.select(target.index);
+                return ctx.consumeAndRedraw();
+            }
+        }
+    }
     try self.panel.widget().handleEvent(ctx, input);
     if (input == .key_press) ctx.consumeEvent();
 }
@@ -240,37 +319,56 @@ fn move(self: *Self, ctx: *vxfw.EventContext, reverse: bool) !void {
     try self.panel.widget().handleEvent(ctx, .{ .key_press = .{ .codepoint = if (reverse) vaxis.Key.up else vaxis.Key.down } });
 }
 
-fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
+fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (index == @backingInt(Field.authentication)) {
-        const first: usize = if (self.form.screen == .add) 1 else 0;
-        self.panel.openChoice(Authentication.labels[first..], @backingInt(self.form.authentication) - first);
-    } else if (index == @backingInt(Field.format)) {
-        const format = self.form.format orelse return;
-        const choices = self.form.choices();
-        self.panel.openChoice(choices.labels, choices.at(format));
-    } else if (index >= self.fields.len) {
+    if (index >= self.fields.len) {
         switch (self.drawn_actions.?[index - self.fields.len]) {
             .save, .remove => try self.perform(.save),
             .check => try self.perform(.check),
+            .find => try self.perform(.find),
             .ask_removal => self.confirmRemoval(),
             .cancel_removal => self.back(),
+            .file => self.showFile(null),
+            .open => if (self.form.screen == .add) {
+                self.file.step(.close);
+                self.drawn_actions = null;
+                self.panel.place(Row.count(&self.form));
+                try self.perform(.save_open);
+            } else {
+                self.file.step(.{ .open = self.form.screen.edit.target.name });
+            },
+            .copy => {
+                try self.backend.file.?.clipboard.text(ctx, self.command);
+                self.file.step(.{ .show = "Copied" });
+            },
         }
+    } else if (index == @backingInt(Field.authentication)) {
+        const first: usize = if (self.form.screen == .add) 1 else 0;
+        self.panel.openChoice(Authentication.labels[first..], @backingInt(self.form.authentication) - first);
+    } else {
+        const row = Row.atIndex(&self.form, index);
+        if (row == .add) return self.pickFormat(index, 0);
+        if (row == .field and row.field != .format) return;
+        if (self.form.format != null) self.panel.openChoice(row.choices(), Row.selected(&self.form, row));
     }
+}
+
+fn pickFormat(self: *Self, at: usize, choice: usize) !void {
+    var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+    defer scratch.deinit();
+    var next = self.form;
+    const focus = try next.pick(scratch.allocator(), at, choice);
+    if (next.rules.len != self.form.rules.len) try self.loadPatterns(next.rules);
+    self.form.format = next.format;
+    self.updateCheck(.invalidate);
+    self.issue = null;
+    self.failure = null;
+    self.panel.place(focus);
 }
 
 fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (field == @backingInt(Field.format)) {
-        const current = self.form.format orelse return;
-        const format = self.form.choices().formats[index];
-        if (current == format) return;
-        self.updateCheck(.invalidate);
-        self.form.format = format;
-        self.issue = null;
-        self.failure = null;
-        return;
-    }
+    if (field != @backingInt(Field.authentication)) return self.pickFormat(field, index);
     const mode: Authentication = @fromBackingInt(@intCast(index + @as(usize, if (self.form.screen == .add) 1 else 0)));
     if (mode != self.form.authentication) {
         self.updateCheck(.invalidate);
@@ -287,7 +385,7 @@ fn confirmRemoval(self: *Self) void {
     self.updateCheck(.invalidate);
     self.before_removal = self.form;
     self.replaceForm(.opened(.{ .remove = target }));
-    self.panel.place(self.fields.len);
+    self.panel.place(Row.count(&self.form));
 }
 
 fn replaceForm(self: *Self, form: form_core.State) void {
@@ -298,21 +396,26 @@ fn replaceForm(self: *Self, form: form_core.State) void {
 }
 
 fn perform(self: *Self, action: Submission) !void {
-    if (action == .check and self.form.check == .pending) return;
-    if (self.form.screen != .remove) for (std.enums.values(Field)) |field| {
+    if ((action == .check or action == .find) and self.form.check.running()) return;
+    if (self.form.blank()) |at| {
+        self.panel.place(at);
+        self.issue = "Enter a model name, such as claude-*";
+        return;
+    }
+    if (self.form.screen != .remove) for (0..Row.count(&self.form)) |field| {
         const input = self.editor(field) orelse continue;
         if (input.rejected != null) {
-            self.panel.select(@backingInt(field));
+            self.panel.place(field);
             self.issue = "Review the refused input.";
             return;
         }
     };
-    const name = if (self.form.screen.target()) |target| target.name else connection.Name.fromLabel(self.labelValue(), self.backend, freeName) orelse {
+    const name = if (self.form.target()) |target| target.name else connection.Name.fromLabel(self.labelValue(), self.backend, freeName) orelse {
         if (self.form.screen == .anthropic) {
             self.issue = "No available Anthropic connection name.";
             return;
         }
-        self.panel.select(@backingInt(Field.label));
+        self.panel.place(@backingInt(Field.label));
         self.issue = "Give the connection a name with a letter from a to z.";
         return;
     };
@@ -329,10 +432,11 @@ fn perform(self: *Self, action: Submission) !void {
     const url = self.url.text();
     const provider = self.catalog_provider.text();
     if (self.form.screen != .remove and provider.len != 0 and !catalog.Key.validProvider(provider)) {
-        self.panel.select(@backingInt(Field.catalog_provider));
+        self.panel.place(Row.count(&self.form) - 1);
         self.issue = "Enter a models.dev ID in visible ASCII without spaces, or leave it blank.";
         return;
     }
+    const formats = self.form.changes();
     const change: host.ConnectionChange = switch (self.form.screen) {
         .anthropic => blk: {
             const key = credential.?.pasted_key;
@@ -347,7 +451,8 @@ fn perform(self: *Self, action: Submission) !void {
             .label = label,
             .base_url = url,
             .credential = credential.?,
-            .dialect = self.form.dialectChange().?,
+            .rules = formats.rules,
+            .dialect = formats.dialect.?,
             .catalog_provider = if (provider.len != 0) provider else null,
         } },
         .edit => |saved| .{ .edit = .{ .expected = saved.target.revision, .patch = .{
@@ -355,7 +460,8 @@ fn perform(self: *Self, action: Submission) !void {
             .base_url = if (saved.base_url.eql(url)) null else url,
             .catalog_provider = if (saved.catalog_provider.eql(provider)) .keep else if (provider.len == 0) .clear else .{ .set = provider },
             .credential = credential,
-            .dialect = self.form.dialectChange(),
+            .rules = formats.rules,
+            .dialect = formats.dialect,
         } } },
         .remove => |target| .{ .remove = target.revision },
     };
@@ -363,9 +469,9 @@ fn perform(self: *Self, action: Submission) !void {
     self.issue = null;
     self.failure = null;
     switch (action) {
-        .check => {
+        .check, .find => {
             const start_check = self.backend.check orelse return;
-            const request = Request.capture(self.gpa, name, change) catch {
+            const request = Request.forCheck(self.gpa, name, change, action == .find or (self.form.format != null and self.form.rules.len == 0)) catch {
                 self.updateCheck(.failed_to_submit);
                 return;
             };
@@ -374,13 +480,14 @@ fn perform(self: *Self, action: Submission) !void {
                 self.updateCheck(.failed_to_submit);
                 return;
             };
-            self.updateCheck(.submitted);
+            self.updateCheck(if (action == .find) .finding else .submitted);
         },
-        .save => {
+        .save, .save_open => {
             const request = try Request.capture(self.gpa, name, change);
             errdefer request.destroy(self.gpa);
             try self.backend.submit(self.backend.context, request);
             self.form.submitted = true;
+            if (action == .save_open) self.file.step(.{ .submitted = name });
             if (self.form.screen != .remove) self.wipeSource();
         },
     }
@@ -389,7 +496,7 @@ fn perform(self: *Self, action: Submission) !void {
 fn labelValue(self: *const Self) []const u8 {
     if (self.form.screen == .anthropic) return "Anthropic";
     const edited = self.label.text();
-    if (self.form.screen == .remove or (self.label_kept_outside_editor and edited.len == 0)) return self.form.screen.target().?.label.slice();
+    if (self.form.screen == .remove or (self.label_kept_outside_editor and edited.len == 0)) return self.form.target().?.label.slice();
     return edited;
 }
 
@@ -412,9 +519,10 @@ fn freeName(backend: Backend, name: connection.Name) bool {
 }
 
 fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!?[]const u8 {
+    if (self.form.rules.len != 0 or self.form.format == null) return null;
     const path = switch (self.form.screen) {
         .add => (self.form.format orelse return null).family().defaultPath(),
-        .edit => if (self.form.screen.edit.request_path) |*path| path.slice() else return null,
+        .edit => |*saved| if (saved.request_path != null and self.form.format.?.family() == connection.codecFamily(saved.dialect.?)) saved.request_path.?.slice() else self.form.format.?.family().defaultPath(),
         .anthropic, .remove => return null,
     };
     const keyless = switch (self.form.authentication) {
@@ -432,23 +540,133 @@ fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Er
     return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}", .{ prefix, shown.mark, shown.kept });
 }
 
-fn offeredActions(self: *const Self) []const Action {
-    if (self.form.submitted) return &.{};
-    const with_check = self.backend.check != null;
-    return switch (self.form.screen) {
-        .add, .anthropic => if (with_check) &.{ .save, .check } else &.{.save},
-        .edit => if (with_check) &.{ .save, .check, .ask_removal } else &.{ .save, .ask_removal },
-        .remove => &.{ .cancel_removal, .remove },
+pub fn committed(self: *Self) bool {
+    self.file.step(.committed);
+    return self.file == .opening;
+}
+
+pub const FileEdit = struct {
+    config: SettingsFile,
+    name: connection.Name,
+    revision: ?host.SavedRevision,
+};
+
+pub fn fileEdit(self: *const Self) ?FileEdit {
+    if (self.file != .opening) return null;
+    return .{ .config = self.backend.file.?, .name = self.file.opening, .revision = if (self.form.target()) |target| target.revision else null };
+}
+
+pub fn showFile(self: *Self, notice: ?[]const u8) void {
+    self.prepareFile() catch {
+        self.issue = "Could not show the settings file.";
+        return;
     };
+    self.updateCheck(.invalidate);
+    self.file.step(.{ .show = notice });
+    self.form.submitted = false;
+    self.drawn_actions = null;
+    self.panel.place(0);
+}
+
+fn prepareFile(self: *Self) !void {
+    const config = self.backend.file.?;
+    if (self.command.len == 0) {
+        const a = self.memory.allocator();
+        self.file_path = try host.savedPath(config.init, a, config.store);
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const default = try @import("preference_values.zig").defaultStore(config.home, &buffer);
+        var command: std.Io.Writer.Allocating = .init(a);
+        try command.writer.writeAll("rui host settings --edit");
+        if (!std.mem.eql(u8, config.store, default)) {
+            try command.writer.writeAll(" --store ");
+            try @import("TerminalText.zig").writeShellWord(&command.writer, config.store);
+        }
+        self.command = command.written();
+    }
+}
+
+fn offeredActions(self: *Self) []const Action {
+    if (self.form.submitted) return &.{};
+    if (self.file != .hidden) return &.{ .open, .copy };
+    if (self.form.screen == .remove) return &.{ .cancel_removal, .remove };
+    var count: usize = 0;
+    for ([_]?Action{ .save, if (self.backend.check != null) .check else null, if (form_core.Check.canFind(&self.form)) .find else null, if (self.form.screen == .edit) .ask_removal else null, if (self.backend.file != null and self.form.screen != .anthropic) .file else null }) |maybe| {
+        self.action_list[count] = maybe orelse continue;
+        count += 1;
+    }
+    return self.action_list[0..count];
+}
+
+fn actionIndex(self: *Self, action: Action) usize {
+    return std.mem.indexOfScalar(Action, self.offeredActions(), action).?;
 }
 
 fn actionWord(self: *const Self, action: Action) []const u8 {
     return switch (action) {
-        .save => if (self.form.screen.target() == null) "Save connection" else "Save changes",
-        .check => if (self.form.check == .pending) "Testing…" else "Test connection",
+        .save => if (self.form.target() == null) "Save connection" else "Save changes",
+        .check => if (self.form.check.running()) "Testing…" else "Test connection",
+        .find => "Find formats",
+        .file => "Edit settings file",
+        .open => if (self.form.screen == .add) "Save connection and open file" else "Open file",
+        .copy => "Copy command",
         .ask_removal => "Remove",
         .cancel_removal => "Cancel",
         .remove => "Remove connection",
+    };
+}
+
+fn resultWords(self: *Self, ctx: vxfw.DrawContext, result: *const @import("connection_check_frame.zig").Result) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(ctx.arena);
+    const w = &out.writer;
+    if (self.form.format) |base| {
+        for (self.form.rules) |rule| try w.print("{s} uses {s}. ", .{ rule.pattern, RequestFormat.of(rule.dialect).label() });
+        try w.print("{s} models use {s}.", .{ if (self.form.rules.len == 0) "All" else "Other", base.label() });
+    }
+    if (result.listing != .available) try w.print("{s}{s}", .{ if (out.written().len == 0) "" else "\n", form_core.Check.listingWords(result.listing) });
+    for (result.rows()) |*request| {
+        if (out.written().len != 0) try w.writeByte('\n');
+        const model = request.model.slice();
+        const format = RequestFormat.of(request.codec).label();
+        const width = Panel.valueEnd(ctx.max.size().width) -| 3;
+        const wrap = @as(usize, ctx.stringWidth(model)) + format.len + "    HTTP 404".len > width;
+        try w.print("{s}  {s}{s}", .{ model, format, if (wrap) "\n" else "  " });
+        switch (request.answer) {
+            .accepted => try w.writeAll("Accepted"),
+            .no_answer => try w.writeAll("No answer"),
+            .rejected => |*refusal| {
+                try w.print("HTTP {d}", .{refusal.status});
+                var buffer: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
+                const reason = refusal.report.joined(&buffer);
+                if (reason.len != 0) try w.print(" {s}", .{reason});
+            },
+        }
+    }
+    return out.written();
+}
+
+fn statusWords(self: *Self, ctx: vxfw.DrawContext, active: ?usize) !?[]const u8 {
+    if (self.file != .hidden) {
+        const name = std.fs.path.basename(self.file_path);
+        const directory = self.file_path[0 .. self.file_path.len - name.len];
+        const split = ctx.stringWidth(self.file_path) > Panel.valueEnd(ctx.max.size().width) -| 3;
+        return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}\n\n{s}\n\n{s}", .{ directory, if (split) "\n" else "", name, self.command, switch (self.file) {
+            .saving => "Saving to Host settings…",
+            .dialog => |notice| notice orelse "",
+            else => "",
+        } });
+    }
+    if (self.form.submitted) return glyphs.text(self.look.unicode, "Saving to Host settings…");
+    if (self.panel.choosing()) return null;
+    if (self.issue) |issue| return issue;
+    if (self.failure) |*failure| return failure.message.slice();
+    if (self.form.screen == .remove) return "Chats stay readable. The Host restarts to stop serving it.";
+    if (active) |at| if (Row.atIndex(&self.form, at) == .rule) return "Use * to cover several models";
+    return switch (self.form.check) {
+        .idle => if (active == Row.count(&self.form) - 1) "Optional models.dev provider ID" else try self.requestPreview(ctx),
+        .pending => "Testing connection…",
+        .finding => "Finding the format for each model…",
+        .finished => |message| message,
+        .observed => |*result| try self.resultWords(ctx, result),
     };
 }
 
@@ -459,60 +677,73 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const width = Panel.valueWidth(ctx.max.size().width);
     const removing = self.form.screen == .remove;
     const preset = self.form.screen == .anthropic;
-    const configurable = !removing and !preset;
+    const configurable = !removing and !preset and self.file == .hidden;
     const source_label = self.form.authentication.sourceLabel();
-    self.fields = .{
-        .{ .label = "Name", .value = self.labelValue(), .selectable = !removing, .visible = !preset },
-        if (preset) .{ .label = "Destination", .value = @import("provider_name.zig").anthropic_host, .selectable = false } else .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
-        .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = configurable },
-        .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
-        .{ .label = "Request format", .value = if (self.form.format) |format| RequestFormat.labels[@backingInt(format)] else "Per model (read-only)", .visible = configurable, .selectable = self.form.format != null },
-        .{ .label = "Model catalog", .value = self.catalog_provider.text(), .visible = configurable },
-    };
+    self.fields = try ctx.arena.alloc(Panel.Field, if (self.file == .hidden) Row.count(&self.form) else 0);
     var caret: ?struct { field: usize, col: u16 } = null;
     const active = self.activeEditor();
-    for (std.enums.values(Field), &self.fields) |field, *row| {
+    for (self.fields, 0..) |*row, at| {
+        const slot = Row.atIndex(&self.form, at);
+        row.* = switch (slot) {
+            .field => |field| switch (field) {
+                .label => .{ .label = "Name", .value = self.labelValue(), .selectable = !removing, .visible = !preset },
+                .url => if (preset) .{ .label = "Destination", .value = @import("provider_name.zig").anthropic_host, .selectable = false } else .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
+                .authentication => .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = configurable },
+                .source => .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
+                .format => .{ .label = "Request format", .value = if (self.form.rules.len != 0) "By model" else if (self.form.format) |format| format.label() else "", .visible = configurable },
+                .catalog_provider => .{ .label = "Model catalog", .value = self.catalog_provider.text(), .visible = configurable },
+            },
+            .rule => |i| .{ .label = self.form.rules[i].pattern, .value = RequestFormat.of(self.form.rules[i].dialect).label() },
+            .other => .{ .label = "Other models", .value = self.form.format.?.label() },
+            .add => .{ .label = "Add rule", .value = "", .quiet = true },
+        };
         if (self.form.submitted) row.selectable = false;
-        if (self.editor(field)) |input| {
+        if (self.editor(at)) |input| {
+            const pattern = slot == .rule;
+            const room = if (pattern) Panel.value_column - 4 else width;
             row.reserve = width;
-            const shown = try view(ctx, input, field == .source and self.form.authentication.masked(), active == field, width, self.look.unicode);
-            if (field != .label or !self.label_kept_outside_editor or input.text().len != 0) row.value = shown.text;
-            if (active == field and width > 0) caret = .{ .field = @backingInt(field), .col = Panel.value_column + shown.caret };
+            const shown = try view(ctx, input, at == @backingInt(Field.source) and self.form.authentication.masked(), active == at, room, self.look.unicode);
+            if (pattern) row.label = if (shown.text.len == 0 and active != at) "Model name" else shown.text else if (at != @backingInt(Field.label) or !self.label_kept_outside_editor or input.text().len != 0) {
+                row.value = shown.text;
+            }
+            if (active == at and room > 0 and ctx.max.size().width > Panel.value_column) caret = .{ .field = at, .col = (if (pattern) @as(u16, 3) else Panel.value_column) + shown.caret };
         }
     }
-    const status: ?[]const u8 = if (self.form.submitted) glyphs.text(self.look.unicode, "Saving to Host settings…") else self.issue orelse if (self.failure) |*failure|
-        failure.message.slice()
-    else if (removing) @as(?[]const u8, "Chats stay readable. The Host restarts to stop serving it.") else switch (self.form.check) {
-        .idle => if (active == .catalog_provider) "Optional models.dev provider ID" else try self.requestPreview(ctx),
-        .pending => "Testing connection…",
-        .finished => |message| message,
-    };
+    var bounds = ctx;
+    if (self.file != .hidden) {
+        bounds.min.width = @min(ctx.max.size().width, 60);
+        bounds.max.width = bounds.min.width;
+    }
+    if (configurable) bounds.max.height = @min(ctx.max.size().height, 22);
+    const status = self.statusWords(bounds, active) catch return error.OutOfMemory;
     const offered = self.offeredActions();
     const actions = self.action_words[0..offered.len];
     for (offered, actions) |action, *word| word.* = self.actionWord(action);
     const offers_remove = offered.len != 0 and offered[offered.len - 1] == .ask_removal;
     var action_width: usize = 3 + 5 * (actions.len -| 1) + if (offers_remove) @as(usize, 5) else 0;
     for (actions) |action| action_width += try Panel.displayWidth(ctx, action, self.look.unicode);
-    const first_choice: usize = if (self.form.screen == .add) 1 else 0;
+
     self.panel.present(.{
         .title = self.title(),
         .show_title = false,
         .status = status orelse "",
         .overlay_choices = true,
-        .reserve_rows = if (!configurable) 0 else @intCast(3 + Authentication.labels.len - first_choice + 1),
+        .choice_divider = if (self.panel.choosing() and self.panel.selectedIndex() != @backingInt(Field.authentication) and Row.atIndex(&self.form, self.panel.selectedIndex()) != .other) RequestFormat.labels.len else null,
+        .reserve_rows = if (!configurable) 0 else 22,
+        .min_status_height = if (configurable) 5 else 1,
         .action_gap = 1,
         .top_rule = false,
         .unicode = self.look.unicode,
         .style = self.look.style,
-        .fields = &self.fields,
+        .fields = self.fields,
         .actions = actions,
-        .stacked_actions = actions.len >= 3 and action_width > ctx.max.size().width,
+        .stacked_actions = action_width > bounds.max.size().width,
         .apart_last_action = offers_remove,
         .userdata = self,
         .on_activate = activate,
         .on_pick = pick,
     });
-    var surface = try self.panel.widget().draw(ctx);
+    var surface = try self.panel.widget().draw(bounds);
     if (surface.size.width != 0 and surface.size.height != 0) self.drawn_actions = offered;
     surface.widget = self.widget();
     if (caret) |position| if (self.panel.fieldRow(position.field)) |row| {
@@ -522,6 +753,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 }
 
 pub fn title(self: *const Self) []const u8 {
+    if (self.file != .hidden) return "Settings file";
     return switch (self.form.screen) {
         .add => "Add custom endpoint",
         .anthropic => "Add Anthropic",
@@ -764,13 +996,13 @@ test "Connection editor saves, keeps, replaces and clears an optional models.dev
 
 test "Connection editor changes a saved connection's request format only when picked, and a new pick needs a new Test" {
     const target = try testTarget();
-    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .dialect = .@"open-responses/1" } } } };
+    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .dialect = .@"open-responses/1", .rules = &.{} } } } };
     var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1"), .dialect = .@"openai-responses/3" } }, &fixture);
     defer drive.deinit();
     drive.editor.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
     _ = try drive.frame(46, 30);
     try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.format);
-    try std.testing.expectEqual(@as(?connection.Codec, null), drive.editor.form.dialectChange());
+    try std.testing.expectEqual(@as(?connection.Codec, null), drive.editor.form.changes().dialect);
     try drive.row("OpenAI Responses");
     try drive.row("Open Responses");
     try drive.row("Test connection");
@@ -786,13 +1018,15 @@ test "Connection editor changes a saved connection's request format only when pi
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
 }
 
-test "Connection editor shows format rules as read-only and saves other changes" {
+test "Connection editor shows saved exact and wildcard patterns and saves unrelated changes without rewriting them" {
     const target = try testTarget();
     var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .catalog_provider = .{ .set = "example" } } } } };
-    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1"), .rules = &.{
+        .{ .pattern = "exact", .dialect = .@"anthropic-messages/1", .assignment = 0 },
+        .{ .pattern = "group-*", .dialect = .@"anthropic-messages/1", .assignment = 0 },
+    } } }, &fixture);
     defer drive.deinit();
-    try std.testing.expect(try drive.previewDraws(90, "Per model (read-only)"));
-    try drive.row("Request format");
+    for ([_][]const u8{ "By model", "exact", "group-*", "Other models", "Add rule" }) |label| try std.testing.expect(try drive.previewDraws(90, label));
     try drive.row("Model catalog");
     try drive.paste("example");
     try drive.row("Save changes");
@@ -913,7 +1147,7 @@ test "Connection editor requires the drawn removal question before keyboard or p
             try drive.send(remove);
             try drive.send(remove);
         } else {
-            for (0..5 + @as(usize, @intFromBool(with_check))) |_| try drive.send(tab);
+            for (0..6 + @as(usize, @intFromBool(with_check))) |_| try drive.send(tab);
             try drive.send(enter);
             try drive.send(tab);
             try drive.send(enter);
@@ -1186,4 +1420,125 @@ test "Connection editor Anthropic asks only for a masked API key and tests the s
     try drive.row("Save connection");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
     try std.testing.expectEqualStrings("", drive.editor.source.text());
+}
+
+test "Connection draft Test shows each model's format, listing failure and provider evidence" {
+    const frame = @import("connection_check_frame.zig");
+    var backend: TestBackend = .{ .want = undefined };
+    var drive = try TestDriver.init(.add, &backend);
+    defer drive.deinit();
+    var result: frame.Result = .{ .listing = .{ .failed = .not_found } };
+    result.append(.{ .model = try .from("first"), .codec = .@"anthropic-messages/1", .answer = .accepted });
+    result.append(.{ .model = try .from("second"), .codec = .@"open-responses/1", .answer = .no_answer });
+    result.append(.{ .model = try .from("third"), .codec = .@"open-responses/1", .answer = .{ .rejected = .{ .status = 401, .report = .{} } } });
+    result.append(.{ .model = try .from("fourth"), .codec = .@"open-responses/1", .answer = .{ .rejected = .{ .status = 400, .report = .ofMessage("`input[3]` did not match any supported type") } } });
+    drive.editor.updateCheck(.submitted);
+    drive.editor.observed(result);
+    for ([_][]const u8{ "Model list address returned 404. Enter a model ID manually.", "first  Anthropic Messages  Accepted", "second  Open Responses  No answer", "third  Open Responses  HTTP 401", "fourth  Open Responses  HTTP 400 `input[3]` did not match any supported type" }) |words| try std.testing.expect(try drive.previewDraws(140, words));
+}
+
+test "Connection rule rows validate, scroll and remove through the drawn picker" {
+    var backend: TestBackend = .{ .want = undefined };
+    var drive = try TestDriver.init(.add, &backend);
+    defer drive.deinit();
+    const page = drive.editor;
+    page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    try drive.row("Request format");
+    try drive.row("By model");
+    try std.testing.expect(try drive.previewDraws(46, "Use * to cover several models"));
+    for ([_][]const u8{ "Save connection", "Test connection" }) |action| {
+        try drive.row(action);
+        try std.testing.expectEqual(form_core.first_rule, page.panel.selectedIndex());
+        try std.testing.expect(try drive.previewDraws(46, "Enter a model name, such as claude-*"));
+    }
+    try std.testing.expectEqual(0, backend.checks + backend.submitted);
+    try drive.paste("group-*");
+    try drive.key(vaxis.Key.enter);
+    try std.testing.expect(try drive.previewDraws(46, "Remove rule"));
+    try drive.key(vaxis.Key.escape);
+    try std.testing.expectEqual(0, backend.cancelled);
+    for (0..16) |_| {
+        try drive.key(vaxis.Key.down);
+        try drive.key(vaxis.Key.down);
+        try drive.row("Add rule");
+        try drive.paste("exact");
+    }
+    _ = try drive.frame(40, 26);
+    try std.testing.expect(page.panel.scroll > 0);
+    try drive.key(vaxis.Key.enter);
+    try drive.key(vaxis.Key.down);
+    try drive.key(vaxis.Key.down);
+    try drive.key(vaxis.Key.enter);
+    try std.testing.expectEqual(16, page.form.rules.len);
+    try std.testing.expectEqualStrings("group-*", page.form.rules[0].pattern);
+}
+
+test "Connection rule failure keeps the draft until Find formats and a successful answer" {
+    const frame = @import("connection_check_frame.zig");
+    const target = try testTarget();
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "group-*", .dialect = .@"anthropic-messages/1" }} } }, &backend);
+    defer drive.deinit();
+    const page = drive.editor;
+    page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    const size = (try drive.frame(40, 26)).size;
+    try drive.row("Test connection");
+    try std.testing.expectEqual(size, (try drive.frame(40, 26)).size);
+    var result: frame.Result = .{ .listing = .available };
+    result.append(.{ .model = try .from("group-a"), .codec = .@"anthropic-messages/1", .answer = .{ .rejected = .{ .status = 404, .report = .{} } } });
+    page.observed(result);
+    try std.testing.expectEqual(size, (try drive.frame(40, 26)).size);
+    try std.testing.expectEqual(null, page.form.changes().rules);
+    try drive.row("Find formats");
+    try std.testing.expect(page.form.check == .finding);
+    result.requests[0].codec = .@"open-responses/1";
+    result.requests[0].answer = .accepted;
+    page.observed(result);
+    try std.testing.expectEqual(0, page.form.changes().rules.?.len);
+    try std.testing.expect(try drive.previewDraws(46, "All models use Open Responses."));
+    try std.testing.expectEqual(2, backend.checks);
+}
+
+test "Settings file validates and saves an unsaved draft before opening the default Store" {
+    const url = "http://localhost:8700/v1";
+    var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = .keyless, .dialect = .@"open-responses/1" } } };
+    var drive = try TestDriver.init(.add, &fixture);
+    defer drive.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const home = home_buf[0..try tmp.dir.realPath(std.testing.io, &home_buf)];
+    var store_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const store = try @import("preference_values.zig").defaultStore(home, &store_buf);
+    const page = drive.editor;
+    page.backend.file = .{
+        .init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &drive.arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &env, .preopens = .empty },
+        .home = home,
+        .store = store,
+        .clipboard = &.{},
+    };
+    try drive.row("Edit settings file");
+    try std.testing.expectEqualStrings("rui host settings --edit", page.command);
+    try std.testing.expectEqualStrings(store, std.fs.path.dirname(page.file_path).?);
+    try std.testing.expectEqualStrings("host.json", std.fs.path.basename(page.file_path));
+    _ = try drive.frame(40, 26);
+    try std.testing.expect(std.mem.indexOf(u8, page.panel.props.status.?, "/\nhost.json\n") != null);
+    try drive.key(vaxis.Key.escape);
+    try std.testing.expect(page.file == .hidden);
+    try std.testing.expectEqual(0, fixture.cancelled);
+    try drive.row("Edit settings file");
+    try drive.row("Save connection and open file");
+    try std.testing.expect(page.file == .hidden);
+    try std.testing.expectEqual(0, fixture.submitted);
+    try std.testing.expectEqual(@backingInt(Field.label), page.panel.selectedIndex());
+    try drive.paste("Gateway");
+    try drive.key(vaxis.Key.enter);
+    try drive.paste(url);
+    try drive.row("Edit settings file");
+    try drive.row("Save connection and open file");
+    try std.testing.expectEqual(1, fixture.submitted);
+    try std.testing.expect(page.file == .saving);
+    try std.testing.expectEqualStrings("gateway", page.file.saving.slice());
 }

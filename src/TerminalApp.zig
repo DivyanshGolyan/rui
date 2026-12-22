@@ -10,43 +10,62 @@ const session_id = @import("session_id.zig");
 const stop_signals = @import("stop_signals.zig");
 const Self = @This();
 
-app: vaxis.vxfw.App = undefined,
+app: ?vaxis.vxfw.App = null,
+environ: *std.process.Environ.Map = undefined,
 output: Output = .{},
 previous: stop_signals.Previous = undefined,
 attention: Attention = undefined,
 
 pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attention {
-    self.* = .{};
+    self.* = .{ .environ = environ };
     stop_signals.install(&self.previous);
     errdefer stop_signals.restore(&self.previous, .all);
-    self.app = try .init(io, std.heap.page_allocator, environ, &self.output.buffer);
+    self.app = try vaxis.vxfw.App.init(io, std.heap.page_allocator, environ, &self.output.buffer);
     if (!@import("builtin").is_test) {
-        self.output.attach(io, &self.app.tty.output);
+        self.output.attach(io, &self.app.?.tty.output);
         if (environ.get("HOME")) |home| timing.start(io, home) catch @import("stderr.zig").diagnosticBytes("rui: performance recording unavailable. Check rui profile status.\n");
         stall.start(environ);
     }
-    self.attention = .{ .vx = &self.app.vx, .out = self.app.tty.writer(), .output = if (@import("builtin").is_test) null else &self.output };
+    self.attention = .{ .vx = &self.app.?.vx, .out = self.app.?.tty.writer(), .output = if (@import("builtin").is_test) null else &self.output };
     return &self.attention;
 }
 
 pub fn deinit(self: *Self, ended: anyerror!void) anyerror!void {
+    if (self.app == null) return ended;
+    defer self.app = null;
     defer stop_signals.restore(&self.previous, .keep_hangup);
     defer if (!@import("builtin").is_test) timing.stop();
     defer stall.stop();
     defer frames.reset();
-    defer self.app.deinit();
+    defer self.app.?.deinit();
     return self.finishOutput(ended);
 }
 
 fn finishOutput(self: *Self, ended: anyerror!void) anyerror!void {
     self.output.stop();
-    return self.app.finishOutput(ended, self.output.failure);
+    return self.app.?.finishOutput(ended, self.output.failure);
 }
 
-pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options) !void {
-    var watched = options;
-    self.output.watch(&watched);
-    try self.app.run(root, watched);
+pub const Handoff = struct {
+    context: *anyopaque,
+    release: *const fn (*anyopaque) bool,
+    edit: *const fn (*anyopaque) void,
+    restore: *const fn (*anyopaque) void,
+};
+
+pub fn run(self: *Self, root: vaxis.vxfw.Widget, options: vaxis.vxfw.App.Options, handoff: Handoff) !void {
+    const io = self.app.?.io;
+    const environ = self.environ;
+    while (true) {
+        var watched = options;
+        self.output.watch(&watched);
+        try self.app.?.run(root, watched);
+        if (interrupted() or !handoff.release(handoff.context)) return;
+        try self.deinit({});
+        handoff.edit(handoff.context);
+        _ = try self.init(io, environ);
+        handoff.restore(handoff.context);
+    }
 }
 
 pub fn detached(store: []const u8, opened: ?[]const u8, action: ?u64) void {
@@ -553,8 +572,8 @@ test "Mermaid terminal writer wakes an idle app and reports a failed final frame
         var env: std.process.Environ.Map = .init(t.allocator);
         defer env.deinit();
         var buffer: [4096]u8 = undefined;
-        app.app = try .init(t.io, t.allocator, &env, &buffer);
-        defer app.app.deinit();
+        app.app = try vaxis.vxfw.App.init(t.io, t.allocator, &env, &buffer);
+        defer app.app.?.deinit();
         var wake: vaxis.vxfw.App.Wake = .{};
         var tty = vaxis.TerminalOutput.init(.stdout(), io, &app.output.buffer);
         app.output.attach(io, &tty);

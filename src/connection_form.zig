@@ -1,4 +1,6 @@
 const std = @import("std");
+const glyphs = @import("widgets/glyphs.zig");
+const frame = @import("connection_check_frame.zig");
 const connection = @import("connection.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
@@ -18,17 +20,10 @@ pub const Screen = union(enum) {
         request_path: ?Bounded(endpoint_bytes) = null,
         catalog_provider: connection.CatalogProvider = .{},
         keyless: bool = false,
-        dialect: ?connection.Codec = null,
+        dialect: ?connection.Codec = .@"open-responses/1",
+        rules: []const Rule = &.{},
     },
     remove: Target,
-
-    pub fn target(self: *const Screen) ?*const Target {
-        return switch (self.*) {
-            .add, .anthropic => null,
-            .edit => &self.edit.target,
-            .remove => &self.remove,
-        };
-    }
 };
 
 pub const Authentication = enum {
@@ -82,52 +77,149 @@ pub const RequestFormat = enum {
         };
     }
 
+    pub fn first(which: connection.Family) RequestFormat {
+        for (std.enums.values(RequestFormat)) |format| if (format.family() == which) return format;
+        unreachable;
+    }
+
+    pub fn label(self: RequestFormat) []const u8 {
+        return labels[@backingInt(self)];
+    }
+
     pub fn family(self: RequestFormat) connection.Family {
         return connection.codecFamily(self.dialect());
     }
 };
 
-pub const Choices = struct {
-    formats: []const RequestFormat,
-    labels: []const []const u8,
+pub const Rule = struct {
+    pattern: []const u8,
+    dialect: connection.Codec,
+    assignment: ?usize = null,
 
-    fn of(comptime formats: []const RequestFormat) Choices {
-        comptime var labels: [formats.len][]const u8 = undefined;
-        inline for (formats, &labels) |format, *label| label.* = RequestFormat.labels[@backingInt(format)];
-        const fixed = labels;
-        return .{ .formats = formats, .labels = &fixed };
+    pub fn group(id: []const u8) []const u8 {
+        return id[0..(std.mem.indexOfAny(u8, id, "-:/") orelse id.len)];
     }
 
-    pub fn at(self: Choices, format: RequestFormat) usize {
-        return std.mem.indexOfScalar(RequestFormat, self.formats, format).?;
+    pub fn copy(a: std.mem.Allocator, source: []const Rule) ![]Rule {
+        const rules = try a.dupe(Rule, source);
+        for (rules) |*rule| rule.pattern = try a.dupe(u8, rule.pattern);
+        return rules;
     }
 };
 
-const every_format: Choices = .of(std.enums.values(RequestFormat));
+pub const Row = union(enum) {
+    field: Field,
+    rule: usize,
+    other,
+    add,
 
-fn familyFormats(comptime family: connection.Family) Choices {
-    comptime var formats: []const RequestFormat = &.{};
-    inline for (std.enums.values(RequestFormat)) |format| {
-        if (comptime format.family() == family) formats = formats ++ .{format};
+    pub fn count(self: *const State) usize {
+        return std.enums.values(Field).len + if (self.rules.len == 0) @as(usize, 0) else self.rules.len + 2;
     }
-    return .of(formats);
-}
+
+    pub fn atIndex(self: *const State, at: usize) Row {
+        if (at < first_rule) return .{ .field = @fromBackingInt(@intCast(at)) };
+        if (at < first_rule + self.rules.len) return .{ .rule = at - first_rule };
+        if (at == Row.count(self) - 1) return .{ .field = .catalog_provider };
+        return if (at == first_rule + self.rules.len) .other else .add;
+    }
+
+    pub fn selected(self: *const State, slot: Row) usize {
+        return switch (slot) {
+            .field => if (self.rules.len != 0) RequestFormat.labels.len else @backingInt(self.format.?),
+            .other => @backingInt(self.format.?),
+            .rule => |i| @backingInt(RequestFormat.of(self.rules[i].dialect)),
+            .add => unreachable,
+        };
+    }
+
+    const by_model = RequestFormat.labels ++ .{glyphs.text(true, "By model…")};
+
+    pub fn choices(self: Row) []const []const u8 {
+        return switch (self) {
+            .field => &by_model,
+            .rule => &(RequestFormat.labels ++ .{"Remove rule"}),
+            .other => &RequestFormat.labels,
+            .add => unreachable,
+        };
+    }
+};
+
+pub const first_rule = @backingInt(Field.catalog_provider);
 
 pub const Field = enum { label, url, authentication, source, format, catalog_provider };
 
-pub const Paste = union(enum) { idle, discard, field: Field };
+pub const Paste = union(enum) { idle, discard, field: usize };
 
-pub const Check = union(enum) { idle, pending, finished: []const u8 };
+pub const File = union(enum) {
+    hidden,
+    dialog: ?[]const u8,
+    saving: connection.Name,
+    opening: connection.Name,
 
-pub const CheckEvent = union(enum) { invalidate, submitted, failed_to_submit, answered: ?[]const u8 };
+    pub const Event = union(enum) { close, show: ?[]const u8, submitted: connection.Name, committed, open: connection.Name };
+
+    pub fn step(self: *File, event: Event) void {
+        self.* = switch (event) {
+            .close => .hidden,
+            .show => |notice| .{ .dialog = notice },
+            .submitted => |name| .{ .saving = name },
+            .committed => if (self.* == .saving) .{ .opening = self.saving } else self.*,
+            .open => |name| .{ .opening = name },
+        };
+    }
+};
+
+pub const Check = union(enum) {
+    idle,
+    pending,
+    finding,
+    finished: []const u8,
+    observed: frame.Result,
+    pub fn running(self: *const Check) bool {
+        return self.* == .pending or self.* == .finding;
+    }
+
+    pub fn canFind(self: *const State) bool {
+        if (self.rules.len == 0 or self.check != .observed) return false;
+        for (self.check.observed.rows()) |*request| if (request.answer != .accepted) return true;
+        return false;
+    }
+
+    pub fn listingWords(listing: frame.Listing) []const u8 {
+        return switch (listing) {
+            .available => "Model list available.",
+            .empty => "No usable model IDs. Enter a model ID manually.",
+            .unlisted => "No model list to check. Enter a model ID manually.",
+            .failed => |cause| switch (cause) {
+                .none, .unreadable => "Could not read the model list. Enter a model ID manually.",
+                .no_answer => "No answer from the model list address.",
+                .unauthorized => "Model list request rejected (401 or 403).",
+                .not_found => "Model list address returned 404. Enter a model ID manually.",
+                .refused => "Provider refused the model list request.",
+            },
+        };
+    }
+};
+
+pub const CheckEvent = union(enum) { invalidate, submitted, finding, failed_to_submit, answered: ?[]const u8 };
 
 pub const State = struct {
     screen: Screen,
     authentication: Authentication,
     format: ?RequestFormat,
+    rules: []Rule = &.{},
     submitted: bool = false,
     check: Check = .idle,
     paste: Paste = .idle,
+
+    pub fn target(self: *const State) ?*const Target {
+        return switch (self.screen) {
+            .add, .anthropic => null,
+            .edit => &self.screen.edit.target,
+            .remove => &self.screen.remove,
+        };
+    }
 
     pub fn opened(screen: Screen) State {
         return .{
@@ -145,32 +237,111 @@ pub const State = struct {
         };
     }
 
-    pub fn choices(self: *const State) Choices {
-        return switch (self.screen) {
-            .add, .remove => every_format,
-            .anthropic => .of(&.{}),
-            .edit => |saved| switch (connection.codecFamily(saved.dialect orelse return .of(&.{}))) {
-                inline else => |family| familyFormats(family),
-            },
-        };
+    fn codec(self: *const State, format: RequestFormat) connection.Codec {
+        if (self.screen == .edit) {
+            if (self.screen.edit.dialect) |saved| if (RequestFormat.of(saved) == format) return saved;
+            for (self.screen.edit.rules) |rule| if (RequestFormat.of(rule.dialect) == format) return rule.dialect;
+        }
+        return format.dialect();
     }
 
-    pub fn dialectChange(self: *const State) ?connection.Codec {
+    pub fn pick(self: *State, a: std.mem.Allocator, at: usize, choice: usize) !usize {
+        const slot = Row.atIndex(self, at);
+        if (slot == .add or (slot == .field and choice == RequestFormat.labels.len)) {
+            if (slot == .field and self.rules.len != 0) return first_rule;
+            const rules = try a.alloc(Rule, self.rules.len + 1);
+            @memcpy(rules[0..self.rules.len], self.rules);
+            const other = for (std.enums.values(RequestFormat)) |format| {
+                if (format.family() != self.format.?.family()) break format;
+            } else unreachable;
+            rules[self.rules.len] = .{ .pattern = "", .dialect = self.codec(other) };
+            self.rules = rules;
+            return first_rule + rules.len - 1;
+        }
+        if (slot == .rule and choice == RequestFormat.labels.len) {
+            const i = slot.rule;
+            const rules = try a.alloc(Rule, self.rules.len - 1);
+            @memcpy(rules[0..i], self.rules[0..i]);
+            @memcpy(rules[i..], self.rules[i + 1 ..]);
+            self.rules = rules;
+            return if (self.rules.len == 0) @backingInt(Field.format) else Row.count(self) - 2;
+        }
+        const format: RequestFormat = @fromBackingInt(@intCast(choice));
+        if (slot == .field) self.rules = &.{};
+        if (slot != .rule or format.family() == self.format.?.family()) self.format = format;
+        for (self.rules, 0..) |*rule, i| {
+            if ((slot == .rule and slot.rule == i) or connection.codecFamily(rule.dialect) == format.family()) rule.dialect = self.codec(format);
+        }
+        return at;
+    }
+
+    pub fn blank(self: *const State) ?usize {
+        for (self.rules, 0..) |rule, i| if (std.mem.trim(u8, rule.pattern, " \t").len == 0) return first_rule + i;
+        return null;
+    }
+
+    pub const Changes = struct { dialect: ?connection.Codec, rules: ?[]const Rule };
+
+    pub fn changes(self: *const State) Changes {
+        const dialect = self.dialectChange();
+        return .{ .dialect = dialect, .rules = self.changedRules(dialect) };
+    }
+
+    fn changedRules(self: *const State, dialect: ?connection.Codec) ?[]const Rule {
+        if (self.screen != .edit) return if (self.rules.len == 0) null else self.rules;
+        const saved = self.screen.edit;
+        if (saved.rules.len != self.rules.len or dialect != null) return self.rules;
+        for (saved.rules, self.rules) |old, new| {
+            if (old.dialect != new.dialect or old.assignment != new.assignment or !std.mem.eql(u8, old.pattern, new.pattern)) return self.rules;
+        }
+        return null;
+    }
+
+    pub fn observe(self: *State, a: std.mem.Allocator, result: frame.Result) !void {
+        if (!self.check.running()) return;
+        const find = self.check == .finding or self.rules.len == 0;
+        self.check = .{ .observed = result };
+        if (!find or result.count == 0 or self.format == null) return;
+        var scores: [RequestFormat.labels.len]usize = @splat(0);
+        for (result.rows()) |*request| {
+            if (request.answer != .accepted) return;
+            scores[@backingInt(RequestFormat.of(request.codec))] += 1;
+        }
+        var base = self.format.?;
+        for (std.enums.values(RequestFormat)) |format| {
+            if (scores[@backingInt(format)] > scores[@backingInt(base)]) base = format;
+        }
+        const rules = try a.alloc(Rule, result.count - scores[@backingInt(base)]);
+        var i: usize = 0;
+        for (result.rows()) |*request| {
+            if (RequestFormat.of(request.codec) == base) continue;
+            const id = request.model.slice();
+            const prefix = Rule.group(id).len;
+            const pattern = if (prefix == id.len or prefix == 0) try a.dupe(u8, id) else try std.fmt.allocPrint(a, "{s}*", .{id[0 .. prefix + 1]});
+            rules[i] = .{ .pattern = pattern, .dialect = request.codec };
+            i += 1;
+        }
+        self.format = base;
+        self.rules = rules;
+    }
+
+    fn dialectChange(self: *const State) ?connection.Codec {
         const format = self.format orelse return null;
         return switch (self.screen) {
             .add => format.dialect(),
-            .edit => |saved| if (RequestFormat.of(saved.dialect.?) == format) null else format.dialect(),
+            .edit => |saved| if (RequestFormat.of(saved.dialect.?) == format) null else self.codec(format),
             .anthropic, .remove => null,
         };
     }
 
     pub fn updateCheck(self: *State, change: CheckEvent) bool {
-        const cancel = change == .invalidate and self.check == .pending;
+        const cancel = change == .invalidate and self.check.running();
         self.check = switch (change) {
             .invalidate => .idle,
             .submitted => .pending,
+            .finding => .finding,
             .failed_to_submit => .{ .finished = "Could not start the connection test. Try again." },
-            .answered => |words| if (self.check == .pending) if (words) |message| .{ .finished = message } else .idle else self.check,
+            .answered => |words| if (self.check.running()) if (words) |message| .{ .finished = message } else .idle else self.check,
         };
         return cancel;
     }
@@ -204,31 +375,37 @@ test "the request format starts from the saved dialect and a save writes it only
         var state: State = .opened(.{ .edit = .{ .target = target, .base_url = .{}, .dialect = case.saved } });
         try std.testing.expectEqual(case.shown, state.format);
         try std.testing.expectEqual(case.unchanged, state.dialectChange());
-        if (state.format) |shown| for (state.choices().formats) |other| if (other != shown) {
+        if (state.format) |shown| for (std.enums.values(RequestFormat)) |other| if (other != shown and other.family() == shown.family()) {
             state.format = other;
         };
         try std.testing.expectEqual(case.switched, state.dialectChange());
     }
 }
 
-test "a new connection offers every request format, and an edited one only those of its saved family" {
-    const target: Target = .{ .name = connection.Name.parse("work").?, .label = .{}, .revision = @splat(0) };
-    const Case = struct { saved: ?connection.Codec, offered: []const RequestFormat };
-    for ([_]Case{
-        .{ .saved = null, .offered = &.{} },
-        .{ .saved = .@"openai-responses/3", .offered = &.{ .open_responses, .openai_responses } },
-        .{ .saved = .@"open-responses/1", .offered = &.{ .open_responses, .openai_responses } },
-        .{ .saved = .@"anthropic-messages/1", .offered = &.{.anthropic_messages} },
-        .{ .saved = .@"openai-chat-completions/1", .offered = &.{.openai_chat_completions} },
-    }) |case| {
-        const state: State = .opened(.{ .edit = .{ .target = target, .base_url = .{}, .dialect = case.saved } });
-        const offered = state.choices();
-        try std.testing.expectEqualSlices(RequestFormat, case.offered, offered.formats);
-        for (offered.formats, offered.labels) |format, label| try std.testing.expectEqualStrings(RequestFormat.labels[@backingInt(format)], label);
+test "draft format picks offer every format, add, edit and remove rules and collapse to a single format" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for (std.enums.values(RequestFormat)) |format| {
+        var state: State = .opened(.add);
+        const main = @backingInt(Field.format);
+        const choices = Row.atIndex(&state, main).choices();
+        try std.testing.expectEqual(5, choices.len);
+        try std.testing.expectEqualStrings(format.label(), choices[@backingInt(format)]);
+        try std.testing.expectEqualStrings("By model…", choices[4]);
+        for ([_]struct { row: usize, choice: usize, focus: usize, count: usize }{
+            .{ .row = main, .choice = 4, .focus = first_rule, .count = 1 },
+            .{ .row = first_rule, .choice = @backingInt(format), .focus = first_rule, .count = 1 },
+            .{ .row = first_rule + 2, .choice = 0, .focus = first_rule + 1, .count = 2 },
+            .{ .row = first_rule + 1, .choice = 4, .focus = first_rule + 2, .count = 1 },
+            .{ .row = main, .choice = @backingInt(format), .focus = main, .count = 0 },
+        }) |case| {
+            try std.testing.expectEqual(case.focus, try state.pick(arena.allocator(), case.row, case.choice));
+            try std.testing.expectEqual(case.count, state.rules.len);
+            if (case.count != 0) try std.testing.expectEqual(first_rule, state.blank().?);
+        }
+        try std.testing.expectEqual(format, state.format.?);
+        try std.testing.expectEqual(null, state.blank());
     }
-    const added: State = .opened(.add);
-    try std.testing.expectEqual(@as(usize, 4), added.choices().formats.len);
-    try std.testing.expectEqualSlices(RequestFormat, &.{ .open_responses, .openai_responses, .anthropic_messages, .openai_chat_completions }, added.choices().formats);
 }
 
 test "a connection test settles once, and only a pending one is cancelled" {
@@ -251,10 +428,49 @@ test "a connection test settles once, and only a pending one is cancelled" {
 
 test "Anthropic preset starts with a masked API key and offers no request format" {
     const state: State = .opened(.anthropic);
-    try std.testing.expect(state.screen.target() == null);
+    try std.testing.expect(state.target() == null);
     try std.testing.expectEqual(Authentication.pasted_key, state.authentication);
     try std.testing.expect(state.authentication.masked());
     try std.testing.expect(state.format == null);
-    try std.testing.expectEqual(0, state.choices().formats.len);
     try std.testing.expect(state.dialectChange() == null);
+}
+
+test "connection inference uses only accepted answers, preferring the current format on ties" {
+    const open: connection.Codec = .@"open-responses/1";
+    const messages: connection.Codec = .@"anthropic-messages/1";
+    const Case = struct { answers: []const ?connection.Codec, base: RequestFormat, rule: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .answers = &.{ open, open }, .base = .open_responses },
+        .{ .answers = &.{ messages, messages }, .base = .anthropic_messages },
+        .{ .answers = &.{ messages, open }, .base = .open_responses, .rule = "a-*" },
+        .{ .answers = &.{ messages, open, messages }, .base = .anthropic_messages, .rule = "b:*" },
+        .{ .answers = &.{ open, open, messages }, .base = .open_responses, .rule = "c/*" },
+        .{ .answers = &.{ null, null }, .base = .open_responses },
+        .{ .answers = &.{ messages, null }, .base = .open_responses },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var state: State = .opened(.add);
+        const ids = [_][]const u8{ "a-one", "b:two", "c/three" };
+        var result: frame.Result = .{ .listing = .available };
+        for (case.answers, 0..) |answer, i| result.append(.{ .model = try .from(ids[i]), .codec = answer orelse open, .answer = if (answer != null) .accepted else .no_answer });
+        _ = state.updateCheck(.submitted);
+        try state.observe(arena.allocator(), result);
+        try std.testing.expectEqual(case.base, state.format.?);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.rule != null)), state.rules.len);
+        if (case.rule) |pattern| {
+            try std.testing.expectEqualStrings(pattern, state.rules[0].pattern);
+            try std.testing.expectEqual(if (case.base == .open_responses) messages else open, state.rules[0].dialect);
+            _ = state.updateCheck(.submitted);
+            var failed = result;
+            failed.requests[0].answer = .no_answer;
+            try state.observe(arena.allocator(), failed);
+            try std.testing.expect(Check.canFind(&state));
+            try std.testing.expectEqualStrings(pattern, state.rules[0].pattern);
+            _ = state.updateCheck(.finding);
+            for (result.requests[0..result.count]) |*request| request.codec = open;
+            try state.observe(arena.allocator(), result);
+            try std.testing.expectEqual(0, state.rules.len);
+        }
+    }
 }

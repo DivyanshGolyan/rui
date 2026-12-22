@@ -88,8 +88,10 @@ pub const Props = struct {
     idle_actions: u8 = 0,
     apart_last_action: bool = false,
     overlay_choices: bool = false,
+    choice_divider: ?usize = null,
     reserve_rows: u16 = 0,
     status: ?[]const u8 = null,
+    min_status_height: u16 = 1,
     fields: []const Field = &.{},
     actions: []const []const u8 = &.{},
     custom_choice: ?CustomChoice = null,
@@ -309,7 +311,7 @@ fn rowOf(self: *const Self, field: usize) usize {
 
 fn activeRow(self: *const Self) usize {
     if (self.props.custom_choice) |choice| return self.rowOf(choice.field) + @as(usize, if (choice.value_widget == null) 1 else 0);
-    if (self.cursor.choice) |choice| return self.rowOf(choice.field) + 1 + choice.selected;
+    if (self.cursor.choice) |choice| return self.rowOf(choice.field) + 1 + self.choiceOffset(choice.selected);
     return self.rowOf(@min(self.cursor.selected, (self.props.fields.len + self.props.actions.len) -| 1));
 }
 
@@ -340,12 +342,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const status = try ctx.arena.create(vxfw.Text);
         status.* = .{ .text = try displayText(ctx.arena, text, self.props.unicode), .style = self.props.style.quiet, .width_basis = .parent };
         status_surface = try status.draw(ctx.withConstraints(.{}, .{ .width = RowInset.bounds(available.width).end - 3, .height = @max(1, available_body) }));
-        self.status_height = @max(1, status_surface.?.size.height);
+        self.status_height = @max(self.props.min_status_height, status_surface.?.size.height);
     };
     var visible_fields: usize = 0;
     for (self.props.fields) |field| visible_fields += @intFromBool(field.visible);
     var rows = visible_fields + self.custom_height + (if (self.props.actions.len > 0) (if (self.props.stacked_actions) self.props.actions.len else @as(usize, 1)) + self.props.action_gap else 0) + (if (self.props.status != null) 1 + @as(usize, self.status_height) else 0);
-    if (self.cursor.choice) |choice| rows = if (self.props.overlay_choices) @max(rows, self.rowOf(choice.field) + 2 + choice.list.labels.len) else rows + choice.list.labels.len;
+    if (self.cursor.choice) |choice| rows = if (self.props.overlay_choices) @max(rows, self.rowOf(choice.field) + 2 + self.choiceOffset(choice.list.labels.len)) else rows + choice.list.labels.len;
     var size = available;
     size.height = @intCast(@min(available.height, @max(ctx.min.height, header + @max(rows, self.props.reserve_rows) + bottom_padding)));
     self.body = .{ .top = header, .height = size.height -| header -| bottom_padding };
@@ -428,13 +430,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             col = @intCast(@min(@as(u32, col) + 5, size.width));
         }
     }
-    if (status_surface) |status| if (self.visible(self.rowOf(self.props.fields.len) - self.props.action_gap - self.status_height)) |top| {
+    if (status_surface) |status| {
+        const top = self.rowOf(self.props.fields.len) - self.props.action_gap - self.status_height;
         for (0..status.size.height) |line_at| {
-            const row = top + line_at;
-            if (row >= size.height) break;
+            const row = self.visible(top + line_at) orelse continue;
             for (0..@min(status.size.width, size.width -| 3)) |col| surface.writeCell(@intCast(3 + col), @intCast(row), status.readCell(@intCast(col), @intCast(line_at)));
         }
-    };
+    }
     if (self.props.overlay_choices) if (self.cursor.choice) |choice| {
         targets.clearRetainingCapacity();
         try self.drawFloatingList(ctx, surface, choice, &targets);
@@ -442,6 +444,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     try self.bindTargets(ctx.arena, targets.items);
     surface.children = children.items;
     return surface;
+}
+
+fn choiceOffset(self: *const Self, index: usize) usize {
+    return index + @as(usize, @intFromBool(index >= (self.props.choice_divider orelse return index)));
 }
 
 fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, choice: Cursor.Open, targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
@@ -454,8 +460,11 @@ fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, c
     var edge = rule;
     edge.bg = self.props.style.ground.bg;
     const first = self.rowOf(choice.field) + 1;
+    if (self.props.choice_divider) |at| if (self.visible(first + at)) |row| {
+        for (left..right + 1) |col| surface.writeCell(@intCast(col), row, Rule.cell(self.props.unicode, if (col == left or col == right) .vertical else .horizontal, edge));
+    };
     for (choice.list.labels, 0..) |label, at| {
-        const row = self.visible(first + at) orelse continue;
+        const row = self.visible(first + self.choiceOffset(at)) orelse continue;
         const rect: Hover.Rect = .{ .row = row, .col = left, .width = right + 1 - left };
         const cell_style = self.look(at == choice.selected, rect);
         for (left + 1..right) |col| surface.writeCell(@intCast(col), row, .{ .style = cell_style });
@@ -465,7 +474,7 @@ fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, c
         _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), text, row, cell_style, right);
         try targets.append(.{ .row = row, .start = left, .end = right + 1, .index = at, .choice = true });
     }
-    if (self.visible(first + choice.list.labels.len)) |row| {
+    if (self.visible(first + self.choiceOffset(choice.list.labels.len))) |row| {
         surface.writeCell(left, row, Rule.cell(self.props.unicode, .bottom_left, edge));
         for (left + 1..right) |col| surface.writeCell(@intCast(col), row, Rule.cell(self.props.unicode, .horizontal, edge));
         surface.writeCell(right, row, Rule.cell(self.props.unicode, .bottom_right, edge));
