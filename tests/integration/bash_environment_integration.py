@@ -108,7 +108,7 @@ def raw_message(socket_path, store, key, session, header, entries):
 
 def main(placement="default"):
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-bash-environment."))
-    host = endpoint = thread = None
+    host = endpoint = None
     interfaces = ExitStack()
     completed = False
     try:
@@ -122,8 +122,7 @@ def main(placement="default"):
         shutil.copy2(fixture.RUI, installed)
         fixture.RUI = installed
         endpoint = Model()
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        thread.start()
+        endpoint.start()
         if placement != "default":
             run(terminal(home), "host", "set", "--store", store, "store.sqlite.dir", state / "data")
             if placement == "moved-interface":
@@ -205,9 +204,7 @@ def main(placement="default"):
         if host is not None:
             cleanups.append(lambda: stop_process(host))
         if endpoint is not None:
-            cleanups.extend((endpoint.shutdown, endpoint.server_close))
-        if thread is not None:
-            cleanups.append(lambda: thread.join(timeout=5))
+            cleanups.append(endpoint.retire)
         dispose_all(*cleanups, interfaces.close)
         if completed and incoming is None:
             shutil.rmtree(state)

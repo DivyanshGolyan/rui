@@ -84,8 +84,7 @@ def prove_spill_delivery_outcomes(state):
                      "head -c 24000 /dev/zero | tr '\\0' o; "
                      "head -c 24000 /dev/zero | tr '\\0' e >&2")
         endpoint = fixture.SuccessEndpoint(responses)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        thread.start()
+        endpoint.start()
         host = None
         try:
             host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
@@ -136,7 +135,7 @@ def prove_spill_delivery_outcomes(state):
         finally:
             gate.close()
             dispose_all((lambda: fixture.stop_host(host)) if host is not None else lambda: None,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5))
+                        endpoint.retire)
 
 
 def prove_stdin(state):
@@ -172,8 +171,7 @@ def prove_stdin(state):
         ("timeout", {"cmd": "sleep 30", "stdin": large, "timeout_ms": 100}, "timed_out"),
     ]
     endpoint = fixture.SuccessEndpoint([])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     host = None
     try:
@@ -266,7 +264,7 @@ def prove_stdin(state):
     finally:
         dispose_all(
             (lambda: fixture.stop_host(host)) if host is not None else lambda: None,
-            endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5),
+            endpoint.retire,
         )
 
 
@@ -323,8 +321,7 @@ def prove_reused_session(state):
         )[0],
     ]
     endpoint = fixture.SuccessEndpoint(responses)
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoint_thread.start()
+    endpoint.start()
     endpoint_url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     host = None
     milestones = None
@@ -650,9 +647,7 @@ def prove_reused_session(state):
                     raise
         if host is not None:
             fixture.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        endpoint_thread.join(timeout=5)
+        endpoint.retire()
         if host is not None and active_failure is None:
             assert_cleanup_population(milestones, actions=[a["action"] for a in actions_by_ordinal.values()],
                                       models=4,
@@ -692,8 +687,7 @@ def walkthrough():
         )[0],
     ]
     endpoint = fixture.SuccessEndpoint(responses)
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoint_thread.start()
+    endpoint.start()
     endpoint_url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     host = None
     completed = False
@@ -879,10 +873,7 @@ def walkthrough():
     finally:
         if host is not None:
             fixture.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        endpoint_thread.join(timeout=5)
-        assert not endpoint_thread.is_alive(), "walkthrough provider fixture did not stop"
+        endpoint.retire()
         if completed:
             shutil.rmtree(state)
             show_observation("owned Host, provider, Store, Workspace, and caller records cleaned up")
@@ -1119,8 +1110,7 @@ def main():
     )
 
     endpoint = fixture.SuccessEndpoint(responses)
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoint_thread.start()
+    endpoint.start()
     endpoint_url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     store = state / "store"
     success_cleanup_gate = state / "success-cleanup-gate"
@@ -2277,11 +2267,7 @@ def main():
         if detached_process is not None and process_exists(detached_process):
             cleanups.append(lambda: os.kill(detached_process, signal.SIGKILL))
 
-        def join_endpoint():
-            endpoint_thread.join(timeout=5)
-            assert not endpoint_thread.is_alive(), "Bash endpoint thread did not retire"
-
-        cleanups.extend((endpoint.shutdown, endpoint.server_close, join_endpoint))
+        cleanups.append(endpoint.retire)
         for cleanup in cleanups:
             try:
                 cleanup()

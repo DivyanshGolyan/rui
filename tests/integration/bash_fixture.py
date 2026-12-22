@@ -6,7 +6,6 @@ import shlex
 import sqlite3
 import subprocess
 import sys
-import threading
 
 from host_process import dispose_all, HostDiagnostics, PauseGate
 import model_fixture as fixture
@@ -231,8 +230,7 @@ def start_case(state, name, transition, command, stdin="x"):
     responses = []
     add_exchange(responses, name, command, answer=f"{name} completed", stdin=stdin)
     endpoint = fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     keeper = PauseGate(transition)
     host = fixture.start_host(
         store,
@@ -244,22 +242,19 @@ def start_case(state, name, transition, command, stdin="x"):
     diagnostics = HostDiagnostics(host)
     session = configure(state, store, f"{name}-configure", permission="bypass")
     fixture.message(state, store, f"{name}-message", session, "run")
-    return store, marker, endpoint, thread, keeper, host, diagnostics, session
+    return store, marker, endpoint, keeper, host, diagnostics, session
 
 
-def finish_case(original_host, recovered_host, keeper, endpoint, thread):
+def finish_case(original_host, recovered_host, keeper, endpoint):
     incoming_error = sys.exc_info()[1]
     errors = []
     for dispose in (lambda: fixture.stop_host(original_host) if original_host is not None else None,
                     lambda: fixture.stop_host(recovered_host) if recovered_host is not None else None,
-                    keeper.close, endpoint.shutdown, endpoint.server_close,
-                    lambda: thread.join(timeout=5)):
+                    keeper.close, endpoint.retire):
         try:
             dispose()
         except BaseException as error:
             errors.append(error)
-    if thread.is_alive():
-        errors.append(AssertionError("Bash recovery endpoint thread did not retire"))
     if errors:
         if incoming_error is None:
             raise errors[0]

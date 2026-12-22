@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const std = @import("std");
 const descriptor = @import("descriptor_capacity.zig");
 const settings = @import("server_mcp_settings.zig");
@@ -25,7 +26,7 @@ startup_wakes: usize,
 counts: Counts = .initFill(0),
 mutex: std.Io.Mutex = .init,
 custody: ?*Custody = null,
-dispatch: ?*std.Io.Event = null,
+dispatch: ?DispatchWake.Sender = null,
 ceiling: ?usize = null,
 refresh: bool = false,
 
@@ -50,7 +51,7 @@ pub fn maximumCalls(self: *const Self) !usize {
     return @min(fitted, self.ceiling orelse fitted);
 }
 
-pub fn bind(self: *Self, custody: *Custody, dispatch: *std.Io.Event) void {
+pub fn bind(self: *Self, custody: *Custody, dispatch: DispatchWake.Sender) void {
     self.custody = custody;
     self.dispatch = dispatch;
     if (!self.resize()) unreachable;
@@ -104,7 +105,7 @@ pub fn release(self: *Self, use: Use) void {
     defer self.mutex.unlock(self.io);
     self.counts.getPtr(use).* -= 1;
     if (!self.resize()) unreachable;
-    if (self.dispatch) |dispatch| dispatch.set(self.io);
+    if (self.dispatch) |dispatch| dispatch.signal();
 }
 
 test "live MCP capacity follows targets, draining children and authentication jobs" {
@@ -147,8 +148,8 @@ test "live MCP admission agrees with startup and keeps the shared transport char
         const plan = try descriptor.plan(current, limit, ceiling);
         var custody = try Custody.growing(try budget.maximumCalls());
         defer custody.deinit();
-        var dispatch: std.Io.Event = .unset;
-        budget.bind(&custody, &dispatch);
+        var dispatch: DispatchWake = .{};
+        budget.bind(&custody, dispatch.sender());
         defer budget.unbind();
         try std.testing.expectEqual(plan.serving.calls, custody.admissionLimit());
         budget.release(.startup_http);

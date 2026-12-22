@@ -16,6 +16,7 @@ pub const Error = error{
 };
 
 pub const Head = struct {
+    minor: u8,
     status: u16,
     fields: []const u8,
 
@@ -32,6 +33,7 @@ pub const Head = struct {
     }
 
     pub fn reusable(self: Head) bool {
+        if (self.minor == 0) return false;
         const state = framing(self) catch return false;
         switch (state) {
             .until_close => return false,
@@ -191,23 +193,20 @@ pub fn finish(self: *Parser) Error!Event {
 
 fn parseHead(bytes: []const u8) Error!Head {
     const status_end = std.mem.indexOf(u8, bytes, "\r\n").?;
-    const status = try statusLine(bytes[0..status_end]);
-    const fields = bytes[status_end + 2 .. bytes.len - 2];
-    var lines = FieldLines{ .rest = fields };
-    while (try lines.nextChecked()) |_| {}
-    return .{ .status = status, .fields = fields };
-}
-
-fn statusLine(line: []const u8) Error!u16 {
-    const prefix = "HTTP/1.1 ";
-    if (line.len < prefix.len + 4 or !std.mem.startsWith(u8, line, prefix)) return error.InvalidHead;
-    const code = line[prefix.len..][0..3];
-    if (line[prefix.len + 3] != ' ') return error.InvalidHead;
+    const version, const rest = std.mem.cutScalar(u8, bytes[0..status_end], ' ') orelse return error.InvalidHead;
+    const minor = std.mem.cutPrefix(u8, version, "HTTP/1.") orelse return error.InvalidHead;
+    if (minor.len != 1 or !std.ascii.isDigit(minor[0])) return error.InvalidHead;
+    const code, const reason = std.mem.cutScalar(u8, rest, ' ') orelse return error.InvalidHead;
     const status = parseStatusCode(code) orelse return error.InvalidHead;
-    for (line[prefix.len + 4 ..]) |byte| {
+    for (reason) |byte| {
         if (byte != '\t' and (byte < ' ' or byte == 0x7f)) return error.InvalidHead;
     }
-    return status;
+    const head: Head = .{ .minor = minor[0] - '0', .status = status, .fields = bytes[status_end + 2 .. bytes.len - 2] };
+    var lines = head.fieldLines();
+    while (try lines.nextChecked()) |line| {
+        if (head.minor == 0 and std.ascii.eqlIgnoreCase(line.name, "Transfer-Encoding")) return error.InvalidFraming;
+    }
+    return head;
 }
 
 pub fn parseStatusCode(bytes: []const u8) ?u16 {
@@ -432,7 +431,11 @@ test "fields are found by name ignoring case, trimmed" {
 
 test "a malformed head is refused" {
     const heads = [_][]const u8{
-        "HTTP/1.0 200 OK\r\n\r\n",
+        "HTTP/2.0 200 OK\r\n\r\n",
+        "HTTP/1. 200 OK\r\n\r\n",
+        "HTTP/1.x 200 OK\r\n\r\n",
+        "HTTP/1.10 200 OK\r\n\r\n",
+        "HTTP/1.0200 OK\r\n\r\n",
         "HTTP/1.1 20 OK\r\n\r\n",
         "HTTP/1.1 2000 OK\r\n\r\n",
         "HTTP/1.1 200\r\n\r\n",
@@ -470,6 +473,8 @@ test "a response status must be in the HTTP status range" {
 
 test "ambiguous framing is refused" {
     const heads = [_][]const u8{
+        "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.0 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\n",
         "HTTP/1.1 200 OK\r\nContent-Length: 1, 1\r\n\r\n",
@@ -545,6 +550,8 @@ test "a head arriving a byte at a time is scanned once" {
 
 const Complete = struct { stream: []const u8, status: u16, body: []const u8, closes: bool = false };
 const complete_streams = [_]Complete{
+    .{ .stream = "HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok", .status = 200, .body = "ok" },
+    .{ .stream = "HTTP/1.0 200 OK\r\n\r\nok", .status = 200, .body = "ok", .closes = true },
     .{ .stream = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", .status = 200, .body = "hello" },
     .{ .stream = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", .status = 200, .body = "" },
     .{ .stream = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", .status = 200, .body = "hello" },
@@ -593,10 +600,10 @@ test "EXR-106 the parser moves through every state x transition as its framing r
     }
 
     const Row = struct { from: State, transition: State.Transition, want: Error!State };
-    const plain: Head = .{ .status = 200, .fields = "" };
-    const sized: Head = .{ .status = 200, .fields = "Content-Length: 5\r\n" };
-    const chunked: Head = .{ .status = 200, .fields = "Transfer-Encoding: chunked\r\n" };
-    const no_content: Head = .{ .status = 204, .fields = "" };
+    const plain: Head = .{ .minor = 1, .status = 200, .fields = "" };
+    const sized: Head = .{ .minor = 1, .status = 200, .fields = "Content-Length: 5\r\n" };
+    const chunked: Head = .{ .minor = 1, .status = 200, .fields = "Transfer-Encoding: chunked\r\n" };
+    const no_content: Head = .{ .minor = 1, .status = 204, .fields = "" };
     const rows = [_]Row{
         .{ .from = .head, .transition = .{ .head = plain }, .want = .until_close },
         .{ .from = .head, .transition = .{ .head = sized }, .want = .{ .length = 5 } },
@@ -644,19 +651,23 @@ test "EXR-106 the parser moves through every state x transition as its framing r
 }
 
 test "a response head is reusable only when framed and not closing" {
-    const Row = struct { status: u16, fields: []const u8, want: bool };
+    const Row = struct { head: []const u8, want: bool };
     const rows = [_]Row{
-        .{ .status = 200, .fields = "Content-Length: 5\r\n", .want = true },
-        .{ .status = 200, .fields = "Transfer-Encoding: chunked\r\n", .want = true },
-        .{ .status = 204, .fields = "", .want = true },
-        .{ .status = 200, .fields = "Content-Length: 5\r\nConnection: keep-alive\r\n", .want = true },
-        .{ .status = 200, .fields = "Content-Length: 5\r\nConnection: close\r\n", .want = false },
-        .{ .status = 200, .fields = "Content-Length: 5\r\nConnection: TE, Close\r\n", .want = false },
-        .{ .status = 200, .fields = "", .want = false },
-        .{ .status = 304, .fields = "Content-Length: 5\r\n", .want = false },
-        .{ .status = 200, .fields = "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", .want = false },
+        .{ .head = "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\n", .want = false },
+        .{ .head = "HTTP/1.0 204 No Content\r\nConnection: keep-alive\r\n\r\n", .want = false },
+        .{ .head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", .want = true },
+        .{ .head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", .want = true },
+        .{ .head = "HTTP/1.1 204 No Content\r\n\r\n", .want = true },
+        .{ .head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", .want = true },
+        .{ .head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n", .want = false },
+        .{ .head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: TE, Close\r\n\r\n", .want = false },
+        .{ .head = "HTTP/1.1 200 OK\r\n\r\n", .want = false },
+        .{ .head = "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", .want = false },
+        .{ .head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", .want = false },
+        .{ .head = "HTTP/1.2 204 No Content\r\nConnection: close\r\n\r\n", .want = false },
+        .{ .head = "HTTP/1.9 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", .want = true },
     };
-    for (rows) |row| try std.testing.expectEqual(row.want, (Head{ .status = row.status, .fields = row.fields }).reusable());
+    for (rows) |row| try std.testing.expectEqual(row.want, (try parseHead(row.head)).reusable());
 }
 
 test "a field name is a token and a value is printable ASCII without outer whitespace" {

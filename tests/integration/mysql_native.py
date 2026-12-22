@@ -29,6 +29,7 @@ from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
 import os_semantics
+import live_engines
 
 MYSQL_VERSION = "8.4.13"
 MYSQL_TOP = f"mysql-{MYSQL_VERSION}-linux-glibc2.28-x86_64-minimal"
@@ -59,6 +60,8 @@ class Server(NamedTuple):
     socket: str
     client: list
     pid: int
+    port: int
+    ca: str
 
 
 def basedir_of(root):
@@ -272,7 +275,7 @@ def server(basedir, work, *, password, cpus=None, flags=()):
         subprocess.run(admin, input=password_sql(password), text=True, env=env, check=True, capture_output=True)
         client = client_argv(basedir, client_cnf(tmp / "client.cnf", sock, password))
         yield Server(url=mysql_url(password, port, certs / "server.crt"), socket=str(sock), client=client,
-                     pid=proc.pid)
+                     pid=proc.pid, port=port, ca=str(certs / "server.crt"))
     finally:
         _stop(proc)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -288,10 +291,12 @@ def _run(parser, args):
         parser.error("run needs COMMAND after --")
     signal.signal(signal.SIGTERM, _interrupt)
     signal.signal(signal.SIGINT, _interrupt)
-    with server(basedir_of(args.root), args.work, password=secrets.token_hex(16), cpus=args.cpus,
+    password = secrets.token_hex(16)
+    with server(basedir_of(args.root), args.work, password=password, cpus=args.cpus,
                 flags=args.flag) as s:
         env = dict(os.environ, RUI_MYSQL_URL=s.url, RUI_MYSQL_SOCKET=s.socket,
                    RUI_MYSQL_CLIENT=shlex.join(s.client))
+        env.update(live_engines.mysql_environment(s.socket, password, s.port, s.ca))
         child = subprocess.Popen(command, env=env)
         try:
             code = child.wait()

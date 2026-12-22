@@ -3807,7 +3807,7 @@ fn parseResponseFields(bytes: []const u8) !ResponseFields {
             upgrade.?.set(value) catch {};
         } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
             if (kind != null) return error.InvalidResponse;
-            kind = if (std.ascii.eqlIgnoreCase(value, "application/json"))
+            kind = if (protocol.isJsonContentType(value))
                 .command_json
             else if (std.ascii.eqlIgnoreCase(value, "text/plain; charset=utf-8"))
                 .result_text
