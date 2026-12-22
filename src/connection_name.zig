@@ -37,8 +37,8 @@ pub const Name = struct {
         base.trimHyphens();
         if (base.len == 0) return null;
         if (free(context, base)) return base;
-        for (2..100) |number| {
-            var digits: [3]u8 = undefined;
+        for (2..1000) |number| {
+            var digits: [4]u8 = undefined;
             const suffix = std.fmt.bufPrint(&digits, "-{d}", .{number}) catch unreachable;
             var candidate = base;
             candidate.len = @intCast(@min(candidate.len, max_bytes - suffix.len));
@@ -73,6 +73,19 @@ pub const Name = struct {
         return left.eql(right);
     }
 };
+
+test "a label taken a hundred times still gets a free name" {
+    const Taken = struct {
+        fn free(first: u32, name: Name) bool {
+            const text = name.slice();
+            const dash = std.mem.lastIndexOfScalar(u8, text, '-') orelse return false;
+            return (std.fmt.parseInt(u32, text[dash + 1 ..], 10) catch return false) >= first;
+        }
+    };
+    try std.testing.expectEqualStrings("custom-100", Name.fromLabel("custom", @as(u32, 100), Taken.free).?.slice());
+    try std.testing.expectEqualStrings("very-long-ga-999", Name.fromLabel("Very long gateway", @as(u32, 999), Taken.free).?.slice());
+    try std.testing.expectEqual(null, Name.fromLabel("custom", @as(u32, 1000), Taken.free));
+}
 
 test "a new connection's name is made from its label, free and always a valid name" {
     const Taken = struct {
