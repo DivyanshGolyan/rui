@@ -663,7 +663,10 @@ fn replaceConnectionList(gpa: std.mem.Allocator, document: *std.json.Value, list
     if (list) |next| try put(gpa, document, "connections", next) else remove(document, "connections");
 }
 
-fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settings: *const hs.Settings, intent: ConnectionIntent.Named, key_path: ?[]const u8, failure: *start_report.Failure) !ConnectionPlan {
+const ConnectionDestination = union(enum) { draft, save: []const u8 };
+
+fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settings: *const hs.Settings, intent: ConnectionIntent.Named, destination: ConnectionDestination, failure: *start_report.Failure) !ConnectionPlan {
+    const key_path = if (destination == .save) destination.save else null;
     const name = intent.name.slice();
     const prior = lookup(document.*, "connections") orelse std.json.Value{ .array = .init(gpa) };
     const index = connectionIndex(prior.array.items, name);
@@ -746,7 +749,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         };
         const previous = if (index) |i| &settings.connections.entries[i].value else null;
         if (patch.rules) |rules| {
-            try putRules(gpa, entry, previous, patch.dialect orelse previous.?.formats[0].dialect, rules, failure);
+            try putRules(gpa, entry, previous, patch.dialect orelse previous.?.formats[0].dialect, rules, if (destination == .draft) .include_saved else .assigned, failure);
         } else if (previous) |saved_entry| {
             if (patch.dialect) |dialect| try putDialect(gpa, entry, saved_entry, dialect, failure);
         }
@@ -767,10 +770,10 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
 fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, prior: *const served_connection.Connection, dialect: protocol.Codec, failure: *start_report.Failure) !void {
     const editable = editableFormat(prior) orelse return invalid(failure, "formats", "choose the rules for the new format");
     if (editable.family != served_connection.codecFamily(dialect)) return invalid(failure, "formats", "choose the rules for the new family");
-    try putRules(gpa, entry, prior, dialect, &.{}, failure);
+    try putRules(gpa, entry, prior, dialect, &.{}, .assigned, failure);
 }
 
-fn putRules(a: std.mem.Allocator, entry: *std.json.Value, prior: ?*const served_connection.Connection, base: protocol.Codec, rules: []const FormatRule, failure: *start_report.Failure) !void {
+fn putRules(a: std.mem.Allocator, entry: *std.json.Value, prior: ?*const served_connection.Connection, base: protocol.Codec, rules: []const FormatRule, keep: enum { assigned, include_saved }, failure: *start_report.Failure) !void {
     var formats: std.json.Array = .init(a);
     var seen: std.EnumMap(served_connection.Family, protocol.Codec) = .empty;
     for (0..rules.len + 1) |i| {
@@ -788,6 +791,11 @@ fn putRules(a: std.mem.Allocator, entry: *std.json.Value, prior: ?*const served_
             .web_search = if (old) |endpoint| endpoint.web_search else false,
             .path = if (old) |endpoint| endpoint.path else null,
         }, failure));
+    }
+    if (keep == .include_saved) {
+        if (prior) |saved_entry| for (saved_entry.formats) |endpoint| {
+            if (!seen.contains(endpoint.family)) try formats.append(try jsonValue(a, endpoint, failure));
+        };
     }
     var assignments: std.json.Array = .init(a);
     var i: usize = 0;
@@ -845,7 +853,7 @@ fn prepareNamedCandidate(init: std.process.Init, scratch: std.mem.Allocator, dir
     const current = try saved(init, scratch, dir, settings, failure);
     if (settings.store != .sqlite) return error.UnsupportedHostConfiguration;
     var document: std.json.Value = .{ .object = try current.object.clone(scratch) };
-    const plan = try planNamedConnection(scratch, &document, settings, .{ .name = name, .change = change }, null, failure);
+    const plan = try planNamedConnection(scratch, &document, settings, .{ .name = name, .change = change }, .draft, failure);
     const key = switch (plan) {
         .settled => |settled| switch (settled) {
             .unchanged => "",
@@ -970,7 +978,7 @@ const ConnectionTransaction = struct {
         var next: std.json.Value = .{ .object = try document.object.clone(ctx.gpa) };
         const plan: ConnectionPlan = switch (ctx.intent) {
             .confirm => |check| return ctx.confirm(settings, document, check),
-            .named => |named| try planNamedConnection(ctx.gpa, &next, settings, named, ctx.key_path.slice(), ctx.failure),
+            .named => |named| try planNamedConnection(ctx.gpa, &next, settings, named, .{ .save = ctx.key_path.slice() }, ctx.failure),
             .replace => |value| replace: {
                 const list = if (value) |given| list: {
                     try input(ctx.init, settings, "connections", given, ctx.failure);
@@ -2738,6 +2746,75 @@ test "named settings keeps private key generations across uncertain publication 
     try std.testing.expect(try api_key.read(file, &stored));
     try std.testing.expectEqual(.reserved, std.meta.activeTag(try publishNamedConnection(init, dir, add, &failure, .{})));
     try std.testing.expectError(error.SettingsInvalid, savedEdit(init, dir, "connections", try encoded(arena.allocator(), lookup(try parse(arena.allocator(), bytes, &failure), "connections").?), &failure));
+}
+
+test "connection discovery probes and saves the original endpoint of a removed rule" {
+    const Peer = @import("http").testing.Peer;
+    const Fixture = struct {
+        init: std.process.Init,
+        input: check_worker.Candidate,
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (std.mem.eql(u8, stream.method.items, "GET")) return peer.respond(stream, 200,
+                \\{"data":[{"id":"plain"},{"id":"group-new"}]}
+            );
+            if (std.mem.eql(u8, stream.path.items, "/v1/responses") and std.mem.indexOf(u8, stream.body.items, "group-new") != null) return peer.respond(stream, 404, "");
+            peer.respond(stream, 200, "data: {}\n\n");
+        }
+
+        fn work(self: *const @This(), deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) !check_worker.Outcome {
+            defer done.store(true, .release);
+            return evaluateDraftConnection(self.init, self.input, deadline, cancel);
+        }
+    };
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&arena, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    const peer = try Peer.start(gpa, .{ .on_request = Fixture.respond });
+    defer peer.stop();
+    const raw = try std.fmt.allocPrint(scratch,
+        \\[{{"name":"gateway","label":"Gateway","base_url":"{s}","credential":{{"kind":"none"}},
+        \\ "formats":[{{"family":"responses","dialect":"open-responses/1","web_search":false}},
+        \\            {{"family":"messages","dialect":"anthropic-messages/1","path":"/custom","web_search":true}}],
+        \\ "assign":[{{"models":["old-*"],"family":"messages"}}],"headers":[],"refusals":[],"models":{{"list":"openai"}}}}]
+    , .{std.mem.cutSuffix(u8, peer.url(), "/responses").?});
+    var failure: start_report.Failure = undefined;
+    try savedEdit(init, dir, "connections", raw, &failure);
+    const name = served_connection.Name.parse("gateway").?;
+    const revision = (try inspectSavedConnections(init, dir, &failure)).slice()[0].revision;
+    var draft = try prepareDraftConnection(init, scratch, dir, name, .{ .edit = .{
+        .expected = revision,
+        .patch = .{ .rules = &.{} },
+    } }, &failure);
+    draft.input.find = true;
+    const fixture: Fixture = .{ .init = init, .input = draft.input };
+    const outcome = try @import("connection_check.zig").runPeerCheck(check_worker.Outcome, Fixture.work, peer, &fixture);
+    try std.testing.expect(outcome == .observed);
+    try std.testing.expectEqual(4, peer.streams.items.len);
+    try std.testing.expectEqualStrings("/v1/custom", peer.streams.items[3].path.items);
+    var form: connection_form.State = .opened(.add);
+    _ = form.updateCheck(.submitted);
+    try form.observe(scratch, outcome.observed);
+    try std.testing.expectEqual(1, form.rules.len);
+    try std.testing.expectEqualStrings("group-*", form.rules[0].pattern);
+    const result = try editSavedConnection(init, dir, name, .{ .edit = .{
+        .expected = revision,
+        .patch = .{ .rules = form.rules },
+    } }, &failure);
+    try std.testing.expect(result == .committed);
+    const settings = try readSavedConnectionSettings(init, dir, scratch, &failure);
+    defer settings.deinit();
+    const restored = settings.connections.entries[0].value.endpointFor(.messages).?;
+    try std.testing.expectEqualStrings("/custom", restored.requestPath());
+    try std.testing.expect(restored.web_search);
 }
 
 test "connection format rules and ordered families survive edits and draft checks" {
@@ -4772,7 +4849,7 @@ test "named connection preset plans own their names and preserve a built-in Open
         const plan = try planNamedConnection(a, &document, settings, .{
             .name = served_connection.Name.parse(row.name).?,
             .change = row.change,
-        }, null, &failure);
+        }, .draft, &failure);
         if (row.conflict) {
             try std.testing.expect(plan == .settled and plan.settled == .conflict);
             try std.testing.expectEqualStrings(row.saved, try encoded(a, document));
