@@ -6980,7 +6980,12 @@ test "Session mail owner exit reports a failed parked round through the delivery
     try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
 }
 
-test "a search indexing failure fences dispatch with its own error as the cause" {
+test "a search indexing failure fences dispatch with its own error as the cause for corpus damage and SQLite errors" {
+    try checkCorpusFailure(.checkpoint);
+    try checkCorpusFailure(.statement);
+}
+
+fn checkCorpusFailure(fault: enum { checkpoint, statement }) !void {
     const HostDiagnostics = @import("HostDiagnostics.zig");
     const testing = store_module.testing;
     const io = std.testing.io;
@@ -6996,14 +7001,25 @@ test "a search indexing failure fences dispatch with its own error as the cause"
     defer writer.close();
     host.lifecycle.attachDiagnostics(&writer);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
-    try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
+    const detail: []const u8 = switch (fault) {
+        .checkpoint => blk: {
+            try testing.exec(&storage, "UPDATE store SET corpus_indexed=-1", .{});
+            break :blk "\"detail\":\"CorruptStore\"";
+        },
+        .statement => blk: {
+            const session = try testing.configureTestSession(&storage, "pending");
+            try testing.submitTestMessageParts(&storage, &tmp, "parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
+            try testing.failReadsOf(&storage, "content_part");
+            break :blk "\"detail\":\"StatementFailed\"";
+        },
+    };
     var pace: corpus_pace.Pace = .{};
     try std.testing.expectEqual(corpus_pace.Step.current, catchUpCorpus(&dispatch, &pace));
     try std.testing.expect(host.lifecycle.stopping());
     var buffer: [4096]u8 = undefined;
     const line = try tmp.dir.readFile(io, "diagnostics/host-1.jsonl", &buffer);
     try std.testing.expect(std.mem.indexOf(u8, line, "\"phase\":\"session search indexing\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, line, "\"detail\":\"CorruptStore\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, detail) != null);
 }
 
 test "a child result parked behind a slow sync reaches its parent on the loop's next poll after an unrelated turn" {
