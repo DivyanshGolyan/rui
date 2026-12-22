@@ -1067,6 +1067,23 @@ pub const Preparation = struct {
 
     pub const Progress = union(enum) { pending, prepared, failed: PreparationFailure };
 
+    pub fn windowRequest(self: *Preparation) ?store.LaneUnit.Request {
+        const source = &self.source;
+        if (source.position == source.length or source.position < source.buffer_start + source.buffer_length) return null;
+        return .{ .arguments = .{ .reader = &source.reader, .start = source.position, .into = &source.buffer } };
+    }
+
+    pub fn acceptWindow(self: *Preparation, reader: *store.ContentReader, start_at: u64, length: usize) void {
+        const source = &self.source;
+        std.debug.assert(reader == &source.reader and start_at == source.position);
+        source.buffer_start = start_at;
+        source.buffer_length = length;
+    }
+
+    pub fn completeHead(head: []const u8, length: u64) []const u8 {
+        return if (head.len == length or head.len == @sizeOf(@FieldType(ContentSource, "buffer"))) head else &.{};
+    }
+
     pub fn advance(self: *Preparation, out: *Prepared) Progress {
         var writer = PreparationWriter{ .owner = self };
         var input = PreparationInputWriter{ .owner = self };

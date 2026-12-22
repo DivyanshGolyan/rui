@@ -396,6 +396,10 @@ const Intake = struct {
         fn headerComplete(self: *Exchange, rest: []const u8) !bool {
             self.header = try HeaderReader.parseFields(self.header_bytes.items, self.route.?);
             if (self.route == .unsupported_control) return error.UnsupportedControl;
+            if (!self.owner.replies.supportsGeneralRequests()) switch (self.route.?) {
+                .message, .host_info, .host_pause, .host_stop => {},
+                else => return error.UnsupportedMultiLaneRequest,
+            };
             if (self.route == .line) {
                 try self.owner.upgradeLine(self, rest);
                 return false;
@@ -1196,6 +1200,10 @@ fn serveOpened(
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
 ) !void {
+    if (storage.lanes().len > 1) {
+        if (served.anySignIn()) return error.UnsupportedMultiLaneProviderSignIn;
+        if (mcp_servers.scratch != null) return error.UnsupportedMultiLaneMcpSignIn;
+    }
     try lease.prepareScratch(hooks.fails(.startup_cleanup));
     const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
@@ -1297,6 +1305,7 @@ fn serveOpened(
         .bash_home = bash_facts.home,
     };
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
+    replies.serveStore();
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
     defer intake.finish();

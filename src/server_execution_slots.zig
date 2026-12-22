@@ -149,7 +149,14 @@ pub const AttemptOwner = struct {
     model: model_refusals.Model = .{},
 };
 
+pub const Completed = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    slot: usize,
+};
+
 pub const ProviderSlot = struct {
+    completion: ?provider.Completion = null,
+    completed: Completed = undefined,
     owner: AttemptOwner,
     rejection: providers.Credential.Rejection = .settle,
     refusals: []const connection.RefusalRule = &.{},
@@ -163,6 +170,7 @@ const NamedScratchSlot = struct {
 };
 
 const BashSlot = struct {
+    completed: ?Completed = null,
     attempt: action_attempt.Attempt,
     session: ?change_ring.Id = null,
     execution: *bash.Execution,
