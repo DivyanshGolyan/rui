@@ -63,16 +63,15 @@ class PiecesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory)
             work = out / 'work'
-            original = json.loads((default['directory'] / 'harness.json').read_text())
-            self.assertEqual(run.profile_args(default, out, work), ['--harness', str(default['directory'] / 'harness.json')])
+            path = default['directory'] / 'harness.json'
+            original = json.loads(path.read_text())
+            self.assertEqual(run.profile_args(default, out, work), ['--harness', str(path)])
             args = run.profile_args(shared, out, work)
             self.assertEqual(args, ['--harness', str(out / 'harness.json'), '--work-dir', str(work)])
             profile = json.loads((out / 'harness.json').read_text())
-        self.assertEqual(profile['name'], shared['name'])
-        for kind, tool in profile['tools'].items():
-            before = original['tools'][kind]
-            self.assertEqual(tool, {**before, 'arguments': tool['arguments']})
-        self.assertEqual(profile['aux'], original['aux'])
+        for kind, arguments in shared['shared_project'].items():
+            original['tools'][kind]['arguments'] = arguments
+        self.assertEqual(profile, {**original, 'name': shared['name']})
 
     def test_unknown_project_setups_are_refused(self):
         for harness, setting in (('opencode', 'maybe'), ('null', '1')):

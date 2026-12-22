@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -196,25 +195,42 @@ func planWith(t *testing.T, objs ...string) *Plan {
 	return &Plan{Agents: [][]Step{rows}}
 }
 
-func TestToolDirectories(t *testing.T) {
+func TestSharedProjectToolDirectories(t *testing.T) {
+	data, err := os.ReadFile("../../harnesses/opencode/manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Arguments map[string]string `json:"shared_project"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		t.Fatal(err)
+	}
 	work := filepath.Join(t.TempDir(), `a "quoted" folder`)
-	const shell = `{"kind":"shell","sleep_ns":0,"output_bytes":0}`
-	plan := planWith(t, shell, shell, "")
-	plan.Agents = append(plan.Agents, []Step{{Agent: 1, Action: mustAction(t, shell)}})
-	tool := Tool{Name: "bash", Arguments: `{"cwd":${agent_dir},"file":"${agent_dir|raw}/notes.txt"}`}
+	plan := planWith(t, `{"kind":"shell","command":"pwd","sleep_ns":0,"output_bytes":0}`, "")
+	plan.Agents = append(plan.Agents, []Step{
+		{Agent: 1, Action: mustAction(t, `{"kind":"read","path":"file.txt","sleep_ns":0,"output_bytes":0}`)},
+		{Agent: 1, Action: mustAction(t, `{"kind":"edit","path":"file.txt","old":"a","new":"b","sleep_ns":0,"output_bytes":0}`)},
+	})
 	if err := plan.SetWorkDir(work); err != nil {
 		t.Fatal(err)
 	}
-	for agent, rows := range plan.Agents {
-		want := filepath.Join(work, fmt.Sprintf("agent-%d", agent))
+	file := filepath.Join(work, "agent-1", "file.txt")
+	want := map[string]map[string]string{
+		"shell": {"workdir": filepath.Join(work, "agent-0"), "command": "pwd"},
+		"read":  {"filePath": file},
+		"edit":  {"filePath": file, "oldString": "a", "newString": "b"},
+	}
+	for _, rows := range plan.Agents {
 		for _, row := range rows {
 			if row.Action == nil {
 				continue
 			}
-			args, err := tool.Render(row.Action)
-			var got struct{ Cwd, File string }
-			if err != nil || json.Unmarshal([]byte(args), &got) != nil || got.Cwd != want || got.File != filepath.Join(want, "notes.txt") {
-				t.Errorf("agent %d: arguments %q, %v", agent, args, err)
+			kind := row.Action.Kind
+			args, err := (Tool{Arguments: manifest.Arguments[kind]}).Render(row.Action)
+			var got map[string]string
+			if err != nil || json.Unmarshal([]byte(args), &got) != nil || !reflect.DeepEqual(got, want[kind]) {
+				t.Errorf("%s: arguments %q, %v, want %v", kind, args, err, want[kind])
 			}
 		}
 	}
