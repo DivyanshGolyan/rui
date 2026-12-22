@@ -795,7 +795,7 @@ fn openConnectionEditor(self: *Self, screen: @import("connection_form.zig").Scre
         .cancel = cancelConnection,
         .free = freeConnectionName,
         .check = if (edit.check != null) .{ .submit = submitConnectionCheck, .cancel = cancelConnectionCheck } else null,
-    }, .{ .style = keys_panel.panel(caps).style, .unicode = caps.unicode }) catch {
+    }, .{ .style = keys_panel.panel(caps).style, .failure = widget_style.of(caps, .{ .colour = .failure }), .unicode = caps.unicode }) catch {
         self.connection_notice = "Could not open the connection editor.";
         return;
     };

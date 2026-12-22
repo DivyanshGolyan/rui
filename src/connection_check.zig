@@ -45,34 +45,14 @@ const Trial = struct {
     answer: frame.Answer,
     next: enum { done, another_family, stop } = .done,
 
-    fn refused(status: u16, body: []const u8, rules: []const connection.RefusalRule, report: failure_report.Report, refusal: ?codec_abi.Refusal) Trial {
-        var result: Trial = .{ .answer = .{ .rejected = .{ .status = status, .report = report } } };
-        if (@import("error_response.zig").configured(rules, status, body)) |response| {
-            if (response == .credential) result.next = .stop;
-            return result;
-        }
-        if (refusal == .quota or status == 401 or status == 403 or status == 429 or status >= 500 or contains(body, &.{ "invalid_api_key", "invalid api key", "incorrect api key", "unauthorized", "authentication", "quota", "rate limit", "rate_limit" })) {
-            result.next = .stop;
-            return result;
-        }
-        switch (status) {
-            400, 404, 405, 415, 422 => {},
-            else => return result,
-        }
-        if (refusal != null or contains(body, &.{ "model not found", "unknown model", "does not exist", "access", "permission", "api key", "api_key" })) return result;
-        const line = std.mem.trim(u8, body, " \t\n\r");
-        if ((status == 404 and (line.len == 0 or std.ascii.eqlIgnoreCase(line, "not found") or std.ascii.eqlIgnoreCase(report.message.text.slice(), "not found"))) or
-            status == 405 or status == 415 or contains(body, &.{
-            "unknown path",                     "404 page not found", "unknown endpoint",     "unknown route",         "unrecognized request url", "route not found",                "endpoint not found",             "cannot post",
-            "unsupported request",              "unsupported format", "unsupported endpoint", "unsupported_parameter", "unsupported media type",   "not supported on this endpoint", "does not support this endpoint", "not supported in this endpoint",
-            "did not match any supported type",
-        })) result.next = .another_family;
-        return result;
-    }
-
-    fn contains(text: []const u8, reasons: []const []const u8) bool {
-        for (reasons) |reason| if (std.ascii.findIgnoreCase(text, reason) != null) return true;
-        return false;
+    fn refused(status: u16, configured: ?@import("error_response.zig").ErrorResponse, refusal: ?codec_abi.Refusal, report: failure_report.Report) Trial {
+        return .{
+            .answer = .{ .rejected = .{ .status = status, .report = report } },
+            .next = if (status == 401 or (configured != null and configured.? == .credential)) .stop else if (configured != null or refusal == .quota) .done else switch (status) {
+                400, 404, 405, 415, 422 => .another_family,
+                else => .done,
+            },
+        };
     }
 };
 
@@ -100,7 +80,7 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
         else => .{ .failed = provider.listingFailure(err) },
     };
     var result: Result = .{ .listing = listing };
-    if (listing == .failed and (listing.failed == .unauthorized or listing.failed == .refused)) return result;
+    if (listing == .failed and (listing.failed == .unauthorized or listing.failed == .refused or listing.failed == .not_found)) return result;
     if (sample.count == 0) if (namedModel(served.policy)) |named| sample.include(named);
     for (sample.models[0..sample.count]) |*model| {
         var attempts: Attempts = .{ .policy = served.policy, .find = find and served.policy != null };
@@ -108,7 +88,7 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
         while (true) {
             const trial: Trial = send(allocator, io, served, ca_file, deadline, cancel, model.slice(), codec) catch |err| switch (err) {
                 error.Cancelled => return error.Cancelled,
-                else => .{ .answer = .no_answer, .next = .stop },
+                else => .{ .answer = .no_answer },
             };
             if (attempts.next(codec, trial)) |other| {
                 codec = other;
@@ -239,7 +219,7 @@ fn readRejection(allocator: std.mem.Allocator, codec: protocol.Codec, status: u1
     defer allocator.destroy(scratch);
     var report: failure_report.Report = .{};
     const refusal = output_decode.errorReport(codec, scratch, body, &report);
-    return .refused(status, body, rules, report, refusal);
+    return .refused(status, @import("error_response.zig").configured(rules, status, body), refusal, report);
 }
 
 const output_limit: u32 = 1024;
@@ -566,17 +546,29 @@ test "connection samples keep the first allowed id per group in listing order up
     for (sample.models[0..sample.count], want) |*model, expected| try std.testing.expectEqualStrings(expected, model.slice());
 }
 
-test "connection attempts try each other family once only on format refusals and stop on key or service failures" {
+test "connection attempts follow status and refusal, stopping only for credentials" {
     const policy: connection.Connection = .{ .name = connection.Name.parse("work").?, .label = "Work", .base_url = "http://localhost", .credential = .none, .headers = &.{}, .refusals = &.{}, .formats = &.{}, .assign = &.{}, .models = .{ .list = .openai, .allow = null } };
     const Case = struct { status: u16, line: []const u8 = "", tries: usize = 1, stop: bool = false };
     for ([_]Case{
-        .{ .status = 404, .tries = 3 },                              .{ .status = 400, .line = "unsupported request shape", .tries = 3 },                                .{ .status = 422, .line = "unsupported format", .tries = 3 },
-        .{ .status = 404, .line = "model_not_found" },               .{ .status = 404, .line = "You do not have access to this model" },                                 .{ .status = 400, .line = "invalid body" },
-        .{ .status = 401, .stop = true },                            .{ .status = 403, .stop = true },                                                                   .{ .status = 429, .stop = true },
-        .{ .status = 500, .stop = true },                            .{ .status = 404, .line = "restricted: unknown path" },                                             .{ .status = 404, .line = "model unavailable" },
-        .{ .status = 400, .line = "invalid_api_key", .stop = true }, .{ .status = 404, .line = "{\"error\":{\"code\":\"model_not_found\",\"message\":\"Not found\"}}" }, .{ .status = 404, .line = "404 page not found", .tries = 3 },
+        .{ .status = 400, .line = "invalid body", .tries = 3 },
+        .{ .status = 404, .line = "model unavailable", .tries = 3 },
+        .{ .status = 404, .line = "{\"error\":{\"code\":\"model_not_found\",\"message\":\"Not found\"}}", .tries = 3 },
+        .{ .status = 405, .tries = 3 },
+        .{ .status = 415, .tries = 3 },
+        .{ .status = 422, .tries = 3 },
+        .{ .status = 401, .stop = true },
+        .{ .status = 403 },
+        .{ .status = 429 },
+        .{ .status = 500 },
+        .{ .status = 404, .line = "restricted: unknown path" },
+        .{ .status = 400, .line = "bad key", .stop = true },
+        .{ .status = 403, .line = "expired", .stop = true },
     }) |case| {
-        const refusal = try readRejection(std.testing.allocator, .@"open-responses/1", case.status, case.line, &.{.{ .status = 404, .body_contains = "restricted", .means = .refused_for_access }});
+        const refusal = try readRejection(std.testing.allocator, .@"open-responses/1", case.status, case.line, &.{
+            .{ .status = 404, .body_contains = "restricted", .means = .refused_for_access },
+            .{ .status = 400, .body_contains = "bad key", .means = .key_rejected },
+            .{ .status = 403, .body_contains = "expired", .means = .sign_in_required },
+        });
         try std.testing.expectEqual(case.stop, refusal.next == .stop);
         var current: protocol.Codec = .@"open-responses/1";
         var attempts: Attempts = .{ .policy = &policy, .find = false };
@@ -592,4 +584,5 @@ test "connection attempts try each other family once only on format refusals and
         try std.testing.expectEqual(case.tries, tries);
         try std.testing.expectEqual(null, attempts.next(current, .{ .answer = .accepted }));
     }
+    try std.testing.expect(Trial.refused(400, null, .quota, .{}).next == .done);
 }

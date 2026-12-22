@@ -15,6 +15,7 @@ const endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
 const Failure = @import("start_report.zig").Failure;
 const form_core = @import("connection_form.zig");
 const Request = @import("connection_edit_job.zig").Request;
+const check_frame = @import("connection_check_frame.zig");
 const Self = @This();
 
 pub const SettingsFile = struct {
@@ -36,7 +37,7 @@ pub const Backend = struct {
     } = null,
 };
 
-pub const Look = struct { style: Panel.Style = .{}, unicode: bool = true };
+pub const Look = struct { style: Panel.Style = .{}, failure: vaxis.Style = .{}, unicode: bool = true };
 
 const Field = form_core.Field;
 const Row = form_core.Row;
@@ -579,10 +580,18 @@ fn prepareFile(self: *Self) !void {
         try command.writer.writeAll("rui host settings --edit");
         if (!std.mem.eql(u8, config.store, default)) {
             try command.writer.writeAll(" --store ");
-            try @import("TerminalText.zig").writeShellWord(&command.writer, config.store);
+            try writeStore(&command.writer, config.store);
         }
         self.command = command.written();
     }
+}
+
+fn writeStore(writer: *std.Io.Writer, store: []const u8) !void {
+    for (store) |c| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '/', '.', '-', '_', ':', '+', ',', '@', '%', '=' => {},
+        else => return @import("TerminalText.zig").writeShellWord(writer, store),
+    };
+    try writer.writeAll(store);
 }
 
 fn offeredActions(self: *Self) []const Action {
@@ -601,10 +610,12 @@ fn actionIndex(self: *Self, action: Action) usize {
     return std.mem.indexOfScalar(Action, self.offeredActions(), action).?;
 }
 
+const test_action = "Test connection";
+
 fn actionWord(self: *const Self, action: Action) []const u8 {
     return switch (action) {
         .save => if (self.form.target() == null) "Save connection" else "Save changes",
-        .check => if (self.form.check.running()) "Testing…" else "Test connection",
+        .check => if (self.form.check.running()) "Testing…" else test_action,
         .find => "Find formats",
         .file => "Edit settings file",
         .open => if (self.form.screen == .add) "Save connection and open file" else "Open file",
@@ -615,45 +626,122 @@ fn actionWord(self: *const Self, action: Action) []const u8 {
     };
 }
 
-fn resultWords(self: *Self, ctx: vxfw.DrawContext, result: *const @import("connection_check_frame.zig").Result) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(ctx.arena);
-    const w = &out.writer;
-    if (self.form.format) |base| {
-        for (self.form.rules) |rule| try w.print("{s} uses {s}. ", .{ rule.pattern, RequestFormat.of(rule.dialect).label() });
-        try w.print("{s} models use {s}.", .{ if (self.form.rules.len == 0) "All" else "Other", base.label() });
+fn actionFooter(self: *const Self, ctx: vxfw.DrawContext, offered: []const Action) !Panel.Footer {
+    const places = try ctx.arena.alloc(Panel.Footer.Place, offered.len);
+    const width = ctx.max.size().width;
+    const saved = self.form.target() != null;
+    const gap: u16 = if (saved) 1 else 3;
+    const save: u16 = 3;
+    const check = save + @as(u16, @intCast(self.actionWord(.save).len)) + gap;
+    const find = check + @as(u16, test_action.len) + gap;
+    const remove = find + @as(u16, @intCast(self.actionWord(.find).len)) + gap;
+    const file = remove + if (saved) @as(u16, @intCast(self.actionWord(.ask_removal).len)) + gap else 0;
+    const wide = width >= file + self.actionWord(.file).len;
+    const share = width >= 3 + self.actionWord(.find).len + 3 + self.actionWord(.ask_removal).len;
+    const height: u16 = if (wide) 1 else if (saved and !share) 5 else 4;
+    for (offered, places) |action, *place| {
+        place.* = if (wide) .{ .col = switch (action) {
+            .save => save,
+            .check => check,
+            .find => find,
+            .ask_removal => remove,
+            .file => file,
+            else => unreachable,
+        } } else switch (action) {
+            .save => .{},
+            .check => .{ .row = 1 },
+            .find => .{ .row = 2 },
+            .ask_removal => if (share) .{ .row = 2, .col = @intCast(Panel.valueEnd(width) - self.actionWord(.ask_removal).len) } else .{ .row = 3 },
+            .file => .{ .row = height - 1 },
+            else => unreachable,
+        };
     }
-    if (result.listing != .available) try w.print("{s}{s}", .{ if (out.written().len == 0) "" else "\n", form_core.Check.listingWords(result.listing) });
-    for (result.rows()) |*request| {
-        if (out.written().len != 0) try w.writeByte('\n');
-        const model = request.model.slice();
-        const format = RequestFormat.of(request.codec).label();
-        const width = Panel.valueEnd(ctx.max.size().width) -| 3;
-        const wrap = @as(usize, ctx.stringWidth(model)) + format.len + "    HTTP 404".len > width;
-        try w.print("{s}  {s}{s}", .{ model, format, if (wrap) "\n" else "  " });
-        switch (request.answer) {
-            .accepted => try w.writeAll("Accepted"),
-            .no_answer => try w.writeAll("No answer"),
-            .rejected => |*refusal| {
-                try w.print("HTTP {d}", .{refusal.status});
-                var buffer: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
-                const reason = refusal.report.joined(&buffer);
-                if (reason.len != 0) try w.print(" {s}", .{reason});
-            },
-        }
-    }
-    return out.written();
+    return .{ .places = places, .height = height };
 }
 
-fn statusWords(self: *Self, ctx: vxfw.DrawContext, active: ?usize) !?[]const u8 {
+const Status = struct {
+    ctx: vxfw.DrawContext,
+    look: Look,
+    spans: std.ArrayList(vaxis.Segment) = .empty,
+
+    fn add(self: *Status, text: []const u8, style: vaxis.Style) !void {
+        const a = self.ctx.arena;
+        try self.spans.append(a, .{ .text = try Panel.displayText(a, text, self.look.unicode), .style = style });
+    }
+
+    fn width(self: Status) usize {
+        return Panel.valueEnd(self.ctx.max.size().width) -| 3;
+    }
+
+    fn fitted(self: Status, text: []const u8, room: usize) ![]const u8 {
+        const shown = try Panel.displayText(self.ctx.arena, text, self.look.unicode);
+        return text_cut.fit(shown, room, .head, .of(self.look.unicode), self.ctx.widthMethod()).text(self.ctx.arena);
+    }
+
+    fn answerText(a: std.mem.Allocator, answer: *const check_frame.Answer) ![]const u8 {
+        return switch (answer.*) {
+            .accepted => "Accepted",
+            .no_answer => "No answer",
+            .rejected => |*refusal| blk: {
+                var buffer: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
+                const reason = refusal.report.joined(&buffer);
+                break :blk try std.fmt.allocPrint(a, "HTTP {d}{s}{s}", .{ refusal.status, if (reason.len == 0) "" else " ", reason });
+            },
+        };
+    }
+
+    fn results(self: *Status, form: *const form_core.State) !void {
+        const a = self.ctx.arena;
+        const observation = &form.check.observed;
+        const result = &observation.result;
+        const style = self.look.style;
+        if (observation.found) {
+            var out: std.Io.Writer.Allocating = .init(a);
+            for (form.rules) |rule| try out.writer.print("{s} uses {s}. ", .{ rule.pattern, RequestFormat.of(rule.dialect).label() });
+            try out.writer.print("{s} models use {s}.", .{ if (form.rules.len == 0) "All" else "Other", form.format.?.label() });
+            try self.add(out.written(), style.ground);
+        }
+        if (result.listing != .available) {
+            if (self.spans.items.len != 0) try self.add("\n", style.quiet);
+            try self.add(form_core.Check.listingWords(result.listing), if (result.listing == .failed) self.look.failure else style.quiet);
+        }
+        var longest: usize = 0;
+        for (result.rows()) |*request| longest = @max(longest, RequestFormat.of(request.codec).label().len);
+        const format_col = Panel.value_column - 3;
+        const wide = self.width() >= format_col + longest + 2 + "No answer".len;
+        const answer_col = if (wide) format_col + longest + 2 else @min(format_col, self.width() -| @min(21, self.width() * 2 / 3));
+        for ([_]bool{ false, true }) |accepted| for (result.rows()) |*request| {
+            if ((request.answer == .accepted) != accepted) continue;
+            var row: std.Io.Writer.Allocating = .init(a);
+            if (self.spans.items.len != 0) try row.writer.writeByte('\n');
+            const model = try self.fitted(request.model.slice(), (if (wide) format_col else answer_col) -| 2);
+            try row.writer.writeAll(model);
+            try row.writer.splatByteAll(' ', (if (wide) format_col else answer_col) -| self.ctx.stringWidth(model));
+            if (wide) {
+                const format = RequestFormat.of(request.codec).label();
+                try row.writer.writeAll(format);
+                try row.writer.splatByteAll(' ', longest - format.len + 2);
+            }
+            try self.add(row.written(), style.ground);
+            const answer = try answerText(a, &request.answer);
+            try self.add(try self.fitted(answer, self.width() - answer_col), if (accepted) style.quiet else self.look.failure);
+        };
+    }
+};
+
+fn statusWords(self: *Self, status: *Status, active: ?usize) !?[]const u8 {
+    const ctx = status.ctx;
     if (self.file != .hidden) {
         const name = std.fs.path.basename(self.file_path);
         const directory = self.file_path[0 .. self.file_path.len - name.len];
-        const split = ctx.stringWidth(self.file_path) > Panel.valueEnd(ctx.max.size().width) -| 3;
-        return try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}\n\n{s}\n\n{s}", .{ directory, if (split) "\n" else "", name, self.command, switch (self.file) {
-            .saving => "Saving to Host settings…",
-            .dialog => |notice| notice orelse "",
-            else => "",
-        } });
+        const split = ctx.stringWidth(self.file_path) > status.width();
+        try status.add(try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}\n\n", .{ directory, if (split) "\n" else "", name }), self.look.style.quiet);
+        try status.add(self.command, self.look.style.ground);
+        return switch (self.file) {
+            .saving => "\n\nSaving to Host settings…",
+            .dialog => |notice| if (notice) |text| try std.fmt.allocPrint(ctx.arena, "\n\n{s}", .{text}) else null,
+            else => null,
+        };
     }
     if (self.form.submitted) return glyphs.text(self.look.unicode, "Saving to Host settings…");
     if (self.panel.choosing()) return null;
@@ -666,7 +754,10 @@ fn statusWords(self: *Self, ctx: vxfw.DrawContext, active: ?usize) !?[]const u8 
         .pending => "Testing connection…",
         .finding => "Finding the format for each model…",
         .finished => |message| message,
-        .observed => |*result| try self.resultWords(ctx, result),
+        .observed => blk: {
+            try status.results(&self.form);
+            break :blk null;
+        },
     };
 }
 
@@ -695,7 +786,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             },
             .rule => |i| .{ .label = self.form.rules[i].pattern, .value = RequestFormat.of(self.form.rules[i].dialect).label() },
             .other => .{ .label = "Other models", .value = self.form.format.?.label() },
-            .add => .{ .label = "Add rule", .value = "", .quiet = true },
+            .add => .{ .label = "Add rule", .value = "" },
         };
         if (self.form.submitted) row.selectable = false;
         if (self.editor(at)) |input| {
@@ -715,7 +806,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         bounds.max.width = bounds.min.width;
     }
     if (configurable) bounds.max.height = @min(ctx.max.size().height, 22);
-    const status = self.statusWords(bounds, active) catch return error.OutOfMemory;
+    var status: Status = .{ .ctx = bounds, .look = self.look };
+    if (self.statusWords(&status, active) catch return error.OutOfMemory) |words| try status.add(words, self.look.style.quiet);
     const offered = self.offeredActions();
     const actions = self.action_words[0..offered.len];
     for (offered, actions) |action, *word| word.* = self.actionWord(action);
@@ -726,19 +818,22 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.panel.present(.{
         .title = self.title(),
         .show_title = false,
-        .status = status orelse "",
+        .status = if (status.spans.items.len == 0) "" else null,
+        .status_spans = status.spans.items,
+        .status_gap = @intFromBool(self.file == .hidden),
         .overlay_choices = true,
         .choice_divider = if (self.panel.choosing() and self.panel.selectedIndex() != @backingInt(Field.authentication) and Row.atIndex(&self.form, self.panel.selectedIndex()) != .other) RequestFormat.labels.len else null,
         .reserve_rows = if (!configurable) 0 else 22,
         .min_status_height = if (configurable) 5 else 1,
         .action_gap = 1,
+        .footer = if (configurable) try self.actionFooter(bounds, offered) else null,
         .top_rule = false,
         .unicode = self.look.unicode,
         .style = self.look.style,
         .fields = self.fields,
         .actions = actions,
         .stacked_actions = action_width > bounds.max.size().width,
-        .apart_last_action = offers_remove,
+        .apart_last_action = !configurable and offers_remove,
         .userdata = self,
         .on_activate = activate,
         .on_pick = pick,
@@ -1434,7 +1529,21 @@ test "Connection draft Test shows each model's format, listing failure and provi
     result.append(.{ .model = try .from("fourth"), .codec = .@"open-responses/1", .answer = .{ .rejected = .{ .status = 400, .report = .ofMessage("`input[3]` did not match any supported type") } } });
     drive.editor.updateCheck(.submitted);
     drive.editor.observed(result);
-    for ([_][]const u8{ "Model list address returned 404. Enter a model ID manually.", "first  Anthropic Messages  Accepted", "second  Open Responses  No answer", "third  Open Responses  HTTP 401", "fourth  Open Responses  HTTP 400 `input[3]` did not match any supported type" }) |words| try std.testing.expect(try drive.previewDraws(140, words));
+    try std.testing.expect(try drive.previewDraws(140, "Model list address returned 404. Enter a model ID manually."));
+    const wide = try drive.frame(140, 30);
+    for ([_]struct { model: []const u8, format: []const u8, result: []const u8 }{
+        .{ .model = "second", .format = "Open Responses", .result = "No answer" },
+        .{ .model = "third", .format = "Open Responses", .result = "HTTP 401" },
+        .{ .model = "fourth", .format = "Open Responses", .result = "HTTP 400 `input[3]` did not match any supported type" },
+        .{ .model = "first", .format = "Anthropic Messages", .result = "Accepted" },
+    }, 0..) |case, i| {
+        const row = (try TestDriver.clickOn(wide, case.model)).mouse.row;
+        try std.testing.expectEqual((try TestDriver.clickOn(wide, "second")).mouse.row + @as(i16, @intCast(i)), row);
+        const answer = (try TestDriver.clickOn(wide, case.result)).mouse;
+        try std.testing.expectEqual(row, answer.row);
+        try std.testing.expectEqual(@as(i16, Panel.value_column + "Anthropic Messages".len + 2), answer.col);
+        for (case.format, 0..) |c, col| try std.testing.expectEqualStrings(&.{c}, wide.readCell(@intCast(Panel.value_column + col), @intCast(row)).char.grapheme);
+    }
 }
 
 test "Connection rule rows validate, scroll and remove through the drawn picker" {
@@ -1524,7 +1633,7 @@ test "Settings file validates and saves an unsaved draft before opening the defa
     try std.testing.expectEqualStrings(store, std.fs.path.dirname(page.file_path).?);
     try std.testing.expectEqualStrings("host.json", std.fs.path.basename(page.file_path));
     _ = try drive.frame(40, 26);
-    try std.testing.expect(std.mem.indexOf(u8, page.panel.props.status.?, "/\nhost.json\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page.panel.props.status_spans[0].text, "/\nhost.json\n") != null);
     try drive.key(vaxis.Key.escape);
     try std.testing.expect(page.file == .hidden);
     try std.testing.expectEqual(0, fixture.cancelled);
@@ -1541,4 +1650,49 @@ test "Settings file validates and saves an unsaved draft before opening the defa
     try std.testing.expectEqual(1, fixture.submitted);
     try std.testing.expect(page.file == .saving);
     try std.testing.expectEqualStrings("gateway", page.file.saving.slice());
+}
+
+test "Connection results keep action positions, shorten long names and paint only failures in the failure role" {
+    var backend: TestBackend = .{ .want = undefined };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = try testTarget(), .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "long-*", .dialect = .@"anthropic-messages/1" }} } }, &backend);
+    defer drive.deinit();
+    const page = drive.editor;
+    page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    page.look.failure = .{ .bold = true };
+    page.look.style.quiet = .{ .dim = true };
+    var result: check_frame.Result = .{ .listing = .available };
+    result.append(.{ .model = try .from("plain"), .codec = .@"open-responses/1", .answer = .accepted });
+    result.append(.{ .model = try .from("long-model-identifier-with-many-characters"), .codec = .@"anthropic-messages/1", .answer = .{ .rejected = .{ .status = 404, .report = .ofMessage("Unknown path") } } });
+    for ([_]u16{ 40, 72 }) |width| {
+        page.updateCheck(.invalidate);
+        const before = (try TestDriver.clickOn(try drive.frame(width, 26), "Save changes")).mouse;
+        page.updateCheck(.submitted);
+        const running = try drive.frame(width, 26);
+        try std.testing.expectEqual(before.row, (try TestDriver.clickOn(running, "Save changes")).mouse.row);
+        page.observed(result);
+        const shown = try drive.frame(width, 26);
+        try std.testing.expectEqual(before.row, (try TestDriver.clickOn(shown, "Save changes")).mouse.row);
+        const failed = (try TestDriver.clickOn(shown, "HTTP 404 Unknown path")).mouse;
+        const ok = (try TestDriver.clickOn(shown, "Accepted")).mouse;
+        try std.testing.expectEqual(failed.row + 1, ok.row);
+        try std.testing.expectEqual(failed.col, ok.col);
+        try std.testing.expect(shown.readCell(@intCast(failed.col), @intCast(failed.row)).style.eql(page.look.failure));
+        try std.testing.expect(shown.readCell(@intCast(ok.col), @intCast(ok.row)).style.eql(page.look.style.quiet));
+        try std.testing.expect(shown.readCell(3, @intCast(failed.row)).style.eql(page.look.style.ground));
+        try std.testing.expectEqualStrings(glyphs.of(true).ellipsis, shown.readCell(if (width == 40) 14 else 16, @intCast(failed.row)).char.grapheme);
+        try std.testing.expect(!try drive.previewDraws(width, "Other models use"));
+    }
+}
+
+test "settings commands only quote Store paths with shell syntax" {
+    for ([_]struct { path: []const u8, expected: []const u8 }{
+        .{ .path = "/home/user/.rui-store", .expected = "/home/user/.rui-store" },
+        .{ .path = "/tmp/my store", .expected = "$'/tmp/my store'" },
+        .{ .path = "/tmp/$USER", .expected = "$'/tmp/$USER'" },
+    }) |case| {
+        var storage: [128]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&storage);
+        try writeStore(&writer, case.path);
+        try std.testing.expectEqualStrings(case.expected, writer.buffered());
+    }
 }

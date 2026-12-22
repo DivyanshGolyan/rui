@@ -175,14 +175,14 @@ pub const Check = union(enum) {
     pending,
     finding,
     finished: []const u8,
-    observed: frame.Result,
+    observed: struct { result: frame.Result, found: bool },
     pub fn running(self: *const Check) bool {
         return self.* == .pending or self.* == .finding;
     }
 
     pub fn canFind(self: *const State) bool {
         if (self.rules.len == 0 or self.check != .observed) return false;
-        for (self.check.observed.rows()) |*request| if (request.answer != .accepted) return true;
+        for (self.check.observed.result.rows()) |*request| if (request.answer != .accepted) return true;
         return false;
     }
 
@@ -300,29 +300,50 @@ pub const State = struct {
     pub fn observe(self: *State, a: std.mem.Allocator, result: frame.Result) !void {
         if (!self.check.running()) return;
         const find = self.check == .finding or self.rules.len == 0;
-        self.check = .{ .observed = result };
-        if (!find or result.count == 0 or self.format == null) return;
+        self.check = .{ .observed = .{ .result = result, .found = false } };
+        if (!find or self.format == null) return;
         var scores: [RequestFormat.labels.len]usize = @splat(0);
         for (result.rows()) |*request| {
-            if (request.answer != .accepted) return;
-            scores[@backingInt(RequestFormat.of(request.codec))] += 1;
+            if (request.answer == .accepted) scores[@backingInt(RequestFormat.of(request.codec))] += 1;
         }
         var base = self.format.?;
         for (std.enums.values(RequestFormat)) |format| {
             if (scores[@backingInt(format)] > scores[@backingInt(base)]) base = format;
         }
-        const rules = try a.alloc(Rule, result.count - scores[@backingInt(base)]);
-        var i: usize = 0;
+        if (scores[@backingInt(base)] == 0) return;
+        var rules: std.ArrayList(Rule) = .empty;
+        var prior: []const Rule = self.rules;
+        while (prior.len > 0) {
+            var n: usize = 1;
+            if (prior[0].assignment) |group| {
+                while (n < prior.len and prior[n].assignment == group and prior[n].dialect == prior[0].dialect) n += 1;
+            }
+            for (result.rows()) |*request| {
+                if (request.answer != .accepted and matching(prior[0..n], request.model.slice()) != null) {
+                    try rules.appendSlice(a, prior[0..n]);
+                    break;
+                }
+            }
+            prior = prior[n..];
+        }
+        var inserted: usize = 0;
         for (result.rows()) |*request| {
-            if (RequestFormat.of(request.codec) == base) continue;
+            if (request.answer != .accepted) continue;
             const id = request.model.slice();
+            if (RequestFormat.of(request.codec) == (matching(rules.items[inserted..], id) orelse base)) continue;
             const prefix = Rule.group(id).len;
             const pattern = if (prefix == id.len or prefix == 0) try a.dupe(u8, id) else try std.fmt.allocPrint(a, "{s}*", .{id[0 .. prefix + 1]});
-            rules[i] = .{ .pattern = pattern, .dialect = request.codec };
-            i += 1;
+            try rules.insert(a, inserted, .{ .pattern = pattern, .dialect = request.codec });
+            inserted += 1;
         }
         self.format = base;
-        self.rules = rules;
+        self.rules = rules.items;
+        self.check.observed.found = true;
+    }
+
+    fn matching(rules: []const Rule, model: []const u8) ?RequestFormat {
+        for (rules) |rule| if (connection.globMatch(rule.pattern, model)) return RequestFormat.of(rule.dialect);
+        return null;
     }
 
     fn dialectChange(self: *const State) ?connection.Codec {
@@ -446,7 +467,7 @@ test "connection inference uses only accepted answers, preferring the current fo
         .{ .answers = &.{ messages, open, messages }, .base = .anthropic_messages, .rule = "b:*" },
         .{ .answers = &.{ open, open, messages }, .base = .open_responses, .rule = "c/*" },
         .{ .answers = &.{ null, null }, .base = .open_responses },
-        .{ .answers = &.{ messages, null }, .base = .open_responses },
+        .{ .answers = &.{ messages, null }, .base = .anthropic_messages },
     }) |case| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -472,5 +493,39 @@ test "connection inference uses only accepted answers, preferring the current fo
             try state.observe(arena.allocator(), result);
             try std.testing.expectEqual(0, state.rules.len);
         }
+    }
+}
+
+test "discovery ignores failed models and preserves the assignments that cover them" {
+    const open: connection.Codec = .@"open-responses/1";
+    const messages: connection.Codec = .@"anthropic-messages/1";
+    for ([_]struct { existing: bool, all_fail: bool, want: []const []const u8 }{
+        .{ .existing = false, .all_fail = false, .want = &.{"a-*"} },
+        .{ .existing = true, .all_fail = false, .want = &.{ "a-*", "b:*", "exact", "b:two" } },
+        .{ .existing = true, .all_fail = true, .want = &.{ "unused", "b:*", "exact", "b:two" } },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var state: State = .opened(.add);
+        var prior = [_]Rule{
+            .{ .pattern = "unused", .dialect = open },
+            .{ .pattern = "b:*", .dialect = messages, .assignment = 1 },
+            .{ .pattern = "exact", .dialect = messages, .assignment = 1 },
+            .{ .pattern = "b:two", .dialect = open },
+        };
+        if (case.existing) state.rules = &prior;
+        _ = state.updateCheck(if (case.existing) .finding else .submitted);
+        var result: frame.Result = .{ .listing = .available };
+        for ([_][]const u8{ "a-one", "b:two", "c/three" }, 0..) |id, i| result.append(.{
+            .model = try .from(id),
+            .codec = if (i == 2) open else messages,
+            .answer = if (case.all_fail or i == 1) .{ .rejected = .{ .status = 403, .report = .{} } } else .accepted,
+        });
+        try state.observe(arena.allocator(), result);
+        try std.testing.expectEqual(!case.all_fail, state.check.observed.found);
+        try std.testing.expectEqual(RequestFormat.open_responses, state.format.?);
+        try std.testing.expectEqual(case.want.len, state.rules.len);
+        for (case.want, state.rules) |expected, rule| try std.testing.expectEqualStrings(expected, rule.pattern);
+        if (case.existing) try std.testing.expectEqualDeep(@as([]Rule, prior[1..]), state.rules[1..]);
     }
 }

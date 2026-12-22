@@ -518,7 +518,7 @@ def multi_format_gateway_run():
                 show("Copied", click("Copy command"))
                 sequence = capture.clipboard[-1]
                 command = base64.b64decode(sequence.split(";", 2)[2][:-2]).decode()
-                assert command == f"rui host settings --edit --store $'{store}'", command
+                assert command == f"rui host settings --edit --store {store}", command
                 returned = show("Open file", click("Open file"))
                 assert "Copied" not in returned and "Settings file" in returned, returned
                 assert (root / "editor-visited").exists()
