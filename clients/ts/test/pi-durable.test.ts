@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { RuiRequestError } from "../src/errors.ts";
 import type { TranscriptItem } from "../src/history-import.ts";
-import { main, parseArguments, report } from "../src/pi-durable/cli.ts";
+import { json, main, parseArguments, report } from "../src/pi-durable/cli.ts";
 import { importConversation, listConversations, piDurableVersion, readConversation, sessionKeyOf, type PiImportAll, type PiImportHost, type PiImportOptions } from "../src/pi-durable/import.ts";
 import { PI_DURABLE_TARGET, PI_ENTRY, type PiEntryRecord } from "../src/pi-durable/storage.ts";
 import { noneSkipped, translate, type PiSkipped } from "../src/pi-durable/transcript.ts";
@@ -165,7 +165,7 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		entries: [
 			userEntry(1, "read notes.md"),
 			userEntry(2, "and plan.md"),
-			entry(3, PI_ENTRY.compaction, { head: 2, model: [{ role: "user", content: "earlier: we read the notes" }] }),
+			entry(3, PI_ENTRY.compaction, { head: 2, model: [{ role: "user", content: [{ type: "text", text: "earlier: we read the notes" }] }] }),
 		],
 		items: [
 			{ kind: "user", parts: [{ kind: "text", text: "read notes.md" }] },
@@ -202,7 +202,7 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 			{ kind: "instructions", text: "two" },
 			{ kind: "user", parts: [{ kind: "text", text: "three" }] },
 			{ kind: "user", parts: [{ kind: "text", text: "four" }] },
-			{ kind: "head", first_kept: 1 },
+			{ kind: "head", first_kept: 2 },
 			{ kind: "head", first_kept: 3 },
 		],
 	},
@@ -250,63 +250,31 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		skipped: { unmatchedResult: 1 },
 	},
 	{
-		name: "a head summarizes every role in order and counts non-text parts",
-		entries: [
-			entry(1, PI_ENTRY.reset, { model: [{ role: "user", content: "before" }] }),
-			entry(2, "app.batch", { head: 2, model: [
-				{ role: "system", content: "instructions", sections: { tools: "rules" } },
-				{ role: "user", content: [{ type: "text", text: "see" }, { type: "image", data: "AA==", mimeType: "image/png" }] },
-				{ ...CALL_A, content: [{ type: "thinking", thinking: "plan" }, { type: "text", text: "reading" }, ...CALL_A.content] },
-				{ ...RESULT_A, content: [{ type: "text", text: "done" }, { type: "text", text: "end" }] },
-				{ ...CALL_A, stopReason: "deferred" },
-			] }),
-		],
-		items: [
-			{ kind: "user", parts: [{ kind: "text", text: "before" }] },
-			{ kind: "head", first_kept: 1, summary: "instructions\n\nrules\n\nsee\n\nreading\n\ndone\n\nend" },
-		],
-		skipped: { foreignImage: 1, call: 1, reasoning: 1 },
-	},
-	{
-		name: "a new head skips older markers and their calls never match results",
-		entries: [
-			userEntry(1, "first"),
-			entry(2, "app.boundary", { head: 2, model: [CALL_A] }),
-			userEntry(3, "kept"),
-			entry(4, PI_ENTRY.user, { head: 2, model: [{ role: "user", content: "new" }] }),
-			resultEntry(5, RESULT_A),
-		],
-		items: [
-			{ kind: "user", parts: [{ kind: "text", text: "first" }] },
-			{ kind: "head", first_kept: 1 },
-			{ kind: "user", parts: [{ kind: "text", text: "kept" }] },
-			{ kind: "head", first_kept: 2, summary: "new" },
-		],
-		skipped: { call: 1, unmatchedResult: 1 },
-	},
-	{
-		name: "heads before input contribute ordinary messages, even after instructions",
+		name: "a leading summary supplies input and later heads skip old markers and folded results",
 		entries: [
 			systemEntry(1, "prompt"), entry(2, PI_ENTRY.reset, { head: 2 }),
-			entry(3, "app.start", { head: 3, model: [{ role: "user", content: "opening" }, CALL_A] }),
-			entry(4, "app.boundary", { head: 3, model: [{ ...RESULT_A, isError: true }] }),
-			resultEntry(5, RESULT_A),
+			{ ...userEntry(3, "opening"), kind: "app.start", head: 3 },
+			assistantEntry(4, CALL_A), entry(5, "app.head", { head: 3 }), resultEntry(6, RESULT_A),
+			userEntry(7, "kept"), { ...userEntry(8, "new"), head: 5 },
 		],
 		items: [
 			{ kind: "instructions", text: "prompt" },
 			{ kind: "user", parts: [{ kind: "text", text: "opening" }] },
 			callItem("succeeded"),
-			{ kind: "head", first_kept: 1 },
+			{ kind: "head", first_kept: 2 },
+			{ kind: "user", parts: [{ kind: "text", text: "kept" }] },
+			{ kind: "head", first_kept: 4, summary: "new" },
 		],
 		skipped: { emptyItem: 1 },
 	},
 	{
-		name: "a later call joins an answer but its tool continuation stays separate",
+		name: "a call joins an answer while tool continuation and new instructions separate replies",
 		entries: [
 			userEntry(1, "read"),
 			assistantEntry(2, { ...CALL_A, content: [{ type: "text", text: "starting" }] }),
 			assistantEntry(3, CALL_A), entry(4, "app.head", { head: 3 }), resultEntry(5, RESULT_A),
 			assistantEntry(6, { ...CALL_A, content: [{ type: "text", text: "done" }] }),
+			systemEntry(7, "be brief"), assistantEntry(8, CALL_A),
 		],
 		items: [
 			{ kind: "user", parts: [{ kind: "text", text: "read" }] },
@@ -316,20 +284,8 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 			] },
 			{ kind: "head", first_kept: 1 },
 			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "text", text: "done" }] },
-		],
-	},
-	{
-		name: "keeping a folded result without its call does not bring the call back into context",
-		entries: [
-			assistantEntry(1, CALL_A),
-			resultEntry(2, RESULT_A),
-			userEntry(3, "kept"),
-			entry(4, PI_ENTRY.compaction, { head: 2 }),
-		],
-		items: [
-			callItem("succeeded"),
-			{ kind: "user", parts: [{ kind: "text", text: "kept" }] },
-			{ kind: "head", first_kept: 1 },
+			{ kind: "instructions", text: "be brief" },
+			callItem("lost"),
 		],
 	},
 	{
@@ -431,6 +387,20 @@ for (const stopReason of ["aborted", "error", "deferred"] as const) {
 	});
 }
 
+test("PID-1 only a single text summary or no messages can accompany a head", () => {
+	for (const model of [
+		[{ ...RESULT_A, content: [{ type: "text", text: "unmatched" }] }], [CALL_A], [{ ...CALL_A, stopReason: "error" }],
+		[{ role: "user", content: "opening" }, CALL_A], [{ role: "system", content: "prompt" }],
+		[{ role: "user", content: "one" }, { role: "user", content: "two" }],
+		[{ role: "user", content: [{ type: "image", mimeType: "image/png", data: "AA==" }] }],
+	] as const) {
+		const head = entry(2, "app.head", { head: 2, model });
+		for (const entries of [[userEntry(1, "first"), head], [head]]) {
+			assert.throws(() => translate(entries), /Rui cannot represent .*entry 2.*unsealed/i);
+		}
+	}
+});
+
 for (const kind of ["app.boundary", PI_ENTRY.user, PI_ENTRY.reset, PI_ENTRY.compaction]) {
 	for (const head of [2, 3]) {
 		for (const summary of [undefined, "handoff"]) {
@@ -452,6 +422,12 @@ for (const kind of ["app.boundary", PI_ENTRY.user, PI_ENTRY.reset, PI_ENTRY.comp
 		}
 	}
 }
+
+test("PID-1 a leading reset leaves an earlier call without its late result", () => {
+	const translated = translate([assistantEntry(1, CALL_A), entry(2, PI_ENTRY.reset, { head: 2 }), resultEntry(3, RESULT_A)]);
+	assert.deepEqual(translated.items, [callItem("lost")]);
+	assert.deepEqual(fired(translated.skipped), { emptyItem: 1, unmatchedResult: 1 });
+});
 
 const OPTIONS: PiImportOptions = {
 	namespace: "maps", context: "the caller's context", pageSize: 2,
@@ -478,6 +454,13 @@ test("PID-3 a conversation reads through Storage's own paged scans, ascending, w
 	assert.deepEqual(fired(read.skipped), {});
 	assert.equal(storage.calls.get(7), 2, "four entries read two at a time");
 	assert.deepEqual(new Set(storage.contexts), new Set(["the caller's context"]));
+});
+
+test("PID-3 an unsupported head stops its whole page before any of its items are sent", async () => {
+	const storage = new FakePiStorage({ 1: [userEntry(1, "first"), { ...assistantEntry(2, CALL_A), head: 2 }] });
+	const read = readConversation(storage, 1, OPTIONS);
+	await assert.rejects(read.items[Symbol.asyncIterator]().next(), /cannot represent .*entry 2/i);
+	assert.equal(read.scan, null);
 });
 
 test("a completed scan distinguishes empty history from interrupted or inconsistent reads", async () => {
@@ -514,6 +497,8 @@ test("PID-6 the default release is the installed pi-durable or the release this 
 	assert.equal(piDurableVersion(), `pi-durable-${PI_DURABLE_TARGET}`);
 });
 
+const RECOVERY = /same pi-durable release and translation version.*unfinished.*importConversation.*new namespace.*sealed/is;
+
 test("PID-6 an older translation cannot resume even when the caller pins the Pi release", async () => {
 	for (const options of [OPTIONS, { ...OPTIONS, version: "pi-durable-1.3.0" }]) {
 		const storage = new FakePiStorage({ 7: [userEntry(1, "first"), userEntry(2, "second")] });
@@ -530,7 +515,7 @@ test("PID-6 an older translation cannot resume even when the caller pins the Pi 
 			},
 		};
 		await assert.rejects(importConversation(host, storage, 7, options), {
-			name: "RuiRequestError", code: "source_format_changed", message: /start the import again/i,
+			name: "RuiRequestError", code: "source_format_changed", message: RECOVERY,
 		});
 		assert.equal(storage.calls.size, 0);
 	}
@@ -556,6 +541,7 @@ test("PID-8 --help prints the usage and runs nothing", async () => {
 	let printed = "";
 	assert.equal(await main(["--help"], (text) => { printed += text; }), 0);
 	assert.match(printed, /^Usage: npx ruicode-pi-durable-import/);
+	assert.match(printed, RECOVERY);
 	assert.equal(await main(["--nope"], (text) => { printed = text; }), 2);
 	assert.match(printed, /^unknown argument --nope/);
 });
@@ -578,4 +564,16 @@ test("PID-9 the run's report names each conversation, each failure and every rea
 		"conversation 4: not imported: the storage stopped",
 		"2 sealed, 1 still open, 1 failed, skipped entries customKind=2, parts or edits reasoning=1",
 	]);
+	const refused = new RuiRequestError("invocation_error", "source_format_changed", "start again");
+	class Counted extends Error {
+		readonly rows = 7n;
+		toJSON() { return { rows: String(this.rows) }; }
+	}
+	assert.deepEqual(JSON.parse(json({ ...run, failed: [...run.failed, { conversationId: 5, error: refused }, { conversationId: 6, error: new Counted("full") }] })), {
+		...JSON.parse(JSON.stringify(run)), failed: [
+			{ conversationId: 4, error: { message: "the storage stopped" } },
+			{ conversationId: 5, error: { ...JSON.parse(JSON.stringify(refused)), message: refused.message } },
+			{ conversationId: 6, error: { rows: "7" } },
+		],
+	});
 });

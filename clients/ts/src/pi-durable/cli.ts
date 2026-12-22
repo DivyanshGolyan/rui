@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { Rui, type ClientOptions, type HostSettings } from "../client.ts";
 import type { SessionCreate } from "../sessions.ts";
 import type { PiStorage } from "./storage.ts";
-import { importAll, type PiConversationImport, type PiImportAll } from "./import.ts";
+import { importAll, RESUME_GUIDANCE, type PiConversationImport, type PiImportAll } from "./import.ts";
 import { ENTRY_SKIPS, PART_SKIPS, type PiSkipped } from "./transcript.ts";
 
 /** What a plan module's default export returns: everything one import run needs. */
@@ -34,8 +34,7 @@ type PlanModule = { readonly default?: PiImportPlan | (() => PiImportPlan | Prom
 const USAGE = `Usage: npx ruicode-pi-durable-import --plan <file> [--namespace <name>] [--json]
 
 Imports every conversation of a pi-durable storage into its own Rui Session, once per
-namespace. Each conversation keeps its Session on every later run, so a run that stopped
-resumes where it left off.
+namespace. ${RESUME_GUIDANCE}
 
   --plan <file>         A module whose default export is the import plan, or a function
                         that opens one: { storage, context, settings, session, namespace }.
@@ -90,6 +89,10 @@ export function report(run: PiImportAll): string[] {
 	return lines;
 }
 
+export function json(run: PiImportAll): string {
+	return JSON.stringify(run, (_key, value: unknown) => value instanceof Error ? { ...value, message: value.message } : value);
+}
+
 function describe(imported: PiConversationImport): string {
 	const state = !imported.sealed ? `open at ${imported.landed} items`
 		: imported.scan === null ? "already imported" : `sent ${imported.sent} items, ${imported.landed} landed`;
@@ -137,7 +140,7 @@ export async function main(argv: readonly string[], write: (text: string) => voi
 	if ("error" in outcome) throw outcome.error;
 	if (closeFailure !== undefined) throw closeFailure;
 	const run = outcome.run;
-	write(parsed.json ? `${JSON.stringify(run)}\n` : `${report(run).join("\n")}\n`);
+	write(parsed.json ? `${json(run)}\n` : `${report(run).join("\n")}\n`);
 	return run.failed.length === 0 && run.conversations.every((imported) => imported.sealed) ? 0 : 1;
 }
 

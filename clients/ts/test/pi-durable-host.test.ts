@@ -160,8 +160,8 @@ test("PID-12 only the newest head's text reaches the next request when both keep
 		const storage = new FakePiStorage({ 1: [
 			userEntry(1, "initial"), assistantEntry(2, reply("answer 1")),
 			userEntry(3, "retained"), assistantEntry(4, reply("answer 2")),
-			{ id: 5, conversationId: 1, kind: "app.head", head: 3, model: [reply("old"), { role: "user", content: "summary" }] },
-			{ id: 6, conversationId: 1, kind: "app.head", head: 3, model: [{ role: "user", content: "new" }, reply("summary")] },
+			{ ...userEntry(5, "old summary"), kind: "app.head", head: 3 },
+			{ ...userEntry(6, "new summary"), kind: "app.head", head: 3 },
 			userEntry(7, "later"), assistantEntry(8, reply("answer 3")),
 		] });
 		const imported = await importConversation(host.rui, storage, 1, options(host.session));
@@ -169,7 +169,7 @@ test("PID-12 only the newest head's text reaches the next request when both keep
 		assert.equal(imported.landed, 8);
 		const request = await firstModelCall(host, provider, imported.session, t);
 		assert.deepEqual(rowsOfContext(request, new Set()), [
-			["user", "initial"], ["user", "retained"], ["assistant", "new\n\nsummary"],
+			["user", "initial"], ["user", "retained"], ["assistant", "new summary"],
 			["user", "later"], ["assistant", "answer 3"], ["user", "carry on"],
 		]);
 	});
@@ -202,11 +202,23 @@ for (const [leadingHead, api, model, keep] of [
 	});
 }
 
-test("PID-12 a leading assistant without input explains the refusal", { skip }, async (t) => {
-	await withHost(t, async (host) => {
-		const storage = new FakePiStorage({ 1: [{ ...assistantEntry(1, reply("alone")), head: 1 }] });
-		await assert.rejects(importConversation(host.rui, storage, 1, options(host.session)), {
-			code: "nothing_to_answer", message: /assistant.*no (user )?input/i,
+test("PID-12 refusals leave the landed prefix in order and later conversations still seal", { skip }, async (t) => {
+	await withHost(t, async ({ rui, session }) => {
+		const first = userEntry(1, "first");
+		const storage = new FakePiStorage({
+			1: [assistantEntry(1, reply("alone"))],
+			2: [first, assistantEntry(2, reply("one")), systemEntry(3, "be brief"), assistantEntry(4, reply("two"))],
+			3: [first, { ...assistantEntry(2, reply("unsupported")), head: 2 }],
+			4: [first],
 		});
+		const run = await importAll(rui, storage, options(session));
+		assert.deepEqual(run.failed.map((failure) => failure.conversationId), [1, 2, 3]);
+		assert.match(String(run.failed[0]!.error), /assistant.*no (user )?input.*nothing_to_answer/i);
+		assert.match(String(run.failed[1]!.error), /instructions.*nothing_to_answer/i);
+		assert.match(String(run.failed[2]!.error), /Rui cannot represent .*entry 2.*unsealed/i);
+		assert.deepEqual(await historyOf(rui, await sessionOf(rui, session, 2), t), [["user", "first"], ["assistant", "one"]]);
+		const refused = rui.getSession(await sessionOf(rui, session, 3));
+		await assert.rejects(refused.send("continue", { idempotencyKey: "wake" }), { code: "session_importing" });
+		assert.deepEqual(run.conversations.map(({ conversationId, sealed }) => [conversationId, sealed]), [[4, true]]);
 	});
 });

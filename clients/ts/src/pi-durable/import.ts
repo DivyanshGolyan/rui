@@ -10,6 +10,10 @@ import { addSkipped, noneSkipped, PiTranslator, type PiScan, type PiSkipped } fr
 const PAGE = 256;
 const TRANSLATION_VERSION = 4;
 
+export const RESUME_GUIDANCE = `Resuming requires the same pi-durable release and translation version, and a
+conversation that nothing has added to since. If any of them changes, restart only unfinished imports. Call importConversation with each
+conversation ID and a new namespace. The CLI would also copy sealed conversations.`;
+
 /** What this spoke needs of a Host: a Session by idempotency key, and the import driver over the
  * three doors. `Rui` has both. */
 export interface PiImportHost {
@@ -159,7 +163,7 @@ export function readConversation(storage: PiStorage, conversationId: number, opt
 			options.signal?.throwIfAborted();
 			const page = await storage.scanEntries({ conversationId, order: "ascending" }, limit, cursor, options.context);
 			scanned += page.items.length;
-			for (const entry of page.items) yield* translator.push(entry);
+			yield* page.items.flatMap((entry) => translator.push(entry));
 			if (page.next === undefined) break;
 			cursor = page.next;
 		}
@@ -199,10 +203,10 @@ export async function importConversation(
 		...(signal === undefined ? {} : { signal }),
 	}).catch((error: unknown) => {
 		if (error instanceof RuiRequestError && error.code === "nothing_to_answer") {
-			throw new RuiRequestError(error.type, error.code, `The assistant reply in pi-durable conversation ${conversationId} (${key}) has no user input to answer. [${error.code}]`);
+			throw new RuiRequestError(error.type, error.code, `The assistant reply in pi-durable conversation ${conversationId} (${key}) has no user input left to answer. Rui cannot join replies across a change of instructions. [${error.code}]`);
 		}
 		if (error instanceof RuiRequestError && error.code === "source_format_changed") {
-			throw new RuiRequestError(error.type, error.code, `The source format of pi-durable conversation ${conversationId} (${key}) changed. Sealed imports are unchanged. If unfinished, start the import again in a new namespace. [${error.code}]`);
+			throw new RuiRequestError(error.type, error.code, `The source format of pi-durable conversation ${conversationId} (${key}) changed. Sealed imports are unchanged. ${RESUME_GUIDANCE} [${error.code}]`);
 		}
 		throw error;
 	});
