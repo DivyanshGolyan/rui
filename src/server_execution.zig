@@ -1296,11 +1296,11 @@ fn drainHomes(native: *NativeTurn, homes: []Home) void {
                 run.shared.lifecycle.fenceDispatch("lane shutdown", err);
             };
             if (unit.idle() and !run.shared.store.isFenced()) {
-                const started = unit.startFailure() catch |err| {
+                _ = unit.startFailure() catch |err| {
                     run.shared.lifecycle.fenceDispatch("terminal shutdown", err);
                     continue;
                 };
-                if (started) sweep.pending(unit);
+                sweep.pending(unit);
             }
         }
         if (!sweep.busy()) break;
