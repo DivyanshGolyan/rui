@@ -4034,12 +4034,16 @@ const TwoLane = struct {
     ids: [2]change_ring.Id,
 };
 
+fn configurePendingSession(storage: *Store, tmp: *std.testing.TmpDir, home: u8, comptime name: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+    const session = try store_testing.configureTestSessionHomedOn(storage, home, store_core.compiled_lanes, name);
+    try submitTestMessage(storage, tmp, name ++ "-message", name ++ "-message", session.slice(), "q");
+    return session;
+}
+
 fn openTwoLaneSessions(storage: *Store, tmp: *std.testing.TmpDir) !TwoLane {
     try store_testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    const first = try store_testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, "set-lane-a");
-    const second = try store_testing.configureTestSessionHomedOn(storage, 1, store_core.compiled_lanes, "set-lane-b");
-    try submitTestMessage(storage, tmp, "set-lane-message-a", "set-lane-message-a", first.slice(), "q");
-    try submitTestMessage(storage, tmp, "set-lane-message-b", "set-lane-message-b", second.slice(), "q");
+    const first = try configurePendingSession(storage, tmp, 0, "set-lane-a");
+    const second = try configurePendingSession(storage, tmp, 1, "set-lane-b");
     _ = try storage.dispatchWork(false, .fromFree(2, true));
     try std.testing.expect(storage.bindTo(&first.slice()[0..change_ring.id_bytes].*).current());
     try std.testing.expect(storage.bindTo(&second.slice()[0..change_ring.id_bytes].*).current());
@@ -4218,4 +4222,26 @@ test "store.mysql set admission serves a distrusted lane by fallback" {
     var batch: Store.ModelAdmissions = .{ .out = &out };
     try std.testing.expectEqual(@as(usize, 2), try admitSetCall(&storage, &batch));
     try expectOnePerLane(&two.ids, batch.items());
+}
+
+test "store.mysql cohort write binds each lane's pending admissions through the Session order index" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    const two = try openTwoLaneSessions(&storage, &tmp);
+    defer storage.close() catch unreachable;
+    const same_lane = try configurePendingSession(&storage, &tmp, 0, "set-lane-c");
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{two.second.slice()}));
+    const Bind = model_admission_domain.bind_admissions;
+    var bytes: [Bind.Args.bufferBytes(2)]u8 = undefined;
+    var rows: Bind.Args.Slice = .init(&bytes);
+    rows.add(.{ .turn_id = 1, .session = two.ids[0], .cutoff = 1 });
+    rows.add(.{ .turn_id = 1, .session = same_lane.slice()[0..change_ring.id_bytes].*, .cutoff = 1 });
+    var buffer: [16384]u8 = undefined;
+    const plan = try @import("../mysql_testing.zig").planStatement(&storage, Bind, .{rows.args().rows}, &buffer);
+    errdefer std.debug.print("MySQL plan for the cohort bind:\n{s}", .{plan});
+    try std.testing.expect(std.mem.indexOf(u8, plan, "Index lookup on admission using admission_session_order (session_ref=batch.`session`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan, "scan on admission") == null);
 }
