@@ -1028,7 +1028,7 @@ const Home = struct {
         const paused = native.turnsPaused();
         const capacity = native.dispatchCapacity();
         const found = lane.ready.answers(lane.admissionGate(), paused, capacity).kept();
-        if (found.mcp or found.core_call or found.retry) return error.UnsupportedMultiLaneWork;
+        if (found.mcp or found.core_call or (found.retry and lane.needsRetryRecovery())) return error.UnsupportedMultiLaneWork;
         const kind: store_module.ModelAdmissionKind = if (found.message and (home.prefer_message or !found.continuation))
             (if (paused) .open_turn_message else .message)
         else if (found.continuation) .tool_continuation else return false;
@@ -1348,7 +1348,7 @@ fn dispatchHomes(native: *NativeTurn, homes: []Home, schedule: anytype) !void {
     var rotation: independent.Rotation = .{};
     var cleanup = native.now();
     while (!native.executionEnding()) {
-        if (comptime @TypeOf(schedule) != @TypeOf(null)) if (try schedule.tick(native, homes)) return;
+        if (comptime @TypeOf(schedule) != @TypeOf(null)) if (try schedule.beforeSweep(native, homes)) return;
         lifecycle.resetDispatchWake();
         if (run.shared.store.isFenced() or run.shared.store.redoPending()) return error.StoreFenced;
         _ = native.releasePauses();
@@ -4475,7 +4475,7 @@ fn settleAnswered(
 ) TransferEnd {
     const active = &slot.provider;
     const owner = active.owner;
-    const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
+    const answered: AnsweredAttempt = .init(owner, &active.transfer);
     const report = workspace.provider_failure.report;
     if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, report, active.rejection.refresh_once, answered_response, evidence)) return .moved_on;
     const record: store_module.ModelFailure = if (plan.rejected)
@@ -4553,7 +4553,7 @@ fn retainedScratchNext(retained: named_scratch.Owner) @FieldType(SuccessfulCompl
 
 noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rejected: *RejectedCompletion, http_status: u16) void {
     const owner = slot.provider.owner;
-    const answered: AnsweredAttempt = .{ .run = run, .owner = owner, .request_id = rejected.request_id };
+    const answered: AnsweredAttempt = .{ .owner = owner, .request_id = rejected.request_id };
     const response = &rejected.response;
     var response_owned = true;
     defer if (response_owned) response.deinit();
@@ -4586,7 +4586,7 @@ const Interpreted = union(enum) {
 noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *ProviderSlot, http_status: u16) Interpreted {
     const owner = active.owner;
     const structured_output = active.transfer.hasStructuredOutput();
-    const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
+    const answered: AnsweredAttempt = .init(owner, &active.transfer);
     var openai_model: protocol.Bounded(protocol.max_model_bytes) = .{};
     openai_model.set(active.transfer.observedModel()) catch unreachable;
     var x_openai_model: protocol.Bounded(protocol.max_model_bytes) = .{};
@@ -4852,7 +4852,12 @@ fn scratchUnavailable(
     }
     stderr.print("rui: response {t} acquisition failed for operation {d}: {s}\n", .{ scratch, answered.owner.binding.operation_id, @errorName(err) });
     const capture = retainFailedResponse(run, rejected, answered.retention(scratch.exhausted(), null, http_status));
-    answered.fail(scratch.exhausted(), .empty, .ordinary, answered.outputEvidence(.{ .storage = .unavailable }, http_status, capture));
+    settleFailure(run, answered.owner.token, answered.owner.binding, .{ .correlated = .{
+        .code = scratch.exhausted(),
+        .request_id = answered.request_id,
+        .report = .empty,
+        .evidence = answered.outputEvidence(.{ .storage = .unavailable }, http_status, capture),
+    } }, .ordinary);
     return .{ .model = .none, .next = .cleanup };
 }
 
@@ -4976,23 +4981,13 @@ fn shutdownExecution(run: *Run, workspace: *Workspace) void {
 }
 
 const AnsweredAttempt = struct {
-    run: *Run,
     owner: AttemptOwner,
     request_id: protocol.Bounded(256),
 
-    fn init(run: *Run, owner: AttemptOwner, transfer: *const provider.Transfer) AnsweredAttempt {
+    fn init(owner: AttemptOwner, transfer: *const provider.Transfer) AnsweredAttempt {
         var request_id: protocol.Bounded(256) = .{};
         request_id.set(transfer.requestId()) catch unreachable;
-        return .{ .run = run, .owner = owner, .request_id = request_id };
-    }
-
-    fn fail(self: *const AnsweredAttempt, code: []const u8, report: failure_report.Report, disposition: store_module.ModelFailureClass, evidence: diagnostics.Evidence) void {
-        settleFailure(self.run, self.owner.token, self.owner.binding, .{ .correlated = .{
-            .code = code,
-            .request_id = self.request_id,
-            .report = report,
-            .evidence = evidence,
-        } }, disposition);
+        return .{ .owner = owner, .request_id = request_id };
     }
 
     fn rejection(self: *const AnsweredAttempt, code: []const u8, diagnostic: []const u8, report: failure_report.Report) store_module.ModelFailure {
@@ -7750,7 +7745,7 @@ test "lane scratch keeps an armed settlement's extra lane mapped until settlemen
     try std.testing.expect(budget.charge(response_bytes));
     const response_file = try tmp.dir.createFile(io, "response", .{ .read = true });
     lane.arm(.{
-        .answered = .{ .run = undefined, .owner = undefined, .request_id = .{} },
+        .answered = .{ .owner = undefined, .request_id = .{} },
         .http_status = 200,
         .response = .{ .io = io, .file = response_file, .length = 0, .charged = response_bytes, .budget = budget },
     });
@@ -9695,6 +9690,9 @@ test "launch arbitration proves failed model preparation and Bash preparation or
         try std.testing.expect(!unit.reconcile());
         const next = try host.model(0);
         try std.testing.expect(!std.meta.eql(original, execution.CustodyBinding.of(next.binding)));
+        try std.testing.expectEqual(message.reply.accepted.admission_id, next.watch.?.cutoff);
+        unit.lane.finishAttempt(original, null);
+        try std.testing.expect(unit.lane.authorized(next.binding));
         try std.testing.expect(!fixture.storage.isFenced());
     }
 }
@@ -10319,6 +10317,7 @@ const HostSchedule = struct {
 
     const Client = struct {
         service: replies.Replies,
+        wake: DispatchWake.Sender,
         request: wire_request.Request,
         done: std.atomic.Value(bool) = .init(false),
         result: anyerror!void = undefined,
@@ -10326,7 +10325,7 @@ const HostSchedule = struct {
         fn serve(self: *Client) void {
             self.result = self.exchange();
             self.done.store(true, .release);
-            self.service.lifecycle.wakeDispatch();
+            self.wake.signal();
         }
 
         fn exchange(self: *Client) !void {
@@ -10374,10 +10373,6 @@ const HostSchedule = struct {
         return home.link.unit.lane.index == if (self.held) self.slow else self.fast;
     }
 
-    fn pending(unit: *store_module.LaneUnit) store_module.Ticket {
-        return .{ .lane = unit.lane.index, .serial = unit.lane.syncer.askHeld() };
-    }
-
     fn atStall(self: *HostSchedule, unit: *store_module.LaneUnit) bool {
         return switch (self.stall) {
             .admission => unit.phase == .running and unit.work == .admission,
@@ -10397,7 +10392,7 @@ const HostSchedule = struct {
         if (unit.phase == .preflight) self.preflight = true;
         if (unit.phase == .running) switch (unit.work) {
             .admission => if (self.admission == null) {
-                self.admission = pending(unit);
+                self.admission = unit.lane.pendingTicketForTesting();
             },
             .page, .query, .seal => {
                 const round = home.round.?;
@@ -10409,13 +10404,15 @@ const HostSchedule = struct {
             .model => if (self.settlement == null) {
                 const session = try self.sessionFor(unit.work.model.input.binding);
                 try std.testing.expect(session.launched and session.requests == 1 and !session.settled);
-                self.settlement = .{ .proof = pending(unit), .session = session };
+                self.settlement = .{ .proof = unit.lane.pendingTicketForTesting(), .session = session };
             },
             .message => if (self.message == null) {
                 try std.testing.expect(self.preflight);
-                self.message = pending(unit);
+                self.message = unit.lane.pendingTicketForTesting();
             },
-            .failure => return error.UnexpectedHostFailure,
+            .failure => {
+                return error.UnexpectedHostFailure;
+            },
             else => {},
         };
         if (unit.phase == .closing) switch (unit.work) {
@@ -10446,12 +10443,12 @@ const HostSchedule = struct {
         }
     }
 
-    fn tick(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
+    fn beforeSweep(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
         if (server_host.nowNs(std.testing.io) >= self.deadline) return error.HostScheduleTimeout;
         const blocked = &homes[self.slow].link.unit;
         const storage = native.run.shared.store;
         if (!self.held) {
-            if (self.stall == .commit and blocked.phase == .running and blocked.work == .admission and self.slow_proof == null) self.slow_proof = pending(blocked);
+            if (self.stall == .commit and blocked.phase == .running and blocked.work == .admission and self.slow_proof == null) self.slow_proof = blocked.lane.pendingTicketForTesting();
             self.held = self.atStall(blocked);
             if (!self.held) return false;
         }
@@ -10461,6 +10458,7 @@ const HostSchedule = struct {
         if (self.stopping) {
             if (fast.link.unit.phase != .preflight) return false;
             for (&self.loans) |*read| try std.testing.expect(!read.loan.done.isSet());
+            try std.testing.expect(native.run.shared.lifecycle.stopAsked());
             return true;
         }
         try self.observe(native, fast);
@@ -10588,6 +10586,7 @@ const HostSchedule = struct {
         try file.writeStreamingAll(io, "follow up");
         try file.sync(io);
         self.client = .{
+            .wake = host.lifecycle.dispatchSender(),
             .service = replies.Replies.init(replies.testing_parts.sharedOf(&host), replies.testing_parts.factsOf(&host), &owner),
             .request = .{ .message = try store_module.testing.completeMessage("client-follow-up", &self.sessions[0].id, file, "follow up") },
         };
@@ -10610,7 +10609,7 @@ const HostSchedule = struct {
         }
         try std.testing.expectEqual(0, owner.custody.occupied());
         try std.testing.expectEqual(0, run.slots.status().occupied);
-        try std.testing.expect(host.lifecycle.launchAllowed());
+        try std.testing.expect(host.lifecycle.endsAsAsked());
         try self.check(&storage);
     }
 };

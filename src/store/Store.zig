@@ -160,7 +160,7 @@ pub const Store = struct {
     pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, MailBinding) anyerror!?skills_domain.MessageCapture;
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults) anyerror!void,
-        submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
+        submit_message: *const fn (*Store, MessageDispatch, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
         finish_parked: *const fn (*Store) anyerror!void,
@@ -1669,16 +1669,10 @@ pub const Store = struct {
             .reply = &reply,
             .receipt = receipt,
         };
-        if (self.lanes().len > 1) {
-            const session = command.session.slice();
-            var client: LaneMessage = .{ .input = input, .faults = faults };
-            const posted = self.bindToRef(session).post(&client.loan, session, dispatch) catch |err| switch (err) {
-                error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
-                else => return .infrastructure_failure,
-            };
-            if (posted) return reply;
-        }
-        self.mail.submit_message(self, input, faults) catch return .infrastructure_failure;
+        self.mail.submit_message(self, dispatch, input, faults) catch |err| switch (err) {
+            error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
+            else => return .infrastructure_failure,
+        };
         return reply;
     }
 
@@ -4477,15 +4471,7 @@ pub const Launch = struct {
 
 const Authority = union(enum) {
     session: change_ring.Id,
-    model: AttemptBinding,
-    action: ActionAttemptBinding,
-
-    fn live(binding: attempt.LaunchBinding) Authority {
-        return switch (binding) {
-            .model => |model| .{ .model = model },
-            .action => |action| .{ .action = action },
-        };
-    }
+    live_action: ActionAttemptBinding,
 };
 
 const Inbox = struct {
@@ -4528,6 +4514,19 @@ pub const Lane = struct {
         return true;
     }
 
+    pub fn pendingTicketForTesting(lane: *Lane) Ticket {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        return Store.ticketOf(lane, lane.syncer.askHeld());
+    }
+
+    pub fn needsRetryRecovery(lane: *Lane) bool {
+        for (lane.ready.set.retrySessions()) |session| {
+            const launch = lane.sessionLaunch(session) orelse return true;
+            if (launch.binding != .model) return true;
+        }
+        return false;
+    }
+
     pub fn selectSession(lane: *Lane, session: change_ring.Id) void {
         lane.inbox.protected.putAssumeCapacityNoClobber(.{ .session = session }, null);
     }
@@ -4561,7 +4560,7 @@ pub const Lane = struct {
 
     fn handedOff(lane: *Lane, launch: *Launch, event: Launch.Event) void {
         std.debug.assert(launch.accepts(event));
-        const move = !launch.started() and event != .open;
+        const move = launch.binding == .action and !launch.started() and event != .open;
         launch.state = switch (event) {
             .submit => .live,
             .open => .opened,
@@ -4572,16 +4571,21 @@ pub const Lane = struct {
             const protected = &lane.inbox.protected;
             const removed = protected.remove(.{ .session = saved.binding.session() });
             std.debug.assert(removed);
-            protected.putAssumeCapacityNoClobber(.live(saved.binding), saved);
+            protected.putAssumeCapacityNoClobber(.{ .live_action = saved.binding.action }, saved);
         }
     }
 
+    fn sessionLaunch(lane: *Lane, session: change_ring.Id) ?Launch {
+        return lane.inbox.protected.get(.{ .session = session }) orelse null;
+    }
+
     fn authority(lane: *Lane, binding: attempt.LaunchBinding) ?Authority {
-        const live = Authority.live(binding);
-        if (lane.inbox.protected.contains(live)) return live;
-        const key = Authority{ .session = binding.session() };
-        const saved = (lane.inbox.protected.get(key) orelse return null) orelse return null;
-        return if (std.meta.eql(saved.binding, binding)) key else null;
+        if (binding == .action) {
+            const live = Authority{ .live_action = binding.action };
+            if (lane.inbox.protected.contains(live)) return live;
+        }
+        const saved = lane.sessionLaunch(binding.session()) orelse return null;
+        return if (std.meta.eql(saved.binding, binding)) .{ .session = binding.session() } else null;
     }
 
     pub fn authorized(lane: *Lane, binding: anytype) bool {
@@ -4590,8 +4594,8 @@ pub const Lane = struct {
 
     pub fn pendingLaunch(lane: *Lane, session: []const u8) ?attempt.LaunchBinding {
         if (lane.unit == null or session.len != change_ring.id_bytes) return null;
-        const saved = (lane.inbox.protected.get(.{ .session = session[0..change_ring.id_bytes].* }) orelse return null) orelse return null;
-        return saved.binding;
+        const saved = lane.sessionLaunch(session[0..change_ring.id_bytes].*) orelse return null;
+        return if (saved.started()) null else saved.binding;
     }
 
     pub fn finishAttempt(lane: *Lane, binding: attempt.LaunchBinding, next: ?ActionAttemptAdmission) void {
@@ -4616,7 +4620,7 @@ pub const Lane = struct {
         _ = lane.inbox.protected.remove(key);
     }
 
-    fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
+    pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         client.done.waitUncancelable(lane.host.io);
         try client.result;
