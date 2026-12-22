@@ -1908,6 +1908,11 @@ test "every accepted control publishes exactly one hint before reply handling" {
             std.testing.allocator.rawFree(memory, alignment, ret_addr);
         }
     };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.hostSchedule.open(&storage, &tmp);
+    defer store_module.testing.hostSchedule.close(&storage);
     var covered: std.EnumSet(command_spec.CommandKind) = .empty;
     inline for (comptime std.meta.tags(command_spec.CommandKind)) |kind| {
         if (comptime !command_spec.spec(kind).is_control) continue;
@@ -1930,7 +1935,7 @@ test "every accepted control publishes exactly one hint before reply handling" {
                         .io = std.testing.io,
                         .allocator = std.testing.allocator,
                         .lease = undefined,
-                        .store = undefined,
+                        .store = &storage,
                     };
                     var host_parts: TestParts = undefined;
                     host_parts.attach(&host, undefined);
