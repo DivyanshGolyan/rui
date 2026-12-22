@@ -4472,6 +4472,16 @@ pub const Lane = struct {
         return std.meta.eql(lane.inbox.protected.get(binding.session) orelse return false, Authority.forBinding(binding));
     }
 
+    pub fn finishAttempt(lane: *Lane, binding: anytype, next: ?ActionAttemptBinding) void {
+        lane.inbox.mutex.lockUncancelable(lane.host.io);
+        defer lane.inbox.mutex.unlock(lane.host.io);
+        if (!lane.authorized(binding)) return;
+        if (next) |action| {
+            std.debug.assert(std.mem.eql(u8, &binding.session, &action.session));
+            lane.inbox.protected.getPtr(binding.session).?.* = Authority.forBinding(action);
+        } else std.debug.assert(lane.inbox.protected.remove(binding.session));
+    }
+
     pub fn releaseSession(lane: *Lane, session: change_ring.Id) void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);

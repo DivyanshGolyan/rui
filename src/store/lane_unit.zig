@@ -9,6 +9,8 @@ const Step = core.SetItem;
 const Client = core.LaneLoan;
 const Submit = @import("domain/command.zig").SubmitMessage;
 const transition = @import("transition.zig");
+const model = @import("domain/model_settlement.zig");
+const Bounded = @import("../bounded.zig").Bounded;
 const action = @import("domain/action.zig");
 
 const ContentReader = @import("domain/content.zig").ContentReader;
@@ -96,6 +98,40 @@ const Admission = struct {
     }
 };
 
+const Terminal = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    allocator: std.mem.Allocator,
+    input: Unit.Failure,
+    code: Bounded(96) = .{},
+    detail: Bounded(512) = .{},
+
+    fn own(self: *Terminal) !void {
+        switch (self.input) {
+            .action => |*a| {
+                try self.detail.set(a.result.value.text);
+                a.result.value.text = self.detail.slice();
+            },
+            .model => |*m| {
+                try self.code.set(m.failure.code());
+                if (m.failure.diagnostic()) |detail| try self.detail.set(detail);
+                switch (m.failure) {
+                    .uncorrelated => |*code| code.* = self.code.slice(),
+                    .rejected => |*r| {
+                        r.code = self.code.slice();
+                        r.diagnostic = self.detail.slice();
+                    },
+                    inline else => |*r| r.code = self.code.slice(),
+                }
+            },
+        }
+    }
+
+    fn destroy(node: *std.DoublyLinkedList.Node) void {
+        const self: *Terminal = @fieldParentPtr("node", node);
+        self.allocator.destroy(self);
+    }
+};
+
 pub const Unit = struct {
     lane: *Lane,
     phase: Lane.Phase = .idle,
@@ -103,6 +139,44 @@ pub const Unit = struct {
     closing: core.GroupCommit = undefined,
     group: core.BatchExecutor.Begun = undefined,
     work: Work = undefined,
+    failures: std.DoublyLinkedList = .{},
+    saving_failure: bool = false,
+
+    pub const Failure = union(enum) {
+        action: Store.ActionSettleItem,
+        model: struct { binding: core.AttemptBinding, failure: model.ModelFailure, disposition: model.ModelFailureClass, faults: core.Faults },
+    };
+
+    pub fn queueFailure(u: *Unit, allocator: std.mem.Allocator, failure: Failure) !void {
+        const node = try allocator.create(Terminal);
+        errdefer allocator.destroy(node);
+        node.* = .{ .allocator = allocator, .input = failure };
+        try node.own();
+        u.failures.append(&node.node);
+    }
+
+    pub fn startFailure(u: *Unit) !bool {
+        assert(u.idle());
+        const node: *Terminal = @fieldParentPtr("node", u.failures.first orelse return false);
+        switch (node.input) {
+            .action => |a| try u.settleAction(a),
+            .model => |*m| {
+                assert(u.lane.homes(&m.binding.session));
+                u.select(.failure);
+                const f = &u.work.failure;
+                u.beginStep(f.run.setItem(u.lane, &f.t, &.{
+                    .entry = &f.run.entry,
+                    .floor = u.lane.reportScratch(@import("domain/history_floor.zig").FloorSearch),
+                    .io = u.lane.host.io,
+                    .binding = m.binding,
+                    .failure = &m.failure,
+                    .disposition = &m.disposition,
+                }, m.faults));
+            },
+        }
+        u.saving_failure = true;
+        return true;
+    }
 
     const Work = union(enum) {
         survey: Survey,
@@ -114,6 +188,7 @@ pub const Unit = struct {
         page: history.PageUnit,
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
         seal: struct { t: history.RecordSeal, input: history.RecordSeal.Input, run: transition.Run(history.RecordSeal) },
+        failure: struct { t: model.SettleFailure, run: transition.Run(model.SettleFailure) },
         model: Store.OutputUnit,
         action: Store.ActionUnit,
     };
@@ -156,6 +231,7 @@ pub const Unit = struct {
     pub const Result = union(enum) {
         survey: anyerror!void,
         client,
+        failure: anyerror!void,
         arguments: struct { reader: *ContentReader, start: u64, length: usize, result: anyerror!void },
         admission: struct { saved: []admission.AttemptAdmission, result: anyerror!usize, fallback: bool },
         page,
@@ -166,7 +242,17 @@ pub const Unit = struct {
 
     pub fn completion(u: *Unit) Result {
         assert(u.idle());
+        if (u.saving_failure) {
+            u.saving_failure = false;
+            defer Terminal.destroy(u.failures.popFirst().?);
+            return .{ .failure = switch (u.work) {
+                .failure => |*f| f.run.setAnswer(u.step),
+                .action => |*a| if (a.run.setAnswer(u.step)) |_| {} else |err| err,
+                else => unreachable,
+            } };
+        }
         return switch (u.work) {
+            .failure => unreachable,
             .survey => |*s| .{ .survey = s.result },
             .preflight, .message => .client,
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
@@ -188,6 +274,7 @@ pub const Unit = struct {
 
     pub fn detach(u: *Unit) void {
         assert(u.idle());
+        while (u.failures.popFirst()) |node| Terminal.destroy(node);
         u.lane.detach();
     }
 
@@ -426,9 +513,12 @@ pub const Unit = struct {
         }
         u.enterPhase(.idle);
         switch (u.work) {
-            .action => |*a| lane.releaseSession(a.input.binding.session),
+            .action => |*a| if (!step.completion.lost()) lane.finishAttempt(a.input.binding, null),
+            .failure => |*f| if (!step.completion.lost()) lane.finishAttempt(f.t.input.binding, null),
             .model => |*m| {
-                if (m.run.setAnswer(step.*) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.input.binding.session);
+                if (m.run.setAnswer(step.*)) |next| {
+                    lane.finishAttempt(m.input.binding, if (next) |saved| saved.permit.binding else null);
+                } else |err| if (err == error.SupersededByControl) lane.finishAttempt(m.input.binding, null);
             },
             .message => |*m| m.caller.finish(lane.host.io, m.run.setAnswer(step.*)),
             .admission => |*a| {
