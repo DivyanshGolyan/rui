@@ -8437,9 +8437,15 @@ test "MCP list freshness refreshes on turn opening and fences only on Store fail
         const continuation = try Dispatch.admit(host, .tool_continuation);
         try std.testing.expectEqual(binding.turn_id, continuation.turn_id);
         try std.testing.expectEqual(null, owner.wakeAt());
-        if (turn == 1) try testing.submitTestMessage(storage, &host.tmp, "join", "join", session.slice(), "continue");
-        try testing.settleItemsForTesting(storage, &host.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
-        if (turn == 1) {
+        try testing.submitTestMessage(storage, &host.tmp, "join", if (turn == 0) "join-alone" else "join-beside-new-turn", session.slice(), "continue");
+        const done = "{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}";
+        try testing.settleItemsForTesting(storage, &host.tmp, continuation, &.{done}, "done");
+        if (turn == 0) {
+            const joined = try Dispatch.admit(host, .message);
+            try std.testing.expectEqual(binding.turn_id, joined.turn_id);
+            try std.testing.expectEqual(null, owner.wakeAt());
+            try testing.settleItemsForTesting(storage, &host.tmp, joined, &.{done}, "done");
+        } else {
             _ = try reloadSession(storage, &host.tmp, io, "new-turn");
             _ = try storage.dispatchWork(false, run.dispatchCapacity());
             const joined = try Dispatch.admit(host, .message);
