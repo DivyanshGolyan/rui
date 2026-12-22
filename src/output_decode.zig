@@ -2963,6 +2963,8 @@ test "MSG-3 a redacted thinking block is copied whole, and a refusal names its c
         .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":2}}\n\n", .report = "cyber: no" },
         .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"other\"}}}\n\n", .report = "other: no" },
         .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"explanation\":\"blocked\"}}}\n\n", .report = "cyber: blocked" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"other\",\"explanation\":null}}}\n\n", .report = "other" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":null}}}\n\n", .report = "no" },
     };
     inline for (cases) |case| {
         const wire = refusal ++ case.update ++ comptime messagesData(messages_stop);

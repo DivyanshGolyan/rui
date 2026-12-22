@@ -749,16 +749,15 @@ fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!v
         .none => .other,
         else => |known| known,
     };
-    var details: @FieldType(Stream, "details") = .{};
+    var details = stream.details;
     if (stop == .refusal) {
-        details.category = try detailCopy(Buffer(max_category_bytes), data, scan, .stop_details_category);
-        details.explanation = try detailCopy(Buffer(max_explanation_bytes), data, scan, .stop_details_explanation);
+        try updateDetail(&details.category, data, scan.value(.stop_details_category));
+        try updateDetail(&details.explanation, data, scan.value(.stop_details_explanation));
     }
     if (stream.phase == .stopping and stream.stop != stop) return reasonError(.contradictory_provider_output);
     try messageUsage(stream, scan);
     stream.stop = stop;
-    if (details.category) |category| stream.details.category = category;
-    if (details.explanation) |explanation| stream.details.explanation = explanation;
+    stream.details = details;
     stream.phase = next;
 }
 
@@ -769,12 +768,15 @@ fn messageUsage(stream: *Stream, scan: *const Scan) anyerror!void {
     stream.output = countOr(try scan.value(.usage_output).once(), stream.output);
 }
 
-fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slot) anyerror!?Buf {
-    const range = (try scan.value(slot).optionalString()) orelse return null;
-    if (range.length > Buf.capacity) return reasonError(.provider_value_too_long);
-    var copy: Buf = .{};
-    copy.set(rangeBytes(data, range));
-    return copy;
+fn updateDetail(detail: anytype, data: []const u8, member: anytype) anyerror!void {
+    if (member.count == 0) return;
+    const range = (try member.optionalString()) orelse {
+        detail.* = null;
+        return;
+    };
+    if (range.length > @TypeOf(detail.*.?).capacity) return reasonError(.provider_value_too_long);
+    detail.* = .{};
+    detail.*.?.set(rangeBytes(data, range));
 }
 
 fn messageStop(stream: *Stream, tail: *[max_completed_bytes]u8, out: *codec_abi.Normalized) anyerror!bool {
