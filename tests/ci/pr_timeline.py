@@ -17,6 +17,7 @@ of review outcomes: formal Codex reviews (findings), Codex receipt comments (no
 findings), the mutable summary at its Code Review completion time, and a
 maintainer's interim-review-state:v1 marker (or an older opus- or sonnet-review-state:v1 one) at its created_at (each interim
 review is a new comment; a later edit, even after the merge, does not move it).
+A marker naming its base commit counts only at the start of its comment; elsewhere it is a quotation.
 Rounds count reviews, receipts and interim markers; the summary is only a
 fallback for a head without a review or receipt. Codex-clean is the time
 of the last outcome before merge when it is clean. This historical timestamp
@@ -176,6 +177,8 @@ def review_outcomes(comments, reviews, number, warn=warning):
                     if state.get("fixed") is True:
                         outcome["fixed"] = True
                     if "base" in state:
+                        if not INTERIM.match(body):
+                            continue
                         outcome["base"] = state["base"]
                 result.append(outcome)
     return sorted(result, key=lambda outcome: instant(outcome["when"]))

@@ -271,6 +271,13 @@ class CoverageTest(unittest.TestCase):
                 self.comments, self.forks = comments, forks
                 self.assertEqual(self.reason() is None, accepted)
 
+    def test_a_quoted_verdict_is_not_a_verdict(self):
+        found, clean = posted(REVIEWED, BEFORE, True, base=BASE), posted(HEAD, AFTER, base=BASE)
+        for lead, accepted in (("", True), ("As posted: ", False), ("> ", False), ("```\n", False)):
+            with self.subTest(lead=lead):
+                self.comments = [found, dict(clean, body=lead + clean["body"])]
+                self.assertEqual(self.reason() is None, accepted)
+
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
         self.comments = [summary(HEAD)]
         self.reviews = [{"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": WHEN, "commit_id": HEAD}]
