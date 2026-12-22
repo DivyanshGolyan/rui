@@ -62,7 +62,6 @@ pub const State = struct {
     app_waits: u64 = 0,
     app_due: ?u64 = null,
     app_closes: u64 = 0,
-    group: Group = .{},
 
     pub fn retryOutlook(self: *const State, now_unix_ms: ?u64) @import("host_drain.zig").RetryOutlook {
         if (self.work) |work| if (!work.found.retry) return .none;
@@ -290,12 +289,12 @@ pub const Group = struct {
     const limit = 16;
     used: u8 = 0,
 
-    pub fn full(self: Group) bool {
-        return self.used == limit;
+    pub fn remaining(self: Group) u8 {
+        return limit - self.used;
     }
 
     pub fn settledResponse(self: *Group) void {
-        std.debug.assert(!self.full());
+        std.debug.assert(self.remaining() != 0);
         self.used += 1;
     }
 
@@ -307,17 +306,18 @@ pub const Group = struct {
 
 pub fn run(state: *State, context: anytype) Outcome {
     if (context.redoPending() and !context.redoLostPass()) return .terminate;
-    const before = state.group.used;
+    const group = context.responseGroup();
+    const before = group.used;
     const outcome = pass(state, context);
-    if (state.group.used == before) state.group.used += 1;
+    if (group.used == before) group.used += 1;
     const end = groupEnd(.{
         .progressed = outcome == .continue_immediately,
         .redo_pending = context.redoPending(),
         .ending = context.executionEnding(),
-        .full = state.group.full(),
+        .full = group.remaining() == 0,
     });
     if (end == null) return outcome;
-    if (!state.group.close(context, end.?) or context.executionEnding()) return .terminate;
+    if (!group.close(context, end.?) or context.executionEnding()) return .terminate;
     if (outcome != .terminate and context.redoPending()) return .continue_immediately;
     return outcome;
 }
@@ -362,7 +362,7 @@ fn pass(state: *State, context: anytype) Outcome {
     if (context.hasTransport()) {
         context.driveTransport() catch return .terminate;
     }
-    if (context.serviceCompletions(&state.group)) made_progress = true;
+    if (context.serviceCompletions()) made_progress = true;
     if (serviceLifecycle(state, context)) made_progress = true;
     const allowance = context.modelPreparationAllowance();
     if (context.advanceModelPreparation(allowance.bytes, allowance.items)) made_progress = true;
@@ -400,6 +400,7 @@ fn timestamp(ns: i96) std.Io.Clock.Timestamp {
 const SlotFacts = struct { free: usize, bash_open: bool, model_open: bool };
 
 const Recording = struct {
+    group: Group = .{},
     lose_at: ?Phase = null,
     stop_on_loss: bool = false,
     redo_pending: bool = false,
@@ -781,13 +782,17 @@ const Recording = struct {
         if (self.drive_fence) return error.Fence;
     }
 
-    fn serviceCompletions(self: *Recording, group: *Group) bool {
+    fn responseGroup(self: *Recording) *Group {
+        return &self.group;
+    }
+
+    fn serviceCompletions(self: *Recording) bool {
         self.record(.completion);
         const before = self.completions_available;
-        while (!group.full() and self.completions_available != 0) {
+        while (self.group.remaining() != 0 and self.completions_available != 0) {
             self.completions_available -= 1;
             self.completions_consumed += 1;
-            group.settledResponse();
+            self.group.settledResponse();
         }
         return before != self.completions_available;
     }
@@ -869,7 +874,7 @@ test "busy passes without responses share one group up to the cap, and the first
     context.model_prep_progress = false;
     try std.testing.expect(run(&state, &context) != .continue_immediately);
     try std.testing.expectEqual(@as(usize, 3), context.closes);
-    try std.testing.expectEqual(@as(u8, 0), state.group.used);
+    try std.testing.expectEqual(@as(u8, 0), context.group.used);
 }
 
 test "a group budgets responses across passes and services lifecycle between full batches" {
