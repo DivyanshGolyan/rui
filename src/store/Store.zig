@@ -3637,7 +3637,7 @@ pub const Store = struct {
         defer entry.release();
         if (watch) |known| {
             try handoffDurable(lane, ticket, .model_handoff);
-            if (lane.watchHolds(known, &.{ .control, .message })) return;
+            if (lane.watchHolds(known, &.{.control})) return;
         }
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
         try handoffDurable(lane, ticket, .model_handoff);
