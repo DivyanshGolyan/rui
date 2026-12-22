@@ -113,8 +113,7 @@ pub const Connection = struct {
     deadline_ms: u32,
     client: mysql.Client,
     lost: bool,
-    login_sent: bool,
-    login_phase: enum { idle, connecting, handshake, auth },
+    login_phase: LoginPhase,
     next_address: ?*std.c.addrinfo,
     testing_hold_connect: if (is_test) ?*const bool else void,
     write_error: ?Error,
@@ -144,12 +143,37 @@ pub const Connection = struct {
     assigned: u16,
     context: ?tls.Context,
     session: ?tls.Session,
-    tls_active: bool,
     cipher_in: [tls.max_record_bytes]u8,
     cipher_len: usize,
     cipher_out: [tls.max_record_bytes]u8,
     plaintext: []const u8,
     ciphertext: []const u8,
+
+    const LoginPhase = enum {
+        idle,
+        connecting,
+        greeting,
+        handshake,
+        auth,
+
+        const Event = enum { begin, connected, upgrade, secured, response, finish, cancel };
+
+        fn on(phase: *LoginPhase, event: Event) void {
+            phase.* = switch (event) {
+                .begin => if (phase.* == .idle) .connecting else unreachable,
+                .connected => if (phase.* == .connecting) .greeting else unreachable,
+                .upgrade => if (phase.* == .greeting) .handshake else unreachable,
+                .secured => if (phase.* == .handshake) .auth else unreachable,
+                .response => if (phase.* == .greeting or phase.* == .auth) .auth else unreachable,
+                .finish => if (phase.* == .auth) .idle else unreachable,
+                .cancel => .idle,
+            };
+        }
+    };
+
+    fn tlsActive(self: *const Connection) bool {
+        return self.session != null and (self.login_phase == .auth or self.login_phase == .idle);
+    }
 
     pub const Progress = enum {
         done,
@@ -267,13 +291,12 @@ pub const Connection = struct {
 
     pub fn startLogin(self: *Connection, target: *const Login) OpenError!void {
         try self.checkContext(target.address);
-        self.login_phase = .auth;
+        self.login_phase.on(.begin);
         self.next_address = target.addresses;
         if (is_test) self.testing_hold_connect = target.testing_hold_connect;
         self.fd = -1;
         self.deadline_ms = target.deadline_ms;
         self.lost = false;
-        self.login_sent = false;
         self.write_error = null;
         self.queries = 0;
         self.overflow = null;
@@ -294,7 +317,6 @@ pub const Connection = struct {
         self.assign_last = 0;
         self.assigned = 0;
         self.session = null;
-        self.tls_active = false;
         self.cipher_len = 0;
         self.plaintext = &.{};
         self.ciphertext = &.{};
@@ -311,10 +333,10 @@ pub const Connection = struct {
         }
     }
 
-    fn endLogin(self: *Connection) void {
+    fn endLogin(self: *Connection, event: LoginPhase.Event) void {
+        self.login_phase.on(event);
         std.crypto.secureZero(u8, self.send_buffer[0..mysql.send_buffer_min]);
         self.next_address = null;
-        self.login_phase = .idle;
     }
 
     pub fn stepLogin(self: *Connection, refusal: *std.Io.Writer) OpenError!Progress {
@@ -326,7 +348,7 @@ pub const Connection = struct {
                     if (try self.checkConnect() == .writable) return .writable;
                     continue;
                 },
-                .auth, .handshake => {},
+                .greeting, .auth, .handshake => {},
             }
             const sent = try self.stepSend();
             if (sent != .done) return sent;
@@ -335,10 +357,7 @@ pub const Connection = struct {
                 const progress = self.session.?.handshake(&wire);
                 self.settle(&wire);
                 switch (progress) {
-                    .done => {
-                        self.tls_active = true;
-                        self.login_phase = .auth;
-                    },
+                    .done => self.login_phase.on(.secured),
                     .want_read => if (self.ciphertext.len == 0 and !try self.receiveCipher()) return .readable,
                     .want_write => {},
                     .untrusted_peer => return error.UntrustedPeer,
@@ -350,20 +369,20 @@ pub const Connection = struct {
             if (step.event) |event| switch (event) {
                 .send => |n| {
                     self.plaintext = self.send_buffer[0..n];
-                    self.login_sent = true;
+                    self.login_phase.on(.response);
                 },
                 .start_tls => |n| {
                     if (self.in_start != self.in_end) return error.ProtocolViolation;
                     self.plaintext = self.send_buffer[0..n];
-                    self.login_phase = .handshake;
+                    self.login_phase.on(.upgrade);
                 },
                 .ready => {
-                    self.endLogin();
+                    self.endLogin(.finish);
                     return .done;
                 },
                 .err => |failure| {
                     refusal.print("{f}", .{event}) catch {};
-                    return loginError(failure.code, self.login_sent);
+                    return loginError(failure.code, self.login_phase == .auth);
                 },
                 else => unreachable,
             } else if (step.consumed == 0) {
@@ -692,7 +711,7 @@ pub const Connection = struct {
     }
 
     pub fn disconnect(self: *Connection) void {
-        if (self.login_phase != .idle) self.endLogin();
+        if (self.login_phase != .idle) self.endLogin(.cancel);
         self.releaseOverflow();
         self.lost = true;
         if (self.session) |*session| session.deinit();
@@ -740,14 +759,11 @@ pub const Connection = struct {
         if (!socket_os.configure(fd, family != std.c.AF.UNIX)) return error.SystemResources;
         while (true) switch (if (self.connectHeld()) .INPROGRESS else std.posix.errno(std.c.connect(fd, address, len))) {
             .SUCCESS => {
-                self.login_phase = .auth;
+                self.login_phase.on(.connected);
                 return;
             },
             .INTR => continue,
-            .INPROGRESS, .AGAIN => {
-                self.login_phase = .connecting;
-                return;
-            },
+            .INPROGRESS, .AGAIN => return,
             .NOBUFS, .NOMEM, .MFILE, .NFILE => return error.SystemResources,
             else => return error.ConnectFailed,
         };
@@ -761,7 +777,7 @@ pub const Connection = struct {
         var result_len: std.c.socklen_t = @sizeOf(c_int);
         if (ready < 0 or std.c.getsockopt(self.fd, std.c.SOL.SOCKET, std.c.SO.ERROR, @ptrCast(&result), &result_len) != 0 or result != 0) {
             try self.nextTcp();
-        } else self.login_phase = .auth;
+        } else self.login_phase.on(.connected);
         return .done;
     }
 
@@ -838,7 +854,7 @@ pub const Connection = struct {
         errdefer self.lost = true;
         while (true) {
             if (try self.flushPending(&self.ciphertext) != .done) return .writable;
-            if (!self.tls_active) return self.flushPending(&self.plaintext);
+            if (!self.tlsActive()) return self.flushPending(&self.plaintext);
             if (self.plaintext.len == 0) return .done;
             var wire = self.tlsWire();
             // OpenSSL: a write retried after SSL_ERROR_WANT_WRITE must pass the same bytes.
@@ -879,7 +895,7 @@ pub const Connection = struct {
             self.releaseOverflow();
             self.overflow = larger;
         }
-        if (!self.tls_active) {
+        if (!self.tlsActive()) {
             const count = try self.receiveRaw(self.receiveBuffer()[self.in_end..]);
             self.in_end += count;
             return if (count != 0) .done else .readable;
