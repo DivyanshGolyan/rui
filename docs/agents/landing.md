@@ -38,10 +38,10 @@ A PR that merely trails `main` merges as it is.
 
 Run the command printed by `open` for one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. Only if Rui is unreachable, run the Claude [pr-reviewer](../../.claude/agents/pr-reviewer.md) agent. Give either reviewer just the PR number.
 
-1. Post the reported full head SHA and base ref with `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --base REF`. Include `--findings FILE` for findings. The latest completed verdict decides. Never retry a head with findings for a clean verdict.
+1. Post the reported full head and base SHAs with `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --base SHA`. Include `--findings FILE` for findings. The latest completed verdict decides. Never retry a head with findings for a clean verdict.
 2. [Address findings](../../CODING_STANDARDS.md#responding-to-findings) and push the fixes. Immediately after a posted verdict with findings, use `python3 tests/ci/open_pr.py review --reviewer MODEL --fixed` on a descendant that fixes them all. A newer head can also get a fresh review.
 3. Resolve answered threads from the published head with `python3 tests/ci/open_pr.py resolve THREAD_ID…`. Retry after interruption. This wakes the merge workflow on ready PRs into `main`. Dispatch it on `main` if you resolve on GitHub.
-4. Check coverage with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. A clean verdict or correction covers its head and descendants with the identical Git tree and merge base with `main`. Get fresh review for other changes, retargets and forced base updates. A correction inherits the original review’s base and time. Merge also requires successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
+4. Check coverage with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. A clean verdict or correction covers its head and descendants with the identical Git tree and merge base with `main`. Get fresh review for other changes, retargets and forced base updates. A correction inherits the original review’s base. Merge also requires successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
 
 To request Codex, use `open --codex` or comment `@codex review` on the PR.
 

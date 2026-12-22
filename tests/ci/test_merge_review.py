@@ -60,6 +60,8 @@ class MergeReviewTest(unittest.TestCase):
 REVIEWED = "a" * 40
 HEAD = "b" * 40
 BASE = "c" * 40
+OLD_BASE = "e" * 40
+GONE_BASE = "f" * 40
 TREE = "d" * 40
 BEFORE = "2026-11-25T09:55:00Z"
 WHEN = "2026-11-25T10:00:00Z"
@@ -100,7 +102,7 @@ class CoverageTest(unittest.TestCase):
         if "/compare/" in path:
             left, right = path.split("?")[0].split("/")[-1].split("...")
             self.compared.append((left, right))
-            fork = left if right != BASE else (self.fork if left == HEAD else BASE)
+            fork = left if right != BASE or left == OLD_BASE else (self.fork if left == HEAD else BASE)
             tree = self.tree if left == HEAD else TREE
             return {"status": "identical" if left == right else self.status, "merge_base_commit": {"sha": fork},
                     "base_commit": {"sha": left, "commit": {"tree": {"sha": tree}}}}
@@ -184,9 +186,9 @@ class CoverageTest(unittest.TestCase):
 
     def test_reviewer_evidence_on_the_current_base(self):
         for fields, changed, accepted in (
-            ({"base": "main"}, None, True), ({}, None, True), ({"usage_limit": {"summary": "old"}}, None, True),
-            ({"base": "main"}, BEFORE, True), ({}, BEFORE, False), ({"base": "parent"}, BEFORE, False),
-            ({"base": "main"}, AFTER, False), ({"base": "main"}, WHEN, False),
+            ({"base": BASE}, None, True), ({}, None, True), ({"usage_limit": {"summary": "old"}}, None, True),
+            ({"base": BASE}, AFTER, True), ({"base": OLD_BASE}, AFTER, True), ({}, BEFORE, False),
+            ({"base": GONE_BASE}, None, False), ({"base": GONE_BASE}, BEFORE, False), ({"base": "main"}, None, False),
         ):
             with self.subTest(fields=fields, changed=changed):
                 self.comments = [posted(HEAD, WHEN, **fields)]
@@ -194,8 +196,8 @@ class CoverageTest(unittest.TestCase):
                 self.assertEqual(self.reason() is None, accepted)
 
     def test_post_and_gate_agree_on_clean_reviews_and_corrections(self):
-        found = posted(REVIEWED, WHEN, True, base="main")
-        earlier = posted(HEAD, BEFORE, True, base="main")
+        found = posted(REVIEWED, WHEN, True, base=BASE)
+        earlier = posted(HEAD, BEFORE, True, base=BASE)
         broken = dict(found, body="<!-- interim-review-state:v1 {} -->")
         for prior, fixed, status, changed, accepted in (
             ([], False, "ahead", None, True), ([found], False, "ahead", None, True),
@@ -204,9 +206,8 @@ class CoverageTest(unittest.TestCase):
             ([posted(REVIEWED, WHEN, True)], True, "ahead", None, True),
             ([found], True, "ahead", None, True), ([found], True, "diverged", None, False),
             ([earlier], True, "ahead", None, False), ([found], True, "ahead", BEFORE, True),
-            ([found], True, "ahead", "2026-11-25T10:03:00Z", False), ([earlier, found], True, "ahead", None, False),
-            ([posted(REVIEWED, WHEN, True, base="parent")], True, "ahead", BEFORE, False),
-            ([posted(REVIEWED, WHEN, True)], True, "ahead", BEFORE, False),
+            ([found], True, "ahead", "2026-11-25T10:03:00Z", True), ([earlier, found], True, "ahead", None, False),
+            ([posted(REVIEWED, WHEN, True, base=GONE_BASE)], True, "ahead", BEFORE, False),
             ([posted(REVIEWED, WHEN, True, fixed=True)], True, "ahead", None, False),
             ([posted(REVIEWED, WHEN)], True, "ahead", None, False),
             ([posted(REVIEWED, BEFORE, True), summary(REVIEWED)], True, "ahead", None, False),
@@ -223,12 +224,12 @@ class CoverageTest(unittest.TestCase):
                         return {}
                     return self.api(method, path, fields)
 
-                args = argparse.Namespace(head=None if fixed else HEAD, base=None if fixed else "main",
+                args = argparse.Namespace(head=None if fixed else HEAD, base=None if fixed else BASE,
                                           reviewer="GPT-6.3 Astra", fixed=fixed, findings=None)
-                pr = {"number": 7, "head": {"sha": HEAD}, "base": {"ref": "main"}}
+                pr = {"number": 7, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE}}
                 code, message = open_pr.post_review(api, "owner/repo", pr, args, land=lambda *_: "ready")
                 self.assertEqual((code == 0, bool(sent)), (accepted, accepted), message)
-                candidate = posted(HEAD, AFTER, fixed=fixed, base="main")
+                candidate = posted(HEAD, AFTER, fixed=fixed, base=BASE)
                 if sent:
                     candidate["body"] = sent[0]
                 self.comments.append(candidate)
@@ -239,7 +240,7 @@ class CoverageTest(unittest.TestCase):
         for head, findings, tree, accepted in ((HEAD, True, TREE, False), (REVIEWED, False, TREE, True),
                                                (REVIEWED, False, HEAD, False), (HEAD[:10], False, TREE, False)):
             with self.subTest(head=head, findings=findings, tree=tree):
-                self.comments, self.tree = [posted(head, WHEN, findings, base="main")], tree
+                self.comments, self.tree = [posted(head, WHEN, findings, base=BASE)], tree
                 self.assertEqual(self.reason() is None, accepted)
 
     def test_a_clean_verdict_from_anyone_cannot_clear_findings_on_the_same_head(self):
@@ -248,14 +249,21 @@ class CoverageTest(unittest.TestCase):
 
         for first, last, accepted in (
             (posted(HEAD, BEFORE, True), summary(HEAD), False), (posted(REVIEWED, BEFORE, True), summary(HEAD), True),
-            (summary(HEAD, True), posted(HEAD, AFTER, base="main"), False),
-            (summary(REVIEWED, True), posted(HEAD, AFTER, base="main"), True),
+            (summary(HEAD, True), posted(HEAD, AFTER, base=BASE), False),
+            (summary(REVIEWED, True), posted(HEAD, AFTER, base=BASE), True),
             (formal(HEAD), summary(HEAD), False), (formal(REVIEWED), summary(HEAD), True),
+            (posted(HEAD, BEFORE, True), summary(REVIEWED), False), (formal(HEAD), summary(REVIEWED), False),
         ):
             with self.subTest(first=first, last=last):
                 self.comments = [last] if "commit_id" in first else [first, last]
                 self.reviews = [first] if "commit_id" in first else []
                 self.assertEqual(self.reason() is None, accepted)
+
+    def test_a_correction_without_a_recorded_base_cannot_outlive_a_retarget(self):
+        self.comments = [posted(REVIEWED, WHEN, True), posted(HEAD, AFTER, fixed=True)]
+        self.assertIsNone(self.reason())
+        self.pr["timelineItems"]["nodes"] = [{"createdAt": BEFORE}]
+        self.assertIn("base changed", self.reason())
 
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
         self.comments = [summary(HEAD)]

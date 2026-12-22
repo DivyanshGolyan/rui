@@ -86,27 +86,26 @@ def same_change(api, repo, reviewed, head, base):
     return endpoints(reviewed) == endpoints(head)
 
 
-def rerolled(prior, verdict):
-    return verdict["clean"] and any(o["head"] == verdict["head"] and not o["clean"] for o in prior)
+def rerolled(prior, verdict, head):
+    return verdict["clean"] and any(o["head"] in (verdict["head"], head) and not o["clean"] for o in prior)
 
 
-def reviewer_refusal(api, repo, prior, verdict, base, changes=()):
-    head = verdict["head"]
-    if not full_id(head):
+def reviewer_refusal(api, repo, prior, verdict, head, base, retargeted=False):
+    if not full_id(verdict["head"]):
         return "Review requires a full commit ID."
-    if rerolled(prior, verdict):
+    if rerolled(prior, verdict, head):
         return REROLLED
     if verdict.get("fixed"):
         last = prior[-1] if prior else None
         if (not last or simultaneous(prior) or last["source"] != "interim" or last["clean"] or last.get("fixed")
-                or not full_id(last["head"]) or not ancestor(api, repo, last["head"], head)):
+                or not full_id(last["head"]) or not ancestor(api, repo, last["head"], verdict["head"])):
             return "--fixed requires a descendant of the immediately preceding posted review with findings."
         verdict = last
-    if verdict.get("base", base) != base:
-        return "The review was on a different base. Request a fresh review."
-    for event in changes:
-        if not verdict.get("base") or instant(verdict["when"]) <= instant(event["createdAt"]):
-            return "The base changed. Request a fresh review on the current base."
+    read = verdict.get("base")
+    if read is None and not retargeted:
+        return None
+    if not full_id(read) or not (read == base or ancestor(api, repo, read, base)):
+        return "The base changed since the review. Request a fresh review on the current base."
     return None
 
 
@@ -140,8 +139,6 @@ def checked(number, repo, api, expected_head):
     last = outcomes[-1]
     if not full_id(last["head"]):
         return f"PR #{number}'s review lacks a full commit ID."
-    if rerolled(outcomes[:-1], last):
-        return f"PR #{number}: {REROLLED}"
     pr = pull_context(number, repo, api)
     if pr["state"] != "OPEN" or pr["isDraft"] is not False or pr["baseRefName"] != "main":
         return f"PR #{number} must be open and ready against main."
@@ -151,9 +148,11 @@ def checked(number, repo, api, expected_head):
     threads = pr["reviewThreads"]
     if len(threads["nodes"]) != threads["totalCount"] or any(t["isResolved"] is not True for t in threads["nodes"]):
         return f"PR #{number} has unresolved or unread review threads."
+    if rerolled(outcomes[:-1], last, head):
+        return f"PR #{number}: {REROLLED}"
     changes = pr["timelineItems"]["nodes"]
     if last["source"] == "interim":
-        if reason := reviewer_refusal(api, repo, outcomes[:-1], last, pr["baseRefName"], changes):
+        if reason := reviewer_refusal(api, repo, outcomes[:-1], last, head, base, bool(changes)):
             return reason
     elif any(not requested_on_base(comments, instant(e["createdAt"]), instant(last["when"])) for e in changes):
         return f"PR #{number}'s base changed. Request a fresh review on the current base."

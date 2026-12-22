@@ -227,11 +227,11 @@ class OpenPrTest(unittest.TestCase):
         gh.assert_called_once_with("pr", "ready", "9", "--repo", "example/rui")
 
     def test_review_requires_the_reported_head_and_base_or_a_correction(self):
-        head = "c" * 40
-        pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "parent"}}
-        for fields in ({}, {"fixed": True}, {"head": head}, {"base": "parent"}, {"head": head, "base": "main"},
-                       {"head": "d" * 40, "base": "parent"}, {"head": head, "base": "parent", "findings": "/nonexistent"},
-                       {"fixed": True, "base": "parent"}, {"fixed": True, "head": head}):
+        head, base = "c" * 40, "b" * 40
+        pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "parent", "sha": base}}
+        for fields in ({}, {"fixed": True}, {"head": head}, {"base": base}, {"head": head, "base": "main"},
+                       {"head": "d" * 40, "base": base}, {"head": head, "base": base, "findings": "/nonexistent"},
+                       {"fixed": True, "base": base}, {"fixed": True, "head": head}):
             with self.subTest(fields=fields):
                 posted = []
 
@@ -247,8 +247,8 @@ class OpenPrTest(unittest.TestCase):
                 self.assertTrue(message)
 
     def test_only_a_clean_verdict_readies_the_pr(self):
-        head = "c" * 40
-        pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "parent"}}
+        head, base = "c" * 40, "b" * 40
+        pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "parent", "sha": base}}
         with tempfile.TemporaryDirectory() as folder:
             findings = Path(folder, "findings.md")
             findings.write_text("P2 a.py:3 drops the error")
@@ -268,7 +268,7 @@ class OpenPrTest(unittest.TestCase):
                             raise subprocess.CalledProcessError(1, "gh", stderr="not mergeable")
                         return "Ready."
 
-                    args = argparse.Namespace(head=head, base="parent", reviewer="GPT-6.3 Astra", findings=file, fixed=False)
+                    args = argparse.Namespace(head=head, base=base, reviewer="GPT-6.3 Astra", findings=file, fixed=False)
                     code, message = open_pr.post_review(api, "example/rui", pr, args, land=land)
                     self.assertEqual((code, landed), (int(ready_error), [] if file else [9]))
                     self.assertIn("Posted the review verdict", message)
@@ -281,7 +281,7 @@ class OpenPrTest(unittest.TestCase):
                     row = {"user": {"login": "owner"}, "author_association": "OWNER",
                            "created_at": "2026-11-25T10:00:00Z", "body": body}
                     outcome, = review_outcomes([row], [], 9)
-                    self.assertEqual((outcome["head"], outcome["base"], outcome["clean"]), (head, "parent", not file))
+                    self.assertEqual((outcome["head"], outcome["base"], outcome["clean"]), (head, base, not file))
 
     def test_landing_readies_a_draft_without_authorizing_future_pushes(self):
         ready = [("pr", "ready", "9", "--repo", "o/r")]

@@ -10,7 +10,7 @@ current-head admission and the evidence in docs/agents/landing.md#review-evidenc
   open_pr.py open --title TITLE --body-file FILE [--base main] [--ready] [--codex] [--separate-red REASON]
   open_pr.py ready
   open_pr.py resolve THREAD_ID [THREAD_ID ...]
-  open_pr.py review [--pr N] --reviewer MODEL (--head SHA --base REF [--findings FILE] | --fixed)
+  open_pr.py review [--pr N] --reviewer MODEL (--head SHA --base SHA [--findings FILE] | --fixed)
 
 `open` refuses a second fix for the same red main while the first fix PR is active: a PR claims
 "main" when its title starts "Fix main" and claims each open main-red issue its body closes. The claim
@@ -29,7 +29,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from conflict_alert import gh, github, pages
-from merge_review import NEXT_STEP, pull_context, record, reviewer_refusal
+from merge_review import NEXT_STEP, full_id, pull_context, record, reviewer_refusal
 from pr_overlap import branch_changes, origin_repo, overlaps, report
 from pr_shape import CLOSING, ready_refusal as shape_ready_refusal, screens_required, visible_lines
 
@@ -76,7 +76,9 @@ def review_comment(verdict, reviewer, findings):
     else:
         heading, text = f"## {reviewer} review", findings.strip() if findings else "No findings."
     state = {"commit_sha": head, "has_unresolved_findings": not verdict["clean"],
-             "fixed": verdict["fixed"], "base": verdict["base"]}
+             "fixed": verdict["fixed"]}
+    if verdict["base"]:
+        state["base"] = verdict["base"]
     return f"{heading}\n{text}\n<!-- interim-review-state:v1 {json.dumps(state)} -->{REVIEW_FOOTER}"
 
 
@@ -132,14 +134,16 @@ def resolve(api, repo, pr, head, ids):
 
 
 def post_review(api, repo, pr, args, land=land_clean):
-    head, base = pr["head"]["sha"], pr["base"]["ref"]
+    head = pr["head"]["sha"]
     if args.fixed:
         if args.head or args.base or args.findings:
             return 1, "Pass --fixed alone after fixing the findings."
     elif not args.head or not args.base:
-        return 1, "Pass the reviewer's --head SHA and --base REF."
-    elif args.head != head or args.base != base:
-        return 1, f"PR #{pr['number']} no longer has that review head and base."
+        return 1, "Pass the reviewer's --head SHA and --base SHA."
+    elif args.head != head:
+        return 1, f"PR #{pr['number']} no longer has that review head."
+    elif not full_id(args.base):
+        return 1, "Pass the full base SHA the reviewer reported."
     try:
         findings = Path(args.findings).read_text(encoding="utf-8") if args.findings else None
     except (OSError, UnicodeError) as error:
@@ -149,9 +153,8 @@ def post_review(api, repo, pr, args, land=land_clean):
     _, prior, ignored = record(pr["number"], repo, api)
     if ignored:
         return 1, ignored[0]
-    verdict = {"head": head, "clean": not findings, "fixed": args.fixed, "base": base}
-    changes = pull_context(pr["number"], repo, api)["timelineItems"]["nodes"] if args.fixed and prior else ()
-    if reason := reviewer_refusal(api, repo, prior, verdict, base, changes):
+    verdict = {"head": head, "clean": not findings, "fixed": args.fixed, "base": args.base}
+    if reason := reviewer_refusal(api, repo, prior, verdict, head, pr["base"]["sha"]):
         return 1, reason
     body = review_comment(verdict, args.reviewer, findings)
     api("POST", f"repos/{repo}/issues/{pr['number']}/comments", [("body", body)])
@@ -242,7 +245,7 @@ def main():
     review.add_argument("--pr", type=int)
     review.add_argument("--reviewer", required=True, help="the model that ran the review, as the verdict should name it")
     review.add_argument("--head", metavar="SHA", help="full head SHA the reviewer reported, requires --base")
-    review.add_argument("--base", metavar="REF", help="base ref the reviewer reported, requires --head")
+    review.add_argument("--base", metavar="SHA", help="full base SHA the reviewer reported, requires --head")
     review.add_argument("--findings", help="file holding the reviewer's findings; omit when it found none")
     review.add_argument("--fixed", action="store_true", help="record fixes on a descendant of the last posted verdict with findings")
     args = parser.parse_args()
