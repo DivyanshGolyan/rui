@@ -709,8 +709,8 @@ const Failure = error{
     UnsupportedEventType,
     UnsupportedItemType,
     EmptyProviderIdentity,
-    UnfinishedProviderOutputItem,
     UnsupportedResponseStatus,
+    UnfinishedProviderOutputItem,
     IncompleteProviderOutput,
     TemporaryProviderFailure,
     ContextOverflow,
@@ -1479,8 +1479,6 @@ pub const Stream = struct {
     operation: codec_abi.Operation,
     completed: bool,
     done_marker: bool,
-    item_count: u64,
-    announced: u64,
     cut_item: bool,
 };
 
@@ -1490,8 +1488,6 @@ pub fn begin(version: Version, operation: codec_abi.Operation) Stream {
         .clock_offered = version.codec().clientClock() and operation == .assistant_response,
         .completed = false,
         .done_marker = false,
-        .item_count = 0,
-        .announced = 0,
         .cut_item = false,
     };
 }
@@ -1664,7 +1660,7 @@ fn verdict(stream: *Stream, scratch: *InterpretScratch, data: []const u8, at: *c
     try scratch.reader.read(data, scratch);
     _ = try (try scratch.outer.getPtrConst(.type).required()).compared();
     switch (scratch.type.?) {
-        .added => return addedItem(stream, scratch, at),
+        .added => return addedItem(scratch, at),
         .done => return doneItem(stream, scratch, at),
         .completed => return completedResponse(stream, scratch, at, .whole),
         .error_event => {
@@ -1702,14 +1698,12 @@ fn outputIndex(scratch: *const InterpretScratch) Failure!u64 {
     };
 }
 
-fn addedItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At) Failure!Verdict {
+fn addedItem(scratch: *const InterpretScratch, at: *codec_abi.At) Failure!Verdict {
     const output_index = try outputIndex(scratch);
     at.* = .{ .stage = .event, .output_index = output_index };
-    if (output_index != stream.announced) return error.ContradictoryProviderOutput;
     const item = try scratch.outer.getPtrConst(.item).required();
     if (item.shape != .object) return error.UnexpectedJsonDelimiter;
     const announced = try identity(scratch.item.getPtrConst(.type), scratch.item.getPtrConst(.id));
-    stream.announced += 1;
     return .{ .added = .{ .kind = announced.kind, .id = announced.id } };
 }
 
@@ -1726,7 +1720,6 @@ fn callRanges(members: *const ItemFields) ?[3]Range {
 fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At) Failure!Verdict {
     const output_index = try outputIndex(scratch);
     at.* = .{ .stage = .item, .output_index = output_index };
-    if (output_index != stream.item_count) return error.ContradictoryProviderOutput;
     const item = try scratch.outer.getPtrConst(.item).required();
     const judge = &scratch.judge;
     const omit_reasoning_text = try judge.verdict();
@@ -1734,8 +1727,6 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
     const members = &scratch.item;
     const phase_member = members.getPtrConst(.phase);
     const phase: codec_abi.Phase = if (kind != .message or phase_member.count == 0 or phase_member.shape != .string) .unphased else if (phase_member.word == .commentary) .commentary else if (phase_member.word == .final_answer) .final_answer else .unphased;
-    stream.item_count += 1;
-    stream.announced = @max(stream.announced, stream.item_count);
     stream.cut_item = stream.cut_item or judge.cut;
     return .{
         .item = .{
@@ -1757,7 +1748,6 @@ fn outputCursor(offset: u64, array: codec_abi.PartArray) codec_abi.Cursor {
 
 fn completedResponse(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At, ending: codec_abi.Ending) Failure!Verdict {
     at.* = .{ .stage = .response, .output_index = null };
-    if (ending == .whole and stream.announced != stream.item_count) return error.UnfinishedProviderOutputItem;
     if (ending == .whole and stream.cut_item) return error.ContradictoryProviderOutput;
     stream.completed = true;
     var completed: codec_abi.Completed = .{

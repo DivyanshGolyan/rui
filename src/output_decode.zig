@@ -1073,6 +1073,68 @@ test "an item closes into its records: members in order, the item bag, then what
     }
 }
 
+const Pending = struct {
+    const limit = 64;
+    const Identity = struct { kind: codec_abi.OutputKind, id_digest: [32]u8 };
+    const Finish = struct { data: []const u8, base: u64, item: codec_abi.OutputItem };
+    const State = union(enum) { added: Identity, done: Finish };
+    const Slot = struct { index: u64, state: State };
+
+    slots: [limit]Slot = undefined,
+    len: usize = 0,
+
+    fn find(self: *const Pending, index: u64) ?usize {
+        for (self.slots[0..self.len], 0..) |slot, at| if (slot.index == index) return at;
+        return null;
+    }
+
+    fn add(self: *Pending, index: u64, state: State) !void {
+        if (self.len == limit) return error.InvalidProviderIndex;
+        self.slots[self.len] = .{ .index = index, .state = state };
+        self.len += 1;
+    }
+
+    fn take(self: *Pending, at: usize) State {
+        const state = self.slots[at].state;
+        self.len -= 1;
+        self.slots[at] = self.slots[self.len];
+        return state;
+    }
+
+    fn announced(self: *const Pending, index: u64, identity: Identity) bool {
+        const at = self.find(index) orelse return false;
+        const state = &self.slots[at].state;
+        return state.* == .added and std.meta.eql(state.added, identity);
+    }
+
+    fn announce(self: *Pending, index: u64, identity: Identity) !void {
+        const at = self.find(index) orelse return self.add(index, .{ .added = identity });
+        const state = &self.slots[at].state;
+        const known = switch (state.*) {
+            .added => |added| added,
+            .done => |*done| Identity{ .kind = done.item.kind, .id_digest = itemIdentity(done.data, &done.item, index) },
+        };
+        if (!std.meta.eql(known, identity)) return error.ContradictoryProviderOutput;
+    }
+
+    fn finish(self: *Pending, next: u64, index: u64, done: *const Finish) !bool {
+        if (index < next) return error.ContradictoryProviderOutput;
+        if (self.find(index)) |at| {
+            const state = self.take(at);
+            if (state != .added or state.added.kind != done.item.kind or !std.mem.eql(u8, &state.added.id_digest, &itemIdentity(done.data, &done.item, index))) return error.ContradictoryProviderOutput;
+        }
+        if (index == next) return true;
+        try self.add(index, .{ .done = done.* });
+        return false;
+    }
+
+    fn ready(self: *Pending, next: u64) ?Finish {
+        const at = self.find(next) orelse return null;
+        if (self.slots[at].state == .added) return null;
+        return self.take(at).done;
+    }
+};
+
 const Grammar = struct {
     codec: protocol.Codec,
     metadata: *output_format.OutputMetadataWriter,
@@ -1086,8 +1148,7 @@ const Grammar = struct {
     answer: AnswerSelection,
     ending: codec_abi.Ending,
     evidence: *Evidence,
-    open: [open_limit]Announced,
-    open_count: u64,
+    pending: Pending,
     base: u64,
     bag: Bag,
     part_bag: Bag,
@@ -1106,12 +1167,10 @@ const Grammar = struct {
         self.answer = .{ .digest = protocol.contentDigest("") };
         self.ending = .whole;
         self.evidence = evidence;
-        self.open_count = 0;
+        self.pending = .{};
         self.base = 0;
     }
 
-    const open_limit = 64;
-    const Announced = struct { kind: output_format.OutputItemKind, id_digest: [32]u8 };
     const Reference = enum { referenced, unreferenced };
 
     fn event(self: *Grammar, stream: *codecs.Stream, scratch: *codecs.InterpretScratch, data: []const u8, base: u64, raw_start: u64) !Reference {
@@ -1121,12 +1180,20 @@ const Grammar = struct {
         switch (answer.what) {
             .other, .done_marker => return .unreferenced,
             .added => |added| {
-                if (self.open_count == open_limit) return error.InvalidProviderIndex;
-                self.open[(self.transcript.count + self.open_count) % open_limit] = .{ .kind = outputKind(added.kind), .id_digest = Decoded.of(data, added.id, null, null).digest };
-                self.open_count += 1;
+                const index = answer.at.output_index.?;
+                if (index >= self.transcript.count) try self.pending.announce(index, .{ .kind = added.kind, .id_digest = Decoded.of(data, added.id, null, null).digest });
                 return .unreferenced;
             },
-            .item => |*item| try self.closeItem(data, item),
+            .item => |*item| {
+                if (answer.at.output_index) |index| {
+                    if (!try self.pending.finish(self.transcript.count, index, &.{ .data = data, .base = base, .item = item.* })) return .referenced;
+                }
+                try self.closeItem(data, item);
+                while (self.pending.ready(self.transcript.count)) |*done| {
+                    self.base = done.base;
+                    try self.closeItem(done.data, &done.item);
+                }
+            },
             .completed => |*completed| try self.complete(data, completed),
             .failed => |*failed| return self.fail(data, failed),
         }
@@ -1146,10 +1213,6 @@ const Grammar = struct {
         const ordinal = self.item_count;
         var records: ItemRecords = .start(self, data, item, ordinal);
         const id_digest = itemIdentity(data, item, ordinal);
-        if (self.open_count != 0) {
-            if (!self.isOpen(0, kind, id_digest)) return error.ContradictoryProviderOutput;
-            self.open_count -= 1;
-        }
         self.transcript.item(kind, id_digest);
         while (try records.next()) |record| {
             switch (record.tag) {
@@ -1180,11 +1243,8 @@ const Grammar = struct {
         self.item_count += 1;
     }
 
-    fn isOpen(self: *const Grammar, position: u64, kind: output_format.OutputItemKind, id_digest: [32]u8) bool {
-        return position < self.open_count and std.meta.eql(self.open[(self.transcript.count + position) % open_limit], .{ .kind = kind, .id_digest = id_digest });
-    }
-
     noinline fn complete(self: *Grammar, data: []const u8, completed: *const codec_abi.Completed) !void {
+        for (self.pending.slots[0..self.pending.len]) |slot| if (slot.state == .done) return error.ContradictoryProviderOutput;
         self.ending = completed.ending;
         if (self.ending == .length_limit and (self.operation == .compaction or self.call_count == 0)) return error.ProviderOutputLimit;
         if (self.item_count == 0) return error.MissingProviderOutputItems;
@@ -1202,10 +1262,9 @@ const Grammar = struct {
         var cursor = completed.output;
         while (codecs.nextMember(self.codec, data, &cursor)) |member| switch (member) {
             .terminal => |*terminal| {
-                const kind = outputKind(terminal.kind);
                 const id_digest = Decoded.of(data, terminal.id, null, null).digest;
                 if (self.ending == .length_limit and transcript.count == self.transcript.count) {
-                    if (!self.isOpen(dropped, kind, id_digest)) return error.ContradictoryProviderOutput;
+                    if (!self.pending.announced(self.transcript.count + dropped, .{ .kind = terminal.kind, .id_digest = id_digest })) return error.ContradictoryProviderOutput;
                     dropped += 1;
                     continue;
                 }
@@ -2096,7 +2155,35 @@ test "terminal output agrees with the complete streamed transcript and keeps the
     }
 }
 
-test "Responses items may be announced together and finish in index order" {
+test "pending finishes wait for their index and agree with any announcement" {
+    const data = testing_item_event ++ "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}";
+    var stream: codecs.Stream = undefined;
+    codecs.begin(&stream, pinned, .assistant_response);
+    const done: Pending.Finish = .{ .data = data, .base = 0, .item = codecs.interpretEvent(&stream, &testing_interpret.scratch, data).what.item };
+    const same: Pending.Identity = .{ .kind = .message, .id_digest = protocol.contentDigest("m") };
+    const cases = [_]struct { u64, ?Pending.Identity, anyerror!bool }{
+        .{ 0, null, error.ContradictoryProviderOutput },
+        .{ 1, null, true },
+        .{ 1, same, true },
+        .{ 2, null, false },
+        .{ 2, same, false },
+        .{ 2, .{ .kind = .reasoning, .id_digest = same.id_digest }, error.ContradictoryProviderOutput },
+        .{ 2, .{ .kind = .message, .id_digest = protocol.contentDigest("other") }, error.ContradictoryProviderOutput },
+    };
+    for (cases) |row| {
+        var pending: Pending = .{};
+        if (row[1]) |added| try pending.announce(row[0], added);
+        const result = pending.finish(1, row[0], &done);
+        const ready = row[2] catch |err| {
+            try std.testing.expectError(err, result);
+            continue;
+        };
+        try std.testing.expectEqual(ready, try result);
+        try std.testing.expectEqual(!ready, pending.ready(2) != null);
+    }
+}
+
+test "Responses finished items are recorded by output index regardless of arrival order" {
     const items = [_]struct { kind: []const u8, whole: []const u8 }{
         .{ .kind = "message", .whole = "{\"type\":\"message\",\"id\":\"i0\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}" },
         .{ .kind = "function_call", .whole = "{\"type\":\"function_call\",\"id\":\"i1\",\"name\":\"bash\",\"call_id\":\"c1\",\"arguments\":\"{}\"}" },
@@ -2111,6 +2198,16 @@ test "Responses items may be announced together and finish in index order" {
     };
     const contradicts: anyerror!u8 = error.ContradictoryProviderOutput;
     const rows = [_]Row{
+        .{ .events = "a0 a1 d1 d0", .listed = "01", .kept = 2 },
+        .{ .events = "a1 a0 d0 d1", .kept = 2 },
+        .{ .events = "d1 d0", .kept = 2 },
+        .{ .events = "a3 d2 d3 a1 d1 d0", .listed = "0123" },
+        .{ .events = "d3 d1 d2 d0", .limited = true },
+        .{ .events = "d0 d0", .kept = contradicts },
+        .{ .events = "d1 d1 d0", .kept = contradicts },
+        .{ .events = "d0 d2", .kept = contradicts },
+        .{ .events = "a0 A1 d1 d0", .kept = contradicts },
+        .{ .events = "a0 K1 d1 d0", .kept = contradicts },
         .{ .events = "a0 d0 a1 d1 a2 d2 a3 d3", .listed = "0123" },
         .{ .events = "a0 a1 a2 a3 d0 d1 d2 d3", .listed = "0123" },
         .{ .events = "a0 d0 a1 d1 a2 a3 d2 d3", .listed = "0123" },
@@ -2146,16 +2243,16 @@ test "Responses items may be announced together and finish in index order" {
         .{ .events = "a0 A1 a2 d0 d1", .limited = true, .kept = contradicts },
         .{ .events = "a0 A1 a2 d0 d1", .listed = "01", .limited = true, .kept = contradicts },
         .{ .events = "a0 A1 a2 d0 d1", .listed = "012", .limited = true, .kept = contradicts },
-        .{ .events = "a1 d0", .kept = contradicts },
-        .{ .events = "a0 a2", .kept = contradicts },
-        .{ .events = "a0 a0 d0", .kept = contradicts },
-        .{ .events = "a0 d0 a0", .kept = contradicts },
+        .{ .events = "a1 d0", .kept = 1 },
+        .{ .events = "a0 a2", .kept = error.MissingProviderOutputItems },
+        .{ .events = "a0 a0 d0", .kept = 1 },
+        .{ .events = "a0 d0 a0", .kept = 1 },
         .{ .events = "a0 a1 d1", .kept = contradicts },
         .{ .events = "A0 d0", .kept = contradicts },
         .{ .events = "a0 A1 d0 d1", .kept = contradicts },
         .{ .events = "a0 K1 d0 d1", .kept = contradicts },
         .{ .events = "a0 A1 a2 d0 d1 d2", .kept = contradicts },
-        .{ .events = "a0 a1 d0", .kept = error.UnfinishedProviderOutputItem },
+        .{ .events = "a0 a1 d0", .kept = 1 },
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2198,7 +2295,7 @@ test "Responses items may be announced together and finish in index order" {
 }
 
 test "a Responses reply may hold 64 items open at once and reuses a finished item's place" {
-    const limit = Grammar.open_limit;
+    const limit = Pending.limit;
     const rows = [_]struct { early: usize, count: usize, renamed: ?usize = null, refused: ?anyerror = null }{
         .{ .early = 0, .count = limit },
         .{ .early = 0, .count = limit + 1, .refused = error.InvalidProviderIndex },
@@ -2596,7 +2693,7 @@ test "completion gate saves which requirement failed at the completed event" {
     const done = "data: {\"type\":\"response.output_item.done\",\"output_index\":";
     const completed = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}";
     const cases = [_]struct { anyerror, output_format.ModelOperationKind, []const u8 }{
-        .{ error.UnfinishedProviderOutputItem, .assistant_response, done ++ "0,\"item\":" ++ message ++ "}\n\n" ++
+        .{ error.MissingAssistantAnswer, .assistant_response, done ++ "0,\"item\":" ++ message ++ "}\n\n" ++
             "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":" ++ call ++ "}\n\n" },
         .{ error.MissingProviderOutputItems, .assistant_response, ": keepalive\r\n\r\n" },
         .{ error.MultipleFinalAnswers, .assistant_response, done ++ "0,\"item\":" ++ final ++ "}\r\n\r\n" ++ done ++ "1,\"item\":" ++ final ++ "}\r\n\r\n" },
