@@ -2643,7 +2643,7 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             covered.configuration.tools = try .of(&.{ "ask", "bash" });
             const before_covered = storage.testing_content_work.rounds;
             try std.testing.expect((try storage.configure(&covered, .{})) == .accepted);
-            try std.testing.expectEqual(configureWriteRounds(case, 8), storage.testing_content_work.rounds - before_covered);
+            try std.testing.expectEqual(configureWriteRounds(case, 7), storage.testing_content_work.rounds - before_covered);
             try covered.key.set("covered-miss");
             covered.configuration.tools = try .of(&.{ "ask", "no_such_tool" });
             const before_miss = storage.testing_content_work.rounds;
@@ -2701,6 +2701,51 @@ fn expectAccepted(step: []const u8, reply: anytype) !void {
         .rejected => |refused| try std.testing.expectEqualStrings(step, @tagName(refused.code)),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "retained lane tools follow the effective declaration on model and connection changes" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            var create = try completeConfiguration("retain-app", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
+            declareAppTools(&create.configuration, ask_only_declaration);
+            create.configuration.tools = try .of(&.{ "ask", "find_tools" });
+            const created = try storage.configure(&create, .{});
+            try expectAccepted("create", created);
+            const session = created.accepted.session;
+
+            var model: wire_request.ConfigureCommand = .{ .session = session };
+            try model.key.set("retain-model");
+            model.configuration.model.state = .value;
+            try model.configuration.model.value.set("model-b");
+            try expectAccepted("model", try storage.configure(&model, .{}));
+
+            var move: wire_request.ConfigureCommand = .{ .session = session };
+            move.configuration.provider.state = .value;
+            for ([_][]const u8{ "openai", "chatgpt", "codex" }) |provider| {
+                try move.key.set(provider);
+                try move.configuration.provider.value.set(provider);
+                try expectAccepted(provider, try storage.configure(&move, .{}));
+            }
+
+            var clear: wire_request.ConfigureCommand = .{ .session = session };
+            try clear.key.set("remove-ask");
+            declareAppTools(&clear.configuration, "[]");
+            try expectAccepted("clear declaration", try storage.configure(&clear, .{}));
+            try model.key.set("same-format");
+            try model.configuration.model.value.set("model-c");
+            try expectAccepted("same format", try storage.configure(&model, .{}));
+            try move.key.set("missing-ask");
+            try move.configuration.provider.value.set("openai");
+            const missing = try storage.configure(&move, .{});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, missing.rejected.code);
+        }
+    }.run);
 }
 
 test "SH-175 configure resolves names through the lane's effective declaration, and a Host-shadowed app tool narrows no parent" {

@@ -1295,9 +1295,7 @@ def tool_custody_cases(root, binary, releases, operation):
             credentials.parent.mkdir(mode=0o700, parents=True)
             codex_fixture.credentials(credentials)
             endpoint = fixture.SuccessEndpoint([])
-            thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-            thread.start()
-            endpoints = {endpoint: thread}
+            endpoint.start()
             try:
                 extra = ("--set", "providers={}",
                     "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
@@ -1371,7 +1369,7 @@ def tool_custody_cases(root, binary, releases, operation):
                         assert outcome["ready"]["pid"] == peer_pid(c.ready["socket"]), outcome
                         assert bytes(outcome["ready"]["instance"]).hex() == current["instance"], outcome
             finally:
-                fixture.stop_endpoint(endpoint, endpoints)
+                endpoint.retire()
 
 
 def terminal_setup(c):
