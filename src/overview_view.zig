@@ -6050,10 +6050,6 @@ const Age = union(enum) {
     elapsed: u64,
     remaining: u64,
 
-    fn unit(duration: u64) duration_text.Unit {
-        return duration_text.largest(@max(duration, 60));
-    }
-
     fn seconds(self: Age, now_ms: u64) u64 {
         return switch (self) {
             .elapsed => |since| now_ms / 1000 -| since,
@@ -6072,10 +6068,13 @@ const Age = union(enum) {
 
     fn nextAt(self: Age, now_ms: u64) ?u64 {
         const duration = self.seconds(now_ms);
-        const value = unit(duration);
+        if (duration < 60) return switch (self) {
+            .elapsed => |since| (since +| 60) *| 1000,
+            .remaining => |until| until *| 1000,
+        };
         return switch (self) {
-            .elapsed => |since| if (duration / value.seconds >= duration_text.max_count) null else (since +| ((duration / value.seconds +| 1) *| value.seconds)) *| 1000,
-            .remaining => |until| if (duration < 60) until *| 1000 else (until -| (@min(duration / value.seconds, duration_text.max_count) * value.seconds - 1)) *| 1000,
+            .elapsed => |since| duration_text.nextElapsedMs(since, duration, .single),
+            .remaining => |until| duration_text.nextCountdownMs(until *| 1000, duration, .single),
         };
     }
 };

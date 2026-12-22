@@ -4,6 +4,8 @@ const separator = "\xee\x88\x82";
 const close = "\xee\x88\x81";
 const lead = "\xee\x88\x80cite" ++ separator;
 
+const open = "【";
+
 pub const max_held = 256;
 
 const Step = enum { pass, keep, drop, reject };
@@ -18,30 +20,39 @@ const State = enum {
     id,
     mark_1,
     mark_2,
+    printable,
 
-    inline fn move(self: State, byte: u8, held: usize) Move {
+    inline fn move(self: State, byte: u8, bytes: []const u8, drops: bool) Move {
+        const held = bytes.len - 1;
         if (self != .idle and held == max_held) return reject_move;
         return switch (self) {
-            .idle => if (byte != lead[0]) .{ .next = .idle, .step = .pass } else .{ .next = .lead, .step = .keep },
+            .idle => if (byte == lead[0]) .{ .next = .lead, .step = .keep } else if (drops and byte == open[0]) .{ .next = .printable, .step = .keep } else .{ .next = .idle, .step = .pass },
             .lead => if (byte != lead[held]) reject_move else .{ .next = if (held + 1 == lead.len) .id_start else .lead, .step = .keep },
             .id_start => if (!idByte(byte)) reject_move else .{ .next = .id, .step = .keep },
             .id => if (idByte(byte)) .{ .next = .id, .step = .keep } else if (byte != separator[0]) reject_move else .{ .next = .mark_1, .step = .keep },
             .mark_1 => if (byte != separator[1]) reject_move else .{ .next = .mark_2, .step = .keep },
             .mark_2 => if (byte == separator[2]) .{ .next = .id_start, .step = .keep } else if (byte != close[2]) reject_move else .{ .next = .idle, .step = .drop },
+            .printable => switch (printable(bytes)) {
+                .keep => .{ .next = .printable, .step = .keep },
+                .drop => .{ .next = .idle, .step = .drop },
+                .reject => reject_move,
+            },
         };
     }
 };
 
 pub const Filter = struct {
+    drop_printable: bool = false,
     state: State = .idle,
     buf: [max_held + 1]u8 = undefined,
-    anchor: usize = 0,
-    head: usize = 0,
-    tail: usize = 0,
+    anchor: u16 = 0,
+    head: u16 = 0,
+    tail: u16 = 0,
 
     pub fn unchangedPrefix(self: *const Filter, bytes: []const u8, boundary: u8) []const u8 {
         if (self.state != .idle) return bytes[0..0];
-        const end = std.mem.indexOfAny(u8, bytes, &.{ lead[0], boundary }) orelse bytes.len;
+        const stops: []const u8 = if (self.drop_printable) &.{ lead[0], boundary, open[0] } else &.{ lead[0], boundary };
+        const end = std.mem.indexOfAny(u8, bytes, stops) orelse bytes.len;
         return bytes[0..end];
     }
 
@@ -96,7 +107,7 @@ pub const Filter = struct {
     }
 
     fn step(self: *Filter, byte: u8) Step {
-        const moved = self.state.move(byte, self.head - self.anchor);
+        const moved = self.state.move(byte, self.buf[self.anchor .. self.head + 1], self.drop_printable);
         self.state = moved.next;
         return moved.step;
     }
@@ -104,6 +115,34 @@ pub const Filter = struct {
 
 fn idByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-';
+}
+
+const printable_limit = 96;
+const Match = enum { keep, drop, reject };
+
+fn printable(text: []const u8) Match {
+    if (text.len > printable_limit) return .reject;
+    const patterns = [_][]const []const u8{
+        &.{ open, "†source】" },
+        &.{ open, "†L", "】" },
+        &.{ open, "†L", "-L", "】" },
+    };
+    for (patterns) |parts| {
+        var rest = text;
+        for (parts, 0..) |part, index| {
+            if (rest.len == 0) return .keep;
+            if (index != 0) {
+                if (!std.ascii.isDigit(rest[0])) break;
+                rest = std.mem.trimStart(u8, rest, "0123456789");
+            }
+            if (!std.mem.startsWith(u8, rest, part)) {
+                if (std.mem.startsWith(u8, part, rest)) return .keep;
+                break;
+            }
+            rest = rest[part.len..];
+        } else if (rest.len == 0) return .drop;
+    }
+    return .reject;
 }
 
 const Collect = struct {
@@ -147,8 +186,12 @@ fn markerEnd(text: []const u8, start: usize) ?usize {
 }
 
 fn expectFiltered(input: []const u8, expected: []const u8, split: usize, boundary: ?u8) !void {
+    try expectDrawn(false, input, expected, split, boundary);
+}
+
+fn expectDrawn(drop_printable: bool, input: []const u8, expected: []const u8, split: usize, boundary: ?u8) !void {
     var actual: Collect = .{};
-    var filter: Filter = .{};
+    var filter: Filter = .{ .drop_printable = drop_printable };
     for ([_][]const u8{ input[0..split], input[split..] }) |part| {
         var remaining = part;
         while (remaining.len > 0) {
@@ -247,5 +290,62 @@ test "SUI-167 citation filtering removes only complete bounded markers across fe
         const boundary: u8 = @intCast(random.below(256));
         try expectFiltered(text[0..length], expected.slice(), split, null);
         try expectFiltered(text[0..length], expected.slice(), split, boundary);
+    }
+}
+
+test "SUI-167 printable citations are dropped wherever they stand" {
+    const private = "\u{e200}cite\u{e202}turn0\u{e201}";
+    const digits: [printable_limit - "【†source】".len]u8 = @splat('0');
+    const changed = [_]struct { []const u8, []const u8 }{
+        .{ "a 【0†source】 b", "a  b" },
+        .{ "a【12†L003】b", "ab" },
+        .{ "a 【4†L5-L67】.", "a ." },
+        .{ "a【0†source】 b", "a b" },
+        .{ "\t 【0†source】 b", "\t  b" },
+        .{ "a 【0†source】\nb", "a \nb" },
+        .{ "【0†source】 b", " b" },
+        .{ "a\n  【0†source】  b", "a\n    b" },
+        .{ "a\n【0†source】 b", "a\n b" },
+        .{ "a 【0†source】【1†L2】 b", "a  b" },
+        .{ "a 【0†source】 【1†L2】 b", "a   b" },
+        .{ "【" ++ digits ++ "†source】", "" },
+        .{ "【【0†source】", "【" },
+        .{ "a 【0†source【2†L3】 b", "a 【0†source b" },
+        .{ "`x【0†source】` 【1†L2】 b", "`x`  b" },
+        .{ "```\na【0†source】\n```\nb 【1†L2】 c", "```\na\n```\nb  c" },
+        .{ "[x](/tmp/x【0†source】)", "[x](/tmp/x)" },
+        .{ "a 【0†source】" ++ private ++ " b", "a  b" },
+        .{ "a " ++ private ++ "【0†source】 b", "a  b" },
+        .{ private ++ " b", " b" },
+        .{ "\u{e200}cite【0†source】 x", "\u{e200}cite x" },
+    };
+    const literal = [_][]const u8{
+        "【†source】",
+        "【１†source】",
+        "【0‡source】",
+        "【0†Source】",
+        "【0†source ]",
+        "【1†L】 b",
+        "【1†L2-3】",
+        "【1†L2-L】",
+        "【1†L2-L３】",
+        "【1†L2-L3-L4】",
+        "【" ++ digits ++ "1†source】",
+    };
+    const marker = "【10†L5-L67】";
+    for ([_]?u8{ null, '\n', ' ' }) |boundary| {
+        for (changed) |case| {
+            for (0..case[0].len + 1) |split| try expectDrawn(true, case[0], case[1], split, boundary);
+        }
+        for (literal) |text| {
+            for (0..text.len + 1) |split| try expectDrawn(true, text, text, split, boundary);
+        }
+        for (0..marker.len) |end| {
+            const prefix = "a " ++ marker;
+            for (0..end + 3) |split| try expectDrawn(true, prefix[0 .. end + 2], prefix[0 .. end + 2], split, boundary);
+        }
+        for ([_][]const u8{ "a 【0†source】 b", marker, "`【0†source】`" }) |text| {
+            for (0..text.len + 1) |split| try expectDrawn(false, text, text, split, boundary);
+        }
     }
 }

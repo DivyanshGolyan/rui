@@ -18,8 +18,14 @@ pub fn dueAt(self: *Self, at: ?u64) void {
     self.due_at = at;
 }
 
-pub fn due(self: *const Self, awake_ms: u64) bool {
-    return if (self.due_at) |at| awake_ms >= at else false;
+pub fn due(self: *const Self, now_ms: u64) bool {
+    return if (self.due_at) |at| now_ms >= at else false;
+}
+
+pub fn takeDue(self: *Self, now_ms: u64) bool {
+    if (!self.due(now_ms)) return false;
+    self.due_at = null;
+    return true;
 }
 
 pub fn nowMs(self: *const Self, io: std.Io) u64 {
