@@ -196,6 +196,13 @@ pub const Stream = extern struct {
         return if (rec.flags.final_seen) rec.status else null;
     }
 
+    pub fn answeredForTesting(final_status: u16) Stream {
+        var stream: Stream = .idle;
+        record(&stream).status = final_status;
+        record(&stream).flags.final_seen = true;
+        return stream;
+    }
+
     pub fn end(self: *const Stream) ?End {
         const rec = recordConst(self);
         if (rec.state != .finished and rec.state != .collected) return null;

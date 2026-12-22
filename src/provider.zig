@@ -1322,6 +1322,38 @@ test "a Transfer's credential use ends at its first response head, once" {
     try std.testing.expectEqual(@as(?*SharedCredential, null), reactor.credentials.head);
 }
 
+test "a Transfer reports a rate limit from its stream's final status after refused headers or trailers" {
+    const delayed: http.Field = .{ .name = "retry-after", .value = "7" };
+    const oversized: http.Field = .{ .name = "correlation", .value = &@as([257]u8, @splat('x')) };
+    const cases = [_]struct { status: ?u16, fields: []const http.Field = &.{}, verdict: http.Verdict = .accept, limit: ?RetryDelay }{
+        .{ .status = 429, .fields = &.{delayed}, .limit = .{ .ms = 7000 } },
+        .{ .status = 429, .fields = &.{ delayed, oversized }, .verdict = .refuse, .limit = .{ .ms = 7000 } },
+        .{ .status = 429, .fields = &.{oversized}, .verdict = .refuse, .limit = .{} },
+        .{ .status = 503, .fields = &.{delayed}, .limit = null },
+        .{ .status = null, .limit = null },
+    };
+    var reactor: Reactor = undefined;
+    reactor.io = std.testing.io;
+    reactor.observation = .{};
+    reactor.listings = .initFill(null);
+    var transfer: Transfer = undefined;
+    transfer.reactor = &reactor;
+    transfer.observe = &.{ .request_id = "correlation" };
+    transfer.allowance_source = null;
+    transfer.allowance = null;
+    transfer.timing = null;
+    transfer.credential = null;
+    for (cases) |case| {
+        transfer.stream = if (case.status) |status| .answeredForTesting(status) else .idle;
+        transfer.headers = .{};
+        if (case.status) |status| {
+            try std.testing.expectEqual(case.verdict, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = status, .fields = case.fields } }));
+            _ = reactor.observe(&transfer.stream, .{ .head = .{ .kind = .trailers, .status = 0, .fields = &.{.{ .name = "retry-after", .value = "600" }} } });
+        }
+        try std.testing.expectEqual(case.limit, transfer.rateLimit());
+    }
+}
+
 test "a Transfer that fails to start releases its credential use" {
     var reactor: Reactor = undefined;
     var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
