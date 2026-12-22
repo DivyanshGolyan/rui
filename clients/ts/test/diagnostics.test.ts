@@ -30,11 +30,13 @@ test("diagnostics preserve decimal identity and distinct exchange effects and st
 	assert.deepEqual(await session.diagnostics(selector), page);
 });
 
-test("diagnostics preserve an incompatible connection that prevented a model request", async () => {
-	const primary = { ...answer, cause: { kind: "codec", detail: "incompatible_connection", http: null }, effect: "excluded" };
-	const failed = { ...row, claimed: false, evidence: { ...evidence, primary, renewal: null } };
-	const expected = { ...page, rows: [failed] };
-	assert.deepEqual(await sessionFor(expected).diagnostics(selector), expected);
+test("diagnostics preserve why a saved connection prevented a model request", async () => {
+	for (const detail of ["incompatible_connection", "model_not_allowed"]) {
+		const primary = { ...answer, cause: { kind: "codec", detail, http: null }, effect: "excluded" };
+		const failed = { ...row, claimed: false, evidence: { ...evidence, primary, renewal: null } };
+		const expected = { ...page, rows: [failed] };
+		assert.deepEqual(await sessionFor(expected).diagnostics(selector), expected);
+	}
 });
 
 const rejected = {

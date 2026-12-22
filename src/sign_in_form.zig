@@ -13,10 +13,12 @@ pub const Form = struct {
     key: Editor,
     model: Editor,
     original: host_start.ConnectionInfo,
+    destination: core.ApiDestination,
     resolved_endpoint: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
 
     pub fn init(self: *Form, original: host_start.ConnectionInfo, model: ?[]const u8) void {
         self.original = original;
+        self.destination = if (original.custom()) .custom else .builtin;
         self.base = .initLocked(&self.base_bank, .pastes_only);
         self.key = .initLocked(&self.key_bank, .pastes_only);
         self.model = .initLocked(&self.model_bank, .pastes_only);
@@ -29,11 +31,13 @@ pub const Form = struct {
         const endpoint = self.original.endpoint.slice();
         return std.mem.cutSuffix(u8, endpoint, self.original.responsesPath()) orelse endpoint;
     }
+    const builtin_base = std.mem.cutSuffix(u8, host_start.openai_endpoint, host_start.default_responses_path).?;
+
     pub fn chooseEndpoint(self: *Form, destination: core.ApiDestination) void {
-        const base = std.mem.cutSuffix(u8, host_start.openai_endpoint, host_start.default_responses_path).?;
+        self.destination = destination;
         const next = switch (destination) {
             .anthropic => return,
-            .builtin => base,
+            .builtin => builtin_base,
             .custom => if (self.original.custom()) self.initialBase() else "",
         };
         self.base.restore(next, next.len, null);
@@ -61,16 +65,21 @@ pub const Form = struct {
         std.crypto.secureZero(u8, &self.key_bank);
         self.key = .initLocked(&self.key_bank, .pastes_only);
     }
+    fn usesBuiltin(self: *Form) bool {
+        return self.destination == .builtin and std.mem.eql(u8, std.mem.trimEnd(u8, self.base.text(), "/"), builtin_base);
+    }
     fn keepsEndpoint(self: *Form) bool {
+        if (self.usesBuiltin()) return !self.original.custom();
         return std.mem.eql(u8, self.initialBase(), self.base.text());
     }
-    pub fn freezeEndpoint(self: *Form, gpa: std.mem.Allocator) ![]const u8 {
-        if (self.keepsEndpoint()) return self.original.endpoint.slice();
+    pub fn freezeEndpoint(self: *Form, gpa: std.mem.Allocator) !host_start.EndpointEdit {
+        if (self.usesBuiltin()) return .builtin;
+        if (self.keepsEndpoint()) return .{ .url = self.original.endpoint.slice() };
         const edit: host_start.EndpointEdit = .{ .base = self.base.text() };
         const endpoint = try edit.resolve(gpa, self.original.responsesPath());
         defer gpa.free(endpoint);
         try self.resolved_endpoint.set(endpoint);
-        return self.resolved_endpoint.slice();
+        return .{ .url = self.resolved_endpoint.slice() };
     }
     pub fn keepsSource(self: *Form) bool {
         return self.keepsEndpoint() and self.original.reusable();

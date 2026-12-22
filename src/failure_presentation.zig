@@ -147,7 +147,11 @@ fn nextStep(evidence: diagnostic.Evidence) ?[]const u8 {
     if (evidence.primary.cause == .credential or (evidence.renewal != null and renewalOutcome(evidence.renewal.?) == null)) return "Check the provider connection.";
     return switch (evidence.primary.cause) {
         .transport => "Check the network connection.",
-        .codec => |reason| if (reason == .incompatible_connection) "Restore the format in Host settings or change the chat's model or connection." else "Check which inputs the provider supports.",
+        .codec => |reason| switch (reason) {
+            .incompatible_connection => "Restore the format in Host settings or change the chat's model or connection.",
+            .model_not_allowed => "Allow the model in Host settings or change the chat's model.",
+            else => "Check which inputs the provider supports.",
+        },
         .storage => "Check Store availability.",
         .provider => |reason| if (reason == .quota) "Check provider usage." else null,
         else => null,
@@ -171,6 +175,7 @@ fn writeCause(w: *Writer, cause: diagnostic.Cause, decoder_reason: ?read.Decoder
         .codec => |reason| switch (reason) {
             .unknown => "Rui couldn't prepare the request.",
             .incompatible_connection => "The connection can't use this chat's saved request format.",
+            .model_not_allowed => "The connection doesn't allow this chat's model.",
             .unsupported_feature => "The request uses an unsupported feature.",
             .unsupported_item => "The request includes an unsupported input.",
             .web_search => "This request doesn't support web search.",
@@ -231,15 +236,19 @@ fn writeDetails(w: *Writer, evidence: diagnostic.Evidence) Writer.Error!void {
 const expect = std.testing.expect;
 const model: read.Row = .{ .subject = .{ .model = .{ .operation = 9, .attempt = 1 } }, .observed_at = 86400, .evidence = null };
 
-test "failure presentation explains a saved format the connection cannot serve" {
-    var row = model;
-    row.evidence = .{ .primary = .{ .cause = .{ .codec = .incompatible_connection }, .effect = .excluded } };
+test "failure presentation distinguishes a removed format from a disallowed model" {
+    const cases = [_]struct { cause: diagnostic.Cause, text: []const u8 }{
+        .{ .cause = .{ .codec = .incompatible_connection }, .text = "The connection can't use this chat's saved request format. No model request was sent. Restore the format in Host settings or change the chat's model or connection." },
+        .{ .cause = .{ .codec = .model_not_allowed }, .text = "The connection doesn't allow this chat's model. No model request was sent. Allow the model in Host settings or change the chat's model." },
+    };
     var buf: [1024]u8 = undefined;
-    for (std.enums.values(Audience)) |audience| {
+    for (cases) |case| for (std.enums.values(Audience)) |audience| {
+        var row = model;
+        row.evidence = .{ .primary = .{ .cause = case.cause, .effect = .excluded } };
         var w = Writer.fixed(&buf);
         try describe(row, .{}).write(&w, audience);
-        try expect(std.mem.startsWith(u8, w.buffered(), "The connection can't use this chat's saved request format. No model request was sent. Restore the format in Host settings or change the chat's model or connection."));
-    }
+        try expect(std.mem.startsWith(u8, w.buffered(), case.text));
+    };
 }
 
 test "failure presentation separates authentication from renewal" {

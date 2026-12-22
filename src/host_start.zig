@@ -1078,12 +1078,21 @@ const openai_name = @import("provider_route.zig").nameOf(.openai);
 pub const openai_endpoint = @import("provider_name.zig").api_endpoint;
 pub const default_responses_path = served_connection.Family.responses.defaultPath();
 pub const EndpointEdit = union(enum) {
+    builtin,
     url: []const u8,
     base: []const u8,
+
+    fn keepsSettings(self: EndpointEdit, connection: *const served_connection.Connection) !bool {
+        if (self != .builtin) return true;
+        var buffer: [providers.Connected.max_url_bytes]u8 = undefined;
+        const url = try responsesUrl(connection, &buffer) orelse return false;
+        return std.mem.eql(u8, url, openai_endpoint);
+    }
 
     pub fn resolve(self: EndpointEdit, gpa: std.mem.Allocator, request_path: []const u8) ![]const u8 {
         const value = @import("endpoint_value.zig");
         switch (self) {
+            .builtin => return openai_endpoint,
             .url => |endpoint| {
                 try value.validateEndpointUrl(endpoint);
                 return endpoint;
@@ -1190,18 +1199,27 @@ test "a saved sign-in endpoint resolves back to exactly the admitted URL" {
     }
 }
 
+fn responsesUrl(connection: *const served_connection.Connection, buffer: []u8) !?[]const u8 {
+    const responses = connection.endpointFor(.responses) orelse return null;
+    return (try served_connection.resolveEndpoint(connection, responses, buffer)).url;
+}
+
 fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, saved_connections: *const served_connection.Connections, edit: EndpointEdit, key_file: []const u8, failure: *start_report.Failure) !std.json.Value {
     var list: std.json.Value = .{ .array = if (lookup(document.*, "connections")) |existing| try existing.array.clone() else .init(gpa) };
     const index = connectionIndex(list.array.items, "openai");
-    if (index) |i| {
+    const retained = if (index) |i| try edit.keepsSettings(&saved_connections.entries[i].value) else false;
+    if (retained) {
+        const i = index.?;
         const saved_entry = &saved_connections.entries[i].value;
-        const responses = saved_entry.endpointFor(.responses) orelse return invalid(failure, "formats", "key setup requires a Responses format on the saved connection");
-        const request_path = responses.requestPath();
-        const endpoint = try edit.resolve(gpa, request_path);
-        const base = std.mem.cutSuffix(u8, endpoint, request_path) orelse return invalid(failure, "formats", "the endpoint must end with the saved Responses path");
         const entry = &list.array.items[i];
         entry.object = try entry.object.clone(gpa);
-        try put(gpa, entry, "base_url", .{ .string = base });
+        if (edit != .builtin) {
+            const responses = saved_entry.endpointFor(.responses) orelse return invalid(failure, "formats", "key setup requires a Responses format on the saved connection");
+            const request_path = responses.requestPath();
+            const endpoint = try edit.resolve(gpa, request_path);
+            const base = std.mem.cutSuffix(u8, endpoint, request_path) orelse return invalid(failure, "formats", "the endpoint must end with the saved Responses path");
+            try put(gpa, entry, "base_url", .{ .string = base });
+        }
         if (saved_entry.credential == .key) {
             const credential = entry.object.getPtr("credential").?;
             credential.object = try credential.object.clone(gpa);
@@ -1216,7 +1234,8 @@ fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, saved_
         }
     } else {
         const endpoint = try edit.resolve(gpa, default_responses_path);
-        try list.array.append(try parse(gpa, try openAiConnectionText(gpa, endpoint, key_file), failure));
+        const standard = try parse(gpa, try openAiConnectionText(gpa, endpoint, key_file), failure);
+        if (index) |i| list.array.items[i] = standard else try list.array.append(standard);
     }
     try put(gpa, document, "connections", list);
     return list.array.items[index orelse list.array.items.len - 1];
@@ -1273,10 +1292,9 @@ fn servedOpenAi(settings: *const hs.Settings, entry: *hs.ProviderEntry(.api_key)
         const served = &item.value;
         if (!std.mem.eql(u8, served.name.slice(), "openai")) continue;
         var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-        const responses = served.endpointFor(.responses) orelse return error.ConnectionUnserved;
-        const resolved = served_connection.resolveEndpoint(served, responses, &url_buffer) catch return error.ConnectionUnserved;
+        const url = (responsesUrl(served, &url_buffer) catch return error.ConnectionUnserved) orelse return error.ConnectionUnserved;
         entry.endpoint = .{};
-        try entry.endpoint.?.text.set(resolved.url);
+        try entry.endpoint.?.text.set(url);
         return served;
     }
     return null;
@@ -2594,6 +2612,69 @@ test "the connection form saves the request format it shows, and changes only th
     try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[0]);
 }
 
+test "guided key setup saves the chosen endpoint and keeps settings only for the same service" {
+    const Form = @import("sign_in_form.zig").Form;
+    const Destination = @import("sign_in.zig").ApiDestination;
+    const cases = [_]struct { base: []const u8, path: ?[]const u8 = null, canonical: bool = false }{
+        .{ .base = "https://gateway.test/v1" },
+        .{ .base = "https://api.openai.com/v1", .path = "/custom" },
+        .{ .base = "https://gateway.test", .path = "/v1/responses" },
+        .{ .base = "https://gateway.test/v1/responses" },
+        .{ .base = "https://api.openai.com/v1", .canonical = true },
+        .{ .base = "https://api.openai.com", .path = "/v1/responses", .canonical = true },
+    };
+    const gpa = std.testing.allocator;
+    for (cases) |case| for ([_]Destination{ .builtin, .custom }) |destination| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        const init = initForTest(&arena, &env);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const dir = try testHostDir(&tmp, &path);
+        try env.put("HOME", dir);
+        var failure: start_report.Failure = undefined;
+        const raw = try std.fmt.allocPrint(scratch,
+            \\[{{"name":"openai","label":"Gateway","base_url":"{s}",
+            \\ "credential":{{"kind":"key","placement":"x-api-key","source":{{"kind":"saved"}}}},
+            \\ "formats":[{{"family":"responses","dialect":"open-responses/1",{s}"web_search":false}},
+            \\            {{"family":"messages","dialect":"anthropic-messages/1","web_search":false}}],
+            \\ "headers":[{{"name":"x-team","from":{{"kind":"literal","value":"blue"}}}}],
+            \\ "refusals":[{{"status":403,"body_contains":"denied","means":"key_rejected"}}],
+            \\ "assign":[{{"models":["group-*"],"family":"messages"}}],"models":{{"list":"openai"}}}},{s}]
+        , .{ case.base, if (case.path) |value| try std.fmt.allocPrint(scratch, "\"path\":\"{s}\",", .{value}) else "", @embedFile("connection_presets/anthropic.json") });
+        try savedEdit(init, dir, "connections", raw, &failure);
+        const form = try scratch.create(Form);
+        form.init(try inspectConnection(init, dir), null);
+        form.chooseEndpoint(destination);
+        const base = "https://new.test/v2";
+        if (destination == .custom) _ = form.base.set(base, base.len);
+        const endpoint = try form.freezeEndpoint(scratch);
+        const expected: []const u8 = if (destination == .builtin) openai_endpoint else try std.mem.concat(scratch, u8, &.{ base, case.path orelse default_responses_path });
+        try std.testing.expectEqualStrings(expected, try endpoint.resolve(scratch, default_responses_path));
+        const result = try editSavedConnection(init, dir, openai_name, .{ .key_login = .{ .endpoint = endpoint, .key = .{ .provided = "replacement-key" }, .publish = allowPublication } }, &failure);
+        const identity = try result.committed.intended.?.identity(scratch);
+        try std.testing.expectEqualStrings(expected, identity.endpoint);
+        const settings = try scratch.create(hs.Settings);
+        settings.* = .{};
+        defer settings.deinit();
+        const entries = lookup(try saved(init, scratch, dir, settings, &failure), "connections").?.array.items;
+        const prior = (try parse(scratch, raw, &failure)).array.items;
+        try std.testing.expectEqual(2, entries.len);
+        try expectJsonEqual(prior[1], entries[1]);
+        if (destination == .builtin and !case.canonical) {
+            try expectJsonEqual(try parse(scratch, try openAiConnectionText(scratch, openai_endpoint, identity.key_file), &failure), entries[0]);
+        } else {
+            if (destination == .custom) try put(scratch, &prior[0], "base_url", .{ .string = base });
+            try put(scratch, prior[0].object.getPtr("credential").?, "source", try fileKeySource(scratch, identity.key_file, &failure));
+            try expectJsonEqual(prior[0], entries[0]);
+        }
+    };
+}
+
 test "format rules and ordered families survive edits, draft checks and guided key setup" {
     const gpa = std.testing.allocator;
     var memory: std.heap.ArenaAllocator = .init(gpa);
@@ -2644,7 +2725,7 @@ test "format rules and ordered families survive edits, draft checks and guided k
         const settings = try scratch.create(hs.Settings);
         settings.* = .{};
         defer settings.deinit();
-        var document = try saved(init, scratch, dir, settings, &failure);
+        const document = try saved(init, scratch, dir, settings, &failure);
         var served: hs.ProviderEntry(.api_key) = .{};
         try std.testing.expect(try servedOpenAi(settings, &served) != null);
         try std.testing.expectEqualStrings(if (case.custom) "https://example.test/v1/custom" else "https://example.test/v1/responses", served.endpoint.?.slice());
@@ -2653,7 +2734,6 @@ test "format rules and ordered families survive edits, draft checks and guided k
         const committed = lookup(document, "connections").?.array.items[0];
         try expectJsonEqual(candidate, committed);
         try std.testing.expectEqualStrings("Changed", committed.object.get("label").?.string);
-        if (case.custom) try std.testing.expectError(error.SettingsInvalid, putOpenAiConnection(scratch, &document, &settings.connections, .{ .url = openai_endpoint }, "/keys/new", &failure));
         const result = try editSavedConnection(init, dir, openai_name, testOpenAiKey("https://new.example/v2/", "replacement-key"), &failure);
         try std.testing.expect(result == .committed);
         const intended = &result.committed.intended.?;

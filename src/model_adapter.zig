@@ -507,9 +507,15 @@ test "provider interpretation retries clean close but not incomplete framing or 
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":\"slow_down\",\"code\":\"future\"}\n\n", .permanent, "malformed_provider_output");
 }
 
+fn checkSavedModel(routes: *const protocol.Served, name: []const u8, codec: protocol.Codec, model: []const u8) !void {
+    if (!routes.protocols(name).servesSaved(codec)) return error.IncompatibleConnection;
+    if (codec.clientClock() and !routes.binding(name).allowsModel(model)) return error.ModelNotAllowed;
+}
+
 pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diagnostics.Evidence {
     var fact: diagnostics.Fact = .{ .effect = .excluded };
     fact.cause = switch (err) {
+        error.ModelNotAllowed => .{ .codec = .model_not_allowed },
         error.IncompatibleConnection => .{ .codec = .incompatible_connection },
         error.UnsupportedOutputSchemaRoute => .{ .codec = .unsupported_feature },
         error.RequestScratchExhausted => .{ .storage = .capacity },
@@ -534,6 +540,7 @@ pub fn preparationFailureCode(err: anyerror) []const u8 {
         error.OrderedInputLimit => @import("failure_class.zig").ordered_input_limit,
         error.ResourceExceeded => "resource_exceeded",
         error.ContinuationUnavailable => "continuation_unavailable",
+        error.ModelNotAllowed => "model_not_allowed",
         error.IncompatibleConnection => "incompatible_saved_connection",
         error.UnsupportedOutputSchemaRoute => "unsupported_output_schema_route",
         error.CodecDeclined => "provider_codec_failed",
@@ -1145,9 +1152,7 @@ pub const Preparation = struct {
         if (self.settings.output_schema != null and !providers.acceptsOutputSchema(self.state.routes.route(self.settings.provider.slice())))
             return error.UnsupportedOutputSchemaRoute;
         const codec = self.settings.codec;
-        const routes = &self.state.routes;
-        const name = self.settings.provider.slice();
-        if (!routes.protocols(name).servesSaved(codec) or (codec.clientClock() and !routes.binding(name).allowsModel(self.settings.model.slice()))) return error.IncompatibleConnection;
+        try checkSavedModel(&self.state.routes, self.settings.provider.slice(), codec, self.settings.model.slice());
         self.page.expectTools(if (codecs.declaresTools(codec)) .declared else .all);
         self.carry = codecs.initialCarry(codec, effortOf(self.settings.starting_effort));
         self.encoder = codecs.resumeFrom(self.carry);
@@ -5960,10 +5965,31 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
     try std.testing.expectEqual(@as(usize, @intCast(length)), hit.copied);
 }
 
+test "one saved codec distinguishes a removed format from a model excluded by models.allow" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var policy = (try connection.parse(arena.allocator(), @embedFile("connection_presets/openai.json"), noHostFieldsForTesting)).ok;
+    var routes: protocol.Served = .{};
+    var entry = provider_route.builtIn(.openai, .key_file);
+    entry.formats = .{ .policy = &policy };
+    try routes.put(entry);
+    const codec = protocol.Codec.@"openai-client-clock/1";
+    try checkSavedModel(&routes, "openai", codec, "model-a");
+    const cases = [_]struct { err: anyerror, code: []const u8, cause: diagnostics.Cause }{
+        .{ .err = error.ModelNotAllowed, .code = "model_not_allowed", .cause = .{ .codec = .model_not_allowed } },
+        .{ .err = error.IncompatibleConnection, .code = "incompatible_saved_connection", .cause = .{ .codec = .incompatible_connection } },
+    };
+    for (cases) |case| {
+        policy.models.allow = if (case.err == error.ModelNotAllowed) &.{"model-b"} else null;
+        if (case.err == error.IncompatibleConnection) policy.formats = &.{.{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false }};
+        try std.testing.expectError(case.err, checkSavedModel(&routes, "openai", codec, "model-a"));
+        try std.testing.expectEqualStrings(case.code, preparationFailureCode(case.err));
+        try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = case.cause, .effect = .excluded }, preparationEvidence(case.err, null).primary);
+    }
+}
+
 test "codec evidence names only a verified web search or frozen tool ordinal" {
     var preparation: Preparation = undefined;
-    const incompatible = preparationEvidence(error.IncompatibleConnection, null);
-    try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .codec = .incompatible_connection }, .effect = .excluded }, incompatible.primary);
     const unknown = preparationEvidence(error.CodecDeclined, null);
     try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .codec = .unknown }, .effect = .excluded }, unknown.primary);
     preparation.item = .{ .item = .web_search, .handles = 0 };

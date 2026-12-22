@@ -238,7 +238,7 @@ fn runAttempt(self: *Self) !Published {
             const name, const change, const model = switch (frozen.setup) {
                 .key_login => |login| .{
                     provider_route.nameOf(.openai),
-                    Change{ .key_login = .{ .endpoint = .{ .url = login.endpoint }, .key = login.key, .publish = publish } },
+                    Change{ .key_login = .{ .endpoint = login.endpoint, .key = login.key, .publish = publish } },
                     try Model.from(frozen.intent.model.?),
                 },
                 .anthropic => |key| anthropic: {
@@ -462,7 +462,7 @@ fn freezeForm(self: *Self) !bool {
         .anthropic = self.state.setup().anthropic,
         .refused = form.refusedField(),
         .endpoint_valid = endpoint != null,
-        .custom = if (endpoint) |value| !std.mem.eql(u8, value, host_start.openai_endpoint) else false,
+        .custom = if (endpoint) |value| value != .builtin else false,
         .key = key != null,
         .model = form.model.text(),
         .recommended = @import("product_defaults.zig").recommended_model,
@@ -1262,7 +1262,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             gate.released.waitUncancelable(task.io);
             const frozen = gate.page.run.frozen.?;
             try gate.key.set(frozen.setup.key_login.key.provided);
-            try gate.endpoint.set(frozen.setup.key_login.endpoint);
+            try gate.endpoint.set(frozen.setup.key_login.endpoint.url);
             try gate.model.set(frozen.intent.model.?);
         }
     };
@@ -1883,7 +1883,7 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     const connection = try host_start.Connection.forTest(endpoint, key_file);
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = endpoint } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .url = endpoint } } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
     };
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
@@ -1919,7 +1919,7 @@ test "Sign-in validates the model against the same custom Responses URL it submi
     try std.testing.expectEqual(core.Control.model, page.state.focus);
     _ = form.model.set("custom-model", "custom-model".len);
     try std.testing.expect(try page.freeze(.key, .connect));
-    try std.testing.expectEqualStrings(base ++ "/custom", page.run.frozen.?.setup.key_login.endpoint);
+    try std.testing.expectEqualStrings(base ++ "/custom", page.run.frozen.?.setup.key_login.endpoint.url);
 }
 
 test "Sign-in URL validation distinguishes invalid input from allocation failure" {
@@ -2100,7 +2100,7 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     const page = &rig.page;
     page.state = .{ .page = .method, .attempt = 7, .focus = .browser };
     page.attempt = .key;
-    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = host_start.openai_endpoint } } };
+    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = .builtin } } };
     page.run.saved = .{ .connection = .{ .committed = testingReceipt(.{}) } };
     page.run.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
     page.scratch = Hooks.unavailable;
@@ -2544,7 +2544,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         const connection = try host_start.Connection.forTest(endpoint, key_file);
         const form = try page.ensureForm();
         _ = form.model.set("custom-model", "custom-model".len);
-        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = endpoint } } };
+        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = .{ .url = endpoint } } } };
         page.state.page = .{ .saving = .key };
         page.run.outcome = .{ .published = page.activatePublished(.{ .unconfirmed = .{ .receipt = testingReceipt(connection), .cause = error.DirectorySyncFailed } }) };
         try page.settle(.{ .screen = &rig.ctx });
