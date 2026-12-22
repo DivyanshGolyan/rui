@@ -163,6 +163,7 @@ pub const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 pub const ImportedItem = model_settlement_domain.ImportedItem;
 
 test {
+    _ = @import("store/lane_unit.zig");
     _ = @import("store/Store.zig");
     _ = opening;
     _ = @import("store/domain/action.zig");

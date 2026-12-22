@@ -84,6 +84,39 @@ pub const Unit = struct {
     closing: core.GroupCommit = undefined,
     group: core.BatchExecutor.Begun = undefined,
     work: Work = undefined,
+    retained: Group = .{},
+
+    pub const Group = struct {
+        pub const max_responses = 16;
+        pub const capacity = 2 * max_responses;
+
+        pub const Member = union(enum) {
+            model: struct { input: Store.SettleItem, answer: ?Store.BashAdmissions.Answer = null },
+            action: struct { input: Store.ActionSettleItem, answer: ?(anyerror!action.ActionSettlement) = null },
+            message: struct { input: *core.LaneMessage, answer: ?transition.Run(Submit).Answer = null },
+        };
+
+        ticket: ?core.Ticket = null,
+        entries: [capacity]Member = undefined,
+        len: usize = 0,
+
+        pub fn members(g: *const Group) []const Member {
+            return g.entries[0..g.len];
+        }
+
+        pub fn full(g: *const Group) bool {
+            if (g.len == capacity) return true;
+            var responses: usize = 0;
+            for (g.members()) |member| responses += @intFromBool(member == .model);
+            return responses == max_responses;
+        }
+
+        pub fn reserve(g: *Group, member: Member) void {
+            assert(!g.full());
+            g.entries[g.len] = member;
+            g.len += 1;
+        }
+    };
 
     const Work = union(enum) {
         survey: Survey,
@@ -470,3 +503,29 @@ pub const Unit = struct {
         return true;
     }
 };
+
+test "lane group counts responses independently of Action and Message loans" {
+    const Group = Unit.Group;
+    for ([_]usize{ 0, 1, 15, 16, 17 }) |count| {
+        var g: Group = .{};
+        g.reserve(.{ .action = .{ .input = undefined } });
+        g.reserve(.{ .message = .{ .input = undefined } });
+        for (0..count) |i| {
+            if (g.full()) {
+                try std.testing.expectEqual(16, i);
+                try std.testing.expectEqual(18, g.members().len);
+                g = .{};
+            }
+            g.reserve(.{ .model = .{ .input = undefined } });
+        }
+        try std.testing.expectEqual(count == 16, g.full());
+        const loans = g.members();
+        const offset: usize = if (count > 16) 0 else 2;
+        if (offset != 0) try std.testing.expect(loans[0] == .action and loans[1] == .message);
+        try std.testing.expectEqual(if (count > 16) count - 16 else count, loans.len - offset);
+        for (loans[offset..]) |loan| try std.testing.expect(loan.model.answer == null);
+    }
+    var actions: Group = .{};
+    for (0..Group.capacity) |_| actions.reserve(.{ .action = .{ .input = undefined } });
+    try std.testing.expect(actions.full());
+}
