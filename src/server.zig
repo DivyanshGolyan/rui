@@ -1953,7 +1953,7 @@ const HeaderReader = struct {
                 if (content_length != null) return error.DuplicateContentLength;
                 content_length = try std.fmt.parseInt(u64, value, 10);
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
-                content_type_ok = std.ascii.eqlIgnoreCase(value, "application/json");
+                content_type_ok = protocol.isJsonContentType(value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
                 wire_ok = std.mem.eql(u8, value, protocol.wire_version);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Environment-Bytes")) {
