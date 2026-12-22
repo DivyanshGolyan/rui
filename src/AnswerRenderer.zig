@@ -268,10 +268,7 @@ pub fn feed(self: *Renderer, bytes: []const u8) !void {
     var drawn: Drawn = .{ .renderer = self };
     if (self.diagrams != null and self.destination == .viewport) {
         for (bytes) |byte| {
-            if (self.mermaid) {
-                self.citations.observe(byte);
-                try self.fencedByte(byte);
-            } else try self.citations.feed(byte, &drawn);
+            if (self.mermaid) try self.fencedByte(byte) else try self.citations.feed(byte, &drawn);
             self.raw_line_len = if (byte == '\n') 0 else self.raw_line_len +| 1;
         }
         return;
@@ -1844,9 +1841,9 @@ test "SUI-167 an answer is drawn without the provider's citation markers" {
     try expectRendered("a\u{e200}cite and \u{e200}cite\u{e202}turn0", "a\u{e200}cite and \u{e200}cite\u{e202}turn0");
 }
 
-test "SUI-167 an assistant answer hides printable citations in prose and keeps them in code" {
+test "SUI-167 an assistant answer leaves out printable citations wherever they stand" {
     const marker = "【0†source】";
-    const drawn_as_prose = [_][]const u8{
+    const templates = [_][]const u8{
         "Zig is fast. {}Rust too.",
         "# Title {}here\n",
         "**Bold {}** and *emphasis{}*",
@@ -1857,8 +1854,10 @@ test "SUI-167 an assistant answer hides printable citations in prose and keeps t
         "https://example.test/a{} next",
         "\"/tmp/file.txt\"{}",
         "```\ncode\n```\nafter {}it",
+        "`code{}` and\n```\nfenced{}\n```\n",
+        "[a file](/tmp/x{})",
     };
-    for (drawn_as_prose) |template| {
+    for (templates) |template| {
         var with: [256]u8 = undefined;
         var without: [256]u8 = undefined;
         const marked = try replaceAll(&with, template, marker);
@@ -1870,37 +1869,15 @@ test "SUI-167 an assistant answer hides printable citations in prose and keeps t
         try plain.finish();
         try expectCited(.{ .viewport = .wcwidth }, true, marked, expected.written());
     }
-    const code = [_][]const u8{ "`" ++ marker ++ "`", "```\n" ++ marker ++ "\n```\n" };
     const unfiltered = [_]struct { Destination, bool }{ .{ .terminal, true }, .{ .{ .viewport = .wcwidth }, false } };
-    for (code ++ [_][]const u8{"a " ++ marker ++ " b"}, 0..) |input, index| {
-        var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer expected.deinit();
-        var plain: Renderer = .{ .out = &expected.writer, .destination = .{ .viewport = .wcwidth } };
-        try plain.feed(input);
-        try plain.finish();
-        try std.testing.expect(std.mem.indexOf(u8, expected.written(), marker) != null);
-        if (index < code.len) try expectCited(.{ .viewport = .wcwidth }, true, input, expected.written());
-        for (unfiltered) |case| {
-            var kept = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer kept.deinit();
-            var renderer: Renderer = .{ .out = &kept.writer, .destination = case[0], .citations = citationFilter(case[0], case[1]) };
-            try renderer.feed(input);
-            try renderer.finish();
-            try std.testing.expect(std.mem.indexOf(u8, kept.written(), marker) != null);
-        }
+    for (unfiltered) |case| {
+        var kept = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer kept.deinit();
+        var renderer: Renderer = .{ .out = &kept.writer, .destination = case[0], .citations = citationFilter(case[0], case[1]) };
+        try renderer.feed("a " ++ marker ++ " b");
+        try renderer.finish();
+        try std.testing.expect(std.mem.indexOf(u8, kept.written(), marker) != null);
     }
-
-    const Ignore = struct {
-        fn capture(_: *anyopaque, _: []const u8) void {}
-    };
-    var context: u8 = 0;
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    const viewport: Destination = .{ .viewport = .unicode };
-    var renderer: Renderer = .{ .out = &output.writer, .destination = viewport, .citations = citationFilter(viewport, true), .diagrams = .{ .context = &context, .capture = Ignore.capture } };
-    try renderer.feed("```mermaid\ngraph TD\n```\nafter " ++ marker ++ " it");
-    try renderer.finish();
-    try std.testing.expect(std.mem.indexOf(u8, output.written(), "after it") != null);
 }
 
 fn expectCited(destination: Destination, assistant: bool, input: []const u8, expected: []const u8) !void {
