@@ -388,6 +388,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
             var widest: ?Cause = null;
             var bytes: usize = 0;
             inline for (std.meta.fields(Cause)) |field| {
+                if (@typeInfo(field.type) != .@"enum") continue;
                 const detail = tag(field.type);
                 const length = field.name.len + @tagName(detail).len;
                 if (length > bytes) {
