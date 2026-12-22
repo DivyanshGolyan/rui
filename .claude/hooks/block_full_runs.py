@@ -7,14 +7,13 @@ BUILD = re.compile(r"""(?:^|[\s;&|(){}'"`])(?:\S*/)?zig\s+build\b([^;&|()'"`\n]*
 NAMED_RED = re.compile(r"""(?:^|[;&|(){}'"`])\s*(?:env\s+)?(?:\w+=\S*\s+)*RUI_CI_RED=\S+\s+"""
                        r"""(?:(?:\w+=\S*|env|time|timeout\s+\S+)\s+)*$""")
 NAMED_PREFIX = re.compile(r"\s*(?:env\s+)?(?:\w+=\S*\s+)*RUI_CI_RED=\S+\s")
-ON_THE_BOX = re.compile(r"(?:^|[\s;&|('\"])(?:srun|sbatch|(?:ssh\s+)?rui-box)\s")
+ON_THE_BOX = re.compile(r"""(?:^|(?<=[\s;&|('"]))(?:srun|sbatch|rui-box)\s(?:'[^']*'|"[^"]*"|[^;&|\n'"])*""")
 MIRROR = re.compile(r"(?:pr-gates|nonroot-check)\.sh\b")
 
 
 def refusal(command):
     command = re.sub(r"\\\n", " ", command)
-    if ON_THE_BOX.search(command):
-        return None
+    command = ON_THE_BOX.sub("", command)
     for match in BUILD.finditer(command):
         start = max(command.rfind(c, 0, match.start() + 1) for c in ";&|\n") + 1
         if NAMED_RED.search(command[start:match.start() + 1] + " "):

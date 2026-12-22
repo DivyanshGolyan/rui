@@ -39,6 +39,7 @@ class BlockFullRunsTest(unittest.TestCase):
                         "sbatch -J verify:full --wrap 'zig build check'", "rui-box --sh 'zig build test'"):
             with self.subTest(command=command):
                 self.assertEqual(run(command).returncode, 0)
+                self.assertEqual(run(command + " && zig build test").returncode, 2)
 
     def test_focused_runs_and_a_named_ci_red_pass(self):
         for command in ("zig build test -Dtest-filter=api_key", "zig build test-logic --summary all",
