@@ -53,11 +53,24 @@ const JsonFingerprint = struct {
         return self.hash.finalResult();
     }
 
-    fn ofText(contents: []const u8) ?Digest {
-        var self: JsonFingerprint = .{};
-        json.decodeContents(contents, &self);
-        return if (self.malformed or self.in_string) null else self.hash.finalResult();
+    fn writeText(out: *std.Io.Writer, contents: []const u8) !?Digest {
+        var tee: Tee = .{ .out = out };
+        json.decodeContents(contents, &tee);
+        try tee.written;
+        return if (tee.read.malformed or tee.read.in_string) null else tee.read.hash.finalResult();
     }
+
+    const Tee = struct {
+        out: *std.Io.Writer,
+        read: JsonFingerprint = .{},
+        written: std.Io.Writer.Error!void = {},
+
+        pub fn append(self: *Tee, bytes: []const u8, scalar: ?u21) void {
+            self.written catch return;
+            self.written = self.out.writeAll(bytes);
+            self.read.append(bytes, scalar);
+        }
+    };
 
     pub fn append(self: *JsonFingerprint, bytes: []const u8, _: ?u21) void {
         if (self.malformed) return;
@@ -122,7 +135,7 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                 if (result.is_error) try out.writeAll("The tool reported an error:\n");
                 var items = document.Items.init(result.content);
                 var structured = result.structured;
-                const fingerprint: ?JsonFingerprint.Digest = if (structured) |value| JsonFingerprint.ofValue(value) else null;
+                var fingerprint: ?JsonFingerprint.Digest = null;
                 var previous: enum { none, text, image } = .none;
                 var has_text = false;
                 while (items.next()) |block| {
@@ -132,12 +145,13 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                     has_text = has_text or (part != .image and (part != .text or part.text.len != 0));
                     switch (part) {
                         .text => |text| {
-                            if (structured != null) {
-                                if (JsonFingerprint.ofText(text)) |digest| {
-                                    if (std.mem.eql(u8, &digest, &fingerprint.?)) structured = null;
-                                }
-                            }
-                            try document.writeDecoded(out, text);
+                            const value = structured orelse {
+                                try document.writeDecoded(out, text);
+                                continue;
+                            };
+                            const written = try JsonFingerprint.writeText(out, text) orelse continue;
+                            if (fingerprint == null) fingerprint = JsonFingerprint.ofValue(value);
+                            if (std.mem.eql(u8, &written, &fingerprint.?)) structured = null;
                         },
                         .other => |raw| try out.writeAll(raw),
                         .image => |image| {
