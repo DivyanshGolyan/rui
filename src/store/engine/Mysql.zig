@@ -346,7 +346,7 @@ fn lost(self: *Mysql) Failure {
             break :blk error.FailedAfterCommit;
         },
     };
-    if (s.independent) |fenced| fenced.store(true, .release);
+    if (s.independent) |fenced| Store.signalFence(fenced);
     self.state.failure = err;
     self.state.rerunnable = decided.rerunnable;
     return err;

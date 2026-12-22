@@ -1154,6 +1154,10 @@ pub const PageQuery = struct {
         content: ContentRead,
     };
 
+    pub fn storeWideDamage(t: *const PageQuery) bool {
+        return t.question == .content or t.question == .message_part;
+    }
+
     pub fn step(t: *PageQuery, r: *transition.Round(PageQuery), ran: ?rounds.At) !transition.Next(PageQuery) {
         const view = t.view;
         switch (t.question) {
@@ -1307,16 +1311,16 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, page.session_head.?, seal });
             break :answer .record_seal;
         },
-        else => try self.queue().run(readPageHeld, self.bindTo(&page.binding.session), .{ page, question }),
+        else => try self.queue().run(readHistoricalQuestionHeld, self.bindTo(&page.binding.session), .{ page, question }),
     };
 }
 
-fn readPageHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
+fn readHistoricalQuestionHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
     const entry = try store_core.enter(lane, .none);
     defer entry.release();
     var scratch: PageQuery.Scratch = undefined;
     var query: PageQuery = .{ .view = page, .question = question, .data = &scratch };
-    try entry.finishSessionRead(PageQuery.Ordinary, transition.run(&entry, PageQuery, &query, .{}));
+    try entry.finishRead(PageQuery, &query, transition.run(&entry, PageQuery, &query, .{}));
     if (question == .content) lane.noteContentRead(query.answer.?.content);
     return query.answer;
 }
