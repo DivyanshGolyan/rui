@@ -516,7 +516,6 @@ pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
 pub const mysqlAvailable = mysql_testing.available;
 pub const LaneMessage = store_core.LaneMessage;
-pub const queueSetBash = @import("tests/action.zig").queueSetBash;
 
 pub fn interruptMysqlGroup(storage: *Store) !void {
     try interruptMysqlGroupOn(storage, storage.testingLane(), 9000500);

@@ -1533,80 +1533,91 @@ test "a lost connection fails only its lane in the wait" {
     try driven;
 }
 
-test "a silent deadline loses only the expired lane across dispatch wakes" {
+test "a silent deadline loses the synchronous participants or only the expired dispatch lane" {
     const query = mysql.cached_tcp.chunks[3][1];
-    var release: std.Io.Event = .unset;
-    const steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &release }, .close };
-    var first_tmp = std.testing.tmpDir(.{});
-    defer first_tmp.cleanup();
-    var first_path_buffer: [128]u8 = undefined;
-    const first_path = try tmpSocket(&first_tmp, &first_path_buffer);
-    var second_tmp = std.testing.tmpDir(.{});
-    defer second_tmp.cleanup();
-    var second_path_buffer: [128]u8 = undefined;
-    const second_path = try tmpSocket(&second_tmp, &second_path_buffer);
-    var first_peer: Peer = try .unix(first_path, &steps);
-    try first_peer.start();
-    const write_steps = cached_login ++ [_]Peer.Step{
-        .{ .expect = query }, .{ .expect = "pending" }, .{ .hold = &release }, .close,
-    };
-    var second_peer: Peer = try .unix(second_path, &write_steps);
-    try second_peer.start();
-    const first = try std.testing.allocator.create(Connection);
-    defer std.testing.allocator.destroy(first);
-    const second = try std.testing.allocator.create(Connection);
-    defer std.testing.allocator.destroy(second);
-    const driven: anyerror!void = drive: {
-        defer release.set(std.testing.io);
-        openCached(first, first_path, 10_000) catch |err| break :drive err;
-        defer first.close();
-        openCached(second, second_path, 10_000) catch |err| break :drive err;
-        defer second.close();
-        first.deadline_ms = std.math.maxInt(u32);
-        second.deadline_ms = std.math.maxInt(u32);
-        first.query(query[5..]) catch |err| break :drive err;
-        second.query(query[5..]) catch |err| break :drive err;
-        var lanes = [_]*Connection{ first, second };
-        std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
-        std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
-        var wake = Waker.init() catch |err| break :drive err;
-        defer wake.deinit();
-        const deadline = first.probe.?.deadline_ns;
-        for (1..3) |count| {
-            wake.drain();
-            const pending = wake.waitUntil(Waker.afterMs(10_000));
-            wake.wake();
-            Connection.awaitAnyReadable(lanes[0..count], pending) catch |err| break :drive err;
+    for ([_]enum { single, set, dispatch }{ .single, .set, .dispatch }) |mode| {
+        var release: std.Io.Event = .unset;
+        const steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &release }, .close };
+        var first_tmp = std.testing.tmpDir(.{});
+        defer first_tmp.cleanup();
+        var first_path_buffer: [128]u8 = undefined;
+        const first_path = try tmpSocket(&first_tmp, &first_path_buffer);
+        var second_tmp = std.testing.tmpDir(.{});
+        defer second_tmp.cleanup();
+        var second_path_buffer: [128]u8 = undefined;
+        const second_path = try tmpSocket(&second_tmp, &second_path_buffer);
+        var first_peer: Peer = try .unix(first_path, &steps);
+        try first_peer.start();
+        const write_steps = cached_login ++ [_]Peer.Step{
+            .{ .expect = query }, .{ .expect = "pending" }, .{ .hold = &release }, .close,
+        };
+        var second_peer: Peer = try .unix(second_path, if (mode == .dispatch) &write_steps else &steps);
+        try second_peer.start();
+        const first = try std.testing.allocator.create(Connection);
+        defer std.testing.allocator.destroy(first);
+        const second = try std.testing.allocator.create(Connection);
+        defer std.testing.allocator.destroy(second);
+        const driven: anyerror!void = drive: {
+            defer release.set(std.testing.io);
+            openCached(first, first_path, 10_000) catch |err| break :drive err;
+            defer first.close();
+            openCached(second, second_path, 10_000) catch |err| break :drive err;
+            defer second.close();
+            first.deadline_ms = std.math.maxInt(u32);
+            second.deadline_ms = std.math.maxInt(u32);
+            first.query(query[5..]) catch |err| break :drive err;
+            second.query(query[5..]) catch |err| break :drive err;
+            var lanes = [_]*Connection{ first, second };
             std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
-            std.testing.expectEqual(deadline, first.probe.?.deadline_ns) catch |err| break :drive err;
-        }
-        wake.drain();
-        Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.nowNs())) catch |err| break :drive err;
-        std.testing.expect(!first.lost and !second.lost) catch |err| break :drive err;
-        second.ciphertext = "pending";
-        std.testing.expectEqual(Connection.Progress.readable, first.receiveInterest()) catch |err| break :drive err;
-        std.testing.expectEqual(Connection.Progress.writable, second.receiveInterest()) catch |err| break :drive err;
-        Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
-        std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
-        std.testing.expectEqual(Connection.Progress.readable, second.receiveInterest()) catch |err| break :drive err;
-        first.probe.?.deadline_ns = 0;
-        Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
-        std.testing.expect(!first.lost) catch |err| break :drive err;
-        std.testing.expectError(error.DeadlineExceeded, first.arrived()) catch |err| break :drive err;
-        std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
-        second.probe.?.deadline_ns = 0;
-        wake.wake();
-        Connection.awaitAnyReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
-        std.testing.expect(!second.lost) catch |err| break :drive err;
-        std.testing.expectError(error.DeadlineExceeded, second.arrived()) catch |err| break :drive err;
-        std.testing.expect(second.lost) catch |err| break :drive err;
-        var still_pending = wake.waitUntil(0);
-        std.testing.expect(still_pending.poll() catch |err| break :drive err) catch |err| break :drive err;
-        break :drive {};
-    };
-    try first_peer.join();
-    try second_peer.join();
-    try driven;
+            std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+            if (mode != .dispatch) {
+                first.deadline_ms = 0;
+                const result = if (mode == .single) first.awaitReadable() else Connection.awaitAnyReadable(&lanes, null);
+                std.testing.expectError(error.DeadlineExceeded, result) catch |err| break :drive err;
+                std.testing.expect(first.lost) catch |err| break :drive err;
+                std.testing.expectEqual(mode == .set, second.lost) catch |err| break :drive err;
+                break :drive {};
+            }
+            var wake = Waker.init() catch |err| break :drive err;
+            defer wake.deinit();
+            const deadline = first.probe.?.deadline_ns;
+            for (1..3) |count| {
+                wake.drain();
+                const pending = wake.waitUntil(Waker.afterMs(10_000));
+                wake.wake();
+                Connection.awaitAnyReadable(lanes[0..count], pending) catch |err| break :drive err;
+                std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+                std.testing.expectEqual(deadline, first.probe.?.deadline_ns) catch |err| break :drive err;
+            }
+            wake.drain();
+            Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.nowNs())) catch |err| break :drive err;
+            std.testing.expect(!first.lost and !second.lost) catch |err| break :drive err;
+            second.ciphertext = "pending";
+            std.testing.expectEqual(Connection.Progress.readable, first.receiveInterest()) catch |err| break :drive err;
+            std.testing.expectEqual(Connection.Progress.writable, second.receiveInterest()) catch |err| break :drive err;
+            Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+            std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+            std.testing.expectEqual(Connection.Progress.readable, second.receiveInterest()) catch |err| break :drive err;
+            first.probe.?.deadline_ns = 0;
+            Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+            std.testing.expect(!first.lost) catch |err| break :drive err;
+            std.testing.expectError(error.DeadlineExceeded, first.arrived()) catch |err| break :drive err;
+            std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+            std.testing.expect(first.lost and !second.lost) catch |err| break :drive err;
+            second.probe.?.deadline_ns = 0;
+            wake.wake();
+            Connection.awaitAnyReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+            std.testing.expect(!second.lost) catch |err| break :drive err;
+            std.testing.expectError(error.DeadlineExceeded, second.arrived()) catch |err| break :drive err;
+            std.testing.expect(second.lost) catch |err| break :drive err;
+            var still_pending = wake.waitUntil(0);
+            std.testing.expect(still_pending.poll() catch |err| break :drive err) catch |err| break :drive err;
+            break :drive {};
+        };
+        try first_peer.join();
+        try second_peer.join();
+        try driven;
+    }
 }
 
 test "the end of the stream mid-result loses the connection for every later call" {

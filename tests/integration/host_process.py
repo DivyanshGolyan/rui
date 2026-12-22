@@ -1333,6 +1333,13 @@ def close_stdin(process):
         process.stdin = None
 
 
+def stop_host_cleanly(process):
+    process.terminate()
+    status = process.wait(timeout=10)
+    assert status == 0, status
+    stop_process(process)
+
+
 def stop_process(process, timeout=10, *, seal_observations=True):
     deadline = time.monotonic() + timeout
     errors = []

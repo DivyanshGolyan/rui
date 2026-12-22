@@ -9543,7 +9543,7 @@ const LaunchHost = struct {
             const session = try store_module.testing.configureTestSessionHomedOn(&fixture.storage, @intCast(i), lanes, key);
             fixture.sessions[i] = session;
             if (with_bash) {
-                if (i == 0) try store_module.testing.queueSetBash(&fixture.storage, &fixture.tmp, session.slice(), "old-bash");
+                if (i == 0) try store_module.testing.hostSchedule.queueBash(&fixture.storage, &fixture.tmp, session.slice(), "old-bash");
             } else try store_module.testingSubmitMessage(&fixture.storage, &fixture.tmp, key, key, session.slice(), "first");
         }
         for (self.links[0..lanes], 0..) |*link, i| {
@@ -10497,13 +10497,7 @@ const HostSchedule = struct {
         for (self.sessions, markers) |session, text| {
             try std.testing.expect(session.history and session.launched and session.settled);
             try std.testing.expectEqual(1, session.requests);
-            const digest = protocol.contentDigest(text);
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(
-                storage,
-                "SELECT count(*) FROM model_call m JOIN model_output_item i ON i.operation_id=m.operation_id " ++
-                    "JOIN content c ON c.content_id=i.message_content_id WHERE m.operation_id=?1 AND m.resolution_code='answer' AND m.output_item_count=1 AND c.digest=?2",
-                .{ session.binding.?.operation_id, store_module.testing.Blob{ .bytes = &digest } },
-            ));
+            try mysql.expectAnswer(storage, session.binding.?.operation_id, text);
         }
     }
 
