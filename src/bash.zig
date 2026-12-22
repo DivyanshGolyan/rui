@@ -2150,6 +2150,38 @@ test "a launch through the pad passes on no descriptor opened above it and the H
     for (held) |fd| try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFD) >= 0);
 }
 
+const FailedLaunch = struct {
+    path: [*:0]const u8 = "/bin/bash",
+    command: [*:0]const u8 = "true",
+    cwd: [*:0]const u8 = "/",
+    failure: std.posix.E,
+
+    fn recover(self: FailedLaunch, pad: *const LaunchPad) u8 {
+        var failing = PadLaunch{ .path = self.path, .command = self.command, .cwd = self.cwd };
+        if (failing.start(pad) != @as(c_int, @backingInt(self.failure))) return 1;
+        if (childLeft()) return 2;
+        var next = PadLaunch{ .command = "echo next", .cwd = "/" };
+        if (next.start(pad) != 0) return 3;
+        next.expect("next\n", "") catch return 4;
+        return 0;
+    }
+};
+
+fn childLeft() bool {
+    var status: c_int = undefined;
+    return std.c.waitpid(-1, &status, std.c.W.NOHANG) != -1 or std.c.errno(-1) != .CHILD;
+}
+
+fn exitOfFork(case: anytype, args: anytype) !u8 {
+    const helper = std.c.fork();
+    if (helper < 0) return error.TestForkFailed;
+    if (helper == 0) std.c._exit(@call(.auto, case, args));
+    var status: c_int = undefined;
+    try std.testing.expectEqual(helper, std.c.waitpid(helper, &status, 0));
+    try std.testing.expectEqual(@as(c_int, 0), status & 0xff);
+    return @intCast(status >> 8);
+}
+
 test "a launch through the pad that fails leaves no child and a usable pad" {
     if (os.tag != .linux) return error.SkipZigTest;
     var pad = LaunchPad.init();
@@ -2157,21 +2189,12 @@ test "a launch through the pad that fails leaves no child and a usable pad" {
     const long = try std.testing.allocator.allocSentinel(u8, 1 << 20, 0);
     defer std.testing.allocator.free(long);
     @memset(long, ':');
-    for ([_]struct { path: [*:0]const u8 = "/bin/bash", command: [*:0]const u8 = "true", cwd: [*:0]const u8 = "/", failure: std.posix.E }{
+    for ([_]FailedLaunch{
         .{ .command = long.ptr, .failure = .@"2BIG" },
         .{ .cwd = "/rui-no-such-directory", .failure = .NOENT },
         .{ .path = "/rui-no-such-bash", .failure = .NOENT },
         .{ .path = "rui-no-such-bash", .failure = .NOENT },
-    }) |case| {
-        var failing = PadLaunch{ .path = case.path, .command = case.command, .cwd = case.cwd };
-        try std.testing.expectEqual(@as(c_int, @backingInt(case.failure)), failing.start(&pad));
-        var status: c_int = undefined;
-        try std.testing.expectEqual(@as(std.c.pid_t, -1), std.c.waitpid(-1, &status, std.c.W.NOHANG));
-        try std.testing.expectEqual(std.c.E.CHILD, std.c.errno(-1));
-        var next = PadLaunch{ .command = "echo next", .cwd = "/" };
-        try std.testing.expectEqual(@as(c_int, 0), next.start(&pad));
-        try next.expect("next\n", "");
-    }
+    }) |case| try std.testing.expectEqual(@as(u8, 0), try exitOfFork(FailedLaunch.recover, .{ case, &pad }));
 }
 
 const Refusal = struct {
@@ -2207,8 +2230,7 @@ const Refusal = struct {
         var launch = PadLaunch{ .command = "cat; echo out; echo failed >&2", .cwd = "/" };
         if (launch.start(pad) != expected) return 1;
         if (expected == 0) launch.expect("out\n", "failed\n") catch return 2;
-        var status: c_int = undefined;
-        if (std.c.waitpid(-1, &status, std.c.W.NOHANG) != -1 or std.c.errno(-1) != .CHILD) return 3;
+        if (childLeft()) return 3;
         return 0;
     }
 };
@@ -2230,13 +2252,9 @@ test "a launch through the pad with clone or close_range refused spawns instead 
     }) |case| {
         var refusal = case.refusal;
         refusal.errno = case.errno;
-        const helper = std.c.fork();
-        if (helper < 0) return error.TestForkFailed;
-        if (helper == 0) std.c._exit(refusal.launchUnder(&pad, if (case.returned) @backingInt(case.errno) else 0));
-        var status: c_int = undefined;
-        try std.testing.expectEqual(helper, std.c.waitpid(helper, &status, 0));
-        if (status == @as(c_int, Refusal.filter_refused) << 8) return error.SkipZigTest;
-        std.testing.expectEqual(@as(c_int, 0), status) catch |err| {
+        const exit = try exitOfFork(Refusal.launchUnder, .{ refusal, &pad, @as(c_int, if (case.returned) @backingInt(case.errno) else 0) });
+        if (exit == Refusal.filter_refused) return error.SkipZigTest;
+        std.testing.expectEqual(@as(u8, 0), exit) catch |err| {
             std.debug.print("{s} refused with {s}\n", .{ @tagName(refusal.syscall), @tagName(case.errno) });
             return err;
         };
