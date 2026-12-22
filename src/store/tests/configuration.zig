@@ -310,8 +310,8 @@ test "a Session checks retained and requested tools before recording the destina
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var routes = protocol.servedBuiltIns(.endpoint);
-            try routes.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
-            try routes.put(.{ .name = connection.Name.parse("plain").?, .label = .{}, .route = .endpoint, .codec = .@"anthropic-messages/1", .web_search = false });
+            try routes.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = true } } });
+            try routes.put(.{ .name = connection.Name.parse("plain").?, .label = .{}, .route = .endpoint, .formats = .{ .fixed = .{ .codec = .@"anthropic-messages/1", .web_search = false } } });
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
             defer storage.close() catch unreachable;
@@ -401,7 +401,7 @@ test "connection switch refreshes only default-derived compaction trigger" {
                 defer tmp.cleanup();
                 var routes = protocol.servedBuiltIns(.endpoint);
                 const work = catalogPolicy("work", "Work.ai");
-                try routes.put(.{ .name = work.name, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true, .policy = &work });
+                try routes.put(.{ .name = work.name, .label = .{}, .route = .key_file, .formats = .{ .policy = &work } });
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
                 var opened = true;
@@ -559,7 +559,7 @@ test "INS-20 a Session's switch of connection is an Activity row naming the conn
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var routes = protocol.servedBuiltIns(.endpoint);
-            try routes.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
+            try routes.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = true } } });
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
             defer storage.close() catch unreachable;
@@ -1921,7 +1921,7 @@ test "configuration enforces selected connection model policy and replays its an
             defer storage.close() catch unreachable;
             var policy = catalogPolicy("codex", "openai");
             policy.models.allow = &.{"allowed-*"};
-            for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
+            for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.formats = .{ .policy = &policy };
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var refused = try completeConfiguration("policy-config-refused", "", workspace, "blocked-model");
@@ -1930,7 +1930,7 @@ test "configuration enforces selected connection model policy and replays its an
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             var single: protocol.Served = .{};
             var codex = @import("../../provider_route.zig").builtIn(.codex, .endpoint);
-            codex.policy = &policy;
+            codex.formats = .{ .policy = &policy };
             try single.put(codex);
             storage.servedSet().* = single;
             var defaulted = try completeConfiguration("policy-config-default", "", workspace, "blocked-model");
@@ -2153,8 +2153,7 @@ test "a created Session offers and loads only supported default tools" {
                     .name = connection.Name.parse("image-offer").?,
                     .label = @import("../../provider_route.zig").Label.parse("Image offer").?,
                     .route = .endpoint,
-                    .codec = codec,
-                    .web_search = false,
+                    .formats = .{ .fixed = .{ .codec = codec, .web_search = false } },
                 });
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
@@ -2169,7 +2168,7 @@ test "a created Session offers and loads only supported default tools" {
                 try std.testing.expectEqual(can_read_images and codec != .@"openai-chat-completions/1", offered);
                 if (codec == .@"openai-responses/2") {
                     const routes = storage.servedSet();
-                    routes.entries[routes.len - 1].web_search = true;
+                    routes.entries[routes.len - 1].formats.fixed.web_search = true;
                     var replay: @import("../../creation_receipt.zig").Configuration = undefined;
                     try std.testing.expect((try storage.configureInto(&create, &replay, .{})).accepted.replayed);
                     try std.testing.expectEqualStrings(receipt.tools.slice(), replay.tools.slice());

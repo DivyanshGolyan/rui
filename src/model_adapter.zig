@@ -3837,12 +3837,10 @@ fn replayTextAfterCallForTesting(codec: protocol.Codec, effort: EffortForTesting
     policy.name = connection.Name.parse(provider_name).?;
     if (effort == .model_default) try setup.storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = null, .output_limit = 4321, .efforts = .{}, .provider = "anthropic" }}, null, null);
     try setup.storage.servedSet().put(.{
-        .policy = if (effort == .model_default) &policy else null,
         .name = connection.Name.parse(provider_name).?,
         .label = provider_route.Label.parse("Replay order").?,
         .route = .endpoint,
-        .codec = codec,
-        .web_search = false,
+        .formats = if (effort == .model_default) .{ .policy = &policy } else .{ .fixed = .{ .codec = codec, .web_search = false } },
     });
     var command: wire_request.ConfigureCommand = .{};
     try command.key.set("replay-order-config");

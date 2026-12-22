@@ -31,7 +31,12 @@ pub const Binding = struct {
         return connection.allows(self.policy orelse return true, model);
     }
 
-    pub fn runsTool(self: Binding, tool: []const u8) bool {
+    pub fn runsTool(self: Binding, codec: connection.Codec, tool: []const u8) bool {
+        if (std.mem.eql(u8, tool, "web_search")) {
+            const family = connection.codecFamily(codec);
+            if (self.policy) |policy| return (policy.endpointFor(family) orelse return false).web_search;
+            if (family != .responses) return false;
+        }
         for (self.tools) |name| if (std.mem.eql(u8, name, tool)) return true;
         return false;
     }

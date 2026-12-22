@@ -1504,7 +1504,7 @@ export interface components {
                 web_search: boolean;
             }[];
             assign: {
-                models: ("all" | "native") | string[];
+                models: "all" | string[];
                 /** @enum {string} */
                 family: "responses" | "messages" | "chat_completions";
             }[];
