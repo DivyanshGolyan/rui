@@ -70,7 +70,7 @@ def main(argv=None):
                        timing=times)
         size = box.Size(args.vcpus)
         if args.command == 'run':
-            name = Path(args.harness).name
+            name = run.load_manifest(args.harness, options['settings'])['name']
             result = run.run(args.harness, args.levels, args.seed, args.box, size, args.out,
                              say=lambda level: print(report.level_line(name, size, args.seed, level), flush=True),
                              **options)
