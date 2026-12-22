@@ -105,4 +105,6 @@ body condition. The reply follows the request: `input_tokens` for a path ending 
 `/input_tokens`; a model list, naming `reply_text`, for `GET` of a path ending `/models`; plain text for
 any other method than `POST`; else a message on the profile's wire, streamed if the body says `stream`.
 Aux calls go to `aux.ndjson` and are counted in `run.json` `aux_calls`, never in `calls.ndjson`.
-Any other call fails the run. The reason gives its method, path, model, tool count and first 300 bytes of body.
+Any other call fails the run. The reason gives the method, configured route, tool count, byte count and SHA-256 of the body.
+Other paths are hashed and queries are omitted. For a request mismatch the generator also reports
+the last exact plan prompt and known tool result it can identify by agent and turn, with current state.
