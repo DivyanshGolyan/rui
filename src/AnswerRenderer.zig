@@ -257,7 +257,7 @@ label_parent: Style = .{},
 active_style: Style = .{},
 line_start: bool = true,
 block: Block = .{},
-line_mode: enum { prose, literal, indentation, indented } = .prose,
+line_mode: LineMode = .prose,
 terminal_text: TerminalText = .{ .mode = .multiline },
 citations: citation_marker.Filter = .{},
 
@@ -322,6 +322,31 @@ fn drawBytes(self: *Renderer, bytes: []const u8) !void {
     }
 }
 
+const LineMode = enum {
+    prose,
+    literal,
+    indentation,
+    indented,
+
+    const Input = union(enum) { prefix: std.meta.Tag(Block.Prefix), byte: u8 };
+
+    fn next(self: LineMode, input: Input) LineMode {
+        return switch (input) {
+            .prefix => |prefix| switch (prefix) {
+                .literal => .literal,
+                .indentation => .indentation,
+                .indented => .indented,
+                else => .prose,
+            },
+            .byte => |byte| switch (byte) {
+                '\n' => .prose,
+                ' ', '\t' => self,
+                else => if (self == .indentation) .indented else self,
+            },
+        };
+    }
+};
+
 fn markdownByte(self: *Renderer, byte: u8) !void {
     if (self.fence != null) return self.fencedByte(byte);
     if (self.line_start) {
@@ -353,12 +378,12 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
         .indentation => {
             if (byte == ' ' or byte == '\t') return self.safe(byte);
             self.block.endIndentation(false);
-            self.line_mode = .indented;
+            self.line_mode = self.line_mode.next(.{ .byte = byte });
             return self.sourceByte(byte);
         },
     }
     if (byte == '\n') {
-        self.line_mode = .prose;
+        self.line_mode = self.line_mode.next(.{ .byte = byte });
         self.line_start = true;
     }
 }
@@ -434,15 +459,12 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
     const kind = self.block.classify(prefix, end);
     if (kind == .paragraph) return self.appendParagraph(prefix);
     try self.releaseParagraph(self.block.release(.boundary), kind == .setext);
+    self.line_mode = self.line_mode.next(.{ .prefix = kind });
     switch (kind) {
         .paragraph => unreachable,
         .setext => {},
-        .prose, .indented => {
-            if (kind == .indented) self.line_mode = .indented;
-            try self.sourceSlice(prefix);
-        },
+        .prose, .indented => try self.sourceSlice(prefix),
         .literal, .indentation => {
-            self.line_mode = if (kind == .literal) .literal else .indentation;
             self.skipSource(prefix);
             try self.safeSlice(prefix);
         },

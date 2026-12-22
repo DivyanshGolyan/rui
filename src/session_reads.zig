@@ -1857,7 +1857,7 @@ test "whole message source copies the selected Activity Markdown without reading
         var tools: feed_window.Tools = .{};
         defer tools.deinit();
         if (value == .received) try tools.set(.{ .position = 1 }, .{ .open = true });
-        var view: Job = .{ .request = .{ .opening = true, .line_read = .{ .revision = 1, .end = 1 }, .expansions = tools.read() } };
+        var view: Job = .{ .request = .{ .read = .{ .activity = .{ .scan = .{ .page = opening_page, .line_read = .{ .revision = 1, .end = 1 } } } }, .expansions = tools.read() } };
         host = .{ .history = 0, .tail = &.{.{ .value = value }}, .end = 1, .content_texts = &.{markdown} };
         try host.read(&view);
         try std.testing.expect(std.mem.indexOf(u8, host.shown, "Heading") != null);

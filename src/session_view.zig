@@ -1245,20 +1245,23 @@ pub fn Answer(comptime Sink: type) type {
         renderer: Renderer,
         failure: ?anyerror = null,
         pub fn init(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination) void {
+            self.start(sink, .{ .home = home, .colour = colour, .destination = destination }, true, null);
+        }
+        fn initActivity(self: *@This(), sink: Sink, format: Format, item: *const protocol.ActivityItem, commands: ?*Commands) void {
+            self.start(sink, format, item.value == .assistant, commands);
+        }
+        fn start(self: *@This(), sink: Sink, format: Format, assistant: bool, commands: ?*Commands) void {
             self.* = .{ .sink = sink, .writer = undefined, .renderer = undefined };
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.storage };
             self.renderer = .{
                 .out = &self.writer,
-                .home = home,
-                .colour = colour,
-                .destination = destination,
+                .assistant = assistant,
+                .commands = commands,
+                .home = format.home,
+                .colour = format.colour,
+                .destination = format.destination,
                 .diagrams = if (@typeInfo(Sink) == .pointer and @hasDecl(@TypeOf(sink.*), "diagramCapture")) sink.diagramCapture() else null,
             };
-        }
-        fn initActivity(self: *@This(), sink: Sink, format: Format, item: *const protocol.ActivityItem, commands: ?*Commands) void {
-            self.init(sink, format.home, format.colour, format.destination);
-            self.renderer.assistant = item.value == .assistant;
-            self.renderer.commands = commands;
         }
         pub fn feed(self: *@This(), bytes: []const u8) anyerror!void {
             if (self.failure) |err| return err;
