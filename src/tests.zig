@@ -210,6 +210,7 @@ test {
     _ = @import("line_client_tests.zig");
     _ = @import("server_auth_worker.zig");
     _ = @import("server_execution.zig");
+    _ = @import("server_execution_slots.zig");
     _ = @import("model_timing_owner_tests.zig");
     _ = @import("server_host.zig");
     _ = @import("ModelLists.zig");

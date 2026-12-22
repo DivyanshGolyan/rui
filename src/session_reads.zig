@@ -221,7 +221,7 @@ fn recall(job: Work, task: *Task, step: Input.Step) !void {
         .limit = 1,
     };
     while (true) {
-        const page = switch (try requests.activityPage(job.env.store, job.env.session, cursor)) {
+        const page = switch (try requests.activityPage(.{ .selected = job.env.store }, job.env.session, cursor)) {
             .page => |page| page,
             .failure => |failure| return requests.failRead(failure),
         };
@@ -242,7 +242,7 @@ fn stageRecalled(requests: client.Requests, job: Work, io: std.Io, at: Input.Rec
     try job.env.files.scratch.setLength(io, 0);
     var staging: RecallStaging = .{ .io = io, .file = job.env.files.scratch, .check = DraftEditor.textCheck() };
     const reference: protocol_reply.CommandObservation.ContentReference = .{ .bytes = content.length, .digest = content.digest };
-    if (try requests.readActivityContent(job.env.store, job.env.session, at.position, 0, reference, &staging)) |failure| return requests.failRead(failure);
+    if (try requests.readActivityContent(.{ .selected = job.env.store }, job.env.session, at.position, 0, reference, &staging)) |failure| return requests.failRead(failure);
     if (staging.offset != content.length) return error.ContentLengthMismatch;
     return draft_recall.shows(at, .{ .length = staging.offset, .refused = staging.check.finish() != null });
 }
@@ -493,7 +493,7 @@ fn readTools(io: std.Io, current: *const protocol_reply.Current, scratch: std.Io
 fn readAccepted(requests: client.Requests, paths: *const @import("platform.zig").Paths, session: []const u8, probe: Submission.Probe) !Submission.Verdict {
     if (!paths.store_identity.eql(probe.store.slice())) return .elsewhere;
     const address = protocol_reply.MessageAddress.init(probe.store.slice(), session, &probe.key) catch return .unverified;
-    const reply = requests.observeMessageAt(paths, &address) catch |err| switch (@as(anyerror, err)) {
+    const reply = requests.observeMessage(paths, &address) catch |err| switch (@as(anyerror, err)) {
         error.RequestNotAdmitted, error.RequestBindingMismatch => return .unverified,
         else => return err,
     };
@@ -1153,7 +1153,7 @@ const CopySink = struct {
 fn copyMessage(job: Work, task: *Task, message: feed_window.MessageCopy) !void {
     const requests = task.requests();
     const key = message.key;
-    const page = switch (try requests.activityPage(job.env.store, job.env.session, .{
+    const page = switch (try requests.activityPage(.{ .selected = job.env.store }, job.env.session, .{
         .position = key.position - 1,
         .limit = 1,
     })) {
@@ -1193,7 +1193,7 @@ fn copyAnswer(job: Work, task: *Task, copy: @FieldType(Inspection, "copy")) !voi
         {
             defer file.close(task.io);
             var sink: CopySink = .{ .io = task.io, .file = file, .code = null };
-            if (try requests.readActivityContent(job.env.store, job.env.session, answer.position, answer.ordinal, answer.content, &sink)) |failure| return requests.failRead(failure);
+            if (try requests.readActivityContent(.{ .selected = job.env.store }, job.env.session, answer.position, answer.ordinal, answer.content, &sink)) |failure| return requests.failRead(failure);
             if (sink.offset != answer.content.bytes) return error.ContentLengthMismatch;
         }
         try directory.rename(temporary, directory, path, task.io);
@@ -1203,7 +1203,7 @@ fn copyAnswer(job: Work, task: *Task, copy: @FieldType(Inspection, "copy")) !voi
     }
     try job.env.files.scratch.setLength(task.io, 0);
     var sink: CopySink = .{ .io = task.io, .file = job.env.files.scratch, .code = if (copy == .code) .{} else null };
-    if (try requests.readActivityContent(job.env.store, job.env.session, answer.position, answer.ordinal, answer.content, &sink)) |failure| return requests.failRead(failure);
+    if (try requests.readActivityContent(.{ .selected = job.env.store }, job.env.session, answer.position, answer.ordinal, answer.content, &sink)) |failure| return requests.failRead(failure);
     if (sink.offset != answer.content.bytes) return error.ContentLengthMismatch;
     job.result.copied = answer_copy.clipboard(if (sink.code) |*code| code.finish() else .{ .start = 0, .length = sink.offset });
 }
@@ -1211,7 +1211,7 @@ fn copyAnswer(job: Work, task: *Task, copy: @FieldType(Inspection, "copy")) !voi
 const LastAnswer = struct { position: u64, ordinal: u64, content: protocol_reply.CommandObservation.ContentReference };
 
 fn lastAnswer(requests: client.Requests, store: []const u8, session: []const u8) !?LastAnswer {
-    const page = switch (try requests.activityPage(store, session, .{
+    const page = switch (try requests.activityPage(.{ .selected = store }, session, .{
         .direction = .backward,
         .kinds = .initOne(.assistant),
         .limit = 1,
@@ -1393,7 +1393,7 @@ fn inspectPage(job: Work, task: *Task, configure_count: usize, submission: ?Subm
             continue;
         }
         var response_buffer: client.ObservationBuffer = .{};
-        const response = task.requests().observeCommandAt(selected, &original.key, null, &response_buffer, null, null) catch |err| {
+        const response = task.requests().observeCommand(.{ .bound = selected }, &original.key, null, &response_buffer, null, null) catch |err| {
             if (@as(anyerror, err) == error.Cancelled or @as(anyerror, err) == error.Canceled or @as(anyerror, err) == error.CanonicalStoreFailure) return err;
             unable = true;
             continue;
@@ -1835,7 +1835,7 @@ test "SUI-164 one observation read settles an accepted Message on the Store that
 }
 
 test "whole message source copies the selected Activity Markdown without reading the latest answer" {
-    const markdown = "# Heading\n\n**bold** [link](https://example.org)\n";
+    const markdown = "# Heading 【0†source】\n\n**bold** [link](https://example.org)\n";
     const texts = [_][]const u8{ "other", markdown, "latest" };
     const content: content_value.Value = .{ .text = .{ .length = markdown.len, .digest = protocol.contentDigest(markdown) } };
     var message = FakeHost.message(1).admission;
@@ -1853,6 +1853,15 @@ test "whole message source copies the selected Activity Markdown without reading
         try std.testing.expectEqualStrings(markdown, host.shown);
         try std.testing.expectEqual(markdown.len, job.result.copied.clipboard.length);
         try std.testing.expectEqual(1, host.pages);
+
+        var tools: feed_window.Tools = .{};
+        defer tools.deinit();
+        if (value == .received) try tools.set(.{ .position = 1 }, .{ .open = true });
+        var view: Job = .{ .request = .{ .read = .{ .activity = .{ .scan = .{ .page = opening_page, .line_read = .{ .revision = 1, .end = 1 } } } }, .expansions = tools.read() } };
+        host = .{ .history = 0, .tail = &.{.{ .value = value }}, .end = 1, .content_texts = &.{markdown} };
+        try host.read(&view);
+        try std.testing.expect(std.mem.indexOf(u8, host.shown, "Heading") != null);
+        try std.testing.expectEqual(value != .assistant, std.mem.indexOf(u8, host.shown, "【0†source】") != null);
     }
 }
 
@@ -2035,19 +2044,19 @@ test "CLI-35 an Activity read keeps its resolved Store across alias retarget" {
             const paths = try client.resolveClientPaths(io, alias);
             const requests: client.Requests = .{ .io = io };
             const cursor: protocol_reply.ActivityCursor = .{ .end = 50, .position = 25, .direction = .backward, .limit = 7 };
-            try std.testing.expectError(error.InvalidSession, requests.activityPageAt(&paths, "invalid", cursor));
-            try std.testing.expectError(error.InvalidCursor, requests.activityPageAt(&paths, "k7m2qx", .{ .limit = 0 }));
+            try std.testing.expectError(error.InvalidSession, requests.activityPage(.{ .bound = &paths }, "invalid", cursor));
+            try std.testing.expectError(error.InvalidCursor, requests.activityPage(.{ .bound = &paths }, "k7m2qx", .{ .limit = 0 }));
             var cancelled: client.Cancellation = .{};
             cancelled.requestStop();
-            try std.testing.expectError(error.Cancelled, (client.Requests{ .io = io, .cancellation = &cancelled }).activityPageAt(&paths, "k7m2qx", cursor));
-            const initial = try requests.activityPage(alias, "k7m2qx", cursor);
+            try std.testing.expectError(error.Cancelled, (client.Requests{ .io = io, .cancellation = &cancelled }).activityPage(.{ .bound = &paths }, "k7m2qx", cursor));
+            const initial = try requests.activityPage(.{ .selected = alias }, "k7m2qx", cursor);
             try std.testing.expect(initial == .page);
             try std.testing.expectEqualStrings(paths.store_identity.slice(), initial.page.facts.work.workspace.slice());
             try dir.deleteFile(io, "alias");
             try dir.symLink(io, "other", "alias", .{ .is_directory = true });
             const retargeted = try client.resolveClientPaths(io, alias);
             try std.testing.expect(!paths.store_identity.eql(retargeted.store_identity.slice()));
-            const reply = try requests.activityPageAt(&paths, "k7m2qx", cursor);
+            const reply = try requests.activityPage(.{ .bound = &paths }, "k7m2qx", cursor);
             try std.testing.expect(reply == .page);
             try std.testing.expectEqualStrings(paths.store_identity.slice(), reply.page.facts.work.workspace.slice());
             try std.testing.expectEqualDeep(initial.page.continuation(), reply.page.continuation());
@@ -4310,6 +4319,25 @@ test "feed_window a refused tool expansion preserves the selection, anchor and n
     var cache: Env.Pieces = .{};
     var job: Job = .{ .env = .{ .session = "k7m2qx", .pieces = .{ .file = file, .cache = &cache } }, .request = .{} };
     try host.readWith(&job, Domain.run);
+}
+
+test "SUI-167 an answer that draws nothing keeps no row, as an empty one" {
+    const marker = "【0†source】";
+    for ([_]struct { text: []const u8, shown: ?[]const u8 }{
+        .{ .text = "", .shown = null },
+        .{ .text = marker, .shown = null },
+        .{ .text = marker ++ marker, .shown = null },
+        .{ .text = "done" ++ marker, .shown = "done\n" },
+        .{ .text = "done", .shown = "done\n" },
+    }) |case| {
+        const ref: content_value.Reference = .{ .length = case.text.len, .digest = protocol.contentDigest(case.text) };
+        const tail = [_]FakeHost.Tail{.{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = ref } }, .final = true } } }};
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .content_texts = &.{case.text} };
+        var job: Job = .{ .env = .{}, .request = .{ .read = .{ .activity = .{ .scan = .{ .page = opening_page, .line_read = .{ .revision = 1, .end = 1 } } } } } };
+        try host.read(&job);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.shown != null)), job.result.row_count);
+        if (case.shown) |shown| try std.testing.expect(std.mem.indexOf(u8, host.shown, shown) != null);
+    }
 }
 
 test "Mermaid captures complete live and historical answer bodies while retaining literal rows" {

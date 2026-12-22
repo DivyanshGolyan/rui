@@ -1244,18 +1244,23 @@ pub fn Answer(comptime Sink: type) type {
         writer: std.Io.Writer,
         renderer: Renderer,
         failure: ?anyerror = null,
+        drew: bool = false,
         pub fn init(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination) void {
-            self.initWithCommands(sink, home, colour, destination, null);
+            self.start(sink, .{ .home = home, .colour = colour, .destination = destination }, false, null);
         }
-        fn initWithCommands(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination, commands: ?*Commands) void {
+        fn initActivity(self: *@This(), sink: Sink, format: Format, item: *const protocol.ActivityItem, commands: ?*Commands) void {
+            self.start(sink, format, item.value == .assistant, commands);
+        }
+        fn start(self: *@This(), sink: Sink, format: Format, assistant: bool, commands: ?*Commands) void {
             self.* = .{ .sink = sink, .writer = undefined, .renderer = undefined };
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.storage };
             self.renderer = .{
                 .out = &self.writer,
+                .citations = Renderer.citationFilter(format.destination, assistant),
                 .commands = commands,
-                .home = home,
-                .colour = colour,
-                .destination = destination,
+                .home = format.home,
+                .colour = format.colour,
+                .destination = format.destination,
                 .diagrams = if (@typeInfo(Sink) == .pointer and @hasDecl(@TypeOf(sink.*), "diagramCapture")) sink.diagramCapture() else null,
             };
         }
@@ -1271,6 +1276,7 @@ pub fn Answer(comptime Sink: type) type {
         }
         fn forward(self: *@This(), bytes: []const u8) std.Io.Writer.Error!void {
             if (bytes.len == 0) return;
+            self.drew = true;
             const sink = if (@typeInfo(Sink) == .pointer) self.sink else &self.sink;
             Text.writeBody(sink, bytes) catch |err| {
                 self.failure = err;
@@ -1552,7 +1558,7 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
             if (buffered) try stream(reads, &opened, &body);
             if (value.origin == .person) {
                 if (format.captures) |captures| try captures.collect(reads, &item, &commands, if (buffered) body.small[0..body.received] else null);
-                answer.initWithCommands(body.output(), format.home, format.colour, format.destination, if (commands.count != 0) &commands else null);
+                answer.initActivity(body.output(), format, &item, if (commands.count != 0) &commands else null);
                 body.markdown = &answer;
             }
             if (!buffered) try stream(reads, &opened, &body);
@@ -2360,12 +2366,12 @@ fn renderAnswer(reads: client.SessionReads, scratch: std.Io.File, item: protocol
     switch (shown) {
         .value => |value| {
             var answer: Answer(@TypeOf(sink)) = undefined;
-            answer.init(sink, format.home, format.colour, format.destination);
+            answer.initActivity(sink, format, &item, null);
             const display = try open(reads, scratch, item, value, tiles);
             try imageStrip(&display, sink);
             try stream(reads, &display, &answer);
             try answer.finish();
-            if (value.identity().length != 0) try Text.writeBody(sink, "\n");
+            if (answer.drew or value == .parts) try Text.writeBody(sink, "\n");
         },
         .unavailable => try sink.feed(unavailable_body),
     }
