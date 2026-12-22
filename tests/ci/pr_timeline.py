@@ -166,6 +166,10 @@ def review_outcomes(comments, reviews, number, warn=warning):
             try:
                 state = marker_state(pattern, row, path, ("commit_sha", "has_unresolved_findings")
                                      + (("status",) if source == "summary" else ()))
+                if source == "interim" and state and state.get("answered"):
+                    if (state["answered"] is not True or state.get("no_race") is not True
+                            or state.get("fixed") or state["has_unresolved_findings"] is not False):
+                        raise ValueError("invalid answer or missing --no-race statement")
                 when = state and time_of()
             except ValueError as error:
                 warn(f"PR #{number}: ignoring malformed {source} marker in {row.get('html_url') or 'a comment'}: {error}")
@@ -174,6 +178,8 @@ def review_outcomes(comments, reviews, number, warn=warning):
                 outcome = {"when": when, "head": state["commit_sha"],
                            "clean": state["has_unresolved_findings"] is False, "source": source}
                 if source == "interim":
+                    if state.get("answered"):
+                        outcome.update(answered=True, clean=False)
                     if state.get("fixed") is True:
                         outcome["fixed"] = True
                     if "base" in state:

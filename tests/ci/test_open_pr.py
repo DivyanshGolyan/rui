@@ -285,12 +285,26 @@ class OpenPrTest(unittest.TestCase):
                     return []
 
                 args = argparse.Namespace(**{"head": None, "base": None, "reviewer": "Example", "findings": None,
-                                             "fixed": False, **fields})
+                                             "fixed": False, "answered": None, "no_race": False, **fields})
                 code, message = open_pr.post_review(api, "example/rui", pr, args, land=self.fail)
                 self.assertEqual((code, posted), (1, []))
                 self.assertTrue(message)
 
-    def test_only_a_clean_verdict_readies_the_pr(self):
+    def test_answers_require_reasons_and_an_explicit_race_statement(self):
+        head = "c" * 40
+        pr = {"number": 9, "head": {"sha": head}}
+        with tempfile.TemporaryDirectory() as folder:
+            answers = Path(folder, "answers.md")
+            for text, fields in (("  \n", {}), ("reason", {"no_race": False}), ("reason", {"answered": None}),
+                                 ("reason", {"fixed": True}), ("reason", {"base": "b" * 40}), ("reason", {"findings": answers})):
+                with self.subTest(text=text, fields=fields):
+                    answers.write_text(text)
+                    args = argparse.Namespace(head=head, **{"base": None, "findings": None, "fixed": False,
+                                                           "answered": answers, "no_race": True, **fields})
+                    code, message = open_pr.post_review(self.fail, "example/rui", pr, args)
+                    self.assertEqual(code, 1, message)
+
+    def test_a_review_with_findings_leaves_the_pr_in_draft(self):
         head, base = "c" * 40, "b" * 40
         pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "parent", "sha": base}}
         with tempfile.TemporaryDirectory() as folder:
@@ -314,7 +328,8 @@ class OpenPrTest(unittest.TestCase):
                             raise subprocess.CalledProcessError(1, "gh", stderr="not mergeable")
                         return "Ready."
 
-                    args = argparse.Namespace(head=head, base=base, reviewer="GPT-6.3 Astra", findings=file, fixed=False)
+                    args = argparse.Namespace(head=head, base=base, reviewer="GPT-6.3 Astra", findings=file,
+                                              fixed=False, answered=None, no_race=False)
                     code, message = open_pr.post_review(api, "example/rui", pr, args, land=land)
                     self.assertEqual((code, landed), (int(ready_error), [] if file else [9]))
                     self.assertIn("Posted the review verdict", message)
