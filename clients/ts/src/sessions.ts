@@ -518,7 +518,7 @@ export interface ToolReloadOutcome {
 	/** The latest outcome of the asked list. */
 	outcome: "listed" | "failed";
 	tools: number;
-	/** Tools the server listed that the offered set left out (a clashing name, a name too long after prefixing, or the record limit). */
+	/** Number of listed tools omitted from the offered set. */
 	leftOut: number;
 }
 

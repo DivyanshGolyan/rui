@@ -30,7 +30,7 @@ const host_catalog = rsql.Read(.{
     .cardinality = .one,
 });
 
-const Candidate = struct { name: Bounded(tools.max_name_bytes), description: content.Field };
+const Candidate = struct { name: Bounded(tools.max_name_bytes), remote_name: Bounded(tools.max_remote_bytes), description: content.Field };
 
 const Candidates = struct {
     arena: std.mem.Allocator,
@@ -43,7 +43,7 @@ const Candidates = struct {
             self.failure = error.CorruptStore;
             return false;
         };
-        self.rows.append(self.arena, .{ .name = row.name, .description = description }) catch {
+        self.rows.append(self.arena, .{ .name = row.name, .remote_name = row.remote_name, .description = description }) catch {
             self.failure = error.OutOfMemory;
             return false;
         };
@@ -245,11 +245,9 @@ pub const FindTools = struct {
         const scratch = t.scratch;
         while (t.index < t.pending.rows.items.len) : (t.index += 1) {
             const row = &t.pending.rows.items[t.index];
-            const named = for (words.words[0..words.count], 0..) |word, index| {
-                const matcher = &scratch.matchers[index];
-                matcher.init(word);
-                matcher.feed(row.name.slice());
-                if (matcher.count != 0) break true;
+            const named = for (words.words[0..words.count]) |word| {
+                if (std.ascii.findIgnoreCase(row.name.slice(), word) != null or
+                    std.ascii.findIgnoreCase(row.remote_name.slice(), word) != null) break true;
             } else false;
             if (named) {
                 if (t.match()) break;

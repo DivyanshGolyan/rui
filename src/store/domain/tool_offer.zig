@@ -30,7 +30,7 @@ const projected = rsql.Read(.{
     .Args = struct { allowed: u64, loaded: u64, app: u64, discover: u64, mode: u64 },
     .Row = struct {
         name: Bounded(tools.max_name_bytes),
-        remote_name: Bounded(tools.max_name_bytes),
+        remote_name: Bounded(tools.max_remote_bytes),
         owner: tools.Owner,
         server: Bounded(tools.max_server_bytes),
         replay: Bounded(6),
