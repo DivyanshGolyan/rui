@@ -5619,7 +5619,7 @@ const LaneMessageTest = struct {
             }
         }
         try self.result;
-        try std.testing.expectEqual(window == .submission, preflight);
+        try std.testing.expectEqual(window == .submission or race == .reserve, preflight);
         const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &self.reply);
         defer std.testing.allocator.free(wire);
         try std.testing.expect(std.mem.startsWith(u8, wire, status));
@@ -5681,8 +5681,8 @@ const LaneMessageTest = struct {
             (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
             try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
             try tmp.dir.deleteFile(io, "AGENTS.md");
-            for ([_]Window{ .submission, .preflight }, [_][]const u8{ "late-busy", "early-busy" }, [_][]const u8{ "first", "second" }) |window, key, sibling| {
-                try client.send(&units[0], a, key, "hello", .reserve, window, "HTTP/1.1 409 ", "multi_lane_session_busy");
+            for ([_]Window{ .submission, .preflight }, [_][]const u8{ "late-reserve", "early-reserve" }, [_][]const u8{ "first", "second" }) |window, key, sibling| {
+                try client.send(&units[0], a, key, "hello", .reserve, window, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
                 try client.send(&units[1], b, sibling, "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
                 units[0].lane.releaseSession(a.slice()[0..change_ring.id_bytes].*);
             }
@@ -5692,7 +5692,7 @@ const LaneMessageTest = struct {
             try client.send(&units[1], b, "fourth", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
         }
         try client.send(&units[0], a, "detached", "hello", .none, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
-        for ([_][]const u8{ "skill", "governing", "late-busy", "early-busy", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
+        for ([_][]const u8{ "skill", "governing", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
     }
 };
 

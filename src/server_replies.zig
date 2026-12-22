@@ -232,7 +232,6 @@ pub const Replies = struct {
         defer memory.deinit();
         const skill_owner = @import("session_skills.zig");
         const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan) catch |err| switch (err) {
-            error.MultiLaneSessionBusy => return error.MultiLaneSessionBusy,
             error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
             error.UnsupportedMultiLaneCapture => return error.UnsupportedMultiLaneCapture,
             else => return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err),

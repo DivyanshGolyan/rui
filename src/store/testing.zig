@@ -524,6 +524,7 @@ pub const TestingStoreOptions = struct {
 
 pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
+pub const LaneMessage = store_core.LaneMessage;
 
 pub fn openLiveMysqlLanes(storage: *Store, tmp: *std.testing.TmpDir) !void {
     if (store_core.compiled_lanes < 2 or !try mysql_testing.available()) return error.SkipZigTest;

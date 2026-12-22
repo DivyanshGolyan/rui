@@ -1072,16 +1072,6 @@ fn settleModelUnit(storage: *Store, item: Store.SettleItem) !?action_domain.Acti
         unit.stop();
         unit.detach();
     };
-    if (item.bash != null) {
-        try std.testing.expect(try lane.beginAdmission(1));
-        lane.selectSession(item.binding.session);
-        lane.endAdmission();
-        lane.authorize(item.binding);
-    }
-    defer if (!attached and item.bash != null) {
-        lane.inbox.protected.deinit(std.heap.page_allocator);
-        lane.inbox.protected = .empty;
-    };
     try unit.settleModel(item);
     while (!unit.advance()) unit.awaitForTesting();
     return unit.completion().model.result;
@@ -1160,8 +1150,8 @@ test "a lane unit admits the same Bash call as the single Bash settlement" {
             try std.testing.expect(single_admission != null);
             try std.testing.expect(unit_admission != null);
             try std.testing.expectEqual(single_input.timeout_ms, unit_input.timeout_ms);
-            const single_watch = single_input.runner.bash.watch orelse return error.TestUnexpectedResult;
-            const unit_watch = unit_input.runner.bash.watch orelse return error.TestUnexpectedResult;
+            const single_watch = single_admission.?.watch orelse return error.TestUnexpectedResult;
+            const unit_watch = unit_admission.?.watch orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(single_watch.generation, unit_watch.generation);
             try std.testing.expectEqual(single_watch.staged, unit_watch.staged);
             const operations = "SELECT count(*) FROM action_operation";

@@ -3938,6 +3938,11 @@ fn raceToolSetClaims(rollback: bool) !void {
 
 test "store.mysql lane group keeps a direct Bash permit behind the whole group proof" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    try proveDirectBash(false);
+    try proveDirectBash(true);
+}
+
+fn proveDirectBash(new_message: bool) !void {
     const fixtures = @import("tests.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3949,7 +3954,8 @@ test "store.mysql lane group keeps a direct Bash permit behind the whole group p
     const runner = try testing.configureTestSessionHomedOn(&storage, lane.index, store_core.compiled_lanes, "sibling");
     const action = try action_tests.admitTestBash(&storage, &tmp, runner.slice(), "sibling");
     try testing.submitTestMessage(&storage, &tmp, "ask", "ask", session.slice(), "run");
-    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const admitted = (try storage.admitNextModelAttempt(.{})).?;
+    const binding = admitted.permit.binding;
     var output: fixtures.TestOutput = .{};
     try output.openCall(&tmp, "direct-call", .{ .item_id = "launch-item", .name = "bash", .encoded_call_id = "launch-call", .decoded_call_id = "launch-call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}", .decoded_arguments = fixtures.launch_arguments });
     defer output.close();
@@ -3963,12 +3969,14 @@ test "store.mysql lane group keeps a direct Bash permit behind the whole group p
     try std.testing.expect(try lane.beginAdmission(1));
     lane.selectSession(binding.session);
     lane.endAdmission();
-    lane.authorize(binding);
+    lane.authorize(admitted);
+    const older = try storage.durableTicketFor(&binding.session, false);
     var input: action_domain.ActionExecutionInput = undefined;
     try unit.settleModel(.{ .binding = binding, .output = &output.output, .faults = .{}, .bash = .{ .capacity = .fromFree(2, true), .timeout_ms = 30_000, .out = &input } });
     try holdMember(&unit);
     try std.testing.expect(unit.held());
-    const permit = (try unit.retained.members()[0].model.answer.?).?.permit.binding;
+    const provisional = (try unit.retained.members()[0].model.answer.?).?;
+    const permit = provisional.permit.binding;
     const ticket = unit.retained.ticket.?;
     const launch = struct {
         fn start(count: *usize, _: anytype) !void {
@@ -3977,14 +3985,269 @@ test "store.mysql lane group keeps a direct Bash permit behind the whole group p
     }.start;
     var calls: usize = 0;
     try std.testing.expect(!lane.authorized(permit));
-    try std.testing.expectError(error.StoreFenced, storage.withActionLaunchHandoff(permit, ticket, input.runner.bash.watch, &calls, launch));
+    try std.testing.expectError(error.LaunchDeferred, storage.withActionLaunchHandoff(permit, ticket, provisional.watch, &calls, launch));
     try unit.settleAction(settleLaneItem(action, "sibling result"));
+    if (new_message) {
+        try holdMember(&unit);
+        var race: LaunchRace = .{ .permit = .{ .action = provisional }, .ticket = ticket };
+        try LaunchRace.submit(&unit, &tmp, session.slice(), "fresh", "newer", &race);
+        try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+        try std.testing.expect(unit.reconcile());
+        try finishIndependent(&unit);
+        try std.testing.expectEqual(.retired, try unit.completion().standing.result);
+        try std.testing.expectEqual(0, race.starts);
+        return;
+    }
     try finishIndependent(&unit);
     try std.testing.expectEqual(0, calls);
     try std.testing.expect(lane.authorized(permit));
-    try std.testing.expectEqual(storage.recordedGeneration(), input.runner.bash.watch.?.generation);
-    try storage.withActionLaunchHandoff(permit, ticket, input.runner.bash.watch, &calls, launch);
+    const watch = (try unit.retained.members()[0].model.answer.?).?.watch.?;
+    try std.testing.expectEqual(provisional.watch.?.cutoff, watch.cutoff);
+    try std.testing.expectEqual(storage.recordedGeneration(), watch.generation);
+    try std.testing.expect(older.serial < ticket.serial and storage.durable(older));
+    try std.testing.expectError(error.StoreFenced, storage.withActionLaunchHandoff(permit, older, watch, &calls, launch));
+    try std.testing.expectError(error.StoreFenced, storage.withActionLaunchHandoff(permit, .{ .lane = ticket.lane ^ 1, .serial = ticket.serial }, watch, &calls, launch));
+    try storage.withActionLaunchHandoff(permit, ticket, watch, &calls, launch);
     try std.testing.expectEqual(1, calls);
+}
+
+const LaunchRace = struct {
+    const Work = enum { model, retry, bash, direct };
+    const Winner = enum { person, peer, launch, stop, shutdown };
+    const fixtures = @import("tests.zig");
+
+    fn postPeer(storage: *Store, tmp: *std.testing.TmpDir, target_session: []const u8) !void {
+        var buffer: [protocol.max_workspace_bytes]u8 = undefined;
+        var create = try testing.completeConfiguration("sender", "", try testing.canonicalCwd(std.testing.io, &buffer), "model-a");
+        create.configuration.tools = try .of(&.{"message_agent"});
+        const sender = (try storage.configure(&create, .{})).accepted.session;
+        try testing.submitTestMessage(storage, tmp, "ask", "ask", sender.slice(), "send");
+        const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const tool = try fixtures.messageCall(arena.allocator(), "send", .{ .id = target_session, .text = "newer" });
+        try fixtures.settleCallsForTesting(storage, tmp, call, "peer-call", &.{tool});
+        const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+        try std.testing.expect(try storage.sendAgentMessage(action.binding, target_session, .{}) == .queued);
+    }
+
+    fn recheck(race: *LaunchRace, unit: *LaneUnit) !void {
+        try std.testing.expectError(error.LaunchDeferred, race.start(unit.lane.host));
+        try std.testing.expect(unit.reconcile());
+        try finishIndependent(unit);
+        const checked = unit.completion().standing;
+        try std.testing.expectEqual(.current, try checked.result);
+        unit.lane.checkedLaunch(checked.check);
+    }
+
+    fn submit(unit: *LaneUnit, tmp: *std.testing.TmpDir, session: []const u8, key: []const u8, text: []const u8, race: *LaunchRace) !void {
+        const storage = unit.lane.host;
+        const file = try tmp.dir.createFile(std.testing.io, "input", .{ .read = true });
+        try file.writeStreamingAll(std.testing.io, text);
+        try file.sync(std.testing.io);
+        var command = try testing.completeMessage(key, session, file, text);
+        defer command.removeTemporaryContent(std.testing.io) catch unreachable;
+        var reply: @import("domain/command.zig").MessageReply = undefined;
+        var submission: store_core.LaneMessage = .{ .input = .{
+            .io = std.testing.io,
+            .served = storage.servedSet(),
+            .tools = storage.hostTools(),
+            .command = &command,
+            .committed = null,
+            .initial_skills = null,
+            .captured = null,
+            .reply = &reply,
+            .receipt = null,
+        }, .faults = .{} };
+        try std.testing.expect(try unit.lane.enqueue(&submission.loan, session, .fixture));
+        if (race.starts == 0) try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        if (unit.held()) {
+            try std.testing.expect(unit.continuation(true) == .advance);
+            try finishIndependent(unit);
+            try std.testing.expect(unit.lane.authorized(race.permit.action.permit.binding));
+            try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        } else if (!unit.idle()) {
+            try finishIndependent(unit);
+            const valid = unit.completion().standing;
+            try std.testing.expectEqual(.current, try valid.result);
+            unit.lane.checkedLaunch(valid.check);
+            try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        }
+        try std.testing.expect(unit.receive());
+        if (race.starts == 0) try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        try finishIndependent(unit);
+        try submission.loan.result;
+        if (std.mem.eql(u8, text, "conflict")) {
+            try std.testing.expect(reply == .conflict);
+        } else try std.testing.expectEqual(std.mem.eql(u8, key, "old-message"), reply.accepted.replayed);
+    }
+
+    permit: union(enum) { model: @import("domain/model_admission.zig").AttemptAdmission, action: action_domain.ActionAttemptAdmission },
+    ticket: store_core.Ticket,
+    starts: usize = 0,
+
+    fn start(race: *LaunchRace, storage: *Store) !void {
+        switch (race.permit) {
+            .model => |m| try storage.withDispatchHandoff(m.permit.binding, m.watch, race.ticket, race, count),
+            .action => |b| try storage.withActionLaunchHandoff(b.permit.binding, race.ticket, b.watch, race, countAction),
+        }
+    }
+
+    fn count(race: *LaunchRace) !void {
+        race.starts += 1;
+    }
+    fn countAction(race: *LaunchRace, watch: @import("../attempt.zig").MessageCutoff) !void {
+        try std.testing.expectEqual(race.permit.action.watch.?.cutoff, watch.cutoff);
+        try race.count();
+    }
+
+    fn run(work: Work, winner: Winner) !void {
+        errdefer std.debug.print("launch {t} vs {t}\n", .{ work, winner });
+        const options: testing.TestingStoreOptions = .{ .lanes = 2 };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, options);
+        var is_open = true;
+        defer if (is_open) storage.close() catch unreachable;
+        const target_session = try testing.configureTestSessionHomedOn(&storage, 1, 2, "receiver");
+        const session = target_session.slice();
+        if (winner == .peer) try postPeer(&storage, &tmp, session);
+        var race: LaunchRace = .{ .permit = undefined, .ticket = undefined };
+        var input: action_domain.ActionExecutionInput = undefined;
+        const capacity = action_domain.Capacity.fromFree(2, true);
+        if (work == .bash) try action_tests.queueTestBash(&storage, &tmp, session, "old") else try testing.submitTestMessage(&storage, &tmp, "original", "old-message", session, "run");
+        if (work != .model and work != .bash) {
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            switch (work) {
+                .retry => {
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                    try testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                    storage.lanes()[1].ready.distrust();
+                    race.permit = .{ .model = (try storage.tryAdmitNextModelRetry(action_domain.ActiveOperationFilter.empty(), .{}, null)).? };
+                },
+                .direct => {
+                    _ = try storage.dispatchWork(false, capacity);
+                    race.permit = .{ .action = (try fixtures.settleLaunchCall(&storage, &tmp, binding, capacity, .{}, &input, false)).? };
+                },
+                else => unreachable,
+            }
+        }
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+        {
+            unit.attach(wake.sender());
+            defer detachIndependent(&unit);
+            try surveyIndependent(&unit);
+            var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+            defer prep.deinit();
+            switch (work) {
+                .model => {
+                    try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
+                    try finishIndependent(&unit);
+                    try std.testing.expectEqual(1, try unit.work.admission.result);
+                    race.permit = .{ .model = unit.work.admission.items()[0] };
+                },
+                .bash => {
+                    try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
+                    try finishIndependent(&unit);
+                    race.permit = .{ .action = (try unit.work.bash.result).? };
+                    try std.testing.expectEqual(storage.recordedGeneration(), race.permit.action.watch.?.generation);
+                },
+                else => {
+                    try std.testing.expect(try unit.lane.beginAdmission(1));
+                    unit.lane.selectSession(session[0..change_ring.id_bytes].*);
+                    unit.lane.endAdmission();
+                    switch (race.permit) {
+                        inline else => |saved| unit.lane.authorize(saved),
+                    }
+                },
+            }
+            race.ticket = try storage.durableTicketFor(session[0..change_ring.id_bytes], false);
+            try submit(&unit, &tmp, session, "old-message", "run", &race);
+            try race.recheck(&unit);
+            _ = try testing.configureTestSessionHomedOn(&storage, 0, 2, "unrelated");
+            const ring = storage.lockChanges();
+            ring.forget(ring.newest);
+            storage.unlockChanges();
+            try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+            try std.testing.expect(unit.reconcile());
+            try submit(&unit, &tmp, session, "old-message", "conflict", &race);
+            try race.recheck(&unit);
+            if (winner == .shutdown) {
+                unit.stop();
+                try std.testing.expectError(error.StoreFenced, race.start(&storage));
+                try std.testing.expectEqual(0, race.starts);
+                return;
+            }
+            if (winner == .launch) {
+                try race.start(&storage);
+                try std.testing.expectError(error.MissingLaunchAuthority, race.start(&storage));
+            }
+            switch (winner) {
+                .shutdown => unreachable,
+                .launch, .person => try submit(&unit, &tmp, session, "fresh", "newer", &race),
+                .peer => try testing.drainPeerMail(&storage),
+                .stop => try action_tests.stopSessionForTesting(&storage, "stop", session),
+            }
+            if (winner == .person or winner == .stop) {
+                try submit(&unit, &tmp, session, "later", "later input", &race);
+                try std.testing.expect(!storage.isFenced());
+            }
+            if (winner != .launch) try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+            try std.testing.expect(unit.reconcile());
+            try finishIndependent(&unit);
+            const result = try unit.completion().standing.result;
+            try std.testing.expectEqual(@as(@TypeOf(result), switch (winner) {
+                .shutdown => unreachable,
+                .person, .peer => .retired,
+                .launch => if (work == .bash or work == .direct) .promote else .current,
+                .stop => if (work == .bash or work == .direct) .stopped else .retired,
+            }), result);
+            try std.testing.expectEqual(@as(usize, @intFromBool(winner == .launch)), race.starts);
+            if (result == .stopped) {
+                try unit.settleAction(settleLaneItem(race.permit.action.permit.binding, "stopped"));
+                try finishIndependent(&unit);
+                try std.testing.expectEqual(.session_stop, (try unit.completion().action.result).outcome);
+            }
+        }
+        if (winner == .launch) return;
+        try storage.close();
+        is_open = false;
+        try testing.openMysql(&storage, &tmp, std.testing.io, options);
+        is_open = true;
+        if (winner == .person or winner == .stop) try std.testing.expect(try storage.commandExistsFor("later", session));
+        if (winner == .stop) switch (race.permit) {
+            .model => |m| try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='interrupted' AND interrupted_by_command_key='stop'", .{m.permit.binding.operation_id})),
+            .action => |b| try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{b.permit.binding.action_id})),
+        } else switch (race.permit) {
+            .model => |m| try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='superseded' AND interrupted_by_command_key IS NULL AND retry_due_at_ms IS NULL", .{m.permit.binding.operation_id})),
+            .action => |b| try action_tests.expectResolution(&storage, b.permit.binding.action_id, "cancelled", "Superseded by a newer Message before launch."),
+        }
+        const history = try fixtures.testingSessionReportWithProfile(&storage, &tmp, session, 1024 * 1024, .full);
+        defer std.testing.allocator.free(history);
+        const superseded = std.mem.find(u8, history, if (race.permit == .model) "superseded" else "Superseded by a newer Message");
+        try std.testing.expectEqual(winner != .stop, superseded != null);
+        const next = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+        try std.testing.expectEqualSlices(u8, session, &next.session);
+        const expected: u64 = switch (winner) {
+            .person => 3,
+            .peer => 2,
+            .stop => 1,
+            else => unreachable,
+        };
+        try std.testing.expectEqual(expected, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id=?2", .{ session, next.turn_id }));
+    }
+};
+
+test "store.mysql independent lane launch arbitration saves the winner across restart" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for (std.enums.values(LaunchRace.Work)) |work| {
+        for (std.enums.values(LaunchRace.Winner)) |winner| {
+            try LaunchRace.run(work, winner);
+        }
+    }
 }
 
 const TerminalCase = enum { prepare, spawn, cancel, model };
@@ -4037,11 +4300,12 @@ fn proveTerminal(kind: TerminalCase) !void {
     defer _ = transition.Delay.stop();
     try std.testing.expect(try unit.startFailure());
     while (unit.phase == .running) try std.testing.expect(!unit.advance());
-    try std.testing.expectError(error.MultiLaneSessionBusy, unit.lane.enqueue(&job.loan, ref.slice(), .fixture));
-    try finishIndependent(&unit);
-    try unit.completion().failure;
-    try std.testing.expect(!try unit.startFailure());
+    try std.testing.expect(unit.lane.pendingLaunch(ref.slice()) != null);
     try std.testing.expect(try unit.lane.enqueue(&job.loan, ref.slice(), .fixture));
+    try finishIndependent(&unit);
+    try unit.completion().failure.result;
+    try std.testing.expect(!try unit.startFailure());
+    try std.testing.expect(unit.lane.pendingLaunch(ref.slice()) == null);
     try std.testing.expect(unit.receive());
     try finishIndependent(&unit);
     try job.loan.result;

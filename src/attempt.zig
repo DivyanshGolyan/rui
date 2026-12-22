@@ -11,18 +11,10 @@ pub const ActionAttemptBinding = struct {
 
 pub const ActionDispatchPermit = DispatchPermitOf(ActionAttemptBinding);
 
-pub const MessageCutoff = struct {
-    cutoff: u64,
-    session: [@import("change_ring.zig").id_bytes]u8,
-    generation: u64 = 0,
-    staged: u64 = 0,
-
-    pub fn watch(cutoff: MessageCutoff) Watch {
-        return .{ .session = cutoff.session, .generation = cutoff.generation, .staged = cutoff.staged };
-    }
-};
+pub const MessageCutoff = Watch;
 
 pub const Watch = struct {
+    cutoff: u64 = 0,
     session: [@import("change_ring.zig").id_bytes]u8,
     generation: u64 = 0,
     staged: u64 = 0,
@@ -33,6 +25,21 @@ pub const AttemptBinding = struct {
     turn_id: u64,
     operation_id: u64,
     attempt_ordinal: u64,
+};
+
+pub const LaunchBinding = union(enum) {
+    model: AttemptBinding,
+    action: ActionAttemptBinding,
+
+    pub fn of(binding: anytype) LaunchBinding {
+        return if (@TypeOf(binding) == AttemptBinding) .{ .model = binding } else .{ .action = binding };
+    }
+
+    pub fn session(self: LaunchBinding) @import("change_ring.zig").Id {
+        return switch (self) {
+            inline else => |binding| binding.session,
+        };
+    }
 };
 
 pub const DispatchPermit = DispatchPermitOf(AttemptBinding);

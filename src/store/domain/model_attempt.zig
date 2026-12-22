@@ -4,6 +4,13 @@ const turn_policy = @import("../../turn_policy.zig");
 
 pub const replacement_sql = "latency_ms=NULL,first_event_ms=NULL";
 
+pub const dispatch_facts = rsql.Read(.{
+    .sql = "SELECT turn_id,attempt_ordinal,resolution_code IS NOT NULL AS resolved FROM model_call WHERE operation_id=?1 AND session_ref=?2",
+    .Args = struct { operation_id: u64, session: []const u8 },
+    .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool },
+    .cardinality = .optional,
+});
+
 const End = enum {
     resolution,
     retry,

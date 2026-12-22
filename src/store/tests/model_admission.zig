@@ -837,7 +837,7 @@ test "a model handoff trusts its admission until a control may have reached its 
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
                     admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return error.ExpectedRetry;
-                    try std.testing.expect(admitted.watch == null);
+                    try std.testing.expect(admitted.watch != null);
                 }
                 const binding = admitted.permit.binding;
                 switch (between) {
@@ -4356,7 +4356,7 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         try std.testing.expect(try unit.admit(.message, &prep, 2, start, .{ .attempt_before_commit = case == .failed }));
         const first_id = first.slice()[0..change_ring.id_bytes].*;
         const second_id = second.slice()[0..change_ring.id_bytes].*;
-        const both_reserved = lane.inbox.protected.contains(first_id) and lane.inbox.protected.contains(second_id);
+        const both_reserved = lane.inbox.protected.contains(.{ .session = first_id }) and lane.inbox.protected.contains(.{ .session = second_id });
         var provisional_page = false;
         while (!unit.advance()) {
             if (unit.phase == .closing and page.isActive()) provisional_page = true;
@@ -4387,8 +4387,8 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         }
         if (!lost) {
             try std.testing.expectEqual(expected, try completed.result);
-            try std.testing.expectEqual(case != .stale, lane.inbox.protected.contains(first_id));
-            try std.testing.expectEqual(case != .partial, lane.inbox.protected.contains(second_id));
+            try std.testing.expectEqual(case != .stale, lane.inbox.protected.contains(.{ .session = first_id }));
+            try std.testing.expectEqual(case != .partial, lane.inbox.protected.contains(.{ .session = second_id }));
         }
         for (completed.saved) |answer| try std.testing.expectEqual(!lost, lane.authorized(answer.permit.binding));
     }

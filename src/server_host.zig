@@ -459,6 +459,16 @@ pub const Lifecycle = struct {
         self.lease.recordStop(record.text()) catch |err| stderr.print("rui: stop record not written: {s}\n", .{@errorName(err)});
     }
 
+    pub fn tryLaunch(self: *Lifecycle) !void {
+        if (!self.launch_mutex.tryLock()) return error.LaunchDeferred;
+        errdefer self.endLaunch();
+        if (!self.launchAllowed()) return error.HostDispatchSuppressed;
+    }
+
+    pub fn endLaunch(self: *Lifecycle) void {
+        self.launch_mutex.unlock(self.io);
+    }
+
     pub fn withEffectLaunch(self: *Lifecycle, context: anytype, comptime launch: anytype) !void {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
@@ -1687,8 +1697,12 @@ test "SH-125 an effect launch runs only while open, is refused in every other ph
         try std.testing.expectEqual(row.runs, lifecycle.launchAllowed());
         var calls: usize = 0;
         if (row.runs) {
+            try lifecycle.tryLaunch();
+            try std.testing.expectError(error.LaunchDeferred, lifecycle.tryLaunch());
+            lifecycle.endLaunch();
             try lifecycle.withEffectLaunch(&calls, Launch.run);
         } else {
+            try std.testing.expectError(error.HostDispatchSuppressed, lifecycle.tryLaunch());
             try std.testing.expectError(error.HostDispatchSuppressed, lifecycle.withEffectLaunch(&calls, Launch.run));
         }
         try std.testing.expectEqual(@as(usize, if (row.runs) 1 else 0), calls);

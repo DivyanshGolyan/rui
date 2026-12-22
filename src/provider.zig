@@ -530,6 +530,18 @@ pub const Reactor = struct {
     pub fn launch(self: *Reactor, transfer: *Transfer) void {
         self.mutex.lockUncancelable(self.io);
         defer self.unlockWaking();
+        self.launchLocked(transfer);
+    }
+
+    pub fn submit(self: *Reactor, transfer: *Transfer, context: anytype, comptime consume: anytype) !void {
+        if (!self.mutex.tryLock()) return error.LaunchDeferred;
+        defer self.unlockWaking();
+        if (self.stopping or self.failure != null) return error.HostDispatchSuppressed;
+        try consume(context);
+        self.launchLocked(transfer);
+    }
+
+    fn launchLocked(self: *Reactor, transfer: *Transfer) void {
         if (transfer.timing) |timing| timing.begin(std.Io.Clock.awake.now(self.io));
         self.client.launch(&transfer.stream);
     }

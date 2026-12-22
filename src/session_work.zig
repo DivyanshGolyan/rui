@@ -413,7 +413,7 @@ test "SUI-46 active Turn work reflects its Operation and purpose" {
     try expectState(.{ .pending = .{ .since = 320 } }, .{ .now_ms = 320_500, .created_at = 1, .latest = activeTurn(waiting, .{}) });
     const early: Inputs.Op = .{ .waiting = .{ .scheduled_at = 310, .due_at_ms = 1, .cause = "provider_temporary_http_429", .attempt = 2 } };
     try expectState(.{ .pending = .{ .since = 310 } }, .{ .now_ms = 2, .created_at = 1, .latest = activeTurn(early, .{}) });
-    for ([_]turn_policy.Resolution{ .answer, .compacted, .interrupted, .context_overflow }) |resolution| {
+    for ([_]turn_policy.Resolution{ .answer, .compacted, .interrupted, .superseded, .context_overflow }) |resolution| {
         try expectState(.{ .pending = .{ .since = 330 } }, .{
             .now_ms = 0,
             .created_at = 1,

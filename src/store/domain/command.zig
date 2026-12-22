@@ -350,6 +350,56 @@ const ConfigureState = struct {
     answer: StoredAnswer,
 };
 
+const Supersession = struct {
+    const text = "Superseded by a newer Message before launch.";
+    const resolve = model_attempt.Write(.{
+        .end = .resolution,
+        .set = "retry_due_at_ms=NULL," ++ store_schema.resolutionIs("resolution_code", .superseded),
+        .where = "operation_id=?1 AND session_ref=@session(?2) AND turn_id=?3 AND attempt_ordinal=?4 AND resolution_code IS NULL",
+        .Args = struct { operation_id: u64, session: rsql.SessionHead, turn_id: u64, ordinal: u64 },
+        .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+        .effect = .{ .resolves = .superseded },
+    });
+    binding: @import("../../attempt.zig").LaunchBinding,
+    content: content_domain.Import = undefined,
+    call: model_attempt.dispatch_facts.Result = null,
+    held: action_domain.dispatch_facts.Result = null,
+    final: sourced_input.Final = .{},
+
+    fn lookup(r: anytype, session: []const u8) !?*Supersession {
+        const binding = r.pendingLaunch(session) orelse return null;
+        const self = try r.declarationArena().create(Supersession);
+        self.* = .{ .binding = binding };
+        if (binding == .model) {
+            r.read(model_attempt.dispatch_facts, .{ .operation_id = binding.model.operation_id, .session = session }, &self.call);
+        } else {
+            r.read(action_domain.dispatch_facts, .{ .action_id = binding.action.action_id, .parent_operation_id = binding.action.parent_operation_id, .session = session }, &self.held);
+            self.content = .ofBytes(text, false);
+            content_domain.lookup(r, &self.content);
+        }
+        return self;
+    }
+
+    fn save(self: *Supersession, r: anytype, session: rsql.SessionHead) !void {
+        switch (self.binding) {
+            .model => |model| {
+                const row = self.call orelse return;
+                if (row.resolved or row.turn_id != model.turn_id or row.attempt_ordinal != model.attempt_ordinal) return;
+                try resolve.queue(r, .{ .operation_id = model.operation_id, .session = session, .turn_id = model.turn_id, .ordinal = model.attempt_ordinal });
+            },
+            .action => |action| {
+                const held = self.held orelse return;
+                if (held.stopped or held.turn_id.get() != action.turn_id) return;
+                const id = try content_domain.singleChunk(r, &self.content, text);
+                const evidence = @import("../../diagnostic.zig").Evidence{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } };
+                try action_domain.resolveAttempt(r, action, session, .cancelled, id, self.content.sized(), held.background, evidence);
+                try turn_domain.queueContinuation(r, action.turn_id, session);
+                try self.final.admit(r, &session, action.action_id, id, self.content.sized(), .{ .background = held.background, .stopped = false });
+            },
+        }
+    }
+};
+
 pub const SubmitMessage = struct {
     pub const pass: transition.Pass = .wide;
     pub const path: transition.Path = .edge;
@@ -407,10 +457,11 @@ pub const SubmitMessage = struct {
     };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.none;
-    pub const Guards = error{SessionUpdateFailed};
+    pub const Guards = error{ SessionUpdateFailed, CorruptStore, StaleActionAttemptBinding };
     pub const Declined = error{};
 
     input: Input,
+    supersession: ?*Supersession = null,
     scratch: union { plain: MessageReads, receipt: creation_receipt_read.Row } = undefined,
     target: target_session.Result = null,
     import_next: history_import_domain.Step.Next = .{ .fits = false },
@@ -494,6 +545,7 @@ pub const SubmitMessage = struct {
         if (command.configuration == null) t.scratch = .{ .plain = undefined };
         const message = t.reads();
         if (t.input.parts_saving) |saving| saving.restart();
+        t.supersession = try Supersession.lookup(r, command.session.slice());
         const submitted = t.submittedInput().identity();
         message.* = .{ .digest = if (t.input.parts_saving) |saving| command.semanticDigestForInput(saving.reference) else command.semanticDigest(), .text = .{ .digest = submitted.digest, .length = submitted.length, .private = false } };
         if (t.input.parts_saving) |saving| {
@@ -739,6 +791,7 @@ pub const SubmitMessage = struct {
         }
         const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
         t.answer = .{ .accepted = true };
+        if (t.supersession) |pending| try pending.save(r, t.head);
         const admission_id = try admitPerson(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer, skillTotals(t.input.captured), sized);
         if (t.input.import_step) |own| own.queueAdvance(r, t.head, .{ .operation = null });
         t.later = .{ .skills = .of(admission_id, &t.head, boundOf(t.input.captured)) };
@@ -1074,6 +1127,7 @@ const occupied_key = rsql.Read(.{
 });
 
 pub const MessageDelivery = struct {
+    supersession: ?*Supersession = null,
     served: *const provider_route.Served,
     selection: MessageSelection = .{},
     request: MessagePost = undefined,
@@ -1106,6 +1160,7 @@ pub const MessageDelivery = struct {
             self.key = try std.fmt.bufPrint(&self.key_buf, idempotency_key.reserved_prefix ++ "message_agent/{d}", .{self.request.binding.action_id});
             r.read(occupied_key, .{ .key = self.key }, &self.existing);
             r.read(target_session, .{ .session = &target.ref, .birth = target.id }, &self.parent);
+            self.supersession = try Supersession.lookup(r, &target.ref);
             try self.selection.lookup(r, &target.ref);
             self.content = .{ .length = self.request.length, .digest = self.request.digest, .private = false };
             content_domain.lookupRetained(r, &self.content, self.request.content_id);
@@ -1118,6 +1173,7 @@ pub const MessageDelivery = struct {
             const session = &self.parent.?.session;
             if (reach == .restore_and_admit) archive_membership.restore(r, session.*);
             const id = try content_parts.Saving.saveRetained(&self.content, self.request.content_id, r.faults());
+            if (self.supersession) |pending| try pending.save(r, session.*);
             self.skills = try admitAgentMessage(r, &address.pair.from.ref, session, self.key, id, &content_string.digest(self.key), captured, self.content.sized());
         } else if (!try self.skills.save(r, r.faults())) return .effects;
         if (self.skills.lookupNext(r)) return .effects;

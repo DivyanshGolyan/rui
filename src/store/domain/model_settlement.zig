@@ -1598,7 +1598,7 @@ pub const SettleSuccess = struct {
     }
 
     pub fn committed(t: *const SettleSuccess) Result {
-        return if (t.settlement.started) t.settlement.bash.?.admission() else null;
+        return t.settlement.admission;
     }
 
     noinline fn queueFacts(t: *SettleSuccess, r: *transition.Round(SettleSuccess)) !transition.Next(SettleSuccess) {
@@ -1760,7 +1760,7 @@ const ContentRow = struct { id: u64, fresh: bool, form: u8 };
 const Settlement = struct {
     bash: ?action_domain.BashOffer = null,
     message_cutoff: u64 = 0,
-    started: bool = false,
+    admission: ?action_domain.ActionAttemptAdmission = null,
     pages: *OutputPages,
     io: std.Io,
     binding: AttemptBinding,
@@ -2057,8 +2057,7 @@ const Settlement = struct {
                 .parent_operation_id = s.binding.operation_id,
                 .action_id = action_id,
             }, arguments, call.content_ids[2] orelse return error.CorruptOutputMetadata, call.arguments_form, action.timeout_ms, bash.timeout_ms, s.message_cutoff);
-            try bash.fill(try action_domain.BashOffer.sender(s.io), s.session.ref, launch);
-            s.started = true;
+            s.admission = try bash.fill(try action_domain.BashOffer.sender(s.io), s.session.ref, launch);
         }
         a.write(insert_action, .{
             .action_id = action_id,
@@ -2072,7 +2071,7 @@ const Settlement = struct {
             .attempt_timeout_ms = if (offer) |bash| bash.out.timeout_ms else null,
             .sender_handle = if (offer) |bash| bash.out.sender_handle.slice() else null,
         });
-        s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.started);
+        s.positions.actionBound(s.binding.operation_id, action_id, runner, action.authorized, s.admission != null);
         if (action.app) app_call_domain.record(a, action_id, s.session, s.binding.operation_id, call.facts.tool.?.name, action.authorized);
         if (!action.authorized) {
             const approval: Approval = .{
