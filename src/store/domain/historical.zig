@@ -1347,7 +1347,7 @@ fn readPageHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPag
     var scratch: PageQuery.Scratch = undefined;
     var query: PageQuery = .{ .view = page, .question = question, .data = &scratch };
     try entry.finishSessionRead(PageQuery.Ordinary, transition.run(&entry, PageQuery, &query, .{}));
-    if (@import("builtin").is_test and question == .content) _ = lane.host.testing_content_work.read.fetchAdd(query.answer.?.content, .monotonic);
+    if (question == .content) content_domain.noteRead(lane, query.answer.?.content);
     return query.answer;
 }
 

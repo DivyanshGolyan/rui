@@ -292,7 +292,7 @@ pub const ContentReader = struct {
         std.debug.assert(self.active and a.lane == self.lane);
         const wanted = try self.window.fills(start, destination);
         try self.window.readHeld(a, start, destination[0..wanted]);
-        if (@import("builtin").is_test) _ = self.lane.host.testing_content_work.read.fetchAdd(wanted, .monotonic);
+        noteRead(self.lane, wanted);
         return wanted;
     }
 
@@ -567,9 +567,13 @@ pub const DigestWitness = struct {
     }
 };
 
+pub fn noteRead(lane: *store_core.Lane, bytes: usize) void {
+    if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(bytes, .monotonic);
+}
+
 pub fn readContent(lane: *store_core.Lane, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
     try lane.host.queue().run(readOwnedContentHeld, lane, .{ window, start, destination, witness });
-    if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(destination.len, .monotonic);
+    noteRead(lane, destination.len);
     return destination.len;
 }
 

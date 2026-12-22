@@ -160,7 +160,7 @@ pub const Store = struct {
     pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, MailBinding) anyerror!?skills_domain.MessageCapture;
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults) anyerror!void,
-        submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
+        submit_message: *const fn (*Store, MessageDispatch, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
         finish_parked: *const fn (*Store) anyerror!void,
@@ -1669,17 +1669,11 @@ pub const Store = struct {
             .reply = &reply,
             .receipt = receipt,
         };
-        if (self.lanes().len > 1) {
-            const session = command.session.slice();
-            var client: LaneMessage = .{ .input = input, .faults = faults };
-            const posted = self.bindToRef(session).post(&client.loan, session, dispatch) catch |err| switch (err) {
-                error.MultiLaneSessionBusy => return error.MultiLaneSessionBusy,
-                error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
-                else => return .infrastructure_failure,
-            };
-            if (posted) return reply;
-        }
-        self.mail.submit_message(self, input, faults) catch return .infrastructure_failure;
+        self.mail.submit_message(self, dispatch, input, faults) catch |err| switch (err) {
+            error.MultiLaneSessionBusy => return error.MultiLaneSessionBusy,
+            error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
+            else => return .infrastructure_failure,
+        };
         return reply;
     }
 
@@ -4481,6 +4475,19 @@ pub const Lane = struct {
         return true;
     }
 
+    pub fn pendingTicketForTesting(lane: *Lane) Ticket {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        return Store.ticketOf(lane, lane.syncer.askHeld());
+    }
+
+    pub fn needsRetryRecovery(lane: *Lane) bool {
+        for (lane.ready.set.retrySessions()) |session| {
+            const authority = lane.inbox.protected.get(session) orelse return true;
+            if (authority != .model) return true;
+        }
+        return false;
+    }
+
     pub fn selectSession(lane: *Lane, session: change_ring.Id) void {
         std.debug.assert(!lane.inbox.protected.contains(session));
         lane.inbox.protected.putAssumeCapacity(session, .selecting);
@@ -4516,7 +4523,7 @@ pub const Lane = struct {
         _ = lane.inbox.protected.remove(session);
     }
 
-    fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
+    pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         client.done.waitUncancelable(lane.host.io);
         try client.result;
