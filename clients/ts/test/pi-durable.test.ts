@@ -1,15 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { RuiRequestError } from "../src/errors.ts";
 import type { TranscriptItem } from "../src/history-import.ts";
-import { main, parseArguments, report } from "../src/pi-durable/cli.ts";
-import { listConversations, piDurableVersion, readConversation, sessionKeyOf, type PiImportAll, type PiImportOptions } from "../src/pi-durable/import.ts";
+import { json, main, parseArguments, report } from "../src/pi-durable/cli.ts";
+import { importConversation, listConversations, piDurableVersion, readConversation, sessionKeyOf, type PiImportAll, type PiImportHost, type PiImportOptions } from "../src/pi-durable/import.ts";
 import { PI_DURABLE_TARGET, PI_ENTRY, type PiEntryRecord } from "../src/pi-durable/storage.ts";
 import { noneSkipped, translate, type PiSkipped } from "../src/pi-durable/transcript.ts";
 import { assistantEntry, fired, FakePiStorage, RESPONSES_SIGNATURE, resultEntry, systemEntry, userEntry } from "./pi-durable-fake.ts";
 
 function entry(id: number, kind: string, rest: Partial<PiEntryRecord> = {}): PiEntryRecord {
 	return { id, conversationId: 1, kind, ...rest };
+}
+
+const CALL_A = { role: "assistant", api: "api", model: "model", content: [{ type: "toolCall", id: "a", name: "read", arguments: {} }] } as const;
+const RESULT_A = { role: "toolResult", toolCallId: "a", toolName: "read", content: [], isError: false } as const;
+
+function callItem(outcome: "succeeded" | "lost"): TranscriptItem {
+	return {
+		kind: "assistant", dialect: "api", model: "model",
+		replies: [{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome, parts: [] } }],
+	};
 }
 
 const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; skipped?: Partial<PiSkipped> }[] = [
@@ -143,7 +154,7 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		entries: [
 			userEntry(1, "read notes.md"),
 			userEntry(2, "and plan.md"),
-			entry(3, PI_ENTRY.compaction, { head: 2, model: [{ role: "user", content: "earlier: we read the notes" }] }),
+			entry(3, PI_ENTRY.compaction, { head: 2, model: [{ role: "user", content: [{ type: "text", text: "earlier: we read the notes" }] }] }),
 		],
 		items: [
 			{ kind: "user", parts: [{ kind: "text", text: "read notes.md" }] },
@@ -167,10 +178,104 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		skipped: { customKind: 1 },
 	},
 	{
-		name: "an application's own entry kind is counted and skipped",
-		entries: [entry(1, "drift.ticket", { model: [{ role: "user", content: "a note the model saw" }] })],
-		items: [],
+		name: "custom and built-in entries contribute each model message by role and count once",
+		entries: [
+			entry(1, "app.note", { model: [{ role: "user", content: "one" }] }),
+			entry(2, PI_ENTRY.user, { model: [{ role: "system", content: "two" }, { role: "user", content: "three" }] }),
+			entry(3, PI_ENTRY.system, { model: [{ role: "user", content: "four" }] }),
+			entry(4, PI_ENTRY.compaction, { head: 2 }),
+			entry(5, PI_ENTRY.compaction, { head: 3 }),
+		],
+		items: [
+			{ kind: "user", parts: [{ kind: "text", text: "one" }] },
+			{ kind: "instructions", text: "two" },
+			{ kind: "user", parts: [{ kind: "text", text: "three" }] },
+			{ kind: "user", parts: [{ kind: "text", text: "four" }] },
+			{ kind: "head", first_kept: 2 },
+			{ kind: "head", first_kept: 3 },
+		],
+	},
+	{
+		name: "results before the next assistant follow call order across intervening entries",
+		entries: [
+			assistantEntry(1, { role: "assistant", api: "api", model: "model", content: [
+				{ type: "toolCall", id: "a", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			] }),
+			userEntry(2, "wait"),
+			entry(3, "app.note"),
+			resultEntry(4, { role: "toolResult", toolCallId: "b", toolName: "read", content: [], isError: true }),
+			systemEntry(5, "be brief"),
+			entry(6, "app.batch", { model: [
+				{ role: "toolResult", toolCallId: "a", toolName: "read", content: [{ type: "text", text: "done" }], isError: false },
+				{ role: "assistant", api: "api", model: "model", content: [{ type: "text", text: "ok" }] },
+			] }),
+		],
+		items: [
+			{ kind: "assistant", dialect: "api", model: "model", replies: [
+				{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome: "succeeded", parts: [{ kind: "text", text: "done" }] } },
+				{ kind: "call", call_id: "b", name: "read", arguments: "{}", result: { outcome: "failed", parts: [] } },
+			] },
+			{ kind: "user", parts: [{ kind: "text", text: "wait" }] },
+			{ kind: "instructions", text: "be brief" },
+			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "text", text: "ok" }] },
+		],
 		skipped: { customKind: 1 },
+	},
+	{
+		name: "an empty assistant still closes the preceding calls even within a single contribution",
+		entries: [
+			entry(1, "app.batch", { model: [
+				CALL_A,
+				{ role: "user", content: "wait" },
+				{ role: "assistant", api: "api", model: "model", content: [] },
+			] }),
+			resultEntry(2, RESULT_A),
+		],
+		items: [
+			callItem("lost"),
+			{ kind: "user", parts: [{ kind: "text", text: "wait" }] },
+		],
+		skipped: { unmatchedResult: 1 },
+	},
+	{
+		name: "a leading summary supplies input and later heads skip old markers and folded results",
+		entries: [
+			systemEntry(1, "prompt"), entry(2, PI_ENTRY.reset, { head: 2 }),
+			{ ...userEntry(3, "opening"), kind: "app.start", head: 3 },
+			assistantEntry(4, CALL_A), entry(5, "app.head", { head: 3 }), resultEntry(6, RESULT_A),
+			userEntry(7, "kept"), { ...userEntry(8, "new"), head: 5 },
+		],
+		items: [
+			{ kind: "instructions", text: "prompt" },
+			{ kind: "user", parts: [{ kind: "text", text: "opening" }] },
+			callItem("succeeded"),
+			{ kind: "head", first_kept: 2 },
+			{ kind: "user", parts: [{ kind: "text", text: "kept" }] },
+			{ kind: "head", first_kept: 4, summary: "new" },
+		],
+		skipped: { emptyItem: 1 },
+	},
+	{
+		name: "a call joins an answer while tool continuation and new instructions separate replies",
+		entries: [
+			userEntry(1, "read"),
+			assistantEntry(2, { ...CALL_A, content: [{ type: "text", text: "starting" }] }),
+			assistantEntry(3, CALL_A), entry(4, "app.head", { head: 3 }), resultEntry(5, RESULT_A),
+			assistantEntry(6, { ...CALL_A, content: [{ type: "text", text: "done" }] }),
+			systemEntry(7, "be brief"), assistantEntry(8, CALL_A),
+		],
+		items: [
+			{ kind: "user", parts: [{ kind: "text", text: "read" }] },
+			{ kind: "assistant", dialect: "api", model: "model", replies: [
+				{ kind: "text", text: "starting" },
+				{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome: "succeeded", parts: [] } },
+			] },
+			{ kind: "head", first_kept: 1 },
+			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "text", text: "done" }] },
+			{ kind: "instructions", text: "be brief" },
+			callItem("lost"),
+		],
 	},
 	{
 		name: "a display-only entry of a mapped kind changed nothing the model saw",
@@ -231,6 +336,88 @@ for (const { name, entries, items, skipped } of KINDS) {
 	});
 }
 
+for (const [api, model, keep] of [
+	["azure-openai-responses", "m", true], ["anthropic-messages", "m", false], ["openai-responses", "other", false],
+] as const) {
+	test(`PID-1 consecutive replies keep text and only compatible reasoning from ${api} ${model}`, () => {
+		const thinking = { type: "thinking", thinking: "plan", thinkingSignature: RESPONSES_SIGNATURE } as const;
+		const translated = translate([
+			assistantEntry(1, { role: "assistant", api: "openai-responses", model: "m", content: [thinking, { type: "text", text: "one" }] }),
+			assistantEntry(2, { role: "assistant", api, model, content: [{ type: "text", text: "two" }, thinking, { type: "text", text: "three" }] }),
+		]);
+		const reasoning = { kind: "reasoning", bag: RESPONSES_SIGNATURE };
+		assert.deepEqual(translated.items, [{ kind: "assistant", dialect: "openai_responses", model: "m", replies: [
+			reasoning, { kind: "text", text: "one" }, { kind: "text", text: "two" }, ...(keep ? [reasoning] : []), { kind: "text", text: "three" },
+		] }]);
+		assert.deepEqual(fired(translated.skipped), keep ? {} : { reasoning: 1 });
+		assert.equal(translated.consumed, 2);
+	});
+}
+
+for (const stopReason of ["aborted", "error", "deferred"] as const) {
+	test(`PID-1 ${stopReason} assistants contribute neither partial replies nor a boundary for results`, () => {
+		const partial = {
+			role: "assistant", api: "api", model: "model", stopReason,
+			content: [{ type: "text", text: "partial" }, { type: "toolCall", id: "b", name: "read", arguments: {} }],
+		} as const;
+		const translated = translate([
+			assistantEntry(1, CALL_A),
+			assistantEntry(2, partial),
+			entry(3, "app.batch", { model: [partial, { role: "user", content: "wait" }, { ...partial, content: [] }] }),
+			resultEntry(4, RESULT_A),
+			resultEntry(5, { role: "toolResult", toolCallId: "b", toolName: "read", content: [], isError: false }),
+		]);
+		assert.deepEqual(translated.items, [
+			callItem("succeeded"),
+			{ kind: "user", parts: [{ kind: "text", text: "wait" }] },
+		]);
+		assert.deepEqual(fired(translated.skipped), { emptyItem: 1, unmatchedResult: 1 });
+		assert.equal(translated.consumed, 3);
+	});
+}
+
+test("PID-1 only a single text summary or no messages can accompany a head", () => {
+	for (const model of [
+		[{ ...RESULT_A, content: [{ type: "text", text: "unmatched" }] }], [CALL_A], [{ ...CALL_A, stopReason: "error" }],
+		[{ role: "user", content: "opening" }, CALL_A], [{ role: "system", content: "prompt" }],
+		[{ role: "user", content: "one" }, { role: "user", content: "two" }],
+		[{ role: "user", content: [{ type: "image", mimeType: "image/png", data: "AA==" }] }],
+	] as const) {
+		const head = entry(2, "app.head", { head: 2, model });
+		for (const entries of [[userEntry(1, "first"), head], [head]]) {
+			assert.throws(() => translate(entries), /Rui cannot represent .*entry 2.*unsealed/i);
+		}
+	}
+});
+
+for (const kind of ["app.boundary", PI_ENTRY.user, PI_ENTRY.reset, PI_ENTRY.compaction]) {
+	for (const head of [2, 3]) {
+		for (const summary of [undefined, "handoff"]) {
+			test(`PID-1 ${kind} with head ${head} and ${summary ?? "no model"} matches only retained calls`, () => {
+				const kept = head === 2;
+				const translated = translate([
+					userEntry(1, "start"), assistantEntry(2, CALL_A),
+					entry(3, kind, summary === undefined ? { head } : { head, model: [{ role: "user", content: summary }] }),
+					resultEntry(4, RESULT_A),
+				]);
+				assert.deepEqual(translated.items, [
+					{ kind: "user", parts: [{ kind: "text", text: "start" }] },
+					callItem(kept ? "succeeded" : "lost"),
+					{ kind: "head", first_kept: kept ? 1 : 2, ...(summary === undefined ? {} : { summary }) },
+				]);
+				assert.deepEqual(fired(translated.skipped), kept ? {} : { unmatchedResult: 1 });
+				assert.equal(translated.consumed, kept ? 4 : 3);
+			});
+		}
+	}
+}
+
+test("PID-1 a leading reset leaves an earlier call without its late result", () => {
+	const translated = translate([assistantEntry(1, CALL_A), entry(2, PI_ENTRY.reset, { head: 2 }), resultEntry(3, RESULT_A)]);
+	assert.deepEqual(translated.items, [callItem("lost")]);
+	assert.deepEqual(fired(translated.skipped), { emptyItem: 1, unmatchedResult: 1 });
+});
+
 const OPTIONS: PiImportOptions = {
 	namespace: "maps", context: "the caller's context", pageSize: 2,
 	session: { workspace: "/w", connection: "openai", model: "gpt-6-sol", effort: null, compactAt: 1000, tools: [], permissionMode: "bypass" },
@@ -256,6 +443,13 @@ test("PID-3 a conversation reads through Storage's own paged scans, ascending, w
 	assert.deepEqual(fired(read.skipped), {});
 	assert.equal(storage.calls.get(7), 2, "four entries read two at a time");
 	assert.deepEqual(new Set(storage.contexts), new Set(["the caller's context"]));
+});
+
+test("PID-3 an unsupported head stops its whole page before any of its items are sent", async () => {
+	const storage = new FakePiStorage({ 1: [userEntry(1, "first"), { ...assistantEntry(2, CALL_A), head: 2 }] });
+	const read = readConversation(storage, 1, OPTIONS);
+	await assert.rejects(read.items[Symbol.asyncIterator]().next(), /cannot represent .*entry 2/i);
+	assert.equal(read.scan, null);
 });
 
 test("a completed scan distinguishes empty history from interrupted or inconsistent reads", async () => {
@@ -288,8 +482,32 @@ test("PID-5 a conversation's Session key names its namespace and id, and no vers
 	assert.equal(sessionKeyOf("tickets", 12), "pi-durable/tickets/12");
 });
 
-test("PID-6 the source version is the pi-durable release read, or the release this spoke targets", () => {
+test("PID-6 the default release is the installed pi-durable or the release this spoke targets", () => {
 	assert.equal(piDurableVersion(), `pi-durable-${PI_DURABLE_TARGET}`);
+});
+
+const RECOVERY = /same pi-durable release and translation version.*unfinished.*importConversation.*new namespace.*sealed/is;
+
+test("PID-6 an older translation cannot resume even when the caller pins the Pi release", async () => {
+	for (const options of [OPTIONS, { ...OPTIONS, version: "pi-durable-1.3.0" }]) {
+		const storage = new FakePiStorage({ 7: [userEntry(1, "first"), userEntry(2, "second")] });
+		const previous = options.version ?? piDurableVersion();
+		const host: PiImportHost = {
+			sessions: { create: async () => ({ id: "abc123" }) },
+			async importHistory({ source }) {
+				assert.equal(source.system, "pi-durable");
+				assert.equal(source.id, "maps/7");
+				assert.notEqual(source.version, previous, "the Host would resume at an ordinal from the old translation");
+				assert.notEqual(source.version, `${previous}/translation-2`);
+				assert.ok(source.version.includes(previous));
+				throw new RuiRequestError("invocation_error", "source_format_changed");
+			},
+		};
+		await assert.rejects(importConversation(host, storage, 7, options), {
+			name: "RuiRequestError", code: "source_format_changed", message: RECOVERY,
+		});
+		assert.equal(storage.calls.size, 0);
+	}
 });
 
 test("PID-7 the command reads its arguments and refuses what it cannot run", () => {
@@ -312,6 +530,7 @@ test("PID-8 --help prints the usage and runs nothing", async () => {
 	let printed = "";
 	assert.equal(await main(["--help"], (text) => { printed += text; }), 0);
 	assert.match(printed, /^Usage: npx ruicode-pi-durable-import/);
+	assert.match(printed, RECOVERY);
 	assert.equal(await main(["--nope"], (text) => { printed = text; }), 2);
 	assert.match(printed, /^unknown argument --nope/);
 });
@@ -334,4 +553,16 @@ test("PID-9 the run's report names each conversation, each failure and every rea
 		"conversation 4: not imported: the storage stopped",
 		"2 sealed, 1 still open, 1 failed, skipped entries customKind=2, parts or edits reasoning=1",
 	]);
+	const refused = new RuiRequestError("invocation_error", "source_format_changed", "start again");
+	class Counted extends Error {
+		readonly rows = 7n;
+		toJSON() { return { rows: String(this.rows) }; }
+	}
+	assert.deepEqual(JSON.parse(json({ ...run, failed: [...run.failed, { conversationId: 5, error: refused }, { conversationId: 6, error: new Counted("full") }] })), {
+		...JSON.parse(JSON.stringify(run)), failed: [
+			{ conversationId: 4, error: { message: "the storage stopped" } },
+			{ conversationId: 5, error: { ...JSON.parse(JSON.stringify(refused)), message: refused.message } },
+			{ conversationId: 6, error: { rows: "7" } },
+		],
+	});
 });

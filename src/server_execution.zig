@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const provider_facts = @import("provider_diagnostics.zig");
 const diagnostics = @import("diagnostic.zig");
 const std = @import("std");
@@ -845,14 +846,15 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
             endListing(run, active, kind, work);
         }
     };
-    run.shared.lifecycle.connectDispatchWake(run.shared.store);
-    defer run.shared.store.commitWake().store(null, .release);
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    run.shared.store.attachDispatch(&registration, run.shared.store.lanes(), run.shared.lifecycle.dispatchSender());
+    defer run.shared.store.detachDispatch(&registration);
     const deferral = run.shared.store.queue().deferOnThisThread();
     defer deferral.end();
     const ownership = run.shared.store.mailOwnership();
     defer ownership.end();
     defer run.shared.lifecycle.finishParkedMailOnExit(run.shared.store);
-    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
+    var child_wake: child_exit_wake.Wake = .{ .dispatch = run.shared.lifecycle.dispatchSender() };
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
     withTransport(run, workspace, reactor, budget, &child_wake);
@@ -880,7 +882,7 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .budget = budget,
             .credentials = &run.credentials,
             .listing_urls = listing_urls,
-            .wake = run.shared.lifecycle.dispatchWake(),
+            .wake = run.shared.lifecycle.dispatchSender(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 catalogUnavailable(err);
@@ -908,7 +910,7 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     };
     if (reactor != null) run.scratch_budget = budget;
     defer run.scratch_budget = null;
-    const group_scan = startBashGroupScan(run, child_wake.event);
+    const group_scan = startBashGroupScan(run, child_wake.dispatch);
     defer if (group_scan) |thread| {
         run.bash_groups.?.stop(thread);
         run.shared.allocator.destroy(run.bash_groups.?);
@@ -1709,7 +1711,7 @@ fn relistWaitMs(run: *Run) u64 {
 }
 
 fn awaitDispatchWake(run: *Run, timeout_ms: u32) void {
-    run.shared.lifecycle.awaitDispatchWake(timeout_ms);
+    run.shared.lifecycle.awaitDispatchWake(timeout_ms, &.{});
 }
 
 fn serviceSignIns(run: *Run) bool {
@@ -2019,7 +2021,7 @@ fn serviceDueBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp,
     return made_progress;
 }
 
-fn startBashGroupScan(run: *Run, wake: *std.Io.Event) ?std.Thread {
+fn startBashGroupScan(run: *Run, wake: DispatchWake.Sender) ?std.Thread {
     const scanner = run.shared.allocator.create(bash_group_scan.Scanner) catch return null;
     scanner.* = .{ .io = run.shared.io, .wake = wake };
     const thread = signal_stack.spawn(.{}, bash_group_scan.Scanner.run, .{scanner}) catch {
@@ -2998,7 +3000,7 @@ fn admitNewAttempt(
     const start = if (run.lane_count > 1) null else run.requestStart(preparation) orelse if (!engaged and startedModel(run, lane_zero) != null) openedStart(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..width] };
-    const admitted = run.shared.store.admitModelSet(kind, faults, start, pending, &batch) catch |err| {
+    const admitted = store_module.Store.Sets.admitModelSet(run.shared.store, kind, faults, start, pending, &batch) catch |err| {
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
         lanes.settle(run, batch.items(), preparation, .retire);
@@ -3778,7 +3780,7 @@ fn completeTransfer(
     var answered_response: ?provider.SealedResponse = null;
     defer retireAnsweredResponse(&answered_response);
     const read = readErrorResponse(run, workspace, active, completion.outcome, &answered_response);
-    const decision = execution.transferDecision(completion.outcome, read.error_response);
+    const decision = execution.transferDecision(completion.outcome, read.error_response, active.transfer.rateLimit());
     var code_buffer: [96]u8 = undefined;
     var diagnostic_buffer: [512]u8 = undefined;
     const diagnostic = execution.quotaDetail(decision, &diagnostic_buffer);
@@ -3886,7 +3888,7 @@ fn failTransfer(
         .may_refresh = active.rejection == .refresh_once,
         .words = transport_policy.unansweredWords(outcome),
     });
-    if (plan.pause) |name| pauseRateLimited(run, name, failure);
+    if (plan.pause) |pause| pauseRateLimited(run, pause.connection, pause.delay);
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
         .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response, observation),
@@ -3953,12 +3955,12 @@ test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
-fn pauseRateLimited(run: *Run, name: []const u8, failure: execution.TransferFailure) void {
+fn pauseRateLimited(run: *Run, name: []const u8, delay: provider.RetryDelay) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
     run.shared.store.connectionPauses().pause(name, retry_policy.restUntil(.{
         .waits_ms = run.settings.limits.retry_waits_ms,
-        .retry_after_ms = failure.retry_after_ms,
-        .retry_after_deadline_ms = failure.retry_after_deadline_ms,
+        .retry_after_ms = delay.ms,
+        .retry_after_deadline_ms = delay.deadline_ms,
     }, now_ms));
 }
 
@@ -4164,7 +4166,7 @@ fn flushSettlements(run: *Run, workspace: *Workspace, pending: *SettlePending) v
     var results: [store_module.max_lanes]store_module.BashAdmissions.Answer = undefined;
     var offered = false;
     for (pending.entries[0..count], 0..) |*entry, index| items[index] = settleItemOf(run, workspace, entry, &offered);
-    run.shared.store.settleModelSuccessSet(items[0..count], results[0..count]);
+    store_module.Store.Sets.settleModelSuccessSet(run.shared.store, items[0..count], results[0..count]);
     for (pending.entries[0..count], results[0..count]) |*entry, result| finishSettled(run, workspace, entry, result);
     pending.* = .{};
 }
@@ -6409,8 +6411,11 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6428,14 +6433,14 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
 
     stall.open.set(io);
-    host.lifecycle.awaitDispatchWake(5000);
+    host.lifecycle.awaitDispatchWake(5000, &.{});
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     for (0..16) |_| {
         if (storage.mailState().parked == null) break;
         host.lifecycle.resetDispatchWake();
         if (try native.pollMail()) continue;
         if (storage.mailState().parked == null) break;
-        host.lifecycle.awaitDispatchWake(5000);
+        host.lifecycle.awaitDispatchWake(5000, &.{});
         try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     }
     try std.testing.expectEqual(1, try testing.queryU64(&storage, delivered, .{}));
@@ -6462,8 +6467,11 @@ test "Session mail owner exit reports a failed parked round through the delivery
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6537,8 +6545,11 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6558,13 +6569,13 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
 
     stall.open.set(io);
-    host.lifecycle.awaitDispatchWake(5000);
+    host.lifecycle.awaitDispatchWake(5000, &.{});
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     for (0..16) |_| {
         host.lifecycle.resetDispatchWake();
         if (try native.pollMail()) continue;
         if (storage.mailState().parked == null) break;
-        host.lifecycle.awaitDispatchWake(5000);
+        host.lifecycle.awaitDispatchWake(5000, &.{});
         try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     }
     try std.testing.expectEqual(1, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
@@ -8296,18 +8307,7 @@ const ReloadScript = struct {
     }
 };
 
-fn listOf(comptime names: []const []const u8) []const u8 {
-    const Script = @import("mcp/test_server.zig");
-    const body = comptime blk: {
-        var text: []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[";
-        for (names, 0..) |name, index| {
-            if (index != 0) text = text ++ ",";
-            text = text ++ "{\"name\":\"" ++ name ++ "\",\"inputSchema\":{\"type\":\"object\"}}";
-        }
-        break :blk text ++ "]}}";
-    };
-    return Script.jsonReply(body);
-}
+const listOf = @import("mcp/test_server.zig").listReply;
 
 const reload_asked_one = "Asked 1 MCP server to list its tools again: docs. New tools can be searched for with find_tools after a server answers.";
 
@@ -8338,7 +8338,7 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
-    try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
+    try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta.list" })});
     defer fixture.script.stop();
     var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -8375,13 +8375,13 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     try std.testing.expect(!storage.isFenced());
 
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta")));
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta_list_e0cfaa0e")));
     try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "gamma")));
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try testing.settleItemsForTesting(&storage, &tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
     var search_cwd: [protocol.max_workspace_bytes]u8 = undefined;
     var search_configure = try testing.completeConfiguration("reload-search-config", "", try testing.canonicalCwd(io, &search_cwd), "model-a");
-    search_configure.configuration.tools = try .of(&.{ "beta", "find_tools" });
+    search_configure.configuration.tools = try .of(&.{ "beta_list_e0cfaa0e", "find_tools" });
     search_configure.configuration.loaded_tools = try .of(&.{"find_tools"});
     const search = (try storage.configure(&search_configure, .{})).accepted.session;
     try testing.submitTestMessage(&storage, &tmp, "reload-search-config-message", "reload-search-config-message", search.slice(), "search");
@@ -8391,13 +8391,13 @@ test "a model reload settles in the pass that asks, and a find_tools search find
         .name = "find_tools",
         .encoded_call_id = "call-1",
         .decoded_call_id = "call-1",
-        .encoded_arguments = "{\\\"words\\\":\\\"beta\\\"}",
-        .decoded_arguments = "{\"words\":\"beta\"}",
+        .encoded_arguments = "{\\\"words\\\":\\\"beta.list\\\"}",
+        .decoded_arguments = "{\"words\":\"beta.list\"}",
     }});
     const search_input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &search_input));
     var found: [512]u8 = undefined;
-    try std.testing.expect(std.mem.indexOf(u8, try reloadText(&storage, search, search_input.binding.action_id, &found), "- beta: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try reloadText(&storage, search, search_input.binding.action_id, &found), "- beta_list_e0cfaa0e: ") != null);
 }
 
 test "a reload while a list is in flight folds into the next list, one extra list and not two" {

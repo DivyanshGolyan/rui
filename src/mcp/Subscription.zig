@@ -54,15 +54,10 @@ pub fn advance(self: *Subscription) ?listen.Event {
 
 fn next(self: *Subscription) !?listen.Event {
     while (true) {
-        if (self.rest.len != 0) {
-            const step = try self.stream.next(self.rest, &self.event);
-            self.rest = self.rest[step.used..];
-            if (step.dispatched) {
-                const event = reply.readNotice(self.event.buffered(), self.id) catch return error.BadEvent;
-                self.event.end = 0;
-                return event;
-            }
-            continue;
+        if (try self.stream.nextMessage(&self.rest, &self.event)) {
+            const event = reply.readNotice(self.event.buffered(), self.id) catch return error.BadEvent;
+            self.event.end = 0;
+            return event;
         }
         switch (try self.exchange.advance()) {
             .waiting => return null,

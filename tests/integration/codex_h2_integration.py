@@ -6,7 +6,6 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 
 import model_fixture as fixture
@@ -73,8 +72,7 @@ def catalog_unusable_trust_run():
     root = pathlib.Path(tempfile.mkdtemp(prefix="rui-catalog-trust.")).resolve()
     payload, _, _ = fixture.sse_answer("http-response", "reasoning", "message", "HTTP still works")
     endpoint = fixture.SuccessEndpoint([payload])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     store = root / "store"
     log = root / "host.stderr"
     host = None
@@ -121,13 +119,10 @@ def catalog_unusable_trust_run():
         print("catalog trust failure passed: Host serves model lists and an HTTP model request; no fence")
         complete = True
     finally:
-        def retire():
-            thread.join(timeout=5)
-            assert not thread.is_alive(), "HTTP provider thread did not retire"
         cleaned = False
         try:
             dispose_all(lambda: fixture.stop_host(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, retire)
+                        endpoint.retire)
             cleaned = True
         finally:
             if complete and cleaned:

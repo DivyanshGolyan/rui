@@ -91,7 +91,7 @@ test "quota reset survives permanent HTTP refusals despite retry hints" {
                 .disposition = if (status == 429) .temporary_http else .permanent_http,
                 .http_status = status,
                 .retry_after_ms = 9_000,
-            } }, response);
+            } }, response, null);
             try std.testing.expectEqual(execution.FailureKind.permanent, decision.fail.kind);
             var actual: [96]u8 = undefined;
             try std.testing.expectEqualStrings(saved, decision.fail.codeText(&actual));
@@ -123,7 +123,7 @@ test "a connection's refusal rules read a refused request by status and body tex
         defer file.close(std.testing.io);
         try file.writeStreamingAll(std.testing.io, case.body);
         const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.body.len, case.status, &rules, output_decode.testingProviderFailure());
-        const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = case.status } }, response);
+        const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = case.status } }, response, null);
         var actual: [96]u8 = undefined;
         if (case.code) |expected| {
             try std.testing.expectEqualStrings(expected, decision.fail.codeText(&actual));
@@ -171,7 +171,7 @@ test "HTTP 429 quota authority requires an exact valid code but not reset metada
         const failure = execution.transferDecision(.{ .transport_finished = .{
             .disposition = .temporary_http,
             .http_status = 429,
-        } }, response).fail;
+        } }, response, null).fail;
         try std.testing.expectEqual(case.permanent, failure.kind == .permanent);
         if (case.permanent and !case.plan) try std.testing.expectEqual(case.reset, failure.quota.?.resets_at);
         try std.testing.expect(interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, case.bytes.len, 200, &.{}, output_decode.testingProviderFailure()) == .ordinary);
@@ -352,7 +352,7 @@ test "EXR-67 provider error bodies in the corpus classify by their kind" {
                 try file.writeStreamingAll(std.testing.io, entry.body);
                 const response = interpretErrorResponse(&testing_decode, .@"openai-responses/1", std.testing.io, file, entry.body.len, entry.status, &.{}, output_decode.testingProviderFailure());
                 const outcome = try transport_policy.outcome(.{ .cause = .complete, .status = entry.status });
-                const decision = execution.transferDecision(outcome, response);
+                const decision = execution.transferDecision(outcome, response, null);
                 try std.testing.expectEqual(expected_kind, decision.fail.kind);
                 if (entry.overflow) try std.testing.expect(response == .context_overflow);
                 try std.testing.expectEqualStrings(entry.code, decision.fail.codeText(&actual));
@@ -5333,7 +5333,7 @@ test "a refused effort change retries without the update and later Operations ke
         try error_body.writeStreamingAll(std.testing.io, body);
         var provider_failure: output_decode.ProviderFailure = undefined;
         const classified = interpretErrorResponse(&testing_decode, .@"openai-responses/2", std.testing.io, error_body, body.len, 400, &.{}, &provider_failure);
-        const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 400 } }, classified);
+        const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 400 } }, classified, null);
         try std.testing.expectEqual(execution.FailureKind.effort_change_refused, decision.fail.kind);
         try std.testing.expectEqualStrings("unsupported_value", provider_failure.report.code.text.slice());
         try std.testing.expectEqualStrings("high is not supported", provider_failure.report.message.text.slice());

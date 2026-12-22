@@ -548,7 +548,11 @@ const Phase = enum(u8) {
                 .content_block_stop => .between_blocks,
                 else => null,
             },
-            .stopping => if (event == .message_stop) .stopped else null,
+            .stopping => switch (event) {
+                .message_delta => .stopping,
+                .message_stop => .stopped,
+                else => null,
+            },
             .stopped => null,
         };
     }
@@ -606,8 +610,11 @@ fn normalizeEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8,
         },
         .content_block_stop => return blockStop(stream, scan, out),
         .message_delta => {
+            const stopping = stream.phase == .stopping;
             try messageDelta(stream, scan, data);
-            return false;
+            if (stopping or stream.phase != .stopping or stream.next_index != 0 or stream.stop != .end_turn or stream.operation != .assistant_response) return false;
+            out.literal("{\"type\":\"text\"}");
+            return true;
         },
         .message_stop => return messageStop(stream, &scratch.tail, out),
         .@"error" => {
@@ -629,10 +636,16 @@ fn messageStart(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!v
     if (model.length > codec_abi.max_model_bytes) return reasonError(.provider_value_too_long);
     stream.id.set(rangeBytes(data, id));
     stream.model.set(rangeBytes(data, model));
-    stream.input = try scan.value(.message_input).optionalCount();
-    stream.cache_write = try scan.value(.message_cache_write).optionalCount();
-    stream.cache_read = try scan.value(.message_cache_read).optionalCount();
+    stream.input = countOr(try scan.value(.message_input).once(), null);
+    stream.cache_write = countOr(try scan.value(.message_cache_write).once(), 0);
+    stream.cache_read = countOr(try scan.value(.message_cache_read).once(), 0);
     stream.phase = next;
+}
+
+fn countOr(value: ?*const Member, previous: ?u64) ?u64 {
+    const member = value orelse return previous;
+    if (member.count == 0 or (member.count == 1 and member.literal == .null_value)) return previous;
+    return member.plainCount();
 }
 
 fn blockStart(stream: *Stream, scan: *const Scan, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
@@ -729,30 +742,41 @@ fn blockStop(stream: *Stream, scan: *const Scan, out: *codec_abi.Normalized) any
 
 fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!void {
     const next = stream.phase.next(.message_delta) orelse return orderError(stream);
-    const stop_member = try scan.value(.delta_stop_reason).required();
-    if (stop_member.kind != .string) return reasonError(.expected_json_string);
+    const stop_member = scan.value(.delta_stop_reason);
+    if (try stop_member.optionalString() == null) return messageUsage(stream, scan);
     const word = stop_member.decoded() orelse "";
     const stop: Stop = switch (std.meta.stringToEnum(Stop, word) orelse .other) {
         .none => .other,
         else => |known| known,
     };
-    var details: @FieldType(Stream, "details") = .{};
+    var details = stream.details;
     if (stop == .refusal) {
-        details.category = try detailCopy(Buffer(max_category_bytes), data, scan, .stop_details_category);
-        details.explanation = try detailCopy(Buffer(max_explanation_bytes), data, scan, .stop_details_explanation);
+        try updateDetail(&details.category, data, scan.value(.stop_details_category));
+        try updateDetail(&details.explanation, data, scan.value(.stop_details_explanation));
     }
+    if (stream.phase == .stopping and stream.stop != stop) return reasonError(.contradictory_provider_output);
+    try messageUsage(stream, scan);
     stream.stop = stop;
-    stream.output = try scan.value(.usage_output).optionalCount();
     stream.details = details;
     stream.phase = next;
 }
 
-fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slot) anyerror!?Buf {
-    const range = (try scan.value(slot).optionalString()) orelse return null;
-    if (range.length > Buf.capacity) return reasonError(.provider_value_too_long);
-    var copy: Buf = .{};
-    copy.set(rangeBytes(data, range));
-    return copy;
+fn messageUsage(stream: *Stream, scan: *const Scan) anyerror!void {
+    stream.input = countOr(scan.value(.usage_input), stream.input);
+    stream.cache_write = countOr(scan.value(.usage_cache_write), stream.cache_write);
+    stream.cache_read = countOr(scan.value(.usage_cache_read), stream.cache_read);
+    stream.output = countOr(try scan.value(.usage_output).once(), stream.output);
+}
+
+fn updateDetail(detail: anytype, data: []const u8, member: anytype) anyerror!void {
+    if (member.count == 0) return;
+    const range = (try member.optionalString()) orelse {
+        detail.* = null;
+        return;
+    };
+    if (range.length > @TypeOf(detail.*.?).capacity) return reasonError(.provider_value_too_long);
+    detail.* = .{};
+    detail.*.?.set(rangeBytes(data, range));
 }
 
 fn messageStop(stream: *Stream, tail: *[max_completed_bytes]u8, out: *codec_abi.Normalized) anyerror!bool {
@@ -1305,6 +1329,93 @@ test "MSG-17 the history opens once, at its start, and an instruction after it i
         "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"be brief\"}]}]}");
 }
 
+test "Messages usage takes the latest cumulative counts and defaults only optional cache counts" {
+    const counts = "{\"input_tokens\":10,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":3,\"output_tokens\":1}";
+    const output = "{\"output_tokens\":7}";
+    const cases = [_]struct { start: []const u8, delta: []const u8, want: ?codec_abi.Usage }{
+        .{ .start = "{\"input_tokens\":25,\"output_tokens\":1}", .delta = output, .want = .{ .uncached = 25, .cache_read = 0, .cache_write = 0, .output = 7 } },
+        .{ .start = counts, .delta = output, .want = .{ .uncached = 10, .cache_read = 3, .cache_write = 2, .output = 7 } },
+        .{ .start = counts, .delta = "{\"input_tokens\":12,\"cache_read_input_tokens\":5,\"output_tokens\":7}", .want = .{ .uncached = 12, .cache_read = 5, .cache_write = 2, .output = 7 } },
+        .{ .start = counts, .delta = "{\"input_tokens\":null,\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":4,\"output_tokens\":0}", .want = .{ .uncached = 10, .cache_read = 3, .cache_write = 4, .output = 0 } },
+        .{ .start = "{\"input_tokens\":1,\"cache_read_input_tokens\":2}", .delta = output, .want = .{ .uncached = 1, .cache_read = 2, .cache_write = 0, .output = 7 } },
+        .{ .start = "{\"input_tokens\":1,\"cache_creation_input_tokens\":2}", .delta = output, .want = .{ .uncached = 1, .cache_read = 0, .cache_write = 2, .output = 7 } },
+        .{ .start = counts, .delta = "{\"input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":7}", .want = .{ .uncached = 0, .cache_read = 0, .cache_write = 0, .output = 7 } },
+        .{ .start = counts, .delta = "{\"input_tokens\":1,\"input_tokens\":2,\"output_tokens\":7}", .want = null },
+        .{ .start = "{}", .delta = output, .want = null },
+        .{ .start = counts, .delta = "{}", .want = null },
+        .{ .start = "{\"input_tokens\":1,\"cache_read_input_tokens\":-1}", .delta = output, .want = null },
+        .{ .start = counts, .delta = "{\"output_tokens\":7,\"cache_creation_input_tokens\":1.5}", .want = null },
+    };
+    for (cases) |case| {
+        var stream = begin(.assistant_response);
+        var scratch: InterpretScratch = .{};
+        var out: codec_abi.Normalized = .{};
+        var buf: [256]u8 = undefined;
+        normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_start\",\"message\":{{\"id\":\"i\",\"model\":\"m\",\"usage\":{s}}}}}", .{case.start}), &out);
+        normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{s}}}", .{case.delta}), &out);
+        normalize(&stream, &scratch, probes_at_0[5], &out);
+        const event = interpretEvent(&stream, &scratch, out.slice()[0].literal);
+        try std.testing.expectEqual(case.want, event.what.completed.usage.report.counts);
+    }
+}
+
+test "Messages deltas update usage until the message stops and settle its stop reason once" {
+    const Delta = struct { fields: []const u8, usage: []const u8 = "{}", whole: bool = false, outcome: []const u8 = accepted };
+    const progress = "\"stop_reason\":null";
+    const terminal = Delta{ .fields = "\"stop_reason\":\"end_turn\"", .usage = "{\"output_tokens\":7}", .whole = true };
+    const cases = [_]struct { deltas: []const Delta, input: u64 = 10, output: u64 = 7 }{
+        .{ .deltas = &.{ .{ .fields = progress, .usage = "{\"input_tokens\":0,\"output_tokens\":4}" }, terminal, .{ .fields = "", .usage = "{\"output_tokens\":9}" } }, .input = 0, .output = 9 },
+        .{ .deltas = &.{ .{ .fields = "", .usage = "{\"output_tokens\":4}" }, terminal, .{ .fields = progress, .usage = "{\"input_tokens\":0,\"output_tokens\":9}" } }, .input = 0, .output = 9 },
+        .{ .deltas = &.{ terminal, .{ .fields = terminal.fields } } },
+        .{ .deltas = &.{ terminal, .{ .fields = "\"stop_reason\":\"tool_use\"", .whole = true, .outcome = contradictory } } },
+        .{ .deltas = &.{ terminal, .{ .fields = progress ++ "," ++ progress, .whole = true, .outcome = invalidText(.duplicate_json_field) } } },
+        .{ .deltas = &.{ terminal, .{ .fields = "\"stop_reason\":1", .whole = true, .outcome = invalidText(.expected_json_string) } } },
+    };
+    for (cases) |case| {
+        var stream = begin(.assistant_response);
+        var scratch: InterpretScratch = .{};
+        var out: codec_abi.Normalized = .{};
+        normalize(&stream, &scratch, probes_at_0[0], &out);
+        for (case.deltas) |delta| {
+            var buf: [160]u8 = undefined;
+            normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_delta\",\"delta\":{{{s}}},\"usage\":{s}}}", .{ delta.fields, delta.usage }), &out);
+            try std.testing.expectEqualStrings(delta.outcome, streamOutcome(&out));
+            try std.testing.expectEqual(delta.whole, out.whole);
+        }
+        normalize(&stream, &scratch, probes_at_0[5], &out);
+        const usage = codec_abi.Usage{ .uncached = case.input, .cache_read = 0, .cache_write = 0, .output = case.output };
+        try std.testing.expectEqual(usage, interpretEvent(&stream, &scratch, out.slice()[0].literal).what.completed.usage.report.counts.?);
+    }
+}
+
+test "Messages empty turns yield one partless message only for a blockless end_turn" {
+    const p = probes_at_0;
+    const cases = [_]struct { operation: codec_abi.Operation = .assistant_response, blocks: []const []const u8, stop: []const u8, empty: bool }{
+        .{ .blocks = &.{}, .stop = "end_turn", .empty = true },
+        .{ .blocks = &.{ p[1], p[3] }, .stop = "end_turn", .empty = false },
+        .{ .operation = .compaction, .blocks = &.{}, .stop = "end_turn", .empty = false },
+        .{ .blocks = &.{}, .stop = "tool_use", .empty = false },
+        .{ .blocks = &.{}, .stop = "refusal", .empty = false },
+        .{ .blocks = &.{}, .stop = "max_tokens", .empty = false },
+    };
+    for (cases) |case| {
+        var stream = begin(case.operation);
+        var scratch: InterpretScratch = .{};
+        var out: codec_abi.Normalized = .{};
+        normalize(&stream, &scratch, p[0], &out);
+        for (case.blocks) |block| normalize(&stream, &scratch, block, &out);
+        var buf: [128]u8 = undefined;
+        normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":2}}}}", .{case.stop}), &out);
+        try std.testing.expectEqual(case.empty, out.whole);
+        if (case.empty) {
+            const data = out.slice()[0].literal;
+            var event = interpretEvent(&stream, &scratch, data);
+            try std.testing.expectEqual(codec_abi.OutputKind.message, event.what.item.kind);
+            try std.testing.expect(nextMember(data, &event.what.item.members) == null);
+        }
+    }
+}
+
 test "CM-79 each stream event is accepted only in the phase that allows it, and any other names its order fault" {
     const Row = struct { prefix: []const []const u8, probes: *const [8][]const u8, expect: [8][]const u8 };
     const p = probes_at_0;
@@ -1313,7 +1424,7 @@ test "CM-79 each stream event is accepted only in the phase that allows it, and 
         .{ .prefix = &.{p[0]}, .probes = &probes_at_0, .expect = .{ contradictory, accepted, contradictory, contradictory, accepted, contradictory, accepted, accepted } },
         .{ .prefix = &.{ p[0], p[1] }, .probes = &probes_at_0, .expect = .{ contradictory, contradictory, accepted, accepted, contradictory, contradictory, accepted, accepted } },
         .{ .prefix = &.{ p[0], p[1], p[3] }, .probes = &probes_at_1, .expect = .{ contradictory, accepted, contradictory, contradictory, accepted, contradictory, accepted, accepted } },
-        .{ .prefix = &.{ p[0], p[4] }, .probes = &probes_at_0, .expect = .{ contradictory, contradictory, contradictory, contradictory, contradictory, accepted, accepted, accepted } },
+        .{ .prefix = &.{ p[0], p[4] }, .probes = &probes_at_0, .expect = .{ contradictory, contradictory, contradictory, contradictory, accepted, accepted, accepted, accepted } },
         .{ .prefix = &.{ p[0], p[4], p[5] }, .probes = &probes_at_0, .expect = .{ late, late, late, late, late, late, accepted, accepted } },
     };
     for (rows) |row| {

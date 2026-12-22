@@ -68,8 +68,7 @@ class Chrome:
         self.workspace = self.state / "workspace"
         self.workspace.mkdir()
         self.endpoint = fixture.SuccessEndpoint(responses)
-        self.thread = threading.Thread(target=self.endpoint.serve_forever, daemon=True)
-        self.thread.start()
+        self.endpoint.start()
         self.host = None
         self.callers = []
         self.renderers = {}
@@ -91,7 +90,7 @@ class Chrome:
             *(lambda fd=fd: close_pty(fd) for fd in self.descriptors),
             lambda: self.proxy.close() if self.proxy is not None else None,
             lambda: fixture.stop_host(self.host) if self.host is not None else None,
-            self.endpoint.shutdown, self.endpoint.server_close, lambda: self.thread.join(timeout=5),
+            self.endpoint.retire,
         )
         if kind is None:
             shutil.rmtree(self.state)

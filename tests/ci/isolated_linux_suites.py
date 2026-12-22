@@ -91,7 +91,7 @@ def run_group(group, command, temporary, root):
         env.pop(key, None)
     if lane_name == 'processes':
         for key in ('RUI_TEST_REQUIRE_ENGINES', 'RUI_TEST_MYSQL_ROOT_PASSWORD', 'RUI_TEST_MYSQL_SOCKET',
-                    'RUI_TEST_MYSQL_RECORD'):
+                    'RUI_TEST_MYSQL_RECORD', 'RUI_TEST_MYSQL_PORT', 'RUI_TEST_MYSQL_CA'):
             env.pop(key, None)
     if lane_name == 'typescript':
         env.setdefault('npm_config_cache', str(Path(env['HOME']) / '.npm'))

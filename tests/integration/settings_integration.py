@@ -7,11 +7,11 @@ import codex_fixture
 import pathlib
 import os
 import selectors
+import shlex
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 import host_process
@@ -19,6 +19,7 @@ from mcp_sdk import prepare as mcp_sdk_prepare
 import model_fixture as model
 import os_semantics
 from command_key_cases import command_key_cases
+from terminal_process import open_pty, close_pty, write_all
 from stdin_lifetime_cases import run as stdin_lifetime_cases
 from preset_creation_cases import preset_creation
 from empty_creation_cases import empty_creation
@@ -316,8 +317,7 @@ def signin_dispatch_matrix():
     endpoint = model.SuccessEndpoint([reply] * 8)
     endpoint.RequestHandlerClass = Capture
     endpoint.auth = []
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     try:
         with tempfile.TemporaryDirectory(prefix="rui-signin-dispatch-") as temporary:
             root = pathlib.Path(temporary).resolve()
@@ -362,9 +362,7 @@ def signin_dispatch_matrix():
                         model.stop_host(host)
         print("sign-in dispatch matrix: selected file is read at dispatch")
     finally:
-        endpoint.shutdown()
-        endpoint.server_close()
-        thread.join(timeout=5)
+        endpoint.retire()
 
 
 def token_endpoint_refusals(root):
@@ -380,8 +378,110 @@ def token_endpoint_refusals(root):
         assert not (directory / "rui.sock").exists(), (door, result)
 
 
+def edit_settings(root):
+    store = root / "edit $store"
+    saved = store / "host.json"
+    editor = root / "test editor.py"
+    editor.write_text('''import os, pathlib, signal, subprocess, sys
+option, rui, action, name = sys.argv[1:]
+path = pathlib.Path(name)
+assert option == "--wait" and path.name != "host.json"
+assert path.stat().st_mode & 0o777 == 0o600
+assert path.parent.stat().st_mode & 0o777 == 0o700
+saved = path.with_name("host.json")
+if action == "fix" and path.read_bytes() == b'{\\n"execution": !}':
+    path.write_bytes(b"{ }\\n")
+else:
+    assert path.read_bytes() == (saved.read_bytes() if saved.exists() else b"{}")
+    if action == "valid":
+        path.write_bytes(b'{ "execution": { "backgroundAfterMs": 8000 } }\\r\\n')
+    elif action == "fix":
+        path.write_bytes(b'{\\n"execution": !}')
+    elif action == "secret":
+        path.write_text('{"providers":{"openai":{"key":{"value":"never-echo-me"}}}}')
+    elif action == "race":
+        subprocess.run([rui, "host", "set", "--store", path.parent, "execution.backgroundAfterMs", "9000"], check=True, timeout=10)
+        path.write_bytes(b"{   }")
+    elif action in ("fail", "killed"):
+        path.write_bytes(b"{}")
+        if action == "killed":
+            os.kill(os.getpid(), signal.SIGKILL)
+        sys.exit(9)
+    else:
+        assert action == "unchanged"
+''')
+
+    def run(action, answer=None, success=True):
+        visual = shlex.join([sys.executable, str(editor), "--wait", str(RUI), action])
+        env = dict(os.environ, VISUAL=visual if action != "missing" else "/no/such/editor", EDITOR="false")
+        command = [RUI, "host", "settings", "--edit", "--store", store]
+        if answer is None:
+            reply = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=15)
+        else:
+            master, slave = open_pty()
+            errors = root / "edit-errors"
+            try:
+                with errors.open("wb") as stream:
+                    child = subprocess.Popen(command, stdin=slave, stdout=subprocess.PIPE, stderr=stream, env=env)
+                    try:
+                        host_process.wait_for(lambda: b"Edit again? [Y/n]" in errors.read_bytes(), "settings retry prompt")
+                        write_all(master, answer)
+                        stdout, _ = child.communicate(timeout=15)
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=10)
+                reply = subprocess.CompletedProcess(command, child.returncode, stdout, errors.read_bytes())
+            finally:
+                close_pty(master, slave)
+        assert (reply.returncode == 0) == success, reply
+        assert reply.stderr.count(b"Edit again? [Y/n]") == int(answer is not None), reply
+        assert b"never-echo-me" not in reply.stdout + reply.stderr, reply
+        drafts = [file for file in store.iterdir() if file.name not in ("host.json", ".host.json.lock")]
+        if success or action == "missing":
+            assert not drafts, drafts
+        else:
+            draft, = drafts
+            assert os.fsencode(draft) in reply.stderr and draft.stat().st_mode & 0o777 == 0o600, reply
+            if action == "secret":
+                assert b"never-echo-me" in draft.read_bytes()
+            else:
+                assert draft.read_bytes() == (b"{   }" if action == "race" else b"{}")
+            draft.unlink()
+        return reply
+
+    assert b"unchanged" in run("unchanged").stdout and not saved.exists()
+    assert b"Settings saved." in run("valid").stdout
+    assert saved.read_bytes() == b'{ "execution": { "backgroundAfterMs": 8000 } }\r\n'
+    assert saved.stat().st_mode & 0o777 == 0o600
+    before = saved.stat()
+    assert b"unchanged" in run("unchanged").stdout
+    receipts = []
+    for answer in (b"n\n", b"\x04", None):
+        reply = run("secret", answer, success=False)
+        assert reply.returncode == 2, reply
+        assert reply.stderr.count(b"rui: the setting was not saved") == 1, reply
+        assert reply.stdout.count(b"\n") == 1 and reply.stdout.endswith(b"\n"), reply
+        failure = json.loads(reply.stdout)["rui_start_error"]
+        assert failure["code"] == "settings_invalid" and "providers.openai.key" in failure["message"], reply
+        receipts.append(reply.stdout)
+    assert len(set(receipts)) == 1, receipts
+    assert saved.stat() == before
+    retry = run("fix", b"\n")
+    assert b"execution" in retry.stderr and b"line 2" in retry.stderr, retry
+    assert b"Settings saved." in retry.stdout and b"rui_start_error" not in retry.stdout, retry
+    assert saved.read_bytes() == b"{ }\n"
+    assert b"changed while editing" in run("race", success=False).stderr
+    concurrent = saved.read_bytes()
+    assert json.loads(concurrent)["execution"]["backgroundAfterMs"] == 9000
+    for action in ("fail", "killed", "missing"):
+        assert b"not saved" in run(action, success=False).stderr
+        assert saved.read_bytes() == concurrent
+
+
 def main(ci):
     root = host_process.canonical_fixture_root(tempfile.mkdtemp(prefix="rui-launch-"))
+    edit_settings(root)
     store = root / "store"
     runtime = root / "run"
     runtime.mkdir(mode=0o700)

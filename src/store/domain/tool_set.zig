@@ -364,7 +364,7 @@ pub const host_tool_records = rsql.Read(.{
     .Row = struct {
         ordinal: u64,
         name: Bounded(tool_record.max_name_bytes),
-        remote_name: Bounded(tool_record.max_name_bytes),
+        remote_name: Bounded(tool_record.max_remote_bytes),
         owner: tool_record.Owner,
         server: Bounded(tool_record.max_server_bytes),
         replay: Bounded(6),
@@ -583,7 +583,7 @@ const selection_records = rsql.Read(.{
     .Args = struct { set: u64, host: u64, defaults: bool = false },
     .Row = struct {
         name: Bounded(tool_record.max_name_bytes),
-        remote_name: Bounded(tool_record.max_name_bytes),
+        remote_name: Bounded(tool_record.max_remote_bytes),
         owner: tool_record.Owner,
         server: Bounded(tool_record.max_server_bytes),
         replay: Bounded(6),
@@ -797,7 +797,7 @@ const AppMember = struct {
     set_id: u64,
     shadowed: bool,
     name: Bounded(tool_record.max_name_bytes),
-    remote_name: Bounded(tool_record.max_name_bytes),
+    remote_name: Bounded(tool_record.max_remote_bytes),
     owner: tool_record.Owner,
     server: Bounded(tool_record.max_server_bytes),
     replay: Bounded(6),

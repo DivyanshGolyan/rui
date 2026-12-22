@@ -133,8 +133,7 @@ def run():
     endpoint.RequestHandlerClass = ManagedHandler
     endpoint.header_observations = []
     endpoint.user_agents = []
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     store = state / "store"
     host = None
@@ -449,13 +448,11 @@ def run():
         errors = []
         for dispose in (lambda: fixture.stop_host(host) if host is not None else None,
                         lambda: handoff.close() if handoff is not None else None,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                        endpoint.retire):
             try:
                 dispose()
             except BaseException as error:
                 errors.append(error)
-        if thread.is_alive():
-            errors.append(AssertionError("Codex endpoint thread did not retire"))
         if complete and incoming_error is None and not errors:
             shutil.rmtree(state)
         else:
@@ -507,8 +504,7 @@ def turn_state_journey():
     endpoint.header_observations = []
     endpoint.user_agents = []
     endpoint.turn_states = []
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     store = state / "store"
     host = None
@@ -557,7 +553,7 @@ def turn_state_journey():
         incoming_error = sys.exc_info()[1]
         errors = []
         for dispose in (lambda: fixture.stop_host(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                        endpoint.retire):
             try:
                 dispose()
             except BaseException as error:
@@ -586,8 +582,7 @@ def forced_refresh_journey():
     endpoint.RequestHandlerClass = ManagedHandler
     endpoint.header_observations = []
     endpoint.user_agents = []
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     store = state / "store"
     host = None
@@ -668,7 +663,7 @@ def forced_refresh_journey():
         incoming_error = sys.exc_info()[1]
         errors = []
         for dispose in (lambda: fixture.stop_host(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                        endpoint.retire):
             try:
                 dispose()
             except BaseException as error:
@@ -698,8 +693,7 @@ def openai_journey():
     endpoint.RequestHandlerClass = ManagedHandler
     endpoint.header_observations = []
     endpoint.user_agents = []
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     store = state / "store"
     host = None
@@ -770,7 +764,7 @@ def openai_journey():
         incoming_error = sys.exc_info()[1]
         errors = []
         for dispose in (lambda: fixture.stop_host(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                        endpoint.retire):
             try:
                 dispose()
             except BaseException as error:
@@ -813,8 +807,7 @@ def usage_journey():
         "primary_window": {"used_percent": 2, "limit_window_seconds": 18000, "reset_after_seconds": 17820, "reset_at": 4102444800},
         "secondary_window": {"used_percent": 0, "limit_window_seconds": 604800, "reset_after_seconds": 604000, "reset_at": 4102444900},
     }}
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/backend-api/codex/responses"
     store = state / "store"
     host = None
@@ -849,7 +842,7 @@ def usage_journey():
         incoming_error = sys.exc_info()[1]
         errors = []
         for dispose in (lambda: fixture.stop_host(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                        endpoint.retire):
             try:
                 dispose()
             except BaseException as error:
