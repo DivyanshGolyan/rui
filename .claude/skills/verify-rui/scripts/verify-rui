@@ -1251,7 +1251,7 @@ def fake_clipboard_image(run, name):
     picture = directory / "screenshot.png"
     picture.write_bytes(clipboard_screenshot())
     script = directory / "wl-paste"
-    script.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(picture))}\n")
+    script.write_text(f'#!/bin/sh\ncase "$*" in\n*--list-types*) echo image/png ;;\n*image/png*) exec cat {shlex.quote(str(picture))} ;;\n*) exit 1 ;;\nesac\n')
     script.chmod(0o700)
     return {"PATH": f"{directory}:{run.env()['PATH']}", "WAYLAND_DISPLAY": "verify-rui"}
 

@@ -236,7 +236,7 @@ noinline fn stage(self: *Listing, list: reply.ListPage) !?[]const u8 {
     while (tools.next()) |listed| switch (listed) {
         .left_out => |left| self.leave(left.name, "bad definition"),
         .tool => |tool| {
-            var name_buffer: [tool_name.max_bytes]u8 = undefined;
+            var name_buffer: [tool_name.max_remote_bytes]u8 = undefined;
             const name = listedName(tool.name, &name_buffer) orelse {
                 self.leave(tool.name, "bad definition");
                 continue;
@@ -277,11 +277,11 @@ fn leave(self: *Listing, name: ?[]const u8, reason: []const u8) void {
     stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.label, name orelse "(unnamed)", reason });
 }
 
-fn listedName(written: []const u8, buffer: *[tool_name.max_bytes]u8) ?[]const u8 {
+fn listedName(written: []const u8, buffer: *[tool_name.max_remote_bytes]u8) ?[]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
     document.writeDecoded(&writer, written) catch return null;
     const name = writer.buffered();
-    return if (tool_name.valid(name)) name else null;
+    return if (tool_name.validRemote(name)) name else null;
 }
 
 const Script = @import("test_server.zig");
@@ -388,7 +388,7 @@ test "MCP tool names are decoded while bad definitions are left out and counted"
     const escaped =
         \\{"name":"get\u005fweather","inputSchema":{"type":"object"}},
     ;
-    const bad = "{\"name\":\"has.dot\",\"inputSchema\":{\"type\":\"object\"}},{\"inputSchema\":{}},";
+    const bad = "{\"name\":\"has/slash\",\"inputSchema\":{\"type\":\"object\"}},{\"inputSchema\":{}},";
     var script: Script = .{ .reply = pageOf(bad ++ escaped ++ write, null) };
     var room: TestRoom = .{};
     defer room.catalog.deinit();
@@ -534,19 +534,20 @@ test "MCP discovery outlives page reuse beyond four MiB and releases scratch aft
 }
 
 test "MCP tool names use decoded JSON strings for identity and byte limits" {
-    const full = @as([tool_name.max_bytes]u8, @splat('a'));
+    const full = @as([tool_name.max_remote_bytes]u8, @splat('a'));
     const Row = struct { written: []const u8, name: ?[]const u8 };
     for ([_]Row{
+        .{ .written = "a\\u002eb", .name = "a.b" },
         .{ .written = "Get_Weather-2", .name = "Get_Weather-2" },
         .{ .written = "Get\\u005fWeather\\u002d2", .name = "Get_Weather-2" },
-        .{ .written = @as([tool_name.max_bytes - 1]u8, @splat('a')) ++ "\\u0061", .name = &full },
+        .{ .written = @as([tool_name.max_remote_bytes - 1]u8, @splat('a')) ++ "\\u0061", .name = &full },
         .{ .written = full ++ "\\u0061", .name = null },
         .{ .written = "", .name = null },
         .{ .written = "bad name", .name = null },
         .{ .written = "bad\\u0020name", .name = null },
         .{ .written = "bad\\nname", .name = null },
     }) |row| {
-        var buffer: [tool_name.max_bytes]u8 = undefined;
+        var buffer: [tool_name.max_remote_bytes]u8 = undefined;
         try std.testing.expectEqualDeep(row.name, listedName(row.written, &buffer));
     }
 }

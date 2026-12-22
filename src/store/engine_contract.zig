@@ -2772,9 +2772,10 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     defer lane_mapped.value.deinit();
     var lane_out: [1]@import("domain/model_admission.zig").AttemptAdmission = undefined;
     var lane_batch: Store.ModelAdmissions = .{ .out = &lane_out };
+    _ = try storage.dispatchWork(false, .fromFree(1, true));
+    try std.testing.expect(storage.testingLane().current());
     meter.start();
-    var lane_count = try storage.admitModelBatch(.message, .{}, null, lane_mapped.value, &lane_batch);
-    while (lane_count == 0 and lane_mapped.value.pending()) lane_count = try storage.admitModelBatch(.message, .{}, null, lane_mapped.value, &lane_batch);
+    const lane_count = try @import("tests/model_admission.zig").admitUnit(storage.testingLane(), .{}, lane_mapped.value, &lane_batch);
     try meter.stop(.admitModelLane);
     try std.testing.expectEqual(@as(usize, 1), lane_count);
     try settleItemsForTesting(storage, tmp, lane_out[0].permit.binding, &.{item}, "hi");

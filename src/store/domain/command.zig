@@ -362,6 +362,7 @@ const Supersession = struct {
     });
     binding: @import("../../attempt.zig").LaunchBinding,
     content: content_domain.Import = undefined,
+    call: model_attempt.dispatch_facts.Result = null,
     held: action_domain.dispatch_facts.Result = null,
     final: sourced_input.Final = .{},
 
@@ -369,7 +370,9 @@ const Supersession = struct {
         const binding = r.pendingLaunch(session) orelse return null;
         const self = try r.declarationArena().create(Supersession);
         self.* = .{ .binding = binding };
-        if (binding == .action) {
+        if (binding == .model) {
+            r.read(model_attempt.dispatch_facts, .{ .operation_id = binding.model.operation_id, .session = session }, &self.call);
+        } else {
             r.read(action_domain.dispatch_facts, .{ .action_id = binding.action.action_id, .parent_operation_id = binding.action.parent_operation_id, .session = session }, &self.held);
             self.content = .ofBytes(text, false);
             content_domain.lookup(r, &self.content);
@@ -379,17 +382,18 @@ const Supersession = struct {
 
     fn save(self: *Supersession, r: anytype, session: rsql.SessionHead) !void {
         switch (self.binding) {
-            .model => |model| try resolve.queue(r, .{ .operation_id = model.operation_id, .session = session, .turn_id = model.turn_id, .ordinal = model.attempt_ordinal }),
+            .model => |model| {
+                const row = self.call orelse return;
+                if (row.resolved or row.turn_id != model.turn_id or row.attempt_ordinal != model.attempt_ordinal) return;
+                try resolve.queue(r, .{ .operation_id = model.operation_id, .session = session, .turn_id = model.turn_id, .ordinal = model.attempt_ordinal });
+            },
             .action => |action| {
-                const held = self.held orelse return error.StaleActionAttemptBinding;
-                if (held.turn_id.get() != action.turn_id) return error.StaleActionAttemptBinding;
-                if (held.stopped) return;
+                const held = self.held orelse return;
+                if (held.stopped or held.turn_id.get() != action.turn_id) return;
                 const id = try content_domain.singleChunk(r, &self.content, text);
                 const evidence = @import("../../diagnostic.zig").Evidence{ .primary = .{ .cause = .{ .tool = .superseded }, .effect = .excluded } };
-                if (held.attempted) {
-                    try action_domain.resolveAttempt(r, action, session, .cancelled, id, self.content.sized(), held.background, evidence);
-                    try turn_domain.queueContinuation(r, action.turn_id, session);
-                } else try action_domain.queueLocalResolution(r, action, session, .{ .code = .cancelled, .content_id = id, .sized = self.content.sized(), .shown = .call_line, .cancellation = evidence }, held.background, null);
+                try action_domain.resolveAttempt(r, action, session, .cancelled, id, self.content.sized(), held.background, evidence);
+                try turn_domain.queueContinuation(r, action.turn_id, session);
                 try self.final.admit(r, &session, action.action_id, id, self.content.sized(), .{ .background = held.background, .stopped = false });
             },
         }
@@ -403,10 +407,10 @@ pub const SubmitMessage = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
         .replay = .{.branch},
+        .saved_tools = .{.branch},
         .lane = .{.branch},
         .declaration_host = .{.branch},
         .model = .{.branch},
-        .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
@@ -1607,10 +1611,10 @@ pub const StartAgent = struct {
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
+        .saved_tools = .{.branch},
         .lane = .{.branch},
         .declaration_host = .{.branch},
         .model = .{.branch},
-        .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},
@@ -1862,10 +1866,10 @@ pub const Configure = struct {
     pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
+        .saved_tools = .{.branch},
         .lane = .{.branch},
         .declaration_host = .{.branch},
         .model = .{.branch},
-        .saved_tools = .{.branch},
         .saved_loaded = .{.branch},
         .loaded_source = .{.branch},
         .loaded = .{.branch},

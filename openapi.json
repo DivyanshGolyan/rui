@@ -6060,11 +6060,7 @@
                 "models": {
                   "anyOf": [
                     {
-                      "type": "string",
-                      "enum": [
-                        "all",
-                        "native"
-                      ]
+                      "const": "all"
                     },
                     {
                       "type": "array",
@@ -8519,7 +8515,9 @@
                 "type": "string",
                 "enum": [
                   "image/png",
-                  "image/jpeg"
+                  "image/jpeg",
+                  "image/gif",
+                  "image/webp"
                 ]
               },
               "data": {

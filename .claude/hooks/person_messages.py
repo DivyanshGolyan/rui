@@ -16,7 +16,7 @@ CARD_REFUSAL = ("A decision card is read by a person, not a compiler: \"{found}\
 
 REFUSAL = ("This says the work waits on the person, but no question is open. Post the question first with "
            "request_decision (one decision, everyday words, a recommended option), or make the choice yourself when "
-           "it is reversible (AGENTS.md#authority). {extra}")
+           "it is reversible. {extra}")
 
 
 def claims_to_wait(text):

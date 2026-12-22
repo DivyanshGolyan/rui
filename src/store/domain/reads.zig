@@ -2224,7 +2224,7 @@ const StopRead = struct {
 };
 
 pub noinline fn visitCorpus(a: *ReadAccess, session: []const u8, position: u64, kind: @import("../../session_search.zig").Kind, visitor: anytype) !void {
-    const mapped = try pages.Mapped(CorpusScratch).map();
+    const mapped = pages.Mapped(CorpusScratch).map() catch return error.OutOfMemory;
     defer mapped.unmap();
     const scratch = mapped.value;
     var projection: ItemProjection = undefined;

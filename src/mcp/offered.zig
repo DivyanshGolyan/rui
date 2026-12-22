@@ -8,7 +8,6 @@ const pages = @import("../os/pages.zig");
 
 const list_idle_ms = 10_000;
 
-const prefix_separator = @import("../tool_record.zig").prefix_separator;
 const tool_name = @import("../tool_name.zig");
 const answer_bytes = @import("http").read_buffer_bytes;
 const request_bytes = 8 * 1024;
@@ -26,13 +25,11 @@ pub const Drop = struct {
 
     pub const Reason = enum {
         listed_twice,
-        too_long,
         clashes,
 
         pub fn text(self: Reason) []const u8 {
             return switch (self) {
                 .listed_twice => "listed twice by its server",
-                .too_long => "name too long after prefix",
                 .clashes => "name still clashes",
             };
         }
@@ -50,6 +47,7 @@ const Item = struct {
     source: ?usize,
     remote: []const u8,
     name: []const u8 = "",
+    kind: tool_name.McpAlias.Kind = .literal,
     origin: union(enum) { saved: *const tools.Record, fresh: *const Listing.Entry },
     reason: ?Drop.Reason = null,
 
@@ -84,25 +82,33 @@ fn resolveNames(memory: std.mem.Allocator, items: []Item, sources: []const Sourc
         }
         for (group) |*item| {
             if (item.reason != null) continue;
-            if (item.source == null or distinct == 1) {
+            const source = item.source orelse {
                 item.name = item.remote;
                 continue;
-            }
-            item.name = try std.fmt.allocPrint(memory, "{s}{s}{s}", .{ sources[item.source.?].server, prefix_separator, item.remote });
-            if (item.name.len > tool_name.max_bytes) item.reason = .too_long;
+            };
+            var buffer: [tool_name.max_bytes]u8 = undefined;
+            const alias = tool_name.mcpAlias(sources[source].server, item.remote, distinct > 1, &buffer) orelse return error.InvalidToolName;
+            item.kind = alias.kind;
+            item.name = if (alias.kind == .literal) item.remote else try memory.dupe(u8, alias.name);
         }
         start = end;
     }
     std.mem.sortUnstable(Item, items, {}, byName);
     for (items, 0..) |*item, i| {
-        if (item.reason != null or item.name.len == item.remote.len) continue;
-        if ((i > 0 and std.mem.eql(u8, items[i - 1].name, item.name)) or
-            (i + 1 < items.len and std.mem.eql(u8, items[i + 1].name, item.name))) item.reason = .clashes;
+        if (i == 0 or item.reason != null) continue;
+        const previous = &items[i - 1];
+        if (!std.mem.eql(u8, previous.name, item.name)) continue;
+        if (previous.kind == item.kind) previous.reason = .clashes;
+        item.reason = .clashes;
     }
 }
 
 fn byName(_: void, a: Item, b: Item) bool {
-    return std.mem.order(u8, a.name, b.name) == .lt;
+    return switch (std.mem.order(u8, a.name, b.name)) {
+        .eq => @backingInt(a.kind) < @backingInt(b.kind),
+        .lt => true,
+        .gt => false,
+    };
 }
 
 pub noinline fn publish(arena: std.mem.Allocator, output: std.mem.Allocator, saved: ?*const tools.HostToolSet, sources: []const Source, report: *Report) !tools.HostToolSet {
@@ -124,7 +130,7 @@ pub noinline fn publish(arena: std.mem.Allocator, output: std.mem.Allocator, sav
             }
         }
     }
-    try resolveNames(arena, candidates.items, sources);
+    try resolveNames(output, candidates.items, sources);
     var kept: usize = 0;
     for (candidates.items) |item| {
         if (item.reason) |reason| {
@@ -314,7 +320,7 @@ test "EXR-69 two servers that list one name are both offered under their prefixe
     try std.testing.expectEqual(@as(usize, 0), report.drops.len);
 }
 
-test "EXR-69 a prefixed name over the byte limit leaves its tool out with its reason" {
+test "MCP aliases keep both tools when qualification exceeds the provider limit" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
     var report: Report = .{};
@@ -334,14 +340,40 @@ test "EXR-69 a prefixed name over the byte limit leaves its tool out with its re
     try std.testing.expect(merged.valid());
     try std.testing.expectEqual(@as(?usize, null), merged.find(raw));
     try std.testing.expect(merged.find("keep2") != null);
-    try std.testing.expectEqual(@as(usize, 2), report.drops.len);
-    for (report.drops) |drop| {
-        try std.testing.expectEqualStrings(raw, drop.name);
-        try std.testing.expectEqual(Drop.Reason.too_long, drop.reason);
+    try std.testing.expectEqual(0, report.drops.len);
+    try std.testing.expectEqualStrings(raw, offeredOwner(&merged, long_a_bytes ++ "__" ++ raw_bytes[0..13] ++ "_94dde753").?.remoteName());
+    try std.testing.expectEqualStrings(raw, offeredOwner(&merged, long_b_bytes ++ "__" ++ raw_bytes[0..13] ++ "_8e3e1e30").?.remoteName());
+}
+
+test "MCP aliases yield to literal and qualified names and drop both tied hashes in either source order" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const remote = @as([63]u8, @splat('r')) ++ ".";
+    const literal = remote[0..55] ++ "_c9180c73";
+    const tied = [_]Listing.Entry{listed("same.tool")};
+    var sources = [_]Source{
+        .{ .server = "srv", .listed = &.{listed(remote)} },
+        .{ .server = "other", .listed = &.{ listed(literal), listed("2d91d313") } },
+        .{ .server = "fetch_page", .listed = &.{listed("2d91d313")} },
+        .{ .server = "docs", .listed = &.{listed("fetch_page.")} },
+        .{ .server = "same", .listed = &tied },
+        .{ .server = "same", .listed = &tied },
+    };
+    for (0..2) |_| {
+        var report: Report = .{};
+        const merged = try publish(memory.allocator(), memory.allocator(), null, &sources, &report);
+        try std.testing.expect(merged.valid());
+        try std.testing.expectEqualStrings("other", offeredOwner(&merged, literal).?.server);
+        const qualified = offeredOwner(&merged, "fetch_page__2d91d313") orelse return error.MissingQualifiedTool;
+        try std.testing.expectEqualStrings("fetch_page", qualified.server);
+        try std.testing.expectEqualStrings("2d91d313", qualified.remoteName());
+        try std.testing.expectEqual(4, report.drops.len);
+        for (report.drops) |drop| {
+            try std.testing.expectEqual(Drop.Reason.clashes, drop.reason);
+            try std.testing.expectEqualStrings(sources[drop.source].listed.?[0].name, drop.name);
+        }
+        std.mem.reverse(Source, &sources);
     }
-    try std.testing.expectEqual(@as(u64, 1), report.servers[0].left_out);
-    try std.testing.expectEqual(@as(u64, 1), report.servers[1].left_out);
-    try std.testing.expectEqual(@as(u64, 0), report.servers[2].left_out);
 }
 
 test "EXR-69 a prefixed name that clashes leaves its tool out while the other tool keeps its name" {
@@ -409,17 +441,21 @@ test "an unlisted server keeps its saved tools and a listed one replaces them" {
     defer memory.deinit();
     var report: Report = .{};
     const before_up = [_]Listing.Entry{listed("old_up")};
-    const before_down = [_]Listing.Entry{listed("kept")};
+    const before_down = [_]Listing.Entry{ listed("kept"), listed("fetch.page") };
     const saved = try publish(memory.allocator(), memory.allocator(), null, &.{
         .{ .server = "up", .listed = &before_up },
         .{ .server = "down", .listed = &before_down },
     }, &report);
-    const fresh = [_]Listing.Entry{listed("new_up")};
+    const fresh = [_]Listing.Entry{ listed("new_up"), listed("fetch_page") };
     const again = try publish(memory.allocator(), memory.allocator(), &saved, &.{
         .{ .server = "up", .listed = &fresh },
         .{ .server = "down", .listed = null },
     }, &report);
     try std.testing.expect(again.find("new_up") != null);
+    try std.testing.expect(again.find("fetch_page") != null);
+    const alias = "fetch_page_495ce222";
+    try std.testing.expectEqualStrings("fetch.page", offeredOwner(&saved, alias).?.remoteName());
+    try std.testing.expectEqualStrings("fetch.page", offeredOwner(&again, alias).?.remoteName());
     try std.testing.expect(again.find("old_up") == null);
     try std.testing.expectEqualStrings("down", again.records[again.find("kept").?].server);
 }

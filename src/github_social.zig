@@ -2,7 +2,8 @@ const std = @import("std");
 const transport = @import("github_transport.zig");
 const Pages = @import("github_pages.zig").Pages;
 const decode = @import("github_pages.zig").decode;
-const Target = @import("github_target.zig").Target;
+const github = @import("github_target.zig");
+const Target = github.Target;
 const Observation = @import("github_sample.zig").Observation;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
@@ -12,6 +13,11 @@ const fmt = std.fmt.allocPrint;
 
 fn eql(a: Text, b: Text) bool {
     return std.mem.eql(u8, a, b);
+}
+
+fn verifyUrl(url: Text, subject: github.Subject) !void {
+    const target = github.parse(url) catch return invalid;
+    if (!std.meta.eql(target.subject, subject)) return invalid;
 }
 
 fn payload(arena: Allocator, data: anytype) !Value {
@@ -31,7 +37,6 @@ const Source = struct {
     event: Text,
     previous: ?[]const Observation,
     base: Text,
-    web: Text,
 
     fn init(arena: Allocator, target: Target, event: Text, previous: ?[]const Observation) !Source {
         return .{
@@ -40,7 +45,6 @@ const Source = struct {
             .event = event,
             .previous = previous,
             .base = try fmt(arena, "/repos/{s}/{s}", .{ target.owner, target.repo }),
-            .web = try fmt(arena, "https://github.com/{s}/{s}", .{ target.owner, target.repo }),
         };
     }
 
@@ -71,19 +75,16 @@ const Source = struct {
         };
         const last = if (old) |obj| obj.get("after").?.string else after;
         const before = if (old != null and eql(last, after)) old.?.get("before").?.string else last;
-        const url = try fmt(arena, "{s}/tree/{s}", .{ self.web, name });
+        const url = try fmt(arena, "https://github.com/{s}/{s}/tree/{s}", .{ self.target.owner, self.target.repo, name });
         return single(arena, .{ .identity = ref, .terminal = deleted, .payload = try payload(arena, .{ .event = self.event, .ref = ref, .before = before, .after = after, .deleted = deleted, .html_url = url }) });
-    }
-
-    fn parentUrl(self: Source, number: u64, is_pr: bool) !Text {
-        return fmt(self.arena, "{s}/{s}/{d}", .{ self.web, if (is_pr) "pull" else "issues", number });
     }
 
     fn issue(self: Source, client: anytype, number: u64) ![]const Observation {
         var reply = try self.read(client, "/issues/{d}", .{number});
         defer reply.deinit(self.arena);
         const item = try decode(Issue, self.arena, reply);
-        if (item.number != number or item.pull_request != null or !std.ascii.eqlIgnoreCase(item.html_url, try self.parentUrl(number, false))) return invalid;
+        if (item.number != number or item.pull_request != null) return invalid;
+        try verifyUrl(item.html_url, self.target.subject);
         const prior = self.previous orelse &.{};
         return single(self.arena, try self.issueItem(item, if (prior.len == 0) null else prior[0]));
     }
@@ -174,7 +175,7 @@ fn repository(source: Source, client: anytype, comptime T: type) ![]const Observ
                 else => return invalid,
             } else raw;
             if (T == Issue and row.pull_request != null) continue;
-            if (row.number == 0 or !std.ascii.eqlIgnoreCase(row.html_url, try source.parentUrl(row.number, T == Pull))) return invalid;
+            try verifyUrl(row.html_url, if (T == Pull) .{ .pull_request = row.number } else .{ .issue = row.number });
             if (newest != 0 and row.number <= oldest) reached_oldest = true;
             const previous = known.get(row.number);
             if (row.number <= newest and previous == null) continue;
@@ -244,10 +245,11 @@ const Discussion = struct {
     }
 
     fn verify(self: Discussion, item: Comment) !void {
-        const parent = try self.source.parentUrl(self.number, self.is_pr);
-        const anchor: Text = if (self.review) "discussion_r" else "issuecomment-";
-        const url = try fmt(self.source.arena, "{s}#{s}{d}", .{ parent, anchor, item.id });
-        if (item.id == 0 or item.root() == 0 or !std.ascii.eqlIgnoreCase(item.html_url, url)) return invalid;
+        if (item.root() == 0) return invalid;
+        try verifyUrl(item.html_url, if (self.review)
+            .{ .review_comment = .{ .number = self.number, .id = item.id } }
+        else
+            .{ .comment = .{ .number = self.number, .is_pr = self.is_pr, .id = item.id } });
     }
 
     fn anchored(self: Discussion, client: anytype, probe_missing: bool) !?Comment {
@@ -265,7 +267,8 @@ const Discussion = struct {
         var reply = try self.source.read(client, "/issues/{d}", .{self.number});
         defer reply.deinit(self.source.arena);
         const parent = try decode(struct { number: u64, html_url: Text }, self.source.arena, reply);
-        if (parent.number != self.number or !std.ascii.eqlIgnoreCase(parent.html_url, try self.source.parentUrl(self.number, self.is_pr))) return invalid;
+        if (parent.number != self.number) return invalid;
+        try verifyUrl(parent.html_url, self.source.target.subject);
         return parent.html_url;
     }
 

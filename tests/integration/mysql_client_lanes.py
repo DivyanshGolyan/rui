@@ -48,15 +48,12 @@ def exercise(mysql, ready, diagnostics, root):
     def call(kind, **fields):
         with request(kind, **fields) as conn:
             head, body = h2_fixture.control.read_http_response(conn, timeout=6)
-            if b' 503 ' in head and b'multi_lane_dispatch_unavailable' in body and not sessions:
-                return None
             assert b' 200 ' in head, (head, body)
             return json.loads(body)
 
     sessions = []
     for n in range(2):
-        result = host_process.wait_for(lambda: call('configure', session='', key=f'root-{n}',
-                                       configuration=h2_fixture.codex_wait_configuration(root)), 'dispatcher registration')
+        result = call('configure', session='', key=f'root-{n}', configuration=h2_fixture.codex_wait_configuration(root))
         sessions.append(result['answer']['session'])
     for i, subject in enumerate(sessions):
         lane = (1 + sum(subject.encode())) % 2

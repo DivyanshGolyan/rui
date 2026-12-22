@@ -42,12 +42,7 @@ const action = @import("domain/action.zig");
 const Control = @import("domain/action_control.zig").Control;
 const Standing = struct {
     const rsql = @import("rsql.zig");
-    const model_row = rsql.Read(.{
-        .sql = "SELECT turn_id,attempt_ordinal,resolution_code IS NOT NULL AS resolved FROM model_call WHERE operation_id=?1 AND session_ref=?2",
-        .Args = struct { operation_id: u64, session: []const u8 },
-        .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool },
-        .cardinality = .optional,
-    });
+    const model_row = @import("domain/model_attempt.zig").dispatch_facts;
     const newer = rsql.Read(.{
         .sql = "SELECT m.admission_id FROM admission m @index(admission_session_id) WHERE m.session_ref=?1 AND m.admission_id>?2 AND " ++
             @import("rules/rule.zig").render(@import("domain/sourced_input.zig").message("m")) ++ " ORDER BY m.admission_id LIMIT 1",
@@ -70,14 +65,14 @@ const Standing = struct {
 
     pub fn step(t: *Standing, r: *transition.Round(Standing), ran: ?rounds.At) !transition.Next(Standing) {
         const check = &t.check;
-        const live = check.started();
+        const live = check.started;
         if (ran == null) {
             if (!live) r.read(newer, .{ .session = &check.watch.session, .cutoff = check.watch.cutoff }, &t.later);
             switch (check.binding) {
                 .model => |*b| r.read(model_row, .{ .operation_id = b.operation_id, .session = &b.session }, &t.call),
                 .action => |*b| {
                     r.read(action.dispatch_facts, .{ .action_id = b.action_id, .parent_operation_id = b.parent_operation_id, .session = &b.session }, &t.tool);
-                    if (check.state == .live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
+                    if (live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
                 },
             }
             return .{ .round = .facts };
@@ -158,7 +153,7 @@ const Bash = struct {
     }
 
     fn stamp(b: *Bash) void {
-        b.result = Store.bashWatchedFrom(b.entry.lane, b.reservation.out, b.result catch return);
+        b.result = Store.bashWatchedFrom(b.entry.lane, b.result catch return);
     }
 };
 
@@ -263,13 +258,13 @@ pub const Unit = struct {
     }
 
     pub const Group = struct {
-        pub const max_responses = 16;
-        pub const capacity = 2 * max_responses;
+        const Responses = @import("../pass_end.zig").Group;
+        pub const capacity = 2 * Responses.limit;
 
         pub const Member = union(enum) {
             model: struct { input: Store.SettleItem, answer: ?Store.BashAdmissions.Answer = null },
             action: struct { input: Store.ActionSettleItem, answer: ?(anyerror!action.ActionSettlement) = null },
-            message: struct { input: *core.Mutation(commands.SubmitMessage), answer: ?transition.Run(commands.SubmitMessage).Answer = null },
+            message: struct { input: *core.LaneMessage, answer: ?transition.Run(commands.SubmitMessage).Answer = null },
 
             pub fn result(member: *const Member) Result {
                 return switch (member.*) {
@@ -280,6 +275,7 @@ pub const Unit = struct {
             }
         };
 
+        responses: Responses = .{},
         ticket: ?core.Ticket = null,
         entries: [capacity]Member = undefined,
         len: usize = 0,
@@ -289,31 +285,24 @@ pub const Unit = struct {
         }
 
         pub fn full(g: *const Group) bool {
-            if (g.len == capacity) return true;
-            var responses: usize = 0;
-            for (g.members()) |member| responses += @intFromBool(member == .model);
-            return responses == max_responses;
+            return g.len == capacity or g.responses.remaining() == 0;
         }
 
-        fn hasPermit(g: *const Group) bool {
-            for (g.members()) |*member| {
-                if (member.* == .model and (member.model.answer.? catch null) != null) return true;
-            }
-            return false;
+        fn answerModel(g: *Group, answer: Store.BashAdmissions.Answer) bool {
+            g.entries[g.len - 1].model.answer = answer;
+            _ = answer catch return false;
+            g.responses.settledResponse();
+            return true;
         }
 
-        fn answered(g: *Group, work: *const Work) bool {
+        fn answered(g: *Group, work: *const Work, lane: *Lane) bool {
             const last = &g.entries[g.len - 1];
             return switch (work.*) {
                 .mutation => |*m| {
                     last.message.answer = m.message.run.answer;
                     return false;
                 },
-                .model => |*m| {
-                    last.model.answer = m.run.answer;
-                    _ = m.run.answer catch return false;
-                    return true;
-                },
+                .model => |*m| g.answerModel(m.answer(lane)),
                 .action => |*a| {
                     last.action.answer = a.run.answer;
                     _ = a.run.answer catch return false;
@@ -331,7 +320,9 @@ pub const Unit = struct {
                 switch (member.*) {
                     .message => |*m| lane.finishLoan(&m.input.loan, m.answer.?),
                     .action => |*a| if (!rejected) lane.finishAttempt(.of(a.input.binding), null),
-                    .model => |*m| m.input.resolve(lane, m.answer.?, g.ticket),
+                    .model => |*m| if (!rejected) {
+                        m.answer = m.input.resolve(lane, m.answer.?, g.ticket);
+                    },
                 }
             }
         }
@@ -411,7 +402,7 @@ pub const Unit = struct {
     };
 
     pub fn completion(u: *Unit) Result {
-        assert(u.idle());
+        assert(u.idle() and u.retained.members().len <= 1);
         if (u.saving_failure) {
             u.saving_failure = false;
             const terminal: *Terminal = @fieldParentPtr("node", u.failures.popFirst().?);
@@ -432,7 +423,7 @@ pub const Unit = struct {
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
-            .bash => |*b| .{ .bash = if (u.lost()) error.StoreFenced else b.result },
+            .bash => |*b| .{ .bash = if (u.lost()) Queue.lostAnswer(@TypeOf(b.result), b.result) else b.result },
         };
     }
 
@@ -479,7 +470,12 @@ pub const Unit = struct {
         if (!u.held() or !may_hold) return .advance;
         return switch (u.lane.nextLoan()) {
             .observer => .advance,
-            .mutation => if (u.retained.hasPermit()) .advance else .mutation,
+            .mutation => |session| {
+                for (u.retained.members()) |*member| {
+                    if (member.* == .model and std.meta.eql(member.model.input.binding.session, session)) return .advance;
+                }
+                return .mutation;
+            },
             .none => .completion,
         };
     }
@@ -503,7 +499,7 @@ pub const Unit = struct {
     }
 
     pub fn receive(u: *Unit) bool {
-        assert(u.idle() or (u.held() and u.lane.nextLoan() == .mutation));
+        assert(u.idle() or u.continuation(true) == .mutation);
         const lane = u.lane;
         const caller = lane.takeLoan() orelse return false;
         switch (caller.kind) {
@@ -704,7 +700,7 @@ pub const Unit = struct {
             .mutation => |*mutation| switch (mutation.*) {
                 inline else => |*w| w.run.finishUnit(),
             },
-            .model => |*m| m.finish(u.lane),
+            .model => |*m| m.finish(),
             .bash => |*b| b.finish(),
             inline else => |*job| job.run.finishUnit(),
         }
@@ -748,12 +744,6 @@ pub const Unit = struct {
 
     fn mayExtend(u: *const Unit, may_hold: bool) bool {
         return may_hold and !u.saving_failure and !u.retained.full();
-    }
-
-    fn classifySettlement(finished: bool, fenced: bool, has_cut: bool) Queue.Settlement {
-        if (!finished) return .failed;
-        if (!fenced) return .durable;
-        return if (has_cut) .committed_but_fenced else .failed;
     }
 
     pub fn advanceGrouped(u: *Unit, may_hold: bool) bool {
@@ -800,7 +790,7 @@ pub const Unit = struct {
                 return true;
             }
             if (u.retained.ticket == null) u.retained.ticket = lane.groupTicket();
-            const settled = u.retained.len != 0 and u.retained.answered(&u.work);
+            const settled = u.retained.len != 0 and u.retained.answered(&u.work, lane);
             const extend = settled and u.mayExtend(may_hold);
             u.group = executor.beginGroup(if (extend) lane.groupFacts() else null, .pass_idle, &u.closing);
             if (u.group.plan.result == .hold) {
@@ -818,10 +808,14 @@ pub const Unit = struct {
             .done => |outcome| u.group.outcome = outcome,
         };
         const finished = executor.endGroup(u.group);
-        u.settlement = classifySettlement(finished, lane.host.isFenced(), u.group.cut != null);
-        if (u.settlement == .failed) {
+        const fenced = lane.host.isFenced();
+        if (finished and (!fenced or u.group.cut != null)) {
+            u.settlement = if (fenced) .committed_but_fenced else .durable;
+            if (u.began and u.work == .bash) u.work.bash.stamp();
+        } else {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
-        } else if (u.began and u.work == .bash) u.work.bash.stamp();
+            u.settlement = .failed;
+        }
         u.enterPhase(.idle);
         u.retained.resolve(lane, u.lost());
         switch (u.work) {
@@ -853,14 +847,20 @@ test "lane group counts responses independently of Action and Message loans" {
                 g = .{};
             }
             g.reserve(.{ .model = .{ .input = undefined } });
+            try std.testing.expect(!g.full());
+            try std.testing.expect(g.answerModel(null));
         }
         try std.testing.expectEqual(count == 16, g.full());
         const loans = g.members();
         const offset: usize = if (count > 16) 0 else 2;
         if (offset != 0) try std.testing.expect(loans[0] == .action and loans[1] == .message);
         try std.testing.expectEqual(if (count > 16) count - 16 else count, loans.len - offset);
-        for (loans[offset..]) |loan| try std.testing.expect(loan.model.answer == null);
+        for (loans[offset..]) |loan| try std.testing.expect(try loan.model.answer.? == null);
     }
+    var declined: Group = .{};
+    declined.reserve(.{ .model = .{ .input = undefined } });
+    try std.testing.expect(!declined.answerModel(error.SupersededByControl));
+    try std.testing.expectEqual(16, declined.responses.remaining());
     var actions: Group = .{};
     for (0..Group.capacity) |_| actions.reserve(.{ .action = .{ .input = undefined } });
     try std.testing.expect(actions.full());

@@ -477,18 +477,20 @@ pub const Connection = struct {
 
     pub const max_awaited = Waker.max_sockets;
 
-    pub fn waitReadable(connections: []const *Connection, initial: Waker.Wait) Error!void {
+    pub fn awaitAnyReadable(connections: []const *Connection, dispatch: ?Waker.Wait) Error!void {
         std.debug.assert(connections.len <= max_awaited);
-        var interest: Waker.Wait = initial;
+        var interest: Waker.Wait = dispatch orelse .{};
         for (connections) |connection| {
             std.debug.assert(!connection.lost);
             const probe = &connection.probe.?;
+            if (dispatch == null) probe.deadline_ns = null;
             interest.add(connection.fd, connection.receiveInterest().events(), probe.deadline_ns orelse Waker.afterMs(connection.deadline_ms));
         }
         errdefer for (connections) |connection| {
             connection.lost = true;
         };
-        _ = try pollAnswers(&interest, connections);
+        const ready = try pollAnswers(&interest, connections);
+        if (dispatch == null and !ready) return error.DeadlineExceeded;
     }
 
     fn pollAnswers(interest: *Waker.Wait, connections: []const *Connection) Error!bool {
@@ -1475,7 +1477,7 @@ test "an answer on one of two connections wakes the wait, and the other keeps wa
         var lanes = [_]*Connection{ quiet, answering };
         std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         while (!(answering.arrived() catch |err| break :drive err)) {
-            Connection.waitReadable(&lanes, .{}) catch |err| break :drive err;
+            Connection.awaitAnyReadable(&lanes, null) catch |err| break :drive err;
         }
         std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         break :drive {};
@@ -1520,7 +1522,7 @@ test "a lost connection fails only its lane in the wait" {
         std.testing.expect(!(closing.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         close_now.set(std.testing.io);
-        Connection.waitReadable(&lanes, .{}) catch |err| break :drive err;
+        Connection.awaitAnyReadable(&lanes, null) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, closing.arrived()) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!holding.lost) catch |err| break :drive err;
@@ -1531,9 +1533,9 @@ test "a lost connection fails only its lane in the wait" {
     try driven;
 }
 
-test "a silent deadline loses only the waiting connection or the expired dispatch lane" {
+test "a silent deadline loses the synchronous participants or only the expired dispatch lane" {
     const query = mysql.cached_tcp.chunks[3][1];
-    for ([_]enum { single, dispatch }{ .single, .dispatch }) |mode| {
+    for ([_]enum { single, set, dispatch }{ .single, .set, .dispatch }) |mode| {
         var release: std.Io.Event = .unset;
         const steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &release }, .close };
         var first_tmp = std.testing.tmpDir(.{});
@@ -1568,12 +1570,12 @@ test "a silent deadline loses only the waiting connection or the expired dispatc
             var lanes = [_]*Connection{ first, second };
             std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
             std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
-            if (mode == .single) {
+            if (mode != .dispatch) {
                 first.deadline_ms = 0;
-                const result = first.awaitReadable();
+                const result = if (mode == .single) first.awaitReadable() else Connection.awaitAnyReadable(&lanes, null);
                 std.testing.expectError(error.DeadlineExceeded, result) catch |err| break :drive err;
                 std.testing.expect(first.lost) catch |err| break :drive err;
-                std.testing.expect(!second.lost) catch |err| break :drive err;
+                std.testing.expectEqual(mode == .set, second.lost) catch |err| break :drive err;
                 break :drive {};
             }
             var wake = Waker.init() catch |err| break :drive err;
@@ -1583,28 +1585,28 @@ test "a silent deadline loses only the waiting connection or the expired dispatc
                 wake.drain();
                 const pending = wake.waitUntil(Waker.afterMs(10_000));
                 wake.wake();
-                Connection.waitReadable(lanes[0..count], pending) catch |err| break :drive err;
+                Connection.awaitAnyReadable(lanes[0..count], pending) catch |err| break :drive err;
                 std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
                 std.testing.expectEqual(deadline, first.probe.?.deadline_ns) catch |err| break :drive err;
             }
             wake.drain();
-            Connection.waitReadable(&lanes, wake.waitUntil(Waker.nowNs())) catch |err| break :drive err;
+            Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.nowNs())) catch |err| break :drive err;
             std.testing.expect(!first.lost and !second.lost) catch |err| break :drive err;
             second.ciphertext = "pending";
             std.testing.expectEqual(Connection.Progress.readable, first.receiveInterest()) catch |err| break :drive err;
             std.testing.expectEqual(Connection.Progress.writable, second.receiveInterest()) catch |err| break :drive err;
-            Connection.waitReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+            Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
             std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
             std.testing.expectEqual(Connection.Progress.readable, second.receiveInterest()) catch |err| break :drive err;
             first.probe.?.deadline_ns = 0;
-            Connection.waitReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+            Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
             std.testing.expect(!first.lost) catch |err| break :drive err;
             std.testing.expectError(error.DeadlineExceeded, first.arrived()) catch |err| break :drive err;
             std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
             std.testing.expect(first.lost and !second.lost) catch |err| break :drive err;
             second.probe.?.deadline_ns = 0;
             wake.wake();
-            Connection.waitReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+            Connection.awaitAnyReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
             std.testing.expect(!second.lost) catch |err| break :drive err;
             std.testing.expectError(error.DeadlineExceeded, second.arrived()) catch |err| break :drive err;
             std.testing.expect(second.lost) catch |err| break :drive err;
@@ -1650,7 +1652,7 @@ test "the end of the stream mid-result loses the connection for every later call
 test "a fragmented answer renews each synchronous wait and a dispatch rescan reads before expiry" {
     const query = mysql.cached_tcp.chunks[3][1];
     const answer = mysql.cached_tcp.chunks[4][1];
-    for ([_]enum { single, dispatch }{ .single, .dispatch }) |driver| {
+    for ([_]enum { single, set, dispatch }{ .single, .set, .dispatch }) |driver| {
         var parts: [3]std.Io.Event = @splat(.unset);
         const steps = cached_login ++ [_]Peer.Step{
             .{ .expect = query },
@@ -1682,6 +1684,7 @@ test "a fragmented answer renews each synchronous wait and a dispatch rescan rea
                 while (connection.in_end - connection.in_start < end) {
                     switch (driver) {
                         .single => connection.awaitReadable() catch |err| break :drive err,
+                        .set => Connection.awaitAnyReadable(&.{connection}, null) catch |err| break :drive err,
                         .dispatch => if (std.c.poll(&fds, 1, 10_000) != 1) break :drive error.NoAnswer,
                     }
                     const seconds: u64 = if (driver == .dispatch) 3 else 6;
@@ -1692,7 +1695,7 @@ test "a fragmented answer renews each synchronous wait and a dispatch rescan rea
                 var wake = Waker.init() catch |err| break :drive err;
                 defer wake.deinit();
                 wake.wake();
-                Connection.waitReadable(&.{connection}, wake.waitUntil(0)) catch |err| break :drive err;
+                Connection.awaitAnyReadable(&.{connection}, wake.waitUntil(0)) catch |err| break :drive err;
                 std.testing.expect(!connection.lost) catch |err| break :drive err;
             }
             parts[2].set(std.testing.io);

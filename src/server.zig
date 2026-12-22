@@ -1453,7 +1453,7 @@ test "a search indexing failure during shutdown leaves a normal stop successful"
     var storage: store_module.Store = undefined;
     try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
+    try testing.sqliteExec(storage.sqliteDatabase(), "DROP TABLE corpus_publication", .{});
     try server_execution.finishCorpus(&storage, .normal);
     try std.testing.expect(storage.isFenced());
 }
@@ -2044,7 +2044,7 @@ const HeaderReader = struct {
                 if (content_length != null) return error.DuplicateContentLength;
                 content_length = try std.fmt.parseInt(u64, value, 10);
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
-                content_type_ok = std.ascii.eqlIgnoreCase(value, "application/json");
+                content_type_ok = protocol.isJsonContentType(value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
                 wire_ok = std.mem.eql(u8, value, protocol.wire_version);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Environment-Bytes")) {
@@ -5664,12 +5664,9 @@ const LaneMessageTest = struct {
         var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
         var storage: store_module.Store = undefined;
-        store_module.testing.openMysql(&storage, &tmp, io, .{ .lanes = store_module.compiled_lanes }) catch |err| switch (err) {
-            error.MysqlRequired => return error.SkipZigTest,
-            else => return err,
-        };
+        try store_module.testing.hostSchedule.open(&storage, &tmp);
         var is_open = true;
-        defer if (is_open) storage.close() catch unreachable;
+        defer if (is_open) store_module.testing.hostSchedule.close(&storage);
         var sessions: [2]?Session = .{ null, null };
         for (0..store_module.testing.homeDraws(store_module.compiled_lanes)) |draw| {
             var buffer: [64]u8 = undefined;
@@ -5727,9 +5724,9 @@ const LaneMessageTest = struct {
         }
         try std.testing.expectError(error.MultiLaneDispatchUnavailable, parts.lifecycle.awaitHomes(&storage));
         try client.send(&units[0], a, "detached", "hello", .none, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
-        try storage.close();
+        store_module.testing.hostSchedule.close(&storage);
         is_open = false;
-        try store_module.testing.openMysql(&storage, &tmp, io, .{ .lanes = store_module.compiled_lanes });
+        try store_module.testing.hostSchedule.open(&storage, &tmp);
         is_open = true;
         try std.testing.expect(try storage.commandExistsFor("fourth", b.slice()));
         for ([_][]const u8{ "skill", "governing", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));

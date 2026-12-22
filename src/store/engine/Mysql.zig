@@ -620,7 +620,7 @@ pub fn awaitDispatch(lanes: []const *Mysql, wait: DispatchWake.Wait) void {
         connection.* = &lane.state.connection;
         if (connection.*.arrived() catch return) return;
     }
-    wire.Connection.waitReadable(connections[0..lanes.len], wait) catch {};
+    wire.Connection.awaitAnyReadable(connections[0..lanes.len], wait) catch {};
 }
 
 pub fn sendPass(self: *Mysql) Failure!void {

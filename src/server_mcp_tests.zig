@@ -36,7 +36,12 @@ const arguments = "{\"q\":\"first\",\"rui_call_description\":\"Read docs\",\"unl
 const second_arguments = "{\"q\":\"second\",\"rui_call_description\":\"Read next\"}";
 const image_png = @embedFile("codecs/fixtures/image-input/pixel.png");
 const image_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-const image_reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"before\"},{\"type\":\"image\",\"data\":\"" ++ image_b64 ++ "\",\"mimeType\":\"image/png\"},{\"type\":\"text\",\"text\":\"after\"}]}}");
+const media = @import("input_media.zig");
+const image_reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"before\"}," ++
+    "{\"type\":\"image\",\"data\":\"" ++ image_b64 ++ "\",\"mimeType\":\"IMAGE/PNG\"}," ++
+    "{\"type\":\"image\",\"data\":\"" ++ media.fixtureBase64(media.webp_fixture) ++ "\",\"mimeType\":\"image\\/WeB\\u0050\"}," ++
+    "{\"type\":\"image\",\"data\":\"" ++ media.fixtureBase64(media.gif_fixture) ++ "\",\"mimeType\":\"Image/GIF\"}," ++
+    "{\"type\":\"text\",\"text\":\"after\"}]}}");
 const bad_image_reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"not-base64-secret\",\"mimeType\":\"image/png\"}]}}");
 const Case = enum { success, image, image_bad, image_exhausted, image_stop_race, retention_saved, retention_refused, retention_tight, retention_no_bash, retention_settlement_failure, retention_settlement_unlink_failure, two_calls, timeout, down, stop, stop_unsent, shutdown, concurrent };
 
@@ -794,7 +799,7 @@ fn expectNextRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: s
                     const output = item.object.get("output").?;
                     if (image) {
                         const parts = output.array.items;
-                        try std.testing.expectEqual(@as(usize, 3), parts.len);
+                        try std.testing.expectEqual(@as(usize, if (retention_case == null) 5 else 3), parts.len);
                         try std.testing.expectEqualStrings("input_text", parts[0].object.get("type").?.string);
                         const first = parts[0].object.get("text").?.string;
                         if (retention_case != null) {
@@ -803,8 +808,12 @@ fn expectNextRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: s
                         } else try std.testing.expectEqualStrings("before", first);
                         try std.testing.expectEqualStrings("input_image", parts[1].object.get("type").?.string);
                         try std.testing.expectEqualStrings("data:image/png;base64," ++ image_b64, parts[1].object.get("image_url").?.string);
-                        try std.testing.expectEqualStrings("input_text", parts[2].object.get("type").?.string);
-                        const last = parts[2].object.get("text").?.string;
+                        if (retention_case == null) {
+                            try std.testing.expectEqualStrings("data:image/webp;base64," ++ media.fixtureBase64(media.webp_fixture), parts[2].object.get("image_url").?.string);
+                            try std.testing.expectEqualStrings("data:image/gif;base64," ++ media.fixtureBase64(media.gif_fixture), parts[3].object.get("image_url").?.string);
+                        }
+                        try std.testing.expectEqualStrings("input_text", parts[parts.len - 1].object.get("type").?.string);
+                        const last = parts[parts.len - 1].object.get("text").?.string;
                         if (retention_case) |rc| {
                             try std.testing.expect(std.mem.indexOf(u8, last, "more bytes not shown") != null);
                             try std.testing.expect(std.mem.indexOf(u8, last, "END-OF-TEXT") == null);

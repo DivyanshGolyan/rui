@@ -185,6 +185,7 @@ pub fn storedDigest(owner: Owner, text: Text, digest: ?[32]u8) [32]u8 {
 }
 
 pub const max_name_bytes = tool_name.max_bytes;
+pub const max_remote_bytes = tool_name.max_remote_bytes;
 
 pub const max_tools = tool_name.max_tools;
 
@@ -475,15 +476,14 @@ pub fn validServer(each: *const Record) bool {
 
 pub fn validRemoteName(each: *const Record) bool {
     if (each.remote_name.len == 0 or std.mem.eql(u8, each.name, each.remote_name)) return true;
-    if (each.owner != .mcp or !tool_name.valid(each.remote_name)) return false;
-    const prefix = each.server.len + prefix_separator.len;
-    return each.name.len == prefix + each.remote_name.len and
-        std.mem.startsWith(u8, each.name, each.server) and
-        std.mem.eql(u8, each.name[each.server.len..][0..prefix_separator.len], prefix_separator) and
-        std.mem.endsWith(u8, each.name, each.remote_name);
+    if (each.owner != .mcp) return false;
+    var buffer: [tool_name.max_bytes]u8 = undefined;
+    for ([_]bool{ false, true }) |qualified| {
+        const alias = tool_name.mcpAlias(each.server, each.remote_name, qualified, &buffer) orelse return false;
+        if (std.mem.eql(u8, each.name, alias.name)) return true;
+    }
+    return false;
 }
-
-pub const prefix_separator = "__";
 
 pub const DetailMember = struct { owner: Owner, name: []const u8 };
 
@@ -633,7 +633,7 @@ pub const timer_record: Record = .{
 pub const read_image_record: Record = .{
     .name = "read_image",
     .owner = .rui,
-    .description = "Read a PNG or JPEG image from a regular file on the Host. Relative paths resolve in the Session Workspace; absolute paths may name other Host-local files. Returns a saved image observation. URLs and special files are not supported.",
+    .description = "Read a still PNG, JPEG, GIF or WebP image from a regular file on the Host. Relative paths resolve in the Session Workspace; absolute paths may name other Host-local files. Returns a saved image observation. URLs and special files are not supported.",
     .input_schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":4096}},\"required\":[\"path\"],\"additionalProperties\":false}",
 };
 
