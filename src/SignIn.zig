@@ -236,9 +236,9 @@ fn runAttempt(self: *Self) !Published {
             const Change = host_start.ConnectionChange;
             const Model = protocol.Bounded(protocol.max_model_bytes);
             const name, const change, const model = switch (frozen.setup) {
-                .openai => |login| .{
+                .key_login => |login| .{
                     provider_route.nameOf(.openai),
-                    Change{ .openai = .{ .endpoint = login.endpoint, .key = login.key, .publish = publish } },
+                    Change{ .key_login = .{ .endpoint = login.endpoint, .key = login.key, .publish = publish } },
                     try Model.from(frozen.intent.model.?),
                 },
                 .anthropic => |key| anthropic: {
@@ -484,7 +484,7 @@ fn freezeForm(self: *Self) !bool {
     if (self.target.slice().len != 0) intent.store = self.target.slice();
     intent.provider = "openai";
     intent.model = model;
-    self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .setup = .{ .openai = .{ .key = key.?, .endpoint = endpoint_edit } } };
+    self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .setup = .{ .key_login = .{ .key = key.?, .endpoint = endpoint_edit } } };
     return true;
 }
 fn initAllocator(self: *Self) std.mem.Allocator {
@@ -1263,8 +1263,8 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             gate.entered.set(task.io);
             gate.released.waitUncancelable(task.io);
             const frozen = gate.page.run.frozen.?;
-            try gate.key.set(frozen.setup.openai.key.provided);
-            try gate.base.set(frozen.setup.openai.endpoint.base);
+            try gate.key.set(frozen.setup.key_login.key.provided);
+            try gate.base.set(frozen.setup.key_login.endpoint.base);
             try gate.model.set(frozen.intent.model.?);
         }
     };
@@ -1883,7 +1883,7 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     try connection.key_file.set("/synthetic-host/.openai-owned.key");
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .openai = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
     };
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
@@ -2073,7 +2073,7 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     const page = &rig.page;
     page.state = .{ .page = .method, .attempt = 7, .focus = .browser };
     page.attempt = .key;
-    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .setup = .{ .openai = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } } } };
+    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } } } };
     page.run.saved = .{ .connection = .{ .committed = testingReceipt(.{}) } };
     page.run.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
     page.scratch = Hooks.unavailable;
@@ -2471,14 +2471,14 @@ test "Sign-in stale blank key cannot activate a superseded connection, and retry
     const store = try std.fs.path.join(rig.arena.allocator(), &.{ rig.env.get("HOME").?, "selected" });
     try page.target.set(store);
     var failure: @import("start_report.zig").Failure = undefined;
-    const first = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .openai = .{ .endpoint = .{ .base = "https://first.example/v1" }, .key = .{ .provided = "first-key" }, .publish = Hooks.yes } }, &failure);
+    const first = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://first.example/v1" }, .key = .{ .provided = "first-key" }, .publish = Hooks.yes } }, &failure);
     try std.testing.expect(first == .committed);
     const assignment = try host_start.connectionAssignment(page.init.?, rig.arena.allocator(), store, &first.committed.intended.?);
     try std.testing.expect(std.mem.indexOf(u8, assignment, "first-key") == null);
     try rig.send("\t\t\t\r");
     try std.testing.expect(page.state.page == .api and page.form.?.value.original.reusable());
     const endpoint = first.committed.intended.?.endpoint.slice();
-    const other = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .openai = .{ .endpoint = .{ .unchanged = endpoint }, .key = .{ .provided = "second-key" }, .publish = Hooks.yes } }, &failure);
+    const other = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .unchanged = endpoint }, .key = .{ .provided = "second-key" }, .publish = Hooks.yes } }, &failure);
     try std.Io.Dir.cwd().deleteFile(page.init.?.io, other.committed.intended.?.key_file.slice());
     page.state.focus = .connect;
     try rig.send("\r");
@@ -2517,7 +2517,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try connection.key_file.set("/synthetic retained/.private.key");
         const form = try page.ensureForm();
         _ = form.model.set("custom-model", "custom-model".len);
-        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .openai = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } };
+        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } };
         page.state.page = .{ .saving = .key };
         page.run.outcome = .{ .published = page.activatePublished(.{ .unconfirmed = .{ .receipt = testingReceipt(connection), .cause = error.DirectorySyncFailed } }) };
         try page.settle(.{ .screen = &rig.ctx });

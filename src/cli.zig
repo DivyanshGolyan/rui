@@ -6323,8 +6323,8 @@ test "Host launch guided activation requires frozen pair and exact fresh identit
         const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
         const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
         var failure: start_report.Failure = undefined;
-        const saved = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .openai = .{ .endpoint = .{ .base = "https://first.example/v1" }, .key = .{ .provided = "fixture-first-key" }, .publish = Gate.yes } }, &failure);
-        _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .openai = .{ .endpoint = .{ .base = "https://second.example/v2" }, .key = .{ .provided = "fixture-second-key" }, .publish = Gate.yes } }, &failure);
+        const saved = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://first.example/v1" }, .key = .{ .provided = "fixture-first-key" }, .publish = Gate.yes } }, &failure);
+        _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://second.example/v2" }, .key = .{ .provided = "fixture-second-key" }, .publish = Gate.yes } }, &failure);
         const frozen_assignment = try host_start.connectionAssignment(init, arena.allocator(), store, &saved.committed.intended.?);
         var fixture: LaunchFixture = .{ .scenario = case.scenario, .exact_identity = case.exact, .delay_refusal = case.delayed, .openai = case.openai, .expected_assignment = frozen_assignment };
         const activation = try activateOverviewConnectionUsing(init, .{ .store = store, .provider = "openai", .model = "custom-model" }, &saved.committed.intended.?, fixture.ops());
@@ -6475,7 +6475,7 @@ test "Host launch scoped private keys start the Host before choosing a model" {
     const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
     const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
     var failure: start_report.Failure = undefined;
-    _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .openai = .{ .endpoint = .{ .base = "https://custom.example/v1" }, .key = .{ .provided = "only-scoped-key" }, .publish = Gate.yes } }, &failure);
+    _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://custom.example/v1" }, .key = .{ .provided = "only-scoped-key" }, .publish = Gate.yes } }, &failure);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try std.testing.expect(!try api_key.present(try credential_location.default(&environment, .openai, &path_buffer)));
     const entry = try init.gpa.create(OverviewEntry);

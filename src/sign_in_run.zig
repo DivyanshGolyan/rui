@@ -19,7 +19,7 @@ pub const Frozen = struct {
     intent: selection.Intent,
     setup: union(enum) {
         account: core.Provider,
-        openai: struct { key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit },
+        key_login: struct { key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit },
         anthropic: []const u8,
         recheck: Target,
     },
@@ -27,7 +27,7 @@ pub const Frozen = struct {
     pub fn target(self: Frozen) Target {
         return switch (self.setup) {
             .account => |provider| .{ .provider = provider },
-            .openai => .{ .provider = .openai },
+            .key_login => .{ .provider = .openai },
             .anthropic => .anthropic,
             .recheck => |previous| previous,
         };
