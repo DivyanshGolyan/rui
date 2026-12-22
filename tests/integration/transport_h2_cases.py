@@ -829,11 +829,10 @@ def http1_https(root):
     tls.set_alpn_protocols(["http/1.1"])
     endpoint = dispatch.SuccessEndpoint([dispatch.sse_answer("http1-response", "http1-reasoning", "http1-answer", "over http/1.1")[0]])
     endpoint.socket = tls.wrap_socket(endpoint.socket, server_side=True)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints = {endpoint: thread}
+    endpoints = [endpoint]
     processes = []
     try:
-        thread.start()
+        endpoint.start()
         store = root / "http1-store"
         host = dispatch.start_host(
             store, f"https://localhost:{endpoint.server_port}/responses",
@@ -864,12 +863,11 @@ def http1_gateway(root):
         dispatch.ResponseSpec(dispatch.sse_answer("gateway-streamed", "gateway-streamed-r", "gateway-streamed-m", "chunked over http/1.1")[0], {}, chunked=True),
     ])
     endpoint.h2c = False
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints = {endpoint: thread}
+    endpoints = [endpoint]
     processes = []
     diagnostics = None
     try:
-        thread.start()
+        endpoint.start()
         store = root / "http1-gateway-store"
         host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         processes.append(host)

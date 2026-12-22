@@ -675,6 +675,36 @@ def wait_for_execution_release(inspect, deadline):
 class TestHTTPServer(http.server.ThreadingHTTPServer):
 
     h2_max_concurrent_streams = 100
+    thread = None
+
+    def start(self):
+        assert self.thread is None, f"{type(self).__name__} already started"
+        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def retire(self, timeout=5):
+        thread = self.thread
+        serving = thread is not None and thread.ident is not None
+
+        def shutdown():
+            if serving:
+                try:
+                    self.shutdown()
+                except BaseException:
+                    dispose_all(self.shutdown)
+                    raise
+
+        def join():
+            if serving:
+                thread.join(timeout=timeout)
+                assert not thread.is_alive(), f"{type(self).__name__} thread did not retire"
+
+        dispose_all(shutdown, self.server_close, join)
+
+    @property
+    def retired(self):
+        return self.fileno() == -1 and (self.thread is None or not self.thread.is_alive())
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)

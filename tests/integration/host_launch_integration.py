@@ -27,7 +27,6 @@ from host_process import (canonical_fixture_root, start_ready_process, stop_proc
                           dispose_all, preserve_failure_metadata, _failure_destination,
                           copy_failure_diagnostics, wait_for, STORE_SCHEMA)
 import codex_fixture
-from model_fixture import stop_endpoint
 from product_defaults import DEFAULTS
 import os_semantics
 from host_launch_fixture import COMMAND_TIMEOUT, RUI, dispose_provider_case, forced_crash_cleanup, matching_processes, run_start
@@ -545,8 +544,6 @@ def provider_policy_state(root, env, state, automatic, cases):
     proxy.targets = set()
     proxy.requests = 0
     proxy.authorized = False
-    proxy_thread = threading.Thread(target=proxy.serve_forever)
-    proxy_threads = {proxy: proxy_thread}
     proxy_url = f"http://127.0.0.1:{proxy.server_port}"
 
     browser = private / "chatgpt.json"
@@ -559,7 +556,7 @@ def provider_policy_state(root, env, state, automatic, cases):
     exact = {"codex": "unserved", "chatgpt": "chatgpt_plan", "openai": "unserved"}
     checked = 0
     intercepted_cases = 0
-    proxy_thread.start()
+    proxy.start()
     try:
         with closing(http.client.HTTPConnection("127.0.0.1", proxy.server_port, timeout=5)) as probe:
             probe.request("CONNECT", "api.openai.com:443")
@@ -647,7 +644,7 @@ def provider_policy_state(root, env, state, automatic, cases):
             assert proxy.targets <= {"api.openai.com:443", "models.dev:443"}, proxy.targets
             assert not proxy.authorized, "provider authorization escaped a refused CONNECT"
     finally:
-        stop_endpoint(proxy, proxy_threads)
+        proxy.retire()
     return checked, intercepted_cases
 
 def detached_settings_checks(root, env):
@@ -1476,7 +1473,7 @@ def main():
             host_refusal_receipts(root, env)
             return
         host_refusal_receipts(root, env)
-        check_provider_disposal(dispose_provider_case, stop_endpoint)
+        check_provider_disposal(dispose_provider_case)
         if len(sys.argv) == 3 and sys.argv[2] == "frozen-settings":
             frozen_settings_launches(root, env)
             return

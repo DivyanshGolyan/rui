@@ -2,7 +2,6 @@ import http.server
 import json
 import sqlite3
 import tempfile
-import threading
 
 from control_fixture import configure, inspect_execution, message, observe, start_host, successful_sse, raw_request
 import host_process
@@ -40,10 +39,9 @@ def whole_stream_shape(length):
         store = state / "store"
         store.mkdir(mode=0o700)
         endpoint = TestHTTPServer(("127.0.0.1", 0), Handler)
-        worker = threading.Thread(target=endpoint.serve_forever, daemon=True)
         process = None
         try:
-            worker.start()
+            endpoint.start()
             provider = f"http://127.0.0.1:{endpoint.server_port}/responses"
             process, fields = start_host(store, provider)
             session = configure(state, store, "stream-config")
@@ -99,7 +97,7 @@ def whole_stream_shape(length):
             process = None
             print(f"whole stream {length} bytes: exact escape-heavy framing and digest no-false-success witness passed")
         finally:
-            dispose_endpoint(process, endpoint, worker, 5)
+            dispose_endpoint(process, endpoint, 5)
 
 
 def corrupt_empty_message_digest(database):
