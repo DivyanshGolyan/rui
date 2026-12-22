@@ -35,20 +35,29 @@ fn smaller(unit: Unit) Unit {
     unreachable;
 }
 
-pub fn nextElapsedMs(since: u64, seconds: u64, precision: enum { single, pair }) ?u64 {
-    const unit = largest(seconds);
-    const step = switch (precision) {
-        .single => unit.seconds,
-        .pair => smaller(unit).seconds,
-    };
+pub const Precision = enum {
+    single,
+    pair,
+
+    fn step(self: Precision, seconds: u64) u64 {
+        const unit = largest(seconds);
+        return switch (self) {
+            .single => unit.seconds,
+            .pair => smaller(unit).seconds,
+        };
+    }
+};
+
+pub fn nextElapsedMs(since: u64, seconds: u64, precision: Precision) ?u64 {
+    const step = precision.step(seconds);
     if (seconds / step >= max_seconds / step) return null;
     const next = (seconds / step + 1) * step;
     return std.math.mul(u64, since +| next, ms_per_s) catch null;
 }
 
-pub fn nextCountdownMs(due_at_ms: u64, seconds: u64) u64 {
+pub fn nextCountdownMs(due_at_ms: u64, seconds: u64, precision: Precision) u64 {
     const shown = @min(seconds, max_seconds);
-    const step = smaller(largest(shown)).seconds;
+    const step = precision.step(shown);
     const below = shown / step * step - 1;
     return due_at_ms - below * ms_per_s;
 }

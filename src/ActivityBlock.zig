@@ -649,7 +649,28 @@ fn groupDomain() !void {
     };
 }
 
+fn clockRowDomain() !void {
+    for ([_]bool{ false, true }) |open| for (1..4) |members| for (0..members) |running| for (1..5) |height| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var block: Self = .{ .view = .{
+            .open_group = .{ .operation = if (open) 7 else null },
+            .work = .{ .mark = "", .tone = .normal, .words = "", .clock = .{ .elapsed = 83 }, .next_ms = 9_000, .call = .{ .operation = 7, .ordinal = @intCast(running + 1) } },
+        } };
+        for (0..members) |member| block.view.live.entries[member] = entry(7, @intCast(member + 1), "Build", if (member == running) .unresolved else .succeeded);
+        block.view.live.count = members;
+        block.view.live.total = members;
+        const drawn = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = @intCast(height) }, .cell_size = .{} });
+        const clock_row = for (0..drawn.size.height) |row| {
+            if (std.mem.indexOf(u8, try rowText(drawn, @intCast(row)), "1m 23s") != null) break row;
+        } else return error.ClockNotDrawn;
+        try std.testing.expectEqual(clock_row, block.drawn_clock.?.row);
+        try std.testing.expectEqual(9_000, block.drawn_clock.?.at_ms);
+    };
+}
+
 pub fn testActivityDomain() !void {
+    try clockRowDomain();
     try groupDomain();
     try tailPriorityDomain();
     try wideClusterDomain();

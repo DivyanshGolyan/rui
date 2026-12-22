@@ -77,7 +77,7 @@ pub fn of(words: *[max_words_bytes]u8, state: *const WorkState, operation: ?u64,
             const seconds = std.math.divCeil(u64, retry.due_at_ms - now_ms, ms_per_s) catch unreachable;
             break :retry .{
                 .clock = .{ .retry = .{ .attempt = retry.attempt, .seconds = seconds } },
-                .next_ms = duration_text.nextCountdownMs(retry.due_at_ms, seconds),
+                .next_ms = duration_text.nextCountdownMs(retry.due_at_ms, seconds, .pair),
             };
         },
         else => elapsed: {

@@ -237,6 +237,13 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     try std.testing.expectEqualDeep(@as(?background_list.Effect, .none), background_list.press(&state, rows.listed(), list.offered(&actions), .enter));
     list.clearTargets();
     try std.testing.expectEqualDeep(background_list.Effect.none, background_list.update(&state, rows.listed(), list.offered(&actions), .{ .stop_row = 7 }));
+    for ([_]struct { count: usize, width: u16, next: ?u64 }{ .{ .count = 2, .width = 60, .next = 1_721_000 }, .{ .count = 1, .width = 60, .next = 1_780_000 }, .{ .count = 2, .width = 20, .next = null } }) |case| {
+        rows.len = case.count;
+        var sized = ctx;
+        sized.max.width = case.width;
+        _ = try list.widget().draw(sized);
+        try std.testing.expectEqual(case.next, list.next_ms);
+    }
 }
 
 test "background tools list scrolls at either edge and keeps the selection visible on resize" {
