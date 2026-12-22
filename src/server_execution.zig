@@ -10092,7 +10092,7 @@ const HostSchedule = struct {
         id: change_ring.Id,
         binding: ?store_module.AttemptBinding = null,
         history: bool = false,
-        launched: bool = false,
+        began: bool = false,
         requests: usize = 0,
         settled: bool = false,
     };
@@ -10224,7 +10224,7 @@ const HostSchedule = struct {
             },
             .model => if (self.settlement == null) {
                 const session = try self.sessionFor(unit.work.model.input.binding);
-                try std.testing.expect(session.launched and session.requests == 1 and !session.settled);
+                try std.testing.expect(session.began and session.requests == 1 and !session.settled);
                 self.settlement = .{ .proof = unit.lane.pendingTicketForTesting(), .session = session };
             },
             .message => if (self.message == null) {
@@ -10260,7 +10260,7 @@ const HostSchedule = struct {
         while (walk.next()) |slot| {
             const session = try self.sessionFor(slot.provider.owner.binding);
             try std.testing.expect(session.history and storage.durable(self.admission.?));
-            session.launched = true;
+            session.began = true;
         }
     }
 
@@ -10374,7 +10374,7 @@ const HostSchedule = struct {
 
     fn checkAnswers(self: *HostSchedule, storage: *store_module.Store) !void {
         for (self.sessions, markers[0..self.sessions.len]) |session, text| {
-            try std.testing.expect(session.history and session.launched and session.settled);
+            try std.testing.expect(session.history and session.began and session.settled);
             try std.testing.expectEqual(1, session.requests);
             try mysql.expectAnswer(storage, session.binding.?.operation_id, text);
         }
