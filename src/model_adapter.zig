@@ -388,7 +388,6 @@ test "provider interpretation closes failure variants without granting settlemen
         .{ .bytes = "data: " ++ overflow ++ "\n\n", .code = "malformed_provider_output" },
         .{ .bytes = "data: {\"type\":\"error\",\"code\":\"context_length_exceeded\"}\n\n", .code = "provider_context_overflow", .overflow = true },
         .{ .bytes = "data: {\"type\":\"response.output_item.future\"}\n\n", .code = "unsupported_provider_output" },
-        .{ .bytes = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":\"\"}}\n\n", .code = "continuation_unavailable" },
         .{ .bytes = item, .fault = true, .code = "response_metadata_failed" },
         .{ .bytes = item, .limit = 0, .code = "response_metadata_exhausted" },
     };
@@ -4321,6 +4320,9 @@ test "a persistent reasoning compaction replays the items after its last anchor,
 
 test "request preparation replays reasoning continuation without its private reasoning text" {
     const cases = [_]struct { saved: []const u8, replayed: []const u8 }{
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}]}", .replayed = "" },
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":null}", .replayed = "" },
+        .{ .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"\"}", .replayed = "" },
         .{
             .saved = "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"REASONING-TEXT\"},{\"type\":\"reasoning_text\",\"text\":\"more REASONING-TEXT\"}],\"encrypted_content\":\"opaque\",\"status\":\"completed\"}",
             .replayed = "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"visible\"}],\"id\":\"r\",\"encrypted_content\":\"opaque\",\"status\":\"completed\"}",
@@ -4360,7 +4362,8 @@ test "request preparation replays reasoning continuation without its private rea
             "{\"model\":\"model-a\",\"parallel_tool_calls\":true,\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"],\"reasoning\":{\"effort\":\"low\"},\"instructions\":\"\",\"input\":[",
             "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"original\"}]}," ++ declared_bash_json ++ ",",
             case.replayed,
-            ",{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
+            if (case.replayed.len == 0) "" else ",",
+            "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"next\"}]}],\"tools\":[" ++ default_top_tools_json ++ "],\"text\":{\"verbosity\":\"low\"}}",
         });
         defer std.testing.allocator.free(body);
         const expected = try requestGolden(setup.workspace, session.slice(), body);
