@@ -1073,7 +1073,7 @@ test "corpus damage to a later part removes the earlier part's chunks whatever c
 
 test "corpus damage that empties the index queue leaves the next message searchable" {
     const api = @import("../../session_search.zig");
-    const Queue = enum { unread, partial, partial_twice, partial_past_gap, indexed, rebuilding };
+    const Queue = enum { unread, partial, partial_twice, partial_past_gap, indexed, uncounted, rebuilding };
     for (std.enums.values(Queue)) |queue| for ([_]bool{ false, true }) |reopen| {
         errdefer std.debug.print("queue {t}, reopen={}\n", .{ queue, reopen });
         var tmp = std.testing.tmpDir(.{});
@@ -1097,16 +1097,17 @@ test "corpus damage that empties the index queue leaves the next message searcha
                 try std.testing.expect(try storage.catchUpCorpus());
                 if (queue == .partial_past_gap) try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_indexed=0 WHERE slot=1", .{});
             },
-            .indexed => while (try storage.catchUpCorpus()) {},
+            .indexed, .uncounted => while (try storage.catchUpCorpus()) {},
             .rebuilding => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_initial=2 WHERE slot=1", .{}),
         }
         try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication", .{});
+        if (queue == .uncounted) try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_chunk=NULL WHERE slot=1", .{});
         if (reopen) {
             try storage.close();
             try testingStore(&storage, &tmp, std.testing.io);
         }
         while (try storage.catchUpCorpus()) {}
-        if (queue != .indexed) try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT (SELECT count(*) FROM corpus_fts)+corpus_field+corpus_byte_offset+corpus_chunk FROM store WHERE slot=1", .{}));
+        if (queue != .indexed and queue != .uncounted) try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT (SELECT count(*) FROM corpus_fts)+corpus_field+corpus_byte_offset+corpus_chunk FROM store WHERE slot=1", .{}));
         const page = try std.testing.allocator.create(api.Page);
         defer std.testing.allocator.destroy(page);
         for (0..2) |healthy| {

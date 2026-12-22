@@ -498,7 +498,7 @@ const Corpus = struct {
         std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
         std.debug.assert(kind != .label);
         const stmt = try self.cachedStatic("INSERT INTO corpus_publication(key,session_ref,position,kind) " ++
-            "SELECT 1+max(corpus_indexed+(corpus_field+corpus_byte_offset+corpus_chunk>0),coalesce((SELECT max(key) FROM corpus_publication),0)),?1,?2,?3 FROM store WHERE slot=1");
+            "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)+coalesce(corpus_byte_offset,0)+coalesce(corpus_chunk,0)+coalesce(corpus_skipping,0)>0),coalesce((SELECT max(key) FROM corpus_publication),0)),?1,?2,?3 FROM store WHERE slot=1");
         defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
