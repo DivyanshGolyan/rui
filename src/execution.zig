@@ -349,6 +349,8 @@ test "transfer decisions never correlate capture failure or settle request sourc
             try std.testing.expectEqualStrings(expected, decision.fail.codeText(&buffer));
             try std.testing.expect(!decision.fail.answered);
             try std.testing.expectEqual(.permanent, decision.fail.kind);
+            try std.testing.expectEqual(transport_policy.RetryDelay{ .ms = 137 }, decision.fail.rate_limit.?);
+            try std.testing.expect(transferDecision(.{ .response_capture_failed = capture }, response, null).fail.rate_limit == null);
             try std.testing.expect(decision.fail.retry_after_ms == null);
             try std.testing.expect(decision.fail.retry_after_deadline_ms == null);
         }
