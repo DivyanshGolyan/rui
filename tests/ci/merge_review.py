@@ -102,15 +102,17 @@ def reviewer_refusal(api, repo, prior, verdict, head, base):
         return "Review requires a full commit ID."
     if rerolled(prior, verdict, head):
         return REROLLED
+    covered = [verdict]
     if verdict.get("fixed"):
         last = prior[-1] if prior else None
         if (not last or simultaneous(prior) or last["source"] != "interim" or last["clean"] or last.get("fixed")
                 or not full_id(last["head"]) or not ancestor(api, repo, last["head"], verdict["head"])):
             return "--fixed requires a descendant of the immediately preceding posted review with findings."
-        verdict = last
-    read = verdict.get("base")
-    if not full_id(read) or read != base and fork(api, repo, verdict["head"], read) != fork(api, repo, verdict["head"], base):
-        return "The reviewed diff differs on the current base. Request a fresh review."
+        covered.append(last)
+    for each in covered:
+        read = each.get("base")
+        if not full_id(read) or read != base and fork(api, repo, each["head"], read) != fork(api, repo, each["head"], base):
+            return "The reviewed diff differs on the current base. Request a fresh review."
     return None
 
 

@@ -76,9 +76,7 @@ def review_comment(verdict, reviewer, findings):
     else:
         heading, text = f"## {reviewer} review", findings.strip() if findings else "No findings."
     state = {"commit_sha": head, "has_unresolved_findings": not verdict["clean"],
-             "fixed": verdict["fixed"]}
-    if verdict["base"]:
-        state["base"] = verdict["base"]
+             "fixed": verdict["fixed"], "base": verdict["base"]}
     return f"{heading}\n{text}\n<!-- interim-review-state:v1 {json.dumps(state)} -->{REVIEW_FOOTER}"
 
 
@@ -153,7 +151,7 @@ def post_review(api, repo, pr, args, land=land_clean):
     _, prior, ignored = record(pr["number"], repo, api)
     if ignored:
         return 1, ignored[0]
-    verdict = {"head": head, "clean": not findings, "fixed": args.fixed, "base": args.base}
+    verdict = {"head": head, "clean": not findings, "fixed": args.fixed, "base": args.base or pr["base"]["sha"]}
     if reason := reviewer_refusal(api, repo, prior, verdict, head, pr["base"]["sha"]):
         return 1, reason
     body = review_comment(verdict, args.reviewer, findings)

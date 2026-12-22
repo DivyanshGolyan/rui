@@ -87,7 +87,7 @@ class CoverageTest(unittest.TestCase):
                    "reviewThreads": {"totalCount": 0, "nodes": []}, "timelineItems": {"nodes": []}}
         self.status = "ahead"
         self.tree = TREE
-        self.fork = BASE
+        self.forks = {}
         self.compared = []
 
     def api(self, method, path, fields=()):
@@ -102,7 +102,7 @@ class CoverageTest(unittest.TestCase):
         if "/compare/" in path:
             left, right = path.split("?")[0].split("/")[-1].split("...")
             self.compared.append((left, right))
-            fork = {OLD_BASE: BASE, GONE_BASE: GONE_BASE, BASE: self.fork if left == HEAD else BASE}.get(right, left)
+            fork = {OLD_BASE: BASE, GONE_BASE: GONE_BASE, BASE: self.forks.get(left, BASE)}.get(right, left)
             tree = self.tree if left == HEAD else TREE
             return {"status": "identical" if left == right else self.status, "merge_base_commit": {"sha": fork},
                     "base_commit": {"sha": left, "commit": {"tree": {"sha": tree}}}}
@@ -133,7 +133,7 @@ class CoverageTest(unittest.TestCase):
     def test_history_only_followups_need_both_ancestry_and_the_complete_reviewed_change(self):
         self.assertIsNone(self.reason())
         self.assertCountEqual(self.compared, [(REVIEWED, HEAD), (REVIEWED, BASE), (HEAD, BASE)])
-        for field, value in (("tree", "e" * 40), ("tree", None), ("fork", "e" * 40), ("status", "diverged")):
+        for field, value in (("tree", "e" * 40), ("tree", None), ("forks", {HEAD: "e" * 40}), ("status", "diverged")):
             with self.subTest(field=field):
                 old = getattr(self, field)
                 setattr(self, field, value)
@@ -259,10 +259,16 @@ class CoverageTest(unittest.TestCase):
                 self.reviews = [first] if "commit_id" in first else []
                 self.assertEqual(self.reason() is None, accepted)
 
-    def test_a_base_advance_keeps_a_review_only_while_the_reviewed_diff_stays_the_same(self):
-        for fork, accepted in ((BASE, True), ("9" * 40, False)):
-            with self.subTest(fork=fork):
-                self.fork, self.comments = fork, [posted(HEAD, WHEN, base=OLD_BASE)]
+    def test_a_base_advance_keeps_a_verdict_only_while_every_diff_it_rests_on_stays_the_same(self):
+        clean = [posted(HEAD, WHEN, base=OLD_BASE)]
+        corrected = [posted(REVIEWED, WHEN, True, base=OLD_BASE), posted(HEAD, AFTER, fixed=True, base=OLD_BASE)]
+        moved = "9" * 40
+        for comments, forks, accepted in (
+            (clean, {}, True), (clean, {HEAD: moved}, False), (corrected, {}, True),
+            (corrected, {HEAD: moved}, False), (corrected, {REVIEWED: moved}, False),
+        ):
+            with self.subTest(comments=comments, forks=forks):
+                self.comments, self.forks = comments, forks
                 self.assertEqual(self.reason() is None, accepted)
 
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
