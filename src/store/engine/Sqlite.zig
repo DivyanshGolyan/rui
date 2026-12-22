@@ -472,6 +472,7 @@ pub fn searchCorpus(self: *Sqlite, source: *const store_core.Entry, request: *co
 
 const Corpus = struct {
     const stride = search_cursor.stride;
+    const last_key = std.math.maxInt(i64) / stride - 1;
     const wordByte = search_cursor.wordByte;
     const CursorState = search_cursor.Cursor;
     const scan_limit = 128;
@@ -514,7 +515,7 @@ const Corpus = struct {
     };
 
     fn checkpoint(self: *Sqlite) !Checkpoint {
-        const stmt = try self.cachedStatic("SELECT corpus_generation,corpus_indexed,corpus_initial,max(corpus_indexed,corpus_initial,coalesce((SELECT max(key) FROM corpus_publication),0)),corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,store_id FROM store WHERE slot=1");
+        const stmt = try self.cachedStatic("SELECT corpus_generation,corpus_indexed,corpus_initial,coalesce((SELECT max(key) FROM corpus_publication),0),corpus_field,corpus_byte_offset,corpus_chunk,corpus_skipping,store_id FROM store WHERE slot=1");
         defer sqlite.resetCached(stmt);
         if (!try row(stmt)) return error.CorruptStore;
         var result: Checkpoint = .{ .generation = .{}, .indexed = c.sqlite3_column_int64(stmt, 1), .initial = c.sqlite3_column_int64(stmt, 2), .latest = c.sqlite3_column_int64(stmt, 3), .progress = .{
@@ -534,6 +535,8 @@ const Corpus = struct {
         const digest = hash.finalResult();
         result.generation.bytes = std.fmt.bytesToHex(digest[0..16].*, .lower);
         result.generation.len = 32;
+        const partial = @intFromBool(!std.meta.eql(result.progress, .{}));
+        result.latest = @max(result.latest, result.initial, result.indexed +| partial);
         if (!search_cursor.soundCounts(result.indexed, result.initial, result.latest)) return error.CorruptStore;
         return result;
     }
@@ -616,13 +619,13 @@ const Corpus = struct {
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
             const publication = try metadata(self, .next, state.indexed) orelse {
-                try removeChunks(self, state.indexed + 1, state.latest);
+                try removeChunks(self, state.indexed + 1, last_key);
                 state.indexed = state.latest;
                 state.progress = .{};
                 break;
             };
             if (publication.key != state.indexed + 1) {
-                try removeChunks(self, state.indexed + 1, publication.key);
+                try removeChunks(self, state.indexed + 1, last_key);
                 state.indexed = publication.key - 1;
                 state.progress = .{};
             }
