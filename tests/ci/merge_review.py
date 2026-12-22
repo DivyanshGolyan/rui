@@ -87,8 +87,7 @@ def same_change(api, repo, reviewed, head, base):
 
 
 def rerolled(prior, verdict):
-    return verdict["clean"] and any(o["head"] == verdict["head"] and not o["clean"]
-                                    and "interim" in (o["source"], verdict["source"]) for o in prior)
+    return verdict["clean"] and any(o["head"] == verdict["head"] and not o["clean"] for o in prior)
 
 
 def reviewer_refusal(api, repo, prior, verdict, base, changes=()):
