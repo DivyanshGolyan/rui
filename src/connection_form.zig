@@ -56,7 +56,7 @@ pub const Target = struct {
     revision: SavedRevision,
 };
 
-pub const RequestPaths = std.EnumMap(connection.Family, Bounded(endpoint_bytes));
+pub const RequestPaths = std.enums.EnumMap(connection.Family, Bounded(endpoint_bytes));
 
 pub const Screen = union(enum) {
     add,
