@@ -507,7 +507,7 @@ pub const Relist = struct {
                 },
             };
             if (row.pending == null and self.servers.entries[index].link() != .probing and slot.due(now_ms)) {
-                slot.begin();
+                slot.begin(now_ms);
                 self.lock();
                 self.publishViewLocked(index);
                 self.unlock();
@@ -1031,7 +1031,52 @@ fn oneServer(mcp_client: *Transport, name: []const u8, port: u16) !server_mcp_se
     return server;
 }
 
-test "EXR-70 a publish that fails leaves the retry to backoff" {
+test "MCP list freshness waits for a turn after a failed refresh" {
+    try expectTurnRefresh("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", .failed);
+}
+
+test "MCP list freshness spaces zero TTL refreshes by a minute from request start" {
+    try expectTurnRefresh(listReply(&.{"alpha"}), .listed);
+}
+
+fn expectTurnRefresh(reply: []const u8, last: relist.Last) !void {
+    const io = std.testing.io;
+    var client: Transport = undefined;
+    try client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+    var script: @import("mcp/test_server.zig") = .{ .reply = listReply(&.{"alpha"}), .more = &.{ reply, listReply(&.{"beta"}) } };
+    try script.start();
+    defer script.stop();
+    var servers = [_]server_mcp_settings.Server{try oneServer(&client, "docs", script.port)};
+    var owner = try Relist.init(std.testing.allocator, &servers, 1);
+    defer owner.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.testingStoreToolSet(&storage, &tmp, io, null);
+    defer storage.close() catch unreachable;
+
+    _ = owner.ask(0);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 0));
+    owner.access(0);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 5_000));
+    try std.testing.expectEqual(last, owner.status(0).last);
+    try std.testing.expect(try store_module.testing.hasHostTool(&storage, "alpha"));
+    try std.testing.expectEqual(null, owner.wakeAt());
+    for ([_]u64{ 60_000, 64_999 }) |early| {
+        owner.access(early);
+        try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, early));
+        try std.testing.expectEqual(2, script.requests.load(.acquire));
+    }
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 65_000));
+    try std.testing.expectEqual(2, script.requests.load(.acquire));
+    owner.access(65_000);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, &storage, 65_000));
+    try std.testing.expectEqual(3, script.requests.load(.acquire));
+    try std.testing.expect(try store_module.testing.hasHostTool(&storage, "beta"));
+}
+
+test "EXR-70 a reload folded with a stale refresh backs off on publication failure" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
@@ -1058,6 +1103,7 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, deadline));
     try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
     owner.access(deadline);
+    _ = owner.ask(0);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var failure: ?anyerror = null;
     _ = owner.service(&storage, deadline, &failure);

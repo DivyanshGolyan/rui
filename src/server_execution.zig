@@ -8316,7 +8316,26 @@ fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, io: std
     return session;
 }
 
-test "MCP list freshness lets the next turn discover a new tool from a zero ttlMs server" {
+test "MCP list freshness refreshes only when a batch opens a turn" {
+    const Dispatch = struct {
+        var ms: u64 = undefined;
+
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .fromNanoseconds(ms * std.time.ns_per_ms);
+        }
+
+        fn admit(host: *PendingOverflowFixture, kind: store_module.ModelAdmissionKind) !store_module.AttemptBinding {
+            const run = &host.run;
+            const workspace = host.work.value;
+            const preparation = &workspace.lane0.model_preparation;
+            try std.testing.expectEqual(execution_turn.Admission.admitted, admitNewAttempt(run, kind, preparation, &workspace.model_admission));
+            const slot = startedModel(run, lane_zero) orelse return error.ExpectedModel;
+            const binding = slot.model_preparing.binding;
+            preparation.cancel();
+            run.slots.release(slot, &run.shared);
+            return binding;
+        }
+    };
     const io = std.testing.io;
     const testing = store_module.testing;
     var client: @import("mcp/Transport.zig") = undefined;
@@ -8326,7 +8345,8 @@ test "MCP list freshness lets the next turn discover a new tool from a zero ttlM
     const first = ReloadScript.Script.jsonReply(
         \\{"jsonrpc":"2.0","id":1,"result":{"ttlMs":0,"tools":[{"name":"alpha","inputSchema":{"type":"object"}}]}}
     );
-    try server.start(&client, first, &.{listOf(&.{"beta"})});
+    const next = listOf(&.{"beta"});
+    try server.start(&client, first, &.{ next, next, next });
     defer server.script.stop();
     var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &server.servers, 1);
     defer owner.deinit();
@@ -8337,27 +8357,25 @@ test "MCP list freshness lets the next turn discover a new tool from a zero ttlM
     defer host.deinit();
     const run = &host.run;
     const storage = &host.storage;
+    var vtable = io.vtable.*;
+    vtable.now = Dispatch.now;
+    run.shared.io.vtable = &vtable;
     host.execution.relist = &owner;
     run.scratch_budget = host.budget();
     var memos: [3]model_adapter.HistoryMemos.Entry = undefined;
     run.history_memos = .of(&memos, "");
     defer run.history_memos.deinit(io);
     try owner.startup(io, storage, null, null);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, storage, server_mcp_settings.nowMs(io)));
+    Dispatch.ms = server_mcp_settings.nowMs(io);
+    try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, Dispatch.ms));
     try std.testing.expectEqual(@as(usize, 1), server.script.requests.load(.acquire));
     var cwd: [protocol.max_workspace_bytes]u8 = undefined;
     var configure = try testing.completeConfiguration("ttl-config", "", try testing.canonicalCwd(io, &cwd), "model-a");
     configure.configuration.tools = .{};
     const session = (try storage.configure(&configure, .{})).accepted.session;
-    const workspace = host.work.value;
     for ([_][]const u8{ "ttl-first", "ttl-second" }, 0..) |key, turn| {
         try testing.submitTestMessage(storage, &host.tmp, "ttl-input", key, session.slice(), "find beta");
-        const preparation = &workspace.lane0.model_preparation;
-        try std.testing.expectEqual(execution_turn.Admission.admitted, admitNewAttempt(run, .message, preparation, &workspace.model_admission));
-        const slot = startedModel(run, lane_zero) orelse return error.ExpectedModel;
-        const binding = slot.model_preparing.binding;
-        preparation.cancel();
-        run.slots.release(slot, &run.shared);
+        const binding = try Dispatch.admit(host, .message);
         try store_module.settleCallsForTesting(storage, &host.tmp, binding, key, &.{.{
             .item_id = "find",
             .name = "find_tools",
@@ -8371,11 +8389,25 @@ test "MCP list freshness lets the next turn discover a new tool from a zero ttlM
         var text: [512]u8 = undefined;
         const found = try reloadText(storage, session, input.binding.action_id, &text);
         try std.testing.expectEqual(turn == 1, std.mem.indexOf(u8, found, "- beta: ") != null);
-        const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+
+        try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, Dispatch.ms));
+        try std.testing.expectEqual(turn + 2, server.script.requests.load(.acquire));
+        Dispatch.ms += std.time.ms_per_min;
+        const continuation = try Dispatch.admit(host, .tool_continuation);
+        try std.testing.expectEqual(binding.turn_id, continuation.turn_id);
+        try std.testing.expectEqual(null, owner.wakeAt());
+        if (turn == 1) try testing.submitTestMessage(storage, &host.tmp, "join", "join", session.slice(), "continue");
         try testing.settleItemsForTesting(storage, &host.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
-        try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, storage, server_mcp_settings.nowMs(io)));
+        if (turn == 1) {
+            _ = try reloadSession(storage, &host.tmp, io, "new-turn");
+            _ = try storage.dispatchWork(false, run.dispatchCapacity());
+            const joined = try Dispatch.admit(host, .message);
+            try std.testing.expectEqual(binding.turn_id, joined.turn_id);
+            try std.testing.expectEqual(1, run.slots.status().preparing);
+            try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, Dispatch.ms));
+            try std.testing.expectEqual(4, server.script.requests.load(.acquire));
+        }
     }
-    try std.testing.expectEqual(@as(usize, 2), server.script.requests.load(.acquire));
 }
 
 test "a model reload settles in the pass that asks, and a find_tools search finds the tool once its list lands" {
