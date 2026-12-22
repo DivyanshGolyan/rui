@@ -49,19 +49,31 @@ const Line = struct {
     fence: ?Run = null,
     run: Run = .{},
     phase: Phase = .indent,
-    code: bool = false,
+    code: u8 = 0,
+    ticks: u8 = 0,
     last: u8 = '\n',
 
     fn prose(self: *const Line) bool {
-        return self.fence == null and !self.code and !(self.phase == .run and self.run.len >= 3);
+        return self.fence == null and self.openCode() == 0 and !(self.phase == .run and self.run.len >= 3);
+    }
+
+    fn openCode(self: *const Line) u8 {
+        if (self.ticks == 0) return self.code;
+        if (self.code == 0) return self.ticks;
+        return if (self.code == self.ticks) 0 else self.code;
     }
 
     fn see(self: *Line, byte: u8) void {
-        if (byte == '`' and self.last != '`') self.code = !self.code;
+        if (byte == '`') {
+            self.ticks +|= 1;
+        } else if (self.ticks != 0) {
+            self.code = self.openCode();
+            self.ticks = 0;
+        }
         self.last = byte;
         self.phase = switch (self.phase) {
             .indent => switch (byte) {
-                ' ', '\t' => .indent,
+                ' ', '\t', '>', '-', '*', '+', '0'...'9', '.', ')' => .indent,
                 '`', '~' => opened: {
                     self.run = .{ .mark = byte, .len = 1 };
                     break :opened .run;
@@ -78,7 +90,7 @@ const Line = struct {
         if (byte != '\n') return;
         if (self.phase == .closing) self.fence = null;
         self.phase = .indent;
-        self.code = false;
+        self.code = 0;
     }
 
     fn endRun(self: *Line, byte: u8) Phase {
@@ -102,7 +114,7 @@ pub const Filter = struct {
     tail: u16 = 0,
 
     pub fn unchangedPrefix(self: *Filter, bytes: []const u8, boundary: u8) []const u8 {
-        if (self.state != .idle or self.swallow or (self.drop_printable and self.line.phase != .text)) return bytes[0..0];
+        if (self.state != .idle or self.swallow or (self.drop_printable and (self.line.phase != .text or self.line.ticks != 0))) return bytes[0..0];
         const stops: []const u8 = if (self.drop_printable) &.{ lead[0], boundary, open[0], '`', '~', '\n' } else &.{ lead[0], boundary };
         const end = std.mem.indexOfAny(u8, bytes, stops) orelse bytes.len;
         if (self.drop_printable and end != 0) self.line.last = bytes[end - 1];
@@ -382,6 +394,10 @@ test "SUI-167 printable citations are dropped from prose and kept in code" {
         .{ "a 【0†source【2†L3】 b", "a 【0†source b" },
         .{ "`x 【0†source】` 【1†L2】", "`x 【0†source】` " },
         .{ "``【0†source】`` 【1†L2】 b", "``【0†source】`` b" },
+        .{ "``a ` 【0†source】`` 【1†L2】 b", "``a ` 【0†source】`` b" },
+        .{ "- ```\n  【0†source】\n  ```\n【0†source】 d", "- ```\n  【0†source】\n  ```\nd" },
+        .{ "> 1. ~~~\n【0†source】\n~~~\n【0†source】 d", "> 1. ~~~\n【0†source】\n~~~\nd" },
+        .{ "12 【0†source】 d", "12 d" },
         .{ "`unclosed 【0†source】\nb 【1†L2】 c", "`unclosed 【0†source】\nb c" },
         .{ "```\na 【0†source】\n```\nb 【1†L2】 c", "```\na 【0†source】\n```\nb c" },
         .{ "~~~\n【0†source】\n```\n【0†source】\n~~~\n【0†source】 d", "~~~\n【0†source】\n```\n【0†source】\n~~~\nd" },
