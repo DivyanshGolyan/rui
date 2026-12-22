@@ -7,7 +7,7 @@ import threading
 from control_fixture import configure, inspect_execution, message, observe, start_host, successful_sse, raw_request
 import host_process
 from host_fixture import conversation_rows, dispose_endpoint, request, row_kind
-from host_process import canonical_fixture_root, stop_process, TestHTTPServer, wait_for
+from host_process import canonical_fixture_root, stop_host_cleanly, stop_process, TestHTTPServer, wait_for
 
 
 def whole_stream_shape(length):
@@ -72,7 +72,7 @@ def whole_stream_shape(length):
                 head, _ = request(fields["socket"], store, "/v1/activity-content", "activity_content", session, **(identity | changes))
                 assert head.startswith(f"HTTP/1.1 {status} ".encode()), head
             wait_for(lambda: inspect_execution(store, session)["custody_occupied"] == "0", "stream producer cleanup")
-            stop_process(process)
+            stop_host_cleanly(process)
             process = None
             with sqlite3.connect(store / "rui.sqlite3") as database:
                 if length:

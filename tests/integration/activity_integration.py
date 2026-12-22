@@ -19,7 +19,7 @@ from host_process import wait_for
 from host_fixture import host_resources, idle_resources, provider_connections
 from model_fixture import sse_tool_calls
 import host_process
-from host_process import TestHTTPServer, canonical_fixture_root, retain_failure_state, stop_process
+from host_process import TestHTTPServer, canonical_fixture_root, retain_failure_state, stop_host_cleanly, stop_process
 from one_reply import one_reply
 
 CALLER = pathlib.Path(sys.argv[2]).resolve()
@@ -239,7 +239,7 @@ def main():
                          "reader FD restoration")
             print("activity repeated-reader idle Linux RSS/FDs:", before_reads, host_resources(process.pid))
             print("activity retained-idle Linux RSS/FDs:", baseline, host_resources(process.pid))
-            stop_process(process)
+            stop_host_cleanly(process)
             process = None
             saved = sqlite3.connect(":memory:")
             with sqlite3.connect(store / "rui.sqlite3") as db: db.backup(saved)
