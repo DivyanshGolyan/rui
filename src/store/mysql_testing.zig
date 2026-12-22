@@ -3836,7 +3836,7 @@ fn awaitToolSetWait(holder: *store_core.Lane, waiter: *store_core.Lane) !void {
 
 fn checkToolSet(storage: *Store, comptime column: []const u8, expected: []const []const u8) !void {
     const id = try testing.queryU64(storage, "SELECT " ++ column ++ " FROM session_revision LIMIT 1", .{});
-    try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(DISTINCT " ++ column ++ ") FROM session_revision", .{}));
+    try std.testing.expectEqual(0, try testing.queryU64(storage, "SELECT count(*) FROM session_revision WHERE " ++ column ++ " IS NULL OR " ++ column ++ "<>?1", .{id}));
     try std.testing.expectEqual(expected.len, try testing.queryU64(storage, "SELECT member_count FROM tool_set WHERE tool_set_id=?1", .{id}));
     try std.testing.expectEqual(expected.len, try testing.queryU64(storage, "SELECT count(*) FROM tool_set_member WHERE tool_set_id=?1", .{id}));
     for (expected, 0..) |name, ordinal| {
