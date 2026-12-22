@@ -2287,7 +2287,7 @@ fn relistWaitMs(run: *Run) u64 {
 }
 
 fn awaitDispatchWake(run: *Run, timeout_ms: u32) void {
-    run.shared.lifecycle.awaitDispatchWake(timeout_ms);
+    run.shared.lifecycle.awaitDispatchWake(timeout_ms, &.{});
 }
 
 fn serviceSignIns(run: *Run) bool {
@@ -7390,14 +7390,14 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
 
     stall.open.set(io);
-    host.lifecycle.awaitDispatchWake(5000);
+    host.lifecycle.awaitDispatchWake(5000, &.{});
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     for (0..16) |_| {
         if (storage.mailState().parked == null) break;
         host.lifecycle.resetDispatchWake();
         if (try native.pollMail()) continue;
         if (storage.mailState().parked == null) break;
-        host.lifecycle.awaitDispatchWake(5000);
+        host.lifecycle.awaitDispatchWake(5000, &.{});
         try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     }
     try std.testing.expectEqual(1, try testing.queryU64(&storage, delivered, .{}));
@@ -7524,13 +7524,13 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
 
     stall.open.set(io);
-    host.lifecycle.awaitDispatchWake(5000);
+    host.lifecycle.awaitDispatchWake(5000, &.{});
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     for (0..16) |_| {
         host.lifecycle.resetDispatchWake();
         if (try native.pollMail()) continue;
         if (storage.mailState().parked == null) break;
-        host.lifecycle.awaitDispatchWake(5000);
+        host.lifecycle.awaitDispatchWake(5000, &.{});
         try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     }
     try std.testing.expectEqual(1, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));

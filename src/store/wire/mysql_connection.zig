@@ -1,3 +1,4 @@
+const DispatchWake = @import("../../DispatchWake.zig");
 const std = @import("std");
 pub const metrics_enabled = !@import("builtin").is_test and @import("build_options").store_metrics_prefix.len != 0;
 const metered = metrics_enabled or @import("builtin").is_test;
@@ -118,7 +119,7 @@ pub const Connection = struct {
     meter: if (metered) ?Meter else void,
     inbox: [mysql.receive_buffer_min]u8,
     overflow: ?[]u8,
-    probe: ?struct { client: mysql.Client, consumed: usize },
+    probe: ?struct { client: mysql.Client, consumed: usize, deadline_ns: u64 },
     in_start: usize,
     in_end: usize,
     send_buffer: [prefix_len + batch_bytes]u8,
@@ -275,48 +276,60 @@ pub const Connection = struct {
     pub fn arrived(self: *Connection) Error!bool {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
-        if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0 };
+        if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0, .deadline_ns = DispatchWake.afterMs(self.deadline_ms) };
         const probe = &self.probe.?;
         while (true) {
             var rest: []const u8 = self.receiveBuffer()[self.in_start + probe.consumed .. self.in_end];
             if (try probe.client.scanAnswer(&rest)) return true;
             probe.consumed = self.in_end - self.in_start - rest.len;
-            if (!try self.fillWith(.now)) return false;
+            if (!try self.fillWith(.now)) {
+                if (DispatchWake.nowNs() >= probe.deadline_ns) return error.DeadlineExceeded;
+                return false;
+            }
         }
     }
 
     pub fn awaitReadable(self: *Connection) Error!void {
         if (self.lost) return error.ConnectionLost;
-        errdefer self.lost = true;
-        try self.wait(std.c.POLL.IN);
+        try awaitAnyReadable(&.{self}, .{});
     }
 
-    pub const max_awaited = 16;
+    pub const max_awaited = @import("../../store_slice.zig").max_count;
 
-    pub fn awaitAnyReadable(connections: []const *Connection) Error!void {
-        std.debug.assert(connections.len > 0 and connections.len <= max_awaited);
-        var fds: [max_awaited]std.c.pollfd = undefined;
-        var deadline_ms = connections[0].deadline_ms;
-        for (connections, fds[0..connections.len]) |connection, *fd| {
-            std.debug.assert(!connection.lost and connection.probe != null);
-            fd.* = .{ .fd = connection.fd, .events = std.c.POLL.IN, .revents = 0 };
-            deadline_ms = @min(deadline_ms, connection.deadline_ms);
+    pub fn awaitAnyReadable(connections: []const *Connection, initial: DispatchWake.Wait) Error!void {
+        std.debug.assert(connections.len <= max_awaited);
+        var interest = initial;
+        for (connections) |connection| {
+            std.debug.assert(!connection.lost);
+            interest.add(connection.fd, std.c.POLL.IN, connection.probe.?.deadline_ns);
         }
-        errdefer for (connections) |connection| {
-            connection.lost = true;
-        };
         if (comptime metered) {
             for (connections) |connection| {
                 if (connection.meter) |*meter| {
                     if (meter.wait_ns) |wait_ns| {
                         const started = std.Io.Clock.awake.now(meter.io);
                         defer wait_ns.* += @intCast(started.durationTo(std.Io.Clock.awake.now(meter.io)).toNanoseconds());
-                        return pollFds(fds[0..connections.len], deadline_ms);
+                        return pollAnswers(&interest, connections);
                     }
                 }
             }
         }
-        return pollFds(fds[0..connections.len], deadline_ms);
+        return pollAnswers(&interest, connections);
+    }
+
+    fn pollAnswers(interest: *DispatchWake.Wait, connections: []const *Connection) Error!void {
+        if (interest.poll() catch |err| {
+            for (connections) |connection| connection.lost = true;
+            return err;
+        }) return;
+        const now = DispatchWake.nowNs();
+        var expired = false;
+        for (connections) |connection| {
+            if (connection.probe.?.deadline_ns > now) continue;
+            connection.lost = true;
+            expired = true;
+        }
+        if (expired) return error.DeadlineExceeded;
     }
 
     pub fn batchRoom(self: *const Connection) usize {
@@ -606,17 +619,9 @@ pub const Connection = struct {
     }
 
     fn pollReady(self: *Connection, events: i16) Error!void {
-        var fds = [_]std.c.pollfd{.{ .fd = self.fd, .events = events, .revents = 0 }};
-        return pollFds(&fds, self.deadline_ms);
-    }
-
-    fn pollFds(fds: []std.c.pollfd, deadline_ms: u32) Error!void {
-        while (true) {
-            const ready = std.c.poll(fds.ptr, @intCast(fds.len), @intCast(@min(deadline_ms, std.math.maxInt(c_int))));
-            if (ready > 0) return;
-            if (ready == 0) return error.DeadlineExceeded;
-            if (std.posix.errno(ready) != .INTR) return error.ConnectionLost;
-        }
+        var interest: DispatchWake.Wait = .{};
+        interest.add(self.fd, events, DispatchWake.afterMs(self.deadline_ms));
+        if (!try interest.poll()) return error.DeadlineExceeded;
     }
 
     fn sendRaw(self: *Connection, bytes: []const u8) Error!void {
@@ -1269,7 +1274,7 @@ test "an answer on one of two connections wakes the wait, and the other keeps wa
         var lanes = [_]*Connection{ quiet, answering };
         std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         while (!(answering.arrived() catch |err| break :drive err)) {
-            Connection.awaitAnyReadable(&lanes) catch |err| break :drive err;
+            Connection.awaitAnyReadable(&lanes, .{}) catch |err| break :drive err;
         }
         std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         break :drive {};
@@ -1314,7 +1319,7 @@ test "a lost connection fails only its lane in the wait" {
         std.testing.expect(!(closing.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         close_now.set(std.testing.io);
-        Connection.awaitAnyReadable(&lanes) catch |err| break :drive err;
+        Connection.awaitAnyReadable(&lanes, .{}) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, closing.arrived()) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!holding.lost) catch |err| break :drive err;
@@ -1325,7 +1330,7 @@ test "a lost connection fails only its lane in the wait" {
     try driven;
 }
 
-test "a silent deadline loses every lane in the wait" {
+test "a silent deadline loses only the expired lane across dispatch wakes" {
     const query = mysql.cached_tcp.chunks[3][1];
     var release: std.Io.Event = .unset;
     const steps = cached_login ++ [_]Peer.Step{ .{ .expect = query }, .{ .hold = &release }, .close };
@@ -1352,15 +1357,29 @@ test "a silent deadline loses every lane in the wait" {
         openCached(second, second_path, 10_000) catch |err| break :drive err;
         defer second.close();
         first.deadline_ms = 20;
-        second.deadline_ms = 20;
+        second.deadline_ms = 10_000;
         first.query(query[5..]) catch |err| break :drive err;
         second.query(query[5..]) catch |err| break :drive err;
         var lanes = [_]*Connection{ first, second };
         std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
-        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes)) catch |err| break :drive err;
+        var wake = DispatchWake.init() catch |err| break :drive err;
+        defer wake.deinit();
+        const deadline = first.probe.?.deadline_ns;
+        for (1..3) |count| {
+            wake.reset();
+            const pending = wake.waitUntil(DispatchWake.afterMs(10_000));
+            wake.signal();
+            Connection.awaitAnyReadable(lanes[0..count], pending) catch |err| break :drive err;
+            std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+            std.testing.expectEqual(deadline, first.probe.?.deadline_ns) catch |err| break :drive err;
+        }
+        wake.reset();
+        Connection.awaitAnyReadable(&lanes, wake.waitUntil(DispatchWake.nowNs())) catch |err| break :drive err;
+        std.testing.expect(!first.lost and !second.lost) catch |err| break :drive err;
+        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes, wake.waitUntil(DispatchWake.afterMs(10_000)))) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, first.arrived()) catch |err| break :drive err;
-        std.testing.expectError(error.ConnectionLost, second.arrived()) catch |err| break :drive err;
+        std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         break :drive {};
     };
     try first_peer.join();

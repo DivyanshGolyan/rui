@@ -1,3 +1,4 @@
+const DispatchWake = @import("../../DispatchWake.zig");
 const std = @import("std");
 const write_batch = @import("../write_batch.zig");
 const timing = @import("../ticket_timing.zig");
@@ -619,6 +620,16 @@ pub fn awaitAny(lanes: []const *Mysql) Settled {
     return awaitLanes(lanes);
 }
 
+pub fn awaitDispatch(lanes: []const *Mysql, wait: DispatchWake.Wait) void {
+    var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
+    for (lanes, connections[0..lanes.len]) |lane, *connection| {
+        if (lane.state.pass_settled) return;
+        connection.* = &lane.state.connection;
+        if (connection.*.arrived() catch return) return;
+    }
+    wire.Connection.awaitAnyReadable(connections[0..lanes.len], wait) catch {};
+}
+
 fn awaitLanes(lanes: []const *Mysql) Settled {
     var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
     for (lanes, connections[0..lanes.len]) |lane, *connection| connection.* = &lane.state.connection;
@@ -627,7 +638,7 @@ fn awaitLanes(lanes: []const *Mysql) Settled {
             const arrived = lane.answered() catch |err| return .{ .lane = index, .failure = err };
             if (arrived) return .{ .lane = index, .failure = null };
         }
-        wire.Connection.awaitAnyReadable(connections[0..lanes.len]) catch {};
+        wire.Connection.awaitAnyReadable(connections[0..lanes.len], .{}) catch {};
     }
 }
 
@@ -1567,4 +1578,37 @@ test "mysql reconnect login owns its credentials even with ssl-ca trust" {
     try std.testing.expectEqualStrings("secret", options.password);
     try std.testing.expectEqualStrings("db", options.database);
     try std.testing.expect(options.address.tcp_tls.trust == .system);
+}
+
+test "dispatch poll probes a TLS answer already buffered off the socket" {
+    var environ = try std.testing.environ.createMap(std.testing.allocator);
+    defer environ.deinit();
+    const text = environ.get("RUI_TEST_MYSQL_TLS_URL") orelse return error.SkipZigTest;
+    const url = try @import("../../mysql_url.zig").create(std.testing.allocator, text);
+    defer url.destroy();
+    const state = try createState(null, std.testing.io);
+    defer destroyState(state);
+    var lane: Mysql = .{ .state = state };
+    var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer refusal.deinit();
+    const connection = &state.connection;
+    try connection.open(url.options(), &refusal.writer);
+    defer connection.close();
+    try std.testing.expect(connection.tls_active);
+    var wake = try DispatchWake.init();
+    defer wake.deinit();
+    try connection.query("SELECT 7");
+    var socket_wait: DispatchWake.Wait = .{};
+    socket_wait.add(connection.fd, std.c.POLL.IN, DispatchWake.afterMs(10_000));
+    try std.testing.expect(try socket_wait.poll());
+    const bytes = std.c.recv(connection.fd, connection.cipher_in[connection.cipher_len..].ptr, connection.cipher_in.len - connection.cipher_len, 0);
+    try std.testing.expect(bytes > 0);
+    connection.cipher_len += @intCast(bytes);
+    const deadline = DispatchWake.afterMs(10_000);
+    while (true) {
+        awaitDispatch(&.{&lane}, wake.waitUntil(deadline));
+        try std.testing.expect(DispatchWake.nowNs() < deadline);
+        if (try connection.arrived()) break;
+    }
+    try std.testing.expectEqual(@as(u64, 7), try @import("../mysql_testing.zig").readU64(connection));
 }

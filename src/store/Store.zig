@@ -801,6 +801,14 @@ pub const Store = struct {
         self.notifyDispatch();
     }
 
+    pub const WaitingLane = Lane;
+
+    pub fn awaitDispatch(waiting: []const *WaitingLane, wait: DispatchWake.Wait) void {
+        var pending: [K]*Mysql = undefined;
+        for (waiting, pending[0..waiting.len]) |lane, *slot| slot.* = &lane.engine.mysql;
+        Mysql.awaitDispatch(pending[0..waiting.len], wait);
+    }
+
     pub fn setCommitWake(self: *Store, target: ?*DispatchWake) void {
         const slot = self.commitWake();
         defer slot.unlock(self.io);

@@ -522,10 +522,9 @@ pub const Lifecycle = struct {
         return self.dispatch_wake.isSet();
     }
 
-    pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32) void {
+    pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32, waiting: []const *store_module.Store.WaitingLane) void {
         if (comptime @import("builtin").is_test) if (self.testing_wait) |hook| return hook.run(hook.context);
-        var wait = self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms));
-        _ = wait.poll() catch return;
+        store_module.Store.awaitDispatch(waiting, self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms)));
     }
 
     pub fn connectDispatchWake(self: *Lifecycle, store: *store_module.Store) void {
