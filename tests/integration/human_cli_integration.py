@@ -1320,7 +1320,7 @@ def provider_line_cases():
         assert scripted.returncode == 6 and "[store_unavailable]" in scripted.stderr, scripted
         assert "Welcome to Rui" not in scripted.stdout and "Provider: [c]" not in scripted.stdout
         assert not (no_tty / ".config").exists() and not (no_tty / "store").exists()
-        for choice in ("codex", "ready-key", "key"):
+        for choice, name in (("codex", "codex"), ("ready-key", "openai"), ("key", "openai"), ("custom", "custom")):
             home = state / choice
             config = home / ".config/rui"
             config.mkdir(parents=True, mode=0o700)
@@ -1328,7 +1328,7 @@ def provider_line_cases():
                 codex_fixture.credentials(config / "codex.json")
                 (config / "openai.key").write_text("fixture-provider-choice-key\n")
                 (config / "openai.key").chmod(0o600)
-            selected_store = home / "store" if choice in ("key", "ready-key") else store
+            selected_store = store if choice == "codex" else home / "store"
             master, slave = open_pty()
             original = termios.tcgetattr(slave)
             caller = None
@@ -1353,38 +1353,50 @@ def provider_line_cases():
                         reuse_chatgpt(master)
                     overview_frame(master, overview_title)
                     if choice == "codex":
-                        assert "connection=codex\n" in (config / "preferences").read_text()
+                        assert f"connection={name}\n" in (config / "preferences").read_text()
                     else:
-                        assert not (config / "preferences").exists()
-                        entry = next(item for item in json.loads((selected_store / "host.json").read_text())["connections"] if item["name"] == "openai")
-                        assert entry["credential"]["kind"] == "key" and entry["credential"]["source"]["kind"] == "file", entry
-                        key_path = pathlib.Path(entry["credential"]["source"]["path"])
-                        assert key_path.is_absolute() and key_path.is_relative_to(selected_store)
-                        assert key_path.read_text() == "fixture-provider-choice-key\n"
-                        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+                        assert not (selected_store / "host.json").exists()
                     assert (key_file.read_bytes(), key_file.stat().st_mtime_ns) == key_before
                 else:
                     offered = provider_prompt(master)
                     assert "OpenAI API key" in offered and "Custom connection" in offered and "Provider: [c]" not in offered, offered
-                    sign_in_focus(master, b"\x1b[C", "ChatGPT", "OpenAI API key")
-                    os.write(master, b"\r")
-                    await_screen(master, "Connect with an API key")
+                    if choice == "custom":
+                        sign_in_focus(master, b"\x1b[A", "ChatGPT", "Custom connection")
+                        os.write(master, b"\r")
+                        await_screen(master, "Connect with an API key")
+                        os.write(master, b"https://custom.invalid/v1")
+                        read_terminal(master, "custom.invalid/v1")
+                        sign_in_focus(master, b"\t", "Base URL", "API key")
+                    else:
+                        sign_in_focus(master, b"\x1b[C", "ChatGPT", "OpenAI API key")
+                        os.write(master, b"\r")
+                        assert "Base URL" not in await_screen(master, "Connect with an API key")
                     sign_in_focus(master, b"\t\t", "API key", "[ Connect ]")
                     os.write(master, b"\r")
                     read_terminal(master, "Enter one API key")
                     os.write(master, b"sk-screen-secret")
                     masked = read_terminal(master, "****************")
                     assert "sk-screen-secret" not in masked, masked
-                    sign_in_focus(master, b"\t\t", "API key", "[ Connect ]")
+                    if choice == "custom":
+                        sign_in_focus(master, b"\t", "API key", "Model ID")
+                        os.write(master, b"fixture-model")
+                        read_terminal(master, "fixture-model")
+                        sign_in_focus(master, b"\t", "Model ID", "[ Connect ]")
+                    else:
+                        sign_in_focus(master, b"\t\t", "API key", "[ Connect ]")
                     os.write(master, b"\r")
                     overview_frame(master, overview_title)
-                    entry = next(item for item in json.loads((selected_store / "host.json").read_text())["connections"] if item["name"] == "openai")
+                    entry = next(item for item in json.loads((selected_store / "host.json").read_text())["connections"] if item["name"] == name)
+                    assert entry["base_url"] == ("https://custom.invalid/v1" if choice == "custom" else "https://api.openai.com/v1")
+                    if choice == "custom":
+                        assert entry["formats"][0]["dialect"] == "openai-responses/2"
                     assert entry["credential"]["kind"] == "key" and entry["credential"]["source"]["kind"] == "file", entry
                     key_path = pathlib.Path(entry["credential"]["source"]["path"])
                     assert key_path.is_absolute() and key_path.is_relative_to(selected_store)
                     assert key_path.read_text() == "sk-screen-secret\n"
                     assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
                     assert not (config / "openai.key").exists()
+                if choice != "codex":
                     assert not (config / "preferences").exists()
                 os.write(master, b"\x03")
                 output, errors = terminal_exit(caller, master)
@@ -1395,7 +1407,7 @@ def provider_line_cases():
             finally:
                 dispose_all(lambda: stop_process(caller, timeout=5) if caller is not None else None,
                             lambda: run(home, "host", "pause", "--store", selected_store)
-                            if choice in ("key", "ready-key") and selected_store.exists() else None,
+                            if choice != "codex" and selected_store.exists() else None,
                             lambda: close_pty(master), lambda: close_pty(slave))
         assert endpoint.requests == [], endpoint.requests
         completed = True
