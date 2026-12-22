@@ -979,9 +979,9 @@ pub const Transfer = struct {
         };
     }
 
-    pub fn partialResponse(self: *const Transfer) struct { file: std.Io.File, length: u64 } {
+    pub fn capturedResponse(self: *const Transfer) struct { file: std.Io.File, length: u64 } {
         std.debug.assert(self.response_owned);
-        return .{ .file = self.response.file, .length = self.stream.responseLength() };
+        return .{ .file = self.response.file, .length = if (self.response.readonly == null) self.response.length else self.stream.responseLength() };
     }
 
     pub fn requestId(self: *const Transfer) []const u8 {
