@@ -18,8 +18,9 @@ class TrustedMainTest(unittest.TestCase):
                                        cwd=self.root, text=True).strip()
 
     def test_single_and_batch_reads_preserve_the_common_ancestors_files(self):
-        files = {"empty": "", "a b": "  café\r\n\n", "line\nbreak": "no newline"}
+        files = {"empty": "", "a b": "  café\r\n\n", "line\nbreak": "no newline", "replaced/file": "inside"}
         for path, text in files.items():
+            (self.root / path).parent.mkdir(exist_ok=True)
             (self.root / path).write_bytes(text.encode())
         (self.root / "binary").write_bytes(b"\xff")
         self.git("add", ".")
@@ -37,7 +38,8 @@ class TrustedMainTest(unittest.TestCase):
         self.assertEqual(trusted_main.sources(self.root, base, lambda path: path != "binary"), files)
         for path, text in files.items():
             self.assertEqual(trusted_main.text(self.root, base, path), text)
-        self.assertIsNone(trusted_main.text(self.root, base, "added"))
+        for absent in ("added", "replaced"):
+            self.assertIsNone(trusted_main.text(self.root, base, absent))
         self.assertEqual(trusted_main.blob(self.root, base, "binary"), b"\xff")
 
     def test_an_unreadable_blob_is_not_an_absent_file(self):

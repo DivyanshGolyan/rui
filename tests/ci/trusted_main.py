@@ -15,9 +15,10 @@ def missing(base, subject):
 
 
 def blob(root, base, path) -> bytes | None:
-    if not git(root, "--literal-pathspecs", "ls-tree", "-z", base, "--", path):
+    entry = git(root, "--literal-pathspecs", "ls-tree", "-z", base, "--", path).split()
+    if entry[1:2] != [b"blob"]:
         return None
-    return git(root, "cat-file", "blob", f"{base}:{path}")
+    return git(root, "cat-file", "blob", entry[2].decode())
 
 
 def text(root, base, path) -> str | None:
