@@ -262,27 +262,27 @@ test "a retry counts down whole seconds to its due time and never shows zero bef
 }
 
 test "work clock deadlines match the first change of the displayed duration" {
-    const Case = struct { now: u64, state: WorkState, next: ?u64 };
+    const Case = struct { at_ms: u64, state: WorkState, next: ?u64 };
     const retry: WorkState = .{ .retrying = .{ .since = 1, .due_at_ms = 10_325, .attempt = 1, .cause = .{} } };
     for ([_]Case{
-        .{ .now = 8_901, .state = .{ .working = .{ .since = 1 } }, .next = 9_000 },
-        .{ .now = 8_901, .state = .{ .working = .{ .since = 10 } }, .next = 11_000 },
-        .{ .now = 59_999, .state = .{ .bash = .{ .since = 0, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .next = 60_000 },
-        .{ .now = 61_000, .state = .{ .pending = .{ .since = 1 } }, .next = 62_000 },
-        .{ .now = 7_504_999, .state = .{ .approval = .{ .since = 3 } }, .next = 7_563_000 },
-        .{ .now = 86_405_000, .state = .{ .working = .{ .since = 2 } }, .next = 90_002_000 },
-        .{ .now = 1_000 * 86_400_000, .state = .{ .working = .{ .since = 0 } }, .next = null },
-        .{ .now = 8_325, .state = retry, .next = 9_325 },
-        .{ .now = 9_324, .state = retry, .next = 9_325 },
-        .{ .now = 9_325, .state = retry, .next = 10_325 },
-        .{ .now = 10_325, .state = retry, .next = 11_000 },
-        .{ .now = 1_500, .state = .{ .retrying = .{ .since = 1, .due_at_ms = 7_503_325, .attempt = 1, .cause = .{} } }, .next = 4_325 },
-        .{ .now = 1_000, .state = .{ .stopping = .{ .since = 1 } }, .next = null },
+        .{ .at_ms = 8_901, .state = .{ .working = .{ .since = 1 } }, .next = 9_000 },
+        .{ .at_ms = 8_901, .state = .{ .working = .{ .since = 10 } }, .next = 11_000 },
+        .{ .at_ms = 59_999, .state = .{ .bash = .{ .since = 0, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .next = 60_000 },
+        .{ .at_ms = 61_000, .state = .{ .pending = .{ .since = 1 } }, .next = 62_000 },
+        .{ .at_ms = 7_504_999, .state = .{ .approval = .{ .since = 3 } }, .next = 7_563_000 },
+        .{ .at_ms = 86_405_000, .state = .{ .working = .{ .since = 2 } }, .next = 90_002_000 },
+        .{ .at_ms = 1_000 * 86_400_000, .state = .{ .working = .{ .since = 0 } }, .next = null },
+        .{ .at_ms = 8_325, .state = retry, .next = 9_325 },
+        .{ .at_ms = 9_324, .state = retry, .next = 9_325 },
+        .{ .at_ms = 9_325, .state = retry, .next = 10_325 },
+        .{ .at_ms = 10_325, .state = retry, .next = 11_000 },
+        .{ .at_ms = 1_500, .state = .{ .retrying = .{ .since = 1, .due_at_ms = 7_503_325, .attempt = 1, .cause = .{} } }, .next = 4_325 },
+        .{ .at_ms = 1_000, .state = .{ .stopping = .{ .since = 1 } }, .next = null },
     }) |case| {
-        const line = of(&test_words, &case.state, null, case.now).?;
+        const line = of(&test_words, &case.state, null, case.at_ms).?;
         try std.testing.expectEqual(case.next, line.next_ms);
         if (case.next) |at| {
-            const text = try std.testing.allocator.dupe(u8, try conversation(case.state, case.now));
+            const text = try std.testing.allocator.dupe(u8, try conversation(case.state, case.at_ms));
             defer std.testing.allocator.free(text);
             try std.testing.expectEqualStrings(text, try conversation(case.state, at - 1));
             try std.testing.expect(!std.mem.eql(u8, text, try conversation(case.state, at)));
