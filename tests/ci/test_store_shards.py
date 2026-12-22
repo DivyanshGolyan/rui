@@ -244,6 +244,43 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
                          {"prepares": 1, "migrations": 1, "conformance": 1})
 
+    def test_hub_reached_modules_run_their_quick_and_unrecorded_tests_on_mysql_or_whole_when_unresolved(self):
+        times = json.loads((ROOT / "tests/ci/unit_store_mysql_times.json").read_text(encoding="utf-8"))
+        hub = {name: seconds for name, seconds in times.items() if name.startswith("store.tests.tool_set.")}
+        quick = next(name for name, seconds in hub.items() if seconds < 1)
+        slow = next(name for name, seconds in hub.items() if seconds >= 1)
+        full = next(name for name, seconds in times.items() if name.startswith("store.archive_tests.") and seconds >= 1)
+        unrecorded = "store.tests.tool_set.test.not measured yet"
+        ran = self.directory / "ran"
+        text = (
+            "if os.environ.get('RUI_TEST_MYSQL_SOCKET'):\n"
+            "    listed = os.environ.get('RUI_UNIT_NAMES')\n"
+            "    data = open(listed, 'rb').read() if listed else b''\n"
+            "    chosen = []\n"
+            "    while data:\n"
+            "        size = struct.unpack_from('<I', data)[0]\n"
+            "        chosen.append(data[4:4 + size].decode())\n"
+            "        data = data[4 + size:]\n"
+            "    import json\n"
+            f"    open({str(ran)!r}, 'w').write(json.dumps([os.environ.get('RUI_UNIT_ONLY'), chosen]))\n"
+            "    open(os.environ['RUI_TEST_MYSQL_RECORD'], 'w').write('prepares=1 migrations=1 conformance=1\\n')\n"
+            f"names = {[quick, slow, full, unrecorded]!r}\n"
+            "for index, name in enumerate(names, 1): print(f'{index}/{len(names)} {name}...OK', flush=True)\n")
+        selection = "store.archive_tests. ~store.tests.tool_set."
+        cases = (("resolved", "", [None, [quick, full, unrecorded]]),
+                 ("no inventory", "    if 'RUI_UNIT_SHARD' not in os.environ: raise SystemExit(3)\n",
+                  ["store.archive_tests. store.tests.tool_set.", []]))
+        for name, failure, expected in cases:
+            with self.subTest(case=name):
+                self.script(text, names=[quick, slow, full, unrecorded])
+                listing = "if '--listen=-' in sys.argv:\n"
+                self.binary.write_text(self.binary.read_text().replace(listing, listing + failure, 1))
+                env = dict(os.environ, RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
+                           RUI_TEST_MYSQL_RECORD=str(self.directory / "record"), RUI_STORE_MYSQL_ONLY=selection)
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(shards.run(self.binary, [], 60, "run", env), 0)
+                self.assertEqual(json.loads(ran.read_text()), expected)
+
     def test_scoped_sqlite_failure_clears_the_previous_mysql_proof(self):
         record = self.directory / "record"
         proof = Path(shards.live_engines.accepted(str(record)))

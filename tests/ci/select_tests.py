@@ -1179,18 +1179,43 @@ def has_mysql_leg(source):
 
 MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.session.")
 STORE_TESTS = "src/store/tests/"
+MYSQL_HUB_IMPORTERS = 20
+MYSQL_QUICK_SECONDS = 1
+MYSQL_QUICK = "~"
+STORE_TESTS_OWN = ("store.tests.test.", "store.tests.test_")
 
 
 def store_module(path):
     return path[len("src/"):-len(".zig")].replace("/", ".") + "."
 
 
+def importing_tests(path, tests):
+    name = Path(path).name
+    return [test for test, source in tests.items() if f'/{name}"' in source or f'"{name}"' in source]
+
+
 def mysql_test_modules(paths, root=ROOT):
     changed = [path for path in paths if path.startswith("src/store/") and path.endswith(".zig")]
-    names = {'/' + Path(path).name + '"' for path in changed} | {'"' + Path(path).name + '"' for path in changed}
-    importers = [str(test.relative_to(root)) for test in sorted((root / STORE_TESTS).glob("*.zig"))
-                 if any(name in test.read_text(encoding="utf-8") for name in names)] if names else []
-    return sorted({store_module(path) for path in [*changed, *importers]} | set(MYSQL_ALWAYS))
+    tests = {str(test.relative_to(root)): test.read_text(encoding="utf-8")
+             for test in sorted((root / STORE_TESTS).glob("*.zig"))} if changed else {}
+    full, quick = set(changed), set()
+    for path in changed:
+        importers = importing_tests(path, tests)
+        (quick if len(importers) >= MYSQL_HUB_IMPORTERS else full).update(importers)
+    full = {store_module(path) for path in full} | set(MYSQL_ALWAYS)
+    if "store.tests." in full:
+        full = full - {"store.tests."} | set(STORE_TESTS_OWN)
+    quick = {store_module(path) for path in quick} - full
+    return sorted(full) + [MYSQL_QUICK + module for module in sorted(quick)]
+
+
+def mysql_test_names(selection, inventory, root=ROOT):
+    times = json.loads((root / STORE_MYSQL_TIMES).read_text(encoding="utf-8"))
+    quick = tuple(module.removeprefix(MYSQL_QUICK) for module in selection if module.startswith(MYSQL_QUICK))
+    full = tuple(module for module in selection if not module.startswith(MYSQL_QUICK))
+    return [name for name in inventory
+            if name.startswith(full)
+            or name.startswith(quick) and (name not in times or times[name] < MYSQL_QUICK_SECONDS)]
 
 
 def mysql_leg_tests(paths, contents):
