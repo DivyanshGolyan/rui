@@ -4752,7 +4752,7 @@ test "Host start guided reuse admits equivalent automatic omitted endpoint and d
 }
 
 test "Host start guided recheck separates supersession from publication durability at every fault phase" {
-    const State = enum { matching, missing, superseding };
+    const State = enum { matching, missing, other_endpoint, other_key };
     for (std.enums.values(State)) |state| for ([_]?private_file.Fault{ null, .write, .file_sync, .rename, .directory_sync }) |fault| {
         errdefer std.debug.print("recheck state={s} fault={s}\n", .{ @tagName(state), if (fault) |value| @tagName(value) else "none" });
         var tmp = std.testing.tmpDir(.{});
@@ -4772,7 +4772,8 @@ test "Host start guided recheck separates supersession from publication durabili
         switch (state) {
             .matching => {},
             .missing => try std.Io.Dir.cwd().deleteFile(init.io, path),
-            .superseding => _ = try editSavedConnection(init, dir, openai_name, testOpenAiKey("https://other.example/v2", "private-second-key"), &failure),
+            .other_endpoint => try std.testing.expect(try editSavedConnection(init, dir, openai_name, .{ .edit = .{ .expected = first.committed.expected.entry, .patch = .{ .base_url = "https://other.example/v2" } } }, &failure) == .committed),
+            .other_key => _ = try editSavedConnection(init, dir, openai_name, testOpenAiKey("https://first.example/v1", "private-second-key"), &failure),
         }
         var before: [hs.max_document_bytes + 1]u8 = undefined;
         const old = if (try private_file.read(std.testing.io, path, &before)) |bytes| try arena.allocator().dupe(u8, bytes) else null;
