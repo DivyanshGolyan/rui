@@ -11,7 +11,7 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"compact_at_too_large": "The compaction trigger is larger than the model's context window.",
 	"connection_is_immutable": "This saved command was rejected when a Session could not change its connection.",
 	"connection_unserved": "This Host does not serve that connection.",
-	"connection_wire_differs": "This connection cannot use the Session's client clock for persistent reasoning. Nothing was changed.",
+	"connection_wire_differs": "This connection cannot continue the Session in its saved format. Nothing was changed.",
 	"duplicate_app_tool_name": "Two app tools share a name.",
 	"effort_requires_new_session": "This effort change requires a new Session.",
 	"invalid_app_tool_name": "An app tool name is not a valid tool name.",
