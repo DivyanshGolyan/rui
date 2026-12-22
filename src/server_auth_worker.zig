@@ -82,38 +82,28 @@ pub const AuthWorker = struct {
         };
     }
 
-    pub fn idle(self: *AuthWorker) bool {
+    const Admission = union(enum) { job: Job, abandon };
+
+    pub fn admit(self: *AuthWorker, action: Admission) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return self.state == .idle;
-    }
-
-    pub fn request(self: *AuthWorker, source: providers.Authentication) void {
-        self.requestJob(.{ .acquire = source });
-    }
-
-    pub fn requestRefresh(self: *AuthWorker, refresh: providers.Credential.Refresh) void {
-        self.requestJob(.{ .refresh = refresh });
-    }
-
-    fn requestJob(self: *AuthWorker, job: Job) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.advance(.{ .request = job });
+        if (self.state != .idle) return false;
+        switch (action) {
+            .abandon => return true,
+            .job => |job| self.advance(.{ .request = job }),
+        }
         self.condition.broadcast(self.io);
+        return true;
     }
 
-    pub fn requestMcp(self: *AuthWorker, refresh: server_mcp_settings.Connections.Refresh) void {
+    pub fn requestMcp(self: *AuthWorker, connections: server_mcp_settings.Connections) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.mcp != .idle) return false;
+        const refresh = connections.nextRefresh() orelse return false;
         self.mcp = self.mcp.next(.{ .request = refresh });
         self.condition.broadcast(self.io);
-    }
-
-    pub fn mcpIdle(self: *AuthWorker) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.mcp == .idle;
+        return true;
     }
 
     pub fn takeMcp(self: *AuthWorker) ?McpEnded {
@@ -190,6 +180,17 @@ pub const AuthWorker = struct {
 };
 
 pub const testing = if (@import("builtin").is_test) struct {
+    const credentials = @import("codex_credentials.zig");
+
+    pub fn lease(worker: *AuthWorker, path: []const u8, scratch: *credentials.Scratch) !void {
+        try credentials.leaseInto(path, &worker.credential, scratch);
+        worker.advance(.{ .answer = .ready });
+    }
+
+    pub fn idle(worker: *const AuthWorker) bool {
+        return worker.state == .idle;
+    }
+
     pub fn requested(worker: *const AuthWorker) AuthWorker.Job {
         return worker.state.requested;
     }
@@ -260,7 +261,7 @@ test "authentication worker answers each job with that job's result" {
         }
     }.check;
 
-    worker.request(source);
+    try std.testing.expect(worker.admit(.{ .job = .{ .acquire = source } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     const unchanged = worker.take().?.ready;
     try std.testing.expect(unchanged == &worker.credential);
@@ -268,48 +269,48 @@ test "authentication worker answers each job with that job's result" {
     try std.testing.expectEqualStrings("synthetic-refresh", worker.credential.record.refresh_token.slice());
     try std.testing.expectEqual(@as(u64, 1), worker.credential.record.generation);
     worker.finish();
-    worker.request(other);
+    try std.testing.expect(worker.admit(.{ .job = .{ .acquire = other } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     try std.testing.expectEqual(@as(u64, 2), worker.take().?.ready.record.generation);
     worker.finish();
-    worker.requestRefresh(.{ .source = source, .generation = 2 });
+    try std.testing.expect(worker.admit(.{ .job = .{ .refresh = .{ .source = source, .generation = 2 } } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     try std.testing.expect(!worker.take().?.refreshed.changed);
-    worker.requestRefresh(.{ .source = other, .generation = 2 });
+    try std.testing.expect(worker.admit(.{ .job = .{ .refresh = .{ .source = other, .generation = 2 } } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     try std.testing.expect(worker.take().?.refreshed.changed);
-    worker.requestRefresh(.{ .source = source, .generation = 1 });
+    try std.testing.expect(worker.admit(.{ .job = .{ .refresh = .{ .source = source, .generation = 1 } } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     try std.testing.expect(worker.take().?.refreshed.changed);
     try std.testing.expect(worker.take() == null);
-    worker.requestRefresh(.{ .source = source, .generation = 1 });
+    try std.testing.expect(worker.admit(.{ .job = .{ .refresh = .{ .source = source, .generation = 1 } } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     try std.testing.expect(!worker.take().?.refreshed.changed);
     Clock.near_expiry.store(true, .release);
-    worker.request(source);
+    try std.testing.expect(worker.admit(.{ .job = .{ .acquire = source } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     const renewed = worker.take().?.ready;
     try std.testing.expectEqual(@as(u64, 3), renewed.record.generation);
     try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .unknown, .effect = .committed }, renewed.renewal.?);
     worker.finish();
     Clock.near_expiry.store(false, .release);
-    worker.request(other);
+    try std.testing.expect(worker.admit(.{ .job = .{ .acquire = other } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     try std.testing.expectEqual(null, worker.take().?.ready.renewal);
     worker.finish();
     try tmp.dir.deleteFile(io, "private/codex.json");
-    worker.requestRefresh(.{ .source = source, .generation = 2 });
+    try std.testing.expect(worker.admit(.{ .job = .{ .refresh = .{ .source = source, .generation = 2 } } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     const failure = worker.take().?.failed;
     try std.testing.expectEqual(error.FileNotFound, failure.err);
     try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .credential = .read }, .effect = .excluded }, failure.evidence.renewal.?);
-    worker.request(source);
+    try std.testing.expect(worker.admit(.{ .job = .{ .acquire = source } }));
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), &worker, answered);
     const missing = worker.take().?.failed;
     try std.testing.expectEqual(error.FileNotFound, missing.err);
     try std.testing.expectEqualDeep(diagnostics.Evidence{ .primary = .{ .cause = .{ .credential = .read }, .effect = .excluded }, .capture = .inapplicable }, missing.evidence);
     try std.testing.expect(worker.take() == null);
-    try std.testing.expect(worker.idle());
+    try std.testing.expect(worker.admit(.abandon));
 }
 
 test "authentication handoff borrows the sole credential lease and releases it once" {
@@ -322,17 +323,19 @@ test "authentication handoff borrows the sole credential lease and releases it o
     defer std.testing.allocator.destroy(scratch);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try sign_in.install(io, tmp.dir, &path_buffer, scratch);
-    try credentials.leaseInto(path, &worker.credential, scratch);
-    worker.state = .ready;
-    defer if (worker.state == .ready or worker.state == .in_use) worker.credential.release();
+    const acquire: AuthWorker.Admission = .{ .job = .{ .acquire = .{ .path = path, .wire = .codex_device } } };
+    try std.testing.expect(worker.admit(acquire));
+    defer testing.release(&worker);
+    try std.testing.expect(!worker.admit(acquire));
+    try testing.lease(&worker, path, scratch);
+    try std.testing.expect(!worker.admit(acquire));
     const borrowed = worker.take().?.ready;
     try std.testing.expect(borrowed == &worker.credential);
     try std.testing.expect(worker.take() == null);
     try std.testing.expectEqualStrings("test-refresh", borrowed.record.refresh_token.slice());
+    try std.testing.expect(!worker.admit(acquire));
     worker.finish();
-    try std.testing.expect(worker.state == .idle);
-    worker.request(.{ .path = path, .wire = .codex_device });
-    try std.testing.expect(worker.state == .requested);
+    try std.testing.expect(worker.admit(acquire));
     var next: credentials.Lease = undefined;
     try credentials.leaseInto(path, &next, scratch);
     next.release();

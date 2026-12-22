@@ -1,6 +1,5 @@
 const std = @import("std");
 const credentials = @import("../codex_credentials.zig");
-const AuthWorker = @import("../server_auth_worker.zig").AuthWorker;
 
 pub fn install(io: std.Io, dir: std.Io.Dir, path_buffer: []u8, scratch: *credentials.Scratch) ![]const u8 {
     var private = try dir.createDirPathOpen(io, "private", .{
@@ -26,9 +25,4 @@ pub fn install(io: std.Io, dir: std.Io.Dir, path_buffer: []u8, scratch: *credent
     try record.refresh_token.set("test-refresh");
     try credentials.install(path, &record, null, scratch);
     return path;
-}
-
-pub fn lease(worker: *AuthWorker, path: []const u8, scratch: *credentials.Scratch) !void {
-    try credentials.leaseInto(path, &worker.credential, scratch);
-    worker.state = .ready;
 }
