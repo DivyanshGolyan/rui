@@ -1811,6 +1811,33 @@ def prove_dispose_all():
                     os.close(fd)
                 except OSError:
                     pass
+
+    for body_failed in (True, False):
+        body_error = AssertionError("original body failure")
+        process_error = RuntimeError("process refused to stop")
+
+        def fail(message):
+            raise AssertionError(message)
+
+        def retire():
+            dispose_all(lambda: fail("shutdown refused"), lambda: fail("thread did not retire: " + "x" * 2000))
+
+        def stop():
+            raise process_error
+
+        try:
+            try:
+                if body_failed:
+                    raise body_error
+            finally:
+                dispose_all(stop, retire)
+        except BaseException as error:
+            assert error is (body_error if body_failed else process_error), error
+            for failure in ("process refused to stop", "shutdown refused", "thread did not retire"):
+                assert any(failure in note for note in error.__notes__), (failure, error.__notes__)
+            assert all(len(note) < 1024 for note in error.__notes__), "unbounded cleanup diagnostic"
+        else:
+            raise AssertionError("nested cleanup failure suppressed")
     print("Fixture disposal: primary failure retained, all resources attempted")
 
 
