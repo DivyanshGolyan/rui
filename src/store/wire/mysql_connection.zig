@@ -113,6 +113,8 @@ pub const Connection = struct {
     client: mysql.Client,
     lost: bool,
     login_sent: bool,
+    login_phase: enum { idle, connecting, handshake, auth },
+    next_address: ?*std.c.addrinfo,
     write_error: ?Error,
     queries: u64,
     meter: if (metered) ?Meter else void,
@@ -163,6 +165,17 @@ pub const Connection = struct {
 
     pub fn open(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
         defer if (options.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes);
+        try self.prepare(options);
+        errdefer self.forgetContext();
+        try self.reopen(options, refusal);
+    }
+
+    pub fn prepare(self: *Connection, options: Options) OpenError!void {
+        self.fd = -1;
+        self.lost = true;
+        self.login_phase = .idle;
+        self.session = null;
+        self.overflow = null;
         if (metered) self.meter = options.meter;
         self.context = null;
         if (options.address == .tcp_tls) self.context = switch (options.address.tcp_tls.trust) {
@@ -170,23 +183,82 @@ pub const Connection = struct {
             .ca_file => |path| try .init(.{ .ca_file = path }),
             .encrypted_only => try .initMysqlEncryptedOnly(),
         };
-        errdefer self.forgetContext();
-        try self.login(options, refusal);
     }
+
+    pub const Login = struct {
+        address: Address,
+        deadline_ms: u32,
+        client: mysql.Client,
+        addresses: ?*std.c.addrinfo,
+
+        pub fn resolve(options: Options) OpenError!Login {
+            const client = try mysql.Client.init(.{
+                .user = options.user,
+                .password = options.password,
+                .database = options.database,
+                .transport = switch (options.address) {
+                    .unix_socket => .unix_socket,
+                    .tcp_tls => .tcp_tls,
+                    .tcp => .tcp,
+                },
+            });
+            const addresses = switch (options.address) {
+                .unix_socket => null,
+                .tcp => |tcp| try resolveTcp(tcp.host, tcp.port),
+                .tcp_tls => |tcp| try resolveTcp(tcp.host, tcp.port),
+            };
+            return .{ .client = client, .deadline_ms = options.deadline_ms, .address = options.address, .addresses = addresses };
+        }
+
+        pub fn deinit(self: Login) void {
+            if (self.addresses) |list| std.c.freeaddrinfo(list);
+        }
+
+        fn resolveTcp(host: []const u8, port: u16) OpenError!*std.c.addrinfo {
+            var host_z: [256]u8 = undefined;
+            if (host.len == 0 or host.len >= host_z.len or std.mem.indexOfScalar(u8, host, 0) != null) return error.InvalidHost;
+            @memcpy(host_z[0..host.len], host);
+            host_z[host.len] = 0;
+            var port_z: [6]u8 = undefined;
+            const service = std.fmt.bufPrintSentinel(&port_z, "{d}", .{port}, 0) catch unreachable;
+            var hints: std.c.addrinfo = std.mem.zeroes(std.c.addrinfo);
+            hints.family = std.c.AF.UNSPEC;
+            hints.socktype = std.c.SOCK.STREAM;
+            hints.flags = .{ .NUMERICSERV = true };
+            var found: ?*std.c.addrinfo = null;
+            if (@backingInt(std.c.getaddrinfo(host_z[0..host.len :0], service, &hints, &found)) != 0) return error.HostNotFound;
+            return found orelse error.ConnectFailed;
+        }
+    };
 
     pub fn reopen(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
-        if ((options.address == .tcp_tls) != (self.context != null)) return error.TlsRefused;
-        if (self.context) |*context| {
-            const verify = options.address.tcp_tls.trust != .encrypted_only;
-            if (verify != context.verifiesPeer()) return error.TlsRefused;
-        }
-        try self.login(options, refusal);
+        const target = Login.resolve(options) catch |err| {
+            std.crypto.secureZero(u8, self.send_buffer[0..mysql.send_buffer_min]);
+            return err;
+        };
+        defer target.deinit();
+        try self.startLogin(&target);
+        errdefer self.disconnect();
+        while (true) switch (try self.stepLogin(refusal)) {
+            .done => return,
+            else => |interest| self.wait(interest.events()) catch |err| {
+                if (self.login_phase != .connecting) return err;
+                if (target.addresses == null) return if (err == error.DeadlineExceeded) err else error.ConnectFailed;
+                try self.nextTcp();
+            },
+        };
     }
 
-    fn login(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
-        defer std.crypto.secureZero(u8, self.send_buffer[0..mysql.send_buffer_min]);
+    pub fn startLogin(self: *Connection, target: *const Login) OpenError!void {
+        if ((target.address == .tcp_tls) != (self.context != null)) return error.TlsRefused;
+        if (self.context) |*context| {
+            const verify = target.address.tcp_tls.trust != .encrypted_only;
+            if (verify != context.verifiesPeer()) return error.TlsRefused;
+        }
+        self.login_phase = .auth;
+        self.next_address = target.addresses;
         self.fd = -1;
-        self.deadline_ms = options.deadline_ms;
+        self.deadline_ms = target.deadline_ms;
         self.lost = false;
         self.login_sent = false;
         self.write_error = null;
@@ -214,29 +286,78 @@ pub const Connection = struct {
         self.plaintext = &.{};
         self.ciphertext = &.{};
         errdefer self.disconnect();
-        self.client = try .init(.{
-            .user = options.user,
-            .password = options.password,
-            .database = options.database,
-            .transport = switch (options.address) {
-                .unix_socket => .unix_socket,
-                .tcp_tls => .tcp_tls,
-                .tcp => .tcp,
-            },
-        });
-        switch (options.address) {
+        self.client = target.client;
+        switch (target.address) {
             .unix_socket => |path| try self.connectUnix(path),
-            .tcp => |tcp| try self.connectTcp(tcp.host, tcp.port),
+            .tcp => try self.nextTcp(),
             .tcp_tls => |tcp| {
                 const kind: tls.HostKind = if (std.Io.net.IpAddress.parseLiteral(tcp.host)) |_| .ip_literal else |_| .dns_name;
                 self.session = try .init(&self.context.?, tcp.host, kind);
-                try self.connectTcp(tcp.host, tcp.port);
+                try self.nextTcp();
             },
         }
-        const event = try self.next();
-        if (event == .ready) return;
-        refusal.print("{f}", .{event}) catch {};
-        return loginError(event.err.code, self.login_sent);
+    }
+
+    fn endLogin(self: *Connection) void {
+        std.crypto.secureZero(u8, self.send_buffer[0..mysql.send_buffer_min]);
+        self.next_address = null;
+        self.login_phase = .idle;
+    }
+
+    pub fn stepLogin(self: *Connection, refusal: *std.Io.Writer) OpenError!Progress {
+        errdefer self.disconnect();
+        while (true) {
+            switch (self.login_phase) {
+                .idle => unreachable,
+                .connecting => {
+                    if (try self.checkConnect() == .writable) return .writable;
+                    continue;
+                },
+                .auth, .handshake => {},
+            }
+            const sent = try self.stepSend();
+            if (sent != .done) return sent;
+            if (self.login_phase == .handshake) {
+                var wire = self.tlsWire();
+                const progress = self.session.?.handshake(&wire);
+                self.settle(&wire);
+                switch (progress) {
+                    .done => {
+                        self.tls_active = true;
+                        self.login_phase = .auth;
+                    },
+                    .want_read => if (self.ciphertext.len == 0 and !try self.receiveCipher()) return .readable,
+                    .want_write => {},
+                    .untrusted_peer => return error.UntrustedPeer,
+                    .failed => return error.TlsFailed,
+                }
+                continue;
+            }
+            const step = try self.readPacket();
+            if (step.event) |event| switch (event) {
+                .send => |n| {
+                    self.plaintext = self.send_buffer[0..n];
+                    self.login_sent = true;
+                },
+                .start_tls => |n| {
+                    if (self.in_start != self.in_end) return error.ProtocolViolation;
+                    self.plaintext = self.send_buffer[0..n];
+                    self.login_phase = .handshake;
+                },
+                .ready => {
+                    self.endLogin();
+                    return .done;
+                },
+                .err => |failure| {
+                    refusal.print("{f}", .{event}) catch {};
+                    return loginError(failure.code, self.login_sent);
+                },
+                else => unreachable,
+            } else if (step.consumed == 0) {
+                const filled = try self.fill();
+                if (filled != .done) return filled;
+            }
+        }
     }
 
     pub fn close(self: *Connection) void {
@@ -254,19 +375,21 @@ pub const Connection = struct {
         return !self.lost and self.client.isReady();
     }
 
+    fn readPacket(self: *Connection) Error!mysql.Step {
+        const step = try self.client.read(self.receiveBuffer()[self.in_start..self.in_end], self.send_buffer[0..mysql.send_buffer_min]);
+        self.in_start += step.consumed;
+        return step;
+    }
+
     pub fn next(self: *Connection) Error!mysql.Event {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
         while (true) {
             self.probe = null;
-            const step = try self.client.read(self.receiveBuffer()[self.in_start..self.in_end], self.send_buffer[0..mysql.send_buffer_min]);
-            self.in_start += step.consumed;
+            if (self.ciphertext.len != 0) try self.finishSend();
+            const step = try self.readPacket();
             if (step.event) |event| switch (event) {
-                .send => |n| {
-                    try self.transmit(self.send_buffer[0..n]);
-                    self.login_sent = true;
-                },
-                .start_tls => |n| try self.startTls(n),
+                .send, .start_tls => unreachable,
                 else => {
                     if (metered) {
                         if (self.client.isReady()) if (self.meter) |*meter| meter.finish();
@@ -286,7 +409,10 @@ pub const Connection = struct {
                         .lost => return error.ConnectionLost,
                     }
                 },
-            } else if (step.consumed == 0) try self.fill();
+            } else if (step.consumed == 0) {
+                const filled = try self.fill();
+                if (filled != .done) try self.wait(filled.events());
+            }
         }
     }
 
@@ -294,19 +420,21 @@ pub const Connection = struct {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
         if (self.probe == null) self.probe = .{ .client = self.client, .consumed = 0 };
+        if (try self.flushPending(&self.ciphertext) != .done) return false;
         const probe = &self.probe.?;
         while (true) {
             var rest: []const u8 = self.receiveBuffer()[self.in_start + probe.consumed .. self.in_end];
             if (try probe.client.scanAnswer(&rest)) return true;
             probe.consumed = self.in_end - self.in_start - rest.len;
-            if (!try self.fillWith(.now)) return false;
+            const filled = try self.fill();
+            if (filled != .done) return false;
         }
     }
 
     pub fn awaitReadable(self: *Connection) Error!void {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
-        try self.wait(std.c.POLL.IN);
+        try self.wait(self.receiveInterest().events());
     }
 
     pub const max_awaited = 16;
@@ -317,7 +445,7 @@ pub const Connection = struct {
         var deadline_ms = connections[0].deadline_ms;
         for (connections, fds[0..connections.len]) |connection, *fd| {
             std.debug.assert(!connection.lost and connection.probe != null);
-            fd.* = .{ .fd = connection.fd, .events = std.c.POLL.IN, .revents = 0 };
+            fd.* = .{ .fd = connection.fd, .events = connection.receiveInterest().events(), .revents = 0 };
             deadline_ms = @min(deadline_ms, connection.deadline_ms);
         }
         errdefer for (connections) |connection| {
@@ -480,7 +608,6 @@ pub const Connection = struct {
     pub fn startBatch(self: *Connection) Error!void {
         self.sent_mark = self.writer.end;
         if (self.lost) return error.ConnectionLost;
-        errdefer self.lost = true;
         std.debug.assert(self.isReady() and self.stream_left == null and self.batchLen() > 0);
         const end = self.writer.end;
         self.writer.end = 0;
@@ -552,6 +679,7 @@ pub const Connection = struct {
     }
 
     pub fn disconnect(self: *Connection) void {
+        if (self.login_phase != .idle) self.endLogin();
         self.releaseOverflow();
         self.lost = true;
         if (self.session) |*session| session.deinit();
@@ -569,25 +697,14 @@ pub const Connection = struct {
         try self.connectTo(std.c.AF.UNIX, @ptrCast(&address), @sizeOf(std.c.sockaddr.un));
     }
 
-    fn connectTcp(self: *Connection, host: []const u8, port: u16) OpenError!void {
-        var host_z: [256]u8 = undefined;
-        if (host.len == 0 or host.len >= host_z.len or std.mem.indexOfScalar(u8, host, 0) != null) return error.InvalidHost;
-        @memcpy(host_z[0..host.len], host);
-        host_z[host.len] = 0;
-        var port_z: [6]u8 = undefined;
-        const service = std.fmt.bufPrintSentinel(&port_z, "{d}", .{port}, 0) catch unreachable;
-        var hints: std.c.addrinfo = std.mem.zeroes(std.c.addrinfo);
-        hints.family = std.c.AF.UNSPEC;
-        hints.socktype = std.c.SOCK.STREAM;
-        hints.flags = .{ .NUMERICSERV = true };
-        var found: ?*std.c.addrinfo = null;
-        if (@backingInt(std.c.getaddrinfo(host_z[0..host.len :0], service, &hints, &found)) != 0) return error.HostNotFound;
-        defer if (found) |list| std.c.freeaddrinfo(list);
-        var entry = found;
-        while (entry) |info| : (entry = info.next) {
+    fn nextTcp(self: *Connection) OpenError!void {
+        if (self.fd >= 0) _ = std.c.close(self.fd);
+        self.fd = -1;
+        while (self.next_address) |info| {
+            self.next_address = info.next;
             const address = info.addr orelse continue;
             self.connectTo(@intCast(info.family), address, info.addrlen) catch |err| switch (err) {
-                error.ConnectFailed, error.DeadlineExceeded => continue,
+                error.ConnectFailed => continue,
                 else => return err,
             };
             return;
@@ -605,19 +722,30 @@ pub const Connection = struct {
         self.fd = fd;
         if (!socket_os.configure(fd, family != std.c.AF.UNIX)) return error.SystemResources;
         while (true) switch (std.posix.errno(std.c.connect(fd, address, len))) {
-            .SUCCESS => return,
+            .SUCCESS => {
+                self.login_phase = .auth;
+                return;
+            },
             .INTR => continue,
-            .INPROGRESS, .AGAIN => break,
+            .INPROGRESS, .AGAIN => {
+                self.login_phase = .connecting;
+                return;
+            },
             .NOBUFS, .NOMEM, .MFILE, .NFILE => return error.SystemResources,
             else => return error.ConnectFailed,
         };
-        self.wait(std.c.POLL.OUT) catch |err| return switch (err) {
-            error.DeadlineExceeded => error.DeadlineExceeded,
-            else => error.ConnectFailed,
-        };
+    }
+
+    fn checkConnect(self: *Connection) OpenError!Progress {
+        var fd = std.c.pollfd{ .fd = self.fd, .events = std.c.POLL.OUT, .revents = 0 };
+        const ready = std.c.poll(@ptrCast(&fd), 1, 0);
+        if (ready == 0 or std.posix.errno(ready) == .INTR) return .writable;
         var result: c_int = 0;
         var result_len: std.c.socklen_t = @sizeOf(c_int);
-        if (std.c.getsockopt(fd, std.c.SOL.SOCKET, std.c.SO.ERROR, @ptrCast(&result), &result_len) != 0 or result != 0) return error.ConnectFailed;
+        if (ready < 0 or std.c.getsockopt(self.fd, std.c.SOL.SOCKET, std.c.SO.ERROR, @ptrCast(&result), &result_len) != 0 or result != 0) {
+            try self.nextTcp();
+        } else self.login_phase = .auth;
+        return .done;
     }
 
     fn wait(self: *Connection, events: i16) Error!void {
@@ -662,17 +790,14 @@ pub const Connection = struct {
         return .done;
     }
 
-    fn receiveRaw(self: *Connection, buffer: []u8, mode: Wait) Error!usize {
+    fn receiveRaw(self: *Connection, buffer: []u8) Error!usize {
         std.debug.assert(buffer.len > 0);
         while (true) {
             const count = std.c.recv(self.fd, buffer.ptr, buffer.len, 0);
             switch (std.posix.errno(count)) {
                 .SUCCESS => return if (count == 0) error.ConnectionLost else @intCast(count),
                 .INTR => {},
-                .AGAIN => switch (mode) {
-                    .wait => try self.wait(std.c.POLL.IN),
-                    .now => return 0,
-                },
+                .AGAIN => return 0,
                 else => return error.ConnectionLost,
             }
         }
@@ -694,18 +819,19 @@ pub const Connection = struct {
     pub fn stepSend(self: *Connection) Error!Progress {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
-        if (!self.tls_active) return self.flushPending(&self.plaintext);
         while (true) {
             if (try self.flushPending(&self.ciphertext) != .done) return .writable;
+            if (!self.tls_active) return self.flushPending(&self.plaintext);
             if (self.plaintext.len == 0) return .done;
-            var wire: tls.Wire = .{ .in = &.{}, .out = &self.cipher_out };
+            var wire = self.tlsWire();
             // OpenSSL: a write retried after SSL_ERROR_WANT_WRITE must pass the same bytes.
             const transfer = self.session.?.write(&wire, self.plaintext);
-            self.ciphertext = wire.out[0..wire.out_used];
+            self.settle(&wire);
             switch (transfer) {
                 .bytes => |count| self.plaintext = self.plaintext[count..],
                 .want_write => {},
-                .want_read, .closed => return error.ConnectionLost,
+                .want_read => if (self.ciphertext.len == 0 and !try self.receiveCipher()) return .readable,
+                .closed => return error.ConnectionLost,
             }
         }
     }
@@ -719,13 +845,11 @@ pub const Connection = struct {
         self.overflow = null;
     }
 
-    fn fill(self: *Connection) Error!void {
-        _ = try self.fillWith(.wait);
+    pub fn receiveInterest(self: *const Connection) Progress {
+        return if (self.ciphertext.len != 0) .writable else .readable;
     }
 
-    const Wait = enum { wait, now };
-
-    fn fillWith(self: *Connection, mode: Wait) Error!bool {
+    fn fill(self: *Connection) Error!Progress {
         if (self.in_start > 0) {
             std.mem.copyForwards(u8, self.receiveBuffer(), self.receiveBuffer()[self.in_start..self.in_end]);
             self.in_end -= self.in_start;
@@ -739,58 +863,43 @@ pub const Connection = struct {
             self.overflow = larger;
         }
         if (!self.tls_active) {
-            const count = try self.receiveRaw(self.receiveBuffer()[self.in_end..], mode);
+            const count = try self.receiveRaw(self.receiveBuffer()[self.in_end..]);
             self.in_end += count;
-            return count != 0;
+            return if (count != 0) .done else .readable;
         }
         while (true) {
-            var wire: tls.Wire = .{ .in = self.cipher_in[0..self.cipher_len], .out = &self.cipher_out };
+            if (try self.flushPending(&self.ciphertext) != .done) return .writable;
+            var wire = self.tlsWire();
             const transfer = self.session.?.read(&wire, self.receiveBuffer()[self.in_end..]);
-            try self.settle(&wire);
+            self.settle(&wire);
             switch (transfer) {
                 .bytes => |count| {
                     self.in_end += count;
-                    return true;
+                    return self.flushPending(&self.ciphertext);
                 },
-                .want_read => if (!try self.receiveCipher(mode)) return false,
+                .want_read => if (self.ciphertext.len == 0 and !try self.receiveCipher()) return .readable,
                 .want_write => {},
                 .closed => return error.ConnectionLost,
             }
         }
     }
 
-    fn receiveCipher(self: *Connection, mode: Wait) Error!bool {
+    fn receiveCipher(self: *Connection) Error!bool {
         if (self.cipher_len == self.cipher_in.len) return error.ConnectionLost;
-        const count = try self.receiveRaw(self.cipher_in[self.cipher_len..], mode);
+        const count = try self.receiveRaw(self.cipher_in[self.cipher_len..]);
         self.cipher_len += count;
         return count != 0;
     }
 
-    fn settle(self: *Connection, wire: *const tls.Wire) Error!void {
+    fn tlsWire(self: *Connection) tls.Wire {
+        return .{ .in = self.cipher_in[0..self.cipher_len], .out = &self.cipher_out };
+    }
+
+    fn settle(self: *Connection, wire: *const tls.Wire) void {
         self.ciphertext = wire.out[0..wire.out_used];
-        while (try self.flushPending(&self.ciphertext) != .done) try self.wait(std.c.POLL.OUT);
         if (wire.in_used == 0) return;
         std.mem.copyForwards(u8, &self.cipher_in, self.cipher_in[wire.in_used..self.cipher_len]);
         self.cipher_len -= wire.in_used;
-    }
-
-    fn startTls(self: *Connection, request_len: usize) Error!void {
-        if (self.in_start != self.in_end) return error.ProtocolViolation;
-        try self.transmit(self.send_buffer[0..request_len]);
-        const session = &self.session.?;
-        while (true) {
-            var wire: tls.Wire = .{ .in = self.cipher_in[0..self.cipher_len], .out = &self.cipher_out };
-            const progress = session.handshake(&wire);
-            try self.settle(&wire);
-            switch (progress) {
-                .done => break,
-                .want_read => _ = try self.receiveCipher(.wait),
-                .want_write => {},
-                .untrusted_peer => return error.UntrustedPeer,
-                .failed => return error.TlsFailed,
-            }
-        }
-        self.tls_active = true;
     }
 };
 
@@ -1722,4 +1831,79 @@ test "a paused batch resumes byte for byte while another connection answers" {
     release.set(std.testing.io);
     try stalled.finishSend();
     try std.testing.expect(try stalled.next() == .ok);
+}
+
+test "login waits for greeting and authentication separately and disconnect cancels either wait" {
+    const allocator = std.testing.allocator;
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    for ([_]bool{ false, true }) |after_response| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var path_buffer: [128]u8 = undefined;
+        const path = try tmpSocket(&tmp, &path_buffer);
+        var peer = try Peer.unix(path, if (after_response) cached_login[0..2] else &.{});
+        try peer.start();
+        defer peer.join() catch @panic("login peer failed");
+        const options: Options = .{
+            .address = .{ .unix_socket = path },
+            .user = "rui",
+            .password = mysql.cached_tcp.password,
+            .database = "rui",
+            .deadline_ms = 10_000,
+        };
+        try connection.prepare(options);
+        const target = try Connection.Login.resolve(options);
+        defer target.deinit();
+        try connection.startLogin(&target);
+        errdefer connection.disconnect();
+        var refusal: std.Io.Writer.Discarding = .init(&.{});
+        if (after_response) try connection.awaitReadable();
+        try std.testing.expectEqual(Connection.Progress.readable, try connection.stepLogin(&refusal.writer));
+        try std.testing.expectEqual(Connection.Progress.readable, try connection.stepLogin(&refusal.writer));
+        connection.disconnect();
+        for (connection.send_buffer[0..mysql.send_buffer_min]) |byte| try std.testing.expectEqual(0, byte);
+    }
+}
+
+test "live MySQL verified TLS reopens and streams multiple records behind one query header" {
+    const allocator = std.testing.allocator;
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+    const port = env.get("RUI_TEST_MYSQL_PORT") orelse return error.SkipZigTest;
+    const options: Options = .{
+        .address = .{ .tcp_tls = .{
+            .host = "127.0.0.1",
+            .port = try std.fmt.parseInt(u16, port, 10),
+            .trust = .{ .ca_file = env.get("RUI_TEST_MYSQL_CA") orelse return error.MissingCa },
+        } },
+        .user = "root",
+        .password = env.get("RUI_TEST_MYSQL_ROOT_PASSWORD") orelse return error.MissingPassword,
+        .database = "mysql",
+    };
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    var refusal: std.Io.Writer.Discarding = .init(&.{});
+    try connection.open(options, &refusal.writer);
+    defer connection.close();
+    connection.disconnect();
+    try connection.reopen(options, &refusal.writer);
+    const sql = try allocator.alloc(u8, batch_bytes + 71);
+    defer allocator.free(sql);
+    @memset(sql, ' ');
+    @memcpy(sql[sql.len - 4 ..], "DO 1");
+    const writer = try connection.beginQuery(sql.len);
+    var rest: []const u8 = sql;
+    while (rest.len != 0) {
+        const n = @min(writer.buffer.len - writer.end, rest.len);
+        try writer.writeAll(rest[0..n]);
+        rest = rest[n..];
+        connection.startChunk();
+        while (true) switch (try connection.stepSend()) {
+            .done => break,
+            else => |interest| try connection.wait(interest.events()),
+        };
+    }
+    try std.testing.expect(try connection.next() == .ok);
+    try std.testing.expect(connection.isReady());
 }
