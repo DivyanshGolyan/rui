@@ -2230,7 +2230,7 @@ pub const Store = struct {
         var work = first_work;
         while (true) {
             const lane = try self.modelLane(work);
-            switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
+            switch (try self.queue().writeOwned(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
                 .done => |n| {
                     if (n != 0) try self.markTurnServed(lane);
                     if (n != 0 or batch.out.len == 1 or work.select.skip != null or !preparation.pending()) return n;
@@ -3832,7 +3832,10 @@ pub const Store = struct {
 
     fn settleOutput(self: *Store, binding: AttemptBinding, output: *const ValidatedOutput, imported: ?model_settlement_domain.ImportedItem, faults: Faults, reservation: ?action_domain.BashReservation) !?ActionAttemptAdmission {
         EntryTrace.fromSettlement(faults.settlement_trace).mark(.requested);
-        return self.queue().write(settleModelSuccessWatched, self.bindTo(&binding.session), .{ binding, output, imported, faults, reservation });
+        const lane = self.bindTo(&binding.session);
+        const args = .{ binding, output, imported, faults, reservation };
+        if (imported != null) return self.queue().write(settleModelSuccessWatched, lane, args);
+        return self.queue().writeOwned(settleModelSuccessWatched, lane, args, null);
     }
 
     fn settleModelSuccessWatched(
