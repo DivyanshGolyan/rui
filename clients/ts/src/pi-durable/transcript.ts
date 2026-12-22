@@ -1,4 +1,4 @@
-import type { TranscriptItem, TranscriptPart, TranscriptReply, TranscriptResult } from "../history-import.ts";
+import type { TranscriptItem, TranscriptPart, TranscriptReply } from "../history-import.ts";
 import {
 	PI_ENTRY,
 	type PiAssistantMessage,
@@ -10,7 +10,6 @@ import {
 	type PiThinkingContent,
 	type PiToolCall,
 	type PiToolResultMessage,
-	type PiUserMessage,
 } from "./storage.ts";
 
 /**
@@ -19,15 +18,14 @@ import {
  * per entry, even on a skipped entry. Host reasoning drops are reported separately.
  */
 export interface PiSkipped {
-	/** Source: an entry of a kind this spoke does not map, such as an app's own `defineEntry` kind. */
+	/** Source: a custom entry without model messages. */
 	customKind: number;
-	/** Source: an entry of a kind this spoke maps whose `model` is absent, so it is display-only
-	 * and changed nothing the model saw. */
+	/** Source: a built-in entry without model messages or a context head. */
 	displayOnly: number;
 	/** Source: an entry whose content held nothing the hub can say, such as an assistant entry a
 	 * stop left empty, or a user entry whose only part this spoke could not carry. */
 	emptyItem: number;
-	/** Source: a `pi.tool-result` entry no held call claimed, by `toolCallId`. */
+	/** Source: an unconsumed entry containing a result with no matching call. */
 	unmatchedResult: number;
 	/** Source: a thinking block with no payload the hub can carry: no signature to replay, or a
 	 * dialect whose reasoning bag this spoke does not build. */
@@ -79,17 +77,16 @@ const DIALECTS: Readonly<Record<string, string>> = {
 	"anthropic-messages": "anthropic_messages",
 };
 
-interface Held {
-	readonly ordinal: number;
-	readonly dialect: string;
-	readonly model: string;
-	readonly replies: TranscriptReply[];
-	readonly outstanding: Map<string, number>;
-}
+type Call = Extract<TranscriptReply, { kind: "call" }>;
 
 interface Mark {
 	readonly entry: number;
 	readonly ordinal: number;
+}
+
+interface Held extends Mark {
+	readonly calls: Map<string, Call>;
+	readonly items: TranscriptItem[];
 }
 
 /**
@@ -119,84 +116,84 @@ export class PiTranslator {
 
 	/** The items `entry` completes, which may be none. */
 	push(entry: PiEntryRecord): TranscriptItem[] {
-		if (entry.edits !== undefined) this.skipped.contextEdits += entry.edits.length;
-		if (entry.kind === PI_ENTRY.toolResult) return this.#result(entry);
-		const earlier = this.#flush();
-		const own = this.#item(entry);
-		return own === undefined ? earlier : [...earlier, own];
+		this.skipped.contextEdits += entry.edits?.length ?? 0;
+		const ready: TranscriptItem[] = [];
+		let first: number | undefined;
+		const take = (item: TranscriptItem) => {
+			first ??= this.#next;
+			this.#next += 1;
+			(this.#held?.items ?? ready).push(item);
+		};
+		let model = entry.model ?? [];
+		if (entry.kind === PI_ENTRY.reset || entry.kind === PI_ENTRY.compaction) {
+			const head = entry.kind === PI_ENTRY.reset ? entry.id : entry.head ?? entry.id;
+			if (this.#held !== undefined && this.#held.entry < head) this.#flush(ready);
+			const first_kept = this.#firstKept(head);
+			const summary = summaryOf(model);
+			take(summary === undefined ? { kind: "head", first_kept } : { kind: "head", first_kept, summary });
+			if (summary !== undefined) model = [];
+		} else if (model.length === 0) {
+			if (Object.values(PI_ENTRY).some((kind) => kind === entry.kind)) this.skipped.displayOnly += 1;
+			else this.skipped.customKind += 1;
+			return ready;
+		}
+
+		let skipped: "emptyItem" | "unmatchedResult" = "emptyItem";
+		for (const message of model) {
+			switch (message.role) {
+				case "user": {
+					const parts = this.#parts(typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content);
+					if (parts.length !== 0) take({ kind: "user", parts });
+					break;
+				}
+				case "system": {
+					const text = instructionsOf(message);
+					if (text.length !== 0) take({ kind: "instructions", text });
+					break;
+				}
+				case "assistant": {
+					this.#flush(ready);
+					const item = this.#assistant(entry.id, message);
+					if (item !== undefined) take(item);
+					break;
+				}
+				case "toolResult": {
+					const ordinal = this.#result(message, ready);
+					if (ordinal === undefined) skipped = "unmatchedResult";
+					else first ??= ordinal;
+					break;
+				}
+			}
+		}
+		if (first === undefined) this.skipped[skipped] += 1;
+		else this.#marks.push({ entry: entry.id, ordinal: first });
+		return ready;
 	}
 
-	/** The item the last entry left held, with every call it never saw a result for lost. */
+	/** Release the final assistant and any intervening items, leaving unanswered calls lost. */
 	end(): TranscriptItem[] {
-		return this.#flush();
+		return this.#flush([]);
 	}
 
-	#result(entry: PiEntryRecord): TranscriptItem[] {
-		const message = single<PiToolResultMessage>(entry, "toolResult");
-		if (message === undefined) {
-			this.skipped.displayOnly += 1;
-			return [];
+	#flush(ready: TranscriptItem[]): TranscriptItem[] {
+		if (this.#held !== undefined) {
+			for (const item of this.#held.items) ready.push(item);
+			this.#held = undefined;
 		}
+		return ready;
+	}
+
+	#result(message: PiToolResultMessage, ready: TranscriptItem[]): number | undefined {
 		const held = this.#held;
-		const at = held?.outstanding.get(message.toolCallId);
-		if (held === undefined || at === undefined) {
-			this.skipped.unmatchedResult += 1;
-			return [];
-		}
-		held.outstanding.delete(message.toolCallId);
-		const reply = held.replies[at];
-		if (reply !== undefined && reply.kind === "call") held.replies[at] = { ...reply, result: this.#resultOf(message) };
-		this.#marks.push({ entry: entry.id, ordinal: held.ordinal });
-		return held.outstanding.size === 0 ? this.#flush() : [];
+		const call = held?.calls.get(message.toolCallId);
+		if (held === undefined || call === undefined) return undefined;
+		call.result = { outcome: message.isError ? "failed" : "succeeded", parts: this.#parts(message.content) };
+		held.calls.delete(message.toolCallId);
+		if (held.calls.size === 0) this.#flush(ready);
+		return held.ordinal;
 	}
 
-	#resultOf(message: PiToolResultMessage): TranscriptResult {
-		return { outcome: message.isError ? "failed" : "succeeded", parts: this.#parts(message.content) };
-	}
-
-	#flush(): TranscriptItem[] {
-		const held = this.#held;
-		if (held === undefined) return [];
-		this.#held = undefined;
-		return [{ kind: "assistant", dialect: held.dialect, model: held.model, replies: held.replies }];
-	}
-
-	#item(entry: PiEntryRecord): TranscriptItem | undefined {
-		switch (entry.kind) {
-			case PI_ENTRY.user: {
-				const message = single<PiUserMessage>(entry, "user");
-				if (message === undefined) return this.#noModel();
-				const parts = this.#parts(typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content);
-				if (parts.length === 0) return this.#empty();
-				return this.#take(entry, { kind: "user", parts });
-			}
-			case PI_ENTRY.system: {
-				const message = single<PiSystemMessage>(entry, "system");
-				if (message === undefined) return this.#noModel();
-				const text = instructionsOf(message);
-				if (text.length === 0) return this.#empty();
-				return this.#take(entry, { kind: "instructions", text });
-			}
-			case PI_ENTRY.assistant: {
-				const message = single<PiAssistantMessage>(entry, "assistant");
-				if (message === undefined) return this.#noModel();
-				return this.#hold(entry, message);
-			}
-			case PI_ENTRY.reset:
-			case PI_ENTRY.compaction: {
-				const ordinal = this.#mark(entry.id);
-				const summary = summaryOf(entry.model);
-				const head = entry.kind === PI_ENTRY.reset ? entry.id : entry.head;
-				const first = this.#firstKept(head ?? entry.id, ordinal);
-				return summary === undefined ? { kind: "head", first_kept: first } : { kind: "head", first_kept: first, summary };
-			}
-			default:
-				this.skipped.customKind += 1;
-				return undefined;
-		}
-	}
-
-	#firstKept(head: number, own: number): number {
+	#firstKept(head: number): number {
 		let low = 0;
 		let high = this.#marks.length;
 		while (low < high) {
@@ -204,35 +201,13 @@ export class PiTranslator {
 			if (this.#marks[middle]!.entry < head) low = middle + 1;
 			else high = middle;
 		}
-		return this.#marks[low]?.ordinal ?? own;
+		return this.#marks[low]?.ordinal ?? this.#next;
 	}
 
-	#mark(id: number): number {
-		const ordinal = this.#next;
-		this.#marks.push({ entry: id, ordinal });
-		this.#next += 1;
-		return ordinal;
-	}
-
-	#take(entry: PiEntryRecord, item: TranscriptItem): TranscriptItem {
-		this.#mark(entry.id);
-		return item;
-	}
-
-	#noModel(): undefined {
-		this.skipped.displayOnly += 1;
-		return undefined;
-	}
-
-	#empty(): undefined {
-		this.skipped.emptyItem += 1;
-		return undefined;
-	}
-
-	#hold(entry: PiEntryRecord, message: PiAssistantMessage): undefined {
+	#assistant(entry: number, message: PiAssistantMessage): TranscriptItem | undefined {
 		const dialect = DIALECTS[message.api] ?? message.api;
 		const replies: TranscriptReply[] = [];
-		const outstanding = new Map<string, number>();
+		const calls = new Map<string, Call>();
 		for (const block of message.content) {
 			if (block.type === "text") {
 				if (block.text.length !== 0) replies.push({ kind: "text", text: block.text });
@@ -242,25 +217,16 @@ export class PiTranslator {
 				else replies.push({ kind: "reasoning", bag });
 			} else if (block.type === "toolCall") {
 				const call = callOf(block);
-				if (call === undefined) {
+				if (call === undefined || calls.has(call.call_id)) {
 					this.skipped.call += 1;
 					continue;
 				}
-				const repeatedCallId = (id: string) => outstanding.has(id) || replies.some((reply) => reply.kind === "call" && reply.call_id === id);
-				if (repeatedCallId(call.call_id)) {
-					this.skipped.call += 1;
-					continue;
-				}
-				outstanding.set(call.call_id, replies.length);
+				calls.set(call.call_id, call);
 				replies.push(call);
 			}
 		}
-		if (replies.length === 0) {
-			this.#empty();
-			return undefined;
-		}
-		this.#held = { ordinal: this.#mark(entry.id), dialect, model: message.model, replies, outstanding };
-		return undefined;
+		if (calls.size !== 0) this.#held = { entry, ordinal: this.#next, calls, items: [] };
+		return replies.length === 0 ? undefined : { kind: "assistant", dialect, model: message.model, replies };
 	}
 
 	#parts(content: readonly (PiTextContent | PiImageContent)[]): TranscriptPart[] {
@@ -284,16 +250,11 @@ export class PiTranslator {
 export function translate(entries: Iterable<PiEntryRecord>): { items: TranscriptItem[]; skipped: PiSkipped; consumed: number } {
 	const translator = new PiTranslator();
 	const items: TranscriptItem[] = [];
-	for (const entry of entries) items.push(...translator.push(entry));
-	items.push(...translator.end());
+	for (const entry of entries) {
+		for (const item of translator.push(entry)) items.push(item);
+	}
+	for (const item of translator.end()) items.push(item);
 	return { items, skipped: translator.skipped, consumed: translator.consumed };
-}
-
-function single<T extends PiMessage>(entry: PiEntryRecord, role: T["role"]): T | undefined {
-	const model = entry.model;
-	if (model === undefined || model.length !== 1) return undefined;
-	const message = model[0]!;
-	return message.role === role ? (message as T) : undefined;
 }
 
 function instructionsOf(message: PiSystemMessage): string {
@@ -325,7 +286,7 @@ function bagOf(dialect: string, block: PiThinkingContent): string | undefined {
 	return signature;
 }
 
-function callOf(block: PiToolCall): Extract<TranscriptReply, { kind: "call" }> | undefined {
+function callOf(block: PiToolCall): Call | undefined {
 	if (block.id.length === 0 || block.name.length === 0) return undefined;
 	return {
 		kind: "call", call_id: block.id, name: block.name,

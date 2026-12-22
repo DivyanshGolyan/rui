@@ -19,7 +19,7 @@ export const PI_DURABLE_SYSTEM = "pi-durable";
 
 /**
  * The entry kinds pi-durable itself defines (`dist/entries.d.ts`). Every other kind is an
- * application's own `defineEntry` kind, which this spoke counts and skips.
+ * application's own `defineEntry` kind and can also contribute model messages.
  */
 export const PI_ENTRY = {
 	/** `UserEntry`: `model` is `[UserMessage]`. */

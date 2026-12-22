@@ -167,10 +167,78 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		skipped: { customKind: 1 },
 	},
 	{
-		name: "an application's own entry kind is counted and skipped",
-		entries: [entry(1, "drift.ticket", { model: [{ role: "user", content: "a note the model saw" }] })],
-		items: [],
+		name: "custom and built-in entries contribute each model message by role and count once",
+		entries: [
+			entry(1, "app.note", { model: [{ role: "user", content: "one" }] }),
+			entry(2, PI_ENTRY.user, { model: [{ role: "system", content: "two" }, { role: "user", content: "three" }] }),
+			entry(3, PI_ENTRY.system, { model: [{ role: "user", content: "four" }] }),
+			entry(4, PI_ENTRY.compaction, { head: 2 }),
+			entry(5, PI_ENTRY.compaction, { head: 3 }),
+		],
+		items: [
+			{ kind: "user", parts: [{ kind: "text", text: "one" }] },
+			{ kind: "instructions", text: "two" },
+			{ kind: "user", parts: [{ kind: "text", text: "three" }] },
+			{ kind: "user", parts: [{ kind: "text", text: "four" }] },
+			{ kind: "head", first_kept: 1 },
+			{ kind: "head", first_kept: 3 },
+		],
+	},
+	{
+		name: "results before the next assistant follow call order across intervening entries",
+		entries: [
+			assistantEntry(1, { role: "assistant", api: "api", model: "model", content: [
+				{ type: "toolCall", id: "a", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			] }),
+			userEntry(2, "wait"),
+			entry(3, "app.note"),
+			resultEntry(4, { role: "toolResult", toolCallId: "b", toolName: "read", content: [], isError: true }),
+			systemEntry(5, "be brief"),
+			entry(6, "app.batch", { model: [
+				{ role: "toolResult", toolCallId: "a", toolName: "read", content: [{ type: "text", text: "done" }], isError: false },
+				{ role: "assistant", api: "api", model: "model", content: [{ type: "text", text: "ok" }] },
+			] }),
+		],
+		items: [
+			{ kind: "assistant", dialect: "api", model: "model", replies: [
+				{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome: "succeeded", parts: [{ kind: "text", text: "done" }] } },
+				{ kind: "call", call_id: "b", name: "read", arguments: "{}", result: { outcome: "failed", parts: [] } },
+			] },
+			{ kind: "user", parts: [{ kind: "text", text: "wait" }] },
+			{ kind: "instructions", text: "be brief" },
+			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "text", text: "ok" }] },
+		],
 		skipped: { customKind: 1 },
+	},
+	{
+		name: "an empty assistant still closes the preceding calls even within a single contribution",
+		entries: [
+			entry(1, "app.batch", { model: [
+				{ role: "assistant", api: "api", model: "model", content: [{ type: "toolCall", id: "a", name: "read", arguments: {} }] },
+				{ role: "user", content: "wait" },
+				{ role: "assistant", api: "api", model: "model", content: [] },
+			] }),
+			resultEntry(2, { role: "toolResult", toolCallId: "a", toolName: "read", content: [], isError: false }),
+		],
+		items: [
+			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome: "lost", parts: [] } }] },
+			{ kind: "user", parts: [{ kind: "text", text: "wait" }] },
+		],
+		skipped: { unmatchedResult: 1 },
+	},
+	{
+		name: "a reset excludes earlier calls even if their results precede the next assistant",
+		entries: [
+			assistantEntry(1, { role: "assistant", api: "api", model: "model", content: [{ type: "toolCall", id: "a", name: "read", arguments: {} }] }),
+			entry(2, PI_ENTRY.reset, { head: 2 }),
+			resultEntry(3, { role: "toolResult", toolCallId: "a", toolName: "read", content: [], isError: false }),
+		],
+		items: [
+			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome: "lost", parts: [] } }] },
+			{ kind: "head", first_kept: 1 },
+		],
+		skipped: { unmatchedResult: 1 },
 	},
 	{
 		name: "a display-only entry of a mapped kind changed nothing the model saw",

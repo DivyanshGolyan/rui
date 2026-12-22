@@ -30,14 +30,14 @@ const CONVERSATIONS: Readonly<Record<number, readonly PiEntryRecord[]>> = {
 				{ type: "toolCall", id: "c2", name: "read_file", arguments: { path: "plan.md" } },
 			],
 		}),
-		resultEntry(4, { role: "toolResult", toolCallId: "c1", toolName: "read_file", content: [{ type: "text", text: "the notes" }], isError: false }),
-		userEntry(5, "and now the plan"),
+		userEntry(4, "and now the plan"),
+		resultEntry(5, { role: "toolResult", toolCallId: "c1", toolName: "read_file", content: [{ type: "text", text: "the notes" }], isError: false }),
 		{ id: 6, conversationId: 1, kind: PI_ENTRY.compaction, head: 2, model: [{ role: "user", content: "earlier: we read the notes" }] },
-		assistantEntry(7, {
+		{ id: 7, conversationId: 1, kind: "drift.ticket", model: [{ role: "user", content: "a ticket note" }, { role: "user", content: "a follow-up" }] },
+		assistantEntry(8, {
 			role: "assistant", api: "anthropic-messages", model: SCRIPTED_MODEL,
 			content: [{ type: "thinking", thinking: "[Reasoning redacted]", thinkingSignature: "sealed", redacted: true }, { type: "text", text: "Here is the plan." }],
 		}),
-		{ id: 8, conversationId: 1, kind: "drift.ticket", model: [{ role: "user", content: "a ticket note" }] },
 		{ id: 9, conversationId: 1, kind: PI_ENTRY.user },
 	],
 	2: [
@@ -53,12 +53,14 @@ const HISTORY: Readonly<Record<number, string[][]>> = {
 		["tool_result", "the notes"],
 		["tool_result", LOST_RESULT],
 		["user", "and now the plan"],
+		["user", "a ticket note"],
+		["user", "a follow-up"],
 		["assistant", "Here is the plan."],
 	],
 	2: [["user", "hello"], ["assistant", "hi"]],
 };
 
-const SKIPPED_1 = { customKind: 1, displayOnly: 1 };
+const SKIPPED_1 = { displayOnly: 1 };
 
 function tempRoot(t: TestContext): string {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pi-durable-")));
@@ -100,7 +102,7 @@ test("PID-10 importAll reads a pi-durable storage through its Storage methods an
 
 		assert.deepEqual(run.failed, []);
 		assert.deepEqual(run.conversations.map(({ conversationId, sealed, sent, landed }) => ({ conversationId, sealed, sent, landed })), [
-			{ conversationId: 1, sealed: true, sent: 6, landed: 6 },
+			{ conversationId: 1, sealed: true, sent: 8, landed: 8 },
 			{ conversationId: 2, sealed: true, sent: 2, landed: 2 },
 		]);
 		assert.deepEqual(run.conversations.map(({ droppedReasoning }) => droppedReasoning), [1, 0]);
@@ -136,9 +138,9 @@ test("PID-11 a run the storage stopped mid-conversation resumes in the same Sess
 		const resumed = await importAll(rui, storage, options(root));
 
 		assert.deepEqual(resumed.failed, []);
-		assert.deepEqual(resumed.conversations.map((result) => result.scan), [{ scanned: 9, consumed: 7 }, null]);
+		assert.deepEqual(resumed.conversations.map((result) => result.scan), [{ scanned: 9, consumed: 8 }, null]);
 		assert.deepEqual(resumed.conversations.map(({ conversationId, sealed, sent, landed }) => ({ conversationId, sealed, sent, landed })), [
-			{ conversationId: 1, sealed: true, sent: 4, landed: 6 },
+			{ conversationId: 1, sealed: true, sent: 6, landed: 8 },
 			{ conversationId: 2, sealed: true, sent: 0, landed: 2 },
 		]);
 		assert.equal(storage.calls.get(2), 2, "two entries read one at a time, by the first run alone");
