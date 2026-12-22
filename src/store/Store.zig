@@ -2552,6 +2552,26 @@ pub const Store = struct {
         return self.queue().write(admitBashWatched, self.bind(), .{ capacity, timeout_ms, faults, admissions });
     }
 
+    fn resolveBash(input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *BashAdmissions.Answer) !enum { current, gone } {
+        switch (answer.verdict) {
+            .deferred => unreachable,
+            .committed => |launch| result.* = launch.admit(input, out) catch |err| {
+                result.* = err;
+                return err;
+            },
+            .declined => {},
+            .gone => return .gone,
+            .failed => |err| {
+                switch (err) {
+                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                    else => result.* = err,
+                }
+                return err;
+            },
+        }
+        return .current;
+    }
+
     fn admitBashWatched(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
         for (admissions.answers[0..admissions.outs.len]) |*answer| answer.* = null;
         try action_domain.validateTimeout(timeout_ms);
@@ -2623,24 +2643,13 @@ pub const Store = struct {
             var failure: ?anyerror = null;
             for (selected.slice()) |i| {
                 const at = free[i];
-                switch (answers[i].verdict) {
-                    .deferred => unreachable,
-                    .committed => |launch| admissions.answers[at] = launch.admit(inputs[i], admissions.outs[at]) catch |err| failed: {
-                        failure = failure orelse err;
-                        break :failed err;
-                    },
-                    .declined => {},
-                    .failed => |err| {
-                        switch (err) {
-                            error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
-                            else => admissions.answers[at] = err,
-                        }
-                        failure = failure orelse err;
-                    },
-                    .gone => {
-                        free[missed] = at;
-                        missed += 1;
-                    },
+                const selection = resolveBash(inputs[i], answers[i], admissions.outs[at], &admissions.answers[at]) catch |err| {
+                    failure = failure orelse err;
+                    continue;
+                };
+                if (selection == .gone) {
+                    free[missed] = at;
+                    missed += 1;
                 }
             }
             if (failure) |err| return err;
@@ -4362,6 +4371,12 @@ pub const Lane = struct {
         _ = lane.host.lockChanges();
         defer lane.host.unlockChanges();
         return lane.ready.current(lane.recorded);
+    }
+
+    pub fn finishBashPick(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput) Store.BashAdmissions.Answer {
+        var result: Store.BashAdmissions.Answer = null;
+        if (try Store.resolveBash(input, answer, out, &result) == .gone) lane.ready.distrust();
+        return result;
     }
 
     pub fn canStartBash(lane: *const Lane, capacity: action_domain.Capacity) bool {

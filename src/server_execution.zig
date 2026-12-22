@@ -10293,7 +10293,7 @@ const HostSchedule = struct {
     }
 
     fn beforeSweep(self: *HostSchedule, native: *NativeTurn, homes: []Home) !?[]Home {
-        if (try self.tick(native, homes)) return null;
+        if (try self.shouldStop(native, homes)) return null;
         const index = if (self.held) self.fast else self.slow;
         return homes[index..][0..1];
     }
@@ -10364,7 +10364,7 @@ const HostSchedule = struct {
         }
     }
 
-    fn tick(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
+    fn shouldStop(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
         if (server_host.nowNs(std.testing.io) >= self.deadline) return error.HostScheduleTimeout;
         const blocked = &homes[self.slow].link.unit;
         const storage = native.run.shared.store;
