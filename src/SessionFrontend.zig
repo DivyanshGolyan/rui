@@ -248,7 +248,7 @@ test "an opened chat of any tool profile, active or archived, in ask mode starts
 }
 
 fn scanAnswersOwedRead(self: *const Self, read: *const reads.Read) bool {
-    return read.* == .activity and !read.activity.opening and !self.pace.sweeping();
+    return read.* == .activity and read.feed().? == .scan and !self.pace.sweeping();
 }
 
 fn piecesRoom(self: *Self) ?reads.Env.Pieced {
@@ -261,21 +261,31 @@ fn watchedMessageKey(self: *const Self) ?[36]u8 {
     return submission.message_key orelse submission.last_key;
 }
 
-fn pageRead(self: *Self, comptime kind: enum { activity, permission }) reads.Read {
-    const opening = self.reading.opening.owing();
-    const feed_read = self.reading.opening.feedRead(kind == .activity);
+fn scanRead(self: *Self, page: FeedPolicy.Page) @import("session_read_job.zig").Scan {
     const status = self.panel.statusRead();
-    return @unionInit(reads.Read, @tagName(kind), .{
-        .opening = opening,
-        .page = FeedPolicy.request(feed_read, self.feedState()).?,
+    return .{
+        .page = page,
         .end = self.scanCursor().end,
-        .accepted = if (feed_read == .opening) self.submission.facts().queue.openingProbe() else null,
         .queued_line = self.queue.lineAdmission(),
         .line_read = self.line.moment(),
         .open_status = status.owed,
         .watch_status = self.statusShown(),
         .read_tools = self.tools.shown(),
-    });
+    };
+}
+
+fn scheduledRead(self: *Self, read: feed_reads.Read, page: ?FeedPolicy.Page) reads.Read {
+    return switch (read) {
+        .opening, .scan => .{ .activity = .{ .scan = self.scanRead(page.?), .accepted = if (read == .opening) self.submission.facts().queue.openingProbe() else null } },
+        .permission => .{ .permission = .{ .scan = self.scanRead(self.pace.scanCycle().page()), .opening_owed = self.reading.opening.owing() } },
+        .fill_above, .fill_below => .{ .fill = .{ .page = page.?, .members = self.screen.feed.pageMembers(read) } },
+        .hint => .{ .hint = self.line.firstMessage().? },
+    };
+}
+
+fn activityRead(self: *Self) reads.Read {
+    const read = self.reading.opening.feedRead(true);
+    return self.scheduledRead(read, FeedPolicy.request(read, self.feedState()));
 }
 
 fn freeze(self: *Self, read: reads.Read) *Job {
@@ -283,7 +293,7 @@ fn freeze(self: *Self, read: reads.Read) *Job {
 
     self.job = .{
         .env = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .interrupted = self.interrupted, .images = if (self.lender.image_store) |get| get(self.lender.context) else null, .pieces = self.piecesRoom() },
-        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.viewCaps().placesImages(), .provider = if (self.line.connectionName()) |name| name.* else null, .expansions = self.screen.feed.expansions(), .local_message_key = self.watchedMessageKey(), .read = read },
+        .request = .{ .colour = self.screen.colour, .unicode_script = self.viewCaps().drawsUnicode(), .width_method = self.screen.vx.caps.unicode, .tiles = self.screen.feed.pageTiles(if (read == .fill) read.fill.page else null, self.viewCaps().placesImages()), .provider = if (self.line.connectionName()) |name| name.* else null, .expansions = self.screen.feed.expansions(), .local_message_key = self.watchedMessageKey(), .read = read },
     };
 
     const job = &self.job;
@@ -302,33 +312,46 @@ fn freeze(self: *Self, read: reads.Read) *Job {
     return job;
 }
 
-const forward_page: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null };
+test "a scheduled feed read builds a Read with that feed read and page, and a fill at a continued group carries its steps" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const settled: FeedPolicy.State = .{ .opening = .ready, .now_ns = 0, .scan_due_ns = 0, .at_end = false, .low = .{ .position = 10 }, .high = .{ .position = 20 } };
+    var seeking = settled;
+    seeking.opening = .waiting;
+    seeking.opening_before = .{ .position = 30 };
+    var pieced = settled;
+    pieced.low_continued = true;
+    pieced.high_continues = true;
+    const Case = struct { read: feed_reads.Read, state: FeedPolicy.State, opening_fill: bool = false, piece: bool = false };
+    for ([_]Case{
+        .{ .read = .opening, .state = settled },
+        .{ .read = .scan, .state = settled },
+        .{ .read = .fill_above, .state = settled },
+        .{ .read = .fill_above, .state = seeking, .opening_fill = true },
+        .{ .read = .fill_above, .state = pieced, .piece = true },
+        .{ .read = .fill_below, .state = settled },
+        .{ .read = .fill_below, .state = pieced, .piece = true },
+    }) |case| {
+        const page = FeedPolicy.request(case.read, case.state).?;
+        try std.testing.expectEqual(case.opening_fill, page.opening_fill);
+        try std.testing.expectEqual(case.piece, page.piece);
+        const built = self.scheduledRead(case.read, page);
+        try std.testing.expectEqual(case.read, built.feed().?);
+        try std.testing.expectEqualDeep(page, if (built == .fill) built.fill.page else built.activity.scan.page);
+    }
+    const permission = self.scheduledRead(.permission, FeedPolicy.request(.permission, settled));
+    try std.testing.expectEqual(ReadPhase.permission, permission.phase());
+    try std.testing.expectEqual(feed_reads.Read.scan, permission.feed().?);
+    try std.testing.expectEqualDeep(FeedPolicy.request(.scan, self.feedState()).?, permission.permission.scan.page);
 
-fn fillRead(read: feed_reads.Read, page: FeedPolicy.Page) reads.Read {
-    return .{ .fill = .of(read, page, null) };
-}
-
-fn scheduledRead(self: *Self, read: feed_reads.Read) reads.Read {
-    const page = FeedPolicy.request(read, self.feedState()).?;
-    if (read == .fill_above or read == .fill_below) return fillRead(read, page);
-    var activity = self.pageRead(.activity);
-    activity.activity.opening = read == .opening;
-    activity.activity.page = page;
-    return activity;
-}
-
-fn readOf(self: *Self, phase: ReadPhase) reads.Read {
-    const key: feed_window.Key = .{ .position = 1 };
-    return switch (phase) {
-        .activity => self.pageRead(.activity),
-        .permission => self.pageRead(.permission),
-        .fill => scheduledRead(self, .fill_below),
-        .tool => .{ .tool = .{ .tool = .{ .key = key, .open = true } } },
-        .images => .{ .images = .{ .key = key, .inserted = 0 } },
-        .recall => .{ .recall = .{ .from = null, .older = true, .revision = 0 } },
-        .hint => .{ .hint = .{ .position = 1, .content = .unavailable } },
-        .inspection => .{ .inspection = .{ .command = .{} } },
-    };
+    const steps: feed_window.StepRange = .{ .first = .{ .position = 2, .ordinal = 1 }, .last = .{ .position = 9, .ordinal = 1 }, .count = 8, .first_at = 1, .last_at = 9 };
+    for ([_]feed_reads.Read{ .fill_above, .fill_below }) |read| {
+        self.screen.feed.reopen_above = if (read == .fill_above) steps else null;
+        self.screen.feed.reopen_below = if (read == .fill_below) steps else null;
+        const built = self.scheduledRead(read, FeedPolicy.request(read, settled));
+        try std.testing.expectEqualDeep(steps, built.fill.members.?);
+    }
 }
 
 test "Enter on a feed row naming another chat follows it, as a click does" {
@@ -3861,7 +3884,7 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
                 };
                 self.withdrawDecided();
             }
-            if (self.reread() == .read) try self.launch(self.freeze(self.pageRead(.activity)));
+            if (self.reread() == .read) try self.launch(self.freeze(self.activityRead()));
         },
         .active => {},
     }
@@ -3893,19 +3916,9 @@ fn update(self: *Self, prefetch: feed_reads.Prefetch) !reader_policy.Progress {
                 .reveal => |key| try self.launch(self.freeze(.{ .reveal = .{ .key = key, .restore = self.restoring_pin != null } })),
                 .open => |request| try self.launch(self.freeze(.{ .tool = request.target })),
                 .recall => |step_back| try self.launch(self.freeze(.{ .recall = step_back })),
-                .feed => |feed| switch (feed.read) {
-                    .permission => try self.launch(self.freeze(self.pageRead(.permission))),
-                    .hint => self.launch(self.freeze(.{ .hint = self.line.firstMessage().? })) catch self.hint.update(.unavailable),
-                    .opening, .scan => {
-                        var read = self.pageRead(.activity);
-                        read.activity.page = feed.page.?;
-                        try self.launch(self.freeze(read));
-                    },
-                    .fill_above, .fill_below => {
-                        const job = self.freeze(.{ .fill = .of(feed.read, feed.page.?, self.screen.feed.pageMembers(feed.read)) });
-                        job.request.tiles = self.screen.feed.pageTiles(feed.page, job.request.tiles);
-                        try self.launch(job);
-                    },
+                .feed => |feed| {
+                    const job = self.freeze(self.scheduledRead(feed.read, feed.page));
+                    self.launch(job) catch |err| if (feed.read == .hint) self.hint.update(.unavailable) else return err;
                 },
             };
         },
@@ -4721,7 +4734,7 @@ fn settleReader(self: *Self) !void {
         .save = self.panel.saveEffect(),
         .configure_job = self.configureJob(),
         .copied = self.job.result.copied == .clipboard,
-        .status_read = request.read.activityOrIdle().readsStatus(),
+        .status_read = request.read.activityOrIdle().reads_status,
         .reveal = request.read == .reveal,
         .inspection = inspection,
         .reloads_skills = request.reloadsSkills(),
@@ -5659,8 +5672,8 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
         .first = self.line.firstMessage(),
         .hint_first = request.read.hintFirst(),
         .status_adopted = self.job.result.status,
-        .open_status = asked.open_status,
-        .watch_status = asked.watch_status,
+        .open_status = asked.scan.open_status,
+        .watch_status = asked.scan.watch_status,
     });
     const result = switch (applied) {
         .none => return,
@@ -5706,7 +5719,7 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
         const cursor = adopted.cursor;
         self.after_upgrade.update(.read_landed);
         self.pace.update(.{ .landed = .{
-            .asked = asked.page,
+            .asked = asked.scan.page,
             .position = cursor.position,
             .ordinal = cursor.ordinal,
             .end = cursor.end,
@@ -5808,7 +5821,7 @@ test "archive badges follow only completed server snapshots and stay distinct fr
     self.line = .{ .read = .{ .revision = 1, .end = 1 } };
     self.live.work.state = .{ .working = .{ .since = 1 } };
     self.live.work.actions.stop = true;
-    self.job.request.read = .{ .activity = .{ .opening = true } };
+    self.job.request.read = self.scheduledRead(.scan, FeedPolicy.request(.scan, self.feedState()));
     for ([_]struct { archive: protocol.SessionArchiveState, work: protocol.WorkState }{
         .{ .archive = .archiving, .work = .{ .stopping = .{ .since = 1 } } },
         .{ .archive = .archived, .work = .{ .stopped = .{ .since = 1, .cause = .stop } } },
@@ -5818,8 +5831,8 @@ test "archive badges follow only completed server snapshots and stay distinct fr
         self.job.result = .{ .line = .{ .read = .{ .revision = 1, .end = 2 }, .archive_state = case.archive }, .work = .{ .work = .{ .state = case.work } } };
         try self.applyReader(.{ .cancelled = .{ .phase = .activity, .rendering = false } });
         try std.testing.expectEqual(previous, self.line.archive_state);
-        self.job.request.read.activity.page = FeedPolicy.request(.scan, self.feedState()).?;
-        self.job.result.page = self.job.request.read.activity.page;
+        self.job.result.page = FeedPolicy.request(.scan, self.feedState());
+        self.job.request.read = self.scheduledRead(.scan, self.job.result.page);
         try self.applyReader(.complete);
         try std.testing.expectEqual(case.archive, self.line.archive_state);
         try std.testing.expectEqualDeep(case.work, self.live.work.state);
@@ -5918,7 +5931,7 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
 fn applyStatus(self: *Self) !void {
     if (!self.job.result.status and self.panel.statusPage() == null) return;
     if (self.job.result.status) self.toPanel(.stored);
-    if (self.job.request.read.activityOrIdle().open_status) self.toPanel(.served);
+    if (self.job.request.read.activityOrIdle().scan.open_status) self.toPanel(.served);
     self.app_info.capture(if (self.panel.covers(self.footer.waiting())) .shown else .retained);
 }
 
@@ -6704,9 +6717,26 @@ const RowWorkers = struct {
     }
 };
 
+const forward_page: FeedPolicy.Page = .{ .direction = .forward, .kinds = .visible, .started_from = null, .from = null };
+
+fn readOf(self: *Self, phase: ReadPhase) reads.Read {
+    const key: feed_window.Key = .{ .position = 1 };
+    return switch (phase) {
+        .activity => self.activityRead(),
+        .permission => self.scheduledRead(.permission, null),
+        .fill => self.scheduledRead(.fill_below, FeedPolicy.request(.fill_below, self.feedState())),
+        .tool => .{ .tool = .{ .tool = .{ .key = key, .open = true } } },
+        .images => .{ .images = .{ .key = key, .inserted = 0 } },
+        .recall => .{ .recall = .{ .from = null, .older = true, .revision = 0 } },
+        .hint => .{ .hint = .{ .position = 1, .content = .unavailable } },
+        .inspection => .{ .inspection = .{ .command = .{} } },
+    };
+}
+
 fn armActivityRead(held: *HeldFrontend) void {
-    held.self.job.request.read = scheduledRead(&held.self, .scan);
-    held.self.job.result.page = held.self.job.request.read.activity.page;
+    const page = FeedPolicy.request(.scan, held.self.feedState());
+    held.self.job.request.read = held.self.scheduledRead(.scan, page);
+    held.self.job.result.page = page;
 }
 
 fn startReader(held: *HeldFrontend, worker: Task.Run) !void {
@@ -7662,7 +7692,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
             else => @panic(@errorName(err)),
         };
     }
-    try self.launch(self.freeze(self.pageRead(.permission)));
+    try self.launch(self.freeze(self.scheduledRead(.permission, null)));
     var facts: protocol.ActivityFacts = .{ .end = 0, .aggregates = .{ .as_of = 0 }, .work = .{ .revision = 1, .work = .{ .state = .{ .approval = .{ .since = 1 } }, .turn = 1, .operation = 1, .first_action = 7 } } };
     try facts.work.workspace.set("/w");
     var page_buffer: [4096]u8 = undefined;
@@ -7684,7 +7714,7 @@ test "permission resolved between the activity scan and Current keeps the fronte
     try std.testing.expect(!held.self.app_consent.asking());
     try std.testing.expectEqual(@as(u64, 0), try action.length(io));
     try std.testing.expectEqualStrings("draft retained", self.input.composition().bytes);
-    try self.launch(self.freeze(self.pageRead(.activity)));
+    try self.launch(self.freeze(self.activityRead()));
     facts.work.work = .{ .state = .{ .idle = .{ .since = 1 } } };
     page = std.Io.Writer.fixed(&page_buffer);
     try activity_reply.writePage(&page, &facts);
@@ -7830,7 +7860,7 @@ test "Chat info opens from the accepted opening Current and preserves its fields
                 const held = cold.held;
                 held.size = case.size;
                 held.self.reading.opening.on(.created);
-                try held.self.launchWith(held.self.freeze(held.self.pageRead(.activity)), fail);
+                try held.self.launchWith(held.self.freeze(held.self.activityRead()), fail);
                 try held.clickStatus();
                 const waiting = try held.shown();
                 try std.testing.expect(std.mem.indexOf(u8, waiting, "Loading") != null);
@@ -7849,7 +7879,7 @@ test "Chat info opens from the accepted opening Current and preserves its fields
             self.store = store;
             self.reading.opening.on(.created);
             try held.keys("draft");
-            try self.launch(self.freeze(self.pageRead(.activity)));
+            try self.launch(self.freeze(self.activityRead()));
             try self.settleReader();
             try std.testing.expect(!self.panel.open);
             try held.clickStatus();
@@ -7858,7 +7888,7 @@ test "Chat info opens from the accepted opening Current and preserves its fields
             try std.testing.expect(std.mem.indexOf(u8, warm, "gpt-5.5") != null);
             try std.testing.expect(std.mem.indexOf(u8, warm, "unavailable") == null);
             try std.testing.expect(std.mem.indexOf(u8, warm, "0 of 64") != null);
-            try self.launchWith(self.freeze(self.pageRead(.activity)), fail);
+            try self.launchWith(self.freeze(self.activityRead()), fail);
             try std.testing.expectError(error.ConnectionResetByPeer, self.settleReader());
             const stale = try held.shown();
             try std.testing.expect(std.mem.indexOf(u8, stale, " Couldn't refresh · esc") != null);
@@ -8174,8 +8204,8 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Copy last answer") != null);
 
         checkpoint = "freeze activity";
-        const job = self.freeze(self.pageRead(.activity));
-        try std.testing.expect(job.request.read.activity.open_status and job.request.read.activity.watch_status);
+        const job = self.freeze(self.activityRead());
+        try std.testing.expect(job.request.read.activity.scan.open_status and job.request.read.activity.scan.watch_status);
         status_page.sample(job.env.status_taken.?);
         try job.env.status_taken.?.label.set("Late inspection");
         job.result.status = true;
@@ -8494,11 +8524,11 @@ test "one settled stop read updates the chat and its list row without a listing"
     _ = try overview_view.step(&overview.state, .{ .conversation = ref });
     self.lender = overview.lender();
     self.live.work.state = stopping;
-    const job = self.freeze(self.pageRead(.activity));
+    const job = self.freeze(self.activityRead());
     const text = "▪ Stopped\n";
     try fixture.file.writePositionalAll(std.testing.io, text, 0);
     job.result = .{
-        .page = job.request.read.activity.page,
+        .page = job.request.read.activity.scan.page,
         .work = .{ .read_version = .{ .instance = @splat(0xab), .generation = 2 }, .work = stopped },
         .row_count = 1,
         .new_rows = 1,
@@ -8964,7 +8994,7 @@ test "reader failure provenance keeps transport loss separate from local copy fa
         self.app_hooks.host = .{ .context = &discovery, .held = Discovery.held, .lost = Discovery.lost, .startable = TestHost.always, .start = Discovery.start, .notice = Discovery.notice };
         self.command = Probe.command;
         self.inspection.update(.{ .chose = if (mode == .command_disconnect) .command else .{ .copy = if (mode == .temporary or mode == .rename) .file else .answer } });
-        const job = self.freeze(if (mode == .read_disconnect) self.pageRead(.activity) else .{ .inspection = if (mode == .command_disconnect) .{ .command = .{} } else .{ .copy_answer = self.inspection.kind().copy } });
+        const job = self.freeze(if (mode == .read_disconnect) self.activityRead() else .{ .inspection = if (mode == .command_disconnect) .{ .command = .{} } else .{ .copy_answer = self.inspection.kind().copy } });
         try self.launch(job);
         discovery.unavailable = already_unavailable;
         try self.settleReader();
@@ -9609,9 +9639,9 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
         defer _ = self.submission.send(.dispose) catch unreachable;
         _ = self.input.append("next draft");
         self.reading.opening.on(.{ .landed = .opening });
-        try std.testing.expect(self.freeze(self.pageRead(.activity)).request.read.activity.accepted == null);
+        try std.testing.expect(self.freeze(self.activityRead()).request.read.activity.accepted == null);
         self.reading.opening.on(.created);
-        try std.testing.expectEqual(key, self.freeze(self.pageRead(.activity)).request.read.activity.accepted.?.key);
+        try std.testing.expectEqual(key, self.freeze(self.activityRead()).request.read.activity.accepted.?.key);
         try std.testing.expectEqualStrings("/canonical-store", self.job.request.read.activity.accepted.?.store.slice());
         self.notice.update(.withdraw);
         self.settleAccepted(.{ .store = store, .key = key }, verdict);
@@ -10235,7 +10265,7 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
         const cycle = self.pace.cycle;
         const text = try std.testing.allocator.dupe(u8, held.screen.feed.document.text());
         defer std.testing.allocator.free(text);
-        try self.launchWith(self.freeze(scheduledRead(self, read)), Worker.fail);
+        try self.launchWith(self.freeze(self.scheduledRead(read, FeedPolicy.request(read, self.feedState()))), Worker.fail);
         try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), self, Worker.complete);
         var ctx = held.context();
         try self.readerWake(&ctx);
@@ -10317,20 +10347,20 @@ test "running tools leave time for permissions and viewport history between refr
         _ = try fixture.held.draw();
         try self.scroll(false, 200);
 
-        _ = self.freeze(self.pageRead(.activity));
+        _ = self.freeze(self.activityRead());
         self.tool_rows.add(.{ .action = 7, .words = try .from("Watch"), .line = .{}, .since = 1 });
         try self.toolsEvent(.open);
         try self.applyReader(.complete);
         try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
 
-        const scan = self.freeze(self.pageRead(.activity));
-        try std.testing.expect(scan.request.read.activity.read_tools);
+        const scan = self.freeze(self.activityRead());
+        try std.testing.expect(scan.request.read.activity.scan.read_tools);
         scan.result.tools = self.tool_rows;
         scan.result.work.work.first_action = 1;
         try self.applyReader(.complete);
         try std.testing.expectEqual(feed_reads.Read.permission, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
 
-        const permission = self.freeze(self.pageRead(.permission));
+        const permission = self.freeze(self.scheduledRead(.permission, null));
         permission.result.tools = self.tool_rows;
         try self.applyReader(.complete);
         const due = self.pace.next_ns;
@@ -10340,7 +10370,7 @@ test "running tools leave time for permissions and viewport history between refr
             link.owed = .{ .slot = .target0, .epoch = 2 };
             try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedStateAt(0), .defer_margin).?);
             link.owed = null;
-            self.freeze(self.pageRead(.activity)).result.tools = .{};
+            self.freeze(self.activityRead()).result.tools = .{};
             try self.applyReader(.complete);
             try std.testing.expect(!self.tools.shown());
             try std.testing.expectEqual(feed_reads.Read.fill_above, FeedPolicy.nextRead(self.feedStateAt(self.pace.next_ns), .defer_margin).?);
@@ -10359,7 +10389,7 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try std.testing.expectEqual(@as(usize, 0), link.count);
     try std.testing.expect((FeedPolicy.nextRead(self.feedState(), .allow_margin) orelse .permission) != .scan);
     const ticket: host_link.Ticket = .{ .slot = .target0, .epoch = 2 };
-    try self.launchWith(self.freeze(self.pageRead(.activity)), struct {
+    try self.launchWith(self.freeze(self.activityRead()), struct {
         fn complete(_: *anyopaque, _: *Task) !void {}
     }.complete);
     link.owed = ticket;
@@ -10378,7 +10408,7 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try std.testing.expect(self.pace.next_ns < std.math.maxInt(i96));
     link.owed = .{ .slot = .target0, .epoch = 3 };
     try std.testing.expectEqual(self.pace.next_ns, self.feedState().scan_due_ns);
-    try self.launchWith(self.freeze(self.pageRead(.activity)), struct {
+    try self.launchWith(self.freeze(self.activityRead()), struct {
         fn complete(_: *anyopaque, _: *Task) !void {}
     }.complete);
     try self.settleReader();
@@ -10386,7 +10416,7 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try std.testing.expect(link.owed != null);
     self.pace.cycle.catchup = null;
     try std.testing.expectEqual(@as(i96, 0), self.feedState().scan_due_ns);
-    try self.launchWith(self.freeze(self.pageRead(.activity)), struct {
+    try self.launchWith(self.freeze(self.activityRead()), struct {
         fn complete(_: *anyopaque, _: *Task) !void {}
     }.complete);
     try std.testing.expect(link.owed == null);
@@ -10424,11 +10454,10 @@ const FeedFixture = struct {
         const frontend = &self.held.self;
         testEnsureQueue(frontend);
         if (read == .opening) frontend.reading.opening.on(.created);
-        const job = frontend.freeze(scheduledRead(frontend, read));
-        if (job.request.read.activityPage()) |asked| if (asked.accepted != null) {
-            job.result.accepted = self.opening_verdict;
-        };
-        job.result.page = FeedPolicy.request(read, frontend.feedState());
+        const asked = FeedPolicy.request(read, frontend.feedState());
+        const job = frontend.freeze(frontend.scheduledRead(read, asked));
+        if (job.request.read.activityOrIdle().accepted != null) job.result.accepted = self.opening_verdict;
+        job.result.page = asked;
         frontend.job.result.row_count = 0;
         if (snapshot) |value| {
             frontend.job.result.queued = value.queued;
@@ -10512,8 +10541,9 @@ test "SessionFrontend a feed read started before a send is retried without advan
         const self = &fixture.held.self;
         try fixture.page(.opening, &.{.{ .key = 1, .text = "earlier\n" }}, true, true);
         const before = self.pace.at();
-        const job = self.freeze(if (reveal) .{ .reveal = .{ .key = .{ .position = 9 } } } else scheduledRead(self, .scan));
-        job.result.page = FeedPolicy.request(job.request.read.feed().?, self.feedState());
+        const page = FeedPolicy.request(if (reveal) .fill_below else .scan, self.feedState());
+        const job = self.freeze(if (reveal) .{ .reveal = .{ .key = .{ .position = 9 } } } else self.scheduledRead(.scan, page));
+        job.result.page = page;
         if (reveal) {
             self.asks.reveal = .{ .reading = .{ .request = self.pageAsked(), .key = job.request.read.reveal.key } };
         }
@@ -11390,9 +11420,9 @@ test "a sparse tail refuses obsolete opening snapshots before queue or cursor ad
         _ = try held.draw();
         held.screen.feed.trim(0, 4);
         try self.jumpToEnd();
-        const job = self.freeze(self.pageRead(.activity));
+        const job = self.freeze(self.activityRead());
         try std.testing.expectEqual(feed_reads.Read.opening, job.request.read.feed().?);
-        job.result.page = job.request.read.activity.page;
+        job.result.page = job.request.read.activity.scan.page;
         job.result.low = .{ .position = 316 };
         job.result.high = .{ .position = 331 };
         job.result.at_end = true;
@@ -11425,7 +11455,7 @@ test "a sparse tail failure on cold start remains unavailable until a successful
         try std.testing.expectEqual(feed_reads.Read.fill_above, next.read);
         try self.scroll(false, 1);
         try std.testing.expect(self.reading.opening.current(next.read, next.page.?));
-        const job = self.freeze(fillRead(next.read, next.page.?));
+        const job = self.freeze(self.scheduledRead(next.read, next.page));
         try self.launchWith(job, RowWorkers.fail);
         try self.settleReader();
         try std.testing.expectEqual(.unavailable, self.reading.opening.presentation());
@@ -11499,7 +11529,7 @@ test "a sparse tail keeps the old viewport until the first visible page, failure
             },
             .cancelled, .superseded, .failed => {
                 const next = (try self.nextRead(.allow_margin)).?.feed;
-                const job = self.freeze(fillRead(next.read, next.page.?));
+                const job = self.freeze(self.scheduledRead(next.read, next.page));
                 job.result.page = next.page;
                 if (ending == .cancelled) try self.scroll(false, 1);
                 if (ending == .superseded) self.refreshAcceptedMessage();
@@ -12236,8 +12266,9 @@ test "SessionFrontend summary targets keep clicks exact on landed pages, and an 
             errdefer std.debug.print("boundary page {d} failed; rows {d}, targets {d}\n", .{ key, frontend.screen.feed.count, frontend.screen.feed.target_count });
             const read: feed_reads.Read = if (key == 1) .opening else .scan;
             if (read == .opening) frontend.reading.opening.on(.created);
-            const job = frontend.freeze(scheduledRead(frontend, read));
-            job.result.page = FeedPolicy.request(read, frontend.feedState());
+            const asked = FeedPolicy.request(read, frontend.feedState());
+            const job = frontend.freeze(frontend.scheduledRead(read, asked));
+            job.result.page = asked;
             var bytes: [2048]u8 = undefined;
             var out = std.Io.Writer.fixed(&bytes);
             for (0..16) |index| try out.print(View.Mark.summary ++ "┄ item {d:0>2}" ++ View.Mark.reset ++ "\n", .{index});
@@ -12607,7 +12638,7 @@ test "SUI-136 Current and Configure receipt stay independent across a later edit
     try std.testing.expect(info_save.awaitingCurrent(self.panel.saveEffect()) and self.panel.status.owed);
     try std.testing.expectEqual(ChatInfo.SaveState.unconfirmed, self.infoProps(self.nowMs()).save);
     self.job.result.status = true;
-    self.job.request.read = .{ .activity = .{ .open_status = true } };
+    self.job.request.read = .{ .activity = .{ .scan = .{ .page = (FeedPolicy.Cycle{}).page(), .open_status = true } } };
     self.job.env.status_taken = &self.panel.status.pages[1];
     try self.line.model.set("gpt-5.5");
     self.line.effort = .medium;
@@ -13081,7 +13112,7 @@ test "chat info repair details never overwrite the active reader staging file" {
     self.submission.core.progress.state = .not_started;
     self.submission.core.key = @splat('K');
     Staging.ready.store(false, .release);
-    try self.launchWith(self.freeze(self.pageRead(.activity)), Staging.run);
+    try self.launchWith(self.freeze(self.activityRead()), Staging.run);
     defer {
         self.reader.cancel();
         _ = self.joinReader();
@@ -14776,7 +14807,7 @@ test "SUI-248 `& N` opens the running tools' list in the draft's place; arrows m
     var pasted: vxfw.clipboard.Result = .{ .generation = 1, .outcome = .{ .text = "clipboard" } };
     try pasteClipboard(&held.self, &ctx, &pasted);
     try std.testing.expectEqual(@as(?u64, 9), held.self.tools.highlight);
-    try std.testing.expect(held.self.freeze(held.self.pageRead(.activity)).request.read.activity.read_tools);
+    try std.testing.expect(held.self.freeze(held.self.activityRead()).request.read.activity.scan.read_tools);
     held.self.job = .{};
     try held.keys("\x1b");
     try std.testing.expect(!held.self.tools.open);
@@ -14964,7 +14995,7 @@ test "navigation keeps the origin inert after a sparse failure until explicit ke
         try fixture.page(.opening, &.{.{ .key = 316, .text = "" }}, false, true);
         self.pace.next_ns = std.math.maxInt(i96);
         const next = (try self.nextRead(.defer_margin)).?.feed;
-        const job = self.freeze(fillRead(next.read, next.page.?));
+        const job = self.freeze(self.scheduledRead(next.read, next.page));
         job.result.page = next.page;
         try self.launchWith(job, RowWorkers.fail);
         try self.settleReader();
@@ -15009,7 +15040,7 @@ test "a sparse tail reconciles the permission scan before publishing the latest 
         try fixture.page(.opening, &.{.{ .key = 331, .text = "" }}, false, true);
         const pending = (try self.nextRead(.defer_margin)).?.feed.page.?;
         const edge: u64 = if (advanced) 332 else 331;
-        const job = self.freeze(self.pageRead(.permission));
+        const job = self.freeze(self.scheduledRead(.permission, null));
         try std.testing.expectEqual(feed_reads.Read.scan, job.request.read.feed().?);
         job.result.cursor = .{ .position = edge };
         job.result.high = .{ .position = edge, .ordinal = std.math.maxInt(u64) };

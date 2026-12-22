@@ -54,30 +54,35 @@ pub const Env = struct {
     pub const Drawn = @import("feed_pieces.zig").Drawn;
 };
 
-pub const Activity = struct {
-    opening: bool = false,
-    page: FeedPolicy.Page = (FeedPolicy.Cycle{}).page(),
+pub const Scan = struct {
+    page: FeedPolicy.Page,
     end: ?u64 = null,
-    accepted: ?Submission.Probe = null,
     queued_line: u64 = 0,
     line_read: ?Moment = null,
     open_status: bool = false,
     watch_status: bool = false,
     read_tools: bool = false,
+};
 
-    pub fn readsStatus(self: *const Activity) bool {
-        return self.opening or self.open_status or self.watch_status;
-    }
+pub const Activity = struct {
+    scan: Scan,
+    accepted: ?Submission.Probe = null,
+};
+
+pub const Permission = struct {
+    scan: Scan,
+    opening_owed: bool = false,
+};
+
+pub const Asked = struct {
+    scan: Scan,
+    accepted: ?Submission.Probe,
+    reads_status: bool,
 };
 
 pub const Fill = struct {
     page: FeedPolicy.Page,
-    side: enum { above, below },
     members: ?feed_window.StepRange = null,
-
-    pub fn of(read: feed_reads.Read, page: FeedPolicy.Page, members: ?feed_window.StepRange) Fill {
-        return .{ .page = page, .side = if (read == .fill_above) .above else .below, .members = members };
-    }
 };
 
 pub const Reveal = struct { key: Key, restore: bool = false };
@@ -105,7 +110,7 @@ pub const Inspect = union(enum) {
 
 pub const Read = union(enum) {
     activity: Activity,
-    permission: Activity,
+    permission: Permission,
     fill: Fill,
     reveal: Reveal,
     tool: Target,
@@ -129,23 +134,34 @@ pub const Read = union(enum) {
 
     pub fn feed(self: *const Read) ?feed_reads.Read {
         return switch (self.*) {
-            .activity => |activity| if (activity.opening) .opening else .scan,
+            .activity => |activity| if (activity.scan.page.direction == .backward) .opening else .scan,
             .permission => .scan,
-            .fill => |fill| if (fill.side == .above) .fill_above else .fill_below,
+            .fill => |fill| if (fill.page.direction == .backward) .fill_above else .fill_below,
             .reveal => .fill_below,
             .tool, .images, .recall, .hint, .inspection => null,
         };
     }
 
-    pub fn activityPage(self: *const Read) ?*const Activity {
+    pub fn activityPage(self: *const Read) ?*const Scan {
         return switch (self.*) {
-            .activity, .permission => |*activity| activity,
+            .activity => |*activity| &activity.scan,
+            .permission => |*permission| &permission.scan,
             else => null,
         };
     }
 
-    pub fn activityOrIdle(self: *const Read) *const Activity {
-        return self.activityPage() orelse &.{};
+    pub fn activityOrIdle(self: *const Read) Asked {
+        const scan: Scan = if (self.activityPage()) |asked| asked.* else .{ .page = (FeedPolicy.Cycle{}).page() };
+        const opening = switch (self.*) {
+            .activity => self.feed().? == .opening,
+            .permission => |permission| permission.opening_owed,
+            else => false,
+        };
+        return .{
+            .scan = scan,
+            .accepted = if (self.* == .activity) self.activity.accepted else null,
+            .reads_status = opening or scan.open_status or scan.watch_status,
+        };
     }
 
     pub fn rowRefresh(self: *const Read) ?feed_window.Window.RowRefresh {
@@ -169,7 +185,7 @@ pub const Request = struct {
     expansions: feed_window.Tools.Read = .{},
     provider: ?@import("connection.zig").Name = null,
     local_message_key: ?[36]u8 = null,
-    read: Read = .{ .activity = .{} },
+    read: Read = .{ .activity = .{ .scan = .{ .page = (FeedPolicy.Cycle{}).page() } } },
     text: [@import("pending_command.zig").command_capacity]u8 = undefined,
     configure_keys: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Original = undefined,
 
@@ -271,9 +287,9 @@ test "each read gives its phase" {
     const key: Key = .{ .position = 1 };
     const page = (FeedPolicy.Cycle{}).page();
     const cases = [_]struct { read: Read, phase: ReadPhase }{
-        .{ .read = .{ .activity = .{} }, .phase = .activity },
-        .{ .read = .{ .permission = .{} }, .phase = .permission },
-        .{ .read = .{ .fill = .{ .page = page, .side = .below } }, .phase = .fill },
+        .{ .read = .{ .activity = .{ .scan = .{ .page = page } } }, .phase = .activity },
+        .{ .read = .{ .permission = .{ .scan = .{ .page = page } } }, .phase = .permission },
+        .{ .read = .{ .fill = .{ .page = page } }, .phase = .fill },
         .{ .read = .{ .reveal = .{ .key = key } }, .phase = .fill },
         .{ .read = .{ .tool = .{ .tool = .{ .key = key, .open = true } } }, .phase = .tool },
         .{ .read = .{ .images = .{ .key = key, .inserted = 0 } }, .phase = .images },
