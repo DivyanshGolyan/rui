@@ -1170,12 +1170,12 @@ const Home = struct {
             return home.settleBash(native, slot, loan);
         }
         _ = home.link.ready.popFirst();
-        const arrival = slot.provider.completion.?;
-        std.debug.assert(arrival.completion.transfer == &slot.provider.transfer);
+        const completion = slot.provider.completion.?;
+        std.debug.assert(completion.transfer == &slot.provider.transfer);
         const binding = slot.provider.owner.binding;
         slot.provider.completion = null;
         loan.* = .{ .model = null };
-        completeTransfer(run, native.workspace, slot, arrival, &loan.model);
+        completeTransfer(run, native.workspace, slot, completion, &loan.model);
         const entry = if (loan.model) |*entry| entry else {
             if (unit.failures.first == null) return error.UnsupportedMultiLaneModelOutcome;
             return if (unit.held()) false else unit.startFailure();
@@ -1345,9 +1345,11 @@ fn collectCompletions(native: *NativeTurn) !bool {
         const active = &slot.provider;
         const home = run.homeOf(&active.owner.binding.session);
         std.debug.assert(active.completion == null);
-        const arrival = classifyArrival(run, native.workspace, active, completion);
-        if (active.transfer.routedTurn()) |key| observePause(run, .arrival, key.provider.slice(), arrival.decision());
-        active.completion = arrival;
+        if (active.transfer.routedTurn()) |key| {
+            const response = classifyArrival(run, native.workspace, active, completion);
+            observePause(run, .arrival, key.provider.slice(), execution.transferDecision(completion.outcome, response));
+        }
+        active.completion = completion;
         active.completed = .{ .slot = active.owner.token.index };
         home.ready.append(&active.completed.node);
         progress = true;
@@ -2153,7 +2155,7 @@ const HeapRelease = struct {
 
 fn completeTransferNow(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, completion: provider.Completion) void {
     var pending: ?SettleEntry = null;
-    completeTransfer(run, workspace, slot, classifyArrival(run, workspace, &slot.provider, completion), &pending);
+    completeTransfer(run, workspace, slot, completion, &pending);
     if (pending) |*entry| {
         const item = settleItemOf(run, workspace, entry);
         finishSettled(run, workspace, entry, settleSuccess(run.shared.store, item));
@@ -4114,7 +4116,7 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
         .refresh = refresh,
         .evidence = claim,
         .request_id = answered.request_id,
-        .report = .init(report),
+        .report = .init(&report),
     });
     return true;
 }
@@ -4334,12 +4336,13 @@ fn completeTransfer(
     run: *Run,
     workspace: *Workspace,
     slot: *ExecutionSlot,
-    arrival: Slots.Arrival,
+    completion: provider.Completion,
     pending: *?SettleEntry,
 ) void {
     const active = &slot.provider;
     const owner = active.owner;
-    const completion = arrival.completion;
+    const error_response = classifyArrival(run, workspace, active, completion);
+    if (error_response == .unreadable) stderr.print("rui: provider error capture unreadable for operation {d}: {s}\n", .{ active.owner.binding.operation_id, @errorName(error_response.unreadable) });
     observeCompletion(run, active, completion);
     defer run.shared.probes.traceOperation("provider_completion_serviced", owner.binding);
     var answered_response: ?provider.SealedResponse = null;
@@ -4351,11 +4354,11 @@ fn completeTransfer(
         },
         else => null,
     };
-    const decision = arrival.decision();
+    const decision = execution.transferDecision(completion.outcome, error_response);
     var code_buffer: [96]u8 = undefined;
     var diagnostic_buffer: [512]u8 = undefined;
     const diagnostic = execution.quotaDetail(decision, &diagnostic_buffer);
-    var evidence: diagnostics.Evidence = .{ .renewal = owner.renewal, .primary = provider_facts.classify(completion.fact, arrival.error_response), .capture = if (completion.outcome == .response_capture_failed) .failed else .empty };
+    var evidence: diagnostics.Evidence = .{ .renewal = owner.renewal, .primary = provider_facts.classify(completion.fact, error_response), .capture = if (completion.outcome == .response_capture_failed) .failed else .empty };
     if (answered_response) |*response| {
         evidence.capture = retainFailedResponse(run, .{ .file = response.file, .length = response.length, .transfer = .complete }, .{
             .binding = owner.binding,
@@ -4370,7 +4373,7 @@ fn completeTransfer(
         .interpret_output => return interpretTransfer(run, workspace, slot, routed, http_status.?, pending),
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
-            switch (failTransfer(run, arrival.report.restore(), slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
+            switch (failTransfer(run, workspace.provider_failure.report, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
                 .moved_on => return,
                 .retire => {
                     slot.provider.transfer.deinit();
@@ -4395,18 +4398,14 @@ fn observeCompletion(run: *Run, active: *ProviderSlot, completion: provider.Comp
     if (run.settings.providers.anySignIn()) run.shared.probes.traceTransfer(&active.transfer, active.owner.binding);
 }
 
-fn classifyArrival(run: *Run, workspace: *Workspace, active: *ProviderSlot, completion: provider.Completion) Slots.Arrival {
-    var arrival: Slots.Arrival = .{ .completion = completion };
+fn classifyArrival(run: *Run, workspace: *Workspace, active: *ProviderSlot, completion: provider.Completion) execution.ErrorResponse {
     const evidence = switch (completion.outcome) {
         .transport_finished => |evidence| evidence,
-        else => return arrival,
+        else => return .ordinary,
     };
-    if (!evidence.disposition.answered()) return arrival;
+    if (!evidence.disposition.answered()) return .ordinary;
     const response = active.transfer.capturedResponse();
-    arrival.error_response = model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
-    arrival.report = .init(workspace.provider_failure.report);
-    if (arrival.error_response == .unreadable) stderr.print("rui: provider error capture unreadable for operation {d}: {s}\n", .{ active.owner.binding.operation_id, @errorName(arrival.error_response.unreadable) });
-    return arrival;
+    return model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
 }
 
 fn observePause(run: *Run, at: enum { arrival, service }, name: []const u8, decision: execution.TransferDecision) void {
@@ -6116,15 +6115,16 @@ test "forced refresh captures retire before custody publication across Store cla
         Boundary.retirement_observed = false;
         Boundary.observing = true;
         defer Boundary.observing = false;
-        const arrival = classifyArrival(&fixture.run, &fixture.workspace, &slot.provider, .{
+        const completion: provider.Completion = .{
             .transfer = &slot.provider.transfer,
             .outcome = .{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 401 } },
             .fact = provider_facts.answered(401),
             .queued_after = 0,
-        });
+        };
+        _ = classifyArrival(&fixture.run, &fixture.workspace, &slot.provider, completion);
         fixture.workspace.provider_failure.report = .ofMessage("unrelated arrival");
         var pending: ?SettleEntry = null;
-        completeTransfer(&fixture.run, &fixture.workspace, slot, arrival, &pending);
+        completeTransfer(&fixture.run, &fixture.workspace, slot, completion, &pending);
         Boundary.observing = false;
         try std.testing.expectEqual(@as(usize, 1), Boundary.closes);
         try std.testing.expect(std.c.fcntl(Boundary.response_fd, std.c.F.GETFD) < 0);
