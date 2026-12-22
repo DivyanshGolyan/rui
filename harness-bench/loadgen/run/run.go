@@ -31,6 +31,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	planFlag := fs.String("plan", "", "plan directory (required)")
 	harnessFlag := fs.String("harness", "", "harness profile file (required)")
 	outFlag := fs.String("out", "", "output directory for the ledger (required)")
+	workDir := fs.String("work-dir", "", "parent of the agent directories for ${agent_dir}")
 	cpus := fs.Int("cpus", runtime.NumCPU(), "CPUs the run may use")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -39,7 +40,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *planFlag == "" || *harnessFlag == "" || *outFlag == "" || *cpus <= 0 || fs.NArg() > 0 {
-		fmt.Fprintln(stderr, "usage: loadgen run --plan DIR --harness FILE --out DIR [--cpus N]")
+		fmt.Fprintln(stderr, "usage: loadgen run --plan DIR --harness FILE --out DIR [--cpus N] [--work-dir DIR]")
 		return 2
 	}
 	planDir, harness, out, err := absPaths(*planFlag, *harnessFlag, *outFlag)
@@ -49,7 +50,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	runtime.GOMAXPROCS(*cpus)
 
-	d, err := newDriver(planDir, harness, out, *cpus, stdout, stderr)
+	d, err := newDriver(planDir, harness, out, *workDir, *cpus, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "loadgen run: %v\n", err)
 		say(stdout, stderr, &failedOut{
@@ -86,7 +87,7 @@ func absPaths(planDir, harness, out string) (string, string, string, error) {
 	return planDir, harness, out, nil
 }
 
-func newDriver(planDir, harness, out string, cpus int, stdout, stderr io.Writer) (*driver, error) {
+func newDriver(planDir, harness, out, workDir string, cpus int, stdout, stderr io.Writer) (*driver, error) {
 	plan, err := core.LoadPlan(planDir)
 	if err != nil {
 		return nil, err
@@ -94,6 +95,11 @@ func newDriver(planDir, harness, out string, cpus int, stdout, stderr io.Writer)
 	prof, err := core.LoadProfile(harness)
 	if err != nil {
 		return nil, err
+	}
+	if workDir != "" {
+		if err := plan.SetWorkDir(workDir); err != nil {
+			return nil, err
+		}
 	}
 	if err := plan.Check(prof); err != nil {
 		return nil, err

@@ -200,7 +200,6 @@ pub fn chooseProvider(
         break :chosen selected;
     };
     const binding = served.binding(provider.slice());
-    if (!binding.allowsModel(requested.model)) return .{ .rejected = .model_not_allowed };
     return .{ .chosen = .{ .provider = provider, .model = requested.model, .codec = codec, .binding = binding, .change = change } };
 }
 

@@ -59,6 +59,11 @@ or `--set codex=/opt/codex --set catalog=/opt/models.json`.
 | `claude-agent-sdk` | Node 22 with npm; the adapter installs the locked packages, Claude Code included |
 | `null` | none; it answers at once, and shows what the bench itself costs |
 
+OpenCode opens one project directory per agent by default (`opencode`).
+Add `--set shared_project=1` to run separate sessions in one project (`opencode-shared`).
+Each session still reads, edits and runs commands in its own `agent-N` folder.
+Give each setup its own `--out` and use the same setting for `find` and every `confirm`.
+
 ## The box
 
 | `--box` | Limit |
@@ -121,6 +126,7 @@ Make `harnesses/<name>/` with:
 | `persistence` | How the harness saves conversations. |
 | `settings` | `{"setting": ..., "why": ...}` for every setting that differs from the default. |
 | `profile` | Path to the tool file, if it is not `harness.json`. |
+| `shared_project` | Optional argument templates by tool kind for an adapter that accepts `--shared-project`. `${agent_dir}` expands to the absolute agent directory as a JSON string. Use `${agent_dir|raw}` inside a quoted path. |
 
 `{adapter}`, `{loadgen}`, `{harness}` (this directory) and any `--set` key are filled into the commands and `harness_programs`.
 `harnesses/null` is the load generator's own stand-in and checks the benchmark itself.

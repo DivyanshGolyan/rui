@@ -535,6 +535,25 @@ func decodeField(fields map[string]json.RawMessage, key string, v any) error {
 	return nil
 }
 
+func (p *Plan) SetWorkDir(workDir string) error {
+	root, err := filepath.Abs(workDir)
+	if err != nil {
+		return err
+	}
+	for agent, rows := range p.Agents {
+		dir, err := json.Marshal(filepath.Join(root, fmt.Sprintf("agent-%d", agent)))
+		if err != nil {
+			return err
+		}
+		for _, step := range rows {
+			if step.Action != nil {
+				step.Action.Fields["agent_dir"] = dir
+			}
+		}
+	}
+	return nil
+}
+
 func (p *Plan) Check(profile *Profile) error {
 	if profile == nil {
 		return errors.New("no harness profile")

@@ -3,6 +3,10 @@
  "adapter": ["{adapter}", "--opencode", "{opencode}"],
  "build": [["go", "build", "-o", "{adapter}", "."], "."],
  "defaults": {"opencode": "opencode"},
+ "shared_project": {
+  "shell": "{\"command\":${command},\"workdir\":${agent_dir}}",
+  "read": "{\"filePath\":\"${agent_dir|raw}/${path|raw}\"}",
+  "edit": "{\"filePath\":\"${agent_dir|raw}/${path|raw}\",\"oldString\":${old},\"newString\":${new}}"},
  "persistence": "The OpenCode server saves sessions, messages and parts in an SQLite database under its data directory on local disk.",
  "settings": [
   {"setting": "permission allow", "why": "Commands run without approval or sandbox, as the rules require."},

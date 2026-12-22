@@ -284,6 +284,7 @@ def main():
     prove_short_optional_receipt()
     prove_gate_broadcast()
     prove_numeric_listener()
+    prove_endpoint_ownership()
     prove_h2c_fixture()
 
 
@@ -388,6 +389,46 @@ class _H2cProbeClient:
                     frames.append(event.data)
                 elif isinstance(event, h2.events.StreamEnded):
                     return head, frames
+
+
+def prove_endpoint_ownership():
+    unstarted = TestHTTPServer(("127.0.0.1", 0), lambda *_: None)
+    unstarted.retire()
+    unstarted.retire()
+    assert unstarted.retired and unstarted.thread is None
+
+    endpoint = TestHTTPServer(("127.0.0.1", 0), lambda *_: None)
+    try:
+        assert endpoint.start() is endpoint and endpoint.thread.daemon and endpoint.thread.is_alive()
+        assert not endpoint.retired
+        try:
+            endpoint.start()
+        except AssertionError as error:
+            assert "already started" in str(error), error
+        else:
+            raise AssertionError("endpoint started twice")
+        endpoint.retire()
+        endpoint.retire()
+        assert endpoint.retired
+    finally:
+        endpoint.retire()
+
+    stuck = TestHTTPServer(("127.0.0.1", 0), lambda *_: None).start()
+    serving, release = stuck.thread, threading.Event()
+    stuck.thread = threading.Thread(target=release.wait, daemon=True)
+    stuck.thread.start()
+    try:
+        try:
+            stuck.retire(timeout=0)
+        except AssertionError as error:
+            assert "TestHTTPServer thread did not retire" in str(error), error
+        else:
+            raise AssertionError("live endpoint thread accepted as retired")
+        assert stuck.fileno() == -1 and not stuck.retired
+    finally:
+        release.set()
+        stuck.thread.join(timeout=5)
+        serving.join(timeout=5)
 
 
 def prove_h2c_fixture():
@@ -1535,9 +1576,7 @@ def prove_caller_disposal():
                                               stderr=subprocess.PIPE)
                              for _ in range(2 if owner is dispatch else 1)]
                 endpoints = [dispatch.SuccessEndpoint([]) for _ in processes]
-                threads = [threading.Thread(target=endpoint.serve_forever) for endpoint in endpoints]
-                for thread in threads:
-                    thread.start()
+                threads = [endpoint.start().thread for endpoint in endpoints]
                 release = threading.Event()
                 retained = []
                 original_shutdown = endpoints[0].shutdown
@@ -1576,12 +1615,12 @@ def prove_caller_disposal():
                                     raise primary
                             finally:
                                 if owner is dispatch:
-                                    dispatch.dispose_dispatch(processes, dict(zip(endpoints, threads)),
+                                    dispatch.dispose_dispatch(processes, list(endpoints),
                                                               [release.set], lambda: retained.append(True))
                                 else:
-                                    dispose = (lambda: page.dispose_endpoint(processes[0], endpoints[0], threads[0], 3)
+                                    dispose = (lambda: page.dispose_endpoint(processes[0], endpoints[0], 3)
                                                if owner is page else
-                                               bash.dispose_owner_case(processes[0], endpoints[0], threads[0]))
+                                               bash.dispose_owner_case(processes[0], endpoints[0]))
                                     dispose_all(release.set, dispose, lambda: retained.append(True))
                         except BaseException as error:
                             caught = error
@@ -1601,10 +1640,9 @@ def prove_caller_disposal():
                                 *(lambda thread=thread: thread.join(timeout=5) for thread in threads))
 
     for body_failed in (False, True):
-        endpoint = dispatch.SuccessEndpoint([])
-        thread = threading.Thread(target=endpoint.serve_forever)
-        thread.start()
-        endpoints = {endpoint: thread}
+        endpoint = dispatch.SuccessEndpoint([]).start()
+        thread = endpoint.thread
+        endpoints = [endpoint]
         primary = AssertionError("body before endpoint close")
         close_error = OSError("close refused before effect")
         try:
@@ -1619,7 +1657,7 @@ def prove_caller_disposal():
                     assert error is (primary if body_failed else close_error), error
             assert endpoint in endpoints, "unclosed endpoint lost its disposal owner"
             dispatch.dispose_dispatch([], endpoints, [])
-            assert endpoint.fileno() == -1 and endpoints == {}, "outer finalizer did not close retained endpoint"
+            assert endpoint.fileno() == -1 and endpoints == [], "outer finalizer did not close retained endpoint"
         finally:
             endpoint.shutdown()
             endpoint.server_close()
@@ -1644,8 +1682,8 @@ def prove_caller_disposal():
             endpoint = dispatch.SuccessEndpoint([])
             serving = threading.Event()
             endpoint.service_actions = serving.set
-            thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-            thread.start()
+            thread = endpoint.start().thread
+            owned = [endpoint]
             primary = AssertionError("body before shutdown refusal")
             shutdown_error = OSError("persistent shutdown refusal")
             try:
@@ -1658,17 +1696,17 @@ def prove_caller_disposal():
                                 raise primary
                         finally:
                             if owner is dispatch:
-                                dispatch.stop_endpoint(endpoint, {endpoint: thread})
+                                dispatch.stop_endpoint(endpoint, owned)
                             elif owner is page:
-                                page.dispose_endpoint(None, endpoint, thread, 3)
+                                page.dispose_endpoint(None, endpoint, 3)
                             else:
-                                bash.dispose_owner_case(None, endpoint, thread)
+                                bash.dispose_owner_case(None, endpoint)
                     except BaseException as error:
                         assert error is (primary if body_failed else shutdown_error), error
                         assert any("thread did not retire" in note for note in error.__notes__), error
                     else:
                         raise AssertionError("persistent shutdown refusal accepted")
-                assert thread.is_alive() and endpoint.fileno() == -1
+                assert thread.is_alive() and endpoint.fileno() == -1 and owned == [endpoint]
             finally:
                 endpoint.shutdown()
                 endpoint.server_close()
@@ -1693,9 +1731,9 @@ def fail_startup(*args, **kwargs):
     assert serving.wait(timeout=5), "whole-stream endpoint did not enter serving loop"
     raise primary
 
-def dispose_without_wait(process, endpoint, thread, timeout):
+def dispose_without_wait(process, endpoint, timeout):
     # The witness needs live custody, not five seconds of deliberate refusal.
-    return real_dispose(process, endpoint, thread, timeout=0)
+    return real_dispose(process, endpoint, timeout=0)
 
 # Reverse DNS is unrelated to this teardown/exit witness. Keep real socket
 # binding and the real serving loop, but give HTTPServer a local fixture name.
@@ -1719,17 +1757,6 @@ print("whole-stream failure survived teardown and interpreter exit", flush=True)
     assert exit_probe.returncode == 0, exit_probe.stderr
     assert exit_probe.stdout.strip() == "whole-stream failure survived teardown and interpreter exit", exit_probe.stdout
 
-    endpoint = MagicMock()
-    thread = SimpleNamespace(ident=1, join=lambda timeout: None, is_alive=lambda: True)
-    for dispose in (lambda: dispatch.stop_endpoint(endpoint, {endpoint: thread}),
-                    lambda: page.dispose_endpoint(None, endpoint, thread, 3),
-                    lambda: bash.dispose_owner_case(None, endpoint, thread)):
-        try:
-            dispose()
-        except AssertionError as error:
-            assert "thread did not retire" in str(error), error
-        else:
-            raise AssertionError("live endpoint thread accepted as retired")
     print("Caller disposal: dispatch/page/Bash body and cleanup faults, multiple children/endpoints, startup refusal and live-thread rejection passed")
 
 
@@ -1784,6 +1811,33 @@ def prove_dispose_all():
                     os.close(fd)
                 except OSError:
                     pass
+
+    for body_failed in (True, False):
+        body_error = AssertionError("original body failure")
+        process_error = RuntimeError("process refused to stop")
+
+        def fail(message):
+            raise AssertionError(message)
+
+        def retire():
+            dispose_all(lambda: fail("shutdown refused"), lambda: fail("thread did not retire: " + "x" * 2000))
+
+        def stop():
+            raise process_error
+
+        try:
+            try:
+                if body_failed:
+                    raise body_error
+            finally:
+                dispose_all(stop, retire)
+        except BaseException as error:
+            assert error is (body_error if body_failed else process_error), error
+            for failure in ("process refused to stop", "shutdown refused", "thread did not retire"):
+                assert any(failure in note for note in error.__notes__), (failure, error.__notes__)
+            assert all(len(note) < 1024 for note in error.__notes__), "unbounded cleanup diagnostic"
+        else:
+            raise AssertionError("nested cleanup failure suppressed")
     print("Fixture disposal: primary failure retained, all resources attempted")
 
 
