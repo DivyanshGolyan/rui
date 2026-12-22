@@ -3811,7 +3811,13 @@ pub const Store = struct {
         scratch: model_settlement_domain.SettlementScratch,
         input: Settle.Input,
 
-        pub fn stamp(slot: *OutputUnit, lane: *Lane) void {
+        pub fn finish(slot: *OutputUnit, lane: *Lane) void {
+            slot.run.finishUnit();
+            slot.stamp(lane, .entry);
+        }
+
+        pub fn stamp(slot: *OutputUnit, lane: *Lane, at: enum { entry, group }) void {
+            if (lane.engine.batches() != (at == .group)) return;
             const reserved = slot.input.bash orelse return;
             const result = slot.run.answer catch return;
             _ = bashWatchedFrom(lane, reserved.out, result);
