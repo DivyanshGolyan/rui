@@ -614,7 +614,7 @@ const Corpus = struct {
         const indexer = mapping.value;
         try sqlite.exec(db, "BEGIN IMMEDIATE");
         errdefer sqlite.rollback(db);
-        indexer.insert = try self.cachedStatic("INSERT INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
+        indexer.insert = try self.cachedStatic("REPLACE INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
         indexer.budget = byte_budget;
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
