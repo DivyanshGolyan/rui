@@ -452,6 +452,10 @@ pub const SavedConnectionDetail = struct {
     }
 };
 
+fn editableFormat(saved_entry: *const served_connection.Connection) ?served_connection.Endpoint {
+    return if (saved_entry.assign.len == 0) saved_entry.only() else null;
+}
+
 pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: served_connection.Name, allocator: std.mem.Allocator, failure: *start_report.Failure) !?SavedConnectionDetail {
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -462,13 +466,13 @@ pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: ser
     for (settings.connections.entries) |*entry| {
         if (!entry.value.name.eql(name)) continue;
         const revision = try entryRevision(scratch, .{ .object = entry.document });
-        const format = entry.value.only();
+        const format = editableFormat(&entry.value);
         const label = try allocator.dupe(u8, entry.value.label);
         errdefer allocator.free(label);
         return .{
             .name = name,
             .label = label,
-            .request_path = if (format) |endpoint| try .from(endpoint.requestPath()) else null,
+            .request_path = if (entry.value.only()) |endpoint| try .from(endpoint.requestPath()) else null,
             .dialect = if (format) |endpoint| endpoint.dialect else null,
             .catalog_provider = try .from(entry.value.models.catalog_provider orelse ""),
             .base_url = try allocator.dupe(u8, entry.value.base_url),
@@ -691,7 +695,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         const entry = if (index) |i| edit: {
             const slot = &list.array.items[i];
             slot.object = try slot.object.clone(gpa);
-            if (patch.dialect) |dialect| try putDialect(gpa, slot, dialect, failure);
+            if (patch.dialect) |dialect| try putDialect(gpa, slot, &settings.connections.entries[i].value, dialect, failure);
             if (patch.catalog_provider != .keep) {
                 const models = slot.object.getPtr("models").?;
                 models.object = try models.object.clone(gpa);
@@ -731,14 +735,11 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
     return .{ .write = .{ .document = document.*, .check = check, .key = key } };
 }
 
-fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, dialect: protocol.Codec, failure: *start_report.Failure) !void {
-    const formats = entry.object.get("formats") orelse return invalid(failure, "formats", "this connection has no format to change");
-    if (formats != .array or formats.array.items.len != 1 or formats.array.items[0] != .object)
-        return invalid(failure, "formats", "only a connection with one format can change its request format");
-    const family = formats.array.items[0].object.get("family") orelse .null;
-    if (family != .string or !std.mem.eql(u8, family.string, @tagName(served_connection.codecFamily(dialect))))
+fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, prior: *const served_connection.Connection, dialect: protocol.Codec, failure: *start_report.Failure) !void {
+    const editable = editableFormat(prior) orelse return invalid(failure, "formats", "edit multiple formats or assignment rules in Host settings");
+    if (editable.family != served_connection.codecFamily(dialect))
         return invalid(failure, "formats", "a request format changes only within its family; add a new connection for another");
-    var format: std.json.Value = .{ .object = try formats.array.items[0].object.clone(gpa) };
+    var format: std.json.Value = .{ .object = try entry.object.get("formats").?.array.items[0].object.clone(gpa) };
     try put(gpa, &format, "dialect", .{ .string = @tagName(dialect) });
     var list: std.json.Array = .init(gpa);
     try list.append(format);
@@ -2675,6 +2676,68 @@ test "named settings keeps private key generations across uncertain publication 
     try std.testing.expect(try api_key.read(file, &stored));
     try std.testing.expectEqual(.reserved, std.meta.activeTag(try publishNamedConnection(init, dir, add, &failure, .{})));
     try std.testing.expectError(error.SettingsInvalid, savedEdit(init, dir, "connections", try encoded(arena.allocator(), lookup(try parse(arena.allocator(), bytes, &failure), "connections").?), &failure));
+}
+
+test "connection format rules and ordered families survive edits and draft checks" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const scratch = memory.allocator();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&memory, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    try env.put("HOME", dir);
+    var failure: start_report.Failure = undefined;
+    const messages =
+        \\{"family":"messages","dialect":"anthropic-messages/1","web_search":false},
+    ;
+    const rule =
+        \\{"models":["group-*","exact"],"family":"responses"}
+    ;
+    for ([_]struct { extra: []const u8, rules: []const u8, custom: bool = true }{
+        .{ .extra = messages, .rules = rule, .custom = false },
+        .{ .extra = "", .rules = rule },
+        .{ .extra = messages, .rules = "" },
+        .{ .extra = messages, .rules = rule ++ "," ++
+            \\{"models":"all","family":"messages"}
+        },
+    }) |case| {
+        const raw = try std.fmt.allocPrint(scratch,
+            \\[{{"name":"openai","label":"Gateway","base_url":"https://example.test/v1",
+            \\ "credential":{{"kind":"key","placement":"x-api-key","source":{{"kind":"saved"}}}},
+            \\ "formats":[{s}{{"family":"responses","dialect":"open-responses/1",{s}"web_search":true}}],
+            \\ "headers":[{{"name":"x-team","from":{{"kind":"literal","value":"blue"}}}}],
+            \\ "refusals":[{{"status":403,"body_contains":"denied","means":"key_rejected"}}],"assign":[{s}],"models":{{"list":"openai"}}}}]
+        , .{ case.extra, if (case.custom) "\"path\":\"/custom\"," else "", case.rules });
+        try savedEdit(init, dir, "connections", raw, &failure);
+        var detail = (try inspectSavedConnection(init, dir, openai_name, gpa, &failure)).?;
+        defer detail.deinit(gpa);
+        try std.testing.expectEqual(null, detail.dialect);
+        try std.testing.expectError(error.SettingsInvalid, editSavedConnection(init, dir, openai_name, .{ .edit = .{
+            .expected = detail.revision,
+            .patch = .{ .dialect = .@"openai-responses/2" },
+        } }, &failure));
+        const change: ConnectionChange = .{ .edit = .{ .expected = detail.revision, .patch = .{ .label = "Changed", .catalog_provider = .{ .set = "example" } } } };
+        const draft = try prepareDraftConnection(init, scratch, dir, openai_name, change, &failure);
+        const edited = try editSavedConnection(init, dir, openai_name, change, &failure);
+        try std.testing.expect(edited == .committed);
+        const settings = try scratch.create(hs.Settings);
+        settings.* = .{};
+        defer settings.deinit();
+        const document = try saved(init, scratch, dir, settings, &failure);
+        const prior = (try parse(scratch, raw, &failure)).array.items[0];
+        const candidate = lookup(try parse(scratch, draft.input.document, &failure), "connections").?.array.items[0];
+        const committed = lookup(document, "connections").?.array.items[0];
+        try expectJsonEqual(candidate, committed);
+        try std.testing.expectEqualStrings("Changed", committed.object.get("label").?.string);
+        for ([_][]const u8{ "formats", "assign", "headers", "refusals" }) |field| {
+            try expectJsonEqual(prior.object.get(field).?, committed.object.get(field).?);
+        }
+    }
 }
 
 test "guided OpenAI connection form edits only a standard Responses entry at its displayed revision" {

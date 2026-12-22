@@ -2711,7 +2711,7 @@ test "Sign-in method descriptions fit narrow terminals" {
 
 test "Sign-in guided key setup activates the chosen name and model and preserves every unrelated entry" {
     const Fixture = struct {
-        const Saved = enum { none, standard, gateway, messages, keyless };
+        const Saved = enum { none, standard, several, gateway, messages, keyless };
         const Choice = enum { openai, custom, reuse };
         var activated: ?Activation = null;
         var fail_restart: bool = false;
@@ -2740,7 +2740,8 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
     const standard = @import("provider_name.zig").api_base_url;
     const custom_base = "https://new.example/v1";
     for (std.enums.values(Fixture.Saved)) |prior| for (std.enums.values(Fixture.Choice)) |choice| {
-        if (choice == .reuse and prior != .standard) continue;
+        const editable = prior == .standard or prior == .several;
+        if (choice == .reuse and !editable) continue;
         errdefer std.debug.print("guided {s} with {s}\n", .{ @tagName(choice), @tagName(prior) });
         var rig: BrowserRig = undefined;
         try rig.open();
@@ -2752,21 +2753,38 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         try page.target.set(store);
         try rig.env.put("OLD_KEY", "old-key");
         var failure: @import("start_report.zig").Failure = undefined;
-        const messages = prior == .messages;
+        const several = prior == .several;
+        const Format = struct { family: []const u8, dialect: []const u8, web_search: bool };
+        const formats = [_]Format{
+            .{ .family = "messages", .dialect = "anthropic-messages/1", .web_search = false },
+            .{ .family = "responses", .dialect = "openai-responses/2", .web_search = true },
+        };
+        const served: []const Format = switch (prior) {
+            .messages => formats[0..1],
+            .several => &formats,
+            else => formats[1..],
+        };
+        const headers: []const struct { name: []const u8, from: struct { kind: []const u8, value: []const u8 } } = if (several)
+            &.{.{ .name = "x-team", .from = .{ .kind = "literal", .value = "blue" } }}
+        else
+            &.{};
+        const rules: []const struct { models: []const []const u8, family: []const u8 } = if (several) &.{.{ .models = &.{"chosen-*"}, .family = "responses" }} else &.{};
         const seed = try std.json.Stringify.valueAlloc(alloc, .{.{
             .name = if (prior == .none) "custom" else "openai",
             .label = "Keep my label",
             .base_url = if (prior == .gateway) "https://old.example/v1" else if (prior == .keyless) "http://localhost:42069/v1" else standard,
             .credential = try std.json.parseFromSliceLeaky(std.json.Value, alloc, if (prior == .keyless)
                 \\{"kind":"none"}
+            else if (several)
+                \\{"kind":"key","placement":"x-api-key","source":{"kind":"env","name":"OLD_KEY"}}
             else
                 \\{"kind":"key","placement":"bearer","source":{"kind":"env","name":"OLD_KEY"}}
             , .{}),
-            .formats = .{.{ .family = if (messages) "messages" else "responses", .dialect = if (messages) "anthropic-messages/1" else "openai-responses/2", .web_search = !messages }},
-            .headers = &[_]std.json.Value{},
+            .formats = served,
+            .headers = headers,
             .refusals = &[_]std.json.Value{},
-            .assign = &[_]std.json.Value{},
-            .models = .{ .list = if (messages) "anthropic" else "openai" },
+            .assign = rules,
+            .models = .{ .list = if (prior == .messages) "anthropic" else "openai" },
         }}, .{});
         try host_start.savedEdit(page.init.?, store, "connections", seed, &failure);
         _ = try host_start.editSavedConnection(page.init.?, store, @import("connection_name.zig").Name.parse("sibling").?, .{ .add = .{
@@ -2777,7 +2795,7 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         } }, &failure);
         const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(1024 * 1024));
         const custom = choice == .custom;
-        const edit = choice == .openai and prior == .standard;
+        const edit = choice == .openai and editable;
         const name: []const u8 = if (custom) (if (prior == .none) "custom-2" else "custom") else switch (prior) {
             .gateway, .messages, .keyless => "openai-2",
             else => "openai",
@@ -2837,7 +2855,10 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         }
         for (old) |*entry| {
             const original = entry.object.get("name").?.string;
-            if (edit and std.mem.eql(u8, original, name)) entry.object.getPtr("credential").?.* = credential;
+            if (edit and std.mem.eql(u8, original, name)) {
+                const saved = entry.object.getPtr("credential").?;
+                saved.object.getPtr("source").?.* = credential.object.get("source").?;
+            }
             const expected = try std.json.Stringify.valueAlloc(alloc, entry.*, .{});
             try std.testing.expect(std.mem.indexOf(u8, after, expected) != null);
         }

@@ -34,11 +34,12 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
     };
     if (model.len == 0) if (namedModel(served.policy)) |named| model.set(named) catch {};
     if (model.len == 0) return .{ .listing = listing };
-    const request: Request = send(allocator, io, served, ca_file, deadline, cancel, model.slice()) catch |err| switch (err) {
+    const codec = if (served.policy) |policy| connection.formatFor(policy, model.slice()).dialect else served.formats.only().codec;
+    const answer: frame.Answer = send(allocator, io, served, ca_file, deadline, cancel, model.slice(), codec) catch |err| switch (err) {
         error.Cancelled => return error.Cancelled,
         else => .no_answer,
     };
-    return .{ .listing = listing, .request = request };
+    return .{ .listing = listing, .request = .{ .codec = codec, .answer = answer } };
 }
 
 fn namedModel(policy: ?*const connection.Connection) ?[]const u8 {
@@ -112,27 +113,26 @@ const Isolated = struct {
     }
 };
 
-fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), model: []const u8) !Request {
+fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Served, ca_file: ?[]const u8, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool), model: []const u8, codec: protocol.Codec) !frame.Answer {
     if (cancel.load(.acquire)) return error.Cancelled;
     if (served.credential.leased()) return error.ListingUnavailable;
     var body: std.Io.Writer.Allocating = .init(allocator);
     defer body.deinit();
-    const format = served.formats.only();
-    try encodeRequest(format.codec, model, &body.writer);
+    try encodeRequest(codec, model, &body.writer);
 
     var credentials: provider.Credentials = .{ .allocator = allocator, .io = io };
     defer credentials.deinit();
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    try served.requestHeaders(format.codec, ca_file, null, &credentials, &headers);
+    try served.requestHeaders(codec, ca_file, null, &credentials, &headers);
     var settings = requestSettings(model);
     var codec_headers: codec_abi.Headers = .{ .count = 0 };
-    codecs.requestHeaders(format.codec, &settings, &codec_headers);
+    codecs.requestHeaders(codec, &settings, &codec_headers);
     var fields: [http.max_fields]http.Field = undefined;
-    const sent = try provider.requestFields(format.codec, &codec_headers, headers.fields(), &fields);
+    const sent = try provider.requestFields(codec, &codec_headers, headers.fields(), &fields);
 
     var isolated: Isolated = undefined;
-    try isolated.start(allocator, io, ca_file, request_slot_index, format.url, &credentials);
+    try isolated.start(allocator, io, ca_file, request_slot_index, try served.requestUrl(codec), &credentials);
     defer isolated.stop();
     const response = try allocator.alloc(u8, max_error_bytes);
     defer @import("secret_value.zig").wipeAndFree(allocator, response, .of(u8), @returnAddress());
@@ -143,7 +143,7 @@ fn send(allocator: std.mem.Allocator, io: std.Io, served: *const providers.Serve
     const status = answered.stream.status() orelse return .no_answer;
     if (status / 100 == 2) return .accepted;
     if (answered.stream.end() == null) return .no_answer;
-    return .{ .rejected = .{ .status = status, .report = try readRejection(allocator, format.codec, response[0..@intCast(answered.stream.responseLength())]) } };
+    return .{ .rejected = .{ .status = status, .report = try readRejection(allocator, codec, response[0..@intCast(answered.stream.responseLength())]) } };
 }
 
 fn readRejection(allocator: std.mem.Allocator, codec: protocol.Codec, body: []const u8) !failure_report.Report {
@@ -371,6 +371,9 @@ test "Draft Test lists models, sends one test request, and reports the provider'
             request_body: []const u8 = "data: {}\n\n",
             listing: Listing,
             request: Expected,
+            legacy: bool = false,
+            model: []const u8 = "draft-model",
+            codec: protocol.Codec = .@"open-responses/1",
         };
 
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
@@ -386,9 +389,13 @@ test "Draft Test lists models, sends one test request, and reports the provider'
             return probe(std.testing.allocator, std.testing.io, served, null, deadline, cancel);
         }
 
-        fn expectRequest(expected: Expected, actual: Request) !void {
+        fn expectRequest(expected: Expected, observed: ?Request, codec: protocol.Codec) !void {
+            if (expected == .untried) return std.testing.expect(observed == null);
+            const sent = observed orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(codec, sent.codec);
+            const actual = sent.answer;
             switch (expected) {
-                .untried => try std.testing.expect(actual == .untried),
+                .untried => unreachable,
                 .accepted => try std.testing.expect(actual == .accepted),
                 .rejected => |rejected| {
                     try std.testing.expect(actual == .rejected);
@@ -401,6 +408,8 @@ test "Draft Test lists models, sends one test request, and reports the provider'
     };
     const meta_refusal = "{\"error\":{\"code\":null,\"message\":\"`input[3]` did not match any supported type\",\"param\":\"input[3]\",\"type\":\"invalid_request_error\"}}";
     for ([_]Fixture.Answer{
+        .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"alternate-one\"}]}", .listing = .available, .request = .accepted, .model = "alternate-one", .codec = .@"anthropic-messages/1" },
+        .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"draft-model\"}]}", .listing = .available, .request = .accepted, .legacy = true },
         .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"draft-model\"}]}", .listing = .available, .request = .accepted },
         .{
             .listing_status = 200,
@@ -419,10 +428,27 @@ test "Draft Test lists models, sends one test request, and reports the provider'
     }) |answer| {
         const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond, .context = @constCast(&answer) });
         defer peer.stop();
-        const served: providers.Served = .{ .formats = .one(.{ .url = peer.url(), .codec = .@"open-responses/1" }), .credential = .none, .list = .openai };
+        const policy: connection.Connection = .{
+            .name = connection.Name.parse("alpha").?,
+            .label = "Alpha",
+            .base_url = std.mem.cutSuffix(u8, peer.url(), "/responses").?,
+            .credential = .none,
+            .headers = &.{},
+            .refusals = &.{},
+            .formats = &.{
+                .{ .family = .responses, .dialect = .@"open-responses/1", .web_search = false },
+                .{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false, .path = "/custom" },
+            },
+            .assign = &.{.{ .models = &.{"alternate-*"}, .family = .messages }},
+            .models = .{ .list = .openai, .allow = null },
+        };
+        var served: providers.Served = .{ .policy = &policy, .formats = .{}, .credential = .none, .list = .openai };
+        var urls: [2][2048]u8 = undefined;
+        for (policy.formats, &urls) |endpoint, *buffer| served.formats.put(try connection.resolveEndpoint(&policy, endpoint, buffer));
+        if (answer.legacy) served = .{ .formats = .one(.{ .url = peer.url(), .codec = .@"open-responses/1" }), .credential = .none, .list = .openai };
         const observed = try runPeerCheck(Result, Fixture.work, peer, &served);
         try std.testing.expectEqual(answer.listing, observed.listing);
-        try Fixture.expectRequest(answer.request, observed.request);
+        try Fixture.expectRequest(answer.request, observed.request, answer.codec);
         const sent: usize = if (answer.request == .untried) 1 else 2;
         try std.testing.expectEqual(sent, peer.streams.items.len);
         const listing = peer.streams.items[0];
@@ -433,10 +459,10 @@ test "Draft Test lists models, sends one test request, and reports the provider'
         if (sent == 2) {
             const request = peer.streams.items[1];
             try std.testing.expectEqualStrings("POST", request.method.items);
-            try std.testing.expectEqualStrings("/v1/responses", request.path.items);
+            try std.testing.expectEqualStrings(if (answer.codec == .@"anthropic-messages/1") "/v1/custom" else "/v1/responses", request.path.items);
             var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
             defer expected.deinit();
-            try encodeRequest(.@"open-responses/1", "draft-model", &expected.writer);
+            try encodeRequest(answer.codec, answer.model, &expected.writer);
             try std.testing.expectEqualStrings(expected.written(), request.body.items);
         }
     }

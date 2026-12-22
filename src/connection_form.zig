@@ -192,7 +192,7 @@ pub const State = struct {
         return switch (self.screen) {
             .add, .remove => every_format,
             .anthropic => .of(&.{}),
-            .edit => |saved| switch (connection.codecFamily(saved.dialect orelse return every_format)) {
+            .edit => |saved| switch (connection.codecFamily(saved.dialect orelse return .of(&.{}))) {
                 inline else => |family| familyFormats(family),
             },
         };
@@ -258,7 +258,7 @@ test "a new connection offers every request format, and an edited one only those
     const target: Target = .{ .name = connection.Name.parse("work").?, .label = .{}, .revision = @splat(0) };
     const Case = struct { saved: ?connection.Codec, offered: []const RequestFormat };
     for ([_]Case{
-        .{ .saved = null, .offered = &.{ .open_responses, .openai_responses, .anthropic_messages, .openai_chat_completions } },
+        .{ .saved = null, .offered = &.{} },
         .{ .saved = .@"openai-responses/3", .offered = &.{ .open_responses, .openai_responses } },
         .{ .saved = .@"open-responses/1", .offered = &.{ .open_responses, .openai_responses } },
         .{ .saved = .@"anthropic-messages/1", .offered = &.{.anthropic_messages} },
@@ -271,6 +271,7 @@ test "a new connection offers every request format, and an edited one only those
     }
     const added: State = .opened(.add);
     try std.testing.expectEqual(@as(usize, 4), added.choices().formats.len);
+    try std.testing.expectEqualSlices(RequestFormat, &.{ .open_responses, .openai_responses, .anthropic_messages, .openai_chat_completions }, added.choices().formats);
 }
 
 test "a connection test settles once, and only a pending one is cancelled" {

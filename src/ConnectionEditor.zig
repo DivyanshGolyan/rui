@@ -262,8 +262,9 @@ fn activate(raw: *anyopaque, _: *vxfw.EventContext, index: usize) !void {
 fn pick(raw: *anyopaque, _: *vxfw.EventContext, field: usize, index: usize) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (field == @backingInt(Field.format)) {
+        const current = self.form.format orelse return;
         const format = self.form.choices().formats[index];
-        if (self.form.format == null or self.form.format.? == format) return;
+        if (current == format) return;
         self.updateCheck(.invalidate);
         self.form.format = format;
         self.issue = null;
@@ -465,7 +466,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (preset) .{ .label = "Destination", .value = @import("provider_name.zig").anthropic_host, .selectable = false } else .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
         .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = configurable },
         .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
-        .{ .label = "Request format", .value = if (self.form.format) |format| RequestFormat.labels[@backingInt(format)] else "", .visible = self.form.format != null },
+        .{ .label = "Request format", .value = if (self.form.format) |format| RequestFormat.labels[@backingInt(format)] else "Per model (read-only)", .visible = configurable, .selectable = self.form.format != null },
         .{ .label = "Model catalog", .value = self.catalog_provider.text(), .visible = configurable },
     };
     var caret: ?struct { field: usize, col: u16 } = null;
@@ -783,6 +784,19 @@ test "Connection editor changes a saved connection's request format only when pi
     try drive.row("Open Responses");
     try drive.row("Save changes");
     try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
+}
+
+test "Connection editor shows format rules as read-only and saves other changes" {
+    const target = try testTarget();
+    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .catalog_provider = .{ .set = "example" } } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1") } }, &fixture);
+    defer drive.deinit();
+    try std.testing.expect(try drive.previewDraws(90, "Per model (read-only)"));
+    try drive.row("Request format");
+    try drive.row("Model catalog");
+    try drive.paste("example");
+    try drive.row("Save changes");
+    try std.testing.expectEqual(1, fixture.submitted);
 }
 
 test "Connection editor previews the default or preserved request path while the URL changes" {
