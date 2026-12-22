@@ -1073,8 +1073,7 @@ const Grammar = struct {
     ending: codec_abi.Ending,
     evidence: *Evidence,
     open: [open_limit]Announced,
-    announced: u64,
-    finished: u64,
+    open_count: u64,
     base: u64,
     bag: Bag,
     part_bag: Bag,
@@ -1093,8 +1092,7 @@ const Grammar = struct {
         self.answer = .{ .digest = protocol.contentDigest("") };
         self.ending = .whole;
         self.evidence = evidence;
-        self.announced = 0;
-        self.finished = 0;
+        self.open_count = 0;
         self.base = 0;
     }
 
@@ -1109,9 +1107,9 @@ const Grammar = struct {
         switch (answer.what) {
             .other, .done_marker => return .unreferenced,
             .added => |added| {
-                if (self.announced - self.finished == open_limit) return error.InvalidProviderIndex;
-                self.open[self.announced % open_limit] = .{ .kind = outputKind(added.kind), .id_digest = Decoded.of(data, added.id, null, null).digest };
-                self.announced += 1;
+                if (self.open_count == open_limit) return error.InvalidProviderIndex;
+                self.open[(self.transcript.count + self.open_count) % open_limit] = .{ .kind = outputKind(added.kind), .id_digest = Decoded.of(data, added.id, null, null).digest };
+                self.open_count += 1;
                 return .unreferenced;
             },
             .item => |*item| try self.closeItem(data, item),
@@ -1135,8 +1133,10 @@ const Grammar = struct {
         var records: ItemRecords = .start(self, data, item, ordinal);
         while (try records.next()) |record| try self.metadata.append(&record);
         const id_digest = itemIdentity(data, item, ordinal);
-        if (self.finished == self.announced) self.announced += 1 else if (!self.isOpen(self.finished, kind, id_digest)) return error.ContradictoryProviderOutput;
-        self.finished += 1;
+        if (self.open_count != 0) {
+            if (!self.isOpen(0, kind, id_digest)) return error.ContradictoryProviderOutput;
+            self.open_count -= 1;
+        }
         switch (kind) {
             .compaction => self.compacted = true,
             .message => self.answer.accept(&.{ .ordinal = ordinal, .phase = item.answer_phase, .length = records.text_length, .digest = records.text_digest, .non_whitespace = records.non_whitespace }),
@@ -1159,8 +1159,8 @@ const Grammar = struct {
         self.item_count += 1;
     }
 
-    fn isOpen(self: *const Grammar, index: u64, kind: output_format.OutputItemKind, id_digest: [32]u8) bool {
-        return index < self.announced and std.meta.eql(self.open[index % open_limit], .{ .kind = kind, .id_digest = id_digest });
+    fn isOpen(self: *const Grammar, position: u64, kind: output_format.OutputItemKind, id_digest: [32]u8) bool {
+        return position < self.open_count and std.meta.eql(self.open[(self.transcript.count + position) % open_limit], .{ .kind = kind, .id_digest = id_digest });
     }
 
     noinline fn complete(self: *Grammar, data: []const u8, completed: *const codec_abi.Completed) !void {
@@ -1177,13 +1177,14 @@ const Grammar = struct {
         if (completed.served_model) |model| _ = Decoded.of(data, model, null, &self.evidence.served_model);
         const metadata = self.metadata;
         var transcript: Transcript = .{};
-        var dropped = self.finished;
+        var dropped: u64 = 0;
         var cursor = completed.output;
         while (codecs.nextMember(self.codec, data, &cursor)) |member| switch (member) {
             .terminal => |*terminal| {
                 const kind = outputKind(terminal.kind);
                 const id_digest = Decoded.of(data, terminal.id, null, null).digest;
-                if (self.ending == .length_limit and self.isOpen(dropped, kind, id_digest)) {
+                if (self.ending == .length_limit and transcript.count == self.transcript.count) {
+                    if (!self.isOpen(dropped, kind, id_digest)) return error.ContradictoryProviderOutput;
                     dropped += 1;
                     continue;
                 }
@@ -2046,6 +2047,11 @@ test "Responses items may be announced together and finish in index order" {
         .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "0123", .limited = true, .kept = 2 },
         .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "012", .limited = true, .kept = 2 },
         .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "0132", .limited = true, .kept = contradicts },
+        .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "0213", .limited = true, .kept = contradicts },
+        .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "2301", .limited = true, .kept = contradicts },
+        .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "23", .limited = true, .kept = contradicts },
+        .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "0", .limited = true, .kept = contradicts },
+        .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "01232", .limited = true, .kept = contradicts },
         .{ .events = "d0 d1", .listed = "012", .limited = true, .kept = contradicts },
         .{ .events = "a0 d0 a1 d1 A2", .listed = "012", .limited = true, .kept = contradicts },
         .{ .events = "K0 a1 a2 d0 d1", .limited = true, .kept = contradicts },
@@ -2111,20 +2117,38 @@ test "Responses items may be announced together and finish in index order" {
     }
 }
 
-test "a Responses reply may hold 64 items open and no more" {
+test "a Responses reply may hold 64 items open at once and reuses a finished item's place" {
+    const limit = Grammar.open_limit;
+    const rows = [_]struct { early: usize, count: usize, renamed: ?usize = null, refused: ?anyerror = null }{
+        .{ .early = 0, .count = limit },
+        .{ .early = 0, .count = limit + 1, .refused = error.InvalidProviderIndex },
+        .{ .early = 1, .count = limit + 1 },
+        .{ .early = 1, .count = limit + 2, .refused = error.InvalidProviderIndex },
+        .{ .early = 1, .count = limit + 1, .renamed = limit, .refused = error.ContradictoryProviderOutput },
+        .{ .early = limit, .count = 2 * limit },
+    };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_]usize{ Grammar.open_limit, Grammar.open_limit + 1 }) |count| {
+    for (rows) |row| {
+        errdefer std.debug.print("early {d}, count {d}\n", .{ row.early, row.count });
         var sse: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sse.deinit();
-        for ([_][]const u8{ "added", "done" }) |event| for (0..count) |index| {
-            try sse.writer.print("data: {{\"type\":\"response.output_item.{s}\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"i{d}\",\"name\":\"bash\",\"call_id\":\"c{d}\",\"arguments\":\"{{}}\"}}}}\n\n", .{ event, index, index, index });
+        const first = @min(limit, row.count);
+        const steps = [_]struct { event: []const u8, from: usize, to: usize }{
+            .{ .event = "added", .from = 0, .to = first },
+            .{ .event = "done", .from = 0, .to = row.early },
+            .{ .event = "added", .from = first, .to = row.count },
+            .{ .event = "done", .from = row.early, .to = row.count },
+        };
+        for (steps) |step| for (step.from..step.to) |index| {
+            const name = if (row.renamed == index and step.event[0] == 'a') "other" else "i";
+            try sse.writer.print("data: {{\"type\":\"response.output_item.{s}\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"{s}{d}\",\"name\":\"bash\",\"call_id\":\"c{d}\",\"arguments\":\"{{}}\"}}}}\n\n", .{ step.event, index, name, index, index });
         };
         try sse.writer.writeAll("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n");
         const result = validateTestingSse(&tmp, sse.written(), 256 * 1024);
-        if (count > Grammar.open_limit) {
-            try std.testing.expectError(error.InvalidProviderIndex, result);
-        } else try std.testing.expectEqual(@as(u64, count), (try result).output.call_count);
+        if (row.refused) |expected| {
+            try std.testing.expectError(expected, result);
+        } else try std.testing.expectEqual(@as(u64, row.count), (try result).output.call_count);
     }
 }
 
