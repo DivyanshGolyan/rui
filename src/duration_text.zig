@@ -26,6 +26,8 @@ pub fn one(buffer: *[max_one_bytes]u8, seconds: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "{d}{c}", .{ @min(seconds / unit.seconds, max_count), unit.suffix }) catch unreachable;
 }
 
+const ms_per_s = 1000;
+
 fn smaller(unit: Unit) Unit {
     for (units, 0..) |candidate, index| {
         if (candidate.suffix == unit.suffix) return units[@min(index + 1, units.len - 1)];
@@ -41,14 +43,14 @@ pub fn nextElapsedMs(since: u64, seconds: u64, precision: enum { single, pair })
     };
     if (seconds / step >= max_seconds / step) return null;
     const next = (seconds / step + 1) * step;
-    return std.math.mul(u64, since +| next, std.time.ms_per_s) catch null;
+    return std.math.mul(u64, since +| next, ms_per_s) catch null;
 }
 
 pub fn nextCountdownMs(due_at_ms: u64, seconds: u64) u64 {
     const shown = @min(seconds, max_seconds);
     const step = smaller(largest(shown)).seconds;
     const below = shown / step * step - 1;
-    return due_at_ms - below * std.time.ms_per_s;
+    return due_at_ms - below * ms_per_s;
 }
 
 pub fn two(buffer: *[max_two_bytes]u8, total: u64) []const u8 {

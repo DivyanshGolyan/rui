@@ -646,6 +646,7 @@ fn hiddenFrame(raw: *anyopaque) void {
     };
     self.app_content.retireFrame();
     self.app_info.retireFrame();
+    self.clock_frames.dueAt(null);
     _ = self.cancelSelections(.interaction);
 }
 
@@ -10348,7 +10349,7 @@ const ChatLink = struct {
     }
 };
 
-test "Thinking ticks without a Host change only while the clock is on screen" {
+test "Thinking ticks without a Host change only while its line is on screen" {
     const Clock = struct {
         var ms: i96 = 0;
         fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
@@ -10357,7 +10358,7 @@ test "Thinking ticks without a Host change only while the clock is on screen" {
     };
     var vtable = std.testing.io.vtable.*;
     vtable.now = Clock.now;
-    const Case = enum { working, idle, settings, leaving, narrow, scrolled, tools, retry_and_tools };
+    const Case = enum { working, idle, settings, leaving, covered, narrow, scrolled, tools, retry_and_tools };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("{s}\n", .{@tagName(case)});
         Clock.ms = 8_000;
@@ -10382,6 +10383,7 @@ test "Thinking ticks without a Host change only while the clock is on screen" {
             },
             .settings => try held.root.openSettings(&ctx),
             .leaving => self.presence = .{ .leaving = .returned },
+            .covered => hiddenFrame(self),
             .narrow => held.size.width = 8,
             .tools, .retry_and_tools => {
                 self.tool_rows.add(.{ .action = 7, .words = try .from("Watch"), .line = .{}, .since = 1 });
@@ -10420,13 +10422,14 @@ test "Thinking ticks without a Host change only while the clock is on screen" {
             continue;
         }
         const visible = case == .working or case == .tools;
+        const line_shown = visible or case == .narrow;
         for ([_]i96{ 8_999, 9_000, 9_016 }) |ms| {
             Clock.ms = ms;
             ctx.redraw = false;
             try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .allow_margin) == null);
             try held.deliver(&ctx, .tick);
             errdefer std.debug.print("at {d}ms redraw={}\n", .{ ms, ctx.redraw });
-            try std.testing.expectEqual(visible and ms == 9_000, ctx.redraw);
+            try std.testing.expectEqual(line_shown and ms == 9_000, ctx.redraw);
         }
         if (visible) {
             try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), if (case == .tools) "8s" else "Thinking · 8s") != null);

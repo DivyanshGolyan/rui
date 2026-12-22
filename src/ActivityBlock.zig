@@ -217,7 +217,10 @@ fn draw(raw: *anyopaque, frame: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
             const row = index - skip;
             const buffer = try ctx.arena.create([session_view.Live.line_bytes]u8);
             const words = self.view.live.line(at, buffer, "") catch unreachable;
-            const running = if (at == call) if (self.view.work) |work| work_line.clockText(clock, work.clock, .conversation, self.view.script) else "" else "";
+            const running = if (at == call) if (self.view.work) |work| running: {
+                self.drawClock(row, work);
+                break :running work_line.clockText(clock, work.clock, .conversation, self.view.script);
+            } else "" else "";
             const look = self.style(self.view.live.style(at));
             self.printFitted(ctx, surface, row, 0, work_line.fitWords(words, running, width, self.view.script, self.view.method), look, width);
         }
@@ -239,6 +242,7 @@ fn draw(raw: *anyopaque, frame: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
                 column = Chip.print(surface, ctx, column, row, " ", self.view.styles.normal, width);
             }
             self.printFitted(ctx, surface, row, column, fitted, words, width);
+            self.drawClock(row, line);
         }
     };
     for ([_]?queued_line.Waiting{ self.view.queued, self.view.local_queued }) |held| if (held) |waiting| {
@@ -296,12 +300,14 @@ fn fill(document: *BubbleDocument, text: []const u8) !void {
     try document.prepare();
 }
 
-fn printFitted(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, row: u16, column: u16, fitted: anytype, words: vaxis.Style, width: u16) void {
+fn printFitted(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, row: u16, column: u16, fitted: anytype, words: vaxis.Style, width: u16) void {
     var at = Chip.print(surface, ctx, column, row, fitted.words.kept, words, width);
     at = Chip.print(surface, ctx, at, row, fitted.words.mark, words, width);
-    if (fitted.clock.len == 0) return;
     _ = Chip.print(surface, ctx, at, row, fitted.clock, self.view.styles.quiet, width);
-    if (self.view.work.?.next_ms) |ms| self.drawn_clock = .{ .row = row, .at_ms = ms };
+}
+
+fn drawClock(self: *Self, row: u16, line: work_line.Line) void {
+    if (line.next_ms) |ms| self.drawn_clock = .{ .row = row, .at_ms = ms };
 }
 
 fn style(self: *const Self, value: session_view.Style) vaxis.Style {
