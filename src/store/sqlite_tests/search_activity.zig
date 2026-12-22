@@ -859,8 +859,10 @@ const CorpusDamage = enum {
     part,
     payload,
     shortened,
+    truncated,
     session,
     call,
+    name,
     action,
 
     fn sql(damage: CorpusDamage) [:0]const u8 {
@@ -871,6 +873,8 @@ const CorpusDamage = enum {
             .part => "DELETE FROM content_part WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1) AND ordinal=1",
             .payload => "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT part_content_id FROM content_part JOIN admission USING(content_id) WHERE session_ref=?1 AND ordinal=1)",
             .shortened => "UPDATE content SET payload=substr(payload,1,7),byte_length=7 WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
+            .truncated => "UPDATE content SET payload=substr(payload,1,7) WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
+            .name => "UPDATE content SET form=1 WHERE content_id=(SELECT name_content_id FROM model_output_item WHERE session_ref=?1 AND call_ordinal=0)",
             .session => "DELETE FROM session WHERE session_ref=?1",
             .action => "DELETE FROM action_operation WHERE session_ref=?1",
             .call => "UPDATE model_output_item SET field_metadata=zeroblob(120) WHERE session_ref=?1 AND call_ordinal=0",
@@ -896,7 +900,7 @@ fn checkCorpusDamage(damage: CorpusDamage, position: CorpusPosition, reopen: boo
     const bad = try fixtures.configurePeerSender(&storage, "damaged");
     const text = try arena.allocator().alloc(u8, if (position == .partial) 600 * 1024 else "amber vanished".len);
     @memset(text, ' ');
-    const call = damage == .call or damage == .action;
+    const call = damage == .call or damage == .action or damage == .name;
     if (call) @memcpy(text[0..6], "prompt") else @memcpy(text[0.."amber vanished".len], "amber vanished");
     const model = if (damage == .entry or call) blk: {
         try submitTestMessage(&storage, &tmp, "prompt", "prompt", bad.slice(), if (call and position == .partial) text else "prompt");
@@ -911,6 +915,7 @@ fn checkCorpusDamage(damage: CorpusDamage, position: CorpusPosition, reopen: boo
             const message = try fixtures.messageCall(arena.allocator(), "send", .{ .id = good.slice(), .text = "hello" });
             try fixtures.settleCallsForTesting(&storage, &tmp, model.?, "linked", &.{message});
         },
+        .name => try fixtures.settleCallsForTesting(&storage, &tmp, model.?, "named", &.{.{ .item_id = "read", .name = "message_reader", .encoded_call_id = "read", .decoded_call_id = "read", .encoded_arguments = "{}", .decoded_arguments = "{}" }}),
         .part, .payload => try store_testing.submitTestMessageParts(&storage, &tmp, "parts", bad.slice(), &.{ .{ .bytes = if (position == .indexed) "head" else text }, .{ .bytes = if (position == .indexed) text else "tail" } }),
         else => try submitTestMessage(&storage, &tmp, "lost", "lost", bad.slice(), text),
     }
@@ -921,6 +926,12 @@ fn checkCorpusDamage(damage: CorpusDamage, position: CorpusPosition, reopen: boo
     }
     if (position == .indexed) try std.testing.expect(!try storage.catchUpCorpus());
     switch (damage) {
+        .truncated => {
+            const c = @import("../sqlite.zig").c;
+            try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON", null, null, null));
+            defer _ = c.sqlite3_exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF", null, null, null);
+            try sql.exec(&storage, damage.sql(), .{bad.slice()});
+        },
         .content, .session, .action => try sql.withoutForeignKeys(&storage, damage.sql(), .{bad.slice()}),
         else => try sql.exec(&storage, damage.sql(), .{bad.slice()}),
     }
@@ -947,7 +958,8 @@ fn checkCorpusDamage(damage: CorpusDamage, position: CorpusPosition, reopen: boo
             const id = try sql.queryU64(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1", .{bad.slice()});
             try std.testing.expectError(error.ContentNotFound, storage.openPublicPart(bad.slice(), .{ .message = id }, 1, 0));
         },
-        .payload, .shortened => {
+        .name => {},
+        .payload, .shortened, .truncated => {
             const result = try arena.allocator().create(protocol.ActivitySearchFacts);
             var request: protocol.ActivitySearch = .{ .session = bad };
             try request.query.set("tail");
@@ -969,6 +981,37 @@ test "corpus damage skips a pending publication and finishes its batch durably" 
 test "corpus damage after indexing omits only the stale hit" {
     for (std.enums.values(CorpusDamage)) |damage| {
         for ([_]bool{ false, true }) |reopen| try checkCorpusDamage(damage, .indexed, reopen);
+    }
+}
+
+test "corpus damage that removes a partly indexed publication leaves the next one whole" {
+    const api = @import("../../session_search.zig");
+    for ([_]bool{ false, true }) |reopen| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try configureTestSession(&storage, "publication");
+        const text = try std.testing.allocator.alloc(u8, 600 * 1024);
+        defer std.testing.allocator.free(text);
+        @memset(text, ' ');
+        @memcpy(text[0.."amber".len], "amber");
+        try submitTestMessage(&storage, &tmp, "long", "long", session.slice(), text);
+        try submitTestMessage(&storage, &tmp, "short", "short", session.slice(), "amber short");
+        try std.testing.expect(try storage.catchUpCorpus());
+        try std.testing.expect(try storage.catchUpCorpus());
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication WHERE session_ref=?1)", .{session.slice()});
+        if (reopen) {
+            try storage.close();
+            try testingStore(&storage, &tmp, std.testing.io);
+        }
+        while (try storage.catchUpCorpus()) {}
+        const page = try std.testing.allocator.create(api.Page);
+        defer std.testing.allocator.destroy(page);
+        try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
+        try std.testing.expectEqual(1, page.count);
+        try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM corpus_fts WHERE rowid<(SELECT min(key) FROM corpus_publication)*16777216", .{}));
     }
 }
 

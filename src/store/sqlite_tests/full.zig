@@ -474,7 +474,7 @@ test "Full history reads a payload's declared bytes: a short one fails, a longer
         const id = "(SELECT m.content_id FROM admission m WHERE m.command_key='payload-message')";
         if (std.mem.eql(u8, case, "short")) {
             try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON; UPDATE content SET payload=CAST('pay' AS BLOB) WHERE content_id=" ++ id ++ "; PRAGMA ignore_check_constraints=OFF");
-            try std.testing.expectError(error.ContentReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
+            try std.testing.expectError(error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
             continue;
         }
         if (std.mem.eql(u8, case, "longer")) try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON; UPDATE content SET payload=CAST('payload and more' AS BLOB) WHERE content_id=" ++ id ++ "; PRAGMA ignore_check_constraints=OFF");
@@ -505,7 +505,7 @@ test "Full history answers a later row's failure before a kept row's content, wh
                 "WHERE command_key='double-fault-2'; " ++
                 "UPDATE admission SET admission_position=admission_position+10 WHERE command_key='double-fault-1'", .{});
             try std.testing.expectError(error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
-        } else try std.testing.expectError(error.ContentReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
+        } else try std.testing.expectError(error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
     }
 }
 

@@ -4823,12 +4823,12 @@ const CorpusVisit = enum {
     fn of(result: anyerror!void, failure: ?ReadAccess.Error) !CorpusVisit {
         if (result) |_| return .visited else |reported| {
             const err = failure orelse reported;
-            if (sessionDamaged(err)) return .damaged;
             return switch (err) {
-                error.ContentNotFound => .damaged,
                 error.CorpusWitnessRead => .visited,
                 error.CorpusQuantum => .unfinished,
-                else => err,
+                error.CorruptStore, error.ContentNotFound, error.RangeOutOfBounds => .damaged,
+                error.InvalidCorpusProgress => err,
+                else => if (Ordinary.contains(EngineFailure, err)) err else .damaged,
             };
         }
     }
@@ -5582,6 +5582,9 @@ test "corpus damage distinguishes unavailable Session rows, visitor stops and en
         .{ .result = error.CorpusWitnessRead, .expected = .visited },
         .{ .result = error.CorpusQuantum, .expected = .unfinished },
         .{ .result = error.ContentNotFound, .expected = .damaged },
+        .{ .result = error.RangeOutOfBounds, .expected = .damaged },
+        .{ .result = error.ContentIsParts, .expected = .damaged },
+        .{ .result = error.OutOfMemory, .expected = error.OutOfMemory },
         .{ .result = error.CorruptStore, .expected = .damaged },
         .{ .result = error.CorruptStore, .failure = error.CorruptStore, .expected = .damaged },
         .{ .result = error.CorruptStore, .failure = error.StatementFailed, .expected = error.StatementFailed },

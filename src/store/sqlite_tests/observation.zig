@@ -93,8 +93,7 @@ test "SH-68 compound observations project identity and parts listing certifies c
         },
         .{
             .mutation = "UPDATE content SET byte_length=byte_length+1 WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='observe-parts')",
-            .listing_error = error.ContentReadFailed,
-            .fences = true,
+            .listing_error = error.SessionDamaged,
         },
         .{
             .mutation = "UPDATE content_part SET part_content_id=(SELECT second.part_content_id FROM content_part second WHERE second.content_id=content_part.content_id AND second.ordinal=1) WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='observe-parts') AND ordinal=0",

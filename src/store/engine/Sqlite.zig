@@ -307,6 +307,7 @@ pub fn readRaw(self: *Sqlite, content_id: u64, offset: u64, destination: []u8) F
         }
         blob.content_id = id;
     }
+    if (offset + destination.len > c.sqlite3_blob_bytes(blob.handle)) return error.CorruptStore;
     if (c.sqlite3_blob_read(blob.handle, destination.ptr, @intCast(destination.len), @intCast(offset)) != c.SQLITE_OK) return error.ContentReadFailed;
 }
 
@@ -614,19 +615,18 @@ const Corpus = struct {
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
             const publication = try metadata(self, .next, state.indexed) orelse return error.CorruptStore;
+            if (publication.key != state.indexed + 1) {
+                try removeChunks(self, state.indexed + 1, publication.key);
+                state.indexed = publication.key - 1;
+                state.progress = .{};
+            }
             indexer.base_row = publication.key * stride;
             indexer.progress = state.progress;
             indexer.field = 0;
             const outcome = if (publication.item) |item| try source.visitCorpus(item.session.slice(), item.position, item.kind, indexer) else .damaged;
             switch (outcome) {
                 .visited => {},
-                .damaged => if (indexer.progress.chunk != 0) {
-                    const remove_chunks = try self.cachedStatic("DELETE FROM corpus_fts WHERE rowid>=?1 AND rowid<?2");
-                    defer sqlite.resetCached(remove_chunks);
-                    try sqlite.bindI64(remove_chunks, 1, indexer.base_row);
-                    try sqlite.bindI64(remove_chunks, 2, indexer.base_row + stride);
-                    try sqlite.expectDone(remove_chunks);
-                },
+                .damaged => if (indexer.progress.chunk != 0) try removeChunks(self, publication.key, publication.key),
                 .unfinished => {
                     state.progress = indexer.progress;
                     break;
@@ -644,6 +644,14 @@ const Corpus = struct {
         try sqlite.bindI64(advance, 5, @intFromBool(state.progress.skipping));
         try sqlite.expectDone(advance);
         try sqlite.exec(db, "COMMIT");
+    }
+
+    fn removeChunks(self: *Sqlite, first: i64, last: i64) !void {
+        const stmt = try self.cachedStatic("DELETE FROM corpus_fts WHERE rowid>=?1 AND rowid<?2");
+        defer sqlite.resetCached(stmt);
+        try sqlite.bindI64(stmt, 1, first * stride);
+        try sqlite.bindI64(stmt, 2, (last + 1) * stride);
+        try sqlite.expectDone(stmt);
     }
 
     const Progress = struct {
