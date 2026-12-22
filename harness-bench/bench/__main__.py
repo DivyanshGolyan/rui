@@ -84,7 +84,7 @@ def main(argv=None):
             seeds = [climb.FIND_SEED, *climb.SEEDS]
         done = report.results(args.out)
         print(report.summary(args.out)[-1])
-        return 0 if all(climb.decided(climb.of(done, seed)) for seed in seeds) else 3
+        return 0 if all(climb.finished(done, seed) for seed in seeds) else 3
     except (run.UsageError, ValueError) as error:
         print(f'bench: {error}', file=sys.stderr)
         return 2

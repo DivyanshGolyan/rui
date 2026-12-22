@@ -32,7 +32,7 @@ EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
 LOG_TAIL_LINES = 20
-RESULT_FORMAT = 1
+RESULT_FORMAT = 2
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -151,7 +151,8 @@ class Child:
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
         if watch_exit:
-            threading.Thread(target=self.watch, daemon=True).start()
+            self.watcher = threading.Thread(target=self.watch, daemon=True)
+            self.watcher.start()
 
     def watch(self):
         code = self.proc.wait()
@@ -235,6 +236,9 @@ class Run:
             try:
                 source, message = self.events.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
+                if kind == 'ready' and self.adapter.proc.poll() is not None:
+                    self.adapter.watcher.join()
+                    continue
                 error = Invalid if kind == 'listening' else HarnessFailed
                 raise error(f'no {kind!r} message within {timeout:.0f} s') from None
             if source == 'adapter-exit':
