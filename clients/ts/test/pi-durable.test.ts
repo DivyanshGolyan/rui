@@ -191,7 +191,7 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 			{ kind: "instructions", text: "two" },
 			{ kind: "user", parts: [{ kind: "text", text: "three" }] },
 			{ kind: "user", parts: [{ kind: "text", text: "four" }] },
-			{ kind: "head", first_kept: 1 },
+			{ kind: "head", first_kept: 2 },
 			{ kind: "head", first_kept: 3 },
 		],
 	},

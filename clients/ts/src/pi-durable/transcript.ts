@@ -157,7 +157,10 @@ export class PiTranslator {
 					}
 					case "system": {
 						const text = instructionsOf(message);
-						if (text.length !== 0) take({ kind: "instructions", text });
+						if (text.length !== 0) {
+							take({ kind: "instructions", text });
+							if (first === this.#next - 1) first = this.#next;
+						}
 						break;
 					}
 					case "assistant": {
