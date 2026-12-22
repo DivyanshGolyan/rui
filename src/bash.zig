@@ -2174,6 +2174,75 @@ test "a launch through the pad that fails leaves no child and a usable pad" {
     }
 }
 
+const Refusal = struct {
+    const filter_refused = 77;
+
+    const Instruction = extern struct { code: u16, jt: u8 = 0, jf: u8 = 0, k: u32 };
+
+    syscall: std.os.linux.SYS,
+    flags_offset: u32,
+    flag: u32,
+    errno: std.posix.E,
+
+    fn install(self: Refusal) bool {
+        const linux = std.os.linux;
+        const bpf = linux.BPF;
+        const load = bpf.LD | bpf.W | bpf.ABS;
+        const answer = bpf.RET | bpf.K;
+        const filter = [_]Instruction{
+            .{ .code = load, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+            .{ .code = bpf.JMP | bpf.JEQ | bpf.K, .jf = 3, .k = @intCast(@backingInt(self.syscall)) },
+            .{ .code = load, .k = self.flags_offset },
+            .{ .code = bpf.JMP | bpf.JSET | bpf.K, .jf = 1, .k = self.flag },
+            .{ .code = answer, .k = linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(self.errno)) },
+            .{ .code = answer, .k = linux.SECCOMP.RET.ALLOW },
+        };
+        const program: extern struct { len: u16, filter: [*]const Instruction } = .{ .len = filter.len, .filter = &filter };
+        if (linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)) != .SUCCESS) return false;
+        return linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)) == .SUCCESS;
+    }
+
+    fn launchUnder(self: Refusal, pad: *const LaunchPad, expected: c_int) u8 {
+        if (!self.install()) return filter_refused;
+        var launch = PadLaunch{ .command = "cat; echo out; echo failed >&2", .cwd = "/" };
+        if (launch.start(pad) != expected) return 1;
+        if (expected == 0) launch.expect("out\n", "failed\n") catch return 2;
+        var status: c_int = undefined;
+        if (std.c.waitpid(-1, &status, std.c.W.NOHANG) != -1 or std.c.errno(-1) != .CHILD) return 3;
+        return 0;
+    }
+};
+
+test "a launch through the pad with clone or close_range refused spawns instead or returns the refusal" {
+    if (os.tag != .linux) return error.SkipZigTest;
+    var pad = LaunchPad.init();
+    defer pad.deinit();
+    try std.testing.expect(pad.child_stack != null);
+    const clone: Refusal = .{ .syscall = .clone, .flags_offset = @offsetOf(std.os.linux.SECCOMP.data, "arg0"), .flag = std.os.linux.CLONE.FILES, .errno = undefined };
+    const close_range: Refusal = .{ .syscall = .close_range, .flags_offset = @offsetOf(std.os.linux.SECCOMP.data, "arg2"), .flag = 2, .errno = undefined };
+    for ([_]struct { refusal: Refusal, errno: std.posix.E, returned: bool = false }{
+        .{ .refusal = close_range, .errno = .NOSYS },
+        .{ .refusal = close_range, .errno = .PERM },
+        .{ .refusal = close_range, .errno = .NOMEM, .returned = true },
+        .{ .refusal = clone, .errno = .NOSYS },
+        .{ .refusal = clone, .errno = .PERM },
+        .{ .refusal = clone, .errno = .NOMEM, .returned = true },
+    }) |case| {
+        var refusal = case.refusal;
+        refusal.errno = case.errno;
+        const helper = std.c.fork();
+        if (helper < 0) return error.TestForkFailed;
+        if (helper == 0) std.c._exit(refusal.launchUnder(&pad, if (case.returned) @backingInt(case.errno) else 0));
+        var status: c_int = undefined;
+        try std.testing.expectEqual(helper, std.c.waitpid(helper, &status, 0));
+        if (status == @as(c_int, Refusal.filter_refused) << 8) return error.SkipZigTest;
+        std.testing.expectEqual(@as(c_int, 0), status) catch |err| {
+            std.debug.print("{s} refused with {s}\n", .{ @tagName(refusal.syscall), @tagName(case.errno) });
+            return err;
+        };
+    }
+}
+
 test "launched Bash leads its own session, so no terminal can reach its prompts" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
