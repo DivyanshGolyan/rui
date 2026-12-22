@@ -2649,17 +2649,14 @@ fn overviewProviderReady(init: std.process.Init, store: []const u8) provider_sel
 fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []const u8, snapshot: *const new_session_selection.Snapshot, choice: new_session_selection.Choice, ops: OverviewLaunch, result: *HostLaunchResult) void {
     launchHost(init, .{ .dir = store }, ops.host, null, result);
     if (result.outcome == .failed) return;
-    if (ops.apply_settings) |cancellation| {
-        if (result.outcome.ready.adopted) {
-            const selected = ops.restart(ops.host.context, init, home, store, cancellation) catch |err| return launchFailure(result, .setup, err, null);
-            const activation = @import("host_activation.zig");
-            if (!activation.settingsApplied(selected, null)) return host_start.handoverFailed(result, selected);
-            host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
-            if (result.outcome == .failed) return;
-            const ready = &result.outcome.ready;
-            if (ready.adopted and !activation.settingsApplied(selected, ready.facts.instance)) return host_start.handoverFailed(result, .{ .outcome = .replacement_observed });
-        }
-    }
+    if (ops.apply_settings) |cancellation| if (result.outcome.ready.adopted) {
+        const selected = ops.restart(ops.host.context, init, home, store, cancellation) catch |err| return launchFailure(result, .setup, err, null);
+        if (!selected.mayAttach()) return host_start.handoverFailed(result, selected);
+        host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
+        if (result.outcome == .failed) return;
+        const ready = &result.outcome.ready;
+        if (!selected.matchesHost(ready.facts.instance, ready.adopted)) return host_start.handoverFailed(result, .{ .outcome = .replacement_observed });
+    };
     if (!snapshot.serves(choice, &result.outcome.ready.facts.capabilities.connections)) {
         const selector = result.outcome.ready.selector;
         launchFailure(result, .provider_unserved, error.HostModelUnavailable, selector.slice());
@@ -6488,6 +6485,7 @@ test "Host launch guided activation applies saved settings before checking an ad
         .{ .restart = Restart.restarted },
         .{ .restart = .{ .ready = .{ .instance = @splat(1), .pid = 2, .settings_matched = false } }, .failure = "settings not verified" },
         .{ .restart = .{ .ready = .{ .instance = @splat(2), .pid = 2, .settings_matched = true } }, .failure = "replacement Host observed" },
+        .{ .fresh_start = true, .restart = .{ .ready = .{ .instance = @splat(2), .pid = 2, .settings_matched = true } }, .failure = "replacement Host observed" },
         .{ .restart = .{ .already_ready = .{ .instance = @splat(2), .pid = 1, .settings_matched = true } }, .failure = "replacement Host observed" },
         .{ .restart = .not_needed, .fresh_start = true },
         .{ .restart = .not_needed, .failure = "replacement Host observed" },

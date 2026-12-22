@@ -126,18 +126,6 @@ pub fn startStep(selected: Selected) StartStep {
     };
 }
 
-pub fn settingsApplied(selected: Selected, adopted: ?protocol.InstanceId) bool {
-    const verified = switch (selected) {
-        .outcome => |outcome| switch (outcome) {
-            .ready, .already_ready => |running| if (running.settings_matched) running.instance else return false,
-            .not_needed => return adopted == null,
-            else => return false,
-        },
-        .failed => return false,
-    };
-    return adopted == null or std.mem.eql(u8, &verified, &adopted.?);
-}
-
 test "SH-132 an ordinary start hands over only an incompatible start and attaches, keeps or reports each outcome" {
     const wanted = [_]struct { incompatible: bool, frozen: bool, expected: bool }{
         .{ .incompatible = true, .frozen = false, .expected = true },
@@ -155,9 +143,9 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
         .{ .selected = .{ .outcome = .not_needed }, .step = .attach, .fresh = true },
         .{ .selected = .{ .outcome = .superseded }, .step = .attach },
         .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1, .settings_matched = false } } }, .step = .attach },
-        .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .fresh = true, .matching = true },
+        .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .matching = true },
         .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1, .settings_matched = false } } }, .step = .attach },
-        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .fresh = true, .matching = true },
+        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .matching = true },
         .{ .selected = .{ .outcome = .{ .unsupported = .of(.not_start_eligible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .unsupported = .of(.inaccessible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .target_unusable = .checking } }, .step = .keep_incompatible },
@@ -175,9 +163,11 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
     var seen: [std.meta.tags(std.meta.Tag(Outcome)).len]bool = @splat(false);
     for (rows) |row| {
         try std.testing.expectEqual(row.step, startStep(row.selected));
-        try std.testing.expectEqual(row.fresh, settingsApplied(row.selected, null));
-        try std.testing.expectEqual(row.matching, settingsApplied(row.selected, instance));
-        try std.testing.expect(!settingsApplied(row.selected, @as(protocol.InstanceId, @splat(8))));
+        try std.testing.expectEqual(row.fresh or row.matching, row.selected.mayAttach());
+        try std.testing.expectEqual(row.matching, row.selected.matchesHost(instance, true));
+        try std.testing.expectEqual(row.matching or row.fresh, row.selected.matchesHost(instance, false));
+        try std.testing.expect(!row.selected.matchesHost(@splat(8), true));
+        try std.testing.expectEqual(row.fresh, row.selected.matchesHost(@splat(8), false));
         if (row.selected == .outcome) seen[@backingInt(std.meta.activeTag(row.selected.outcome))] = true;
     }
     for (seen) |covered| try std.testing.expect(covered);
@@ -584,6 +574,21 @@ pub const EntryFailure = struct {
 pub const Selected = union(enum) {
     outcome: Outcome,
     failed: EntryFailure,
+
+    pub fn mayAttach(self: Selected) bool {
+        return self == .outcome and switch (self.outcome) {
+            .ready, .already_ready => |host| host.settings_matched,
+            .not_needed => true,
+            else => false,
+        };
+    }
+
+    pub fn matchesHost(self: Selected, instance: protocol.InstanceId, adopted: bool) bool {
+        if (!self.mayAttach()) return false;
+        if (self.outcome == .not_needed) return !adopted;
+        const host = if (self.outcome == .ready) self.outcome.ready else self.outcome.already_ready;
+        return std.mem.eql(u8, &host.instance, &instance);
+    }
 };
 
 pub fn selectedWords(selected: Selected) []const u8 {
