@@ -142,7 +142,7 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                     const part = result_parts.classify(block);
                     if (previous == .text and part != .image) try out.writeByte('\n');
                     previous = if (part == .image) .image else .text;
-                    has_text = has_text or (part != .image and (part != .text or part.text.len != 0));
+                    has_text = part != .image and (has_text or part != .text or part.text.len != 0);
                     switch (part) {
                         .text => |text| {
                             const value = structured orelse {
@@ -165,7 +165,7 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                     }
                 }
                 if (structured) |value| {
-                    if (has_text and previous == .text) try out.writeByte('\n');
+                    if (has_text) try out.writeByte('\n');
                     try out.writeAll(value);
                 } else if (previous == .none) try out.writeAll("(no output)");
                 return code;
@@ -470,6 +470,11 @@ test "MCP Result renders structured JSON once alongside ordered content blocks" 
         .{ .content = "[" ++ spaced ++ "]", .structured = null, .expected = "A\n\n7" },
         .{ .content = "[" ++ spaced ++ "]", .structured = "7", .expected = "A\n\n7" },
         .{ .content = "[" ++ spaced ++ "]", .structured = "8", .expected = "A\n\n7\n8" },
+        .{ .content = "[" ++ summary ++ "," ++ picture ++ ",{\"type\":\"text\",\"text\":\"\"}]", .structured = users, .expected = "Found 2 users<image:image/png:YQ==>" ++ users },
+        .{ .content = "[" ++ picture ++ "," ++ summary ++ "]", .structured = users, .expected = "<image:image/png:YQ==>Found 2 users\n" ++ users },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"1.0\"}]", .structured = "1", .expected = "1.0\n1" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"1e0\"}]", .structured = "1", .expected = "1e0\n1" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"{\\\"b\\\":2,\\\"a\\\":1}\"}]", .structured = "{\"a\":1,\"b\":2}", .expected = "{\"b\":2,\"a\":1}\n{\"a\":1,\"b\":2}" },
         .{ .content = "[" ++ picture ++ "]", .structured = users, .expected = "<image:image/png:YQ==>" ++ users },
         .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}," ++ picture ++ "]", .structured = "7", .expected = "7<last image:image/png:YQ==>" },
         .{
