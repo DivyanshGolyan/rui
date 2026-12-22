@@ -1023,9 +1023,10 @@ const Home = struct {
         else if (found.continuation) .tool_continuation else return false;
         home.tokens = AdmissionLanes.reserveWidth(run, store_module.Store.AdmissionUnit.limit);
         if (home.tokens.width == 0) return false;
-        var started = false;
-        defer if (!started) home.tokens.settle(run, &.{}, &home.scratch.model_preparation, .retire);
-        started = try home.link.unit.submit(.{ .admit = .{ .kind = kind, .preparation = &home.prep, .width = home.tokens.width, .first = startOf(run, &home.scratch.model_preparation), .faults = run.shared.probes.storeFaults(.attempt_admission) } });
+        var selected: usize = 0;
+        defer home.tokens.keep(&run.slots, selected);
+        const started = try home.link.unit.submit(.{ .admit = .{ .kind = kind, .preparation = &home.prep, .width = home.tokens.width, .first = startOf(run, &home.scratch.model_preparation), .faults = run.shared.probes.storeFaults(.attempt_admission) } });
+        if (started) selected = home.link.unit.selectedCount();
         home.prefer_message = kind == .tool_continuation;
         return started;
     }
@@ -1063,11 +1064,13 @@ const Home = struct {
             std.debug.assert(std.meta.eql(page.binding, round.owner.binding));
             run.shared.probes.traceOperation("model_page_start", round.owner.binding);
             _ = try home.link.unit.submit(.{ .page = page });
-        } else {
-            finishLaneAdvance(run, native.reactor, .{ .lanes = native.workspace }, &native.workspace.listings, round.*);
-            home.round = null;
-        }
+        } else home.finishPreparation(native);
         return true;
+    }
+
+    fn finishPreparation(home: *Home, native: *NativeTurn) void {
+        finishLaneAdvance(native.run, native.reactor, .{ .lanes = native.workspace }, &native.workspace.listings, home.round.?);
+        home.round = null;
     }
 
     fn complete(home: *Home, native: *NativeTurn) !bool {
@@ -1090,7 +1093,7 @@ const Home = struct {
         const output = settleItemOf(run, native.workspace, entry);
         std.debug.assert(std.meta.eql(binding, output.binding));
         errdefer {
-            if (entry.bash) |token| run.slots.giveBack(&.{token});
+            entry.withdrawBash(&run.slots);
             entry.scratch.closeSettling();
             run.slots.release(slot, &run.shared);
             home.link.pending = null;
@@ -1162,30 +1165,32 @@ const Home = struct {
             .page => {
                 const round = &home.round.?;
                 std.debug.assert(std.meta.eql(round.slot.model_preparing.binding, round.owner.binding));
-                try unit.finishPage(&round.preparation.page);
-                run.shared.probes.traceOperation("model_page_end", round.owner.binding);
-                if (!draining) round.progress = round.preparation.proceed();
+                round.pageRead(run.shared.probes, unit.finishPage(&round.preparation.page), draining);
+                if (round.progress == .failed) home.finishPreparation(native);
             },
             .model => |*model| {
                 const entry = &home.link.pending.?;
                 const binding = model.binding;
                 std.debug.assert(std.meta.eql(binding, run.slots.at(entry.slot).provider.owner.binding));
                 const outcome = model.result;
-                if (lost or draining) {
-                    if (entry.bash) |token| run.slots.giveBack(&.{token});
+                defer home.link.pending = null;
+                if (draining or lost) entry.withdrawBash(&run.slots);
+                if (lost) {
                     entry.scratch.closeSettling();
                     run.slots.release(run.slots.at(entry.slot), &run.shared);
-                    home.link.pending = null;
-                    if (lost) return error.StoreFenced;
-                    return;
+                    return error.StoreFenced;
                 }
                 finishSettled(run, native.workspace, entry, outcome);
-                home.link.pending = null;
                 if (home.link.unit.failures.first == null) _ = try outcome;
             },
             .bash => |bash_answer| {
                 const held = home.link.bash.?;
                 home.link.bash = null;
+                if (draining) {
+                    run.slots.giveBack(&.{held.token});
+                    _ = try bash_answer;
+                    return;
+                }
                 if (try action_attempt.attachSettled(native.attempts, held.token, bash_labels, bash_answer)) |attempt| queueBashAttempt(run, native.workspace, held.buffer, attempt);
             },
             .action => |*a| {
@@ -3483,6 +3488,11 @@ const AdmissionLanes = struct {
         return lanes;
     }
 
+    fn keep(lanes: *AdmissionLanes, slots: *Slots, selected: usize) void {
+        slots.giveBack(lanes.tokens[selected..lanes.width]);
+        lanes.width = selected;
+    }
+
     const Disposition = enum { prepare, retire };
 
     fn settle(lanes: *const AdmissionLanes, run: *Run, admissions: []store_module.AttemptAdmission, preparation: *model_adapter.Preparation, disposition: Disposition) void {
@@ -3684,6 +3694,15 @@ const LaneRound = struct {
     slot: *ExecutionSlot,
     owner: ModelPreparingSlot,
     progress: model_adapter.PreparationProgress,
+
+    fn pageRead(round: *LaneRound, probes: *server_host.Probes, result: anyerror!void, draining: bool) void {
+        result catch |err| {
+            round.progress = .{ .failed = err };
+            return;
+        };
+        probes.traceOperation("model_page_end", round.owner.binding);
+        if (!draining) round.progress = round.preparation.proceed();
+    }
 };
 
 const LaneBegin = union(enum) { idle, done, advance: LaneRound };
@@ -3760,18 +3779,16 @@ const StorePages = struct {
     store: *store_module.Store,
     probes: *server_host.Probes,
 
-    pub fn proceed(self: StorePages, binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) model_adapter.PreparationProgress {
-        self.probes.traceOperation("model_page_start", binding);
-        self.store.readRequestPage(&preparation.page) catch |err| return .{ .failed = err };
-        self.probes.traceOperation("model_page_end", binding);
-        return preparation.proceed();
+    pub fn proceed(self: StorePages, round: *LaneRound) void {
+        self.probes.traceOperation("model_page_start", round.owner.binding);
+        round.pageRead(self.probes, self.store.readRequestPage(&round.preparation.page), false);
     }
 };
 
 fn readLanePages(page_source: anytype, rounds: []LaneRound) void {
     for (rounds) |*round| {
         if (std.meta.activeTag(round.progress) != .read) continue;
-        round.progress = page_source.proceed(round.owner.binding, round.preparation);
+        page_source.proceed(round);
     }
 }
 
@@ -4534,6 +4551,12 @@ const SettleEntry = struct {
     trace: SettlementTrace,
     bash: ?execution.CustodyToken = null,
     bash_lane: u8 = 0,
+
+    fn withdrawBash(entry: *SettleEntry, slots: *Slots) void {
+        const token = entry.bash orelse return;
+        slots.giveBack(&.{token});
+        entry.bash = null;
+    }
 };
 
 fn pushSettlement(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, lane: u8, pending: *?SettleEntry) void {
@@ -7684,7 +7707,11 @@ test "model preparation rounds drive each lane's pages through the page source" 
         steps: [2]u8 = @splat(0),
         misrouted: bool = false,
 
-        fn proceed(self: *@This(), binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) model_adapter.PreparationProgress {
+        fn proceed(self: *@This(), round: *LaneRound) void {
+            round.progress = self.next(round.owner.binding, round.preparation);
+        }
+
+        fn next(self: *@This(), binding: store_module.AttemptBinding, preparation: *model_adapter.Preparation) model_adapter.PreparationProgress {
             const lane: usize = for (self.lanes, 0..) |candidate, index| {
                 if (candidate == preparation) break index;
             } else unreachable;
@@ -9875,6 +9902,7 @@ const HostSchedule = struct {
     const mysql = store_module.testing.hostSchedule;
     const replies = @import("server_replies.zig");
     const reply_wire = @import("server_reply.zig");
+    const Scenario = enum { cohort, limited, damage, saved, rejected, failed, direct, declined, shutdown, queued_failure };
     const Stall = enum { admission, arguments, commit };
     const markers = [_][]const u8{ "lane-question-one", "lane-question-two", "lane-question-three", "lane-question-four" };
     const Session = struct {
@@ -9886,15 +9914,18 @@ const HostSchedule = struct {
         settled: bool = false,
     };
 
+    scenario: Scenario = .cohort,
     stall: Stall,
     slow: u8,
+    slow_id: change_ring.Id = undefined,
     fast: u8,
     held: bool = false,
     slow_proof: ?store_module.Ticket = null,
     admission: ?store_module.Ticket = null,
     message: ?store_module.Ticket = null,
     settlement: ?struct { proof: store_module.Ticket, session: *Session } = null,
-    sessions: [4]Session = undefined,
+    cohort: [4]Session = undefined,
+    sessions: []Session = undefined,
     peer: *http.testing.Peer = undefined,
     deadline: u64 = undefined,
     client: Client = undefined,
@@ -9936,11 +9967,27 @@ const HostSchedule = struct {
         }
     };
 
+    fn respondCall(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream, comptime name: []const u8) void {
+        const call = "{\"type\":\"function_call\",\"id\":\"item-one\",\"call_id\":\"call-one\",\"name\":\"" ++ name ++ "\",\"arguments\":\"{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}\"}";
+        const body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ call ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"call-response\",\"status\":\"completed\",\"output\":[" ++ call ++ "]}}\n\n";
+        peer.respondHeaders(stream, 200, body, &.{.{ .name = "content-type", .value = "text/event-stream" }});
+    }
+
     fn respond(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
         const self: *HostSchedule = @ptrCast(@alignCast(peer.options.context.?));
         inline for (markers, 0..) |text, i| {
             if (std.mem.indexOf(u8, stream.body.items, text) != null) {
                 self.sessions[i].requests += 1;
+                if (self.scenario == .rejected) {
+                    const repeated = "{\"type\":\"message\",\"id\":\"repeated\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}";
+                    const body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ repeated ++ "}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ repeated ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"repeated-response\",\"status\":\"completed\",\"output\":[" ++ repeated ++ "," ++ repeated ++ "]}}\n\n";
+                    peer.respondHeaders(stream, 200, body, &.{.{ .name = "content-type", .value = "text/event-stream" }});
+                    return;
+                }
+                if (self.scenario == .direct or self.scenario == .declined or self.scenario == .shutdown or self.scenario == .failed) {
+                    if (self.scenario == .declined or self.scenario == .failed) respondCall(peer, stream, "unknown_tool") else respondCall(peer, stream, "bash");
+                    return;
+                }
                 const item = "{\"type\":\"message\",\"id\":\"" ++ text ++ "-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ text ++ "\"}]}";
                 const body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"" ++ text ++ "-response\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}\n\n";
                 peer.respondHeaders(stream, 200, body, &.{.{ .name = "content-type", .value = "text/event-stream" }});
@@ -9951,7 +9998,7 @@ const HostSchedule = struct {
     }
 
     fn sessionFor(self: *HostSchedule, binding: store_module.AttemptBinding) !*Session {
-        for (&self.sessions) |*session| if (std.mem.eql(u8, &session.id, &binding.session)) {
+        for (self.sessions) |*session| if (std.mem.eql(u8, &session.id, &binding.session)) {
             if (session.binding) |expected| try std.testing.expectEqualDeep(expected, binding);
             return session;
         };
@@ -9963,6 +10010,8 @@ const HostSchedule = struct {
     }
 
     fn atStall(self: *HostSchedule, unit: *store_module.LaneUnit) bool {
+        if (self.scenario == .damage) return unit.phase == .running and unit.work == .failure;
+        if (self.stall == .arguments and self.scenario != .cohort) return unit.phase == .running and unit.work == .bash;
         return switch (self.stall) {
             .admission => unit.phase == .running and unit.work == .admission,
             .arguments => unit.phase == .arguments,
@@ -10008,8 +10057,8 @@ const HostSchedule = struct {
             .admission => {
                 try std.testing.expectEqual(store_module.TicketState.pending, storage.ticketState(self.admission.?));
                 const batch = &unit.work.admission;
-                try std.testing.expectEqual(4, try batch.result);
-                try std.testing.expectEqual(4, batch.n);
+                try std.testing.expectEqual(self.sessions.len, try batch.result);
+                try std.testing.expectEqual(self.sessions.len, batch.n);
                 for (batch.admitted[0..batch.n]) |answer| {
                     const session = try self.sessionFor(answer.permit.binding);
                     try std.testing.expectEqual(session.id, answer.session);
@@ -10032,6 +10081,40 @@ const HostSchedule = struct {
         }
     }
 
+    fn stop(self: *HostSchedule, native: *NativeTurn) !bool {
+        try std.testing.expect(native.run.shared.lifecycle.stopAsked());
+        self.stopping = true;
+        return true;
+    }
+
+    fn offers(self: *HostSchedule, native: *NativeTurn, queued: *Home, direct: *Home) !bool {
+        const run = native.run;
+        const unit = &direct.link.unit;
+        if (self.scenario == .saved or self.scenario == .rejected) return self.stop(native);
+        const a = queued.link.reservedBuffer().?;
+        const b = direct.link.reservedBuffer().?;
+        try std.testing.expect(a != b);
+        var free: [store_module.cohort_max]u8 = undefined;
+        try std.testing.expectEqual(free.len - 2, freeBashLanes(run, &free).len);
+        const draining = self.scenario == .shutdown or self.scenario == .failed;
+        if (draining) _ = try self.stop(native);
+        while (!unit.advance()) unit.awaitForTesting();
+        if (self.scenario == .failed) {
+            try std.testing.expectError(error.InjectedOutputImportFailure, direct.finish(native, true));
+        } else try direct.finish(native, draining);
+        try std.testing.expectEqual(a, queued.link.reservedBuffer().?);
+        try std.testing.expect(direct.link.reservedBuffer() == null);
+        const available = freeBashLanes(run, &free);
+        try std.testing.expect(std.mem.indexOfScalar(u8, available, a) == null);
+        try std.testing.expectEqual(self.scenario != .direct, std.mem.indexOfScalar(u8, available, b) != null);
+        while (!queued.link.unit.advance()) queued.link.unit.awaitForTesting();
+        try queued.finish(native, draining);
+        if (!draining) _ = try self.stop(native);
+        try std.testing.expect(queued.link.reservedBuffer() == null);
+        try std.testing.expectEqual(draining or self.scenario == .declined, std.mem.indexOfScalar(u8, freeBashLanes(run, &free), a) != null);
+        return true;
+    }
+
     fn beforeSweep(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
         if (server_host.nowNs(std.testing.io) >= self.deadline) return error.HostScheduleTimeout;
         const blocked = &homes[self.slow].link.unit;
@@ -10040,6 +10123,17 @@ const HostSchedule = struct {
             if (self.stall == .commit and blocked.phase == .running and blocked.work == .admission and self.slow_proof == null) self.slow_proof = blocked.lane.pendingTicketForTesting();
             self.held = self.atStall(blocked);
             if (!self.held) return false;
+            if (self.scenario == .limited) try std.testing.expectEqual(3, native.run.slots.freeSlots());
+            if (self.scenario == .queued_failure) {
+                const queued = &homes[self.slow];
+                const buffer = queued.link.reservedBuffer().?;
+                while (!blocked.advance()) blocked.awaitForTesting();
+                try std.testing.expectError(error.InjectedAttemptCommitFailure, queued.finish(native, false));
+                var free: [store_module.cohort_max]u8 = undefined;
+                try std.testing.expect(std.mem.indexOfScalar(u8, freeBashLanes(native.run, &free), buffer) != null);
+                return self.stop(native);
+            }
+            if (self.scenario == .declined) blocked.work.bash.input[0].capacity = .fromFree(0, false);
         }
         try std.testing.expect(self.atStall(blocked) and !blocked.lane.available());
         if (self.slow_proof) |proof| try std.testing.expectEqual(store_module.TicketState.pending, storage.ticketState(proof));
@@ -10051,11 +10145,18 @@ const HostSchedule = struct {
             return true;
         }
         try self.observe(native, fast);
+        if (self.stall == .arguments and self.scenario != .cohort and fast.link.unit.phase == .running and fast.link.unit.work == .model) {
+            return self.offers(native, &homes[self.slow], fast);
+        }
         const reactor = native.reactor.?;
         try reactor.client.drive(reactor);
         try self.peer.pump();
         try reactor.client.drive(reactor);
         for (self.sessions) |session| if (!session.settled) return false;
+        if (self.scenario != .cohort) {
+            try self.checkAnswers(storage);
+            return self.stop(native);
+        }
         if (self.thread == null) {
             try self.checkAnswers(storage);
             native.run.shared.lifecycle.setTurnsPaused(true);
@@ -10074,7 +10175,13 @@ const HostSchedule = struct {
     }
 
     fn check(self: *HostSchedule, storage: *store_module.Store) !void {
-        try std.testing.expect(!storage.isFenced());
+        try std.testing.expectEqual(self.scenario == .failed or self.scenario == .queued_failure, storage.isFenced());
+        if (self.scenario != .cohort) {
+            if (self.scenario == .damage) try mysql.expectResolution(storage, &self.slow_id, "session_damaged");
+            if (self.scenario == .rejected) try mysql.expectResolution(storage, &self.sessions[0].id, "contradictory_provider_output");
+            if (self.scenario == .saved) try mysql.expectAnswer(storage, self.sessions[0].binding.?.operation_id, markers[0]);
+            return;
+        }
         if (self.stall == .commit) try std.testing.expect(storage.durable(self.slow_proof.?));
         for (&self.loans) |*read| try std.testing.expect(read.loan.done.isSet());
         try self.loans[0].loan.result;
@@ -10083,7 +10190,7 @@ const HostSchedule = struct {
     }
 
     fn checkAnswers(self: *HostSchedule, storage: *store_module.Store) !void {
-        for (self.sessions, markers) |session, text| {
+        for (self.sessions, markers[0..self.sessions.len]) |session, text| {
             try std.testing.expect(session.history and session.launched and session.settled);
             try std.testing.expectEqual(1, session.requests);
             try mysql.expectAnswer(storage, session.binding.?.operation_id, text);
@@ -10104,6 +10211,7 @@ const HostSchedule = struct {
     }
 
     fn exercise(self: *HostSchedule) !void {
+        self.sessions = self.cohort[0..if (self.scenario == .cohort) @as(usize, 4) else 1];
         const io = std.testing.io;
         const allocator = std.testing.allocator;
         var tmp = std.testing.tmpDir(.{});
@@ -10116,13 +10224,14 @@ const HostSchedule = struct {
         try mysql.open(&storage, &tmp);
         defer mysql.close(&storage);
         try std.testing.expectEqual(store_module.compiled_lanes, storage.lanes().len);
-        const slow_id = try configure(&storage, root, self.slow, "blocked");
+        self.slow_id = try configure(&storage, root, self.slow, "blocked");
         if (self.stall == .arguments) {
-            try mysql.queueBash(&storage, &tmp, &slow_id, "blocked-bash");
+            try mysql.queueBash(&storage, &tmp, &self.slow_id, "blocked-bash");
         } else {
-            try store_module.testing.submitTestMessage(&storage, &tmp, "blocked-message", "blocked-message", &slow_id, "wait");
+            try store_module.testing.submitTestMessage(&storage, &tmp, "blocked-message", "blocked-message", &self.slow_id, "wait");
         }
-        for (&self.sessions, markers) |*session, text| {
+        if (self.scenario == .damage) try mysql.damageMessage(&storage, "wait");
+        for (self.sessions, markers[0..self.sessions.len]) |*session, text| {
             session.* = .{ .id = try configure(&storage, root, self.fast, text) };
             try store_module.testing.submitTestMessage(&storage, &tmp, text, text, &session.id, text);
         }
@@ -10137,6 +10246,8 @@ const HostSchedule = struct {
         defer host.model_lists.deinit();
         var parts: TestParts = undefined;
         parts.attach(&host, &lease);
+        if (self.scenario == .failed) host.probes.arm(.response_import);
+        if (self.scenario == .queued_failure) host.probes.arm(.attempt_before_commit);
         host.lifecycle.dispatch_wake = try DispatchWake.init();
         defer host.lifecycle.dispatch_wake.deinit();
         var registration: store_module.Store.DispatchRegistration = undefined;
@@ -10149,7 +10260,8 @@ const HostSchedule = struct {
         host.retention = &retention;
         var records: [8]execution.CustodyRecord = @splat(.{});
         var owner: execution_owner.Execution = undefined;
-        owner.init(&records, null, host.lifecycle, &host.scratch_used, null);
+        const capacity: usize = if (self.scenario == .cohort) 8 else 4;
+        owner.init(records[0..capacity], null, host.lifecycle, &host.scratch_used, null);
         var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &owner, .slots = .{ .pool = &owner.custody }, .lane_count = store_module.compiled_lanes, .scratch_budget = budget, .credentials = .{ .allocator = allocator, .io = io } };
         defer run.credentials.deinit();
         try reserveCallTables(&run);
@@ -10174,9 +10286,8 @@ const HostSchedule = struct {
         };
         defer self.client.request.message.removeTemporaryContent(io) catch unreachable;
         try self.client.request.message.store.set(root);
-        self.client.service.serveStore();
         var reactor: provider.Reactor = undefined;
-        try reactor.initForTesting(allocator, io, .{ .credentials = &run.credentials, .endpoints = provider.builtInEndpoints(.{ .codex = self.peer.url(), .openai = null, .chatgpt = null }), .capacity = records.len, .inactivity_seconds = 5, .scratch_path = root, .budget = budget });
+        try reactor.initForTesting(allocator, io, .{ .credentials = &run.credentials, .endpoints = provider.builtInEndpoints(.{ .codex = self.peer.url(), .openai = null, .chatgpt = null }), .capacity = capacity, .inactivity_seconds = 5, .scratch_path = root, .budget = budget });
         defer reactor.deinit();
         var measurement: lifecycle_measurement.Measurement = .{};
         var hosted: HostedActions = .{};
@@ -10189,6 +10300,8 @@ const HostSchedule = struct {
             try serveHomes(&native, storage.lanes(), self);
             try std.testing.expect(self.held and self.stopping);
         }
+        var buffers: [store_module.cohort_max]u8 = undefined;
+        try std.testing.expectEqual(buffers.len, freeBashLanes(&run, &buffers).len);
         try std.testing.expectEqual(0, owner.custody.occupied());
         try std.testing.expectEqual(0, run.slots.status().occupied);
         try std.testing.expect(host.lifecycle.endsAsAsked());
@@ -10208,6 +10321,30 @@ test "independent lane Host admits four Sessions, reads history, launches, settl
             try mapped.value.exercise();
         }
     }
+}
+
+fn exerciseHostScenario(scenario: HostSchedule.Scenario, stall: HostSchedule.Stall) !void {
+    if (store_module.compiled_lanes < 2 or store_module.cohort_max < 4) return error.SkipZigTest;
+    const mapped = try pages.Mapped(HostSchedule).map();
+    defer mapped.unmap();
+    mapped.value.* = .{ .scenario = scenario, .stall = stall, .slow = 0, .fast = store_module.compiled_lanes - 1 };
+    errdefer std.debug.print("Host scenario {s} stall {s} held={}\n", .{ @tagName(scenario), @tagName(stall), mapped.value.held });
+    try mapped.value.exercise();
+}
+
+test "independent lane Host returns spare admission slots before admission or COMMIT completes" {
+    try exerciseHostScenario(.limited, .admission);
+    try exerciseHostScenario(.limited, .commit);
+}
+
+test "independent lane Host settles damaged history while its sibling launches and saves" {
+    try exerciseHostScenario(.damage, .admission);
+}
+
+test "independent lane Host drains saved, rejected and failed model settlements" {
+    try exerciseHostScenario(.saved, .arguments);
+    try exerciseHostScenario(.rejected, .arguments);
+    try exerciseHostScenario(.failed, .arguments);
 }
 
 test "independent Bash buffers follow queued and direct owners through declines, failure and drain" {
@@ -10232,6 +10369,13 @@ test "independent Bash buffers follow queued and direct owners through declines,
     links[0].bash = null;
     run.slots.table.set(run.slots.at(0), .free);
     try std.testing.expectEqual(store_module.cohort_max, freeBashLanes(&run, &free).len);
+}
+
+test "independent Bash frees buffers as individual owners depart" {
+    try exerciseHostScenario(.direct, .arguments);
+    try exerciseHostScenario(.declined, .arguments);
+    try exerciseHostScenario(.shutdown, .arguments);
+    try exerciseHostScenario(.queued_failure, .arguments);
 }
 
 test "independent Bash detects a newly reached governing directory before launch without a Store read" {
