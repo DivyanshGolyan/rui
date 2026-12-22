@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from bench import __main__, box, climb, report, run, sample
+from bench.ledger import NS
 
 BROKEN = '''import json, os, socket, subprocess, sys
 
@@ -101,6 +102,34 @@ class RollupTest(unittest.TestCase):
                             (f'{head}Pss_Anon: 2 kB\n', 'lacks Pss_Shmem;'), (None, 'is missing')):
             with self.subTest(named), self.assertRaisesRegex(run.UsageError, named):
                 run.check_rollup(text)
+
+
+class LevelRatesTest(unittest.TestCase):
+    def test_counters_use_the_sample_interval_and_calls_use_the_model_window(self):
+        def sample_at(second, adapter, harness, commands, writes):
+            return {'t_ns': second * NS, 'io_write_bytes': writes,
+                    'cpu_s': {'adapter': adapter, 'harness': harness, 'commands': commands}}
+
+        begin = sample_at(10, 1, 2, 3, 100)
+        cases = (
+            ('matching', 8, sample_at(14, 2, 6, 6, 900), 4, 2, 200,
+             {'adapter': 125, 'harness': 500, 'commands': 375, 'total': 1000}),
+            ('delayed', 8, sample_at(18, 2, 6, 6, 900), 8, 1, 100,
+             {'adapter': 62.5, 'harness': 250, 'commands': 187.5, 'total': 500}),
+            ('no calls, idle', 0, sample_at(14, 1, 2, 3, 100), 4, 0, 0, None),
+            ('no calls, busy', 0, sample_at(14, 1, 18, 3, 900), 4, 4, 200, None),
+            ('no elapsed time', 8, begin, 0, None, None, None),
+            ('missing end sample', 8, None, None, None, None, None),
+        )
+        for name, calls, end, interval, vcpus, writes, per_call in cases:
+            with self.subTest(name):
+                measured = {'begin_ns': 20 * NS, 'end_ns': 24 * NS, 'calls': calls}
+                rates = run.level_rates(measured, begin, end)
+                self.assertEqual((rates['window_s'], rates['calls_per_s']), (4, calls / 4))
+                self.assertEqual(rates['counter_interval_s'], interval)
+                self.assertEqual(rates['vcpus_used'], vcpus)
+                self.assertEqual(rates['disk_write_bytes_per_s'], writes)
+                self.assertEqual(rates['cpu_ms_per_call'], per_call)
 
 
 class MemoryTest(unittest.TestCase):
@@ -441,29 +470,29 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['files_wrong']),
                          ('fail', 0, 'correct', True))
 
-    def test_format_three_shows_the_same_server_use_with_or_without_saved_rates(self):
-        with mock.patch.object(run, 'cpu_per_call_ms', return_value={'total': 600}):
-            self.played([OK, [{'calls': 50}]])
+    def test_score_prints_recorded_server_use_even_when_no_call_completed(self):
+        self.played([OK, [{'calls': 0}]])
         path = self.root / 'out/result.json'
         result = json.loads(path.read_text())
-        self.assertEqual(result['format'], 3)
         self.assertEqual(result['size'], {'vcpus': 4, 'memory_bytes': 8 << 30})
-        self.assertEqual([level.pop('vcpus_used') for level in result['levels']], [1.5, .75])
-        for level in result['levels']:
-            self.assertIsNone(level.pop('disk_write_bytes_per_s'))
-            level['memory']['harness_bytes'] = level['agents'] << 30
-        result['levels'][0]['disk_write_bytes'] = 8000
+        passed, failed = result['levels']
+        self.assertIsNone(failed['cpu_ms_per_call'])
+        self.assertIsNotNone(failed['vcpus_used'])
+        self.assertIsNone(failed['disk_write_bytes_per_s'])
+        passed['disk_write_bytes_per_s'] = 200
+        failed['vcpus_used'] = 4
+        failed['memory']['harness_bytes'] = 3 << 30
         path.write_text(json.dumps(result))
         lines = report.summary(path.parent)
         self.assertTrue(all(' size=4vcpu/8GiB ' in line for line in lines if not line.startswith('  ')))
         first, second = [line for line in lines if ' level=' in line]
         self.assertIn('agents=2 PASS', first)
-        self.assertIn('cpu=1.500/4vCPUs', first)
-        self.assertIn('harness=2.000/8GiB', first)
+        self.assertIn('cpu_per_call=', first)
         self.assertIn('disk_writes=200B/s', first)
         self.assertIn('agents=3 FAIL', second)
-        self.assertIn('cpu=0.750/4vCPUs', second)
+        self.assertIn('cpu=4.000/4vCPUs', second)
         self.assertIn('harness=3.000/8GiB', second)
+        self.assertNotIn('cpu_per_call=', second)
         self.assertNotIn('disk_writes=', second)
 
     def test_a_result_for_another_server_cannot_be_scored_or_resumed(self):
@@ -471,7 +500,7 @@ class LevelsTest(unittest.TestCase):
         directory.mkdir()
         for size in ({'vcpus': 2, 'memory_bytes': 4 << 30}, {'vcpus': 4, 'memory_bytes': 4 << 30}):
             with self.subTest(size=size):
-                (directory / 'result.json').write_text(json.dumps({'format': 3, 'size': size}))
+                (directory / 'result.json').write_text(json.dumps({'format': run.RESULT_FORMAT, 'size': size}))
                 with self.assertRaisesRegex(run.UsageError, '4vcpu/8GiB'):
                     report.summary(directory)
                 with self.assertRaisesRegex(run.UsageError, '4vcpu/8GiB'):
@@ -558,6 +587,7 @@ class LevelsTest(unittest.TestCase):
 
     def test_a_result_of_another_format_is_refused(self):
         for name, result in (('missing', {}), ('saved when a startup failure scored zero', {'format': 1}),
+                             ('rates used the call window', {'format': 3}),
                              ('different', {'format': run.RESULT_FORMAT + 1})):
             with self.subTest(name):
                 path = self.root / name / 'result.json'

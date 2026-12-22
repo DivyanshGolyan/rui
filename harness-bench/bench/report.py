@@ -13,8 +13,6 @@ def results(directory, expected=None):
             raise run.UsageError(f'{path} was written by another version of the benchmark; use a fresh --out')
         if result.get('size') != box.SIZE:
             raise run.UsageError(f'{path} does not match the server size {box.SIZE_LABEL}; use a fresh --out')
-        for level in result['levels']:
-            level.update(run.level_rates(level))
         found.append(result)
     held = {(one['harness'], one['box']['kind']) for one in found}
     if len(held | ({expected} - {None})) > 1:
@@ -82,14 +80,15 @@ def level_line(harness, seed, level):
         words.append(f"calls={level['share']:.1%} of ideal")
     if delay := level.get('delay_s'):
         words.append('delay_p50/p95/p99=' + '/'.join(f"{delay[q] * 1000:.0f}" for q in ('p50', 'p95', 'p99')) + 'ms')
-    if level['vcpus_used'] is not None:
+    if level.get('vcpus_used') is not None:
         words.append(f"cpu={level['vcpus_used']:.3f}/{box.VCPUS}vCPUs")
-        words.append(f"cpu_per_call={level['cpu_ms_per_call']['total']:.1f}ms")
+    if cpu := level.get('cpu_ms_per_call'):
+        words.append(f"cpu_per_call={cpu['total']:.1f}ms")
     if memory := level.get('memory'):
         words.append(f"harness={memory['harness_bytes'] / (1 << 30):.3f}/{box.MEMORY_BYTES >> 30}GiB")
         words.append(f"commands={memory['own_bytes_by_group']['commands']['peak_bytes'] / (1 << 20):.0f}MiB")
         words.append(f"total_with_file_cache={memory['peak_bytes'] / (1 << 20):.0f}MiB")
-    if level['disk_write_bytes_per_s'] is not None:
+    if level.get('disk_write_bytes_per_s') is not None:
         words.append(f"disk_writes={level['disk_write_bytes_per_s']:.0f}B/s")
     if level['reasons']:
         words.append(f"reason: {level['reasons'][0]}")

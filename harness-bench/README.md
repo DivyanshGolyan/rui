@@ -88,11 +88,12 @@ Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.jso
 - `adapter.log` and `loadgen.log`.
 
 Each level line shows the agent count, average CPU use out of 4 vCPUs and peak harness memory out of 8 GiB.
-`vcpus_used` is total CPU milliseconds per model call times `calls_per_s`, divided by 1,000.
+`counter_interval_s` is the time between counter samples. It can exceed the model call window (`window_s`) because the generator writes the ledger before the last sample.
+`vcpus_used` and `disk_write_bytes_per_s` divide CPU seconds and bytes written by `counter_interval_s`.
+`cpu_ms_per_call` divides CPU milliseconds per second by `calls_per_s`, the number of completed calls divided by `window_s`.
+With no completed calls, CPU use still appears and CPU time per call is `null`.
 `memory.harness_bytes` includes the adapter and excludes agent commands and the file cache.
-`disk_write_bytes_per_s` is `disk_write_bytes` divided by the measured `window_s`.
 When the cgroup has no `io.stat`, disk writes are `null` and the line omits the rate.
-`score` derives the rates for earlier format 3 results from the same server.
 
 A level that fails ends the run. A generator that was late has the level measured once more.
 After the last level the harness drains and the edited files are checked. Wrong files fail the whole run.

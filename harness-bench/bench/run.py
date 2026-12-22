@@ -32,7 +32,7 @@ EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
 LOG_TAIL_LINES = 20
-RESULT_FORMAT = 3
+RESULT_FORMAT = 4
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -405,24 +405,20 @@ class Run:
 
     def judged(self, measured, rows, begin, end):
         current = self.current
-        used = self.used(begin, end, measured['calls'])
-        judgement = verdict.judge(measured, rows, used['memory'])
-        seconds = (measured['end_ns'] - measured['begin_ns']) / NS
-        return {'level': current['level'], 'agents': current['agents'], **judgement, **used,
-                'calls_per_s': measured['calls'] / seconds if seconds > 0 else None, 'window_s': seconds,
+        memory = self.memory()
+        judgement = verdict.judge(measured, rows, memory)
+        return {'level': current['level'], 'agents': current['agents'], **judgement, 'memory': memory,
+                **level_rates(measured, begin, end), 'pressure': pressure_of(begin, end),
                 'begin_ns': measured['begin_ns'], 'end_ns': measured['end_ns'], 'health': measured.get('health')}
 
-    def used(self, begin, end, calls):
+    def memory(self):
         current = self.current
         since = [row for row in list(self.sampler.rows) if row['t_ns'] >= current['started_ns']]
         before = (current['start'] or {}).get('memory_peak', 0)
         kills = self.sampler.oom_kills - current['kills_before']
-        return {'memory': memory_of(since, current['agents'], kills, before),
-                'cpu_ms_per_call': cpu_per_call_ms(begin, end, calls),
-                'disk_write_bytes': growth(begin, end, 'io_write_bytes'), 'pressure': pressure_of(begin, end)}
+        return memory_of(since, current['agents'], kills, before)
 
     def add(self, entry):
-        entry.update(level_rates(entry))
         self.levels.append(entry)
         self.current = None
         self.say(entry)
@@ -436,7 +432,7 @@ class Run:
         if self.sampler:
             try:
                 self.sampler.sample('broke')
-                used = self.used(None, None, None)
+                used['memory'] = self.memory()
             except sample.Failed as error:
                 outcome = 'invalid'
                 if str(error) != reason:
@@ -578,18 +574,22 @@ def pressure_of(begin, end):
     return found
 
 
-def cpu_per_call_ms(begin, end, calls):
-    if not begin or not end or not calls:
-        return None
-    spent = {name: (end['cpu_s'][name] - begin['cpu_s'][name]) * 1000 / calls for name in sample.GROUPS}
-    return {**spent, 'total': sum(spent.values())}
-
-
-def level_rates(level):
-    cpu, calls = level.get('cpu_ms_per_call'), level.get('calls_per_s')
-    writes, seconds = level.get('disk_write_bytes'), level.get('window_s', 0)
-    return {'vcpus_used': cpu['total'] * calls / 1000 if cpu and calls is not None else None,
-            'disk_write_bytes_per_s': writes / seconds if writes is not None and seconds > 0 else None}
+def level_rates(measured, begin, end):
+    window_s = (measured['end_ns'] - measured['begin_ns']) / NS
+    calls_per_s = measured['calls'] / window_s if window_s > 0 else None
+    interval_s = (end['t_ns'] - begin['t_ns']) / NS if begin and end else None
+    writes = growth(begin, end, 'io_write_bytes')
+    vcpus = per_call = writes_per_s = None
+    if interval_s is not None and interval_s > 0:
+        cpu = {name: (end['cpu_s'][name] - begin['cpu_s'][name]) / interval_s for name in sample.GROUPS}
+        vcpus = sum(cpu.values())
+        if calls_per_s:
+            per_call = {name: rate * 1000 / calls_per_s for name, rate in {**cpu, 'total': vcpus}.items()}
+        if writes is not None:
+            writes_per_s = writes / interval_s
+    return {'window_s': window_s, 'calls_per_s': calls_per_s, 'counter_interval_s': interval_s,
+            'vcpus_used': vcpus, 'cpu_ms_per_call': per_call,
+            'disk_write_bytes': writes, 'disk_write_bytes_per_s': writes_per_s}
 
 
 def concluded(levels, wrong, planned):
