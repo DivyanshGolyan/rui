@@ -2988,6 +2988,13 @@ fn admitNewAttempt(
         lanes.settle(run, batch.items(), preparation, .retire);
         return .retry_later;
     };
+    if (run.execution.relist) |owner| {
+        for (batch.items()) |*admission| {
+            if (!admission.opened_turn) continue;
+            owner.access(server_mcp_settings.nowMs(run.shared.io));
+            break;
+        }
+    }
     if (faults.admission_timing) |sample| for (admissions[0..admitted]) |*admission| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
     lanes.settle(run, batch.items(), preparation, .prepare);
     if (admitted == 0) return if (pending.pending()) .progress else .no_work;
@@ -8307,6 +8314,68 @@ fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, io: std
     const session = (try storage.configure(&configure, .{})).accepted.session;
     try testing.submitTestMessage(storage, tmp, name ++ "-message", name ++ "-message", session.slice(), "reload");
     return session;
+}
+
+test "MCP list freshness lets the next turn discover a new tool from a zero ttlMs server" {
+    const io = std.testing.io;
+    const testing = store_module.testing;
+    var client: @import("mcp/Transport.zig") = undefined;
+    try client.init(std.testing.allocator, io, .{});
+    defer client.deinit();
+    var server: ReloadScript = undefined;
+    const first = ReloadScript.Script.jsonReply(
+        \\{"jsonrpc":"2.0","id":1,"result":{"ttlMs":0,"tools":[{"name":"alpha","inputSchema":{"type":"object"}}]}}
+    );
+    try server.start(&client, first, &.{listOf(&.{"beta"})});
+    defer server.script.stop();
+    var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &server.servers, 1);
+    defer owner.deinit();
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const host = mapped.value;
+    try host.init();
+    defer host.deinit();
+    const run = &host.run;
+    const storage = &host.storage;
+    host.execution.relist = &owner;
+    run.scratch_budget = host.budget();
+    var memos: [3]model_adapter.HistoryMemos.Entry = undefined;
+    run.history_memos = .of(&memos, "");
+    defer run.history_memos.deinit(io);
+    try owner.startup(io, storage, null, null);
+    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, storage, server_mcp_settings.nowMs(io)));
+    try std.testing.expectEqual(@as(usize, 1), server.script.requests.load(.acquire));
+    var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+    var configure = try testing.completeConfiguration("ttl-config", "", try testing.canonicalCwd(io, &cwd), "model-a");
+    configure.configuration.tools = .{};
+    const session = (try storage.configure(&configure, .{})).accepted.session;
+    const workspace = host.work.value;
+    for ([_][]const u8{ "ttl-first", "ttl-second" }, 0..) |key, turn| {
+        try testing.submitTestMessage(storage, &host.tmp, "ttl-input", key, session.slice(), "find beta");
+        const preparation = &workspace.lane0.model_preparation;
+        try std.testing.expectEqual(execution_turn.Admission.admitted, admitNewAttempt(run, .message, preparation, &workspace.model_admission));
+        const slot = startedModel(run, lane_zero) orelse return error.ExpectedModel;
+        const binding = slot.model_preparing.binding;
+        preparation.cancel();
+        run.slots.release(slot, &run.shared);
+        try store_module.settleCallsForTesting(storage, &host.tmp, binding, key, &.{.{
+            .item_id = "find",
+            .name = "find_tools",
+            .encoded_call_id = key,
+            .decoded_call_id = key,
+            .encoded_arguments = "{\\\"words\\\":\\\"beta\\\"}",
+            .decoded_arguments = "{\"words\":\"beta\"}",
+        }});
+        const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+        try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(run, &input));
+        var text: [512]u8 = undefined;
+        const found = try reloadText(storage, session, input.binding.action_id, &text);
+        try std.testing.expectEqual(turn == 1, std.mem.indexOf(u8, found, "- beta: ") != null);
+        const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        try testing.settleItemsForTesting(storage, &host.tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
+        try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, storage, server_mcp_settings.nowMs(io)));
+    }
+    try std.testing.expectEqual(@as(usize, 2), server.script.requests.load(.acquire));
 }
 
 test "a model reload settles in the pass that asks, and a find_tools search finds the tool once its list lands" {

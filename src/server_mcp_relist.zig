@@ -316,6 +316,10 @@ pub const Relist = struct {
         self.allocator.free(self.servers.entries);
     }
 
+    pub fn access(self: *Relist, now_ms: u64) void {
+        for (self.rows[0..self.servers.len]) |*row| row.slot.access(now_ms);
+    }
+
     pub fn ask(self: *Relist, index: usize) u64 {
         return self.rows[index].ask_generation.fetchAdd(1, .acq_rel) + 1;
     }
@@ -558,10 +562,7 @@ pub const Relist = struct {
                 if (self.rows[index].slot.last == .failed) self.rows[index].listen.reset(self.allocator, .reprobe);
                 if (server.fallback) |old| self.retire(old);
                 server.fallback = null;
-                break :listed .{ .listed = .{
-                    .ttl_ms = pending.?.ttlMs(),
-                    .seed = relist.mix(self.seed, index, self.rows[index].slot.started, now_ms),
-                } };
+                break :listed .{ .listed = .{ .stale_at_ms = pending.?.listing.stale_at_ms } };
             },
             .failed, .authentication_required, .sign_in_load => .failed,
         };
@@ -1030,123 +1031,6 @@ fn oneServer(mcp_client: *Transport, name: []const u8, port: u16) !server_mcp_se
     return server;
 }
 
-test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, not before" {
-    var mcp_client: @import("mcp/Transport.zig") = undefined;
-    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
-    defer mcp_client.deinit();
-    const Script = @import("mcp/test_server.zig");
-    const store_module_testing = @import("store.zig").testing;
-    const io = std.testing.io;
-    const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = timed, .more = &.{timed} };
-    try script.start();
-    defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
-    var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    defer owner.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
-    defer storage.close() catch unreachable;
-
-    _ = owner.ask(0);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
-
-    const deadline = owner.wakeAt().?;
-    try std.testing.expect(deadline >= 120_000 and deadline <= 132_000);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, deadline - 1));
-    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
-
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, deadline));
-    try std.testing.expectEqual(@as(usize, 2), script.requests.load(.acquire));
-    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "search")));
-}
-
-test "EXR-70 a list without a ttlMs never re-lists by time" {
-    var mcp_client: @import("mcp/Transport.zig") = undefined;
-    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
-    defer mcp_client.deinit();
-    const Script = @import("mcp/test_server.zig");
-    const store_module_testing = @import("store.zig").testing;
-    const io = std.testing.io;
-    const untimed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"keep\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = untimed };
-    try script.start();
-    defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "notes", script.port)};
-    var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    defer owner.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
-    defer storage.close() catch unreachable;
-
-    _ = owner.ask(0);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expectEqual(@as(?u64, null), owner.wakeAt());
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, std.math.maxInt(u64)));
-    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
-}
-
-test "EXR-70 startup sets the deadline of a list that lands before the Host serves" {
-    var mcp_client: @import("mcp/Transport.zig") = undefined;
-    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
-    defer mcp_client.deinit();
-    const Script = @import("mcp/test_server.zig");
-    const store_module_testing = @import("store.zig").testing;
-    const io = std.testing.io;
-    const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = timed };
-    try script.start();
-    defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
-    var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    defer owner.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
-    defer storage.close() catch unreachable;
-
-    try owner.startup(io, &storage, null, null);
-    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
-    try std.testing.expect(owner.wakeAt() != null);
-    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "search")));
-}
-
-test "EXR-70 each ttl cycle of one list draws its own jitter" {
-    var mcp_client: @import("mcp/Transport.zig") = undefined;
-    try mcp_client.init(std.testing.allocator, std.testing.io, .{});
-    defer mcp_client.deinit();
-    const Script = @import("mcp/test_server.zig");
-    const store_module_testing = @import("store.zig").testing;
-    const io = std.testing.io;
-    const timed = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":120000,\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]}}");
-    var script: Script = .{ .reply = timed, .more = &.{ timed, timed } };
-    try script.start();
-    defer script.stop();
-    var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
-    var owner = try Relist.init(std.testing.allocator, &servers, 1);
-    defer owner.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store_module.Store = undefined;
-    try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
-    defer storage.close() catch unreachable;
-
-    _ = owner.ask(0);
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    const first_deadline = owner.wakeAt().?;
-    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, first_deadline));
-    const second_deadline = owner.wakeAt().?;
-    try std.testing.expectEqual(@as(usize, 2), script.requests.load(.acquire));
-    try std.testing.expect(second_deadline - first_deadline >= 120_000);
-    try std.testing.expect(second_deadline - first_deadline - 120_000 != first_deadline - 120_000);
-}
-
 test "EXR-70 a publish that fails leaves the retry to backoff" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
@@ -1169,9 +1053,11 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
 
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect(owner.rows[0].slot.stale_at_ms != null);
-
-    const deadline = owner.wakeAt().?;
+    const deadline = 120_000;
+    try std.testing.expectEqual(@as(?u64, null), owner.wakeAt());
+    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, deadline));
+    try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
+    owner.access(deadline);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var failure: ?anyerror = null;
     _ = owner.service(&storage, deadline, &failure);
@@ -1186,7 +1072,8 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
     owner.allocator = std.testing.allocator;
     try std.testing.expectEqual(@as(?anyerror, error.OutOfMemory), failure);
 
-    try std.testing.expectEqual(@as(?u64, null), owner.rows[0].slot.stale_at_ms);
+    owner.access(deadline);
+    try std.testing.expect(try store_module.testing.hasHostTool(&storage, "search"));
     try std.testing.expectEqual(relist.State.waiting, owner.rows[0].slot.state);
     try std.testing.expectEqual(owner.rows[0].slot.retry_at_ms, owner.wakeAt().?);
 }
@@ -1297,7 +1184,7 @@ test "EXR-89 a dropped listen stream reopens after its backoff, and its new ackn
     listening.finish();
 }
 
-test "EXR-90 a refusing listen stream is not reopened by time, and a client reload probes it again" {
+test "EXR-90 stale reads leave a refusing stream closed and a client reload probes it again" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
@@ -1306,7 +1193,8 @@ test "EXR-90 a refusing listen stream is not reopened by time, and a client relo
     const cases = [_]Script.Listening.Opening{ .{ .status = 405 }, .{ .acknowledge = .{ .tools = false } } };
     for (cases) |opening| {
         var listening: Script.Listening = .{ .opening = opening };
-        var script: Script = .{ .reply = listReply(&.{"alpha"}), .more = &.{listReply(&.{"alpha"})}, .listening = &listening };
+        const reply = listReply(&.{"alpha"});
+        var script: Script = .{ .reply = reply, .more = &.{ reply, reply }, .listening = &listening };
         try script.start();
         defer script.stop();
         var servers = [_]server_mcp_settings.Server{try oneServer(&mcp_client, "docs", script.port)};
@@ -1321,12 +1209,17 @@ test "EXR-90 a refusing listen stream is not reopened by time, and a client relo
         _ = owner.ask(0);
         try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 1, .state = .unsupported });
         try std.testing.expectEqual(@as(?u64, null), owner.wakeAt());
-        var failure: ?anyerror = null;
-        _ = owner.service(&storage, std.math.maxInt(u64), &failure);
+        const now = std.time.ms_per_day;
+        try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, &storage, now));
+        try std.testing.expectEqual(@as(u64, 1), owner.rows[0].listen.line.opens);
+
+        owner.access(now);
+        owner.access(now);
+        try listenUntil(&owner, &storage, now, &script, &listening, .{ .requests = 2, .state = .unsupported });
         try std.testing.expectEqual(@as(u64, 1), owner.rows[0].listen.line.opens);
 
         _ = owner.ask(0);
-        try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 2, .state = .unsupported });
+        try listenUntil(&owner, &storage, now, &script, &listening, .{ .requests = 3, .state = .unsupported });
         try std.testing.expectEqual(@as(u64, 2), owner.rows[0].listen.line.opens);
     }
 }

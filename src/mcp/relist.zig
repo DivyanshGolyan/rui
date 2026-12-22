@@ -2,11 +2,10 @@ const std = @import("std");
 
 pub const first_retry_ms: u64 = 1_000;
 pub const max_retry_ms: u64 = 300_000;
-pub const ttl_floor_ms: u64 = 60_000;
+const refresh_floor_ms: u64 = 60_000;
 pub const max_jitter_ms: u64 = 30_000;
 
-pub const Listed = struct { ttl_ms: ?u64, seed: u64 };
-pub const Outcome = union(enum) { listed: Listed, failed };
+pub const Outcome = union(enum) { listed: struct { stale_at_ms: u64 }, failed };
 pub const Last = enum { never, listed, failed };
 pub const State = enum { idle, listing, waiting };
 
@@ -26,7 +25,14 @@ pub const Slot = struct {
     failures: u32 = 0,
     retry_at_ms: u64 = 0,
     last: Last = .never,
-    stale_at_ms: ?u64 = null,
+    refresh: union(enum) { none, on_access: u64, requested } = .none,
+    refresh_after_ms: u64 = 0,
+
+    pub fn access(self: *Slot, now_ms: u64) void {
+        if (self.refresh != .on_access or now_ms < self.refresh.on_access) return;
+        self.refresh = .requested;
+        self.refresh_after_ms = now_ms +| refresh_floor_ms;
+    }
 
     pub fn want(self: *Slot) u64 {
         self.asked += 1;
@@ -34,11 +40,8 @@ pub const Slot = struct {
     }
 
     pub fn due(self: *const Slot, now_ms: u64) bool {
-        return switch (self.state) {
-            .idle => self.asked > self.finished or self.isStale(now_ms),
-            .listing => false,
-            .waiting => self.asked > self.finished or now_ms >= self.retry_at_ms,
-        };
+        const at = self.wakeAt() orelse return false;
+        return now_ms >= at;
     }
 
     pub const Event = union(enum) {
@@ -59,7 +62,7 @@ pub const Slot = struct {
             .begin => {
                 self.state = .listing;
                 self.started = self.asked;
-                self.stale_at_ms = null;
+                self.refresh = .none;
             },
             .end => |ending| {
                 self.finished = self.started;
@@ -71,12 +74,12 @@ pub const Slot = struct {
                     .listed => |listed| {
                         self.failures = 0;
                         self.state = .idle;
-                        self.stale_at_ms = staleAt(ending.now_ms, listed.ttl_ms, listed.seed);
+                        self.refresh = .{ .on_access = @max(listed.stale_at_ms, self.refresh_after_ms) };
                     },
                     .failed => {
                         self.failures +|= 1;
                         self.state = .waiting;
-                        self.stale_at_ms = null;
+                        self.refresh = .none;
                         self.retry_at_ms = ending.now_ms +| retryDelay(self.failures);
                     },
                 }
@@ -87,22 +90,11 @@ pub const Slot = struct {
     pub fn wakeAt(self: *const Slot) ?u64 {
         return switch (self.state) {
             .waiting => if (self.asked > self.finished) 0 else self.retry_at_ms,
-            .idle => if (self.asked > self.finished) 0 else self.stale_at_ms,
+            .idle => if (self.asked > self.finished or self.refresh == .requested) 0 else null,
             .listing => null,
         };
     }
-
-    fn isStale(self: *const Slot, now_ms: u64) bool {
-        const at = self.stale_at_ms orelse return false;
-        return now_ms >= at;
-    }
 };
-
-pub fn staleAt(now_ms: u64, ttl_ms: ?u64, seed: u64) ?u64 {
-    const ttl = ttl_ms orelse return null;
-    if (ttl == 0) return null;
-    return now_ms +| jittered(@max(ttl, ttl_floor_ms), seed);
-}
 
 pub fn jittered(delay_ms: u64, seed: u64) u64 {
     const spread = @min(delay_ms / 10, max_jitter_ms);
@@ -136,7 +128,6 @@ const Snap = struct {
     last: Last,
     due: bool,
     wake: ?u64,
-    stale_at_ms: ?u64 = null,
 };
 
 fn snap(slot: *const Slot, now_ms: u64) Snap {
@@ -150,7 +141,6 @@ fn snap(slot: *const Slot, now_ms: u64) Snap {
         .last = slot.last,
         .due = slot.due(now_ms),
         .wake = slot.wakeAt(),
-        .stale_at_ms = slot.stale_at_ms,
     };
 }
 
@@ -158,7 +148,7 @@ fn expectSnap(slot: *const Slot, now_ms: u64, expected: Snap) !void {
     try std.testing.expectEqual(expected, snap(slot, now_ms));
 }
 
-const listed_plain: Outcome = .{ .listed = .{ .ttl_ms = null, .seed = 0 } };
+const listed_plain: Outcome = .{ .listed = .{ .stale_at_ms = 0 } };
 
 const Base = enum { fresh, listing, waiting };
 
@@ -205,18 +195,17 @@ test "EXR-104 a re-list slot moves through every state x event as its rules say"
         finished: u64,
         failures: u32,
         retry_at_ms: u64,
-        stale_at_ms: ?u64,
     };
     const rows = [_]Row{
-        .{ .from = .fresh, .action = .begin, .state = .listing, .last = .never, .started = 1, .finished = 0, .failures = 0, .retry_at_ms = 0, .stale_at_ms = null },
-        .{ .from = .fresh, .action = .end_listed, .state = .idle, .last = .listed, .started = 0, .finished = 0, .failures = 0, .retry_at_ms = 0, .stale_at_ms = null },
-        .{ .from = .fresh, .action = .end_failed, .state = .waiting, .last = .failed, .started = 0, .finished = 0, .failures = 1, .retry_at_ms = 6_000, .stale_at_ms = null },
-        .{ .from = .listing, .action = .begin, .state = .listing, .last = .never, .started = 1, .finished = 0, .failures = 0, .retry_at_ms = 0, .stale_at_ms = null },
-        .{ .from = .listing, .action = .end_listed, .state = .idle, .last = .listed, .started = 1, .finished = 1, .failures = 0, .retry_at_ms = 0, .stale_at_ms = null },
-        .{ .from = .listing, .action = .end_failed, .state = .waiting, .last = .failed, .started = 1, .finished = 1, .failures = 1, .retry_at_ms = 6_000, .stale_at_ms = null },
-        .{ .from = .waiting, .action = .begin, .state = .listing, .last = .failed, .started = 1, .finished = 1, .failures = 1, .retry_at_ms = 1_100, .stale_at_ms = null },
-        .{ .from = .waiting, .action = .end_listed, .state = .idle, .last = .listed, .started = 1, .finished = 1, .failures = 0, .retry_at_ms = 1_100, .stale_at_ms = null },
-        .{ .from = .waiting, .action = .end_failed, .state = .waiting, .last = .failed, .started = 1, .finished = 1, .failures = 2, .retry_at_ms = 7_000, .stale_at_ms = null },
+        .{ .from = .fresh, .action = .begin, .state = .listing, .last = .never, .started = 1, .finished = 0, .failures = 0, .retry_at_ms = 0 },
+        .{ .from = .fresh, .action = .end_listed, .state = .idle, .last = .listed, .started = 0, .finished = 0, .failures = 0, .retry_at_ms = 0 },
+        .{ .from = .fresh, .action = .end_failed, .state = .waiting, .last = .failed, .started = 0, .finished = 0, .failures = 1, .retry_at_ms = 6_000 },
+        .{ .from = .listing, .action = .begin, .state = .listing, .last = .never, .started = 1, .finished = 0, .failures = 0, .retry_at_ms = 0 },
+        .{ .from = .listing, .action = .end_listed, .state = .idle, .last = .listed, .started = 1, .finished = 1, .failures = 0, .retry_at_ms = 0 },
+        .{ .from = .listing, .action = .end_failed, .state = .waiting, .last = .failed, .started = 1, .finished = 1, .failures = 1, .retry_at_ms = 6_000 },
+        .{ .from = .waiting, .action = .begin, .state = .listing, .last = .failed, .started = 1, .finished = 1, .failures = 1, .retry_at_ms = 1_100 },
+        .{ .from = .waiting, .action = .end_listed, .state = .idle, .last = .listed, .started = 1, .finished = 1, .failures = 0, .retry_at_ms = 1_100 },
+        .{ .from = .waiting, .action = .end_failed, .state = .waiting, .last = .failed, .started = 1, .finished = 1, .failures = 2, .retry_at_ms = 7_000 },
     };
     for (rows) |row| {
         var s = reach(row.from);
@@ -229,7 +218,6 @@ test "EXR-104 a re-list slot moves through every state x event as its rules say"
         try std.testing.expectEqual(row.finished, s.finished);
         try std.testing.expectEqual(row.failures, s.failures);
         try std.testing.expectEqual(row.retry_at_ms, s.retry_at_ms);
-        try std.testing.expectEqual(row.stale_at_ms, s.stale_at_ms);
     }
 
     for (rows) |row| {
@@ -316,139 +304,6 @@ test "re-list slots fold asks, answer each ask once and back off failures" {
     try expectSnap(&saturated, 0, .{ .state = .waiting, .asked = 2, .started = 2, .finished = 2, .failures = std.math.maxInt(u32), .retry_at_ms = max_retry_ms, .last = .failed, .due = false, .wake = max_retry_ms });
 }
 
-test "re-list slots carry the ttl deadline through asks, folds, failures and successes" {
-    var s: Slot = .{};
-    _ = s.want();
-    s.begin();
-    s.end(listedWith(120_000), 0);
-    const first = s.stale_at_ms.?;
-    try std.testing.expect(first >= 120_000 and first <= 132_000);
-    try expectSnap(&s, 0, .{ .state = .idle, .asked = 1, .started = 1, .finished = 1, .failures = 0, .retry_at_ms = 0, .last = .listed, .due = false, .wake = first, .stale_at_ms = first });
-    _ = s.want();
-    try expectSnap(&s, 0, .{ .state = .idle, .asked = 2, .started = 1, .finished = 1, .failures = 0, .retry_at_ms = 0, .last = .listed, .due = true, .wake = 0, .stale_at_ms = first });
-
-    s.begin();
-    _ = s.want();
-    try expectSnap(&s, 0, .{ .state = .listing, .asked = 3, .started = 2, .finished = 1, .failures = 0, .retry_at_ms = 0, .last = .listed, .due = false, .wake = null, .stale_at_ms = null });
-    s.end(listedWith(120_000), 50_000);
-    const second = s.stale_at_ms.?;
-    try std.testing.expect(second >= 170_000 and second <= 182_000);
-    try expectSnap(&s, 50_000, .{ .state = .idle, .asked = 3, .started = 2, .finished = 2, .failures = 0, .retry_at_ms = 0, .last = .listed, .due = true, .wake = 0, .stale_at_ms = second });
-    s.begin();
-    s.end(listedWith(120_000), 60_000);
-    const third = s.stale_at_ms.?;
-    try expectSnap(&s, 60_000, .{ .state = .idle, .asked = 3, .started = 3, .finished = 3, .failures = 0, .retry_at_ms = 0, .last = .listed, .due = false, .wake = third, .stale_at_ms = third });
-    try std.testing.expect(!s.due(third - 1));
-    try std.testing.expect(s.due(third));
-
-    _ = s.want();
-    s.begin();
-    s.end(.failed, 200_000);
-    try expectSnap(&s, 200_000, .{ .state = .waiting, .asked = 4, .started = 4, .finished = 4, .failures = 1, .retry_at_ms = 201_000, .last = .failed, .due = false, .wake = 201_000, .stale_at_ms = null });
-    try expectSnap(&s, 201_000, .{ .state = .waiting, .asked = 4, .started = 4, .finished = 4, .failures = 1, .retry_at_ms = 201_000, .last = .failed, .due = true, .wake = 201_000, .stale_at_ms = null });
-
-    s.begin();
-    s.end(listedWith(120_000), 201_000);
-    const fourth = s.stale_at_ms.?;
-    try expectSnap(&s, 201_000, .{ .state = .idle, .asked = 4, .started = 4, .finished = 4, .failures = 0, .retry_at_ms = 201_000, .last = .listed, .due = false, .wake = fourth, .stale_at_ms = fourth });
-
-    _ = s.want();
-    s.begin();
-    s.end(.failed, 300_000);
-    try expectSnap(&s, 300_000, .{ .state = .waiting, .asked = 5, .started = 5, .finished = 5, .failures = 1, .retry_at_ms = 301_000, .last = .failed, .due = false, .wake = 301_000, .stale_at_ms = null });
-}
-
-fn listedWith(ttl_ms: ?u64) Outcome {
-    return .{ .listed = .{ .ttl_ms = ttl_ms, .seed = 7 } };
-}
-
-fn landAt(slot: *Slot, outcome: Outcome, now_ms: u64) void {
-    _ = slot.want();
-    slot.begin();
-    slot.end(outcome, now_ms);
-}
-
-test "EXR-70 a list with a ttl goes stale at its deadline; a list without one never does" {
-    const huge = std.math.maxInt(u64);
-    const cases = [_]struct { ttl: ?u64, base: u64 }{
-        .{ .ttl = null, .base = 0 },
-        .{ .ttl = 0, .base = 0 },
-        .{ .ttl = 1, .base = ttl_floor_ms },
-        .{ .ttl = ttl_floor_ms - 1, .base = ttl_floor_ms },
-        .{ .ttl = 120_000, .base = 120_000 },
-        .{ .ttl = huge, .base = huge },
-    };
-    for (cases) |case| {
-        var slot: Slot = .{};
-        landAt(&slot, listedWith(case.ttl), 1_000);
-        if (case.base == 0) {
-            try std.testing.expectEqual(@as(?u64, null), slot.stale_at_ms);
-            try std.testing.expectEqual(@as(?u64, null), slot.wakeAt());
-            try std.testing.expect(!slot.due(huge));
-            continue;
-        }
-        const at = slot.stale_at_ms.?;
-        const spread = @min(case.base / 10, max_jitter_ms);
-        try std.testing.expect(at >= @min(1_000 +| case.base, huge));
-        try std.testing.expect(at <= @min(1_000 +| case.base +| spread, huge));
-        try std.testing.expectEqual(@as(?u64, at), slot.wakeAt());
-        if (at > 0) {
-            try std.testing.expect(!slot.due(at - 1));
-        }
-        try std.testing.expect(slot.due(at));
-        try std.testing.expect(slot.due(huge));
-    }
-}
-
-test "EXR-70 a stale list is due at its deadline, not before, and a failed or begun list clears the timer" {
-    var slot: Slot = .{};
-    landAt(&slot, listedWith(120_000), 0);
-    const at = slot.stale_at_ms.?;
-    try std.testing.expect(!slot.due(at - 1));
-    try std.testing.expect(slot.due(at));
-    try std.testing.expectEqual(@as(?u64, at), slot.wakeAt());
-
-    slot.begin();
-    try std.testing.expectEqual(@as(?u64, null), slot.stale_at_ms);
-    slot.end(listedWith(120_000), at);
-    const again = slot.stale_at_ms.?;
-    try std.testing.expect(again > at);
-
-    _ = slot.want();
-    slot.begin();
-    slot.end(.failed, again);
-    try std.testing.expectEqual(@as(?u64, null), slot.stale_at_ms);
-    try std.testing.expectEqual(@as(?u64, again + first_retry_ms), slot.wakeAt());
-}
-
-test "EXR-70 a stale deadline saturates at the top of u64" {
-    var slot: Slot = .{};
-    landAt(&slot, listedWith(std.math.maxInt(u64)), std.math.maxInt(u64));
-    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), slot.stale_at_ms);
-    try std.testing.expect(!slot.due(std.math.maxInt(u64) - 1));
-    try std.testing.expect(slot.due(std.math.maxInt(u64)));
-}
-
-test "EXR-70 staleAt stays within its bounds for every seed and is deterministic per seed" {
-    var seed: u64 = 1;
-    var jittered_once = false;
-    for (0..2_000) |_| {
-        seed = splitmix64(seed);
-        const ttl = seed % 1_000_000_000 + 1;
-        const now = splitmix64(seed) % 1_000_000_000_000;
-        const base = @max(ttl, ttl_floor_ms);
-        const spread = @min(base / 10, max_jitter_ms);
-        const at = staleAt(now, ttl, seed).?;
-        try std.testing.expect(at >= now + base);
-        try std.testing.expect(at <= now + base + spread);
-        try std.testing.expectEqual(at, staleAt(now, ttl, seed).?);
-        jittered_once = jittered_once or at > now + base;
-    }
-    try std.testing.expect(jittered_once);
-    try std.testing.expectEqual(@as(?u64, null), staleAt(0, null, 1));
-    try std.testing.expectEqual(@as(?u64, null), staleAt(0, 0, 1));
-}
-
 test "EXR-70 mix and jittered are deterministic and differ across their inputs" {
     try std.testing.expectEqual(mix(9, 2, 3, 40), mix(9, 2, 3, 40));
     try std.testing.expect(mix(9, 2, 3, 40) != mix(9, 3, 3, 40));
@@ -457,4 +312,51 @@ test "EXR-70 mix and jittered are deterministic and differ across their inputs" 
     try std.testing.expect(mix(9, 2, 3, 40) != mix(9, 2, 3, 41));
     try std.testing.expect(jittered(100_000, 5) <= 110_000);
     try std.testing.expect(jittered(100_000, 5) >= 100_000);
+}
+
+test "MCP list freshness gates refresh on access without scheduling a wake" {
+    const Row = struct { ttl: u64, elapsed: u64, first: bool, repeat: bool };
+    const rows = [_]Row{
+        .{ .ttl = 0, .elapsed = 0, .first = true, .repeat = false },
+        .{ .ttl = 1, .elapsed = 0, .first = false, .repeat = false },
+        .{ .ttl = 1, .elapsed = 1, .first = true, .repeat = false },
+        .{ .ttl = 1, .elapsed = refresh_floor_ms - 1, .first = true, .repeat = false },
+        .{ .ttl = 0, .elapsed = refresh_floor_ms, .first = true, .repeat = true },
+        .{ .ttl = 120_000, .elapsed = 119_999, .first = false, .repeat = false },
+        .{ .ttl = 120_000, .elapsed = 120_000, .first = true, .repeat = true },
+    };
+    var empty: Slot = .{};
+    empty.access(100);
+    try std.testing.expect(!empty.due(100));
+    for (rows) |row| {
+        for ([_]bool{ false, true }) |prior_refresh| {
+            for ([_]State{ .idle, .listing, .waiting }) |state| {
+                var slot: Slot = .{};
+                _ = slot.want();
+                slot.begin();
+                if (prior_refresh) {
+                    slot.end(listed_plain, 100);
+                    slot.access(100);
+                    try std.testing.expect(slot.due(100));
+                    slot.begin();
+                }
+                slot.end(.{ .listed = .{ .stale_at_ms = 100 + row.ttl } }, 100);
+                const now = 100 + row.elapsed;
+                if (state != .idle) slot.begin();
+                if (state == .waiting) slot.end(.failed, now);
+                errdefer std.debug.print("ttl={d} elapsed={d} prior={} state={s}\n", .{ row.ttl, row.elapsed, prior_refresh, @tagName(state) });
+                try std.testing.expect(!slot.due(now));
+                try std.testing.expectEqual(if (state == .waiting) now + first_retry_ms else null, slot.wakeAt());
+                slot.access(now);
+                const refresh = state == .idle and (if (prior_refresh) row.repeat else row.first);
+                try std.testing.expectEqual(refresh, slot.due(now));
+                if (!refresh) continue;
+                slot.access(now);
+                slot.begin();
+                slot.access(now + refresh_floor_ms);
+                slot.end(listed_plain, now + refresh_floor_ms);
+                try std.testing.expect(!slot.due(now + refresh_floor_ms));
+            }
+        }
+    }
 }

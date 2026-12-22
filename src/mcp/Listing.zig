@@ -82,7 +82,7 @@ page_open: bool,
 auth_refusal: ?enum { unauthorized, insufficient_scope } = null,
 cursors: std.StringHashMapUnmanaged(void) = .empty,
 left_out: u64,
-ttl_ms: ?u64,
+stale_at_ms: u64 = std.math.maxInt(u64),
 
 pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Client, storage: Storage) !void {
     const current: @FieldType(Listing, "current") = switch (source) {
@@ -103,7 +103,6 @@ pub fn init(self: *Listing, source: Target, label: []const u8, client: post.Clie
         .current = current,
         .page_open = false,
         .left_out = 0,
-        .ttl_ms = null,
     };
     storage.catalog.clear();
     try self.openPage(null);
@@ -137,10 +136,6 @@ pub fn entries(self: *const Listing) []const Entry {
 
 pub fn leftOut(self: *const Listing) u64 {
     return self.left_out;
-}
-
-pub fn ttlMs(self: *const Listing) ?u64 {
-    return self.ttl_ms;
 }
 
 pub const Progress = struct { pages: usize, received: usize };
@@ -209,15 +204,15 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
                 }
             },
         } orelse return .unavailable;
-        const cursor = try self.take(result);
+        const cursor = try self.take(result, now_ms);
         self.closePage(now_ms);
         try self.openPage(cursor orelse return .listed);
     }
 }
 
-fn take(self: *Listing, result: []const u8) Error!?[]const u8 {
+fn take(self: *Listing, result: []const u8, received_ms: u64) Error!?[]const u8 {
     const list = reply.readList(result) catch return error.BadSchema;
-    self.ttl_ms = list.shortestTtl(self.ttl_ms);
+    self.stale_at_ms = @min(self.stale_at_ms, list.staleAt(received_ms));
     if (list.next_cursor) |cursor| if (self.cursors.contains(cursor)) return error.RepeatedCursor;
     return self.stage(list) catch error.NoRoom;
 }
@@ -376,11 +371,10 @@ test "MCP malformed tools accumulate across pages beyond 32 bits" {
         .current = undefined,
         .page_open = false,
         .left_out = std.math.maxInt(u32) - 1,
-        .ttl_ms = null,
     };
     defer listing.deinit(0);
-    try std.testing.expectEqualStrings("more", (try listing.take("{\"tools\":[null,{}],\"nextCursor\":\"more\"}")).?);
-    try std.testing.expect(try listing.take("{\"tools\":[false]}") == null);
+    try std.testing.expectEqualStrings("more", (try listing.take("{\"tools\":[null,{}],\"nextCursor\":\"more\"}", 0)).?);
+    try std.testing.expect(try listing.take("{\"tools\":[false]}", 0) == null);
     try std.testing.expectEqual(@as(u64, 4_294_967_297), listing.leftOut());
 }
 
@@ -454,15 +448,29 @@ test "a listing fails if its entry allocation fails" {
     try std.testing.expectError(error.NoRoom, run(&script, room.storage(), &listing));
 }
 
-test "EXR-70 a listing keeps the smallest positive ttlMs over its pages" {
-    const first = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":300000,\"nextCursor\":\"p2\",\"tools\":[" ++ search ++ "]}}");
-    const second = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ttlMs\":120000,\"tools\":[" ++ write ++ "]}}");
-    var script: Script = .{ .reply = first, .more = &.{second} };
-    var room: TestRoom = .{};
-    defer room.catalog.deinit();
-    var listing: Listing = undefined;
-    try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
-    try std.testing.expectEqual(@as(?u64, 120_000), listing.ttlMs());
+test "MCP list freshness uses the earliest page deadline even when a later ttlMs is shorter" {
+    const Row = struct { first: []const u8, second: []const u8, deadline: u64 };
+    inline for ([_]Row{
+        .{ .first = "100", .second = "90", .deadline = 110 },
+        .{ .first = "100", .second = "10", .deadline = 60 },
+        .{ .first = "0", .second = "100", .deadline = 10 },
+        .{ .first = "100", .second = "0", .deadline = 50 },
+    }) |row| {
+        var room: TestRoom = .{};
+        defer room.catalog.deinit();
+        var listing: Listing = .{
+            .client = .{ .name = "rui", .version = "test" },
+            .label = "docs",
+            .storage = room.storage(),
+            .current = undefined,
+            .page_open = false,
+            .left_out = 0,
+        };
+        defer listing.deinit(0);
+        _ = try listing.take("{\"tools\":[],\"ttlMs\":" ++ row.first ++ ",\"nextCursor\":\"p2\"}", 10);
+        _ = try listing.take("{\"tools\":[],\"ttlMs\":" ++ row.second ++ "}", 50);
+        try std.testing.expectEqual(row.deadline, listing.stale_at_ms);
+    }
 }
 
 test "every page carries the token the listing started with, whatever its source holds later" {
@@ -503,7 +511,6 @@ test "MCP discovery outlives page reuse beyond four MiB and releases scratch aft
             .current = undefined,
             .page_open = false,
             .left_out = 0,
-            .ttl_ms = null,
         };
         defer listing.deinit(0);
         const page = try std.testing.allocator.alloc(u8, 65 * 1024);
@@ -513,13 +520,13 @@ test "MCP discovery outlives page reuse beyond four MiB and releases scratch aft
             try out.print("{{\"tools\":[{{\"name\":\"item{d}\",\"description\":\"", .{index});
             try out.splatByteAll('x', 64 * 1024);
             try out.print("\",\"inputSchema\":{{}}}}],\"nextCursor\":\"p{d}\"}}", .{index});
-            _ = try listing.take(out.buffered());
+            _ = try listing.take(out.buffered(), 0);
         }
         @memset(page, 0);
         const charged = used.load(.acquire);
         try std.testing.expect(charged > 4 * 1024 * 1024);
         room.catalog.backing.budget.limit = charged;
-        try std.testing.expectError(error.NoRoom, listing.take("{\"tools\":[" ++ write ++ "]}"));
+        try std.testing.expectError(error.NoRoom, listing.take("{\"tools\":[" ++ write ++ "]}", 0));
         try std.testing.expectEqual(charged, used.load(.acquire));
         try std.testing.expectEqual(65, listing.entries().len);
         try std.testing.expectEqualStrings("item0", listing.entries()[0].name);
