@@ -2768,7 +2768,7 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
             &.{.{ .name = "x-team", .from = .{ .kind = "literal", .value = "blue" } }}
         else
             &.{};
-        const rules: []const @import("connection.zig").Assignment = if (several) &.{.{ .models = &.{"chosen-*"}, .family = .responses }} else &.{};
+        const rules: []const struct { models: []const []const u8, family: []const u8 } = if (several) &.{.{ .models = &.{"chosen-*"}, .family = "responses" }} else &.{};
         const seed = try std.json.Stringify.valueAlloc(alloc, .{.{
             .name = if (prior == .none) "custom" else "openai",
             .label = "Keep my label",
