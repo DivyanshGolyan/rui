@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_process, wait_for, wait_for_execution_release
+from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_host_cleanly, stop_process, wait_for, wait_for_execution_release
 from host_process import dispose_all
 from host_process import fixture_workspace
 
@@ -557,13 +557,6 @@ def start_azure_image_host(store, endpoint):
     args = host_arguments(store, None, "--set", "connections=" + json.dumps([connection]))
     process, _ = start_ready_process(args, required_fields=READY_TRANSPORT)
     return process
-
-
-def stop_host_cleanly(process):
-    process.terminate()
-    status = process.wait(timeout=10)
-    assert status == 0, status
-    stop_host(process)
 
 
 def stop_host(process):

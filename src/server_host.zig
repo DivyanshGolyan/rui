@@ -554,10 +554,6 @@ pub const Lifecycle = struct {
         store_module.Store.awaitDispatch(waiting, self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms)));
     }
 
-    pub fn connectDispatchWake(self: *Lifecycle, store: *store_module.Store) void {
-        store.setCommitWake(self.dispatchSender());
-    }
-
     pub fn openUninherited(self: *Lifecycle, context: anytype, comptime open: anytype) @TypeOf(open(context)) {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);

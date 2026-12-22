@@ -251,6 +251,12 @@ pub const ContentWindow = struct {
         try self.verifyRange(start, destination);
     }
 
+    pub fn recordPrefetch(self: *ContentWindow, start: u64, length: usize) void {
+        self.prefetch_source = self.content_id;
+        self.prefetch_start = start;
+        self.prefetch_length = length;
+    }
+
     pub fn verifyRange(self: *ContentWindow, start: u64, destination: []const u8) error{CorruptStore}!void {
         if (!self.check.absorb(self.reference, start, destination)) return error.CorruptStore;
     }
@@ -292,7 +298,7 @@ pub const ContentReader = struct {
         std.debug.assert(self.active and a.lane == self.lane);
         const wanted = try self.window.fills(start, destination);
         try self.window.readHeld(a, start, destination[0..wanted]);
-        if (@import("builtin").is_test) _ = self.lane.host.testing_content_work.read.fetchAdd(wanted, .monotonic);
+        self.lane.noteContentRead(wanted);
         return wanted;
     }
 
@@ -569,7 +575,7 @@ pub const DigestWitness = struct {
 
 pub fn readContent(lane: *store_core.Lane, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
     try lane.host.queue().run(readOwnedContentHeld, lane, .{ window, start, destination, witness });
-    if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(destination.len, .monotonic);
+    lane.noteContentRead(destination.len);
     return destination.len;
 }
 
@@ -595,9 +601,7 @@ fn readWindow(a: anytype, window: *ContentWindow, start: u64, destination: []u8)
             window.prefetch_length = 0;
             const wanted: usize = @intCast(@min(bytes.len, window.reference.length - position));
             try a.readRaw(content_id, position, bytes[0..wanted]);
-            window.prefetch_source = window.content_id;
-            window.prefetch_start = position;
-            window.prefetch_length = wanted;
+            window.recordPrefetch(position, wanted);
         }
         const offset: usize = @intCast(position - window.prefetch_start);
         const count = @min(destination.len - filled, window.prefetch_length - offset);

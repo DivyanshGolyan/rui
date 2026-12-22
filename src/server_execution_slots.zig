@@ -52,16 +52,13 @@ pub fn capacity(self: *const Slots) usize {
     return self.pool.capacity();
 }
 
-pub fn running(self: *const Slots) usize {
-    return self.pool.running();
-}
-
 pub fn freeSlots(self: *const Slots) usize {
     return self.pool.freeSlots();
 }
 
 const Status = struct {
     occupied: usize,
+    running: usize,
     revision: u64,
     len: usize,
     preparing: usize,
@@ -76,6 +73,7 @@ pub fn status(self: *const Slots) Status {
     const preparing_bash = self.table.count(.bash_preparing);
     return .{
         .occupied = self.table.occupied,
+        .running = self.pool.running(),
         .revision = self.changes,
         .len = self.table.entries().len,
         .preparing = self.table.count(.model_preparing) + auth,
@@ -154,8 +152,17 @@ pub const Completed = struct {
     slot: usize,
 };
 
+pub const Arrival = struct {
+    completion: provider.Completion,
+    error_response: execution.ErrorResponse = .ordinary,
+
+    pub fn decision(self: Arrival) execution.TransferDecision {
+        return execution.transferDecision(self.completion.outcome, self.error_response);
+    }
+};
+
 pub const ProviderSlot = struct {
-    completion: ?provider.Completion = null,
+    completion: ?Arrival = null,
     completed: Completed = undefined,
     owner: AttemptOwner,
     rejection: providers.Credential.Rejection = .settle,
@@ -186,6 +193,7 @@ const BashSlot = struct {
 };
 
 const BashPreparedCleanupSlot = struct {
+    binding: store_module.ActionAttemptBinding,
     closing: action_attempt.Closing,
     cleanup: bash.PreparedCleanup,
 };
@@ -311,6 +319,7 @@ comptime {
 
 pub const ExecutionSlot = union(enum) {
     free,
+    saving_failure: struct { token: execution.CustodyToken, binding: execution.CustodyBinding },
     model_preparing: ModelPreparingSlot,
     model_authenticating: ModelAuthenticatingSlot,
     model_refreshing: ModelRefreshingSlot,
@@ -322,11 +331,12 @@ pub const ExecutionSlot = union(enum) {
     named_scratch: NamedScratchSlot,
 };
 
-const Shelf = enum { free, model_preparing, model_authenticating, model_refreshing, model_failure_preparing, launching, provider, bash_preparing, bash, bash_quiet, bash_prepared_cleanup, named_scratch };
+const Shelf = enum { free, saving_failure, model_preparing, model_authenticating, model_refreshing, model_failure_preparing, launching, provider, bash_preparing, bash, bash_quiet, bash_prepared_cleanup, named_scratch };
 
 fn shelfOf(slot: *const ExecutionSlot) Shelf {
     return switch (slot.*) {
         .free => .free,
+        .saving_failure => .saving_failure,
         .model_preparing => .model_preparing,
         .model_authenticating => .model_authenticating,
         .model_refreshing => .model_refreshing,
@@ -369,6 +379,7 @@ test "a slot's shelf is its tag, except for a provider call waiting for a sync a
     watchBash(&quiet, set, 0);
     const cases = [_]struct { slot: ExecutionSlot, shelf: Shelf }{
         .{ .slot = .free, .shelf = .free },
+        .{ .slot = .{ .saving_failure = undefined }, .shelf = .saving_failure },
         .{ .slot = .{ .model_preparing = undefined }, .shelf = .model_preparing },
         .{ .slot = .{ .model_authenticating = undefined }, .shelf = .model_authenticating },
         .{ .slot = .{ .model_refreshing = undefined }, .shelf = .model_refreshing },
@@ -390,7 +401,7 @@ const SlotCustody = enum { free, attached, detached };
 fn slotCustody(slot: *const ExecutionSlot) SlotCustody {
     return switch (slot.*) {
         .free => .free,
-        .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .provider, .bash_preparing => .attached,
+        .saving_failure, .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .provider, .bash_preparing => .attached,
         .bash => |*active| switch (active.delivery) {
             .open => .attached,
             .closed => .detached,
@@ -402,6 +413,7 @@ fn slotCustody(slot: *const ExecutionSlot) SlotCustody {
 fn slotToken(slot: *const ExecutionSlot) ?execution.CustodyToken {
     return switch (slot.*) {
         .free => null,
+        .saving_failure => |*active| active.token,
         .model_preparing => |*active| active.token,
         .model_authenticating => |*active| active.owner.token,
         .model_refreshing => |*active| active.owner.token,
@@ -414,9 +426,10 @@ fn slotToken(slot: *const ExecutionSlot) ?execution.CustodyToken {
     };
 }
 
-fn slotBinding(slot: *const ExecutionSlot) ?execution.CustodyBinding {
+pub fn slotBinding(slot: *const ExecutionSlot) ?execution.CustodyBinding {
     return switch (slot.*) {
         .free, .bash_prepared_cleanup, .named_scratch => null,
+        .saving_failure => |*active| active.binding,
         .model_preparing => |*active| .{ .model = active.binding },
         .model_authenticating => |*active| .{ .model = active.owner.binding },
         .model_refreshing => |*active| .{ .model = active.owner.binding },
@@ -476,6 +489,7 @@ pub fn moveSlot(
 }
 
 const Search = union(enum) {
+    saving_failure: execution.CustodyBinding,
     operation: u64,
     action: u64,
     binding: execution.CustodyBinding,
@@ -487,7 +501,8 @@ pub fn find(self: *Slots, key: Search) ?*ExecutionSlot {
     return switch (key) {
         .operation => |id| findOperation(&self.table, id),
         .action => |id| findAction(&self.table, id),
-        .binding => |binding| findBinding(&self.table, binding),
+        .binding => |binding| findBinding(&self.table, binding, model_shelves ++ action_shelves),
+        .saving_failure => |binding| findBinding(&self.table, binding, .{.saving_failure}),
         .transfer => |transfer| slotOfTransfer(&self.table, transfer),
         .quiet => |index| if (shelfOf(self.at(index)) == .bash_quiet) self.at(index) else null,
     };
@@ -512,8 +527,8 @@ fn findAction(slots: *SlotTable, action_id: u64) ?*ExecutionSlot {
     return null;
 }
 
-fn findBinding(slots: *SlotTable, binding: execution.CustodyBinding) ?*ExecutionSlot {
-    inline for (model_shelves ++ action_shelves) |kind| {
+fn findBinding(slots: *SlotTable, binding: execution.CustodyBinding, comptime shelves: anytype) ?*ExecutionSlot {
+    inline for (shelves) |kind| {
         var walk = slots.each(kind);
         while (walk.next()) |slot| if (std.meta.eql(slotBinding(slot).?, binding)) return slot;
     }
@@ -645,6 +660,7 @@ const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_r
 fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release, awaiting_sync: bool) SlotRelease {
     return switch (kind) {
         .free, .bash_prepared_cleanup, .named_scratch => .keep,
+        .saving_failure => if (why == .shutdown) .finish else .keep,
         .model_preparing => .cancel_preparation,
         .model_authenticating => if (why == .shutdown) .drop_auth_request else .flag_cancelled,
         .model_refreshing => if (why == .shutdown) .finish else .flag_cancelled,
@@ -710,6 +726,10 @@ pub fn cancel(self: *Slots, slot: *ExecutionSlot, why: Release, lost: ?store_mod
         .stop_bash => self.changeBash(slot, bash.Execution.requestInfrastructureShutdown, .{std.Io.Clock.Timestamp.now(shared.io, .awake)}),
     }
     return .done;
+}
+
+pub fn awaitFailure(self: *Slots, slot: *ExecutionSlot, lifecycle: *server_host.Lifecycle) void {
+    self.moveSlot(lifecycle, slot, .saving_failure, .{ .token = slotToken(slot).?, .binding = slotBinding(slot).? });
 }
 
 pub fn release(self: *Slots, slot: *ExecutionSlot, shared: anytype) void {

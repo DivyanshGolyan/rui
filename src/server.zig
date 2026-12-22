@@ -3465,7 +3465,8 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     var open = true;
                     defer if (open) listener.deinit(io);
                     var failure: ?start_report.Failure = null;
-                    const outcome = finishServing(&storage, &failure, intake.run(&listener, &open, &endpoint));
+                    const served: anyerror!void = if (intake.run(&listener, &open, &endpoint)) |_| {} else |err| err;
+                    const outcome = finishServing(&storage, &failure, served);
                     const fenced = mysql and (early or late);
                     try std.testing.expectError(if (fenced) error.StoreFenced else error.EffectAwareShutdown, outcome);
                     try std.testing.expectEqual(@as(usize, 0), Probe.used);
@@ -5585,4 +5586,151 @@ test "dispatch wake and intake use independent directions of the Host socket pai
     var byte: [1]u8 = undefined;
     try std.testing.expectEqual(@as(isize, 1), std.c.read(pair[0], &byte, 1));
     try std.testing.expectEqual(@as(u8, 'x'), byte[0]);
+}
+
+const LaneMessageTest = struct {
+    const Wake = @import("DispatchWake.zig");
+    const Session = protocol.Bounded(protocol.max_session_bytes);
+    const Race = enum { none, reserve, shutdown };
+    const Window = enum { preflight, submission };
+
+    replies: *Replies,
+    wake: *Wake,
+    request: *wire_request.Request,
+    reply: Reply = undefined,
+    done: std.atomic.Value(bool) = .init(false),
+    result: anyerror!void = undefined,
+
+    fn worker(self: *LaneMessageTest, offer: *SessionEnvironments.Offer) void {
+        self.result = prepareTest(self.replies, &self.reply, .{ .route = .message, .content_length = 0 }, self.request, offer, null);
+        self.done.store(true, .release);
+        self.wake.signal();
+    }
+
+    fn intervene(unit: *store_module.LaneUnit, id: change_ring.Id, race: Race) !void {
+        switch (race) {
+            .reserve => {
+                try std.testing.expect(try unit.lane.beginAdmission(1));
+                defer unit.lane.endAdmission();
+                unit.lane.selectSession(id);
+            },
+            .shutdown => unit.stop(),
+            .none => {},
+        }
+    }
+
+    fn send(self: *LaneMessageTest, unit: *store_module.LaneUnit, session: Session, key: []const u8, text: []const u8, race: Race, window: Window, status: []const u8, code: []const u8) !void {
+        const id = session.slice()[0..change_ring.id_bytes].*;
+        try std.testing.expect(self.replies.store.bindTo(&id) == unit.lane);
+        self.request.* = .{ .message = .{ .session = session, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } } };
+        try self.request.message.key.set(key);
+        try self.request.message.store.set(self.replies.lease.paths.store_identity.slice());
+        var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
+        defer offer.deinit(std.testing.allocator);
+        self.reply.init(std.testing.io, std.testing.allocator, null);
+        defer self.reply.deinit();
+        self.done.store(false, .release);
+        if (window == .preflight) try intervene(unit, id, race);
+        var preflight = false;
+        {
+            const thread = try std.Thread.spawn(.{}, worker, .{ self, &offer });
+            defer thread.join();
+            errdefer unit.stop();
+            while (true) {
+                self.wake.reset();
+                if (self.done.load(.acquire)) break;
+                if (!unit.receive()) {
+                    var wait = self.wake.waitUntil(Wake.afterMs(10_000));
+                    try std.testing.expect(try wait.poll());
+                    continue;
+                }
+                if (unit.phase == .preflight) {
+                    preflight = true;
+                    if (window == .submission) try intervene(unit, id, race);
+                }
+                while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+            }
+        }
+        try self.result;
+        try std.testing.expectEqual(window == .submission or race == .reserve, preflight);
+        const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &self.reply);
+        defer std.testing.allocator.free(wire);
+        try std.testing.expect(std.mem.startsWith(u8, wire, status));
+        try std.testing.expect(std.mem.indexOf(u8, wire, code) != null);
+        if (std.mem.eql(u8, status, "HTTP/1.1 200 ")) try std.testing.expect(std.mem.indexOf(u8, wire, session.slice()) != null);
+        try std.testing.expect(!self.replies.store.isFenced() and self.replies.lifecycle.launchAllowed());
+    }
+
+    fn run(case: *const store_module.testing.Case) !void {
+        if (case.engine != .mysql or case.rerun) return;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        (try tmp.dir.createFile(io, ".git", .{})).close(io);
+        var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        var storage: store_module.Store = undefined;
+        try store_module.testing.testingStoreLanes(case, &storage, &tmp, io);
+        defer storage.close() catch unreachable;
+        var sessions: [2]?Session = .{ null, null };
+        for (0..store_module.testing.homeDraws(store_module.compiled_lanes)) |draw| {
+            var buffer: [64]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buffer, "message-home-{d}", .{draw});
+            const configuration = try store_module.testingCompleteConfiguration(key, "", root, "model-a");
+            const configured = try storage.configure(&configuration, .{});
+            const session = configured.accepted.session;
+            const home = storage.homeOf(session.slice()[0..change_ring.id_bytes]);
+            if (home < sessions.len) sessions[home] = session;
+            if (sessions[0] != null and sessions[1] != null) break;
+        } else return error.TestUnexpectedResult;
+        const a = sessions[0].?;
+        const b = sessions[1].?;
+        var lease: platform.StoreLease = undefined;
+        lease.paths = .{};
+        try lease.paths.store_identity.set(root);
+        try lease.paths.scratch.set(root);
+        var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+        var parts: TestParts = undefined;
+        parts.attach(&host, &lease);
+        var execution_state: execution_owner.Execution = undefined;
+        execution_state.init(&.{}, null, &parts.lifecycle, &host.scratch_used, null);
+        var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+        replies.serveStore();
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var client: LaneMessageTest = .{ .replies = &replies, .wake = &wake, .request = try std.testing.allocator.create(wire_request.Request) };
+        defer std.testing.allocator.destroy(client.request);
+        const units = try std.testing.allocator.alloc(store_module.LaneUnit, 2);
+        defer std.testing.allocator.free(units);
+        {
+            for (units, 0..) |*unit, index| {
+                unit.* = .{ .lane = &storage.lanes()[index] };
+                unit.attach(wake.sender());
+            }
+            defer for (units) |*unit| {
+                unit.stop();
+                unit.detach();
+            };
+            try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
+            (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
+            try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
+            try tmp.dir.deleteFile(io, "AGENTS.md");
+            for ([_]Window{ .submission, .preflight }, [_][]const u8{ "late-reserve", "early-reserve" }, [_][]const u8{ "first", "second" }) |window, key, sibling| {
+                try client.send(&units[0], a, key, "hello", .reserve, window, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+                try client.send(&units[1], b, sibling, "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+                units[0].lane.releaseSession(a.slice()[0..change_ring.id_bytes].*);
+            }
+            try client.send(&units[0], a, "late-stop", "hello", .shutdown, .submission, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+            try client.send(&units[1], b, "third", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+            try client.send(&units[0], a, "early-stop", "hello", .shutdown, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+            try client.send(&units[1], b, "fourth", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+        }
+        try client.send(&units[0], a, "detached", "hello", .none, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+        for ([_][]const u8{ "skill", "governing", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
+    }
+};
+
+test "store.mysql Host Message refusals at both enqueues keep sibling service available" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    try store_module.testing.forEachEngine(LaneMessageTest.run);
 }

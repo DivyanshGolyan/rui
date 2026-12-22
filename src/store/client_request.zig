@@ -56,7 +56,7 @@ fn post(self: *Self, job: Job, key: []const u8, session: []const u8) !void {
     const lane = if (session.len == 0) self.store.bindRoot(key) else self.store.bindToRef(session);
     self.job = job;
     loan.wake = self.wake;
-    if (!try lane.enqueue(loan, session, .client)) return error.StoreFenced;
+    if (!try lane.enqueue(loan, session, .{ .client = .host })) return error.MultiLaneDispatchUnavailable;
     self.waiting = loan;
 }
 

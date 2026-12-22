@@ -22,6 +22,7 @@ const mysql_dialect_check = @import("mysql_dialect_check.zig");
 const required_engines = @import("wire/required_engines.zig");
 const Store = store_core.Store;
 pub const engineOf = store_core.Lane.engineOf;
+pub const admitTestBash = @import("tests/action.zig").admitTestBash;
 const command_domain = @import("domain/command.zig");
 const historical_domain = @import("domain/historical.zig");
 const replay_binding = @import("../replay_binding.zig");
@@ -512,7 +513,10 @@ pub const TestingStoreOptions = struct {
     lanes: u8 = 1,
 };
 
+pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
+pub const mysqlAvailable = mysql_testing.available;
+pub const LaneMessage = store_core.Mutation(command_domain.SubmitMessage);
 
 pub fn interruptMysqlGroup(storage: *Store) !void {
     try interruptMysqlGroupOn(storage, storage.testingLane(), 9000500);

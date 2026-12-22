@@ -438,6 +438,10 @@ pub const Prepared = struct {
         self.base = null;
     }
 
+    pub fn scanPlaces(self: *const Prepared, facts: environment.HostFacts, scan: *bash_paths.Places) void {
+        scan.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
+    }
+
     pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, scan: *bash_paths.Places, pad: *const LaunchPad) !Execution {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -455,7 +459,7 @@ pub const Prepared = struct {
         const path = arena.dupeSentinel(u8, self.bash_path, 0) catch return error.BashSpawnFailed;
         const cwd = arena.dupeSentinel(u8, self.workspace.slice(), 0) catch return error.BashSpawnFailed;
 
-        scan.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
+        self.scanPlaces(facts, scan);
         const named = bash_paths.Named.keep(self.allocator, scan) catch return error.BashSpawnFailed;
 
         return .{ .prepared = self, .allocator = self.allocator, .environment_block = environment_block, .path = path, .cwd = cwd, .named = named };
@@ -1055,7 +1059,6 @@ pub const Preparation = struct {
     parser: tools.BashParser = .{},
     cleanup: PreparedCleanup = .{},
     command: std.ArrayList(u8) = .empty,
-    input_window: [copy_window_bytes]u8 = undefined,
 
     pub fn start(
         self: *Preparation,
@@ -1103,9 +1106,9 @@ pub const Preparation = struct {
         return .{ .arguments = .{ .reader = &source.reader, .start = source.position, .into = &source.buffer } };
     }
 
-    pub fn acceptWindow(self: *Preparation, reader: *store.ContentReader, start_at: u64, length: usize) void {
-        const source = &self.source;
-        std.debug.assert(reader == &source.reader and start_at == source.position);
+    pub fn acceptWindow(reader: *store.ContentReader, start_at: u64, length: usize) void {
+        const source: *ContentSource = @fieldParentPtr("reader", reader);
+        std.debug.assert(start_at == source.position);
         source.buffer_start = start_at;
         source.buffer_length = length;
     }
@@ -1114,9 +1117,9 @@ pub const Preparation = struct {
         return if (head.len == length or head.len == @sizeOf(@FieldType(ContentSource, "buffer"))) head else &.{};
     }
 
-    pub fn advance(self: *Preparation, out: *Prepared) Progress {
+    pub fn advance(self: *Preparation, out: *Prepared, window: *[copy_window_bytes]u8) Progress {
         var writer = PreparationWriter{ .owner = self };
-        var input = PreparationInputWriter{ .owner = self };
+        var input = PreparationInputWriter{ .owner = self, .window = window };
         const progress = self.parser.advance(&self.source, &writer, &input, self.source.buffer.len) catch |err| {
             return .{ .failed = self.fail(if (tools.isBashDescriptorError(err)) error.InvalidCanonicalBashDescriptor else err) };
         };
@@ -1190,6 +1193,7 @@ const PreparationWriter = struct {
 };
 
 const PreparationInputWriter = struct {
+    window: *[copy_window_bytes]u8,
     owner: *Preparation,
     used: usize = 0,
 
@@ -1197,7 +1201,7 @@ const PreparationInputWriter = struct {
         try self.owner.ensureInput();
         const length = self.owner.cleanup.stdin_capture.?.charged + self.used;
         if (bytes.len > tools.bash_max_stdin_bytes - length) return error.BashStdinTooLong;
-        const window = &self.owner.input_window;
+        const window = self.window;
         if (bytes.len > window.len - self.used) try self.flush();
         @memcpy(window[self.used..][0..bytes.len], bytes);
         self.used += bytes.len;
@@ -1209,7 +1213,7 @@ const PreparationInputWriter = struct {
         if (!self.owner.scratch.budget.allocate(self.used)) return error.ScratchCapacityExhausted;
         const offset = input.charged;
         input.charged += self.used;
-        try input.file.?.writePositionalAll(self.owner.scratch.io, self.owner.input_window[0..self.used], offset);
+        try input.file.?.writePositionalAll(self.owner.scratch.io, self.window[0..self.used], offset);
         self.used = 0;
     }
 };
@@ -2741,6 +2745,7 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
         try input.runner.bash.workspace.set(database.selector.slice());
         var used: std.atomic.Value(u64) = .init(0);
         const scratch: bash.Scratch = .{ .io = std.testing.io, .path = database.selector.slice(), .budget = .{ .used = &used, .limit = 4096 } };
+        var window: [copy_window_bytes]u8 = undefined;
         var preparation: bash.Preparation = undefined;
         var head: [2048]u8 = descriptor[0..2048].*;
         head[100] ^= 1;
@@ -2757,11 +2762,11 @@ test "yielded Bash preparation leaves checkpoints free while retaining its descr
             cleanup.cleanup(scratch) catch unreachable;
         };
         var prepared: bash.Prepared = undefined;
-        try std.testing.expect(preparation.advance(&prepared) == .pending);
+        try std.testing.expect(preparation.advance(&prepared, &window) == .pending);
         _ = try configureTestSession(&database, "bash-checkpoint");
         try std.testing.expectEqual(@as(c_int, c.SQLITE_OK), c.sqlite3_wal_checkpoint_v2(database.sqliteDatabase(), null, c.SQLITE_CHECKPOINT_TRUNCATE, null, null));
         while (true) {
-            var progress = preparation.advance(&prepared);
+            var progress = preparation.advance(&prepared, &window);
             switch (progress) {
                 .pending => {},
                 .prepared => {
