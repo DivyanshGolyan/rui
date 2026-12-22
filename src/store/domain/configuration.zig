@@ -61,10 +61,6 @@ pub const PresetDecision = struct {
 
 pub const ConfigureReply = command_reply.ConfigureReply;
 
-fn requestedNames(requested: anytype) *const command_input.ToolsField {
-    return if (@TypeOf(requested.tools) == *const command_input.ToolsField) requested.tools else &requested.tools;
-}
-
 pub fn missingToolMessage(host_tool_set: *const tool_defs.HostToolSet, code: anytype, tools: *const command_input.ToolsField) ?tool_defs.HostToolSet.MissingTool {
     switch (code) {
         .unknown_tool, .mcp_server_unavailable => {},
@@ -892,28 +888,12 @@ fn loadedToolsRejection(tools: *const command_input.ToolsField, loaded: *const c
 fn loadedTools(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
     const requested = &reads.configuration;
     const creating = request.session.len == 0;
-    const change = reads.step.validating.destination.change;
-    const switching = (change == .connection or change == .model) and requested.tools.state != .value;
-    if (!creating and requested.tools.state != .value and requested.loaded_tools.state != .value and !switching) return finishValidation(request, reads);
-    if (requested.loaded_tools.state != .value and (creating or reads.next.loaded_tool_set_id == null) and !switching) return finishValidation(request, reads);
+    if (requested.loaded_tools.state != .value and
+        (creating or requested.tools.state != .value or reads.next.loaded_tool_set_id == null)) return finishValidation(request, reads);
     const v = &reads.step.validating;
-    if (creating or requested.tools.state == .value) {
-        v.tools = requestedNames(requested);
-        return loadedNames(a, request, reads);
-    }
-    v.names = NameSelection.init(&reads.saved_tools, null);
-    if (switching) {
-        reads.host.borrow(&reads.saved_tools);
-        v.names.host = &reads.host;
-    }
-    v.names.queue(a, .{ .session = request.session, .host = reads.host.id });
-    return .{ .round = .saved_tools };
-}
-
-fn loadedNames(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
-    const v = &reads.step.validating;
-    if (reads.configuration.loaded_tools.state == .value) {
-        v.loaded = reads.configuration.loaded_tools;
+    v.tools = if (creating or requested.tools.state == .value) requested.tools else &reads.saved_tools;
+    if (requested.loaded_tools.state == .value) {
+        v.loaded = requested.loaded_tools;
         return selectLoaded(a, request, reads);
     }
     v.names = NameSelection.init(&reads.saved_loaded, v.tools);
@@ -974,7 +954,7 @@ pub const Request = struct {
     receipt: ?*command_reply.CreationConfiguration = null,
 };
 
-pub const ValidationRound = enum { lane, declaration_host, model, saved_tools, saved_loaded, loaded_source, loaded };
+pub const ValidationRound = enum { saved_tools, lane, declaration_host, model, saved_loaded, loaded_source, loaded };
 
 pub const Validation = union(enum) {
     round: ValidationRound,
@@ -996,20 +976,13 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
     try reads.checkHost();
     const at = ran orelse return validateRequest(a, request, reads);
     switch (at) {
+        .saved_tools => {
+            try savedNames(reads);
+            return prepareLane(a, request, reads);
+        },
         .lane => return validateLane(a, request, reads),
         .declaration_host => return afterDeclaration(a, request, reads),
         .model => return validateModel(a, request, reads),
-        .saved_tools => {
-            try savedNames(reads);
-            const destination = &reads.step.validating.destination;
-            if (reads.step.validating.names.host != null) {
-                reads.lane_tools.requested = (try reads.host.checked()).requested;
-                if (destination.toolsRejection(&reads.lane_tools, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
-            }
-            if (reads.configuration.loaded_tools.state != .value) return finishValidation(request, reads);
-            reads.step.validating.tools = &reads.saved_tools;
-            return loadedNames(a, request, reads);
-        },
         .saved_loaded => {
             try savedNames(reads);
             reads.step.validating.loaded = &reads.saved_loaded;
@@ -1113,28 +1086,6 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
         if (reads.parent_names.tools.invalid or reads.parent_names.loaded.invalid) return error.CorruptStore;
         if (configuration.tools.state == .omitted) configuration.tools = &reads.saved_tools;
     }
-    if (!namesLaneTool(try reads.host.checked(), configuration.tools)) return validateLane(a, request, reads);
-    if (request.app_offer) |offer| {
-        reads.lane.queueOffer(a, offer, request.tools.set_id);
-        return .{ .round = .lane };
-    }
-    const app_lane: ?[]const u8 = if (next.app_lane) |*ref| ref.slice() else null;
-    if (configure_shape.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref, request.tools.set_id);
-    return .{ .round = .lane };
-}
-
-fn namesLaneTool(host_tool_set: *const tool_defs.HostToolSet, tools: *const @FieldType(content_custody.Configuration, "tools")) bool {
-    if (tools.state != .value) return false;
-    var names = tools.iterator();
-    while (names.next()) |name| if (!host_tool_set.hasHost(name)) return true;
-    return false;
-}
-
-fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
-    const configuration = &reads.configuration;
-    const creating = request.session.len == 0;
-    const next = &reads.next;
-    try reads.lane.check();
     if (creating) if (try inheritParent(request.parent_creation, request.configuration, reads)) |code| return .{ .rejected = code };
     const basis = switch (configuration_admission.connectionBasis(.{
         .saved = if (creating) null else next.savedConnection(),
@@ -1164,8 +1115,48 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
         .chosen => |chosen| chosen,
     };
     reads.step = .{ .validating = undefined };
-    reads.step.validating.destination = destination;
+    const v = &reads.step.validating;
+    v.destination = destination;
+    v.tools = configuration.tools;
     if (creating) next.provider = destination.provider;
+    if (creating or configuration.tools.state == .value) return prepareLane(a, request, reads);
+
+    const recheck = destination.change == .connection or destination.codec != next.codec;
+    if (!recheck and configuration.loaded_tools.state != .value) return prepareLane(a, request, reads);
+    v.names = NameSelection.init(&reads.saved_tools, null);
+    if (recheck) {
+        reads.host.borrow(&reads.saved_tools);
+        v.names.host = &reads.host;
+        v.tools = &reads.saved_tools;
+    }
+    v.names.queue(a, .{ .session = session, .host = reads.host.id });
+    return .{ .round = .saved_tools };
+}
+
+fn prepareLane(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
+    const creating = request.session.len == 0;
+    if (request.configuration.app_tools.state == .value) return validateLane(a, request, reads);
+    if (!namesLaneTool(try reads.host.checked(), reads.step.validating.tools)) return validateLane(a, request, reads);
+    if (request.app_offer) |offer| {
+        reads.lane.queueOffer(a, offer, request.tools.set_id);
+        return .{ .round = .lane };
+    }
+    const app_lane: ?[]const u8 = if (reads.next.app_lane) |*ref| ref.slice() else null;
+    if (configure_shape.laneToCheck(creating, reads.parent_lane.slice(), app_lane)) |ref| reads.lane.queue(a, ref, request.tools.set_id);
+    return .{ .round = .lane };
+}
+
+fn namesLaneTool(host_tool_set: *const tool_defs.HostToolSet, tools: *const @FieldType(content_custody.Configuration, "tools")) bool {
+    if (tools.state != .value) return false;
+    var names = tools.iterator();
+    while (names.next()) |name| if (!host_tool_set.hasHost(name)) return true;
+    return false;
+}
+
+fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
+    try reads.lane.check();
+    const configuration = &reads.configuration;
+    const destination = &reads.step.validating.destination;
     if (request.configuration.app_tools.state == .value) if (try declareAppTools(request, reads)) |code| return .{ .rejected = code };
     const declared_apps: []const tool_defs.Record = if (reads.apps.declaration) |declared| declared.records else &.{};
     if (tool_defs.requiredRead(destination.codec) != null) {
@@ -1292,7 +1283,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         return .{ .rejected = rejection };
     }
 
-    if (configuration.tools.state == .value) if (v.destination.toolsRejection(&reads.lane_tools, configuration.tools)) |code| return .{ .rejected = code };
+    if (v.tools.state == .value) if (v.destination.toolsRejection(&reads.lane_tools, v.tools)) |code| return .{ .rejected = code };
     if (reads.defaults.parent_refusal) |failure| {
         reads.parent_failure = ParentFailure.from(failure);
         return .{ .rejected = reads.parent_failure.?.code };
