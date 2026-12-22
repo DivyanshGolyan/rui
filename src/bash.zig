@@ -439,19 +439,47 @@ pub const Prepared = struct {
     }
 
     pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, scan: *bash_paths.Places, pad: *const LaunchPad) !Execution {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        var plan = try self.planSpawn(arena.allocator(), facts, runtime_dir, scan);
+        defer plan.deinit();
+        return plan.spawn(refused, pad);
+    }
+
+    pub fn planSpawn(self: *Prepared, arena: std.mem.Allocator, facts: environment.HostFacts, runtime_dir: ?[]const u8, scan: *bash_paths.Places) !Spawn {
         if (self.faults.spawn) return error.BashSpawnFailed;
-        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
+
         const identity: environment.Identity = .{ .address = self.session.slice(), .store = self.store_selector, .sender_handle = self.sender_handle.slice(), .runtime_dir = runtime_dir };
         var environment_block = environment.childBlock(arena, self.base, facts, identity) catch return error.BashSpawnFailed;
         if (self.faults.arguments) environment_block = padArguments(arena, environment_block) catch return error.BashSpawnFailed;
         const path = arena.dupeSentinel(u8, self.bash_path, 0) catch return error.BashSpawnFailed;
         const cwd = arena.dupeSentinel(u8, self.workspace.slice(), 0) catch return error.BashSpawnFailed;
-        const argv = [_:null]?[*:0]const u8{ path, "-c", self.command.?.ptr, "bash" };
+
         scan.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
-        var named = bash_paths.Named.keep(self.allocator, scan) catch return error.BashSpawnFailed;
-        errdefer named.release(self.allocator);
+        const named = bash_paths.Named.keep(self.allocator, scan) catch return error.BashSpawnFailed;
+
+        return .{ .prepared = self, .allocator = self.allocator, .environment_block = environment_block, .path = path, .cwd = cwd, .named = named };
+    }
+};
+
+pub const Spawn = struct {
+    prepared: *Prepared,
+    allocator: std.mem.Allocator,
+    environment_block: environment.Block,
+    path: [:0]u8,
+    cwd: [:0]u8,
+    named: ?bash_paths.Named,
+
+    pub fn deinit(plan: *Spawn) void {
+        if (plan.named) |*named| named.release(plan.allocator);
+    }
+
+    pub fn spawn(plan: *Spawn, refused: *ArgumentSizes, pad: *const LaunchPad) !Execution {
+        const self = plan.prepared;
+        const path = plan.path;
+        const cwd = plan.cwd;
+        const environment_block = plan.environment_block;
+        const argv = [_:null]?[*:0]const u8{ path, "-c", self.command.?.ptr, "bash" };
         var pid: std.c.pid_t = undefined;
         var stdout_fd: c_int = undefined;
         var stderr_fd: c_int = undefined;
@@ -475,6 +503,8 @@ pub const Prepared = struct {
         self.stdout_capture = null;
         self.stderr_capture = null;
         self.stdin_capture = null;
+        const named = plan.named.?;
+        plan.named = null;
         const watch = rui_bash_exit_watch(pid);
         return .{
             .lifecycle = .start(started, self.timeout_ms),

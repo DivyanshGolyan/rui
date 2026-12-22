@@ -188,6 +188,11 @@ fn ready(descriptor: std.posix.pollfd) bool {
     return (std.posix.poll(&fds, 0) catch 0) != 0;
 }
 
+pub fn dispatch(self: *Running, now_ms: u64, outcome: *Step) bool {
+    outcome.* = self.step(now_ms, .write);
+    return outcome.* != .waiting or (self.channel == .http and self.channel.http.launched());
+}
+
 pub fn mayWrite(self: *const Running) bool {
     if (self.state != .active or self.task != null) return false;
     return switch (self.channel) {

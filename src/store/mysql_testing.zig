@@ -3783,3 +3783,237 @@ test "store.mysql independent lane fences on either side of COMMIT without publi
         try std.testing.expect(storage.ticketState(ticket) != .durable);
     }
 }
+
+const LaunchRace = struct {
+    const Work = enum { model, retry, bash, direct, core, mcp_open, mcp_write };
+    const Winner = enum { person, peer, launch, stop };
+    const fixtures = @import("tests.zig");
+
+    fn postPeer(storage: *Store, tmp: *std.testing.TmpDir, target_session: []const u8) !void {
+        var buffer: [protocol.max_workspace_bytes]u8 = undefined;
+        var create = try testing.completeConfiguration("sender", "", try testing.canonicalCwd(std.testing.io, &buffer), "model-a");
+        create.configuration.tools = try .of(&.{"message_agent"});
+        const sender = (try storage.configure(&create, .{})).accepted.session;
+        try testing.submitTestMessage(storage, tmp, "ask", "ask", sender.slice(), "send");
+        const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const tool = try fixtures.messageCall(arena.allocator(), "send", .{ .id = target_session, .text = "newer" });
+        try fixtures.settleCallsForTesting(storage, tmp, call, "peer-call", &.{tool});
+        const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+        try std.testing.expect(try storage.sendAgentMessage(action.binding, target_session, .{}) == .queued);
+    }
+
+    fn submit(unit: *LaneUnit, tmp: *std.testing.TmpDir, session: []const u8, key: []const u8, text: []const u8, race: *LaunchRace) !void {
+        const storage = unit.lane.host;
+        const file = try tmp.dir.createFile(std.testing.io, "input", .{ .read = true });
+        try file.writeStreamingAll(std.testing.io, text);
+        try file.sync(std.testing.io);
+        var command = try testing.completeMessage(key, session, file, text);
+        defer command.removeTemporaryContent(std.testing.io) catch unreachable;
+        var reply: @import("domain/command.zig").MessageReply = undefined;
+        var submission: store_core.LaneMessage = .{ .input = .{
+            .io = std.testing.io,
+            .served = storage.servedSet(),
+            .tools = storage.hostTools(),
+            .command = &command,
+            .committed = null,
+            .initial_skills = null,
+            .captured = null,
+            .reply = &reply,
+            .receipt = null,
+        }, .faults = .{} };
+        try std.testing.expect(try unit.lane.enqueue(&submission.loan, session, .fixture));
+        if (race.starts == 0) try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        try std.testing.expect(unit.receive());
+        if (race.starts == 0) try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        try finishIndependent(unit);
+        try submission.loan.result;
+        if (std.mem.eql(u8, text, "conflict")) {
+            try std.testing.expect(reply == .conflict);
+        } else try std.testing.expectEqual(std.mem.eql(u8, key, "old-message"), reply.accepted.replayed);
+    }
+
+    channel: enum { none, open, write } = .none,
+    permit: union(enum) { model: @import("domain/model_admission.zig").AttemptAdmission, bash: action_domain.ActionAttemptAdmission },
+    ticket: store_core.Ticket,
+    starts: usize = 0,
+
+    fn start(race: *LaunchRace, storage: *Store) !void {
+        switch (race.permit) {
+            .model => |m| try storage.withDispatchHandoff(m.permit.binding, m.watch, race.ticket, race, count),
+            .bash => |b| switch (race.channel) {
+                .none => try storage.withActionLaunchHandoff(b.permit.binding, race.ticket, b.watch, race, countBash),
+                .open => try storage.withActionStart(b.permit.binding, race.ticket, b.watch, true, race, countBash),
+                .write => try storage.dispatchChannel(b.permit.binding, race, sent),
+            },
+        }
+    }
+
+    fn sent(race: *LaunchRace) !bool {
+        try race.count();
+        return true;
+    }
+    fn openChannel(_: *LaunchRace, _: @import("../attempt.zig").MessageCutoff) !void {}
+    fn blocked(_: *LaunchRace) !bool {
+        return false;
+    }
+    fn count(race: *LaunchRace) !void {
+        race.starts += 1;
+    }
+    fn countBash(race: *LaunchRace, watch: @import("../attempt.zig").MessageCutoff) !void {
+        try std.testing.expectEqual(race.permit.bash.watch.?.cutoff, watch.cutoff);
+        try race.count();
+    }
+
+    fn run(work: Work, winner: Winner) !void {
+        errdefer std.debug.print("launch {t} vs {t}\n", .{ work, winner });
+        const tools = @import("../tools.zig");
+        const records = comptime fixtures.testingHostToolRecords(&.{.{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch a docs page.", .input_schema = "{\"type\":\"object\"}" }});
+        const digests = comptime blk: {
+            @setEvalBranchQuota(1_000_000);
+            var out: [records.len][32]u8 = undefined;
+            for (&records, &out) |*record, *digest| digest.* = tools.recordDigest(record);
+            break :blk out;
+        };
+        const catalog: tools.HostToolSet = .{ .records = &records, .digests = &digests };
+        const options: testing.TestingStoreOptions = .{ .lanes = 2, .host_tool_set = &catalog };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, options);
+        var is_open = true;
+        defer if (is_open) storage.close() catch unreachable;
+        const target_session = try testing.configureTestSessionHomedOn(&storage, 1, 2, "receiver");
+        const session = target_session.slice();
+        if (winner == .peer) try postPeer(&storage, &tmp, session);
+        var race: LaunchRace = .{ .permit = undefined, .ticket = undefined };
+        var input: action_domain.ActionExecutionInput = undefined;
+        const capacity = action_domain.Capacity.fromFree(2, true);
+        const mcp = work == .mcp_open or work == .mcp_write;
+        const tool: []const u8 = if (mcp) "fetch_page" else "read_transcript";
+        if (mcp or work == .core) {
+            var configure: @import("../wire_request.zig").ConfigureCommand = .{};
+            try configure.key.set("tools");
+            try configure.session.set(session);
+            configure.configuration.tools = try .of(&.{tool});
+            try std.testing.expect(try storage.configure(&configure, .{}) == .accepted);
+        }
+        if (work == .bash) try action_set.queueSetBash(&storage, &tmp, session, "old") else try testing.submitTestMessage(&storage, &tmp, "original", "old-message", session, "run");
+        if (work != .model and work != .bash) {
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            switch (work) {
+                .retry => {
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                    try testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                    storage.lanes()[1].ready.distrust();
+                    race.permit = .{ .model = (try storage.tryAdmitNextModelRetry(action_domain.ActiveOperationFilter.empty(), .{}, null)).? };
+                },
+                .direct => {
+                    _ = try storage.dispatchWork(false, capacity);
+                    race.permit = .{ .bash = (try fixtures.settleLaunchCall(&storage, &tmp, binding, capacity, .{}, &input, false)).? };
+                },
+                .core, .mcp_open, .mcp_write => {
+                    try fixtures.settleCallsForTesting(&storage, &tmp, binding, "queued", &.{.{ .item_id = "tool", .name = tool, .encoded_call_id = "tool-call", .decoded_call_id = "tool-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+                    const selected = (try storage.nextCoreWork(capacity)).?;
+                    race.permit = .{ .bash = if (mcp) (try storage.admitActionAttempt(selected.mcp, 1234, .{})).? else selected.action.admission() };
+                },
+                else => unreachable,
+            }
+        }
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+        {
+            unit.attach(wake.sender());
+            defer detachIndependent(&unit);
+            try surveyIndependent(&unit);
+            var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+            defer prep.deinit();
+            switch (work) {
+                .model => {
+                    try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
+                    try finishIndependent(&unit);
+                    try std.testing.expectEqual(1, try unit.work.admission.slot.result);
+                    race.permit = .{ .model = unit.work.admission.slot.admitted[0] };
+                },
+                .bash => {
+                    try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
+                    try finishIndependent(&unit);
+                    race.permit = .{ .bash = (try unit.work.bash.result).? };
+                },
+                else => {
+                    try std.testing.expect(try unit.lane.beginAdmission(1));
+                    unit.lane.endAdmission();
+                    switch (race.permit) {
+                        inline else => |saved| unit.lane.authorize(saved),
+                    }
+                },
+            }
+            race.ticket = try storage.durableTicketFor(session[0..change_ring.id_bytes], false);
+            if (mcp) race.channel = .open;
+            if (work == .mcp_write) {
+                const b = race.permit.bash;
+                try storage.withActionStart(b.permit.binding, race.ticket, b.watch, true, &race, LaunchRace.openChannel);
+                try storage.dispatchChannel(b.permit.binding, &race, blocked);
+                race.channel = .write;
+            }
+            try submit(&unit, &tmp, session, "old-message", "run", &race);
+            try submit(&unit, &tmp, session, "old-message", "conflict", &race);
+            _ = try testing.configureTestSessionHomedOn(&storage, 0, 2, "unrelated");
+            const ring = storage.lockChanges();
+            ring.forget(ring.newest);
+            storage.unlockChanges();
+            try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+            try std.testing.expect(unit.reconcile());
+            try finishIndependent(&unit);
+            const valid = unit.completion().standing;
+            try std.testing.expectEqual(.current, try valid.result);
+            unit.lane.checkedLaunch(valid.check);
+            if (winner == .launch) {
+                try race.start(&storage);
+                if (work != .mcp_write) try std.testing.expectError(error.MissingLaunchAuthority, race.start(&storage));
+            }
+            switch (winner) {
+                .launch, .person => try submit(&unit, &tmp, session, "fresh", "newer", &race),
+                .peer => try testing.drainPeerMail(&storage),
+                .stop => try action_set.stopSessionForTesting(&storage, "stop", session),
+            }
+            if (winner != .launch) try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+            try std.testing.expect(unit.reconcile());
+            try finishIndependent(&unit);
+            const result = try unit.completion().standing.result;
+            try std.testing.expectEqual(@as(@TypeOf(result), switch (winner) {
+                .person, .peer => .retired,
+                .launch => if (work == .bash or work == .direct) .promote else .current,
+                .stop => if (work == .bash or work == .direct or mcp) .stopped else .retired,
+            }), result);
+            try std.testing.expectEqual(@as(usize, @intFromBool(winner == .launch)), race.starts);
+        }
+        if (winner == .launch or winner == .stop) return;
+        try storage.close();
+        is_open = false;
+        try testing.openMysql(&storage, &tmp, std.testing.io, options);
+        is_open = true;
+        switch (race.permit) {
+            .model => |m| try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='superseded' AND interrupted_by_command_key IS NULL AND retry_due_at_ms IS NULL", .{m.permit.binding.operation_id})),
+            .bash => |b| try action_set.expectResolution(&storage, b.permit.binding.action_id, "cancelled", "Superseded by a newer Message before launch."),
+        }
+        const history = try fixtures.testingSessionReportWithProfile(&storage, &tmp, session, 1024 * 1024, .full);
+        defer std.testing.allocator.free(history);
+        try std.testing.expect(std.mem.find(u8, history, if (race.permit == .model) "superseded" else "Superseded by a newer Message") != null);
+        const next = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+        try std.testing.expectEqualSlices(u8, session, &next.session);
+        try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id=?2", .{ session, next.turn_id }));
+    }
+};
+
+test "store.mysql independent lane launch arbitration saves the winner across restart" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for (std.enums.values(LaunchRace.Work)) |work| {
+        for (std.enums.values(LaunchRace.Winner)) |winner| {
+            if (winner == .launch and (work == .mcp_open or work == .core)) continue;
+            try LaunchRace.run(work, winner);
+        }
+    }
+}

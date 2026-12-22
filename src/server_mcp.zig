@@ -132,10 +132,13 @@ pub const Calls = struct {
             };
             if (outcome == .waiting and running.mayWrite()) {
                 active.attempt.dispatch(.{ .running = running, .now = now, .outcome = &outcome }, struct {
-                    fn send(context: anytype) !void {
-                        context.outcome.* = context.running.step(context.now, .write);
+                    fn send(context: anytype) !bool {
+                        return context.running.dispatch(context.now, context.outcome);
                     }
-                }.send) catch |err| switch (result_fault.storeFailure(active.store.isFenced(), err)) {
+                }.send) catch |err| if (err == error.LaunchDeferred) {
+                    active.attempt.wakeDispatch();
+                    continue;
+                } else switch (result_fault.storeFailure(active.store.isFenced(), err)) {
                     .stopped => outcome = running.step(now, .stop),
                     .fence, .unproven, .unsettled => |failure| {
                         if (failure != .unsettled) _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } });

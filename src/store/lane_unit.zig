@@ -11,6 +11,63 @@ const Submit = @import("domain/command.zig").SubmitMessage;
 const transition = @import("transition.zig");
 const action = @import("domain/action.zig");
 
+const Control = @import("domain/action_control.zig").Control;
+const Standing = struct {
+    const rsql = @import("rsql.zig");
+    const model = rsql.Read(.{
+        .sql = "SELECT o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved," ++
+            "EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=o.session_ref AND m.admission_id>?3 AND " ++ @import("rules/rule.zig").render(@import("domain/sourced_input.zig").message("m")) ++ ") AS newer " ++
+            "FROM model_call o WHERE o.operation_id=?1 AND o.session_ref=?2",
+        .Args = struct { operation_id: u64, session: []const u8, cutoff: u64 },
+        .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool, newer: bool },
+        .cardinality = .optional,
+    });
+    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Ordinary = error{};
+    pub const Result = enum { current, retired, stopped, promote };
+
+    check: core.Launch,
+    call: model.Result = null,
+    tool: action.dispatch_facts.Result = null,
+    message: action.message_after_launch.Result = null,
+
+    pub fn step(t: *Standing, r: *transition.Round(Standing), ran: ?rounds.At) !transition.Next(Standing) {
+        const check = &t.check;
+        const live = check.started();
+        if (ran == null) {
+            switch (check.binding) {
+                .model => |*b| r.read(model, .{ .operation_id = b.operation_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.call),
+                .action => |*b| {
+                    r.read(action.dispatch_facts, .{ .action_id = b.action_id, .parent_operation_id = b.parent_operation_id, .session = &b.session }, &t.tool);
+                    r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
+                },
+            }
+            return .{ .round = .facts };
+        }
+        switch (check.binding) {
+            .model => |b| {
+                const row = t.call orelse return error.StaleAttemptBinding;
+                if (row.turn_id != b.turn_id or row.attempt_ordinal != b.attempt_ordinal) return error.StaleAttemptBinding;
+                if (row.resolved) return .{ .done = .retired };
+                if (!live and row.newer) return error.MissingSupersession;
+            },
+            .action => |b| {
+                const row = t.tool orelse return .{ .done = .retired };
+                if (row.turn_id.get() != b.turn_id) return error.StaleActionAttemptBinding;
+                if (row.stopped) return .{ .done = .stopped };
+                if (t.message) |m| if (m.present) {
+                    if (!live) return error.MissingSupersession;
+                    if (check.state != .writing) return .{ .done = .promote };
+                };
+            },
+        }
+        return .{ .done = .current };
+    }
+};
+
 const ContentReader = @import("domain/content.zig").ContentReader;
 const Arguments = struct {
     entry: core.Entry,
@@ -106,6 +163,8 @@ pub const Unit = struct {
 
     const Work = union(enum) {
         survey: Survey,
+        standing: struct { t: Standing, run: transition.Run(Standing) },
+        promote: struct { t: Control, input: Control.Input, run: transition.Run(Control) },
         preflight: struct { caller: *Client, entry: core.Entry, reader: @import("access.zig").EdgeAccess(.read, error{}) },
         message: struct { caller: *Client, t: Submit, run: transition.Run(Submit) },
         bash: Bash,
@@ -155,6 +214,8 @@ pub const Unit = struct {
 
     pub const Result = union(enum) {
         survey: anyerror!void,
+        standing: struct { check: core.Launch, result: anyerror!Standing.Result },
+        promote: anyerror!Control.Result,
         client,
         arguments: struct { reader: *ContentReader, start: u64, length: usize, result: anyerror!void },
         admission: struct { saved: []admission.AttemptAdmission, result: anyerror!usize, fallback: bool },
@@ -168,6 +229,8 @@ pub const Unit = struct {
         assert(u.idle());
         return switch (u.work) {
             .survey => |*s| .{ .survey = s.result },
+            .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer } },
+            .promote => |*p| .{ .promote = p.run.setAnswer(u.step) },
             .preflight, .message => .client,
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .admission => |*a| .{ .admission = .{ .saved = a.slot.admitted[0..a.slot.n], .result = a.slot.result, .fallback = a.slot.fallback } },
@@ -207,6 +270,24 @@ pub const Unit = struct {
 
     pub fn idle(u: *const Unit) bool {
         return u.phase == .idle;
+    }
+
+    pub fn reconcile(u: *Unit) bool {
+        assert(u.idle());
+        const check = u.lane.changedLaunch() orelse return false;
+        u.select(.standing);
+        const s = &u.work.standing;
+        s.t = .{ .check = check };
+        u.beginStep(s.run.readItem(u.lane, &s.t));
+        return true;
+    }
+
+    pub fn promote(u: *Unit, binding: action.ActionAttemptBinding) void {
+        assert(u.idle());
+        u.select(.promote);
+        const p = &u.work.promote;
+        p.input = .{ .source = .{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, .scratch = u.lane.reportScratch(Control.Scratch) };
+        u.beginStep(p.run.setItem(u.lane, &p.t, &p.input, .{}));
     }
 
     pub fn receive(u: *Unit) bool {
@@ -265,7 +346,7 @@ pub const Unit = struct {
         const sender = try action.BashOffer.sender(io);
         if (!try lane.beginAdmission(1)) return false;
         defer lane.endAdmission();
-        lane.selectSession(pick.session);
+        if (lane.pendingLaunch(&pick.session) != null) return false;
         u.select(.bash);
         const b = &u.work.bash;
         b.reservation = reservation;
@@ -286,7 +367,6 @@ pub const Unit = struct {
         const slot = &u.work.admission.slot;
         for (slot.inputs[0..slot.width], 0..) |*input, i| {
             assert(u.lane.homes(&input.session));
-            lane.selectSession(input.session);
             for (slot.inputs[0..i]) |*previous| assert(!std.mem.eql(u8, &input.session, &previous.session));
         }
         return true;
@@ -339,7 +419,7 @@ pub const Unit = struct {
 
     fn beginStep(u: *Unit, step: Step) void {
         assert(step.context == @as(*anyopaque, u.lane));
-        if (u.work != .page and u.work != .query) Lane.startBatch(u.lane);
+        if (u.work != .page and u.work != .query and u.work != .standing) Lane.startBatch(u.lane);
         u.step = step;
         u.step.began = u.step.begin(&u.step);
         u.enterPhase(.running);
@@ -405,7 +485,7 @@ pub const Unit = struct {
         if (u.phase == .running) {
             if (step.began and !step.advance(step.run)) return false;
             step.end(step);
-            if (u.work == .page or u.work == .query) {
+            if (u.work == .page or u.work == .query or u.work == .standing) {
                 step.completion = .{ .accepted = null };
                 u.enterPhase(.idle);
                 return true;
@@ -426,25 +506,19 @@ pub const Unit = struct {
         }
         u.enterPhase(.idle);
         switch (u.work) {
-            .action => |*a| lane.releaseSession(a.input.binding.session),
+            .action => |*a| lane.retire(.of(a.input.binding)),
             .model => |*m| {
-                if (m.run.setAnswer(step.*) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.input.binding.session);
+                lane.retire(.of(m.input.binding));
+                if (m.run.setAnswer(step.*) catch null) |saved| lane.authorize(saved);
             },
             .message => |*m| m.caller.finish(lane.host.io, m.run.setAnswer(step.*)),
             .admission => |*a| {
                 const slot = &a.slot;
-                for (slot.inputs[0..slot.width]) |*input| {
-                    for (slot.admitted[0..slot.n]) |*saved| {
-                        if (std.mem.eql(u8, &saved.session, &input.session) and !step.completion.lost()) {
-                            lane.authorize(saved.permit.binding);
-                            break;
-                        }
-                    } else lane.releaseSession(input.session);
-                }
+                if (!step.completion.lost()) for (slot.admitted[0..slot.n]) |*saved| lane.authorize(saved);
             },
             .bash => |*b| if (b.result catch null) |saved| {
-                if (!step.completion.lost()) lane.authorize(saved.permit.binding);
-            } else lane.releaseSession(b.input[0].session),
+                if (!step.completion.lost()) lane.authorize(saved);
+            },
             else => {},
         }
         return true;
