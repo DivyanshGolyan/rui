@@ -170,7 +170,7 @@ pub fn restartSelected(init: std.process.Init, allocator: std.mem.Allocator, hom
         .failed => .failed,
     } };
     const words = switch (selected) {
-        .outcome => |outcome| if (outcome == .already_ready) "no saved change to apply" else activation.words(outcome),
+        .outcome => |outcome| if (outcome == .already_ready and outcome.already_ready.settings_matched) "no saved change to apply" else activation.words(outcome),
         .failed => activation.selectedWords(selected),
     };
     out.words.set(words) catch unreachable;

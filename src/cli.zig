@@ -2652,7 +2652,7 @@ fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []
     if (ops.apply_settings) |cancellation| {
         if (result.outcome.ready.adopted) {
             const selected = ops.restart(ops.host.context, init, home, store, cancellation) catch |err| return launchFailure(result, .setup, err, null);
-            if (@import("host_activation.zig").startStep(selected) != .attach) return host_start.handoverFailed(result, selected);
+            if (!@import("host_activation.zig").settingsApplied(selected)) return host_start.handoverFailed(result, selected);
             host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
             if (result.outcome == .failed) return;
         }
@@ -6452,7 +6452,7 @@ fn saveScopedOpenAI(init: std.process.Init, store: []const u8) !void {
 test "Host launch guided activation applies saved settings before checking an adopted Host" {
     const Restart = struct {
         const activation = @import("host_activation.zig");
-        const current: activation.Outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 1 } };
+        const current: activation.Outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = true } };
         const restarted: activation.Outcome = .{ .ready = .{ .instance = @splat(2), .pid = 2 } };
         var outcome: activation.Outcome = undefined;
         var expected_store: []const u8 = undefined;
@@ -6481,7 +6481,8 @@ test "Host launch guided activation applies saved settings before checking an ad
         .{},
         .{ .restart = Restart.restarted },
         .{ .restart = .not_needed },
-        .{ .restart = .superseded },
+        .{ .restart = .superseded, .failure = "newer build already running" },
+        .{ .restart = .{ .already_ready = .{ .instance = @splat(1), .pid = 1 } }, .failure = "settings not verified" },
         .{ .openai = false, .restart = Restart.restarted },
         .{ .openai = false, .failure = "does not serve this provider" },
         .{ .restart = .cancelled, .failure = "activation cancelled" },

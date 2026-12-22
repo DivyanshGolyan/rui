@@ -61,7 +61,7 @@ pub const EffectTag = enum {
 pub const Outcome = union(enum) {
     not_needed,
     superseded,
-    already_ready: struct { instance: protocol.InstanceId, pid: c_int },
+    already_ready: struct { instance: protocol.InstanceId, pid: c_int, settings_matched: bool = false },
     ready: struct { instance: protocol.InstanceId, pid: c_int },
     client_incompatible: c_int,
     unsupported: Unsupported,
@@ -124,6 +124,17 @@ pub fn startStep(selected: Selected) StartStep {
     };
 }
 
+pub fn settingsApplied(selected: Selected) bool {
+    return switch (selected) {
+        .outcome => |outcome| switch (outcome) {
+            .ready, .not_needed => true,
+            .already_ready => |running| running.settings_matched,
+            else => false,
+        },
+        .failed => false,
+    };
+}
+
 test "SH-132 an ordinary start hands over only an incompatible start and attaches, keeps or reports each outcome" {
     const wanted = [_]struct { incompatible: bool, frozen: bool, expected: bool }{
         .{ .incompatible = true, .frozen = false, .expected = true },
@@ -134,14 +145,15 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
     for (wanted) |row| try std.testing.expectEqual(row.expected, startHandoverWanted(row.incompatible, row.frozen));
     const instance: protocol.InstanceId = @splat(7);
     const cause = try protocol.Bounded(64).from("TestCause");
-    const Row = struct { selected: Selected, step: StartStep };
+    const Row = struct { selected: Selected, step: StartStep, applied: bool = false };
     const observation: Selected = .{ .failed = .of(.observation, error.OutOfMemory) };
     const selection: Selected = .{ .failed = .of(.selection, error.NoVerifiedRelease) };
     const rows = [_]Row{
-        .{ .selected = .{ .outcome = .not_needed }, .step = .attach },
+        .{ .selected = .{ .outcome = .not_needed }, .step = .attach, .applied = true },
         .{ .selected = .{ .outcome = .superseded }, .step = .attach },
         .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach },
-        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach },
+        .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .applied = true },
+        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach, .applied = true },
         .{ .selected = .{ .outcome = .{ .unsupported = .of(.not_start_eligible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .unsupported = .of(.inaccessible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .target_unusable = .checking } }, .step = .keep_incompatible },
@@ -159,6 +171,7 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
     var seen: [std.meta.tags(std.meta.Tag(Outcome)).len]bool = @splat(false);
     for (rows) |row| {
         try std.testing.expectEqual(row.step, startStep(row.selected));
+        try std.testing.expectEqual(row.applied, settingsApplied(row.selected));
         if (row.selected == .outcome) seen[@backingInt(std.meta.activeTag(row.selected.outcome))] = true;
     }
     for (seen) |covered| try std.testing.expect(covered);
@@ -194,7 +207,7 @@ pub fn eligibility(seen: Seen) Eligibility {
 
 pub const Reading = enum { unreadable, changed, same };
 
-pub const Running = @FieldType(Outcome, "already_ready");
+pub const Running = @FieldType(Outcome, "ready");
 
 pub const Same = struct { running: Running, settings: ?settings_handoff.Digest };
 
@@ -302,7 +315,7 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
     if (same) running = switch (facts.current orelse return .confirm_current) {
         .unreadable => return .{ .done = .{ .unconfirmed = .verifying } },
         .changed => return .{ .done = .replacement_observed },
-        .same => |value| if (value.settings == null) return .{ .done = .{ .already_ready = value.running } } else value,
+        .same => |value| if (value.settings == null) return .{ .done = .{ .already_ready = .{ .instance = value.running.instance, .pid = value.running.pid } } } else value,
     };
     if (!(facts.sources orelse return .reconstruct_sources)) return .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
     const checked: settings_handoff.Digest = switch (facts.check orelse return .check_target) {
@@ -312,7 +325,7 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
         .untyped, .bad_frame => return .{ .done = .{ .unsupported = .of(.target_capability) } },
         .ok => |digest| digest,
     };
-    if (running) |same_host| if (std.mem.eql(u8, &same_host.settings.?, &checked)) return .{ .done = .{ .already_ready = same_host.running } };
+    if (running) |same_host| if (std.mem.eql(u8, &same_host.settings.?, &checked)) return .{ .done = .{ .already_ready = .{ .instance = same_host.running.instance, .pid = same_host.running.pid, .settings_matched = true } } };
     if (cancelled and facts.before_stop == null) return .{ .done = .cancelled };
     switch (facts.before_stop orelse return .reobserve) {
         .unreadable => return .{ .done = .{ .unconfirmed = .stopping } },
@@ -467,7 +480,7 @@ pub fn words(outcome: Outcome) []const u8 {
     return switch (outcome) {
         .not_needed => "no longer running",
         .superseded => "newer build already running",
-        .already_ready => "already on selected build",
+        .already_ready => |running| if (running.settings_matched) "already on selected build" else "settings not verified",
         .ready => "restarted",
         .client_incompatible => "restarted; client incompatible",
         .unsupported => |held| switch (held.limitation) {
@@ -934,7 +947,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                     if (same) running_same = switch (current orelse break :expected .confirm_current) {
                         .unreadable => break :expected .{ .done = .{ .unconfirmed = .verifying } },
                         .changed => break :expected .{ .done = .replacement_observed },
-                        .same => |value| if (value.settings == null) break :expected .{ .done = .{ .already_ready = value.running } } else value,
+                        .same => |value| if (value.settings == null) break :expected .{ .done = .{ .already_ready = .{ .instance = value.running.instance, .pid = value.running.pid } } } else value,
                     };
                     if (!(sources orelse break :expected .reconstruct_sources)) break :expected .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
                     const checked_digest: settings_handoff.Digest = switch (check orelse break :expected .check_target) {
@@ -945,7 +958,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                         .ok => |digest| digest,
                     };
                     if (running_same) |value| if (value.settings) |settings| {
-                        if (std.mem.eql(u8, &settings, &checked_digest)) break :expected .{ .done = .{ .already_ready = value.running } };
+                        if (std.mem.eql(u8, &settings, &checked_digest)) break :expected .{ .done = .{ .already_ready = .{ .instance = value.running.instance, .pid = value.running.pid, .settings_matched = true } } };
                     };
                     if (cancelled and before_stop == null) break :expected .{ .done = .cancelled };
                     switch (before_stop orelse break :expected .reobserve) {
