@@ -10,6 +10,7 @@ pub const max_account_id_bytes = policy.max_account_id_bytes;
 pub const max_token_bytes = policy.max_token_bytes;
 pub const max_file_bytes = policy.max_file_bytes;
 pub const State = policy.State;
+pub const Evidence = diagnostic.Evidence;
 pub const Record = policy.Record;
 
 pub const Scratch = struct {
@@ -153,11 +154,6 @@ pub fn install(path: []const u8, record: *Record, expected_generation: ?u64, scr
     record.generation = admitted;
     errdefer record.generation = previous;
     try owner.publish(record, &scratch.file);
-}
-
-pub fn exchangeRefresh(path: []const u8, expected_generation: u64, scratch: *Scratch, replacement: *Record, context: anytype, exchange: anytype) !bool {
-    var evidence: diagnostic.Evidence = .{};
-    return exchangeObserved(path, expected_generation, scratch, replacement, &evidence, context, exchange);
 }
 
 pub fn exchangeObserved(path: []const u8, expected_generation: u64, scratch: *Scratch, replacement: *Record, evidence: *diagnostic.Evidence, context: anytype, exchange: anytype) !bool {
@@ -561,13 +557,14 @@ test "renewal retains exchange effect when publication or rollback fails" {
 test "a rejected refresh replacement leaves the claim pending until login" {
     var built: Record = undefined;
     var scratch: Scratch = undefined;
+    var evidence: diagnostic.Evidence = .{};
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try testPath(&tmp, "auth", &path_buffer);
     var original = try testRecord("acct", 0);
     try install(path, &original, null, &scratch);
-    try std.testing.expectError(error.AccountMismatch, exchangeRefresh(path, 1, &scratch, &built, {}, struct {
+    try std.testing.expectError(error.AccountMismatch, exchangeObserved(path, 1, &scratch, &built, &evidence, {}, struct {
         fn change(_: void, current: *const Record, replacement: *Record) !void {
             replacement.* = current.*;
             replacement.fedramp = !current.fedramp;
@@ -592,13 +589,14 @@ test "a rejected refresh replacement leaves the claim pending until login" {
 test "only a refresh proven not sent restores ready and permits a later exchange" {
     var built: Record = undefined;
     var scratch: Scratch = undefined;
+    var evidence: diagnostic.Evidence = .{};
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try testPath(&tmp, "auth", &path_buffer);
     var original = try testRecord("acct", 0);
     try install(path, &original, null, &scratch);
-    try std.testing.expectError(error.RefreshRequestNotSent, exchangeRefresh(path, 1, &scratch, &built, {}, struct {
+    try std.testing.expectError(error.RefreshRequestNotSent, exchangeObserved(path, 1, &scratch, &built, &evidence, {}, struct {
         fn fail(_: void, _: *const Record, _: *Record) !void {
             return error.RefreshRequestNotSent;
         }
@@ -610,7 +608,7 @@ test "only a refresh proven not sent restores ready and permits a later exchange
     try std.testing.expectEqual(@as(u64, 1), ready.record.generation);
     try std.testing.expectEqualStrings(original.refresh_token.slice(), ready.record.refresh_token.slice());
     ready.release();
-    try std.testing.expect(try exchangeRefresh(path, 1, &scratch, &built, {}, struct {
+    try std.testing.expect(try exchangeObserved(path, 1, &scratch, &built, &evidence, {}, struct {
         fn succeed(_: void, current: *const Record, replacement: *Record) !void {
             replacement.* = current.*;
             replacement.state = .ready;
@@ -755,6 +753,7 @@ test "private backup creation distinguishes precommit failure from sync uncertai
 test "sent or uncertain refresh failures retain pending and refuse another exchange" {
     inline for (.{ error.TransportFailed, error.ResponseTooLong, error.RefreshTokenReused, error.InvalidTokenResponse }) |failure| {
         var scratch: Scratch = undefined;
+        var evidence: diagnostic.Evidence = .{};
         var built: Record = undefined;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -767,10 +766,10 @@ test "sent or uncertain refresh failures retain pending and refuse another excha
                 return failure;
             }
         };
-        try std.testing.expectError(failure, exchangeRefresh(path, 1, &scratch, &built, {}, Exchange.fail));
+        try std.testing.expectError(failure, exchangeObserved(path, 1, &scratch, &built, &evidence, {}, Exchange.fail));
         var pending_lease: Lease = undefined;
         try std.testing.expectError(error.RefreshRequiresLogin, leaseInto(path, &pending_lease, &scratch));
-        try std.testing.expectError(error.RefreshRequiresLogin, exchangeRefresh(path, 1, &scratch, &built, {}, Exchange.fail));
+        try std.testing.expectError(error.RefreshRequiresLogin, exchangeObserved(path, 1, &scratch, &built, &evidence, {}, Exchange.fail));
         const pending = try testLoad(path, &scratch);
         try std.testing.expectEqual(State.refresh_pending, pending.state);
         try std.testing.expectEqual(@as(u64, 1), pending.generation);

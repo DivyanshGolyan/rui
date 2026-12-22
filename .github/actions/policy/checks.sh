@@ -62,6 +62,7 @@ check "Check the TypeScript client's generated wire types and type-check it" pyt
 check "Validate workflows with pinned-linter compatibility exceptions" workflows
 if [ "${LOADGEN:-}" = true ]; then
   check "Run harness-bench/loadgen go vet and go test" env GOFLAGS=-mod=mod GOTOOLCHAIN=local bash -c 'cd harness-bench/loadgen && go vet ./... && go test ./...'
+  check "Run harness-bench/bench Python tests" python3 -B -m unittest discover -s harness-bench/bench -t harness-bench
 fi
 
 report

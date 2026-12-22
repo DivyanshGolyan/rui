@@ -3,15 +3,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from import_architecture import (TOKEN, production_imports, server_overview_boundary, store_access_sources,
-                                 store_boundary, tests_reached, widgets_boundary)
+from import_architecture import (TOKEN, production_imports, server_overview_boundary, store_boundary,
+                                 tests_reached, widgets_boundary)
+
+tests_reached.__test__ = False
 
 
 class ImportArchitectureTest(unittest.TestCase):
-    def test_repository_store_boundary_and_access_sources(self):
-        root = Path(__file__).resolve().parents[2]
-        store_boundary(root)
-        store_access_sources(root)
+    def test_repository_store_boundary(self):
+        store_boundary(Path(__file__).resolve().parents[2])
 
     def test_repository_tests_are_all_named_by_a_test(self):
         tests_reached(Path(__file__).resolve().parents[2])
@@ -152,7 +152,7 @@ const y = @import("after.zig");
 
     def test_store_boundary_covers_every_source_file_and_its_tests(self):
         files = {
-            "src/store.zig": 'pub const Store = @import("store/Store.zig").Store;\ntest { _ = @import("store/tests.zig"); }',
+            "src/store.zig": 'pub const Store = @import("store/Store.zig").Store; // fn\ntest { _ = @import("store/tests.zig"); }',
             "src/store/Store.zig": 'const a = @import("domain/a.zig");\nconst p = @import("../protocol.zig");',
             "src/store/domain/a.zig": 'const store_core = @import("../Store.zig");',
             "src/store/tests.zig": 'test { _ = @import("../server.zig"); }',
@@ -168,77 +168,11 @@ const y = @import("after.zig");
                 ("src/store/domain/a.zig", 'test { _ = @import("../../store.zig"); }', "import each other directly"),
                 ("src/store/schema.zig", 'const facade = @import("../store.zig");', "import each other directly"),
                 ("src/store/wire/mysql.zig", 'const s = @import("../Store.zig");', "imports only wire/"),
-                ("src/store/schema.zig", 'const h = @import("../http/Engine.zig");', "does not depend on HTTP")):
+                ("src/store/schema.zig", 'const h = @import("../http/Engine.zig");', "does not depend on HTTP"),
+                ("src/store.zig", "pub fn helper() void {}", "declares a function")):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 root = self.store_tree(directory, files)
                 store_boundary(root)
                 self.store_tree(directory, {name: text})
                 with self.assertRaisesRegex(ValueError, error):
                     store_boundary(root)
-
-    def test_source_scan_tests_follow_the_store_directory(self):
-        scan = 'test "{}" {{\n{}\n}}\n'
-        listing = '    const sources = .{ @embedFile("Store.zig"), @embedFile("domain/a.zig") };'
-        names = ("Store entry points queue and fence only through canonical access",
-                 "every function that enters the Store has a round budget")
-
-        def tests(*listings):
-            return "".join(scan.format(name, text) for name, text in zip(names, listings))
-
-        with_tests = listing.replace("};", '@embedFile("tests.zig") };')
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = self.store_tree(directory, {
-                "src/store.zig": 'pub const Store = @import("store/Store.zig").Store; // fn',
-                "src/store/Store.zig": "pub fn enter() void {}",
-                "src/store/domain/a.zig": "pub fn f() void {}",
-                "src/store/tests.zig": tests(with_tests, listing),
-                "src/store/wire/mysql.zig": "pub fn decode() void {}",
-            })
-            store_access_sources(root)
-            (root / "src/store/domain/b.zig").write_text("pub fn g() void {}")
-            with self.assertRaisesRegex(ValueError, "the Store's files are"):
-                store_access_sources(root)
-            (root / "src/store/domain/b.zig").unlink()
-            short = listing.replace('@embedFile("domain/a.zig")', "")
-            short_tests = short.replace("};", '@embedFile("tests.zig") };')
-            for listings, which in (((short_tests, listing), "queue and fence"), ((with_tests, short), "round budget"),
-                                    ((listing, listing), "queue and fence"), ((with_tests, with_tests), "round budget")):
-                with self.subTest(which=which):
-                    (root / "src/store/tests.zig").write_text(tests(*listings))
-                    with self.assertRaisesRegex(ValueError, f"{which}.*the Store's files are"):
-                        store_access_sources(root)
-            (root / "src/store/tests.zig").write_text(tests(with_tests))
-            with self.assertRaisesRegex(ValueError, "has no test"):
-                store_access_sources(root)
-            (root / "src/store/tests.zig").write_text(tests(with_tests, listing))
-            (root / "src/store.zig").write_text("pub fn helper() void {}")
-            with self.assertRaisesRegex(ValueError, "declares a function"):
-                store_access_sources(root)
-
-    def test_source_scan_tests_may_live_in_a_per_domain_test_file(self):
-        scan = 'test "{}" {{\n{}\n}}\n'
-        listing = '    const sources = .{ @embedFile("../Store.zig"), @embedFile("../domain/a.zig") };'
-        names = ("Store entry points queue and fence only through canonical access",
-                 "every function that enters the Store has a round budget")
-        with_tests = listing.replace("};", '@embedFile("../tests.zig"), @embedFile("access_rules.zig"), '
-                                     '@embedFile("round_budget.zig"), @embedFile("../sqlite_tests/schema.zig") };')
-        with tempfile.TemporaryDirectory() as directory:
-            root = self.store_tree(directory, {
-                "src/store.zig": 'pub const Store = @import("store/Store.zig").Store;',
-                "src/store/Store.zig": "pub fn enter() void {}",
-                "src/store/domain/a.zig": "pub fn f() void {}",
-                "src/store/tests.zig": "pub fn fixture() void {}",
-                "src/store/tests/access_rules.zig": scan.format(names[0], with_tests),
-                "src/store/tests/round_budget.zig": scan.format(names[1], listing),
-                "src/store/sqlite_tests/schema.zig": "test {}",
-            })
-            store_access_sources(root)
-            (root / "src/store/tests/access_rules.zig").write_text(
-                scan.format(names[0], with_tests.replace('@embedFile("../sqlite_tests/schema.zig")', "")))
-            with self.assertRaisesRegex(ValueError, "queue and fence.*the Store's files are"):
-                store_access_sources(root)
-            (root / "src/store/tests/access_rules.zig").write_text(scan.format(names[0], with_tests))
-            (root / "src/store/tests/round_budget.zig").write_text(scan.format(names[1], listing.replace("../", "")))
-            with self.assertRaisesRegex(ValueError, "round budget.*the Store's files are"):
-                store_access_sources(root)

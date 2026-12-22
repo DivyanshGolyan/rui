@@ -1,0 +1,119 @@
+package run
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestAuxCalls(t *testing.T) {
+	aux := []any{
+		map[string]any{"name": "count", "match": map[string]any{"path": "/v1/messages/count_tokens"}, "max_per_agent": 5},
+		map[string]any{"name": "models", "match": map[string]any{"path": "/v1/models"}, "max_per_agent": 1},
+		map[string]any{"name": "root", "match": map[string]any{"path": "/"}, "max_per_agent": 1},
+		map[string]any{"name": "title", "match": map[string]any{"path": "/v1/messages", "no_tools": true}, "reply_text": "A title", "max_per_agent": 1},
+	}
+	const call = `{"model":"small","messages":[{"role":"user","content":"agent 0 turn 0"}]}`
+	cases := []struct {
+		name, method, path, body string
+		want                     []string
+		status                   int
+	}{
+		{name: "count", method: "POST", path: "/v1/messages/count_tokens?beta=true", body: call, want: []string{`{"input_tokens":`}, status: 200},
+		{name: "models", method: "GET", path: "/v1/models", want: []string{`"data":[{`, `"id":"model-a"`}, status: 200},
+		{name: "head", method: "HEAD", path: "/", status: 200},
+		{name: "title", method: "POST", path: "/v1/messages", body: call, want: []string{`"text":"A title"`, `"model":"small"`, `"stop_reason":"end_turn"`}, status: 200},
+		{name: "streamed title", method: "POST", path: "/v1/messages", body: `{"stream":true,` + call[1:], want: []string{"event: message_stop", `"text":"A ti"`}, status: 200},
+	}
+	dir := t.TempDir()
+	planDir := writePlan(t, dir, 2, 1, testSleep)
+	prof := writeProfile(t, dir, map[string]any{"wire": "anthropic-messages", "route": "/v1/messages", "aux": aux})
+	out := filepath.Join(dir, "out")
+	s := startSession(t, "--plan", planDir, "--harness", prof, "--out", out, "--cpus", "2")
+	listening := s.expect("listening")
+	client := trusting(t, fmt.Sprint(listening["ca_file"]))
+	base := strings.TrimSuffix(fmt.Sprint(listening["url"]), "/v1/messages")
+	send := func(method, path, body string) (int, string) {
+		req, err := http.NewRequest(method, base+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		got, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, string(got)
+	}
+	for _, tc := range cases {
+		status, got := send(tc.method, tc.path, tc.body)
+		for _, want := range tc.want {
+			if status != tc.status || !strings.Contains(got, want) {
+				t.Errorf("%s: %d %s, want %s", tc.name, status, got, want)
+			}
+		}
+	}
+	if status, _ := send("POST", "/api/telemetry", `{"model":"m9","tools":[1],"x":"`+strings.Repeat("y", 400)+`"}`); status != 404 {
+		t.Errorf("undeclared call: %d", status)
+	}
+	f := s.expect("failed")
+	reason := fmt.Sprint(f["reason"])
+	for _, want := range []string{"undeclared call POST /api/telemetry", `model "m9"`, "tools 1", "yyyy"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason %q lacks %q", reason, want)
+		}
+	}
+	if len(reason) > 600 {
+		t.Errorf("reason is %d bytes", len(reason))
+	}
+	s.end()
+	if r := readRun(t, out); r.Calls != 0 || r.AuxCalls != len(cases) {
+		t.Errorf("run.json calls %d aux %d", r.Calls, r.AuxCalls)
+	}
+	rows, err := os.ReadFile(filepath.Join(out, "aux.ndjson"))
+	if err != nil || strings.Count(string(rows), "\n") != len(cases) {
+		t.Errorf("aux.ndjson %v: %s", err, rows)
+	}
+}
+
+func TestAuxOverLimit(t *testing.T) {
+	dir := t.TempDir()
+	planDir := writePlan(t, dir, 1, 1, testSleep)
+	prof := writeProfile(t, dir, map[string]any{"aux": []any{
+		map[string]any{"name": "root", "match": map[string]any{"path": "/"}, "max_per_agent": 1}}})
+	s := startSession(t, "--plan", planDir, "--harness", prof, "--out", filepath.Join(dir, "out"), "--cpus", "2")
+	listening := s.expect("listening")
+	client := trusting(t, fmt.Sprint(listening["ca_file"]))
+	for range 2 {
+		resp, err := client.Head(strings.TrimSuffix(fmt.Sprint(listening["url"]), "responses"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if f := s.expect("failed"); !strings.Contains(fmt.Sprint(f["reason"]), `aux "root" called more than 1 times`) {
+		t.Fatalf("failed = %v", f)
+	}
+	s.end()
+}
+
+func trusting(t *testing.T, caFile string) *http.Client {
+	t.Helper()
+	pem, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(pem)
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+}

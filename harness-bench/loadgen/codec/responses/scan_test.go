@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"harnessbench/loadgen/core"
 )
 
 func TestScanSamples(t *testing.T) {
@@ -26,10 +28,11 @@ func TestScanSamples(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ev, err := Scan(bytes.NewReader(data))
+			req, err := Codec{}.Scan(bytes.NewReader(data))
 			if err != nil {
 				t.Fatalf("Scan: %v", err)
 			}
+			ev := req.Latest()
 			const wantText = "Turn 0: re-run the affected tests for agent-0 and summarize any failures along with the modules they belong to."
 			if ev.UserText != wantText {
 				t.Errorf("UserText = %q, want %q", ev.UserText, wantText)
@@ -58,42 +61,47 @@ func TestScan(t *testing.T) {
 	tests := []struct {
 		name    string
 		body    string
-		want    Evidence
+		want    core.Evidence
 		wantErr string
 	}{
 		{
 			name: "results before the last user item are dropped",
 			body: `{"input":[` + user1 + `,{"type":"function_call_output","call_id":"c0","output":"old"},` +
 				user2 + `,{"type":"function_call_output","call_id":"c1","output":"new"}]}`,
-			want: Evidence{UserText: "second", Results: []Result{{CallID: "c1", Output: "new"}}},
+			want: core.Evidence{UserText: "second", Results: []core.Result{{CallID: "c1", Output: "new"}}},
 		},
 		{
 			name: "echoed function_call item is ignored",
 			body: `{"input":[` + user1 + `,{"type":"function_call","call_id":"c1","name":"bash","arguments":"{}"},` +
 				`{"type":"function_call_output","call_id":"c1","output":"ok"}]}`,
-			want: Evidence{UserText: "first", Results: []Result{{CallID: "c1", Output: "ok"}}},
+			want: core.Evidence{UserText: "first", Results: []core.Result{{CallID: "c1", Output: "ok"}}},
 		},
 		{
 			name: "non-string output keeps its raw JSON text",
 			body: `{"input":[` + user1 + `,{"type":"function_call_output","call_id":"c1","output":{"ok": true}},` +
 				`{"type":"function_call_output","call_id":"c2","output":3}]}`,
-			want: Evidence{UserText: "first", Results: []Result{{CallID: "c1", Output: `{"ok": true}`}, {CallID: "c2", Output: "3"}}},
+			want: core.Evidence{UserText: "first", Results: []core.Result{{CallID: "c1", Output: `{"ok": true}`}, {CallID: "c2", Output: "3"}}},
 		},
 		{
-			name: "user text is the first input_text part",
+			name: "every input_text part is read, the last one is latest",
 			body: `{"input":[{"role":"user","content":[{"type":"input_image","image_url":"x"},` +
 				`{"type":"input_text","text":"hi"},{"type":"input_text","text":"later"}]}]}`,
-			want: Evidence{UserText: "hi"},
+			want: core.Evidence{UserText: "later"},
+		},
+		{
+			name: "string content",
+			body: `{"input":[{"role":"user","content":"hi"}]}`,
+			want: core.Evidence{UserText: "hi"},
 		},
 		{
 			name: "user item without input_text has empty text",
 			body: `{"input":[{"role":"user","content":[]}]}`,
-			want: Evidence{UserText: ""},
+			want: core.Evidence{UserText: ""},
 		},
 		{
 			name: "other top-level keys are skipped and trailing newline is counted",
 			body: `{"model":"m","tools":[{"name":"bash"}],"input":[` + user1 + `]}` + "\n",
-			want: Evidence{UserText: "first"},
+			want: core.Evidence{UserText: "first"},
 		},
 		{
 			name:    "not an object",
@@ -126,8 +134,8 @@ func TestScan(t *testing.T) {
 			wantErr: "no user item",
 		},
 		{
-			name:    "user content is not a list",
-			body:    `{"input":[{"role":"user","content":"hi"}]}`,
+			name:    "user content is neither text nor a list",
+			body:    `{"input":[{"role":"user","content":3}]}`,
 			wantErr: "input item 0",
 		},
 		{
@@ -138,7 +146,7 @@ func TestScan(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ev, err := Scan(strings.NewReader(tc.body))
+			req, err := Codec{}.Scan(strings.NewReader(tc.body))
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error = %v, want one containing %q", err, tc.wantErr)
@@ -148,6 +156,7 @@ func TestScan(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Scan: %v", err)
 			}
+			ev := req.Latest()
 			want := tc.want
 			want.Bytes = len(tc.body)
 			if !reflect.DeepEqual(ev, want) {
@@ -164,7 +173,7 @@ func BenchmarkScan(b *testing.B) {
 	}
 	b.SetBytes(int64(len(data)))
 	for range b.N {
-		if _, err := Scan(bytes.NewReader(data)); err != nil {
+		if _, err := (Codec{}).Scan(bytes.NewReader(data)); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -510,7 +510,7 @@ test "provider interpretation retries clean close but not incomplete framing or 
 pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diagnostics.Evidence {
     var fact: diagnostics.Fact = .{ .effect = .excluded };
     fact.cause = switch (err) {
-        error.ModelImageUnsupported, error.UnsupportedOutputSchemaRoute => .{ .codec = .unsupported_feature },
+        error.UnsupportedOutputSchemaRoute => .{ .codec = .unsupported_feature },
         error.RequestScratchExhausted => .{ .storage = .capacity },
         error.RequestSealFailed, error.InjectedRequestWriteFailure, error.InjectedRequestSealFailure => .{ .storage = .unavailable },
         error.CodecDeclined => if (preparation) |p| decline: {
@@ -531,7 +531,6 @@ pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diag
 pub fn preparationFailureCode(err: anyerror) []const u8 {
     return switch (err) {
         error.OrderedInputLimit => @import("failure_class.zig").ordered_input_limit,
-        error.ModelImageUnsupported => "model_image_input_unsupported",
         error.ResourceExceeded => "resource_exceeded",
         error.ContinuationUnavailable => "continuation_unavailable",
         error.IncompatibleConnection => "incompatible_saved_connection",
@@ -580,6 +579,8 @@ pub const PreparationFaults = struct {
 
 const max_ordered_request_bytes: u64 = 512_000_000;
 const max_replayed_images: u16 = 1500;
+const omitted_for_model = "[Image omitted: this model does not accept images.]";
+const omitted_for_size = "[Image omitted: it is too large for this model.]";
 
 const RequestWriter = struct {
     io: std.Io,
@@ -1292,19 +1293,23 @@ pub const Preparation = struct {
         return switch (part.kind) {
             .text => self.loadItemHeader(.input_text, 0b1),
             .image => |image| image: {
-                try self.admitImage(image.media);
+                if (self.imageOmission(image.media)) |note| {
+                    self.handles[0] = .{ .text = note };
+                    break :image self.loadItemHeader(.input_text, 0b1);
+                }
+                if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
+                self.state.replayed_images += 1;
                 break :image self.loadItemHeader(.{ .input_image = contractValue(codec_abi.ImageMime, image.media.format) }, 0b1);
             },
         };
     }
 
-    fn admitImage(self: *Preparation, media: anytype) !void {
-        if (self.state.image_capability == .unsupported) return error.ModelImageUnsupported;
+    fn imageOmission(self: *Preparation, media: anytype) ?[]const u8 {
+        if (self.state.image_capability == .unsupported) return omitted_for_model;
         if (self.state.routes.binding(self.settings.provider.slice()).imageCostRule(self.settings.model.slice()) == .astra_auto and
             @import("input_media.zig").astraAuto(media.width, media.height) == .impossible)
-            return error.OrderedInputLimit;
-        if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
-        self.state.replayed_images += 1;
+            return omitted_for_size;
+        return null;
     }
 
     fn toolResultItem(self: *Preparation) !Next {
@@ -7806,8 +7811,21 @@ test "canonical ordered Action Resolution background final prefixes the same par
     }
 }
 
+fn omittedPartsForTesting(comptime note: []const u8) []const u8 {
+    return "[{\"type\":\"input_text\",\"text\":\"before\"},{\"type\":\"input_text\",\"text\":\"" ++ note ++ "\"},{\"type\":\"input_text\",\"text\":\"after\"}]";
+}
+
+fn surroundedImageForTesting(bytes: []const u8) [3]OrderedTestPart {
+    return .{ .{ .bytes = "before" }, .{ .bytes = bytes, .kind = .{ .image = .{} } }, .{ .bytes = "after" } };
+}
+
+fn expectImageNoteForTesting(request: []const u8, comptime note: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request, omittedPartsForTesting(note)));
+    try std.testing.expectEqual(null, std.mem.indexOf(u8, request, "input_image"));
+}
+
 test "image model policy checks retained Message and Action inputs" {
-    const image = OrderedTestPart{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } };
+    const image = surroundedImageForTesting(@embedFile("codecs/fixtures/image-input/pixel.png"));
     const text = OrderedTestPart{ .bytes = "plain" };
     for ([_][]const u8{ "gpt-3.5-turbo-0125", "gpt-4.1", "unlisted-image-policy-model" }) |model_name| {
         for (0..3) |producer| {
@@ -7823,14 +7841,16 @@ test "image model policy checks retained Message and Action inputs" {
             try change.configuration.compaction_trigger.value.set("10000");
             try change.configuration.model.value.set(model_name);
             try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
-            try submitOrderedForTesting(&setup, session.slice(), "image-policy-message", if (producer == 1) &.{image} else &.{text});
+            try submitOrderedForTesting(&setup, session.slice(), "image-policy-message", if (producer == 1) &image else &.{text});
             var binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             if (producer == 2) {
                 try proposeOrderedActionsForTesting(&setup, binding, &.{.{ .item_id = "image-item", .call_id = "image-call" }});
                 const action = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-                try settleOrderedForTesting(&setup, action, &.{image});
+                try settleOrderedForTesting(&setup, action, &image);
                 binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             }
+            var first: ?[]u8 = null;
+            defer if (first) |bytes| std.testing.allocator.free(bytes);
             for (0..2) |attempt| {
                 if (attempt != 0) {
                     try setup.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
@@ -7838,14 +7858,14 @@ test "image model policy checks retained Message and Action inputs" {
                     var retry = (try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
                     binding = try retry.permit.consume();
                 }
+                const result = try prepareMemoForTesting(&setup, binding, null, .{});
+                defer std.testing.allocator.free(result.bytes);
                 if (std.mem.eql(u8, model_name, "gpt-3.5-turbo-0125") and producer != 0) {
-                    try std.testing.expectError(error.ModelImageUnsupported, prepareMemoForTesting(&setup, binding, null, .{}));
-                    try std.testing.expectEqualStrings("model_image_input_unsupported", preparationFailureCode(error.ModelImageUnsupported));
-                } else {
-                    const result = try prepareMemoForTesting(&setup, binding, null, .{});
-                    defer std.testing.allocator.free(result.bytes);
-                    try std.testing.expectEqual(producer != 0, std.mem.indexOf(u8, result.bytes, "\"type\":\"input_image\"") != null);
-                }
+                    try expectImageNoteForTesting(result.bytes, omitted_for_model);
+                } else try std.testing.expectEqual(producer != 0, std.mem.indexOf(u8, result.bytes, "\"type\":\"input_image\"") != null);
+                if (first) |bytes| {
+                    try std.testing.expectEqualStrings(bytes, result.bytes);
+                } else first = try std.testing.allocator.dupe(u8, result.bytes);
             }
             try std.testing.expect(!setup.storage.isFenced());
         }
@@ -7853,7 +7873,7 @@ test "image model policy checks retained Message and Action inputs" {
 }
 
 test "image model policy rechecks retained inputs after model switch" {
-    const image = OrderedTestPart{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } };
+    const image = surroundedImageForTesting(@embedFile("codecs/fixtures/image-input/pixel.png"));
     const text = OrderedTestPart{ .bytes = "plain" };
     for ([_][]const u8{ "gpt-3.5-turbo-0125", "gpt-4.1", "unlisted-image-policy-model" }) |model_name| {
         for (0..3) |producer| {
@@ -7861,12 +7881,12 @@ test "image model policy rechecks retained inputs after model switch" {
             try setup.init();
             defer setup.close();
             const session = try setup.configureImagePolicy("image-switch-config");
-            try submitOrderedForTesting(&setup, session.slice(), "image-switch-first", if (producer == 1) &.{image} else &.{text});
+            try submitOrderedForTesting(&setup, session.slice(), "image-switch-first", if (producer == 1) &image else &.{text});
             var binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             if (producer == 2) {
                 try proposeOrderedActionsForTesting(&setup, binding, &.{.{ .item_id = "switch-item", .call_id = "switch-call" }});
                 const action = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-                try settleOrderedForTesting(&setup, action, &.{image});
+                try settleOrderedForTesting(&setup, action, &image);
                 binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             }
             try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, binding, &.{"{\"type\":\"message\",\"id\":\"switch-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"}, "ok");
@@ -7880,13 +7900,21 @@ test "image model policy rechecks retained inputs after model switch" {
             try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
             try setup.submit("image-switch-next", "image-switch-next", session.slice(), "continue");
             binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const result = try prepareMemoForTesting(&setup, binding, null, .{});
+            defer std.testing.allocator.free(result.bytes);
             if (std.mem.eql(u8, model_name, "gpt-3.5-turbo-0125") and producer != 0) {
-                try std.testing.expectError(error.ModelImageUnsupported, prepareMemoForTesting(&setup, binding, null, .{}));
-            } else {
-                const result = try prepareMemoForTesting(&setup, binding, null, .{});
-                defer std.testing.allocator.free(result.bytes);
-                try std.testing.expectEqual(producer != 0, std.mem.indexOf(u8, result.bytes, "\"type\":\"input_image\"") != null);
-            }
+                try expectImageNoteForTesting(result.bytes, omitted_for_model);
+                try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, binding, &.{"{\"type\":\"message\",\"id\":\"switch-text-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"}, "ok");
+                try change.key.set("image-switch-back");
+                try change.configuration.model.value.set("gpt-4.1");
+                try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
+                try setup.submit("image-switch-again", "image-switch-again", session.slice(), "continue");
+                binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const back = try prepareMemoForTesting(&setup, binding, null, .{});
+                defer std.testing.allocator.free(back.bytes);
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, back.bytes, "\"type\":\"input_image\""));
+                try std.testing.expectEqual(null, std.mem.indexOf(u8, back.bytes, omitted_for_model));
+            } else try std.testing.expectEqual(producer != 0, std.mem.indexOf(u8, result.bytes, "\"type\":\"input_image\"") != null);
         }
     }
 }
@@ -7940,7 +7968,7 @@ test "old text request retries unchanged across later image message and final ac
     }
 }
 
-test "Astra image patch limit is enforced for Message and Action inputs on the OpenAI route" {
+test "Astra image patch limit omits oversized Message and Action inputs on the OpenAI route" {
     const fixtures = [_]struct { bytes: []const u8, impossible: bool }{
         .{ .bytes = @embedFile("testing/fixtures/astra-4800x6400.png"), .impossible = false },
         .{ .bytes = @embedFile("testing/fixtures/astra-4801x6400.png"), .impossible = true },
@@ -7977,26 +8005,33 @@ test "Astra image patch limit is enforced for Message and Action inputs on the O
         const configured = try setup.storage.configure(&create, .{});
         try std.testing.expect(configured == .accepted);
         const session = configured.accepted.session;
-        const image = OrderedTestPart{ .bytes = fixture.bytes, .kind = .{ .image = .{} } };
+        const image = surroundedImageForTesting(fixture.bytes);
         const text = OrderedTestPart{ .bytes = "inspect image" };
         stage = "submit";
-        try submitOrderedForTesting(&setup, session.slice(), "astra-boundary-message", if (action_input) &.{text} else &.{image});
+        try submitOrderedForTesting(&setup, session.slice(), "astra-boundary-message", if (action_input) &.{text} else &image);
         stage = "initial admission";
         var binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         if (action_input) {
             stage = "action setup";
             try proposeOrderedActionsForTesting(&setup, binding, &.{.{ .item_id = "astra-item", .call_id = "astra-call" }});
             const result_binding = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-            try settleOrderedForTesting(&setup, result_binding, &.{image});
+            try settleOrderedForTesting(&setup, result_binding, &image);
             binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         }
         stage = "prepare";
+        const prepared = try prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 16384);
+        defer std.testing.allocator.free(prepared.bytes);
         if (route.guarded and fixture.impossible) {
-            try std.testing.expectError(error.OrderedInputLimit, prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 16384));
-            try std.testing.expectEqualStrings("local_ordered_input_limit", preparationFailureCode(error.OrderedInputLimit));
+            try expectImageNoteForTesting(prepared.bytes, omitted_for_size);
+            stage = "retry";
+            try setup.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
+            try store.testing.exec(&setup.storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{binding.operation_id});
+            var retry = (try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
+            binding = try retry.permit.consume();
+            const again = try prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 16384);
+            defer std.testing.allocator.free(again.bytes);
+            try std.testing.expectEqualStrings(prepared.bytes, again.bytes);
         } else {
-            const prepared = try prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 16384);
-            defer std.testing.allocator.free(prepared.bytes);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, prepared.bytes, "\"type\":\"input_image\""));
             try std.testing.expect(std.mem.indexOf(u8, prepared.bytes, "data:image/png;base64,") != null);
         }

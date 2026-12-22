@@ -566,6 +566,7 @@ pub fn build(b: *std.Build) void {
         rsql_table_step.dependOn(&rsql_table.step);
     }
     if (!pr_ci) check_step.dependOn(rsql_table_step);
+    product.addRsqlKeysStep(b);
 
     const full_check_step = b.step(
         "check-full",

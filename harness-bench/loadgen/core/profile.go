@@ -20,6 +20,7 @@ type Profile struct {
 	TLS, HTTP2               bool
 	MaxStreams               int
 	Tools                    map[string]Tool
+	Aux                      []Aux
 	Digest                   string
 }
 
@@ -28,7 +29,7 @@ type profileFile struct {
 	Name      string                     `json:"name"`
 	Wire      string                     `json:"wire"`
 	Transport json.RawMessage            `json:"transport"`
-	Route     string                     `json:"route"`
+	Route     *string                    `json:"route"`
 	Tools     map[string]json.RawMessage `json:"tools"`
 	Aux       []json.RawMessage          `json:"aux"`
 	Users     string                     `json:"users"`
@@ -46,7 +47,9 @@ type toolFile struct {
 	ResultContains *string `json:"result_contains"`
 }
 
-var profileKeys = []string{"version", "name", "wire", "transport", "route", "tools", "aux", "users"}
+var defaultRoutes = map[string]string{"openai-responses": "/responses", "anthropic-messages": "/v1/messages"}
+
+var profileKeys = []string{"version", "name", "wire", "transport", "tools", "aux", "users"}
 
 func LoadProfile(path string) (*Profile, error) {
 	data, err := os.ReadFile(path)
@@ -72,12 +75,10 @@ func parseProfile(data []byte) (*Profile, error) {
 		return nil, fmt.Errorf("version %d is not 1", f.Version)
 	case f.Name == "":
 		return nil, errors.New("name is empty")
-	case f.Wire != "openai-responses":
-		return nil, fmt.Errorf("wire %q is not openai-responses", f.Wire)
-	case f.Route == "":
+	case defaultRoutes[f.Wire] == "":
+		return nil, fmt.Errorf("wire %q is not openai-responses or anthropic-messages", f.Wire)
+	case f.Route != nil && *f.Route == "":
 		return nil, errors.New("route is empty")
-	case len(f.Aux) > 0:
-		return nil, errors.New("aux calls are not supported in version 1")
 	case f.Users != "rui" && f.Users != "line":
 		return nil, fmt.Errorf("users %q is not rui or line", f.Users)
 	case f.Tools == nil:
@@ -90,11 +91,22 @@ func parseProfile(data []byte) (*Profile, error) {
 	if tr.MaxStreams < 1 {
 		return nil, errors.New("transport max_streams must be at least 1")
 	}
+	if tr.HTTP2 && !tr.TLS {
+		return nil, errors.New("transport http2 needs tls")
+	}
 	p := &Profile{
-		Name: f.Name, Wire: f.Wire, Route: f.Route, Users: f.Users,
+		Name: f.Name, Wire: f.Wire, Route: defaultRoutes[f.Wire], Users: f.Users,
 		TLS: tr.TLS, HTTP2: tr.HTTP2, MaxStreams: tr.MaxStreams,
 		Tools: map[string]Tool{},
 	}
+	if f.Route != nil {
+		p.Route = *f.Route
+	}
+	aux, err := parseAux(f.Aux, p.Route)
+	if err != nil {
+		return nil, err
+	}
+	p.Aux = aux
 	for kind, raw := range f.Tools {
 		t, err := parseTool(raw)
 		if err != nil {
@@ -113,7 +125,7 @@ func parseTool(raw json.RawMessage) (Tool, error) {
 	if f.Name == "" {
 		return Tool{}, errors.New("name is empty")
 	}
-	noValue := func(string) (string, error) { return "", nil }
+	noValue := func(string, bool) (string, error) { return "", nil }
 	if _, err := expand(f.Arguments, noValue); err != nil {
 		return Tool{}, err
 	}
@@ -131,18 +143,24 @@ func (t Tool) Render(a *Action) (string, error) {
 	if a == nil {
 		return "", errors.New("no action to render")
 	}
-	return expand(t.Arguments, func(key string) (string, error) {
-		raw, err := actionValue(a, key)
+	return expand(t.Arguments, func(key string, raw bool) (string, error) {
+		value, err := actionValue(a, key)
 		if err != nil {
 			return "", err
 		}
-		return canonicalJSON(raw)
+		if raw {
+			return unquotedJSON(key, value)
+		}
+		return canonicalJSON(value)
 	})
 }
 
 func (t Tool) check(a *Action) error {
-	_, err := expand(t.Arguments, func(key string) (string, error) {
-		_, err := actionValue(a, key)
+	_, err := expand(t.Arguments, func(key string, raw bool) (string, error) {
+		value, err := actionValue(a, key)
+		if err == nil && raw {
+			_, err = unquotedJSON(key, value)
+		}
 		return "", err
 	})
 	return err
@@ -156,7 +174,7 @@ func actionValue(a *Action, key string) (json.RawMessage, error) {
 	return raw, nil
 }
 
-func expand(template string, lookup func(key string) (string, error)) (string, error) {
+func expand(template string, lookup func(key string, raw bool) (string, error)) (string, error) {
 	var out strings.Builder
 	for {
 		i := strings.Index(template, "${")
@@ -170,11 +188,11 @@ func expand(template string, lookup func(key string) (string, error)) (string, e
 		if j < 0 {
 			return "", errors.New("unclosed ${ in arguments")
 		}
-		key := rest[:j]
+		key, raw := strings.CutSuffix(rest[:j], "|raw")
 		if !validKey(key) {
-			return "", fmt.Errorf("${%s} is not a key name", key)
+			return "", fmt.Errorf("${%s} is not a key name", rest[:j])
 		}
-		v, err := lookup(key)
+		v, err := lookup(key, raw)
 		if err != nil {
 			return "", err
 		}
@@ -209,4 +227,16 @@ func canonicalJSON(raw json.RawMessage) (string, error) {
 		return "", err
 	}
 	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+func unquotedJSON(key string, raw json.RawMessage) (string, error) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", fmt.Errorf("${%s|raw} needs a string", key)
+	}
+	quoted, err := canonicalJSON(raw)
+	if err != nil {
+		return "", err
+	}
+	return quoted[1 : len(quoted)-1], nil
 }

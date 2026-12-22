@@ -9,7 +9,7 @@ import (
 )
 
 const usage = "usage: loadgen run --plan DIR --harness FILE --out DIR [--cpus N]\n" +
-	"       loadgen null --socket PATH --url URL --ca FILE [--preamble-bytes N] [--fault NAME[=AGENT]]"
+	"       loadgen null --socket PATH --url URL --ca FILE [--preamble-bytes N] [--settle] [--work-dir DIR] [--fault NAME[=AGENT]]"
 
 func main() {
 	if len(os.Args) < 2 {

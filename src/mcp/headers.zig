@@ -1,5 +1,4 @@
 const std = @import("std");
-const http1 = @import("http1").request;
 const Parser = @import("http1").Parser;
 const document = @import("../codecs/json_document.zig");
 
@@ -30,7 +29,7 @@ pub const Head = struct {
     }
 
     pub fn add(self: *Head, writer: *std.Io.Writer, name: []const u8, value: []const u8, sensitive: bool) Error!void {
-        if (!Parser.isToken(name) or !http1.isFieldValue(value)) return error.InvalidField;
+        if (!Parser.isToken(name) or !Parser.isFieldValue(value)) return error.InvalidField;
         if (self.len == self.fields.len) return error.InvalidField;
         const name_at = writer.end;
         for (name) |byte| try writer.writeByte(std.ascii.toLower(byte));
@@ -54,7 +53,7 @@ pub fn writeValue(head: *Head, writer: *std.Io.Writer, name: []const u8, value: 
 }
 
 fn isPlain(value: []const u8) bool {
-    if (!http1.isFieldValue(value)) return false;
+    if (!Parser.isFieldValue(value)) return false;
     return !(std.mem.startsWith(u8, value, sentinel_prefix) and std.mem.endsWith(u8, value, sentinel_suffix));
 }
 

@@ -685,6 +685,12 @@ def store_read_cases(state):
         before = invoke(home, "request", "read-result", "--store", store, "--key", "store-read-message")
         assert before.returncode == 5 and before.stdout == "", before
         assert json.loads(before.stderr.splitlines()[0])["error"]["code"] == "result_not_ready", before
+
+        def search_indexed():
+            page = fixture.command("session", "search", "queued", "--store", store, "--json")
+            return page["status"] == "ready" and not page["catching_up"]
+
+        fixture.wait_for(search_indexed, "queued message indexed for search")
         fixture.stop_host(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
             database.execute("PRAGMA wal_checkpoint(TRUNCATE)")

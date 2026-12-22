@@ -78,7 +78,8 @@ There is no durable-history limit.
 
 #### Ordered Message and Tool Result input
 
-Image capability is an admission check, not request content, so a later fact update may change whether a retry proceeds without changing its frozen bytes; this deliberately differs from #1472's instruction to freeze policy facts.
+Image capability is read from the current catalog when a request is built, so a retry after a catalog update may render an image differently; this deliberately differs from #1472's instruction to freeze policy facts.
+An image the model cannot use is sent as a text note in its place, and stored history keeps the image.
 
 #### Adapter historical reads
 

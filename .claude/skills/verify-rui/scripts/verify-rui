@@ -166,10 +166,6 @@ class Run:
         return self.evidence / "terms" / name
 
 
-def store_arg(run):
-    return ["--store", str(run.store)]
-
-
 def cmd_build(args):
     jobs = os.environ.get("RUI_BUILD_JOBS", str(os.cpu_count() or 1))
     if not re.fullmatch(r"[0-9]+", jobs) or int(jobs) < 1:

@@ -346,7 +346,6 @@ pub const GraphqlRequest = union(enum) {
     forum: Forum,
     review_threads: ReviewThreads,
     merge_queue: watch.PrKey,
-    discussion: @import("github_discussion_request.zig").Request,
     workflow_rollup: struct { pr: watch.PrKey, rollup: workflow_requests.Rollup },
 };
 
@@ -367,7 +366,6 @@ fn readGraphqlAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret
         .review_threads => |query| try query.body(allocator),
         .forum => |query| try query.body(allocator),
         .merge_queue => |pr| try mergeQueueBody(allocator, pr),
-        .discussion => |query| try query.body(allocator),
         .workflow_rollup => |query| try query.rollup.body(allocator, query.pr),
     };
     defer secrets.wipeAndFree(allocator, body, .fromByteUnits(1), @returnAddress());

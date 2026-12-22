@@ -28,7 +28,7 @@ func TestAssessSeparatesGeneratorLatenessFromSubmitWait(t *testing.T) {
 				ready := due + tc.readyLate
 				users = append(users, &userRow{Agent: agent, DueNs: due, ReadyNs: ready, SubmittedNs: ready + tc.queued})
 			}
-			h := assess(nil, users, &sampler{})
+			h := assess(nil, users, &sampler{}, timingLimits)
 			if h.Verdict != tc.verdict {
 				t.Fatalf("verdict = %q with reasons %v, want %q", h.Verdict, h.Reasons, tc.verdict)
 			}
@@ -42,5 +42,41 @@ func TestAssessSeparatesGeneratorLatenessFromSubmitWait(t *testing.T) {
 				t.Errorf("submit_queued_p99_ns = %d, want %d", h.Measured.SubmitQueuedP99Ns, tc.queuedP99Ns)
 			}
 		})
+	}
+}
+
+func TestAssessIgnoresUnfinishedRows(t *testing.T) {
+	calls := []*callRow{{}}
+	users := []*userRow{{DueNs: 1e9}}
+	h := assess(calls, users, &sampler{}, timingLimits)
+	if h.Verdict != "valid" || h.Measured != (measuredOut{}) {
+		t.Fatalf("health = %+v, want rows with no timings left out", h)
+	}
+}
+
+func TestAssessIgnoresHistory(t *testing.T) {
+	const late = int64(1e9)
+	calls := []*callRow{{History: true, dispatchNs: late, timing: timing{SelfLateNs: late, BlockedNs: late}}}
+	users := []*userRow{{History: true, ReadyNs: late, SubmittedNs: 2 * late}}
+	h := assess(calls, users, &sampler{}, timingLimits)
+	if h.Verdict != "valid" || h.Measured != (measuredOut{}) {
+		t.Fatalf("health = %+v, want history left out", h)
+	}
+}
+
+func TestALateGeneratorIsStillGoodEnoughForABreakingPoint(t *testing.T) {
+	tests := []struct {
+		late           int64
+		valid, precise bool
+	}{
+		{4e6, true, true},
+		{7e6, true, false},
+		{60e6, false, false},
+	}
+	for _, c := range tests {
+		h := assess([]*callRow{{timing: timing{ReceivedNs: 1, SelfLateNs: c.late}}}, nil, &sampler{}, breakingLimits)
+		if (h.Verdict == "valid") != c.valid || h.Precise != c.precise {
+			t.Errorf("%d ns late: verdict %s, precise %v", c.late, h.Verdict, h.Precise)
+		}
 	}
 }
