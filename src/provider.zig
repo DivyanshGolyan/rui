@@ -740,23 +740,26 @@ const HeaderContext = struct {
     observed: Observed = .{},
     turn_state: ?TurnStateKey = null,
     turn_state_seen: bool = false,
-    successful_block: bool = false,
-    retry_after_ms: u64 = 0,
-    retry_after_deadline_ms: i64 = 0,
-    has_retry_after_ms: bool = false,
-    has_retry_after_deadline_ms: bool = false,
+    final_status: u16 = 0,
+    should_retry: ?bool = null,
+    delay_ms: ?u64 = null,
+    deadline_ms: ?i64 = null,
+    retry_after_ms: ?u64 = null,
     local_failure: bool = false,
 
-    fn retryAfterMs(self: *const HeaderContext) ?u64 {
-        return if (self.has_retry_after_ms) self.retry_after_ms else null;
-    }
-
-    fn retryAfterDeadlineMs(self: *const HeaderContext) ?i64 {
-        return if (self.has_retry_after_deadline_ms) self.retry_after_deadline_ms else null;
+    fn outcome(self: *const HeaderContext, cause: transport_policy.Cause, status: ?u16) error{InvalidHttpEvidence}!transport_policy.TransferOutcome {
+        return transport_policy.outcome(.{
+            .cause = cause,
+            .status = status,
+            .headers_local_failure = self.local_failure,
+            .should_retry = self.should_retry,
+            .retry_after_ms = self.retry_after_ms orelse self.delay_ms,
+            .retry_after_deadline_ms = if (self.retry_after_ms == null) self.deadline_ms else null,
+        });
     }
 
     fn block(self: *HeaderContext, kind: @FieldType(http.Head, "kind"), status: u16) void {
-        self.successful_block = kind == .final and status >= 200 and status < 300;
+        self.final_status = if (kind == .final) status else 0;
     }
 
     fn field(self: *HeaderContext, names: *const codec_abi.ObservedHeaders, turn_state_sink: ?TurnStateSink, name: []const u8, raw: []const u8, now_seconds: i64) error{ InvalidValue, OutOfMemory }!void {
@@ -764,19 +767,22 @@ const HeaderContext = struct {
         // RFC 9113 8.2.1: field names are lowercase, and nghttp2 enforces it.
         if (std.mem.eql(u8, name, "retry-after")) {
             if (transport_policy.parseRetryAfter(value, now_seconds)) |constraint| switch (constraint) {
-                .delay_ms => |delay| {
-                    self.retry_after_ms = @max(self.retry_after_ms, delay);
-                    self.has_retry_after_ms = true;
-                },
-                .deadline_ms => |deadline| {
-                    self.retry_after_deadline_ms = @max(self.retry_after_deadline_ms, deadline);
-                    self.has_retry_after_deadline_ms = true;
-                },
+                .delay_ms => |delay| self.delay_ms = @max(self.delay_ms orelse 0, delay),
+                .deadline_ms => |deadline| self.deadline_ms = @max(self.deadline_ms orelse 0, deadline),
             };
             return;
         }
+        if (self.final_status != 0 and std.mem.eql(u8, name, "retry-after-ms")) {
+            if (transport_policy.parseRetryAfterMs(value, now_seconds)) |delay| self.retry_after_ms = @max(self.retry_after_ms orelse 0, delay);
+            return;
+        }
+        if (self.final_status != 0 and std.mem.eql(u8, name, "x-should-retry")) {
+            if (std.mem.eql(u8, value, "false")) self.should_retry = false;
+            if (std.mem.eql(u8, value, "true") and self.should_retry == null) self.should_retry = true;
+            return;
+        }
         if (names.turn_state.len != 0 and std.mem.eql(u8, name, names.turn_state)) {
-            if (!self.successful_block or self.turn_state_seen) return;
+            if (self.final_status < 200 or self.final_status >= 300 or self.turn_state_seen) return;
             self.turn_state_seen = true;
             if (value.len == 0 or value.len > max_turn_state_bytes) return;
             for (value) |byte| if (byte < 0x20 or byte > 0x7e) return;
@@ -956,13 +962,7 @@ pub const Transfer = struct {
 
     fn outcome(self: *const Transfer) error{InvalidHttpEvidence}!transport_policy.TransferOutcome {
         const end = self.stream.end().?;
-        return transport_policy.outcome(.{
-            .cause = policyCause(end.cause),
-            .status = self.stream.status(),
-            .headers_local_failure = self.headers.local_failure,
-            .retry_after_ms = self.headers.retryAfterMs(),
-            .retry_after_deadline_ms = self.headers.retryAfterDeadlineMs(),
-        });
+        return self.headers.outcome(policyCause(end.cause), self.stream.status());
     }
 
     pub fn takeResponse(self: *Transfer) SealedResponse {
@@ -1346,18 +1346,57 @@ fn observeLines(context: *HeaderContext, names: *const codec_abi.ObservedHeaders
     }
 }
 
-test "duplicate Retry-After headers retain both independent constraints" {
-    var context: HeaderContext = .{};
-    try observeLines(&context, &.{}, null, &.{
-        "retry-after: 12",
-        "retry-after: Tue, 14 Nov 2023 22:13:21 GMT",
-        "retry-after: 3",
-        "retry-after: 9223372036854775",
-        "retry-after: Tue, 14 Nov 2023 22:13:19 GMT",
-        "retry-after: invalid",
-    });
-    try std.testing.expectEqual(@as(?u64, 12_000), context.retryAfterMs());
-    try std.testing.expectEqual(@as(?i64, 1_700_000_001_000), context.retryAfterDeadlineMs());
+test "retry directives override the default for HTTP errors only" {
+    const cases = [_]struct { status: u16, lines: []const []const u8, want: transport_policy.Disposition }{
+        .{ .status = 503, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
+        .{ .status = 429, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
+        .{ .status = 400, .lines = &.{"x-should-retry: true"}, .want = .temporary_http },
+        .{ .status = 200, .lines = &.{"x-should-retry: true"}, .want = .success },
+        .{ .status = 302, .lines = &.{"x-should-retry: true"}, .want = .permanent_http },
+        .{ .status = 503, .lines = &.{"x-should-retry: 0"}, .want = .temporary_http },
+        .{ .status = 400, .lines = &.{"x-should-retry: yes"}, .want = .permanent_http },
+        .{ .status = 503, .lines = &.{ "x-should-retry: false", "x-should-retry: true" }, .want = .permanent_http },
+        .{ .status = 400, .lines = &.{ "x-should-retry: true", "x-should-retry: false" }, .want = .permanent_http },
+    };
+    for (cases) |case| {
+        var context: HeaderContext = .{};
+        try observeLines(&context, &.{}, null, &.{ ":status 103", "x-should-retry: false" });
+        context.block(.final, case.status);
+        try observeLines(&context, &.{}, null, case.lines);
+        const result = try context.outcome(.complete, case.status);
+        try std.testing.expectEqual(case.want, result.transport_finished.disposition);
+    }
+}
+
+test "Retry-After-Ms takes precedence over Retry-After seconds and dates in either order" {
+    const date = "retry-after: Tue, 14 Nov 2023 22:13:21 GMT";
+    const cases = [_]struct { lines: []const []const u8, delay: ?u64 = null, deadline: ?i64 = null }{
+        .{ .lines = &.{"retry-after-ms: 30000"}, .delay = 30_000 },
+        .{ .lines = &.{ "retry-after-ms: 30000", "retry-after-ms: 1" }, .delay = 30_000 },
+        .{ .lines = &.{ "retry-after: 60", "retry-after-ms: 1234" }, .delay = 1234 },
+        .{ .lines = &.{ "retry-after-ms: 1234", "retry-after: 60" }, .delay = 1234 },
+        .{ .lines = &.{ date, "retry-after-ms: 0" }, .delay = 0 },
+        .{ .lines = &.{ "retry-after-ms: 0", date }, .delay = 0 },
+        .{ .lines = &.{ "retry-after-ms: 1_0", date }, .deadline = 1_700_000_001_000 },
+        .{ .lines = &.{ "retry-after: 2", "retry-after-ms: 9223372036854775807" }, .delay = 2000 },
+        .{ .lines = &.{ "retry-after-ms: -1", "retry-after-ms: +2", "retry-after-ms: 1.5", "retry-after-ms: invalid" } },
+        .{ .lines = &.{
+            "retry-after: 12",
+            date,
+            "retry-after: 3",
+            "retry-after: 9223372036854775",
+            "retry-after: Tue, 14 Nov 2023 22:13:19 GMT",
+            "retry-after: invalid",
+        }, .delay = 12_000, .deadline = 1_700_000_001_000 },
+    };
+    for (cases) |case| {
+        var context: HeaderContext = .{};
+        context.block(.final, 429);
+        try observeLines(&context, &.{}, null, case.lines);
+        const evidence = (try context.outcome(.complete, 429)).transport_finished;
+        try std.testing.expectEqual(case.delay, evidence.retry_after_ms);
+        try std.testing.expectEqual(case.deadline, evidence.retry_after_deadline_ms);
+    }
 }
 
 test "response observations use caller-selected names and reject contradictions" {
