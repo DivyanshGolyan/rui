@@ -710,21 +710,17 @@ fn eventOf(ordinal: u64, scratch: *InterpretScratch, data: []const u8, indices: 
     try scratch.reader.read(data, &scratch.scan);
     const scan = &scratch.scan;
     if (scan.value(.@"error").count != 0) return .failed;
-    var meta = try metaOf(scan);
+    const meta = try metaOf(scan);
     const steps = try Steps.of(scan);
     const total = steps.total();
-    if (total == 0) {
-        meta.id = nonEmptyRange(meta.id);
-        meta.model = nonEmptyRange(meta.model);
-        return .{ .chunk = .{ .meta = meta, .step = null } };
-    }
+    if (total == 0) return .{ .chunk = .{ .meta = meta, .step = null } };
     return .{ .chunk = .{ .meta = meta, .step = .{ .what = try steps.at(scan, ordinal, indices), .last = ordinal + 1 == total } } };
 }
 
 fn metaOf(scan: *const Scan) anyerror!Meta {
-    const id = try scan.value(.id).optionalString();
+    const id = try nonEmpty(scan.value(.id));
     if (id) |range| if (range.length > max_id_bytes) return reasonError(.provider_value_too_long);
-    const model = try scan.value(.model).optionalString();
+    const model = try nonEmpty(scan.value(.model));
     if (model) |range| if (range.length > codec_abi.max_model_bytes) return reasonError(.provider_value_too_long);
     if (scan.value(.choice).count > 1) return reasonError(.invalid_provider_index);
     if (try scan.value(.choice_index).once()) |index| if (index.plainCount() != 0) return reasonError(.invalid_provider_index);
@@ -1211,6 +1207,11 @@ test "CC-6 each chunk's steps close and open whole documents, one step per pass,
             .documents = &.{ "{\"type\":\"text\",\"text\":\"Hi\"}", completedText("stop", "null") },
         },
         .{
+            .name = "an empty identity on content",
+            .chunks = &.{ role_chunk, "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}", stop_chunk, done_marker },
+            .documents = &.{ "{\"type\":\"text\",\"text\":\"Hi\"}", completedText("stop", "null") },
+        },
+        .{
             .name = "usage without identity after the finish",
             .chunks = &.{ stop_chunk, "{\"choices\":[],\"usage\":" ++ reported_usage ++ "}", done_marker },
             .documents = &.{completedText("stop", reported_usage)},
@@ -1218,7 +1219,7 @@ test "CC-6 each chunk's steps close and open whole documents, one step per pass,
         .{
             .name = "an empty identity on the finish itself",
             .chunks = &.{ role_chunk, "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}", done_marker },
-            .documents = &.{"{\"type\":\"rui.completed\",\"id\":\"\",\"model\":\"\",\"finish_reason\":\"stop\",\"usage\":null}"},
+            .documents = &.{completedText("stop", "null")},
         },
         .{
             .name = "refusal",
