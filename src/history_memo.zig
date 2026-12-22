@@ -290,9 +290,10 @@ pub const Table = struct {
     pub fn appendChunk(self: *Table, io: std.Io, write: *Write, bytes: []const u8) !void {
         std.debug.assert(bytes.len <= write.memo.length - write.written);
         write.hasher.update(bytes);
-        try write.file.writePositionalAll(io, bytes, write.written);
+        const offset = write.written;
         write.written += bytes.len;
         self.reserved -= bytes.len;
+        try write.file.writePositionalAll(io, bytes, offset);
     }
 
     pub fn commit(self: *Table, io: std.Io, write: *Write) void {
