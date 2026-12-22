@@ -1,5 +1,6 @@
 const std = @import("std");
 const json = @import("json.zig");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Error = json.Error;
 
@@ -148,6 +149,138 @@ pub fn writeString(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error
     }
     try writer.writeAll(text[start..]);
     try writer.writeByte('"');
+}
+
+pub const Meaning = struct {
+    path: [json.max_depth + 1][32]u8,
+    position: [json.max_depth + 1]u64,
+    key_digest: [32]u8,
+    number_start: usize,
+    bytes: []const u8,
+    sum: u256,
+
+    const Tag = enum(u8) { member, element, object, array, string, number, literal };
+
+    pub fn digest(self: *Meaning, object: []const u8) [32]u8 {
+        self.bytes = object;
+        self.sum = 0;
+        var reader: json.Reader = undefined;
+        reader.read(object, self) catch unreachable;
+        var out: [32]u8 = undefined;
+        std.mem.writeInt(u256, &out, self.sum, .little);
+        return out;
+    }
+
+    pub fn key(self: *Meaning, reader: *json.Reader, _: u8) void {
+        var hash: Sha256 = .init(.{});
+        self.decoded(&hash, reader);
+        self.key_digest = hash.finalResult();
+    }
+
+    pub fn begin(self: *Meaning, reader: *json.Reader, value: json.Kind, depth: u8) void {
+        if (depth == 0) {
+            self.path[0] = @splat(0);
+        } else {
+            var hash: Sha256 = .init(.{});
+            hash.update(&self.path[depth - 1]);
+            if (reader.inArray(depth)) {
+                hash.update(&.{@backingInt(Tag.element)});
+                hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, self.position[depth - 1])));
+                self.position[depth - 1] += 1;
+            } else {
+                hash.update(&.{@backingInt(Tag.member)});
+                hash.update(&self.key_digest);
+            }
+            self.path[depth] = hash.finalResult();
+        }
+        switch (value) {
+            .object, .array => {
+                self.position[depth] = 0;
+                var hash = self.leaf(depth, if (value == .object) .object else .array);
+                self.add(&hash);
+            },
+            .number => self.number_start = @intCast(reader.offset),
+            .string, .literal => {},
+        }
+    }
+
+    pub fn end(self: *Meaning, reader: *json.Reader, value: json.Kind, depth: u8) void {
+        var hash: Sha256 = undefined;
+        switch (value) {
+            .object, .array => return,
+            .string => {
+                hash = self.leaf(depth, .string);
+                self.decoded(&hash, reader);
+            },
+            .number => {
+                hash = self.leaf(depth, .number);
+                hash.update(self.bytes[self.number_start..@intCast(reader.offset)]);
+            },
+            .literal => {
+                hash = self.leaf(depth, .literal);
+                hash.update(&.{@backingInt(reader.literalValue())});
+            },
+        }
+        self.add(&hash);
+    }
+
+    fn leaf(self: *const Meaning, depth: u8, tag: Tag) Sha256 {
+        var hash: Sha256 = .init(.{});
+        hash.update(&self.path[depth]);
+        hash.update(&.{@backingInt(tag)});
+        return hash;
+    }
+
+    fn add(self: *Meaning, hash: *Sha256) void {
+        self.sum +%= std.mem.readInt(u256, &hash.finalResult(), .little);
+    }
+
+    fn decoded(self: *const Meaning, hash: *Sha256, reader: *const json.Reader) void {
+        var sink: HashSink = .{ .hash = hash };
+        json.decodeContents(slice(self.bytes, reader.string()), &sink);
+    }
+
+    const HashSink = struct {
+        hash: *Sha256,
+
+        pub fn append(self: *HashSink, bytes: []const u8, _: ?u21) void {
+            self.hash.update(bytes);
+        }
+    };
+};
+
+test "a meaning digest ignores spelling, spacing and member order, and nothing else" {
+    const equal = [_][2][]const u8{
+        .{ "{\"a\":1,\"b\":[2,3]}", " { \"b\" : [ 2 , 3 ] , \"a\" : 1 } " },
+        .{ "{\"a\":{\"b\":{},\"c\":[]}}", "{\"a\":{\"c\":[\n],\"b\":{\t}}}" },
+        .{ "{\"key\":\"é/\\n\"}", "{\"k\\u0065y\":\"\\u00e9\\/\\u000a\"}" },
+        .{ "{\"a\":[{\"x\":true,\"y\":null}]}", "{\"a\":[{\"y\":null,\"x\":true}]}" },
+    };
+    const unequal = [_][2][]const u8{
+        .{ "{\"a\":[1,2]}", "{\"a\":[2,1]}" },
+        .{ "{\"a\":1}", "{\"b\":1}" },
+        .{ "{\"a\":1}", "{\"a\":1,\"b\":null}" },
+        .{ "{\"a\":\"x\"}", "{\"a\":\"y\"}" },
+        .{ "{\"a\":\"1\"}", "{\"a\":1}" },
+        .{ "{\"a\":\"true\"}", "{\"a\":true}" },
+        .{ "{\"a\":true}", "{\"a\":false}" },
+        .{ "{\"a\":false}", "{\"a\":null}" },
+        .{ "{\"a\":1}", "{\"a\":1.0}" },
+        .{ "{\"a\":10}", "{\"a\":1e1}" },
+        .{ "{\"a\":[]}", "{\"a\":{}}" },
+        .{ "{\"a\":[]}", "{}" },
+        .{ "{\"a\":[[1],2]}", "{\"a\":[[1,2]]}" },
+        .{ "{\"a\":{\"b\":1},\"c\":{}}", "{\"a\":{},\"c\":{\"b\":1}}" },
+        .{ "{\"a\":[{\"x\":1},{\"y\":2}]}", "{\"a\":[{\"y\":2},{\"x\":1}]}" },
+        .{ "{\"a\":1,\"a\":1}", "{\"a\":1}" },
+    };
+    var meaning: Meaning = undefined;
+    inline for (.{ .{ &equal, true }, .{ &unequal, false } }) |table| {
+        for (table[0]) |pair| {
+            errdefer std.debug.print("{s} and {s}\n", .{ pair[0], pair[1] });
+            try std.testing.expectEqual(table[1], std.mem.eql(u8, &meaning.digest(pair[0]), &meaning.digest(pair[1])));
+        }
+    }
 }
 
 test "members and items walk a checked message without copying it" {
