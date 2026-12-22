@@ -628,7 +628,7 @@ pub fn Run(comptime T: type) type {
                     const self: *Self = @ptrCast(@alignCast(item.run));
                     if (!item.began) return;
                     self.deinit();
-                    self.answer = self.entry.finishSessionRead(T.Ordinary, self.outcome);
+                    self.answer = self.entry.finishRead(T, self.t, self.outcome);
                     self.entry.release();
                 }
             };

@@ -5203,6 +5203,12 @@ pub const Entry = struct {
         };
     }
 
+    pub fn finishRead(self: Entry, comptime T: type, query: *const T, result: anytype) SessionRead(@TypeOf(result)) {
+        comptime std.debug.assert(T.commit == .none);
+        if (@hasDecl(T, "storeWideDamage") and query.storeWideDamage()) return self.finish(T.Ordinary, result);
+        return self.finishSessionRead(T.Ordinary, result);
+    }
+
     pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         const names = @typeInfo(@typeInfo(Result).error_union.error_set).error_set.error_names;

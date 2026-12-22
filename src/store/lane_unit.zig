@@ -54,7 +54,8 @@ const Bash = struct {
 
     fn begin(step: *Step) bool {
         const b = of(step);
-        b.entry = core.enter(@ptrCast(@alignCast(step.context)), .none) catch |err| {
+        const lane: *Lane = @ptrCast(@alignCast(step.context));
+        b.entry = core.enter(lane, .none) catch |err| {
             b.result = err;
             return false;
         };
@@ -333,8 +334,9 @@ pub const Unit = struct {
         const count = try source.window.fills(start, into);
         assert(count != 0);
         u.select(.arguments);
-        u.work.arguments = .{ .entry = try core.enter(u.lane, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
+        const lane = u.lane;
         const a = &u.work.arguments;
+        a.* = .{ .entry = try core.enter(lane, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
         a.reader.initResumable(&a.entry);
         a.reader.sendRaw(@intCast(source.window.content_id), start, count);
         u.enterPhase(.arguments);
