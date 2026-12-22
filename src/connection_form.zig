@@ -347,48 +347,50 @@ pub const State = struct {
         const find = self.check == .finding or self.rules.len == 0;
         self.check = .{ .observed = .{ .result = result, .found = false } };
         if (!find or self.format == null) return;
-        var scores: [RequestFormat.labels.len]usize = @splat(0);
-        for (result.rows()) |*request| {
-            if (request.answer == .accepted) scores[@backingInt(RequestFormat.of(request.codec))] += 1;
-        }
-        var base = self.format.?;
-        for (std.enums.values(RequestFormat)) |format| {
-            if (scores[@backingInt(format)] > scores[@backingInt(base)]) base = format;
-        }
-        if (scores[@backingInt(base)] == 0) return;
-        var rules: std.ArrayList(Rule) = .empty;
-        var prior: []const Rule = self.rules;
-        while (prior.len > 0) {
-            var n: usize = 1;
-            if (prior[0].assignment) |group| {
-                while (n < prior.len and prior[n].assignment == group and prior[n].dialect == prior[0].dialect) n += 1;
-            }
-            for (result.rows()) |*request| {
-                if (request.answer != .accepted and matching(prior[0..n], request.model.slice()) != null) {
-                    try rules.appendSlice(a, prior[0..n]);
-                    break;
-                }
-            }
-            prior = prior[n..];
-        }
-        var inserted: usize = 0;
-        for (result.rows()) |*request| {
+        var owners: [frame.max_groups]?usize = @splat(null);
+        for (result.rows(), 0..) |*request, i| {
             if (request.answer != .accepted) continue;
-            const id = request.model.slice();
-            if (RequestFormat.of(request.codec) == (matching(rules.items[inserted..], id) orelse base)) continue;
-            const prefix = Rule.group(id).len;
-            const pattern = if (prefix == id.len or prefix == 0) try a.dupe(u8, id) else try std.fmt.allocPrint(a, "{s}*", .{id[0 .. prefix + 1]});
-            try rules.insert(a, inserted, .{ .pattern = pattern, .dialect = request.codec });
-            inserted += 1;
+            owners[i] = route(self.rules, request.model.slice());
+            self.check.observed.found = true;
         }
-        self.format = base;
+        if (!self.check.observed.found) return;
+
+        var rules: std.ArrayList(Rule) = .empty;
+        for (0..self.rules.len + 1) |owner| {
+            const fallback = owner == self.rules.len;
+            var format = if (fallback) self.format.? else RequestFormat.of(self.rules[owner].dialect);
+            var scores: [RequestFormat.labels.len]usize = @splat(0);
+            var samples: usize = 0;
+            for (result.rows(), 0..) |*request, i| {
+                if (owners[i] != owner) continue;
+                scores[@backingInt(RequestFormat.of(request.codec))] += 1;
+                samples += 1;
+            }
+            for (std.enums.values(RequestFormat)) |candidate| {
+                const votes = scores[@backingInt(candidate)];
+                if (votes > scores[@backingInt(format)] and (self.rules.len == 0 or votes == samples)) format = candidate;
+            }
+            for (result.rows(), 0..) |*request, i| {
+                if (owners[i] != owner or RequestFormat.of(request.codec) == format) continue;
+                const id = request.model.slice();
+                const prefix = Rule.group(id).len;
+                const pattern = if (!fallback or prefix == id.len or prefix == 0) try a.dupe(u8, id) else try std.fmt.allocPrint(a, "{s}*", .{id[0 .. prefix + 1]});
+                try rules.append(a, .{ .pattern = pattern, .dialect = self.codec(RequestFormat.of(request.codec)) });
+            }
+            if (fallback) {
+                self.format = format;
+            } else {
+                var rule = self.rules[owner];
+                if (RequestFormat.of(rule.dialect) != format) rule.dialect = self.codec(format);
+                try rules.append(a, rule);
+            }
+        }
         self.rules = rules.items;
-        self.check.observed.found = true;
     }
 
-    fn matching(rules: []const Rule, model: []const u8) ?RequestFormat {
-        for (rules) |rule| if (connection.globMatch(rule.pattern, model)) return RequestFormat.of(rule.dialect);
-        return null;
+    fn route(rules: []const Rule, model: []const u8) usize {
+        for (rules, 0..) |rule, i| if (connection.globMatch(rule.pattern, model)) return i;
+        return rules.len;
     }
 
     fn dialectChange(self: *const State) ?connection.Codec {
@@ -533,44 +535,66 @@ test "connection inference uses only accepted answers, preferring the current fo
             try state.observe(arena.allocator(), failed);
             try std.testing.expect(Check.canFind(&state));
             try std.testing.expectEqualStrings(pattern, state.rules[0].pattern);
-            _ = state.updateCheck(.finding);
-            for (result.requests[0..result.count]) |*request| request.codec = open;
-            try state.observe(arena.allocator(), result);
-            try std.testing.expectEqual(0, state.rules.len);
         }
     }
 }
 
-test "discovery ignores failed models and preserves the assignments that cover them" {
+test "connection discovery corrects only the first route reached by each accepted sample" {
     const open: connection.Codec = .@"open-responses/1";
     const messages: connection.Codec = .@"anthropic-messages/1";
-    for ([_]struct { existing: bool, all_fail: bool, want: []const []const u8 }{
-        .{ .existing = false, .all_fail = false, .want = &.{"a-*"} },
-        .{ .existing = true, .all_fail = false, .want = &.{ "a-*", "b:*", "exact", "b:two" } },
-        .{ .existing = true, .all_fail = true, .want = &.{ "unused", "b:*", "exact", "b:two" } },
+    const chat: connection.Codec = .@"openai-chat-completions/1";
+    const seventh: Rule = .{ .pattern = "g-*", .dialect = messages, .assignment = 1 };
+    const specific: Rule = .{ .pattern = "a-special", .dialect = chat };
+    const group: Rule = .{ .pattern = "a-*", .dialect = messages };
+    const wide: Rule = .{ .pattern = "*", .dialect = open };
+    const exact: Rule = .{ .pattern = "a-one", .dialect = messages };
+    const Case = struct {
+        saved: []const Rule,
+        answers: []const ?connection.Codec,
+        base: connection.Codec = open,
+        want: []const Rule,
+    };
+    for ([_]Case{
+        .{ .saved = &.{seventh}, .answers = &.{ open, open, open, open, open, open }, .want = &.{seventh} },
+        .{ .saved = &.{ specific, group, wide }, .answers = &.{ chat, open }, .want = &.{ specific, .{ .pattern = "a-*", .dialect = chat }, wide } },
+        .{ .saved = &.{wide}, .answers = &.{ messages, open }, .want = &.{ exact, wide } },
+        .{ .saved = &.{wide}, .answers = &.{ messages, chat }, .want = &.{ exact, .{ .pattern = "b-two", .dialect = chat }, wide } },
+        .{ .saved = &.{group}, .answers = &.{ null, open }, .want = &.{group} },
+        .{ .saved = &.{group}, .answers = &.{null}, .want = &.{group} },
+        .{ .saved = &.{group}, .answers = &.{ messages, chat }, .base = chat, .want = &.{group} },
+        .{ .saved = &.{specific}, .answers = &.{ messages, open }, .want = &.{ specific, group } },
+        .{ .saved = &.{}, .answers = &.{ messages, open, open }, .want = &.{group} },
     }) |case| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
+        const a = arena.allocator();
         var state: State = .opened(.add);
-        var prior = [_]Rule{
-            .{ .pattern = "unused", .dialect = open },
-            .{ .pattern = "b:*", .dialect = messages, .assignment = 1 },
-            .{ .pattern = "exact", .dialect = messages, .assignment = 1 },
-            .{ .pattern = "b:two", .dialect = open },
-        };
-        if (case.existing) state.rules = &prior;
-        _ = state.updateCheck(if (case.existing) .finding else .submitted);
+        state.rules = try Rule.copy(a, case.saved);
+        _ = state.updateCheck(if (state.rules.len == 0) .submitted else .finding);
         var result: frame.Result = .{ .listing = .available };
-        for ([_][]const u8{ "a-one", "b:two", "c/three" }, 0..) |id, i| result.append(.{
+        const ids = [_][]const u8{ "a-one", "b-two", "c-three", "d-four", "e-five", "f-six" };
+        for (case.answers, ids[0..case.answers.len]) |answer, id| result.append(.{
             .model = try .from(id),
-            .codec = if (i == 2) open else messages,
-            .answer = if (case.all_fail or i == 1) .{ .rejected = .{ .status = 403, .report = .{} } } else .accepted,
+            .codec = answer orelse open,
+            .answer = if (answer != null) .accepted else .no_answer,
         });
-        try state.observe(arena.allocator(), result);
-        try std.testing.expectEqual(!case.all_fail, state.check.observed.found);
-        try std.testing.expectEqual(RequestFormat.open_responses, state.format.?);
-        try std.testing.expectEqual(case.want.len, state.rules.len);
-        for (case.want, state.rules) |expected, rule| try std.testing.expectEqualStrings(expected, rule.pattern);
-        if (case.existing) try std.testing.expectEqualDeep(@as([]Rule, prior[1..]), state.rules[1..]);
+        try state.observe(a, result);
+        try std.testing.expectEqual(RequestFormat.of(case.base), state.format.?);
+        try std.testing.expectEqualDeep(case.want, @as([]const Rule, state.rules));
+        for (result.rows()) |*request| {
+            if (request.answer != .accepted) continue;
+            const i = State.route(state.rules, request.model.slice());
+            try std.testing.expectEqual(request.codec, if (i == state.rules.len) state.format.?.dialect() else state.rules[i].dialect);
+        }
+        var remaining: []const Rule = state.rules;
+        for (case.saved, 0..) |rule, i| {
+            const contrary = for (result.rows()) |*request| {
+                if (request.answer == .accepted and State.route(case.saved, request.model.slice()) == i and request.codec != rule.dialect) break true;
+            } else false;
+            while (remaining.len != 0 and !std.mem.eql(u8, remaining[0].pattern, rule.pattern)) remaining = remaining[1..];
+            try std.testing.expect(remaining.len != 0);
+            if (!contrary) try std.testing.expectEqualDeep(rule, remaining[0]);
+            remaining = remaining[1..];
+        }
     }
 }

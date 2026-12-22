@@ -1599,8 +1599,8 @@ test "Connection rule failure keeps the draft until Find formats and a successfu
     result.requests[0].codec = .@"open-responses/1";
     result.requests[0].answer = .accepted;
     page.observed(result);
-    try std.testing.expectEqual(0, page.form.changes().rules.?.len);
-    try std.testing.expect(try drive.previewDraws(46, "All models use Open Responses."));
+    try std.testing.expectEqual(1, page.form.changes().rules.?.len);
+    try std.testing.expect(try drive.previewDraws(46, "group-* uses Open Responses."));
     try std.testing.expectEqual(2, backend.checks);
 }
 

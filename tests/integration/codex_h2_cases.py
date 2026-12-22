@@ -528,14 +528,16 @@ def multi_format_gateway_run():
                 paths = [h[b":path"] for h in endpoint.request_headers if h[b":method"] == b"POST"]
                 assert paths == [b"/v1/responses", b"/v1/responses", b"/v1/messages"], paths
                 show("Remove rule", click("Anthropic Messages"))
-                show("Use *", b"\x1b[A\r")
+                show("Use *", b"\x1b[A\r\x15*")
                 failed = show("Find formats", click("Test connection"))
                 assert "HTTP 404" in failed and "Anthropic Messages" not in failed, failed
                 assert [h[b":path"] for h in endpoint.request_headers if h[b":method"] == b"POST"] == paths + [b"/v1/responses"] * 2
                 found = show("Anthropic Messages", click("Find formats"))
-                assert "claude-*" in found and found.count("Accepted") == 2, found
+                assert "claude-alt" in found and found.count("Accepted") == 2, found
                 show("Changes saved.", click("Save changes"))
                 saved = fixture.command("host", "settings", "--store", store)["connections"]
+                gateway["assign"] = [{"models": ["claude-alt"], "family": "messages"},
+                                     {"models": ["*"], "family": "responses"}]
                 assert saved == [gateway], saved
         finally:
             subprocess.run([fixture.RUI, "host", "pause", "--store", store], check=True, timeout=30, env=env)
