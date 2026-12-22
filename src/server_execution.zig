@@ -1216,7 +1216,7 @@ const Home = struct {
             for (unit.retained.members(), 0..) |*member, i| {
                 if (member.* == .message) continue;
                 home.loans[i].finish(native, member.result(), unit.lost(), draining or run.shared.store.isFenced()) catch |err| {
-                    if (failure == null or failure == error.StoreFenced) failure = err;
+                    if (failure == null or failure.? == error.StoreFenced) failure = err;
                 };
             }
             if (failure) |err| return err;
