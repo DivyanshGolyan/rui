@@ -11,10 +11,10 @@ from pr_timeline import CODEX, review_outcomes
 FIXTURES = json.loads(Path(__file__).with_name("merge_review_fixtures.json").read_text())
 
 
-def verdict(findings, when, association="OWNER", marker="sonnet", login="DivyanshGolyan"):
+def verdict(findings, when, association="OWNER", login="DivyanshGolyan"):
     state = {"commit_sha": "7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", "has_unresolved_findings": findings}
     return {"user": {"login": login}, "author_association": association, "created_at": when,
-            "body": f"## Review\n<!-- {marker}-review-state:v1 {json.dumps(state)} -->"}
+            "body": f"<!-- interim-review-state:v1 {json.dumps(state)} -->\n## Review"}
 
 
 def refusal(comments, reviews=()):
@@ -31,7 +31,6 @@ class MergeReviewTest(unittest.TestCase):
 
     def test_a_clean_review_passes_whoever_gave_it(self):
         self.assertIsNone(refusal([verdict(False, "2026-11-25T10:00:00Z")]))
-        self.assertIsNone(refusal([verdict(False, "2026-11-25T10:00:00Z", marker="opus")]))
 
     def test_the_latest_review_decides(self):
         comments = [verdict(False, "2026-11-25T10:00:00Z"), verdict(True, "2026-11-25T11:00:00Z")]
@@ -272,18 +271,16 @@ class CoverageTest(unittest.TestCase):
                 self.assertEqual(self.reason() is None, accepted)
 
     def test_a_quoted_verdict_is_not_a_verdict(self):
-        clean = posted(HEAD, AFTER, base=BASE)
-        old, broken = posted(HEAD, BEFORE, True), dict(posted(HEAD, BEFORE), body="<!-- interim-review-state:v1 {} -->")
-        for lead in ("As posted: ", "> ", "```\n"):
+        clean, found = posted(HEAD, AFTER, base=BASE), posted(HEAD, BEFORE, True, base=BASE)
+        broken = dict(found, body="<!-- interim-review-state:v1 {} -->")
+        for lead in ("As posted: ", "> ", "```\n", "## Reproduction\n```\n"):
             with self.subTest(lead=lead):
-                self.comments = [posted(REVIEWED, BEFORE, True, base=BASE), dict(clean, body=lead + clean["body"])]
-                self.assertIsNotNone(self.reason())
-                for quoted in (old, broken):
+                self.comments = [dict(clean, body=lead + clean["body"])]
+                self.assertIn("no completed review", self.reason())
+                for quoted in (found, broken):
                     for last in (clean, summary(HEAD)):
                         self.comments = [dict(quoted, body=lead + quoted["body"]), last]
                         self.assertIsNone(self.reason())
-        self.comments = [dict(old, body="## Astra review\nP1\n" + old["body"]), clean]
-        self.assertIn("already has findings", self.reason())
 
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
         self.comments = [summary(HEAD)]
