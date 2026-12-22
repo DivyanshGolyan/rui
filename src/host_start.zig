@@ -442,7 +442,7 @@ pub const SavedConnectionDetail = struct {
     name: served_connection.Name,
     label: []const u8,
     base_url: []const u8,
-    request_path: ?protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
+    request_paths: connection_form.RequestPaths = .empty,
     catalog_provider: served_connection.CatalogProvider = .{},
     dialect: ?protocol.Codec,
     revision: SavedRevision,
@@ -471,6 +471,8 @@ pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: ser
     for (settings.connections.entries) |*entry| {
         if (!entry.value.name.eql(name)) continue;
         const revision = try entryRevision(scratch, .{ .object = entry.document });
+        var paths: connection_form.RequestPaths = .empty;
+        for (entry.value.formats) |endpoint| paths.put(endpoint.family, try .from(endpoint.requestPath()));
         var rules: std.ArrayList(FormatRule) = .empty;
         errdefer {
             for (rules.items) |rule| allocator.free(rule.pattern);
@@ -491,7 +493,7 @@ pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: ser
         return .{
             .name = name,
             .label = label,
-            .request_path = try .from(entry.value.formats[0].requestPath()),
+            .request_paths = paths,
             .dialect = entry.value.formats[0].dialect,
             .catalog_provider = try .from(entry.value.models.catalog_provider orelse ""),
             .base_url = base_url,
@@ -2312,7 +2314,7 @@ test "named settings edits preserve order and raw fields, and conflict only on t
     defer alpha_detail.deinit(gpa);
     try std.testing.expectEqual(alpha_revision, alpha_detail.revision);
     try std.testing.expectEqualStrings("other", alpha_detail.catalog_provider.slice());
-    try std.testing.expectEqualStrings("/custom", alpha_detail.request_path.?.slice());
+    try std.testing.expectEqualStrings("/custom", alpha_detail.request_paths.getPtrConst(.responses).?.slice());
     const added = try editSavedConnection(init, dir, beta, add, &failure);
     try std.testing.expectEqual(.committed, std.meta.activeTag(added));
     const duplicate = try editSavedConnection(init, dir, beta, add, &failure);
@@ -2398,7 +2400,7 @@ test "the connection form saves the request format it shows, and changes only th
     var claude = (try inspectSavedConnection(init, dir, messages, gpa, &failure)).?;
     defer claude.deinit(gpa);
     try std.testing.expectEqual(@as(?protocol.Codec, .@"anthropic-messages/1"), claude.dialect);
-    try std.testing.expectEqualStrings("/messages", claude.request_path.?.slice());
+    try std.testing.expectEqualStrings("/messages", claude.request_paths.getPtrConst(.messages).?.slice());
     try std.testing.expectError(error.SettingsInvalid, editSavedConnection(init, dir, messages, .{ .edit = .{
         .expected = claude.revision,
         .patch = .{ .dialect = .@"open-responses/1" },
@@ -2500,7 +2502,7 @@ test "saved connection detail is safe to read offline and carries the entry revi
     defer before.deinit(gpa);
     try std.testing.expectEqual(name, before.name);
     try std.testing.expectEqual(.key, before.credential);
-    try std.testing.expectEqualStrings("/responses", before.request_path.?.slice());
+    try std.testing.expectEqualStrings("/responses", before.request_paths.getPtrConst(.responses).?.slice());
     try std.testing.expectEqual(@as(?protocol.Codec, .@"open-responses/1"), before.dialect);
     try std.testing.expectEqual(added.committed.expected.entry, before.revision);
     {
@@ -2777,6 +2779,7 @@ test "connection format rules and ordered families survive edits and draft check
         var detail = (try inspectSavedConnection(init, dir, openai_name, gpa, &failure)).?;
         defer detail.deinit(gpa);
         try std.testing.expectEqual(if (case.extra.len == 0) protocol.Codec.@"open-responses/1" else protocol.Codec.@"anthropic-messages/1", detail.dialect.?);
+        try std.testing.expectEqualStrings(if (case.custom) "/custom" else "/responses", detail.request_paths.getPtrConst(.responses).?.slice());
         if (case.rules.len != 0) {
             try std.testing.expectEqualStrings("group-*", detail.rules[0].pattern);
             try std.testing.expectEqualStrings("exact", detail.rules[1].pattern);

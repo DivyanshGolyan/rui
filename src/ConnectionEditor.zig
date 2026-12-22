@@ -520,10 +520,11 @@ fn freeName(backend: Backend, name: connection.Name) bool {
 }
 
 fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!?[]const u8 {
-    if (self.form.rules.len != 0 or self.form.format == null) return null;
+    if (self.form.rules.len != 0) return null;
+    const family = (self.form.format orelse return null).family();
     const path = switch (self.form.screen) {
-        .add => (self.form.format orelse return null).family().defaultPath(),
-        .edit => |*saved| if (saved.request_path != null and self.form.format.?.family() == connection.codecFamily(saved.dialect.?)) saved.request_path.?.slice() else self.form.format.?.family().defaultPath(),
+        .add => family.defaultPath(),
+        .edit => |*saved| if (saved.request_paths.getPtrConst(family)) |custom| custom.slice() else family.defaultPath(),
         .anthropic, .remove => return null,
     };
     const keyless = switch (self.form.authentication) {
@@ -1139,7 +1140,7 @@ test "Connection editor previews the default or preserved request path while the
     var saved = try TestDriver.init(.{ .edit = .{
         .target = try testTarget(),
         .base_url = try .from("https://gateway.example/v1"),
-        .request_path = try .from("/custom/respond"),
+        .request_paths = .init(.{ .responses = try .from("/custom/respond") }),
     } }, &fixture);
     defer saved.deinit();
     try std.testing.expect(try saved.previewDraws(46, "https://gateway.example/v1/custom/respond"));
@@ -1148,6 +1149,23 @@ test "Connection editor previews the default or preserved request path while the
     try saved.paste("https://other.example/edge/");
     try std.testing.expect(try saved.previewDraws(140, "https://other.example/edge/custom/respond"));
     try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
+}
+
+test "Connection preview uses the saved path when switching from By model to one family" {
+    const target = try testTarget();
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .dialect = .@"anthropic-messages/1", .rules = &.{} } } } };
+    var drive = try TestDriver.init(.{ .edit = .{
+        .target = target,
+        .base_url = try .from("https://gateway.example/v1"),
+        .request_paths = .init(.{ .responses = try .from("/custom/respond"), .messages = try .from("/custom/send") }),
+        .rules = &.{.{ .pattern = "group-*", .dialect = .@"anthropic-messages/1" }},
+    } }, &backend);
+    defer drive.deinit();
+    try drive.row("By model");
+    try drive.row("Anthropic Messages");
+    try std.testing.expect(try drive.previewDraws(140, "https://gateway.example/v1/custom/send"));
+    try drive.row("Save changes");
+    try std.testing.expectEqual(1, backend.submitted);
 }
 
 test "Connection editor tabs to a newly selected key source before redraw" {

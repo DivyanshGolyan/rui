@@ -56,13 +56,15 @@ pub const Target = struct {
     revision: SavedRevision,
 };
 
+pub const RequestPaths = std.EnumMap(connection.Family, Bounded(endpoint_bytes));
+
 pub const Screen = union(enum) {
     add,
     anthropic,
     edit: struct {
         target: Target,
         base_url: Bounded(endpoint_bytes),
-        request_path: ?Bounded(endpoint_bytes) = null,
+        request_paths: RequestPaths = .empty,
         catalog_provider: connection.CatalogProvider = .{},
         keyless: bool = false,
         dialect: ?connection.Codec = .@"open-responses/1",
