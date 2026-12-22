@@ -5,6 +5,10 @@ const Self = @This();
 pending: std.atomic.Value(bool) = .init(false),
 descriptor: ?Waker = null,
 
+pub fn fromIntake(pair: [2]std.c.fd_t) Self {
+    return .{ .descriptor = .{ .read_fd = pair[1], .write_fd = pair[0] } };
+}
+
 pub fn init() !Self {
     return .{ .descriptor = try Waker.init() };
 }

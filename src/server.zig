@@ -586,6 +586,11 @@ const Intake = struct {
     }
 
     fn deinit(self: *Intake) void {
+        self.finish();
+        for (self.wake) |fd| _ = std.c.close(fd);
+    }
+
+    fn finish(self: *Intake) void {
         self.stopWorkers();
         self.lines.deinit();
         while (true) {
@@ -595,7 +600,6 @@ const Intake = struct {
         }
         self.exchanges.deinit(self.facts.allocator);
         self.polls.deinit(self.facts.allocator);
-        for (self.wake) |fd| _ = std.c.close(fd);
     }
 
     fn notify(self: *Intake) void {
@@ -1216,13 +1220,11 @@ fn serveOpened(
     const retention_entries = try pages.mapZeroed(output_retention.Entry, retention_capacity);
     defer pages.unmapZeroed(retention_entries);
     const intake_wake = try Intake.openIntakeWake();
-    var intake_wake_owned = true;
-    defer if (intake_wake_owned) for (intake_wake) |fd| {
+    defer for (intake_wake) |fd| {
         _ = std.c.close(fd);
     };
     var lifecycle: server_host.Lifecycle = .init(io, lease, settings.execution.paused.value, intake_wake[1], storage.redoFlag());
-    lifecycle.dispatch_wake = try .init();
-    defer lifecycle.dispatch_wake.deinit();
+    lifecycle.dispatch_wake = .fromIntake(intake_wake);
     var probes: server_host.Probes = .init(io, hooks);
     var execution_state: execution_owner.Execution = undefined;
     var allowance_diagnostic: server_host.AllowanceDiagnostic = .{};
@@ -1298,8 +1300,7 @@ fn serveOpened(
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
-    intake_wake_owned = false;
-    defer intake.deinit();
+    defer intake.finish();
     intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value, &open_lines);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
@@ -1344,6 +1345,7 @@ fn serveOpened(
             unbind(endpoint);
         }
         _ = lifecycle.advance(.ending);
+        lifecycle.wakeDispatch();
         execution_thread.join();
         if (comptime test_pause.enabled) pause_owner.close();
     }
@@ -5477,4 +5479,23 @@ test "MCP management runs on the control worker" {
     try std.testing.expectEqual(protocol.Kind.mcp_manage, route.kind());
     try std.testing.expect(route.isControl());
     try std.testing.expect(!Route.atomicOnly(route));
+}
+
+test "dispatch wake and intake use independent directions of the Host socket pair" {
+    const pair = try Intake.openIntakeWake();
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    const Wake = @import("DispatchWake.zig");
+    var dispatch: Wake = .fromIntake(pair);
+    var interest = dispatch.waitUntil(Wake.nowNs());
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(pair[1], "x", 1));
+    try std.testing.expect(!try interest.poll());
+    dispatch.signal();
+    try std.testing.expect(try interest.poll());
+    dispatch.reset();
+    try std.testing.expect(!try interest.poll());
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 1), std.c.read(pair[0], &byte, 1));
+    try std.testing.expectEqual(@as(u8, 'x'), byte[0]);
 }
