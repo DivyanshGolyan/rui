@@ -2149,10 +2149,10 @@ pub const Store = struct {
                 slot.entry.release();
                 return false;
             }
-            for (members, 0..) |*input, i| {
-                std.debug.assert(lane.homes(&input.session));
-                for (members[0..i]) |*previous| std.debug.assert(!std.mem.eql(u8, &input.session, &previous.session));
-                lane.selectSession(input.session);
+            for (slot.picks[0..members.len], 0..) |*pick, i| {
+                std.debug.assert(lane.homes(&pick.session));
+                for (slot.picks[0..i]) |*previous| std.debug.assert(!std.mem.eql(u8, &pick.session, &previous.session));
+                lane.selectSession(pick.session);
             }
             slot.width = members.len;
             slot.run.start(&slot.entry, members, slot.answers[0..members.len], model_admission_domain.AdmitModel.Input.options(members, faults));
@@ -2195,15 +2195,15 @@ pub const Store = struct {
         }
 
         pub fn resolve(slot: *AdmissionUnit, lane: *Lane, lost: bool) void {
-            const proven = if (lost) slot.admitted[0..0] else slot.items();
+            const proven: []AttemptAdmission = if (lost) slot.admitted[0..0] else slot.items();
             for (proven) |*answer| answer.* = watchedFrom(lane, answer.*).?;
-            for (slot.inputs[0..slot.width]) |*input| {
+            for (slot.picks[0..slot.width]) |*pick| {
                 for (proven) |*answer| {
-                    if (std.mem.eql(u8, &answer.session, &input.session)) {
+                    if (std.mem.eql(u8, &answer.session, &pick.session)) {
                         lane.authorize(answer.permit.binding);
                         break;
                     }
-                } else lane.releaseSession(input.session);
+                } else lane.releaseSession(pick.session);
             }
         }
     };
