@@ -1,6 +1,6 @@
 # ruicode (TypeScript client for Rui)
 
-Run 4,500 agents from your app in 30 MB.
+Run 4,500 durable agents at once from your app in 30 MB.
 [What that number measures](https://github.com/DivyanshGolyan/rui/blob/main/docs/memory.md).
 
 `ruicode` starts a Rui Host as a child of your process and talks to it over its local socket.
