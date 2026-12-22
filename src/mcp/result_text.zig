@@ -37,16 +37,45 @@ pub const Ended = struct { server_name: []const u8, ended: Ending };
 
 fn carriesStructuredContent(text: []const u8, value: []const u8) bool {
     const Match = struct {
-        remaining: ?[]const u8,
+        rest: []const u8,
+        same: bool = true,
+        in_string: bool = false,
+        escaped: bool = false,
+        spaced: bool = false,
+        last: u8 = ',',
 
         pub fn append(self: *@This(), bytes: []const u8, _: ?u21) void {
-            self.remaining = std.mem.cutPrefix(u8, self.remaining orelse return, bytes);
+            for (bytes) |byte| self.same = self.same and self.take(byte);
+        }
+
+        fn take(self: *@This(), byte: u8) bool {
+            if (!self.in_string) {
+                if (std.mem.indexOfScalar(u8, whitespace, byte) != null) {
+                    self.spaced = true;
+                    return true;
+                }
+                if (self.spaced and !delimits(self.last) and !delimits(byte)) return false;
+                self.rest = std.mem.trimStart(u8, self.rest, whitespace);
+            }
+            if (self.rest.len == 0 or self.rest[0] != byte) return false;
+            self.rest = self.rest[1..];
+            self.spaced = false;
+            self.last = byte;
+            if (byte == '"' and !self.escaped) self.in_string = !self.in_string;
+            self.escaped = byte == '\\' and !self.escaped;
+            return true;
+        }
+
+        fn delimits(byte: u8) bool {
+            return std.mem.indexOfScalar(u8, "{}[]:,\"", byte) != null;
         }
     };
-    var match: Match = .{ .remaining = value };
+    var match: Match = .{ .rest = std.mem.trimEnd(u8, value, whitespace) };
     @import("../codecs/json.zig").decodeContents(text, &match);
-    return (match.remaining orelse return false).len == 0;
+    return match.same and match.rest.len == 0;
 }
+
+const whitespace = " \t\r\n";
 
 fn hasFollowingOutput(remaining: document.Items) bool {
     var rest = remaining;
@@ -69,11 +98,12 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                 var items = document.Items.init(result.content);
                 var structured = result.structured;
                 var previous: enum { none, text, image } = .none;
+                var has_text = false;
                 while (items.next()) |block| {
                     const part = result_parts.classify(block);
-                    if (part == .text and part.text.len == 0 and structured != null) continue;
                     if (previous == .text and part != .image) try out.writeByte('\n');
                     previous = if (part == .image) .image else .text;
+                    has_text = has_text or (part != .image and (part != .text or part.text.len != 0));
                     switch (part) {
                         .text => |text| {
                             if (structured) |value| {
@@ -93,7 +123,7 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                     }
                 }
                 if (structured) |value| {
-                    if (previous == .text) try out.writeByte('\n');
+                    if (has_text and previous == .text) try out.writeByte('\n');
                     try out.writeAll(value);
                 } else if (previous == .none) try out.writeAll("(no output)");
                 return code;
@@ -375,6 +405,9 @@ test "MCP Result renders structured JSON once alongside ordered content blocks" 
     const copy =
         \\{"type":"text","text":"{\"x\":1}"}
     ;
+    const spaced =
+        \\{"type":"text","text":"A"},{"type":"text","text":""},{"type":"text","text":"7"}
+    ;
     const cases = [_]struct { content: []const u8, structured: ?[]const u8, code: Code = .succeeded, expected: []const u8 }{
         .{ .content = "[" ++ summary ++ "]", .structured = users, .expected = "Found 2 users\n" ++ users },
         .{ .content = "[" ++ summary ++ "]", .structured = null, .expected = "Found 2 users" },
@@ -386,6 +419,12 @@ test "MCP Result renders structured JSON once alongside ordered content blocks" 
         .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}]", .structured = "\"7\"", .expected = "7\n\"7\"" },
         .{ .content = "[" ++ copy ++ "," ++ summary ++ "]", .structured = "{\"x\":1}", .expected = "{\"x\":1}\nFound 2 users" },
         .{ .content = "[" ++ copy ++ "]", .structured = "{\"x\":2}", .code = .failed, .expected = "The tool reported an error:\n{\"x\":1}\n{\"x\":2}" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"{\\n  \\\"x\\\": [1, \\\"a b\\\"]\\n}\"}]", .structured = "{\"x\":[1,\"a b\"]}", .expected = "{\n  \"x\": [1, \"a b\"]\n}" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"[\\\"ab\\\"]\"}]", .structured = "[ \"a b\" ]", .expected = "[\"ab\"]\n[ \"a b\" ]" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"7 2\"}]", .structured = "72", .expected = "7 2\n72" },
+        .{ .content = "[" ++ spaced ++ "]", .structured = null, .expected = "A\n\n7" },
+        .{ .content = "[" ++ spaced ++ "]", .structured = "7", .expected = "A\n\n7" },
+        .{ .content = "[" ++ spaced ++ "]", .structured = "8", .expected = "A\n\n7\n8" },
         .{ .content = "[" ++ picture ++ "]", .structured = users, .expected = "<image:image/png:YQ==>" ++ users },
         .{ .content = "[{\"type\":\"text\",\"text\":\"7\"}," ++ picture ++ "]", .structured = "7", .expected = "7<last image:image/png:YQ==>" },
         .{
