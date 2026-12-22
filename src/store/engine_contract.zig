@@ -661,6 +661,32 @@ fn bashPlanOracle(cases: BashCases, case: *store_testing.Case) !void {
     }
 }
 
+test "MySQL queued Bash plans keep readiness probes separate and seek the latest admission and stop keys" {
+    if (!try mt.available()) return error.SkipZigTest;
+    var case: store_testing.Case = .{ .engine = .mysql };
+    var seed: PlanSnapshot = undefined;
+    try seed.configure(&case, 2, true);
+    defer seed.close();
+    var buffer: [32768]u8 = undefined;
+    {
+        const Read = action_domain.AdmitNextBash.Read;
+        var keys: Read.Args.Buffer = .{};
+        for (seed.actions[0..2], seed.sessions[0..2]) |id, session| keys.add(.{ .id = id, .session = session });
+        const plan = try mt.planStatement(&seed.storage, Read, .{keys.args().rows}, &buffer);
+        errdefer std.debug.print("Bash plan:\n{s}", .{plan});
+        for ([_][]const u8{ "semijoin", "antijoin", "scan on action ", "scan on s ", "Sort:" }) |bad|
+            try std.testing.expect(std.mem.indexOf(u8, plan, bad) == null);
+        try std.testing.expect(std.mem.indexOf(u8, plan, "on m using admission_session_id") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plan, "(reverse)") != null);
+    }
+    const Stops = action_domain.SupersedingStops;
+    var attempts: Stops.Args.Buffer = .{};
+    attempts.add(.{ .id = 0, .action_id = seed.actions[0], .parent_operation_id = 1, .session = seed.sessions[0] });
+    const stops = try mt.planStatement(&seed.storage, Stops, .{attempts.args().rows}, &buffer);
+    errdefer std.debug.print("Bash stop plan:\n{s}", .{stops});
+    try std.testing.expectEqual(2, std.mem.count(u8, stops, "on source_stop using command_stop_position"));
+}
+
 test "Bash cohort oracle compares ordered pairs with serial admission" {
     try store_testing.forEachEngineWith(.{BashCases.pairs}, bashPlanOracle);
 }
