@@ -1291,20 +1291,19 @@ pub const Store = struct {
         return saved != null;
     }
 
-    pub fn messageAvailability(self: *Store, session: []const u8) enum { ready, busy, offline } {
-        const inbox = &self.bindToRef(session).inbox;
-        inbox.mutex.lockUncancelable(self.io);
-        defer inbox.mutex.unlock(self.io);
-        if (inbox.wake == null or inbox.stopping or self.isFenced()) return .offline;
-        return if (inbox.protected.contains(session[0..change_ring.id_bytes].*)) .busy else .ready;
-    }
+    pub const MessageDispatch = enum { direct, host };
+    pub const MessageRefusal = error{ MultiLaneSessionBusy, MultiLaneDispatchUnavailable };
 
     pub const MessagePreflight = enum { replay, session_gone, fresh };
 
     pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
+        return self.preflightMessage(.direct, key, session, workspace);
+    }
+
+    pub fn preflightMessage(self: *Store, dispatch: MessageDispatch, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
         var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
         if (self.lanes().len > 1) {
-            if (try self.bindToRef(session).post(&settled.loan, session)) return settled.answer();
+            if (try self.bindToRef(session).post(&settled.loan, session, dispatch)) return settled.answer();
         }
         return self.queue().runFollowed(messagePreflightHeld, self.bindToRef(session), .{&settled}, &settled);
     }
@@ -1556,7 +1555,7 @@ pub const Store = struct {
     }
 
     pub fn submitMessageCapturedSkillsInto(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured_skill: ?*const skills_domain.MessageCapture, receipt: ?*command_reply.CreationConfiguration, faults: Faults) MessageReply {
-        return self.submitMessageQueued(command, committed, initial_skills, captured_skill, null, receipt, faults);
+        return self.submitMessageQueued(.direct, command, committed, initial_skills, captured_skill, null, receipt, faults) catch .infrastructure_failure;
     }
 
     pub fn submitMessageWithModelInto(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, receipt: *command_reply.CreationConfiguration, faults: Faults) MessageReply {
@@ -1590,7 +1589,7 @@ pub const Store = struct {
         faults: Faults,
     ) !MessageReply {
         var saving = try content_parts.Saving.init(.{ .captured = loan });
-        return self.submitMessageQueued(command, committed, initial_skills, captured_skill, &saving, receipt, faults);
+        return self.submitMessageQueued(.direct, command, committed, initial_skills, captured_skill, &saving, receipt, faults);
     }
 
     pub fn submitMessagePartsCapturedSkillsForTesting(
@@ -1604,8 +1603,23 @@ pub const Store = struct {
         return self.submitMessagePartsCapturedSkills(command, loan, null, initial_skills, captured_skill, .{});
     }
 
+    pub fn submitHostMessage(
+        self: *Store,
+        command: *const content_custody.MessageCommand,
+        loan: ?@import("../InputCapture.zig").Loan,
+        committed: ?MessageCommitted,
+        initial: ?*const skills_domain.Initial,
+        captured: ?*const skills_domain.MessageCapture,
+        receipt: ?*command_reply.CreationConfiguration,
+        faults: Faults,
+    ) MessageRefusal!MessageReply {
+        var saving = if (loan) |parts| content_parts.Saving.init(.{ .captured = parts }) catch return .infrastructure_failure else null;
+        return self.submitMessageQueued(.host, command, committed, initial, captured, if (saving) |*value| value else null, receipt, faults);
+    }
+
     fn submitMessageQueued(
         self: *Store,
+        dispatch: MessageDispatch,
         command: *const content_custody.MessageCommand,
         committed: ?MessageCommitted,
         initial_skills: ?*const skills_domain.Initial,
@@ -1613,12 +1627,12 @@ pub const Store = struct {
         saving: ?*content_parts.Saving,
         receipt: ?*command_reply.CreationConfiguration,
         faults: Faults,
-    ) MessageReply {
+    ) MessageRefusal!MessageReply {
         var reply: MessageReply = undefined;
-        self.mail.submit_message(self, .{
+        const input: command_domain.SubmitMessage.Input = .{
             .io = self.io,
-            .served = undefined,
-            .tools = undefined,
+            .served = self.servedSet(),
+            .tools = self.hostTools(),
             .command = command,
             .committed = committed,
             .initial_skills = initial_skills,
@@ -1626,9 +1640,18 @@ pub const Store = struct {
             .parts_saving = saving,
             .reply = &reply,
             .receipt = receipt,
-        }, faults) catch {
-            reply = .infrastructure_failure;
         };
+        if (self.lanes().len > 1) {
+            const session = command.session.slice();
+            var client: LaneMessage = .{ .input = input, .faults = faults };
+            const posted = self.bindToRef(session).post(&client.loan, session, dispatch) catch |err| switch (err) {
+                error.MultiLaneSessionBusy => return error.MultiLaneSessionBusy,
+                error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
+                else => return .infrastructure_failure,
+            };
+            if (posted) return reply;
+        }
+        self.mail.submit_message(self, input, faults) catch return .infrastructure_failure;
         return reply;
     }
 
@@ -4406,7 +4429,7 @@ pub const Lane = struct {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         lane.inbox.stopping = true;
-        while (lane.popLoan()) |client| client.finish(lane.host.io, error.StoreFenced);
+        while (lane.popLoan()) |client| client.finish(lane.host.io, error.MultiLaneDispatchUnavailable);
     }
 
     pub fn takeLoan(lane: *Lane) ?*LaneLoan {
@@ -4454,20 +4477,24 @@ pub const Lane = struct {
         defer lane.inbox.mutex.unlock(lane.host.io);
         _ = lane.inbox.protected.remove(session);
     }
-    pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
-        if (!try lane.enqueue(client, session, .client)) return false;
+
+    fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
+        if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         client.done.waitUncancelable(lane.host.io);
         try client.result;
         return true;
     }
 
-    pub fn enqueue(lane: *Lane, client: *LaneLoan, session: []const u8, origin: enum { client, fixture }) !bool {
+    pub fn enqueue(lane: *Lane, client: *LaneLoan, session: []const u8, origin: union(enum) { client: Store.MessageDispatch, fixture }) !bool {
         const inbox = &lane.inbox;
         const io = lane.host.io;
         inbox.mutex.lockUncancelable(io);
         defer inbox.mutex.unlock(io);
-        const wake = inbox.wake orelse return false;
-        if (inbox.stopping or lane.host.isFenced()) return error.StoreFenced;
+        const wake = inbox.wake orelse {
+            if (origin == .client and origin.client == .host) return error.MultiLaneDispatchUnavailable;
+            return false;
+        };
+        if (inbox.stopping or lane.host.isFenced()) return error.MultiLaneDispatchUnavailable;
         if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
         if (session.len != change_ring.id_bytes) return error.MultiLaneRequiresExistingSession;
         if (inbox.protected.contains(session[0..change_ring.id_bytes].*)) return error.MultiLaneSessionBusy;
