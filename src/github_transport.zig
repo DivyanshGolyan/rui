@@ -507,7 +507,8 @@ fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin:
         const planned = try read.request().plan(auth);
         const len = try exchange(&client, try client.addEndpoint(url), &planned, body, &receiver, io, deadline, cancel);
         if (read == .get) {
-            const reply: Reply = .{ .status = response.status };
+            const reply = response.reply();
+            if (reply.isRedirect() and reply.pauseUntil(@intCast(std.Io.Clock.real.now(io).toSeconds())) != null) return response;
             if (try reply.redirect(url, receiver.location, hops, &next)) |redirect| {
                 if (@import("github_observation.zig").reflects(secret.bytes, &.{redirect})) return error.InvalidResponse;
                 if (read.get) |fetch| fetch.follow(redirect);

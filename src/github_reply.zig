@@ -22,22 +22,32 @@ pub const Reply = struct {
         return std.mem.eql(u8, remaining, "0");
     }
 
-    pub fn secondary(self: Reply) bool {
-        return self.status == 429 or (self.status == 403 and self.retry_after != null) or self.body_limit == .secondary;
+    pub fn limit(self: Reply) ?Limit {
+        if (self.body_limit == .secondary) return .secondary;
+        if (self.status == 429 or self.status == 403) {
+            if (self.retry_after != null) return .secondary;
+            if (self.exhausted()) return .primary;
+            if (self.status == 429) return .secondary;
+        }
+        return self.body_limit;
     }
 
     pub fn admit(self: Reply) Refused!void {
         if (self.status == 401) return error.AuthenticationFailed;
-        if (self.secondary() or self.body_limit == .primary or (self.status == 403 and self.exhausted())) return error.RateLimited;
+        if (self.limit() != null) return error.RateLimited;
         if (self.status == 403 or self.status == 404) return error.AccessDenied;
         if (self.status != 200) return error.HttpFailure;
     }
 
+    pub fn isRedirect(self: Reply) bool {
+        return switch (self.status) {
+            301, 302, 303, 307, 308 => true,
+            else => false,
+        };
+    }
+
     pub fn redirect(self: Reply, current: []const u8, location: ?[]const u8, hops: usize, out: *PathBuffer) RedirectError!?[]const u8 {
-        switch (self.status) {
-            301, 302, 303, 307, 308 => {},
-            else => return null,
-        }
+        if (!self.isRedirect()) return null;
         const ref = location orelse return error.HttpFailure;
         if (ref.len == 0 or ref.len > out.len or std.mem.indexOfAny(u8, ref, "\\ \r\n\t") != null) return error.HttpFailure;
         if (std.mem.startsWith(u8, ref, "///")) return error.HttpFailure;
@@ -58,23 +68,33 @@ pub const Reply = struct {
         return std.fmt.bufPrint(out, "{f}", .{dest.fmt(.{ .path = true, .query = true })}) catch return error.HttpFailure;
     }
 
-    pub fn retryAt(self: Reply, now: i64) ?i64 {
+    pub fn pauseUntil(self: Reply, now: i64) ?i64 {
+        if (self.exhausted() or self.body_limit == .primary) return self.retryAt(now) orelse now +| 60;
+        if (self.status >= 300 or self.body_limit != null) return self.retryAfter(now);
+        return null;
+    }
+
+    pub fn retryAfter(self: Reply, now: i64) ?i64 {
         var when = now;
         if (self.retry_after) |header| {
             if (transport_policy.parseRetryAfter(header, now)) |constraint| {
                 when = switch (constraint) {
-                    .delay_ms => |delay_ms| std.math.add(i64, now, @intCast(delay_ms / 1000)) catch std.math.maxInt(i64),
+                    .delay_ms => |delay_ms| now +| @as(i64, @intCast(delay_ms / 1000)),
                     .deadline_ms => |deadline_ms| @max(when, @divFloor(deadline_ms, 1000)),
                 };
             } else if (header.len > 0 and allDigits(header)) when = std.math.maxInt(i64);
         }
+        return if (when > now) @min(when, now +| watch.max_retry_seconds) else null;
+    }
+
+    fn retryAt(self: Reply, now: i64) ?i64 {
+        var when = self.retryAfter(now) orelse now;
         if (self.rate_reset) |header| {
             if (std.fmt.parseInt(i64, header, 10)) |reset| {
                 when = @max(when, reset);
             } else |_| {}
         }
-        if (when <= now) return null;
-        return @min(when, std.math.add(i64, now, watch.max_retry_seconds) catch std.math.maxInt(i64));
+        return if (when > now) @min(when, now +| watch.max_retry_seconds) else null;
     }
 };
 

@@ -68,6 +68,7 @@ pub const Repository = struct {
 };
 
 pub const Aliases = struct {
+    name: ?[]const u8 = null,
     redirected: ?[]const u8 = null,
     id: ?u64 = null,
 };
@@ -80,7 +81,7 @@ pub fn validate(header: []const u8, request_path: []const u8, aliases: Aliases, 
     const resource = aliases.redirected orelse original;
     const id = Repository.numericId(resource);
     if (id != null and aliases.id != null and id != aliases.id) return error.InvalidLink;
-    const repository: Repository = .{ .name = std.mem.cutPrefix(u8, resource, "/repos/"), .id = id orelse aliases.id };
+    const repository: Repository = .{ .name = if (id != null) aliases.name else std.mem.cutPrefix(u8, resource, "/repos/"), .id = id orelse aliases.id };
 
     var entries: Iterator = .{ .remaining = header };
     var has_next = false;

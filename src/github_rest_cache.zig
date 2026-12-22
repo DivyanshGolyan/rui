@@ -161,12 +161,23 @@ pub fn accept(self: *Cache, arena: Allocator, path: Text, response: *Response) !
     const entry = &self.entries[self.find(path) orelse return error.InvalidResponse];
     const tag = entry.reply.etag orelse return error.InvalidResponse;
     if (response.body.len != 0) return error.InvalidResponse;
-    if (response.etag) |sent| if (!std.mem.eql(u8, tag, sent)) return error.InvalidResponse;
+    if (response.etag) |sent| {
+        const candidate = if (std.mem.startsWith(u8, tag, "W/")) sent else std.mem.cutPrefix(u8, sent, "W/") orelse sent;
+        if (!std.mem.eql(u8, tag, candidate)) return error.InvalidResponse;
+    }
     var saved = entry.reply;
-    if (response.redirected_repo) |repo| saved.redirected_repo = repo;
+    var changed = false;
+    inline for (retained_fields) |field| {
+        if (@field(response, field)) |value| {
+            const previous = @field(saved, field);
+            if (previous == null or !std.mem.eql(u8, previous.?, value)) changed = true;
+            @field(saved, field) = value;
+        }
+    }
     const replay = try copy(arena, saved);
     response.deinit(arena);
     response.* = replay;
+    if (changed) return self.store(path, replay);
     entry.current = true;
 }
 
@@ -205,6 +216,9 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
         .{ .before = weak, .status = 304, .want = "first" },
         .{ .before = weak, .status = 200, .tag = strong, .body = "second", .want = "second" },
         .{ .before = strong, .status = 304, .tag = strong, .want = "second" },
+        .{ .before = strong, .status = 304, .tag = "W/" ++ strong, .want = "second" },
+        .{ .before = "W/" ++ strong, .status = 304, .tag = strong, .invalid = true },
+        .{ .before = null, .status = 200, .tag = strong },
         .{ .before = strong, .status = 503, .tag = weak, .body = "busy", .want = "busy" },
         .{ .before = null, .status = 304, .invalid = true },
         .{ .before = null, .status = 200, .tag = strong },
@@ -245,6 +259,27 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
     }
 }
 
+test "GitHub conditional REST cache replays and retains a continuation added on revalidation" {
+    const a = std.testing.allocator;
+    var cache = Cache.init(a);
+    defer cache.clear();
+    const path = "/repos/a/b/issues?per_page=100&page=1";
+    const next = "<https://api.github.com/repos/a/b/issues?per_page=100&page=2>; rel=\"next\"";
+    const tag = "\"page\"";
+    try cache.store(path, .{ .status = 200, .etag = @constCast(tag), .body = @constCast("[1]") });
+    const before = cache.retained();
+    for ([_]?Text{ next, null }) |header| {
+        cache.endPoll();
+        try std.testing.expectEqualStrings(tag, cache.request(path, .shared).fetch.validator().?);
+        var response: Response = .{ .status = 304, .body = &.{}, .link = if (header) |h| try a.dupe(u8, h) else null };
+        defer response.deinit(a);
+        try cache.accept(a, path, &response);
+        try std.testing.expectEqualStrings(next, response.link orelse return error.MissingContinuation);
+        try std.testing.expectEqualStrings("[1]", response.body);
+        try std.testing.expectEqual(before + next.len, cache.retained());
+    }
+}
+
 test "GitHub conditional REST cache evicts the largest representation first and misses cost one full read" {
     const a = std.testing.allocator;
     var cache = Cache.init(a);
@@ -269,4 +304,13 @@ test "GitHub conditional REST cache evicts the largest representation first and 
     try std.testing.expectEqualStrings("\"tag\"", cache.request("/big", .fresh).fetch.validator().?);
     cache.endPoll();
     try std.testing.expect(cache.request("/big", .shared).fetch.validator() != null);
+    const room = max_bytes - cache.retained() - "/fill".len - response.etag.?.len;
+    response.body = big[0..room];
+    try cache.store("/fill", response);
+    try std.testing.expectEqual(max_bytes, cache.retained());
+    var updated: Response = .{ .status = 304, .body = &.{}, .link = try a.dupe(u8, "new link") };
+    defer updated.deinit(a);
+    try cache.accept(a, "/big", &updated);
+    try std.testing.expectEqualStrings("new link", updated.link.?);
+    try std.testing.expect(cache.retained() <= max_bytes);
 }

@@ -23,20 +23,15 @@ pub const Limits = struct {
     }
 
     fn observe(self: *Limits, api: Api, reply: Reply, now: i64) void {
-        if (reply.secondary()) {
-            const retry: Reply = .{ .status = reply.status, .retry_after = reply.retry_after };
-            const reset = if (reply.exhausted()) reply.retryAt(now) else null;
-            const shared = retry.retryAt(now) orelse reset orelse now +| 60;
+        if (reply.limit() == .secondary) {
+            const shared = reply.retryAfter(now) orelse now +| 60;
             self.rest = @max(self.rest, shared);
             self.graphql = @max(self.graphql, shared);
         }
-        if (reply.exhausted() or reply.body_limit == .primary) {
-            const deadline = reply.retryAt(now) orelse now +| 60;
-            switch (api) {
-                .rest => self.rest = @max(self.rest, deadline),
-                .graphql => self.graphql = @max(self.graphql, deadline),
-            }
-        }
+        if (reply.pauseUntil(now)) |deadline| switch (api) {
+            .rest => self.rest = @max(self.rest, deadline),
+            .graphql => self.graphql = @max(self.graphql, deadline),
+        };
     }
 };
 
@@ -115,29 +110,24 @@ pub const Client = struct {
     pub fn verify(self: *Client) !void {
         var response = try self.get(self.memory, .identity);
         defer response.deinit(self.memory);
-        const reply: Reply = .{ .status = response.status, .retry_after = response.retry_after, .rate_remaining = response.rate_remaining, .rate_reset = response.rate_reset };
-        try reply.admit();
+        try response.reply().admit();
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, self.memory, response.body, .{});
         if (!@import("github_observation.zig").sameLogin(parsed, self.login)) return error.AuthenticationFailed;
     }
 
     fn inspect(self: *Client, api: Api, response: Response) !void {
         if (response.status == 401) self.revoked = true;
-        const reply: Reply = .{
-            .status = response.status,
-            .retry_after = response.retry_after,
-            .rate_remaining = response.rate_remaining,
-            .rate_reset = response.rate_reset,
-            .body_limit = try bodyLimit(self.memory, api, response),
-        };
+        var reply = response.reply();
+        reply.body_limit = try bodyLimit(self.memory, api, response);
         self.limits.observe(api, reply, self.currentTime());
         if (@import("github_observation.zig").reflects(self.secret.bytes, &.{ response.body, response.link, response.etag })) return error.InvalidResponse;
+        if (api == .rest and reply.isRedirect()) return error.RateLimited;
         if (reply.body_limit != null) try reply.admit();
     }
 };
 
 fn bodyLimit(arena: Allocator, api: Api, response: Response) !?Reply.Limit {
-    if (response.status != 403 and !(api == .graphql and response.status == 200)) return null;
+    if (response.status != 403 and response.status != 429 and !(api == .graphql and response.status == 200)) return null;
     if (std.mem.indexOf(u8, response.body, "\"errors\"") == null and std.mem.indexOf(u8, response.body, "\"message\"") == null) return null;
     const parsed = std.json.parseFromSlice(std.json.Value, arena, response.body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -208,6 +198,10 @@ test "GitHub budgets isolate primary limits and share secondary limits until res
     for ([_]Case{
         .{ .api = .graphql, .reply = .{ .status = 200, .rate_remaining = "0", .rate_reset = "1200" }, .graphql = 1200 },
         .{ .api = .rest, .reply = .{ .status = 403, .rate_remaining = "0", .rate_reset = "1100" }, .rest = 1100 },
+        .{ .api = .rest, .reply = .{ .status = 429, .rate_remaining = "0", .rate_reset = "1100" }, .rest = 1100 },
+        .{ .api = .rest, .reply = .{ .status = 429, .retry_after = "90", .rate_remaining = "0", .rate_reset = "1500" }, .rest = 1500, .graphql = 1090 },
+        .{ .api = .rest, .reply = .{ .status = 429, .body_limit = .secondary, .rate_remaining = "0", .rate_reset = "1500" }, .rest = 1500, .graphql = 1060 },
+        .{ .api = .graphql, .reply = .{ .status = 403, .body_limit = .secondary, .rate_remaining = "0", .rate_reset = "1500" }, .rest = 1060, .graphql = 1500 },
         .{ .api = .rest, .reply = .{ .status = 200, .rate_remaining = "0" }, .rest = 1060 },
         .{ .api = .graphql, .reply = .{ .status = 403 } },
         .{ .api = .rest, .reply = .{ .status = 429 }, .rest = 1060, .graphql = 1060 },
@@ -227,6 +221,18 @@ test "GitHub budgets isolate primary limits and share secondary limits until res
     }
 }
 
+test "GitHub service failures honor delay and date only on the affected API" {
+    const now = 1_700_000_000;
+    for ([_]Api{ .rest, .graphql }) |api| {
+        for ([_][]const u8{ "120", "Tue, 14 Nov 2023 22:15:20 GMT" }) |header| {
+            var limits: Limits = .{};
+            limits.observe(api, .{ .status = 503, .retry_after = header, .rate_remaining = "2", .rate_reset = "1700000500" }, now);
+            try std.testing.expectEqual(if (api == .rest) @as(?i64, now + 120) else null, limits.blockedUntil(.rest, now));
+            try std.testing.expectEqual(if (api == .graphql) @as(?i64, now + 120) else null, limits.blockedUntil(.graphql, now));
+        }
+    }
+}
+
 test "GitHub budgets never shorten a longer primary or shared pause" {
     var limits: Limits = .{};
     limits.observe(.rest, .{ .status = 403, .rate_remaining = "0", .rate_reset = "1300" }, 1000);
@@ -241,6 +247,7 @@ test "GitHub secondary limits come from error messages and never from watched co
     const message = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.";
     const Case = struct { api: Api, status: u16, body: []const u8, limited: bool };
     for ([_]Case{
+        .{ .api = .rest, .status = 429, .body = "{\"message\":\"" ++ message ++ "\"}", .limited = true },
         .{ .api = .rest, .status = 403, .body = "{\"message\":\"" ++ message ++ "\"}", .limited = true },
         .{ .api = .graphql, .status = 200, .body = "{\"errors\":[{\"type\":\"RATE_LIMITED\",\"message\":\"" ++ message ++ "\"}]}", .limited = true },
         .{ .api = .graphql, .status = 403, .body = "{\"message\":\"Secondary rate limit\"}", .limited = true },
@@ -258,7 +265,7 @@ test "GitHub secondary limits come from error messages and never from watched co
         defer cache.clear();
         var client: Client = .{ .cache = &cache, .login = "a", .io = std.testing.io, .secret = &secret, .limits = &limits, .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake), .cancel = &cancel, .memory = arena, .origin = null };
         const now = client.currentTime();
-        const result = client.inspect(case.api, .{ .status = case.status, .body = try arena.dupe(u8, case.body) });
+        const result = client.inspect(case.api, .{ .status = case.status, .rate_remaining = if (case.limited) try arena.dupe(u8, "0") else null, .body = try arena.dupe(u8, case.body) });
         if (case.limited) try std.testing.expectError(error.RateLimited, result) else try result;
         for ([_]Budget{ .rest, .graphql }) |budget| try std.testing.expectEqual(case.limited, limits.blockedUntil(budget, now) != null);
     }

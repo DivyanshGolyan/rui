@@ -1,6 +1,5 @@
 const std = @import("std");
 const transport = @import("github_transport.zig");
-const Reply = @import("github_reply.zig").Reply;
 const Target = @import("github_target.zig").Target;
 const link = @import("github_rest_link.zig");
 const watch = @import("github_pr_watch.zig");
@@ -10,8 +9,7 @@ const invalid = error.InvalidResponse;
 const fmt = std.fmt.allocPrint;
 
 pub fn decode(comptime T: type, arena: Allocator, response: transport.Response) !T {
-    const reply: Reply = .{ .status = response.status, .retry_after = response.retry_after, .rate_remaining = response.rate_remaining, .rate_reset = response.rate_reset };
-    try reply.admit();
+    try response.reply().admit();
     return std.json.parseFromSliceLeaky(T, arena, response.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return invalid,
@@ -27,12 +25,62 @@ pub fn graphql(arena: Allocator, client: anytype, request: transport.GraphqlRequ
     return root;
 }
 
+pub const Repository = struct {
+    const origin = "https://github.com/";
+    const Url = @import("bounded.zig").Bounded(@import("github_pr_watch_descriptor.zig").max_url_bytes);
+
+    base: Text,
+    id: ?u64 = null,
+    web: ?Url = null,
+
+    fn fullName(self: *const Repository) ?Text {
+        const web = if (self.web) |*url| url.slice() else return null;
+        return std.mem.cutPrefix(u8, web, origin);
+    }
+
+    fn bind(self: *Repository, name: Text) !void {
+        const web = if (self.web) |*url| url else return;
+        if (self.fullName()) |previous| {
+            if (!std.ascii.eqlIgnoreCase(previous, name)) return invalid;
+            return;
+        }
+        const url = std.fmt.bufPrint(&web.bytes, origin ++ "{s}", .{name}) catch return invalid;
+        const target = @import("github_target.zig").parse(url) catch return invalid;
+        if (target.kind() != .repository) return invalid;
+        web.len = url.len;
+    }
+
+    fn lookup(self: *Repository, arena: Allocator, client: anytype) !void {
+        var reply: transport.Response = try client.get(arena, .{ .resource = self.base });
+        defer reply.deinit(arena);
+        const repo = try decode(struct { id: u64, full_name: Text }, arena, reply);
+        const identity: link.Repository = .{ .name = repo.full_name, .id = repo.id };
+        if (repo.id == 0 or !identity.matches(reply.redirected_repo orelse self.base)) return invalid;
+        try self.bind(repo.full_name);
+        self.id = repo.id;
+    }
+
+    pub fn read(self: *Repository, arena: Allocator, client: anytype, path: Text) !transport.Response {
+        var reply: transport.Response = try client.get(arena, .{ .resource = path });
+        errdefer reply.deinit(arena);
+        if (reply.status != 200 or self.web == null) return reply;
+        const prefix = reply.redirected_repo orelse self.base;
+        if (std.mem.cutPrefix(u8, prefix, "/repos/")) |name| {
+            try self.bind(name);
+        } else {
+            const id = link.Repository.numericId(prefix) orelse return invalid;
+            if (self.id == null) try self.lookup(arena, client);
+            if (self.id != id) return invalid;
+        }
+        return reply;
+    }
+};
+
 pub const Pages = struct {
     arena: Allocator,
     path: Text,
-    repository_end: usize,
+    repository: *Repository,
     page: usize = 1,
-    repository_id: ?u64 = null,
     done: bool = false,
 
     pub fn init(arena: Allocator, target: Target, path: Text) !Pages {
@@ -42,17 +90,9 @@ pub const Pages = struct {
         const repo = parts.next() orelse return error.InvalidTarget;
         if (!std.ascii.eqlIgnoreCase(owner, target.owner) or !std.ascii.eqlIgnoreCase(repo, target.repo)) return error.InvalidTarget;
         const end = parts.index orelse return error.InvalidTarget;
-        return .{ .arena = arena, .path = path, .repository_end = "/repos/".len + end - 1 };
-    }
-
-    fn repositoryId(self: Pages, client: anytype) !u64 {
-        const path = self.path[0..self.repository_end];
-        var reply: transport.Response = try client.get(self.arena, .{ .resource = path });
-        defer reply.deinit(self.arena);
-        const repo = try decode(struct { id: u64, full_name: Text }, self.arena, reply);
-        const repository: link.Repository = .{ .name = repo.full_name, .id = repo.id };
-        if (repo.id == 0 or !repository.matches(reply.redirected_repo orelse path)) return invalid;
-        return repo.id;
+        const repository = try arena.create(Repository);
+        repository.* = .{ .base = path[0 .. "/repos/".len + end - 1] };
+        return .{ .arena = arena, .path = path, .repository = repository };
     }
 
     pub fn next(self: *Pages, comptime T: type, client: anytype) !?[]const T {
@@ -60,16 +100,22 @@ pub const Pages = struct {
         if (self.page > watch.observation_page_limit) return error.IncompleteObservation;
         const arena = self.arena;
         const path = try fmt(arena, "{s}{s}per_page={d}&page={d}", .{ self.path, if (std.mem.indexOfScalar(u8, self.path, '?') == null) "?" else "&", link.page_size, self.page });
-        var reply: transport.Response = try client.get(arena, .{ .resource = path });
+        const repo = self.repository;
+        var reply = try repo.read(arena, client, path);
         defer reply.deinit(arena);
         const rows = try decode([]const T, arena, reply);
         if (rows.len > link.page_size) return invalid;
         if (reply.link) |header| {
-            if (self.repository_id == null) {
-                if (reply.redirected_repo) |repo| self.repository_id = link.Repository.numericId(repo);
-                if (self.repository_id == null and std.mem.indexOf(u8, header, "/repositories/") != null) self.repository_id = try self.repositoryId(client);
+            if (repo.id == null) {
+                if (reply.redirected_repo) |prefix| repo.id = link.Repository.numericId(prefix);
+                if (repo.id == null and std.mem.indexOf(u8, header, "/repositories/") != null) try repo.lookup(arena, client);
             }
-            self.done = !try link.validate(header, path, .{ .redirected = reply.redirected_repo, .id = self.repository_id }, .{ .sequential = self.page });
+            const aliases: link.Aliases = .{
+                .redirected = reply.redirected_repo,
+                .name = repo.fullName(),
+                .id = repo.id,
+            };
+            self.done = !try link.validate(header, path, aliases, .{ .sequential = self.page });
             if (!self.done and rows.len == 0) return invalid;
         } else self.done = rows.len < link.page_size;
         self.page += 1;

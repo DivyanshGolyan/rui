@@ -446,26 +446,37 @@ test "GitHub poll waits for a source whose schedule and required budgets are rea
     }
 }
 
-test "GitHub conditional REST polls revalidate every page and deliver only the changed second page" {
+test "GitHub conditional REST polls revalidate renamed pages and deliver only the changed second page" {
     const Scenario = struct {
-        const path = "/repos/a/b/issues/7/comments?per_page=100&page=";
-        const next = "<https://api.github.com" ++ path ++ "2>; rel=\"next\"";
+        const path = "/issues/7/comments?per_page=100&page=";
+        const named = "/repos/a/c" ++ path ++ "1";
+        const numeric = "/repositories/44" ++ path ++ "2";
+        const next = "<https://api.github.com" ++ numeric ++ ">; rel=\"next\"";
+        const prev = "<https://api.github.com" ++ named ++ ">; rel=\"prev\"";
         const first = "W/\"page-one\"";
         const second = "\"page-two\"";
         const changed = "\"page-two-edited\"";
 
         fn comment(comptime id: Text, comptime body: Text) Text {
-            return "[{\"id\":" ++ id ++ ",\"html_url\":\"https://github.com/a/b/issues/7#issuecomment-" ++ id ++ "\",\"user\":{\"login\":\"a\",\"type\":\"User\"},\"body\":\"" ++ body ++ "\"}]";
+            return "[{\"id\":" ++ id ++ ",\"html_url\":\"https://github.com/a/c/issues/7#issuecomment-" ++ id ++ "\",\"user\":{\"login\":\"a\",\"type\":\"User\"},\"body\":\"" ++ body ++ "\"}]";
         }
 
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
-            const one = std.mem.eql(u8, stream.path.items, path ++ "1");
-            if (!one and !std.mem.eql(u8, stream.path.items, path ++ "2")) return peer.respond(stream, 400, "{}");
-            const edited = peer.streams.items.len > 4;
+            const request = stream.path.items;
+            if (std.mem.eql(u8, request, "/repos/a/b" ++ path ++ "1")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = named }});
+            if (std.mem.eql(u8, request, "/repos/a/b" ++ path ++ "2")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = numeric }});
+            if (std.mem.eql(u8, request, "/repos/a/b")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = "/repositories/44" }});
+            if (std.mem.eql(u8, request, "/repositories/44")) {
+                if (stream.if_none_match.items.len != 0) return peer.respond(stream, 304, "");
+                return peer.respondHeaders(stream, 200, "{\"id\":44,\"full_name\":\"a/c\"}", &.{.{ .name = "etag", .value = "\"repo\"" }});
+            }
+            const one = std.mem.eql(u8, request, named);
+            if (!one and !std.mem.eql(u8, request, numeric)) return peer.respond(stream, 400, "{}");
+            const edited = stream.index >= 12;
             const tag: Text = if (one) first else if (edited) changed else second;
             if (std.mem.eql(u8, stream.if_none_match.items, tag)) return peer.respond(stream, 304, "");
             if (one) return peer.respondHeaders(stream, 200, comment("1", "unchanged"), &.{ .{ .name = "etag", .value = tag }, .{ .name = "link", .value = next } });
-            peer.respondHeaders(stream, 200, if (edited) comment("2", "changed on page two") else comment("2", "old"), &.{.{ .name = "etag", .value = tag }});
+            peer.respondHeaders(stream, 200, if (edited) comment("2", "changed on page two") else comment("2", "old"), &.{ .{ .name = "etag", .value = tag }, .{ .name = "link", .value = prev } });
         }
 
         fn checkReplies(peer: *Peer) !void {
@@ -473,9 +484,13 @@ test "GitHub conditional REST polls revalidate every page and deliver only the c
             for (peer.streams.items) |stream| if (stream.response.len > 0) {
                 full += 1;
             };
-            try std.testing.expectEqual(3, full);
-            for (peer.streams.items, [_]Text{ "", "", first, second, first, second, first, changed }) |stream, expected| {
-                try std.testing.expectEqualStrings(expected, stream.if_none_match.items);
+            try std.testing.expectEqual(4, full);
+            const repo = "\"repo\"";
+            for ([_]Text{ "", second, second, changed }, 0..) |last, cycle| {
+                const tags = [_]Text{ "", if (cycle == 0) "" else first, "", if (cycle == 0) "" else repo, "", last };
+                for (peer.streams.items[cycle * tags.len ..][0..tags.len], tags) |stream, expected| {
+                    try std.testing.expectEqualStrings(expected, stream.if_none_match.items);
+                }
             }
         }
 
@@ -505,7 +520,7 @@ test "GitHub conditional REST polls revalidate every page and deliver only the c
             }
         }
     };
-    try PollPeer.exercise(Scenario, 8, Scenario.checkReplies);
+    try PollPeer.exercise(Scenario, 24, Scenario.checkReplies);
 }
 
 test "GitHub conditional REST redirects revalidate only the address that answered" {
@@ -563,4 +578,37 @@ test "GitHub conditional REST redirects revalidate only the address that answere
         }
     };
     try PollPeer.exercise(Scenario, Scenario.hops.len, Scenario.checkReplies);
+}
+
+test "GitHub GET redirects stop before the destination until the REST deadline" {
+    try PollPeer.exercise(struct {
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (std.mem.eql(u8, stream.path.items, "/user")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = "/middle" }});
+            if (std.mem.eql(u8, stream.path.items, "/middle")) {
+                const next: Peer.Header = .{ .name = "location", .value = "/destination" };
+                if (stream.index == 1) return peer.respondHeaders(stream, 307, "", &.{ next, .{ .name = "x-ratelimit-remaining", .value = "0" }, .{ .name = "x-ratelimit-reset", .value = "2000000120" } });
+                return peer.respondHeaders(stream, 302, "", &.{ next, .{ .name = "retry-after", .value = "90" } });
+            }
+            peer.respond(stream, 200, "{}");
+        }
+
+        fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer memory.deinit();
+            const a = memory.allocator();
+            const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
+            const url = self.peer.url();
+            var limits: Limits = .{};
+            var cache = Cache.init(a);
+            defer cache.clear();
+            var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = a, .origin = url[0 .. url.len - "/v1/responses".len], .poll_time = 2_000_000_000 };
+            for ([_]i64{ 2_000_000_120, 2_000_000_210 }) |until| {
+                try std.testing.expectError(error.RateLimited, client.get(a, .identity));
+                try std.testing.expectEqual(until, limits.blockedUntil(.rest, client.poll_time));
+                try std.testing.expectEqual(null, limits.blockedUntil(.graphql, client.poll_time));
+                client.poll_time = until;
+            }
+        }
+    }, 4, null);
 }
