@@ -29,6 +29,7 @@ The score is the lowest count the three confirm runs passed.
 A finished run is read from `--out` and not run again, so the same command resumes after an interruption.
 When a confirm run fails its first level, the same `confirm` command runs that seed again from 25% lower.
 A run that ends invalid is run again, up to three more times.
+An adapter that exits before it is ready makes the run invalid and ends the command at once, unless memory killed it.
 
 To run chosen levels once:
 
