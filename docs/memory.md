@@ -5,14 +5,14 @@ This page says what that measures and what it leaves out.
 
 ## How 4,500 was measured
 
-On 22 December 2026 one Host on SQLite ran on 2 cores of a desktop machine (Ryzen 9950X, NVMe disk), at `main` aa8639f9.
+On 22 December 2026 one Host on SQLite ran on 2 cores of a desktop machine (Ryzen 9950X, NVMe disk) with default settings, on `main` at 995cb59e and aa8639f9.
 The agents work the whole time.
 Each one runs turn after turn: it streams an answer from a fake model, then runs a Bash command, reads its history or invokes a skill, and calls the model again.
 The run adds agents in steps and holds each step for 40 seconds.
 Rui keeps up with a step when it completes at least 95% of the model calls the agents ask for and adds less than 1 second to 99 of 100 Bash commands.
 
-Rui kept up with 4,500 agents in all five runs, with 4,750 in three of them, and with 5,000 in none.
-At 4,500 agents it added about 20 ms to the median Bash command and at most 200 ms to 99 of 100.
+Rui kept up with 4,500 agents in all four runs, with 4,750 in three of them, and with 5,000 in none.
+At 4,500 agents it added about 20 ms to the median Bash command and at most 200 ms to 99 of 100, counted from the end of the model's answer.
 The Host's memory peaked between 25.8 and 29.2 MB.
 That peak covers the whole run, which went on to 5,750 agents.
 
@@ -46,7 +46,7 @@ Every call the workload owed was made and checked against the Store.
 Tool overhead is the time the Host adds to a tool call beyond the tool's own run time.
 On SQLite, 1,000 more agents cost about 4 MB.
 The Host takes less memory with MySQL because the page cache lives in the MySQL server.
-On MySQL over one connection, Rui keeps up with about 1,750 agents.
+On MySQL over one connection, Rui keeps up with 1,500 agents and falls just behind at 1,750.
 MySQL 8.4 ran on 4 cores with a 6 GB buffer pool, durable commits and 0.15 ms of added network delay each way.
 
 ## What the number leaves out
