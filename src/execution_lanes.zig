@@ -1,6 +1,14 @@
 const std = @import("std");
 const store = @import("store.zig");
 
+const SignIns = struct { provider: bool, mcp: bool };
+
+pub fn validateStartup(lanes: usize, sign_ins: SignIns) error{ UnsupportedMultiLaneProviderSignIn, UnsupportedMultiLaneMcpSignIn }!void {
+    if (lanes <= 1) return;
+    if (sign_ins.provider) return error.UnsupportedMultiLaneProviderSignIn;
+    if (sign_ins.mcp) return error.UnsupportedMultiLaneMcpSignIn;
+}
+
 pub const Rotation = struct {
     first: usize = 0,
 
@@ -92,4 +100,19 @@ test "each lane gets first pick without waiting for its sibling's pending answer
     }
     try std.testing.expectEqual(3, home.unit.polls);
     try std.testing.expectEqual(3, home.waits);
+}
+
+test "lane startup allows sign-in only on a single connection" {
+    for ([_]SignIns{
+        .{ .provider = false, .mcp = false },
+        .{ .provider = true, .mcp = false },
+        .{ .provider = false, .mcp = true },
+        .{ .provider = true, .mcp = true },
+    }) |sign_ins| try validateStartup(1, sign_ins);
+    for ([_]usize{ 2, 4, 8 }) |n| {
+        try validateStartup(n, .{ .provider = false, .mcp = false });
+        try std.testing.expectError(error.UnsupportedMultiLaneProviderSignIn, validateStartup(n, .{ .provider = true, .mcp = false }));
+        try std.testing.expectError(error.UnsupportedMultiLaneMcpSignIn, validateStartup(n, .{ .provider = false, .mcp = true }));
+        try std.testing.expectError(error.UnsupportedMultiLaneProviderSignIn, validateStartup(n, .{ .provider = true, .mcp = true }));
+    }
 }
