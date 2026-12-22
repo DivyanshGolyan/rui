@@ -29,8 +29,7 @@ pub const Slot = struct {
     refresh_after_ms: u64 = 0,
 
     pub fn access(self: *Slot, now_ms: u64) void {
-        if (self.refresh != .on_access or now_ms < self.refresh.on_access) return;
-        self.refresh = .requested;
+        self.apply(.{ .access = now_ms });
     }
 
     pub fn want(self: *Slot) u64 {
@@ -44,6 +43,7 @@ pub const Slot = struct {
     }
 
     pub const Event = union(enum) {
+        access: u64,
         begin: u64,
         end: struct { outcome: Outcome, now_ms: u64 },
     };
@@ -58,6 +58,9 @@ pub const Slot = struct {
 
     pub fn apply(self: *Slot, event: Event) void {
         switch (event) {
+            .access => |now_ms| if (self.refresh == .on_access and now_ms >= self.refresh.on_access) {
+                self.refresh = .requested;
+            },
             .begin => |now_ms| {
                 self.state = .listing;
                 self.started = self.asked;
