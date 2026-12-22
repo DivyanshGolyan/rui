@@ -6,7 +6,13 @@ from bench import climb, run
 
 def results(directory):
     paths = sorted(Path(directory).rglob('result.json'), key=lambda path: path.stat().st_mtime_ns)
-    return [json.loads(path.read_text()) for path in paths]
+    found = []
+    for path in paths:
+        result = json.loads(path.read_text())
+        if result.get('format') != run.RESULT_FORMAT:
+            raise run.UsageError(f'{path} was written by another version of the benchmark; use a fresh --out')
+        found.append(result)
+    return found
 
 
 def free_directory(parent, name):
@@ -76,7 +82,9 @@ def level_line(harness, seed, level):
     if delay := level.get('delay_s'):
         words.append('delay_p50/p95/p99=' + '/'.join(f"{delay[q] * 1000:.0f}" for q in ('p50', 'p95', 'p99')) + 'ms')
     if memory := level.get('memory'):
-        words.append(f"memory={memory['peak_bytes'] / (1 << 20):.0f}MiB")
+        sizes = (('harness', memory['harness_bytes']), ('commands', memory['own_bytes_by_group']['commands']['peak_bytes']),
+                 ('total_with_file_cache', memory['peak_bytes']))
+        words += [f'{name}={size / (1 << 20):.0f}MiB' for name, size in sizes]
     if cpu := level.get('cpu_ms_per_call'):
         words.append(f"cpu={cpu['total']:.1f}ms/call")
     if level['reasons']:

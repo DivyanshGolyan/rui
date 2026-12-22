@@ -3,8 +3,9 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from bench import report, run
+from bench import report, run, sample
 
 BROKEN = '''import json, os, socket, subprocess, sys
 
@@ -62,6 +63,35 @@ class PiecesTest(unittest.TestCase):
             self.assertEqual(run.wrong_files(work, expected), ['agent-1/a'])
 
 
+class RollupTest(unittest.TestCase):
+    def test_a_kernel_that_cannot_tell_own_memory_apart_is_refused(self):
+        head = '00400000-7ffd0000 ---p 00000000 00:00 0    [rollup]\nPss: 5 kB\n'
+        run.check_rollup(f'{head}Pss_Anon: 2 kB\nPss_Shmem: 0 kB\n')
+        for text, named in ((f'{head}Pss_Shmem: 0 kB\n', 'lacks Pss_Anon;'),
+                            (f'{head}Pss_Anon: 2 kB\n', 'lacks Pss_Shmem;'), (None, 'is missing')):
+            with self.subTest(named), self.assertRaisesRegex(run.UsageError, named):
+                run.check_rollup(text)
+
+
+class MemoryTest(unittest.TestCase):
+    def test_sums_are_peaks_of_one_sample_and_per_agent_excludes_commands_and_cache(self):
+        def row(adapter, harness, commands):
+            return {'memory_current': 5000, 'memory_peak': 9000,
+                    'own_bytes_by_group': {'adapter': adapter, 'harness': harness, 'commands': commands}}
+
+        cases = (
+            ('no samples', [], (0, 0, 0, 0)),
+            ('commands and cache are not the harness', [row(10, 30, 700)], (9000, 740, 40, 20)),
+            ('peaks of different samples are not added', [row(50, 1, 0), row(1, 60, 0), row(1, 1, 500)],
+             (9000, 502, 61, 30)),
+        )
+        for name, rows, expected in cases:
+            with self.subTest(name):
+                found = run.memory_of(rows, 2, 0)
+                self.assertEqual(tuple(found[key] for key in
+                                       ('peak_bytes', 'own_bytes', 'harness_bytes', 'per_agent_bytes')), expected)
+
+
 class Stub:
     oom_kills = 0
 
@@ -107,6 +137,48 @@ class DrainTest(unittest.TestCase):
                     run.after_close(levels, run.drain(session), kills)
                     result = run.concluded(levels, [], [2, 3])
                     self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
+
+
+class FailingSampler(Stub):
+    def __init__(self, mark, oom_kills):
+        self.mark, self.kills, self.rows, self.failed = mark, oom_kills, [], False
+
+    def sample(self, label):
+        self.failed = self.failed or label == self.mark
+        if self.failed:
+            self.oom_kills = self.kills
+            raise sample.Failed('sampling failed')
+
+    def timing_started(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class SamplingTest(unittest.TestCase):
+    def setUp(self):
+        LevelsTest.setUp(self)
+
+    def test_a_reading_that_fails_makes_the_run_invalid_unless_the_kernel_killed_for_memory(self):
+        lost = 'turn: level 0 turn lost'
+        cases = (
+            ('while a level plays and again at its closing sample', OK, 'begin', ['sampling failed']),
+            ('at the closing sample after a harness failure', [{'die': 'failed'}], 'broke', [lost, 'sampling failed']),
+            ('in drain after a passed level', OK, 'drained', ['sampling failed']),
+        )
+        for name, level, mark, reasons in cases:
+            for kills in (0, 1):
+                with self.subTest(name, kills=kills):
+                    shutil.rmtree(self.root / 'out', ignore_errors=True)
+                    sampler = FailingSampler(mark, kills)
+                    with mock.patch.object(sample, 'Sampler', lambda *args: sampler), \
+                            mock.patch.object(run, 'SETTLE_EXIT_S', 0):
+                        result = LevelsTest.played(self, [level])
+                    expected = ('invalid', None, reasons)
+                    if kills:
+                        expected = ('fail', 'memory', [*reasons, 'the kernel killed 1 process(es) for memory'])
+                    self.assertEqual((result['outcome'], result['broke_rule'], result['reasons']), expected)
 
 
 class LateKillTest(unittest.TestCase):
@@ -261,7 +333,7 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual([level['agents'] for level in result['levels']], [2, 3, 4])
         level = result['levels'][0]
         self.assertGreater(level['memory']['peak_bytes'], 0)
-        self.assertEqual(set(level['memory']['private']), {'adapter', 'harness', 'commands'})
+        self.assertEqual(set(level['memory']['own_bytes_by_group']), {'adapter', 'harness', 'commands'})
         self.assertIn('total', level['cpu_ms_per_call'])
         self.assertFalse((self.root / 'out/state').exists())
 
@@ -320,6 +392,14 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual(len(report.results(directory)), 1)
         self.assertIn('idle score=None (seed round-1-a has no finished confirm run)', report.summary(directory))
 
+    def test_a_result_of_another_format_is_refused(self):
+        for name, result in (('missing', {}), ('different', {'format': run.RESULT_FORMAT + 1})):
+            with self.subTest(name):
+                path = self.root / name / 'result.json'
+                path.parent.mkdir()
+                path.write_text(json.dumps(result))
+                with self.assertRaisesRegex(run.UsageError, f'{path} was written by another version'):
+                    report.results(path.parent)
 
 
 @unittest.skipUnless(shutil.which('go'), 'go builds the load generator')

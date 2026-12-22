@@ -18,6 +18,10 @@ SAMPLE_NS = NS
 EVENTS_WAIT_S = 0.1
 
 
+class Failed(Exception):
+    pass
+
+
 class Process(NamedTuple):
     pid: int
     ppid: int
@@ -124,14 +128,16 @@ def parse_write_bytes(text):
     return sum(int(pair[7:]) for pair in text.split() if pair.startswith('wbytes='))
 
 
+def parse_rollup(text):
+    values = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in text.splitlines()[1:]}
+    return values['Pss'], values['Pss_Anon'] + values['Pss_Shmem'], values['Private_Dirty']
+
+
 def rollup(pid):
     try:
-        text = Path(f'/proc/{pid}/smaps_rollup').read_text()
-    except OSError:
+        return parse_rollup(Path(f'/proc/{pid}/smaps_rollup').read_text())
+    except (FileNotFoundError, ProcessLookupError):
         return 0, 0, 0
-    values = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in text.splitlines()[1:]}
-    dirty = values.get('Private_Dirty', 0)
-    return values.get('Pss', 0), dirty + values.get('Private_Clean', 0), dirty
 
 
 def read_text(path):
@@ -172,6 +178,7 @@ class Sampler:
         self.harness_pids, self.harness_exes = None, set()
         self.cpu = CpuAccount()
         self.oom_kills = 0
+        self.error = None
         self.lock = threading.Lock()
         self.wake = threading.Event()
         self.stopping = False
@@ -197,28 +204,36 @@ class Sampler:
 
     def sample(self, mark=None):
         with self.lock:
-            row = {'t_ns': time.monotonic_ns()}
-            if mark:
-                row['mark'] = mark
-            groups = classify(self.processes(), self.adapter, self.harness_pids, self.harness_exes,
-                              self.harness_programs)
-            if not any(groups.values()):
-                return None
-            if self.group:
-                row.update(cgroup_sample(self.group))
-                self.oom_kills = max(self.oom_kills, row.get('oom_kill', 0))
-            memory = {name: [rollup(process.pid) for process in groups[name]] for name in GROUPS}
-            usage = row.get('usage_usec')
-            row['cpu_s'] = self.cpu.spent(groups, None if usage is None else usage / 1e6)
-            row['private_bytes'] = {name: sum(one[1] for one in memory[name]) for name in GROUPS}
-            row['processes'] = {name: len(groups[name]) for name in GROUPS}
-            if not self.group:
-                every = [one for name in GROUPS for one in memory[name]]
-                row['memory_current'] = sum(one[0] for one in every)
-                row['anon'] = sum(one[2] for one in every)
-            self.rows.append(row)
-            self.file.write(json.dumps(row, separators=(',', ':')) + '\n')
-            return row
+            if self.error is None:
+                try:
+                    return self.take(mark)
+                except Exception as error:
+                    self.error = error
+            raise Failed(f'sampling failed: {type(self.error).__name__}: {self.error}') from self.error
+
+    def take(self, mark):
+        row = {'t_ns': time.monotonic_ns()}
+        if mark:
+            row['mark'] = mark
+        groups = classify(self.processes(), self.adapter, self.harness_pids, self.harness_exes,
+                          self.harness_programs)
+        if not any(groups.values()):
+            return None
+        if self.group:
+            row.update(cgroup_sample(self.group))
+            self.oom_kills = max(self.oom_kills, row.get('oom_kill', 0))
+        memory = {name: [rollup(process.pid) for process in groups[name]] for name in GROUPS}
+        usage = row.get('usage_usec')
+        row['cpu_s'] = self.cpu.spent(groups, None if usage is None else usage / 1e6)
+        row['own_bytes_by_group'] = {name: sum(one[1] for one in memory[name]) for name in GROUPS}
+        row['processes'] = {name: len(groups[name]) for name in GROUPS}
+        if not self.group:
+            every = [one for name in GROUPS for one in memory[name]]
+            row['memory_current'] = sum(one[0] for one in every)
+            row['anon'] = sum(one[2] for one in every)
+        self.rows.append(row)
+        self.file.write(json.dumps(row, separators=(',', ':')) + '\n')
+        return row
 
     def watch_events(self):
         if self.group and (text := read_text(self.group / 'memory.events')) is not None:
@@ -230,7 +245,10 @@ class Sampler:
             now = time.monotonic_ns()
             self.watch_events()
             if now >= due:
-                self.sample()
+                try:
+                    self.sample()
+                except Failed:
+                    return
                 due = now + SAMPLE_NS
             wait = (due - time.monotonic_ns()) / NS
             self.wake.wait(max(0.0, min(wait, EVENTS_WAIT_S)))

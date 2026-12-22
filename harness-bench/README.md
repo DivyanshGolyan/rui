@@ -69,9 +69,10 @@ The load generator and the runner stay on the other CPUs. Two physical cores kee
 Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.json` sits beside them.
 `run` writes into `--out` itself.
 
-- `result.json`: `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
+- `result.json`: `format` (results of another format are refused), `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
   against the plan, delay, settle delay, CPU per model call, memory, disk writes and pressure; then the measured limits,
   host and commit.
+  [Rule 4](RULES.md#when-a-harness-breaks) says when a level fails on memory.
 - `ledger/`: every model call and turn, and each level's rows, from the load generator.
 - `samples.ndjson`: memory, CPU and pressure once a second.
 - `adapter.log` and `loadgen.log`.

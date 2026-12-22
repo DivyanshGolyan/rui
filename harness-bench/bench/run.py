@@ -31,6 +31,7 @@ MAX_REPEATS = workload.MAX_REPEATS
 EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
+RESULT_FORMAT = 1
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -83,6 +84,14 @@ def host_description(state_root):
                   if line.startswith('MemTotal'))
     return {'kernel': platform.release(), 'cpu': model, 'cpus': os.cpu_count(), 'memory_bytes': memory,
             'state_filesystem': filesystem(state_root, Path('/proc/self/mountinfo').read_text())}
+
+
+def check_rollup(text):
+    if text is None:
+        raise UsageError('/proc/self/smaps_rollup is missing or cannot be read; memory cannot be measured')
+    missing = [name for name in ('Pss_Anon', 'Pss_Shmem') if f'\n{name}:' not in text]
+    if missing:
+        raise UsageError(f"/proc/self/smaps_rollup lacks {', '.join(missing)}; this kernel is too old")
 
 
 def git_commit():
@@ -385,12 +394,17 @@ class Run:
             index = len(self.levels)
             self.current = {'level': index, 'agents': self.header['levels'][index], 'started_ns': 0,
                             'kills_before': 0, 'start': None}
-        used = {}
+        used, reasons = {}, [reason]
         if self.sampler:
-            self.sampler.sample('broke')
-            used = self.used(None, None, None)
+            try:
+                self.sampler.sample('broke')
+                used = self.used(None, None, None)
+            except sample.Failed as error:
+                outcome = 'invalid'
+                if str(error) != reason:
+                    reasons.append(str(error))
         self.add({'level': self.current['level'], 'agents': self.current['agents'],
-                  **broken(outcome, [reason], self.oom_kills()), **used})
+                  **broken(outcome, reasons, self.oom_kills()), **used})
 
     def finish(self):
         self.stage = 'drain'
@@ -453,7 +467,7 @@ def drain(session):
         session.finish()
     except HarnessFailed as error:
         return 'fail', str(error)
-    except Invalid as error:
+    except (Invalid, sample.Failed) as error:
         return 'invalid', str(error)
     except OSError as error:
         return 'invalid', f'{type(error).__name__}: {error}'
@@ -500,10 +514,14 @@ def memory_of(rows, agents, oom_kills, peak_before=0):
     peak = max((row.get('memory_peak', 0) for row in rows), default=0)
     peak = peak if peak > peak_before else sampled
     last = rows[-1] if rows else {}
-    private = {name: {'peak_bytes': max((row['private_bytes'][name] for row in rows), default=0),
-                      'current_bytes': last.get('private_bytes', {}).get(name, 0)} for name in sample.GROUPS}
-    return {'peak_bytes': peak, 'current_bytes': last.get('memory_current', 0), 'per_agent_bytes': peak // agents,
-            'private': private, 'oom_kills': oom_kills}
+    by_group = {name: {'peak_bytes': max((row['own_bytes_by_group'][name] for row in rows), default=0),
+                       'current_bytes': last.get('own_bytes_by_group', {}).get(name, 0)} for name in sample.GROUPS}
+    own = max((sum(row['own_bytes_by_group'].values()) for row in rows), default=0)
+    harness = max((row['own_bytes_by_group']['adapter'] + row['own_bytes_by_group']['harness'] for row in rows),
+                  default=0)
+    return {'peak_bytes': peak, 'current_bytes': last.get('memory_current', 0), 'own_bytes': own,
+            'harness_bytes': harness, 'per_agent_bytes': harness // agents, 'own_bytes_by_group': by_group,
+            'oom_kills': oom_kills}
 
 
 def growth(begin, end, key):
@@ -550,6 +568,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         raise UsageError(f'unknown box {box_kind!r}')
     if box_kind == 'systemd' and os.geteuid() != 0:
         raise UsageError('the systemd box needs root')
+    check_rollup(sample.read_text('/proc/self/smaps_rollup'))
     try:
         header, rows = workload.plan(levels, seed, **(timing or {}))
     except ValueError as error:
@@ -597,7 +616,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
             session.drive(fill(manifest['adapter'], values))
         except HarnessFailed as error:
             session.break_level('fail', str(error))
-        except (Invalid, box.Refused) as error:
+        except (Invalid, box.Refused, sample.Failed) as error:
             session.break_level('invalid', str(error))
         except OSError as error:
             session.break_level('invalid', f'{type(error).__name__}: {error}')
@@ -626,7 +645,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         opened = max(one['agents'] for one in reached)
         wrong = wrong_files(root / 'work', workload.final_files(seed, opened, edits, calls))
     result = {
-        'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
+        'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels']),
         'files_checked': checked, 'drain_error': drain_fault and drain_fault[1], 'stage_reached': session.stage,
