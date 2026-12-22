@@ -1292,7 +1292,7 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
     defer memory.deinit();
     const arena = memory.allocator();
     const editor = command.editor(init.environ_map.get("VISUAL"), init.environ_map.get("EDITOR"));
-    const invocation = try std.fmt.allocPrint(arena, "exec {s} \"$1\"", .{editor});
+    const invocation = try std.fmt.allocPrint(arena, "{s} \"$1\"", .{editor});
     const buffer = try arena.alloc(u8, host_settings.max_document_bytes + 1);
     const draft = try host_start.SettingsDraft.open(init, arena, selected);
     var errors: std.Io.File.Writer = .init(.stderr(), io, &.{});
