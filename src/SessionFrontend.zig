@@ -172,6 +172,7 @@ unseen: feed_reads.Unseen = .{},
 open_group: @import("activity_group.zig").OpenGroup = .{},
 asks: Asks = .{},
 presence: departure.Presence = .here,
+clock_frames: @import("overview_frames.zig") = .{},
 notice: session_chrome.Board(notice_capacity) = .{},
 clear_arm: session_keys.ClearArm = .{},
 failures: held_failure.Hold(failure_capacity) = .{},
@@ -645,6 +646,7 @@ fn hiddenFrame(raw: *anyopaque) void {
     };
     self.app_content.retireFrame();
     self.app_info.retireFrame();
+    self.clock_frames.dueAt(null);
     _ = self.cancelSelections(.interaction);
 }
 
@@ -1671,6 +1673,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
             if (!choice_was_open and self.app_info.standaloneOpen()) self.app_hooks.root.input().invalidateClipboardDestination();
             try self.openFooterChoice(ctx);
             const now_ms = self.nowMs();
+            if (self.app_hooks.root.sessionMain() and self.clock_frames.takeDue(now_ms)) ctx.redraw = true;
             if (self.notice.expire(now_ms)) ctx.redraw = true;
             if (self.app_hooks.diagrams) |diagrams| if (diagrams.day_ms != @import("diagram_feed.zig").utcDay(now_ms) and self.app_hooks.root.sessionMain()) {
                 ctx.redraw = true;
@@ -1923,6 +1926,15 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     return self.drawAt(ctx, self.nowMs(), self.awakeNs());
 }
 
+fn nextClockFrame(self: *Self, surface: vxfw.Surface) ?u64 {
+    const tools = if (self.app_tools.next_ms != null and FeedView.originIn(surface, self.app_tools.widget(), 0, 0) != null) self.app_tools.next_ms else null;
+    const clock = self.chrome.activity.drawn_clock orelse return tools;
+    const origin = FeedView.originIn(surface, self.chrome.activityWidget(), 0, 0) orelse return tools;
+    const row = origin.row + clock.row - self.app_content.screen_origin.row;
+    if (row < 0 or row >= self.app_content.size.height) return tools;
+    return @min(tools orelse clock.at_ms, clock.at_ms);
+}
+
 fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(FeedPolicy.State, "now_ns")) std.mem.Allocator.Error!vxfw.Surface {
     const caps = self.presentationCaps();
     if (self.app_hooks.diagrams) |diagrams| _ = diagrams.beginFrame(now_ms);
@@ -2063,6 +2075,7 @@ fn drawAt(self: *Self, ctx: vxfw.DrawContext, now_ms: u64, awake_ns: @FieldType(
     }
     try self.menu.remember(self.init.gpa, menu_source);
     if (screen.view == .feed) self.app_content.findOnScreen(surface);
+    self.clock_frames.dueAt(self.nextClockFrame(surface));
     const size = if (self.app_consent.asking()) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
     screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.asking()) self.app_preview.first else self.app_document.first);
     self.observeFeedAt(awake_ns);
@@ -10335,6 +10348,98 @@ const ChatLink = struct {
         return lent;
     }
 };
+
+test "Thinking ticks without a Host change only while its line is on screen" {
+    const Clock = struct {
+        var ms: i96 = 0;
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .fromNanoseconds(ms * std.time.ns_per_ms);
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    const Case = enum { working, idle, settings, leaving, covered, narrow, scrolled, tools, retry_and_tools };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{s}\n", .{@tagName(case)});
+        Clock.ms = 8_000;
+        const held = try HeldFrontend.withEmptySkills();
+        defer held.destroy();
+        var link: ChatLink = .{};
+        const self = &held.self;
+        self.lender = link.lender();
+        self.init.io.vtable = &vtable;
+        self.freeze(self.activityRead()).result.work.work.state = .{ .working = .{ .since = 1 } };
+        try self.applyReader(.complete);
+        var ctx = held.context();
+        ctx.io.vtable = &vtable;
+        const before = try held.shownThroughRoot();
+        try std.testing.expect(!held.root.listVisible());
+        try std.testing.expect(std.mem.indexOf(u8, before, "Thinking · 7s") != null);
+        switch (case) {
+            .working => {},
+            .idle => {
+                self.freeze(self.activityRead()).result.work.work.state = .{ .idle = .{ .since = 1 } };
+                try self.applyReader(.complete);
+            },
+            .settings => try held.root.openSettings(&ctx),
+            .leaving => self.presence = .{ .leaving = .returned },
+            .covered => hiddenFrame(self),
+            .narrow => held.size.width = 8,
+            .tools, .retry_and_tools => {
+                self.tool_rows.add(.{ .action = 7, .words = try .from("Watch"), .line = .{}, .since = 1 });
+                try self.toolsEvent(.open);
+                const scan = self.freeze(self.activityRead());
+                scan.result.tools = self.tool_rows;
+                scan.result.work.work.state = if (case == .tools)
+                    .{ .idle = .{ .since = 1 } }
+                else
+                    .{ .retrying = .{ .since = 1, .due_at_ms = 9_325, .attempt = 1, .cause = .{} } };
+                try self.applyReader(.complete);
+                self.pace.next_ns = std.math.maxInt(i96);
+                const tools = try held.shownThroughRoot();
+                try std.testing.expect(std.mem.indexOf(u8, tools, "Watch") != null);
+                try std.testing.expect(std.mem.indexOf(u8, tools, "7s") != null);
+            },
+            .scrolled => {
+                const history: [50][8]u8 = @splat("context\n".*);
+                try seedFeed(held.screen, std.mem.asBytes(&history));
+                _ = try held.draw();
+                try self.scroll(false, 30);
+            },
+        }
+        if (case == .idle or case == .narrow or case == .scrolled) {
+            const changed = try held.shownThroughRoot();
+            try std.testing.expect(std.mem.indexOf(u8, changed, "7s") == null);
+        }
+        if (case == .retry_and_tools) {
+            for ([_]struct { i96, []const u8 }{ .{ 8_325, "retry 1 in 1s" }, .{ 9_000, "8s" }, .{ 9_325, "Queued · 0s" } }) |change| {
+                Clock.ms = change[0];
+                ctx.redraw = false;
+                try held.deliver(&ctx, .tick);
+                try std.testing.expect(ctx.redraw);
+                try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), change[1]) != null);
+            }
+            continue;
+        }
+        const visible = case == .working or case == .tools;
+        const line_shown = visible or case == .narrow;
+        for ([_]i96{ 8_999, 9_000, 9_016 }) |ms| {
+            Clock.ms = ms;
+            ctx.redraw = false;
+            try std.testing.expect(FeedPolicy.nextRead(self.feedState(), .allow_margin) == null);
+            try held.deliver(&ctx, .tick);
+            errdefer std.debug.print("at {d}ms redraw={}\n", .{ ms, ctx.redraw });
+            try std.testing.expectEqual(line_shown and ms == 9_000, ctx.redraw);
+        }
+        if (visible) {
+            try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), if (case == .tools) "8s" else "Thinking · 8s") != null);
+            Clock.ms = 10_000;
+            try held.deliver(&ctx, .tick);
+            try std.testing.expect(ctx.redraw);
+            try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), if (case == .tools) "9s" else "Thinking · 9s") != null);
+        }
+    }
+}
 
 test "running tools leave time for permissions and viewport history between refreshes" {
     for ([_]bool{ false, true }) |linked| {
