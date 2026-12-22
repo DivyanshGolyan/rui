@@ -1575,6 +1575,13 @@ fn indexCorpus(storage: *store_module.Store, pace: *corpus_pace.Pace) !corpus_pa
     return pace.finished(try storage.catchUpCorpus());
 }
 
+pub fn finishCorpus(storage: *store_module.Store, served: anyerror!server_host.Stop) !void {
+    const stop = try served;
+    if (stop != .normal or storage.isFenced()) return;
+    drainCorpus(storage, server_host.nowNs(storage.io) +| std.time.ns_per_s) catch |err|
+        stderr.print("rui: session search indexing at shutdown failed: {s}\n", .{@errorName(err)});
+}
+
 pub fn drainCorpus(storage: *store_module.Store, until: u64) !void {
     var pace: corpus_pace.Pace = .{};
     while (try indexCorpus(storage, &pace) == .index) {

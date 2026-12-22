@@ -394,6 +394,11 @@ pub const Lifecycle = struct {
         return if (until == 0) null else until;
     }
 
+    pub fn ending(self: *const Lifecycle, failure: ?anyerror) !Stop {
+        try intakeEnding(failure, self.endsAsAsked());
+        return self.stop.load(.acquire);
+    }
+
     pub fn endsAsAsked(self: *const Lifecycle) bool {
         return self.stop.load(.acquire) != .unasked;
     }
@@ -1766,7 +1771,7 @@ test "SH-127 a draining stop holds new Turns, only tightens, outlives an operato
             try std.testing.expect(!lifecycle.finishDrain(.finished));
         }
         try std.testing.expect(lifecycle.stopping() and lifecycle.endsAsAsked());
-        try std.testing.expectEqual(if (ending == .finished) Stop.normal else Stop.forced, lifecycle.stop.load(.acquire));
+        try std.testing.expectEqual(if (ending == .finished) Stop.normal else Stop.forced, try lifecycle.ending(null));
         try std.testing.expectEqual(host_drain.Ask.already_stopping, lifecycle.askStop(try .seconds(60)));
         try std.testing.expectEqual(platform.StoreLease.LastStop.asked, platform.StoreLease.lastStop(io, path));
     }
