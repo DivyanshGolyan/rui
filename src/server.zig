@@ -1416,7 +1416,7 @@ test "a search indexing failure during shutdown leaves a normal stop successful"
     var storage: store_module.Store = undefined;
     try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
+    try testing.sqliteExec(storage.sqliteDatabase(), "DROP TABLE corpus_publication", .{});
     try server_execution.finishCorpus(&storage, .normal);
     try std.testing.expect(storage.isFenced());
 }
