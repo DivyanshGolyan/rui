@@ -429,14 +429,17 @@ const BashLaneUses = struct {
     slots: [store_module.cohort_max]*ExecutionSlot = undefined,
     len: usize = 0,
 
+    fn append(found: *BashLaneUses, use: bash_lanes.Use) void {
+        found.uses[found.len] = use;
+        found.len += 1;
+    }
+
     fn of(run: *Run) BashLaneUses {
         var found: BashLaneUses = .{};
         var walk = run.slots.each(.bash_preparing);
         while (walk.next()) |slot| {
-            const use: bash_lanes.Use = .{ .lane = slot.bash_preparing.lane, .stage = slot.bash_preparing.stage };
-            found.uses[found.len] = use;
             found.slots[found.len] = slot;
-            found.len += 1;
+            found.append(.{ .lane = slot.bash_preparing.lane, .stage = slot.bash_preparing.stage });
         }
         return found;
     }
@@ -446,8 +449,7 @@ fn freeBashLanes(run: *Run, into: *[store_module.cohort_max]u8) []u8 {
     var found = BashLaneUses.of(run);
     for (run.homes) |home| {
         const buffer = home.reservedBuffer() orelse continue;
-        found.uses[found.len] = .{ .lane = buffer, .stage = .parked };
-        found.len += 1;
+        found.append(.{ .lane = buffer, .stage = .parked });
     }
     return BashLanes.free(found.uses[0..found.len], into);
 }
