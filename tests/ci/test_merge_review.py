@@ -242,6 +242,16 @@ class CoverageTest(unittest.TestCase):
                 self.comments, self.tree = [posted(head, WHEN, findings, base="main")], tree
                 self.assertEqual(self.reason() is None, accepted)
 
+    def test_a_clean_verdict_from_anyone_cannot_clear_posted_findings_on_the_same_head(self):
+        for first, last, accepted in (
+            (posted(HEAD, BEFORE, True), summary(HEAD), False), (posted(REVIEWED, BEFORE, True), summary(HEAD), True),
+            (summary(HEAD, True), posted(HEAD, AFTER, base="main"), False),
+            (summary(REVIEWED, True), posted(HEAD, AFTER, base="main"), True),
+        ):
+            with self.subTest(first=first, last=last):
+                self.comments = [first, last]
+                self.assertEqual(self.reason() is None, accepted)
+
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
         self.comments = [summary(HEAD)]
         self.reviews = [{"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": WHEN, "commit_id": HEAD}]

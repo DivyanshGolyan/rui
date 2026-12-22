@@ -28,6 +28,8 @@ NEXT_STEP = ("Get one GPT-6.3 Astra review in a fresh Rui Session that did not w
              "Use Claude pr-reviewer only if Rui is unreachable. Post with `python3 tests/ci/open_pr.py review` "
              "(docs/agents/landing.md#review-evidence).")
 
+REROLLED = "This head already has findings. Fix them on a new head."
+
 
 def simultaneous(outcomes):
     return len(outcomes) > 1 and instant(outcomes[-2]["when"]) == instant(outcomes[-1]["when"])
@@ -84,12 +86,17 @@ def same_change(api, repo, reviewed, head, base):
     return endpoints(reviewed) == endpoints(head)
 
 
+def rerolled(prior, verdict):
+    return verdict["clean"] and any(o["head"] == verdict["head"] and not o["clean"]
+                                    and "interim" in (o["source"], verdict["source"]) for o in prior)
+
+
 def reviewer_refusal(api, repo, prior, verdict, base, changes=()):
     head = verdict["head"]
     if not full_id(head):
         return "Review requires a full commit ID."
-    if verdict["clean"] and any(o["head"] == head and not o["clean"] for o in prior):
-        return "This head already has findings. Fix them on a new head."
+    if rerolled(prior, verdict):
+        return REROLLED
     if verdict.get("fixed"):
         last = prior[-1] if prior else None
         if (not last or simultaneous(prior) or last["source"] != "interim" or last["clean"] or last.get("fixed")
@@ -134,6 +141,8 @@ def checked(number, repo, api, expected_head):
     last = outcomes[-1]
     if not full_id(last["head"]):
         return f"PR #{number}'s review lacks a full commit ID."
+    if rerolled(outcomes[:-1], last):
+        return f"PR #{number}: {REROLLED}"
     pr = pull_context(number, repo, api)
     if pr["state"] != "OPEN" or pr["isDraft"] is not False or pr["baseRefName"] != "main":
         return f"PR #{number} must be open and ready against main."

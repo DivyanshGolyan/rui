@@ -149,7 +149,7 @@ def post_review(api, repo, pr, args, land=land_clean):
     _, prior, ignored = record(pr["number"], repo, api)
     if ignored:
         return 1, ignored[0]
-    verdict = {"head": head, "clean": not findings, "fixed": args.fixed, "base": base}
+    verdict = {"source": "interim", "head": head, "clean": not findings, "fixed": args.fixed, "base": base}
     changes = pull_context(pr["number"], repo, api)["timelineItems"]["nodes"] if args.fixed and prior else ()
     if reason := reviewer_refusal(api, repo, prior, verdict, base, changes):
         return 1, reason
