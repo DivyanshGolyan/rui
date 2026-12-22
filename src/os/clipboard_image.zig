@@ -125,7 +125,7 @@ fn readOffered(io: std.Io, environment: *const std.process.Environ.Map, list: []
         const format = input_media.Format.fromMime(name) orelse continue;
         names.set(format, name);
     }
-    for (input_media.Format.all) |format| {
+    for (input_media.Format.original_before_preview) |format| {
         const target = names.get(format) orelse continue;
         if (try runClipboard(io, environment, request ++ .{target}, .image)) |bytes| return bytes;
     }
@@ -183,6 +183,7 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
     try fixture.dir.writeFile(io, .{ .sub_path = "image.png", .data = png });
     try fixture.dir.writeFile(io, .{ .sub_path = "image.jpg", .data = jpeg });
     try fixture.dir.writeFile(io, .{ .sub_path = "image.gif", .data = input_media.gif_fixture });
+    try fixture.dir.writeFile(io, .{ .sub_path = "animated.gif", .data = input_media.animated_gif });
     try fixture.dir.writeFile(io, .{ .sub_path = "image.webp", .data = input_media.webp_fixture });
     try fixture.dir.writeFile(io, .{ .sub_path = "x11.png", .data = x11_png });
     try fixture.dir.writeFile(io, .{
@@ -204,11 +205,15 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
         .data =
         \\#!/bin/sh
         \\case "$FIXTURE_WAYLAND:$*" in
-        \\  gif:--list-types) printf 'text/plain\nImage/GIF\n'; exit 0 ;;
+        \\  gif:--list-types) printf 'text/plain\nimage/png\nImage/GIF\n'; exit 0 ;;
+        \\  webp:--list-types) printf 'image/png\nimage/webp\n'; exit 0 ;;
+        \\  animated:--list-types) printf 'image/png\nimage/gif\n'; exit 0 ;;
         \\  *:--list-types) printf 'text/plain\nimage/%s\n' "$FIXTURE_WAYLAND"; exit 0 ;;
         \\  png:--no-newline\ --type\ image/png) exec /bin/cat "$PATH/image.png" ;;
         \\  jpeg:--no-newline\ --type\ image/jpeg) exec /bin/cat "$PATH/image.jpg" ;;
         \\  gif:--no-newline\ --type\ Image/GIF) exec /bin/cat "$PATH/image.gif" ;;
+        \\  animated:--no-newline\ --type\ image/gif) exec /bin/cat "$PATH/animated.gif" ;;
+        \\  gif:*image/png|webp:*image/png|animated:*image/png) exec /bin/cat "$PATH/image.png" ;;
         \\  webp:--no-newline\ --type\ image/webp) exec /bin/cat "$PATH/image.webp" ;;
         \\  text:*) printf 'not an image'; exit 0 ;;
         \\esac
@@ -276,6 +281,8 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
         defer allocator.free(bytes);
         try testing.expectEqualSlices(u8, png, bytes);
     }
+    try environment.put("FIXTURE_WAYLAND", "animated");
+    try testing.expectError(error.AnimatedImage, read(io, &environment));
     try fixture.dir.deleteFile(io, "wl-paste");
     try fixture.dir.deleteFile(io, "xclip");
     try environment.put("DISPLAY", ":0");

@@ -2519,7 +2519,7 @@ const CapturedParts = struct {
                 image_bytes = std.math.add(u64, image_bytes, image.bytes) catch return error.ValueTooLong;
                 if (image_bytes > (@import("input_media.zig").Limits{}).max_bytes) return error.ValueTooLong;
                 const mime = fields.mime orelse return error.UnexpectedToken;
-                if (@import("input_media.zig").Format.fromMime(mime.slice()) != image.media.format) return error.UnexpectedToken;
+                if (@import("input_media.zig").Format.fromApiMime(mime.slice()) != image.media.format) return error.UnexpectedToken;
                 break :blk .{ .length = image.bytes, .digest = image.digest, .kind = .{ .image = .{ .media = image.media } } };
             } else return error.UnexpectedToken;
             var encoded: [parts.Manifest.max_entry_bytes]u8 = undefined;
@@ -8006,7 +8006,7 @@ test "ADM-24 frozen multipart request recovers canonical identity" {
     var encoded: [encoder.calcSize(png.len)]u8 = undefined;
     const image = encoder.encode(&encoded, png);
     var body: [4096]u8 = undefined;
-    const json = try std.fmt.bufPrint(&body, "[{{\"type\":\"text\",\"text\":\"before\"}},{{\"type\":\"image\",\"mime\":\"Image/PNG\",\"data\":\"{s}\"}},{{\"type\":\"text\",\"text\":\"after\"}}]", .{image});
+    const json = try std.fmt.bufPrint(&body, "[{{\"type\":\"text\",\"text\":\"before\"}},{{\"type\":\"image\",\"mime\":\"image/png\",\"data\":\"{s}\"}},{{\"type\":\"text\",\"text\":\"after\"}}]", .{image});
     const parsed = try std.json.parseFromSlice(CapturedParts, std.testing.allocator, json, .{});
     defer parsed.deinit();
     var scanner = try @import("input_media.zig").Scanner.init(png.len, null, .{});
@@ -8023,7 +8023,7 @@ test "ADM-24 frozen multipart request recovers canonical identity" {
     const expected = (try manifest.finish()).parts;
     try std.testing.expectEqual(expected.length, parsed.value.reference.parts.length);
     try std.testing.expectEqualSlices(u8, &expected.digest, &parsed.value.reference.parts.digest);
-    const bad = try std.fmt.bufPrint(&body, "[{{\"type\":\"image\",\"mime\":\"IMAGE/Jpeg\",\"data\":\"{s}\"}}]", .{image});
+    const bad = try std.fmt.bufPrint(&body, "[{{\"type\":\"image\",\"mime\":\"image/jpeg\",\"data\":\"{s}\"}}]", .{image});
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(CapturedParts, std.testing.allocator, bad, .{}));
     try std.testing.expectError(error.InvalidCharacter, std.json.parseFromSlice(CapturedParts, std.testing.allocator, "[{\"type\":\"image\",\"mime\":\"image/png\",\"data\":\"!\"}]", .{}));
 }

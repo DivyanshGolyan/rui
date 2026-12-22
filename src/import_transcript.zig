@@ -232,7 +232,7 @@ fn lowerParts(arena: std.mem.Allocator, check: *Check, wire: []const Wire.WirePa
 
 fn lowerImage(arena: std.mem.Allocator, check: *Check, wire: Wire.WirePart) error{ OutOfMemory, Refused }!Part.Image {
     try check.members(wire, &.{ "media_type", "data" }, &.{});
-    const format = input_media.Format.fromMime(wire.media_type.?) orelse return check.fail(.unsupported_image);
+    const format = input_media.Format.fromApiMime(wire.media_type.?) orelse return check.fail(.unsupported_image);
     const decoder = std.base64.standard.Decoder;
     const encoded = wire.data.?;
     const size = decoder.calcSizeForSlice(encoded) catch return check.fail(.invalid_image_data);
@@ -351,8 +351,9 @@ test "a line that breaks a hub rule is refused with that rule" {
         \\{"kind":"assistant","dialect":"a-dialect-name-that-runs-well-past-the-sixty-four-byte-limit-for-it","model":"m","replies":[{"kind":"text","text":"x"}]}
     );
     try expectRefused(.animated_image, 0, userImage("image/gif", base64(input_media.animated_gif)));
-    try expectRefused(.unsupported_image, 0, userImage("Image/BMP", "R0lG"));
-    try expectRefused(.image_type_mismatch, 0, userImage("Image/JPEG", png_base64));
+    try expectRefused(.unsupported_image, 0, userImage("image/bmp", "R0lG"));
+    try expectRefused(.unsupported_image, 0, userImage("Image/PNG", png_base64));
+    try expectRefused(.image_type_mismatch, 0, userImage("image/jpeg", png_base64));
     try expectRefused(.invalid_image_data, 0, userImage("image/png", "not base64!"));
     try expectRefused(.invalid_image_data, 0, userImage("image/png", base64(input_media.png_fixture[0 .. input_media.png_fixture.len - 1])));
     try expectRefused(.arguments_not_object, 0,
@@ -383,10 +384,10 @@ test "still image formats import with their declared MIME" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     inline for (.{
-        .{ "Image/PNG", input_media.png_fixture, "image/png" },
-        .{ "Image/JPEG", @embedFile("testing/fixtures/input-baseline.jpg"), "image/jpeg" },
-        .{ "Image/GIF", input_media.gif_fixture, "image/gif" },
-        .{ "Image/WeBP", input_media.webp_fixture, "image/webp" },
+        .{ "image/png", input_media.png_fixture, "image/png" },
+        .{ "image/jpeg", @embedFile("testing/fixtures/input-baseline.jpg"), "image/jpeg" },
+        .{ "image/gif", input_media.gif_fixture, "image/gif" },
+        .{ "image/webp", input_media.webp_fixture, "image/webp" },
     }) |row| {
         const item = try expectItem(&arena, 0, userImage(row[0], base64(row[1])));
         try std.testing.expectEqualStrings(row[2], item.user[0].image.format.mime());

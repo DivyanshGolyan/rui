@@ -7,6 +7,7 @@ pub const Format = enum(u8) {
     webp = 4,
 
     pub const all = std.enums.values(Format);
+    pub const original_before_preview = [_]Format{ .gif, .webp, .png, .jpeg };
 
     pub const max_label_bytes = blk: {
         var size: usize = 0;
@@ -27,6 +28,11 @@ pub const Format = enum(u8) {
         return switch (self) {
             inline else => |format| "image/" ++ @tagName(format),
         };
+    }
+
+    pub fn fromApiMime(text: []const u8) ?Format {
+        for (all) |format| if (std.mem.eql(u8, text, format.mime())) return format;
+        return null;
     }
 
     pub fn fromMime(text: []const u8) ?Format {
@@ -1046,10 +1052,13 @@ test "still image formats keep canonical wire MIME and accept case-insensitive a
         .{ .format = .webp, .mime = "image/webp", .mixed = "iMaGe/WeBP" },
     };
     try std.testing.expectEqual(Format.all.len, rows.len);
+    try std.testing.expectEqual(Format.all.len, std.enums.EnumSet(Format).initMany(&Format.original_before_preview).count());
     for (rows) |row| {
         try std.testing.expectEqualStrings(row.mime, row.format.mime());
         try std.testing.expectEqual(row.format, Format.fromMime(row.mime));
         try std.testing.expectEqual(row.format, Format.fromMime(row.mixed));
+        try std.testing.expectEqual(row.format, Format.fromApiMime(row.mime));
+        try std.testing.expectEqual(null, Format.fromApiMime(row.mixed));
     }
     for ([_][]const u8{ "image/jpg", "image/pngx", "image/", "text/gif", "image/bmp" }) |mime| {
         try std.testing.expectEqual(null, Format.fromMime(mime));

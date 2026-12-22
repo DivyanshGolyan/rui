@@ -1564,7 +1564,7 @@ pub const clipboard_options: vxfw.clipboard.Options = .{
     .currentTarget = Root.clipboardGeneration,
     .idle_timeout = .fromSeconds(5),
     .choices = choices: {
-        const formats = input_media.Format.all;
+        const formats = input_media.Format.original_before_preview;
         var choices: [formats.len + 2]vxfw.clipboard.Choice = undefined;
         for (formats, 0..) |format, i| choices[i] = .{ .read = .{ .mime = format.mime(), .max_bytes = image_limit } };
         choices[formats.len] = .{ .read = .{ .mime = "text/plain", .max_bytes = Input.capacity + 1 } };
