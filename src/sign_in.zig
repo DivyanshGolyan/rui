@@ -12,10 +12,6 @@ pub const Attempt = enum {
     key,
     existing,
     recheck,
-
-    pub fn keepsSaved(self: Attempt, frozen: ?Provider) bool {
-        return self == .recheck or (self != .key and frozen == .openai);
-    }
 };
 pub const Refused = struct {
     fields: std.EnumSet(Field) = .empty,
@@ -247,10 +243,6 @@ pub const State = struct {
         };
     }
 
-    pub fn endpointForForm(self: State, action: Action, opening: bool) ?ApiDestination {
-        return if (self.page == .api and (action == .choose or opening)) self.destination else null;
-    }
-
     pub fn offers(self: State, control: Control) bool {
         return std.mem.indexOfScalar(Control, self.controls(), control) != null;
     }
@@ -263,7 +255,7 @@ pub const State = struct {
                 .add => "Each method replaces its shared login.",
                 .onboarding => "Sets the default for new chats.",
             },
-            .api => if (self.setup().anthropic) "Use the first model listed by api.anthropic.com for new chats." else if (self.setup().set_default) "Sets the default for new chats." else "Updates OpenAI for this Store.",
+            .api => if (self.setup().anthropic) "Use the first model listed by api.anthropic.com for new chats." else if (self.setup().set_default) "For new chats in this terminal." else "Updates OpenAI for this Store.",
             else => null,
         };
     }
@@ -292,7 +284,11 @@ pub const State = struct {
         return switch (self.page) {
             .account => if (self.entry == .add and !self.entry.add.named) &.{ .chatgpt, .api_key } else &.{ .chatgpt, .api_key, .anthropic, .custom },
             .method => self.controlsForMethod(),
-            .api => if (self.destination == .anthropic) &.{ .key, .connect } else &.{ .base, .key, .model, .connect },
+            .api => switch (self.destination) {
+                .anthropic => &.{ .key, .connect },
+                .builtin => &.{ .key, .model, .connect },
+                .custom => &.{ .base, .key, .model, .connect },
+            },
             .browser => &.{ .link, .callback, .open_page, .copy_url, .switch_method },
             .device => &.{ .link, .copy_code, .open_page, .switch_method },
             .stopping, .saving, .connected => &.{},
@@ -597,13 +593,6 @@ test "keys act on the drawn focused control only while that draw is current, and
         try std.testing.expectEqual(row.want.field, row.drawn.activeField(state, row.worker));
         try std.testing.expectEqualDeep(row.want.paste, row.drawn.pasteTarget(state, row.worker));
     }
-}
-
-test "rechecks keep the saved receipt and OpenAI retries retain the frozen connection" {
-    for (std.enums.values(Attempt)) |attempt| for ([_]?Provider{ null, .openai, .chatgpt, .codex }) |frozen| {
-        const keeps = attempt == .recheck or ((attempt == .browser or attempt == .device or attempt == .existing) and frozen == .openai);
-        try std.testing.expectEqual(keeps, attempt.keepsSaved(frozen));
-    };
 }
 
 test "Connect stops at the first refused field in the form's order" {

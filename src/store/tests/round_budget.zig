@@ -64,6 +64,12 @@ test "every function that enters the Store has a round budget" {
             var end = fn_at;
             while (std.ascii.isAlphanumeric(source[end]) or source[end] == '_') end += 1;
             if (std.mem.eql(u8, file.name, runner.name) and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup") or std.mem.eql(u8, source[fn_at..end], "enter"))) continue;
+            if (std.mem.eql(u8, file.name, runner.name) and std.mem.eql(u8, source[fn_at..end], "beginUnit") and std.mem.endsWith(u8, before, "r.")) continue;
+            if (std.mem.eql(u8, file.name, "Store.zig") and std.mem.startsWith(u8, source[fn_at..], "begin(slot: *AdmissionUnit,")) {
+                try std.testing.expect(!found.contains(.admitModelLane));
+                found.insert(.admitModelLane);
+                continue;
+            }
             if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
                 const Phase = enum { begin, submit, receive, readArguments };
                 const phase = std.meta.stringToEnum(Phase, source[fn_at..end]) orelse return error.EntryPointWithoutBudget;

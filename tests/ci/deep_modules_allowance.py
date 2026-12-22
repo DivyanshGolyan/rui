@@ -103,7 +103,7 @@ def growth(trusted, current, known=None, rewritten=frozenset()):
         if grew:
             failures.append(
                 f"{lint}: the allowance grew past trusted main ({', '.join(grew)}); "
-                "fix the finding instead of allowing it (AGENTS.md, Deep modules)")
+                "fix the finding instead of allowing it")
     return failures
 
 

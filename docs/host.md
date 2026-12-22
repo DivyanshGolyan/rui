@@ -261,7 +261,7 @@ Chat Completions can stream arguments for several tool calls at once. Start call
 
 Rui reconstructs up to 64 distinct overlapping calls **across the entire response**. A return to an earlier call counts that call and all calls started after it in the group, counting each only once. Two groups of 32 fit. Groups of 32 and 33 together exceed the limit and the response is rejected. Sequential calls outside these spans and additional argument fragments do not count toward the limit.
 
-The connection form's Request format chooses among four: Open Responses (`open-responses/1`, where a new endpoint starts), OpenAI Responses (`openai-responses/2`), Anthropic Messages (`anthropic-messages/1`, saved with the `anthropic` model list) and OpenAI Chat Completions (`openai-chat-completions/1`, default path `/chat/completions`). When editing, you can choose another dialect in the same family. The form shows any `openai-responses/N` as OpenAI Responses and keeps the saved version unless you pick again. **Request format** is read-only for connections with multiple formats or assignment rules. Edit those in Host settings.
+First-run **Custom connection** uses OpenAI Responses (`openai-responses/2`). In **Settings**, the custom connection editor offers four request formats: Open Responses (`open-responses/1`, where a new endpoint starts), OpenAI Responses (`openai-responses/2`), Anthropic Messages (`anthropic-messages/1`, saved with the `anthropic` model list) and OpenAI Chat Completions (`openai-chat-completions/1`, default path `/chat/completions`). When you edit a connection, the form shows any `openai-responses/N` as OpenAI Responses and keeps the saved version unless you pick again. The form offers only formats in the saved family. **Request format** is read-only for connections with multiple formats or assignment rules. Edit those in Host settings.
 
 ### Choosing a model catalog
 
@@ -300,7 +300,7 @@ Rui saves the dialect when you start a chat or change its model or connection. E
 
 A document with no `connections` list adds no connection: OpenAI is served, or not, by the `providers` selection above.
 
-`rui auth login openai` saves its key as the connection named `openai` in the document's `connections` list, with the key in a private file beside the document. It leaves the other connections as they are. A connection named `openai` takes the place of the built-in `openai` provider, with its own base URL, formats and tools.
+`rui auth login openai` saves the default API key. Guided **OpenAI API key** setup can reuse it or save a new key in a private file beside the selected Host document. A new key updates the credential of a standard OpenAI Responses connection named `openai`. Otherwise Rui adds a connection under `openai` or a free name such as `openai-2` if that name is taken or retired. A connection named `openai` takes the place of the built-in `openai` provider, with its own base URL, formats and tools.
 
 Saving a replacement `connections` list or unsetting it reserves removed names in `retiredConnections`. A retired built-in name stays unavailable on subsequent Host starts, even when a default credential still exists. The reservation list holds up to 256 names. To restore the same connection deliberately, set `retiredConnections` to the list with only that name removed, then restore the connection's settings. Removal keeps private key files and sign-in records.
 The [Host reference](contracts/host.md#platforms-and-server-lifetime) states the startup and shutdown guarantees.

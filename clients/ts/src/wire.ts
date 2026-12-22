@@ -1943,7 +1943,7 @@ export interface components {
             /** @constant */
             type: "image";
             /** @enum {string} */
-            mime: "image/png" | "image/jpeg";
+            mime: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
             data: string;
         };
         InspectSessionReply: {

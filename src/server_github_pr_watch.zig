@@ -158,17 +158,21 @@ const Worker = struct {
         defer pool.deinit();
         var journal = @import("github_subscription.zig").Journal.init(&pool);
         var auth: @import("github_polling.zig").Schedule = .{};
+        var limits: @import("github_client.zig").Limits = .{};
+        var cache = @import("github_rest_cache.zig").init(self.allocator);
+        defer cache.clear();
         var verified = false;
         var wake_at = self.now();
         while (!self.expired()) {
             var cycle = std.heap.ArenaAllocator.init(self.allocator);
             defer cycle.deinit();
             const now_s = @max(self.now(), wake_at);
-            var client: @import("github_client.zig").Client = .{ .io = self.io, .secret = &secret, .deadline = self.stepDeadline(), .cancel = &self.cancel, .origin = self.origin, .memory = cycle.allocator() };
+            var client: @import("github_client.zig").Client = .{ .cache = &cache, .login = login, .io = self.io, .secret = &secret, .limits = &limits, .poll_time = now_s, .deadline = self.stepDeadline(), .cancel = &self.cancel, .origin = self.origin, .memory = cycle.allocator() };
             if (!verified) {
-                client.verify(login) catch |err| {
+                client.verify() catch |err| {
+                    cache.clear();
                     if (err == error.Cancelled) return error.Cancelled;
-                    if (auth.fail(now_s, err, client.retry_at, 0)) {
+                    if (auth.fail(now_s, err, limits.blockedUntil(.rest, now_s), 0)) {
                         const notice = try std.json.Stringify.valueAlloc(client.memory, .{ .event = "watch.degraded", .source = "account", .reason = @errorName(err), .consecutive_failures = auth.failures }, .{});
                         if (try self.publish(notice)) return self.complete(.succeeded, notice);
                     }

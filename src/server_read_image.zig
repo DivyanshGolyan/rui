@@ -142,7 +142,7 @@ fn settleText(active: *Active, code: store.ActionResolutionCode, text: []const u
 }
 
 fn failedText(buffer: *[256]u8, err: anyerror) []const u8 {
-    return std.fmt.bufPrint(buffer, "Image read failed: {s}.", .{@errorName(err)}) catch unreachable;
+    return std.fmt.bufPrint(buffer, "Image read failed: {s}.", .{@import("input_media.zig").failureReason(err)}) catch unreachable;
 }
 
 fn settleFailure(active: *Active, fault: result_fault.Failure, unproven: result_fault.Unproven) void {
@@ -217,13 +217,17 @@ noinline fn prepare(results: tool_result.Results, active: *Active) !void {
     }
 }
 
-const TestCase = enum { snapshot, missing, invalid, oversized, stop, stop_between_ticks, background, source_io, result_allocation, empty_allocation, oversized_allocation, capture, seal, publication, shutdown, payload_capacity, index_capacity };
+const TestCase = enum { snapshot, gif, webp, animated, missing, invalid, oversized, stop, stop_between_ticks, background, source_io, result_allocation, empty_allocation, oversized_allocation, capture, seal, publication, shutdown, payload_capacity, index_capacity };
 
 fn unreachableOpen(_: anytype) !void {
     @panic("launch authority was already spent");
 }
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
+
+test "still image formats from read_image survive Store publication and animation is explained" {
+    try testReadImage(&.{ .gif, .webp, .animated });
+}
 
 test "read_image custody owns snapshot publication stop background and recovery" {
     try testReadImage(&.{ .snapshot, .missing, .invalid, .oversized, .stop, .background, .source_io, .capture, .seal, .publication, .shutdown });
@@ -276,8 +280,18 @@ fn testReadImage(cases: []const TestCase) !void {
             .encoded_arguments = "{\\\"path\\\":\\\"image.png\\\"}",
             .decoded_arguments = "{\"path\":\"image.png\"}",
         }});
+        const media = @import("input_media.zig");
+        const bytes: []const u8 = switch (case) {
+            .gif => media.gif_fixture,
+            .webp => media.webp_fixture,
+            .animated => media.animated_webp,
+            .invalid => "not an image",
+            .empty_allocation => "",
+            .payload_capacity, .stop_between_ticks => multi_png,
+            else => png,
+        };
         if (case != .missing) {
-            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.png", .data = if (case == .invalid) "not an image" else if (case == .empty_allocation) "" else if (case == .payload_capacity or case == .stop_between_ticks) multi_png else png });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.png", .data = bytes });
             if (case == .oversized or case == .oversized_allocation) {
                 const file = try tmp.dir.openFile(std.testing.io, "image.png", .{ .mode = .read_write });
                 defer file.close(std.testing.io);
@@ -386,7 +400,14 @@ fn testReadImage(cases: []const TestCase) !void {
         if (case == .empty_allocation or case == .oversized_allocation) {
             try std.testing.expect(!failing.has_induced_failure);
             try std.testing.expect(parts.lifecycle.launchAllowed());
-            const text = if (case == .empty_allocation) "Image read failed: TruncatedImage." else "Image read failed: ImageResourceLimit.";
+        }
+        const failure_text: ?[]const u8 = switch (case) {
+            .empty_allocation => "Image read failed: TruncatedImage.",
+            .oversized_allocation => "Image read failed: ImageResourceLimit.",
+            .animated => "Image read failed: animated images are not supported.",
+            else => null,
+        };
+        if (failure_text) |text| {
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.action_id=?1 AND a.resolution_code='failed' AND c.form=0 AND c.byte_length=?2 AND c.digest=?3", .{ selected.action_id, text.len, testing.Blob{ .bytes = &protocol.contentDigest(text) } }));
         }
         if (case == .result_allocation) try std.testing.expect(failing.has_induced_failure);
@@ -398,15 +419,15 @@ fn testReadImage(cases: []const TestCase) !void {
             try std.testing.expect(!(try storage.recoverOneUncertainAction(.empty())));
         }
         const code = switch (case) {
-            .snapshot, .background => "succeeded",
+            .snapshot, .background, .gif, .webp => "succeeded",
             .stop, .stop_between_ticks => "cancelled",
             .payload_capacity, .index_capacity => "storage_failed",
             .result_allocation, .capture, .seal, .publication, .shutdown => "indeterminate",
             else => "failed",
         };
         try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2 AND attempt_ordinal=1", .{ selected.action_id, code }));
-        if (case == .snapshot or case == .background) {
-            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND byte_length=?2", .{ testing.Blob{ .bytes = &protocol.contentDigest(png) }, png.len }));
+        if (std.mem.eql(u8, code, "succeeded")) {
+            try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND byte_length=?2", .{ testing.Blob{ .bytes = &protocol.contentDigest(bytes) }, bytes.len }));
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content result ON result.content_id=action.resolution_content_id WHERE action.action_id=?1 AND result.form=1", .{selected.action_id}));
         }
         try std.testing.expect(try storage.nextAction(.read_image, .{ .free_credit = .one, .mcp_open = true }) == null);

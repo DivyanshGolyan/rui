@@ -12,29 +12,14 @@ pub const Form = struct {
     base: Editor,
     key: Editor,
     model: Editor,
-    original: host_start.ConnectionInfo,
-    destination: core.ApiDestination,
-    frozen_base: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes),
+    openai: host_start.OpenAiForm,
 
-    pub fn init(self: *Form, original: host_start.ConnectionInfo, model: ?[]const u8) void {
-        self.original = original;
-        self.destination = if (original.custom()) .custom else .builtin;
+    pub fn init(self: *Form, openai: host_start.OpenAiForm, model: ?[]const u8) void {
+        self.openai = openai;
         self.base = .initLocked(&self.base_bank, .pastes_only);
         self.key = .initLocked(&self.key_bank, .pastes_only);
         self.model = .initLocked(&self.model_bank, .pastes_only);
-        self.frozen_base = .{};
-        const base = self.original.initialBase();
-        _ = self.base.set(base, base.len);
         if (model) |chosen| _ = self.model.set(chosen, chosen.len);
-    }
-    pub fn chooseEndpoint(self: *Form, destination: core.ApiDestination) void {
-        self.destination = destination;
-        const next = switch (destination) {
-            .anthropic => return,
-            .builtin => host_start.openai_base,
-            .custom => if (self.original.custom()) self.original.initialBase() else "",
-        };
-        self.base.restore(next, next.len, null);
     }
     pub fn editor(self: *Form, field: core.Field) *Editor {
         return switch (field) {
@@ -48,9 +33,9 @@ pub const Form = struct {
         for (std.enums.values(core.Field)) |field| refused.fields.setPresent(field, self.editor(field).rejected != null);
         return refused.first();
     }
-    pub fn label(self: *Form, field: core.Field) []const u8 {
+    pub fn label(field: core.Field) []const u8 {
         return switch (field) {
-            .base => if (self.keepsEndpoint() and self.original.initialBase().len == self.original.endpoint.slice().len) "Endpoint (kept)" else "Base URL",
+            .base => "Base URL",
             .key => "API key",
             .model => "Model ID",
         };
@@ -59,86 +44,20 @@ pub const Form = struct {
         std.crypto.secureZero(u8, &self.key_bank);
         self.key = .initLocked(&self.key_bank, .pastes_only);
     }
-    fn usesBuiltin(self: *Form) bool {
-        return self.destination == .builtin and std.mem.eql(u8, std.mem.trimEnd(u8, self.base.text(), "/"), host_start.openai_base);
-    }
-    fn keepsEndpoint(self: *Form) bool {
-        if (self.usesBuiltin()) return !self.original.custom();
-        return std.mem.eql(u8, self.original.initialBase(), self.base.text());
-    }
-    pub fn freezeEndpoint(self: *Form, gpa: std.mem.Allocator) !host_start.EndpointEdit {
-        if (self.usesBuiltin()) return .builtin;
-        if (self.keepsEndpoint()) {
-            if (self.original.savedBase()) |base| return .{ .base = try host_start.validatedBase(gpa, base, self.original.responsesPath()) };
-            const endpoint = self.original.endpoint.slice();
-            @import("endpoint_value.zig").validateEndpointUrl(endpoint) catch return error.InvalidBaseUrl;
-            return .{ .url = endpoint };
-        }
-        const base = try host_start.validatedBase(gpa, self.base.text(), self.original.responsesPath());
-        try self.frozen_base.set(base);
-        return .{ .base = self.frozen_base.slice() };
-    }
-    pub fn keepsSource(self: *Form) bool {
-        return self.keepsEndpoint() and self.original.reusable();
-    }
-    pub fn submittedKey(self: *Form) ?host_start.ConnectionKey {
-        if (self.key.text().len == 0 and self.keepsSource()) return .{ .existing = &self.original };
-        if (!api_key.valid(self.key.text())) return null;
-        return .{ .provided = self.key.text() };
+    pub fn validKey(self: *Form) bool {
+        return if (self.key.text().len == 0) self.openai.reusable else api_key.valid(self.key.text());
     }
 };
 
-test "the form submits the saved key only when nothing was typed and the endpoint is kept" {
-    const Typed = enum { empty, valid, spaced };
-    const Base = enum { kept, edited, restored };
-    const Want = enum { existing, provided, refused };
-    const saved_endpoint = "https://example.test/v1/responses";
-    for (std.enums.values(Typed)) |typed| for (std.enums.values(Base)) |base| for ([_]bool{ true, false }) |reusable| {
-        var original: host_start.ConnectionInfo = .{ .readiness = if (reusable) .configured else .missing, .key_source = .{ .file = .{} } };
-        try original.endpoint.set(saved_endpoint);
-        const form = try std.testing.allocator.create(Form);
-        defer std.testing.allocator.destroy(form);
-        form.init(original, null);
-        switch (base) {
-            .kept => {},
-            .edited => _ = form.base.set("https://other.test/v1", "https://other.test/v1".len),
-            .restored => {
-                _ = form.base.set("https://other.test/v1", "https://other.test/v1".len);
-                _ = form.base.set("https://example.test/v1", "https://example.test/v1".len);
-            },
-        }
-        switch (typed) {
-            .empty => {},
-            .valid => _ = form.key.set("sk-test-key", "sk-test-key".len),
-            .spaced => _ = form.key.set("sk test key", "sk test key".len),
-        }
-        const want: Want = switch (typed) {
-            .valid => .provided,
-            .spaced => .refused,
-            .empty => if (base != .edited and reusable) .existing else .refused,
-        };
-        const got: Want = if (form.submittedKey()) |key| switch (key) {
-            .existing => .existing,
-            .provided => .provided,
-        } else .refused;
-        try std.testing.expectEqual(want, got);
-    };
-}
-
-test "Sign-in starts a new custom address empty and never preselects a custom destination for an OpenAI key" {
-    const custom = "https://example.test/v1";
+test "Sign-in accepts an empty key only for a reusable source" {
     const form = try std.testing.allocator.create(Form);
     defer std.testing.allocator.destroy(form);
-    for ([_][]const u8{ host_start.openai_endpoint, custom ++ "/responses" }) |endpoint| {
-        var original: host_start.ConnectionInfo = .{ .readiness = .configured, .key_source = .{ .file = .{} } };
-        try original.endpoint.set(endpoint);
-        form.init(original, null);
-        form.chooseEndpoint(.custom);
-        const builtin = std.mem.eql(u8, endpoint, host_start.openai_endpoint);
-        try std.testing.expectEqualStrings(if (builtin) "" else custom, form.base.text());
-        _ = form.base.set(custom, custom.len);
-        form.chooseEndpoint(.builtin);
-        try std.testing.expectEqualStrings("https://api.openai.com/v1", form.base.text());
-        try std.testing.expectEqual(builtin, form.submittedKey() != null);
+    for ([_]bool{ true, false }) |reusable| {
+        form.init(.{ .reusable = reusable }, null);
+        try std.testing.expectEqual(reusable, form.validKey());
+        _ = form.key.set("sk-test", 7);
+        try std.testing.expect(form.validKey());
+        _ = form.key.set("sk test", 7);
+        try std.testing.expect(!form.validKey());
     }
 }

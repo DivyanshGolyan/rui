@@ -12,34 +12,19 @@ pub const Freeze = union(enum) {
     form,
 };
 
-pub const Target = union(enum) {
-    provider: Provider,
-    anthropic,
+pub const Frozen = union(enum) { account: Provider, saved, reusable };
 
-    pub fn keepsSaved(self: Target, attempt: Attempt) bool {
-        return switch (self) {
-            .provider => |provider| attempt.keepsSaved(provider),
-            .anthropic => attempt == .recheck,
-        };
-    }
-};
-pub const Frozen = struct { target: ?Target = null, saved: bool = false };
-
-pub fn freeze(attempt: Attempt, action: Action, frozen: Frozen) Freeze {
-    if (attempt == .recheck or (attempt == .existing and action != .reuse and frozen.saved)) {
-        const target = frozen.target orelse return .nothing;
-        return if (frozen.saved and (target == .anthropic or target.provider == .openai)) .again else .nothing;
-    }
-    if (attempt == .key) return .form;
-    if (action == .reuse) return .{ .account = action.reuse };
-    return .{ .account = switch (attempt) {
-        .browser => .chatgpt,
-        .device => .codex,
-        else => if (frozen.target) |target| switch (target) {
-            .provider => |provider| provider,
-            .anthropic => return .nothing,
-        } else .chatgpt,
-    } };
+pub fn freeze(attempt: Attempt, action: Action, frozen: ?Frozen) Freeze {
+    return switch (attempt) {
+        .key => .form,
+        .browser => .{ .account = .chatgpt },
+        .device => .{ .account = .codex },
+        .recheck => if (frozen != null and frozen.? == .saved) .again else .nothing,
+        .existing => if (action == .reuse) .{ .account = action.reuse } else switch (frozen orelse return .nothing) {
+            .saved, .reusable => .again,
+            .account => |provider| .{ .account = provider },
+        },
+    };
 }
 
 pub const FormFacts = struct {
@@ -69,23 +54,18 @@ pub fn formModel(facts: FormFacts) FormAnswer {
 }
 
 test "a recheck or a retry over a saved connection runs the frozen connection again, and other attempts freeze the account they name" {
-    const Case = struct { attempt: Attempt, action: Action = .connect, frozen: Frozen = .{}, expected: Freeze };
-    const openai_saved: Frozen = .{ .target = .{ .provider = .openai }, .saved = true };
+    const Case = struct { attempt: Attempt, action: Action = .connect, frozen: ?Frozen = null, expected: Freeze };
     for ([_]Case{
-        .{ .attempt = .recheck, .frozen = .{ .target = .anthropic, .saved = true }, .expected = .again },
-        .{ .attempt = .recheck, .frozen = openai_saved, .expected = .again },
-        .{ .attempt = .recheck, .frozen = .{ .target = .{ .provider = .openai } }, .expected = .nothing },
-        .{ .attempt = .recheck, .frozen = .{ .target = .{ .provider = .chatgpt }, .saved = true }, .expected = .nothing },
+        .{ .attempt = .recheck, .frozen = .saved, .expected = .again },
+        .{ .attempt = .recheck, .frozen = .reusable, .expected = .nothing },
         .{ .attempt = .recheck, .expected = .nothing },
-        .{ .attempt = .existing, .action = .retry, .frozen = openai_saved, .expected = .again },
-        .{ .attempt = .existing, .action = .retry, .frozen = .{ .target = .{ .provider = .codex }, .saved = true }, .expected = .nothing },
-        .{ .attempt = .existing, .action = .{ .reuse = .codex }, .frozen = openai_saved, .expected = .{ .account = .codex } },
-        .{ .attempt = .existing, .action = .retry, .frozen = .{ .target = .{ .provider = .codex } }, .expected = .{ .account = .codex } },
-        .{ .attempt = .existing, .action = .retry, .expected = .{ .account = .chatgpt } },
-        .{ .attempt = .browser, .frozen = openai_saved, .expected = .{ .account = .chatgpt } },
+        .{ .attempt = .existing, .action = .retry, .frozen = .saved, .expected = .again },
+        .{ .attempt = .existing, .action = .retry, .frozen = .reusable, .expected = .again },
+        .{ .attempt = .existing, .action = .{ .reuse = .codex }, .frozen = .saved, .expected = .{ .account = .codex } },
+        .{ .attempt = .existing, .action = .retry, .frozen = .{ .account = .codex }, .expected = .{ .account = .codex } },
+        .{ .attempt = .browser, .frozen = .saved, .expected = .{ .account = .chatgpt } },
         .{ .attempt = .device, .expected = .{ .account = .codex } },
-        .{ .attempt = .key, .frozen = openai_saved, .expected = .form },
-        .{ .attempt = .key, .action = .{ .reuse = .codex }, .expected = .form },
+        .{ .attempt = .key, .frozen = .saved, .expected = .form },
     }) |case| {
         errdefer std.debug.print("case {any}\n", .{case});
         try std.testing.expectEqual(case.expected, freeze(case.attempt, case.action, case.frozen));

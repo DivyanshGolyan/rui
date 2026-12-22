@@ -7,10 +7,10 @@ type Schemas = components["schemas"];
 const TRANSCRIPT_VERSION = "1";
 
 /** One part of a user Message or a tool result. An image is base64 in `data`, of the type
- * `media_type` names (`src/input_media.zig`). The Host has no door for one yet and refuses it. */
+ * `media_type` names (`src/input_media.zig`). */
 export type TranscriptPart =
 	| { kind: "text"; text: string }
-	| { kind: "image"; media_type: "image/png" | "image/jpeg"; data: string };
+	| { kind: "image"; media_type: Extract<Schemas["InputPartSchema"], { type: "image" }>["mime"]; data: string };
 
 /** What the source recorded for a call. The outcome is `lost` when the source stopped before the
  * call returned, and `parts` is then empty. */
