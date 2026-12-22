@@ -5,22 +5,20 @@
 
 ## Publish and merge
 
-Before publishing, establish or reuse the focused evidence in Evidence.
 A PR body has Goal, Summary, Evidence and Merge danger sections; `pr_shape.py` checks only Goal and Summary.
 The Summary lists every behavior change in the diff, small ones included, so the summary and the diff agree.
 PRs changing `src/` follow [Shape before code](../../CODING_STANDARDS.md#shape-before-code); review checks the shape.
-Every PR commit states its test commands and results.
 Open every PR with `python3 tests/ci/open_pr.py open` (see its `--help`).
 Follow [Review evidence](#review-evidence) when opening, pushing fixes or changing the base. Posting a clean verdict or correction marks the draft ready and starts selected CI.
 Two PRs may open ready with `open_pr.py open --ready`, so CI runs beside review: a fix for a red `main`, and a PR other open PRs are waiting on.
-Performance changes include A/B numbers.
+A PR whose goal is speed or memory includes one before/after comparison. Other PRs need no benchmark.
 
 Screens show the PR head only, with no before capture (Divyansh, 2026-12-02). A UI PR names its states on one line, `Screens: state-a, state-b`, chosen from the [feature map](../../.claude/skills/verify-rui/features/README.md); `plan` refuses a UI PR without that line or `No screen change:`.
 On every push of a ready PR, [the Screens workflow](../../.github/workflows/screens.yml) builds the head, captures those states beside the tests and publishes them; its comment reruns `admission` if `admission` finished first. Tests never wait for screens. `verify-rui frames` stays the way to look at a screen while working.
 Admission accepts a sticky screens comment for the current head, or for an earlier head that the current one only extends with commits touching no `src/` file, so capture after the last review fix.
 A change that provably draws nothing different may instead carry `No screen change: <nonempty reason>` on its own line.
 Interaction changes show the sequence with a recording or labelled before/after screenshots, stating the source revision, terminal surface and limits, keeping raw capture provenance, and excluding secrets.
-Show before/after PNGs to the requester in your conversation when possible; humans may instead upload `github.com/user-attachments` media.
+Show the PNGs of the new screens to the requester in your conversation when possible; humans may instead upload `github.com/user-attachments` media.
 A local path or CI artifact pointer alone does not meet the evidence requirement, and visual evidence does not replace behavior assertions or hosted acceptance.
 Keep published commits unchanged so their CI evidence keeps its SHA.
 
@@ -39,7 +37,7 @@ A PR that merely trails `main` merges as it is.
 Run the command printed by `open` for one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. Only if Rui is unreachable, run the Claude [pr-reviewer](../../.claude/agents/pr-reviewer.md) agent. Give either reviewer just the PR number.
 
 1. Post the reported full head and base SHAs with `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --base SHA`. Include `--findings FILE` for findings. The latest completed verdict decides. Never retry a head with findings for a clean verdict.
-2. [Address findings](../../CODING_STANDARDS.md#responding-to-findings) and push the fixes. Immediately after a posted verdict with findings, use `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --fixed` on a descendant that fixes them all. A newer head can also get a fresh review.
+2. [Address findings](../../CODING_STANDARDS.md#responding-to-findings) and push the fixes. Immediately after a posted verdict with findings, use `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --fixed` on a descendant that fixes them all. A newer head can also get a fresh review. Two reviews per PR is the default limit. If the second still finds problems, rethink the design before asking for a third.
 3. Resolve answered threads from the published head with `python3 tests/ci/open_pr.py resolve THREAD_ID…`. Retry after interruption. This wakes the merge workflow on ready PRs into `main`. Dispatch it on `main` if you resolve on GitHub.
 4. Check coverage with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. A clean verdict or correction covers its head and descendants with the identical Git tree and merge base with `main`. Get fresh review for other changes, or when the reviewed head has a different merge base with the current base than with the reviewed one. A correction needs this of the original review too. Merge also requires successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
 
@@ -58,7 +56,7 @@ A change that renames, removes or changes the signature of a name other files us
 Run `python3 tests/ci/pr_overlap.py` again and search open PRs' diffs for each changed signature, since it does not detect signature changes.
 Fix each dependent PR on its branch, with its owner's lane told, or wait until it lands.
 PRs sharing source, API or operational ownership stack on that dependency, including across lanes.
-Documentation-only overlap needs no stacking when the owners compare the changed sections, confirm there is no semantic dependency or contradictory contract, and record that comparison before publication and merge.
+Documentation-only overlap needs no stacking. The second PR to land resolves it.
 Keep sole-writer worktrees and actual source/API dependency order; a textual non-conflict does not establish semantic independence.
 Land a stack in order; only its front PR takes `origin/main`. When a PR lands, GitHub deletes its branch and retargets the next PR to `main`.
 Before landing the child, check that its head includes each merged parent’s final head (`git merge-base --is-ancestor PARENT_HEAD CHILD_HEAD`). Otherwise merge the missing head into it, or `origin/main` on a conflict, and wait for the new head’s CI. A squash gives `main` new commits, so a clean merge can still undo a parent’s last fix.
@@ -66,9 +64,9 @@ After retargeting, follow [Review evidence](#review-evidence). Green admission o
 
 ## CI failures
 
-Diagnose failures through [rui-ci-triage](../../.claude/skills/rui-ci-triage/SKILL.md) and follow Evidence for reruns, strict-path holds and failure retention.
-The pre-push hook re-runs the last CI red as described in local feedback evidence, except a red that is a Zig build, which PR CI re-runs (`prepush.py --full` runs it locally). Checks get stricter by tier: pre-push compiles no Zig, PR CI runs the selected suites, Promote runs everything.
-A red whose failing file or fixture is outside the PR's diff is first reproduced on `main`; when `main` itself is red, it gets one fix owner, and the PR's owner is not asked to fix it.
+Diagnose failures through [rui-ci-triage](../../.claude/skills/rui-ci-triage/SKILL.md).
+The pre-push hook re-runs the last CI red, except a red that is a Zig build, which PR CI re-runs (`prepush.py --full` runs it locally). Checks get stricter by tier: pre-push compiles no Zig, PR CI runs the selected suites, Promote runs everything.
+A red whose failing file or fixture is outside the PR's diff is first reproduced on `main`, unless an open `main-red` issue or a recent run already answers it; when `main` itself is red, it gets one fix owner, and the PR's owner is not asked to fix it.
 
 `main` is red while an open `main-red` issue says so. PR CI runs as usual while it is red: a PR that a red target fails reads that issue rather than fixing it.
 PRs run a fast tier, so a break can reach `main`; [scheduled promotion](../verification/release.md#scheduled-promotion) finds it and files one `main-red` issue per cause.

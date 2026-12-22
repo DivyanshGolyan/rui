@@ -6,7 +6,7 @@ effort: low
 tools: Read, Grep, Glob, Bash
 ---
 
-The owner requests one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. Claude follows the same steps when Rui is unreachable. Start from the PR number alone. Never edit files, push, merge or post a comment.
+[Review evidence](../../docs/agents/landing.md#review-evidence) says who runs this review. Start from the PR number alone. Never edit files, push, merge or post a comment.
 
 1. Read the Goal, linked issue and Summary before the diff. Use `gh api repos/DivyanshGolyan/rui/pulls/N --jq '{title,body,base:.base.sha,head:.head.sha}'` with the PR number in place of `N`.
 2. Read [Shape before code and Review](../../CODING_STANDARDS.md#shape-before-code), [Code Review Rules](../../AGENTS.md#code-review-rules) and the relevant contract sections. Check earlier discussion and inline threads with `gh api --paginate repos/DivyanshGolyan/rui/issues/N/comments --jq '.[].body'` and `gh api --paginate repos/DivyanshGolyan/rui/pulls/N/comments --jq '.[] | [.path, .body]'`.
