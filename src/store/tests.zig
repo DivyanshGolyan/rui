@@ -466,14 +466,14 @@ fn settleCalls(
     return null;
 }
 
-pub const SetOutput = struct {
+pub const TestOutput = struct {
     source: std.Io.File = undefined,
     metadata: OutputMetadataWriter = undefined,
     used: std.atomic.Value(u64) = .init(0),
     retained: ?named_scratch.Owner = null,
     output: ValidatedOutput = undefined,
 
-    pub fn openMessage(self: *SetOutput, tmp: *std.testing.TmpDir, name: []const u8, text: []const u8) !void {
+    pub fn openMessage(self: *TestOutput, tmp: *std.testing.TmpDir, name: []const u8, text: []const u8) !void {
         var bytes: [256]u8 = undefined;
         const item = try std.fmt.bufPrint(&bytes, "{{\"type\":\"message\",\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\"}}]}}", .{text});
         try self.write(tmp, name, item);
@@ -482,7 +482,7 @@ pub const SetOutput = struct {
         self.output.answer_digest = protocol.contentDigest(text);
     }
 
-    pub fn openCall(self: *SetOutput, tmp: *std.testing.TmpDir, name: []const u8, call: TestingCall) !void {
+    pub fn openCall(self: *TestOutput, tmp: *std.testing.TmpDir, name: []const u8, call: TestingCall) !void {
         var bytes: [512]u8 = undefined;
         const item = try std.fmt.bufPrint(&bytes, "{{\"type\":\"function_call\",\"id\":\"{s}\",\"name\":\"{s}\",\"call_id\":\"{s}\",\"arguments\":\"{s}\"}}", .{ call.item_id, call.name, call.encoded_call_id, call.encoded_arguments });
         try self.write(tmp, name, item);
@@ -491,7 +491,7 @@ pub const SetOutput = struct {
         self.output.answer_digest = protocol.contentDigest("");
     }
 
-    fn write(self: *SetOutput, tmp: *std.testing.TmpDir, name: []const u8, item: []const u8) !void {
+    fn write(self: *TestOutput, tmp: *std.testing.TmpDir, name: []const u8, item: []const u8) !void {
         self.source = try tmp.dir.createFile(std.testing.io, name, .{ .read = true });
         errdefer self.source.close(std.testing.io);
         try self.source.writeStreamingAll(std.testing.io, item);
@@ -526,7 +526,7 @@ pub const SetOutput = struct {
         };
     }
 
-    pub fn close(self: *SetOutput) void {
+    pub fn close(self: *TestOutput) void {
         self.metadata.deinit();
         self.source.close(std.testing.io);
     }

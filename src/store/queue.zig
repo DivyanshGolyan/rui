@@ -56,7 +56,6 @@ pub const Queue = struct {
         allowed: ?*const fn (*anyopaque) bool = null,
         start: *const fn (*anyopaque) void,
         finish: *const fn (*anyopaque, may_hold: bool) bool,
-        finish_set: *const fn ([]const *anyopaque, []bool) void,
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
@@ -199,84 +198,6 @@ pub const Queue = struct {
         const resolved = self.settleOutcome(request.job.context.?, request.job.completion);
         if (completion) |dest| dest.* = resolved;
         return if (resolved.lost()) lostAnswer(Answer(body), request.answer) else request.answer;
-    }
-
-    pub const set_max = 16;
-
-    pub const SetItem = struct {
-        context: *anyopaque,
-        run: *anyopaque,
-        input: ?*const anyopaque = null,
-        began: bool = false,
-        begin: *const fn (*SetItem) bool,
-        end: *const fn (*SetItem) void,
-        rerun: ?*const fn (*SetItem) void = null,
-        after: ?*const fn (*SetItem) void = null,
-        advance: *const fn (run: *anyopaque) bool,
-        answered: *const fn (run: *anyopaque) bool,
-        awaitAnswer: *const fn (run: *anyopaque) void,
-        completion: Completion = .rejected,
-    };
-
-    pub noinline fn writeSet(self: *Queue, items: []SetItem, drive: *const fn ([]SetItem) void) void {
-        const began = Measurement.begin(self.io);
-        defer Measurement.end(self.io, began);
-        std.debug.assert(items.len >= 1 and items.len <= set_max);
-        for (items) |item| std.debug.assert(item.rerun != null);
-        var job: Job = .{ .run = null, .own = true };
-        std.debug.assert(self.take(&job));
-        if (self.batch.offline) |offline| for (items) |item| if (!offline(item.context)) {
-            self.release();
-            return;
-        };
-        const owner_only = self.ownerOnly();
-        owner_only.observed = !self.defers();
-        for (items, 0..) |*item, index| {
-            for (items[0..index]) |earlier| std.debug.assert(earlier.context != item.context);
-            self.batch.start(item.context);
-            self.batch.arm(item.context, true);
-            item.began = item.begin(item);
-        }
-        drive(items);
-        var contexts: [set_max]*anyopaque = undefined;
-        var finished: [set_max]bool = undefined;
-        var outcomes: [set_max]Outcome = undefined;
-        for (items, 0..) |*item, index| {
-            item.end(item);
-            if (item.began) if (item.after) |after| after(item);
-            contexts[index] = item.context;
-        }
-        self.batch.finish_set(contexts[0..items.len], finished[0..items.len]);
-        for (items, 0..) |*item, index| {
-            outcomes[index] = self.closeBatch(item.context, owner_only.observed, finished[index], item, rerunItem);
-        }
-        owner_only.observed = false;
-        self.release();
-        for (items, 0..) |*item, index| item.completion = self.settleOutcome(item.context, outcomes[index]);
-    }
-
-    pub noinline fn runSet(self: *Queue, items: []SetItem, drive: *const fn ([]SetItem) void) void {
-        const began = Measurement.begin(self.io);
-        defer Measurement.end(self.io, began);
-        std.debug.assert(items.len >= 1 and items.len <= set_max);
-        var job: Job = .{ .run = null, .own = true };
-        std.debug.assert(self.take(&job));
-        defer self.release();
-        if (self.batch.offline) |offline| for (items) |item| if (!offline(item.context)) return;
-        const observes = !self.defers();
-        for (items, 0..) |*item, index| {
-            for (items[0..index]) |earlier| std.debug.assert(earlier.context != item.context);
-            item.completion = if (observes and self.settleNow(item.context, null) != .durable) .rejected else .{ .accepted = null };
-            item.began = item.completion != .rejected and item.begin(item);
-        }
-        drive(items);
-        for (items) |*item| item.end(item);
-    }
-
-    fn rerunItem(item: *anyopaque) void {
-        const set: *SetItem = @ptrCast(@alignCast(item));
-        set.rerun.?(set);
-        if (set.began) if (set.after) |after| after(set);
     }
 
     pub noinline fn callHeld(self: *Queue, comptime body: anytype, context: Context(body), args: anytype) Answer(body) {
@@ -658,7 +579,7 @@ const Batches = struct {
         open: *std.Io.Event,
     };
 
-    const hooks: Queue.Batch = .{ .start = start, .finish = finish, .finish_set = finishSet, .closed = closed, .arm = arm, .recover = recover, .request = request, .wait = wait };
+    const hooks: Queue.Batch = .{ .start = start, .finish = finish, .closed = closed, .arm = arm, .recover = recover, .request = request, .wait = wait };
 
     fn of(context: *anyopaque) *Batches {
         const probe: *Probe = @ptrCast(@alignCast(context));
@@ -715,10 +636,6 @@ const Batches = struct {
         self.finished += 1;
         if (may_hold) self.may_hold += 1;
         return !self.fail;
-    }
-
-    fn finishSet(contexts: []const *anyopaque, ok: []bool) void {
-        for (contexts, ok) |context, *done| done.* = finish(context, true);
     }
 };
 
@@ -898,10 +815,6 @@ test "a drain finishes each context before the next and retries only the lost pa
             return !self.lost;
         }
 
-        fn finishSet(contexts: []const *anyopaque, ok: []bool) void {
-            for (contexts, ok) |context, *done| done.* = finish(context, true);
-        }
-
         fn recover(raw: *anyopaque) bool {
             const self = record(raw, 'r');
             const lost = self.lost;
@@ -936,7 +849,7 @@ test "a drain finishes each context before the next and retries only the lost pa
     try log.ensureTotalCapacity(std.testing.allocator, 128);
     var a: Trace = .{ .log = &log, .id = 'A', .lost = true, .holder = std.Thread.getCurrentId() };
     var b: Trace = .{ .log = &log, .id = 'B', .holder = std.Thread.getCurrentId() };
-    var queue: Queue = .init(std.testing.io, .{ .start = Trace.start, .arm = Trace.arm, .closed = Trace.closed, .finish = Trace.finish, .finish_set = Trace.finishSet, .recover = Trace.recover, .request = Trace.request, .wait = Trace.wait });
+    var queue: Queue = .init(std.testing.io, .{ .start = Trace.start, .arm = Trace.arm, .closed = Trace.closed, .finish = Trace.finish, .recover = Trace.recover, .request = Trace.request, .wait = Trace.wait });
     var threads: [4]std.Thread = undefined;
     var answers: [4]error{StoreFenced}!u8 = undefined;
     for ([_]*Trace{ &a, &a, &b, &a }, "1234", &threads, &answers, 1..) |context, mark, *thread, *answer, count| {
@@ -993,111 +906,6 @@ const Submit = struct {
         self.result = self.queue.writeWithCompletion(Probe.note, self.probe, .{'a'}, &self.outcome);
     }
 };
-
-const SetTrace = struct {
-    log: [32]u8 = undefined,
-    len: usize = 0,
-
-    fn note(item: *Queue.SetItem, kind: u8) void {
-        const self: *SetTrace = @ptrCast(@alignCast(item.run));
-        const id: *const u8 = @ptrCast(@alignCast(item.input.?));
-        self.log[self.len] = kind;
-        self.log[self.len + 1] = id.*;
-        self.len += 2;
-    }
-
-    fn begin(item: *Queue.SetItem) bool {
-        note(item, 'B');
-        return true;
-    }
-
-    fn end(item: *Queue.SetItem) void {
-        note(item, 'E');
-    }
-
-    fn rerun(item: *Queue.SetItem) void {
-        note(item, 'R');
-    }
-
-    fn after(item: *Queue.SetItem) void {
-        note(item, 'A');
-    }
-
-    fn logged(self: *const SetTrace) []const u8 {
-        return self.log[0..self.len];
-    }
-};
-
-fn driveNothing(_: []Queue.SetItem) void {}
-
-const Idle = struct {
-    fn advance(_: *anyopaque) bool {
-        return true;
-    }
-
-    fn answered(_: *anyopaque) bool {
-        return true;
-    }
-
-    fn awaitAnswer(_: *anyopaque) void {}
-};
-
-test "writeSet runs each began item's after right after its end, and again after a rerun" {
-    const io = std.testing.io;
-    var queue: Queue = .init(io, Batches.hooks);
-    queue.opened();
-    var trace: SetTrace = .{};
-    var probes: [2]Probe = .{ .{}, .{} };
-    probes[0].batches.rerun = 1;
-    const ids = [_]u8{ 'a', 'b' };
-    var items: [2]Queue.SetItem = undefined;
-    for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
-        .context = probe,
-        .run = &trace,
-        .input = id,
-        .begin = SetTrace.begin,
-        .end = SetTrace.end,
-        .rerun = SetTrace.rerun,
-        .after = SetTrace.after,
-        .advance = Idle.advance,
-        .answered = Idle.answered,
-        .awaitAnswer = Idle.awaitAnswer,
-    };
-    queue.writeSet(&items, driveNothing);
-    try std.testing.expectEqualStrings("BaBbEaAaEbAbRaAa", trace.logged());
-}
-
-test "writeSet requests each item's sync under the queue and waits for each after release" {
-    var queue: Queue = .init(std.testing.io, Batches.hooks);
-    queue.opened();
-    var trace: SetTrace = .{};
-    var probes: [2]Probe = .{ .{}, .{} };
-    probes[1].batches.settlement = .failed;
-    for (&probes) |*probe| probe.batches.queue = &queue;
-    const ids = [_]u8{ 'a', 'b' };
-    var items: [2]Queue.SetItem = undefined;
-    for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
-        .context = probe,
-        .run = &trace,
-        .input = id,
-        .begin = SetTrace.begin,
-        .end = SetTrace.end,
-        .rerun = SetTrace.rerun,
-        .after = SetTrace.after,
-        .advance = Idle.advance,
-        .answered = Idle.answered,
-        .awaitAnswer = Idle.awaitAnswer,
-    };
-    queue.writeSet(&items, driveNothing);
-    try std.testing.expect(std.meta.eql(Queue.Completion{ .accepted = .durable }, items[0].completion));
-    try std.testing.expect(std.meta.eql(Queue.Completion{ .accepted = .failed }, items[1].completion));
-    for (probes) |probe| {
-        try std.testing.expectEqual(@as(u32, 1), probe.batches.requests);
-        try std.testing.expectEqual(@as(u32, 1), probe.batches.requested_owned);
-        try std.testing.expectEqual(@as(u32, 1), probe.batches.waits);
-        try std.testing.expectEqual(@as(u32, 1), probe.batches.waited_unowned);
-    }
-}
 
 test "a write requests its sync while it owns the queue and waits for it after release" {
     const Row = struct {
@@ -1251,77 +1059,4 @@ test "a reader parked in its sync wait does not keep another thread out of the q
     reader.join();
     try std.testing.expectEqual('r', try reader_answer);
     try std.testing.expectEqualStrings("rd", probe.logged());
-}
-
-const ReadSetIdle = struct {
-    fn advance(_: *anyopaque) bool {
-        return true;
-    }
-
-    fn answered(_: *anyopaque) bool {
-        return true;
-    }
-
-    fn awaitAnswer(_: *anyopaque) void {}
-};
-
-test "runSet begins, drives and ends each item and never starts, arms or finishes a batch" {
-    const io = std.testing.io;
-    var queue: Queue = .init(io, Batches.hooks);
-    queue.opened();
-    var trace: SetTrace = .{};
-    var probes: [2]Probe = .{ .{}, .{} };
-    const ids = [_]u8{ 'a', 'b' };
-    var items: [2]Queue.SetItem = undefined;
-    for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
-        .context = probe,
-        .run = &trace,
-        .input = id,
-        .begin = SetTrace.begin,
-        .end = SetTrace.end,
-        .rerun = SetTrace.rerun,
-        .after = SetTrace.after,
-        .advance = ReadSetIdle.advance,
-        .answered = ReadSetIdle.answered,
-        .awaitAnswer = ReadSetIdle.awaitAnswer,
-    };
-    queue.runSet(&items, driveNothing);
-    try std.testing.expectEqualStrings("BaBbEaEb", trace.logged());
-    for (&probes) |*probe| {
-        try std.testing.expectEqual(@as(u32, 1), probe.batches.requests);
-        try std.testing.expectEqual(@as(u32, 0), probe.batches.started);
-        try std.testing.expectEqual(@as(u32, 0), probe.batches.armed);
-        try std.testing.expectEqual(@as(u32, 0), probe.batches.finished);
-        try std.testing.expectEqual(@as(u32, 0), probe.batches.rerun);
-    }
-}
-
-test "runSet on a thread that does not defer settles each lane first and rejects an item whose lane is not durable" {
-    const io = std.testing.io;
-    var queue: Queue = .init(io, Batches.hooks);
-    queue.opened();
-    var trace: SetTrace = .{};
-    var probes: [2]Probe = .{ .{}, .{} };
-    probes[1].batches.settlement = .failed;
-    const ids = [_]u8{ 'a', 'b' };
-    var items: [2]Queue.SetItem = undefined;
-    for (&items, &probes, &ids) |*item, *probe, *id| item.* = .{
-        .context = probe,
-        .run = &trace,
-        .input = id,
-        .begin = SetTrace.begin,
-        .end = SetTrace.end,
-        .rerun = SetTrace.rerun,
-        .after = SetTrace.after,
-        .advance = ReadSetIdle.advance,
-        .answered = ReadSetIdle.answered,
-        .awaitAnswer = ReadSetIdle.awaitAnswer,
-    };
-    queue.runSet(&items, driveNothing);
-    try std.testing.expectEqualStrings("BaEaEb", trace.logged());
-    try std.testing.expectEqual(@as(u32, 1), probes[0].batches.requests);
-    try std.testing.expectEqual(@as(u32, 1), probes[1].batches.requests);
-    try std.testing.expect(!items[0].completion.lost());
-    try std.testing.expect(items[1].completion.lost());
-    try std.testing.expect(!items[1].began);
 }

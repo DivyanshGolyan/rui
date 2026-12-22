@@ -413,15 +413,6 @@ pub const Store = struct {
         return transition.apply(lane, model_facts_domain.Save, .{ .entries = entries, .etag = etag, .origin = origin }, .{});
     }
 
-    pub fn applySet(self: *Store, comptime T: type, set_lanes: []const *Lane, inputs: []const T.Input, ts: []T, runs: []transition.Run(T), faults: Faults, answers: []transition.Run(T).Answer) void {
-        const n = inputs.len;
-        std.debug.assert(n >= 1 and n <= Queue.set_max and set_lanes.len == n and ts.len == n and runs.len == n and answers.len == n);
-        var set: [Queue.set_max]Queue.SetItem = undefined;
-        for (runs, set_lanes, inputs, ts, set[0..n]) |*run, lane, *input, *t, *slot| slot.* = run.setItem(lane, t, input, faults);
-        self.queue().writeSet(set[0..n], Lane.driveSet);
-        for (runs, set[0..n], answers) |*run, slot, *answer| answer.* = run.setAnswer(slot);
-    }
-
     pub fn readModelCatalog(self: *Store, arena: std.mem.Allocator, need: model_catalog.Selection) ![]const model_catalog.Entry {
         if (need.providers.len == 0 and need.keys.len == 0) return &.{};
         return self.queue().run(readModelCatalogHeld, self.bind(), .{ arena, need });
@@ -870,7 +861,7 @@ pub const Store = struct {
     }
 
     const SettleAsk = struct {
-        proofs: [Queue.set_max]Queue.Proof = undefined,
+        proofs: [compiled_lanes]Queue.Proof = undefined,
         count: usize = 0,
     };
 
@@ -887,27 +878,9 @@ pub const Store = struct {
             refused.proofs[0] = .{ .settled = .failed };
             return refused;
         };
-        var refs: [compiled_lanes]*Lane = undefined;
-        const all = self.laneRefs(&refs);
-        var blocked: [compiled_lanes]?Queue.Proof = undefined;
-        var open_lanes: [compiled_lanes]*Lane = undefined;
-        var open_count: usize = 0;
-        for (all, 0..) |lane, i| {
-            blocked[i] = blockedProof(lane);
-            if (blocked[i] != null) continue;
-            open_lanes[open_count] = lane;
-            open_count += 1;
-        }
-        var closed: [compiled_lanes]bool = undefined;
-        closeGroups(open_lanes[0..open_count], .pass_end, cause, null, closed[0..open_count]);
         var asked: SettleAsk = .{};
-        var next: usize = 0;
-        for (all, blocked[0..all.len]) |lane, pre| {
-            const proof = if (pre) |known| known else blk: {
-                const ticket = requestTicket(lane, closed[next]);
-                next += 1;
-                break :blk proofOf(lane, ticket);
-            };
+        for (self.lanes()) |*lane| {
+            const proof = requestObservation(lane, cause, null);
             asked.proofs[asked.count] = proof;
             asked.count += 1;
             const fenced = switch (proof) {
@@ -1051,82 +1024,35 @@ pub const Store = struct {
     }
 
     fn closePassHeld(lane: *Lane, reason: @import("../pass_end.zig").Reason) error{StoreFenced}!void {
-        const self = lane.host;
-        try closeAllHeld(lane, switch (reason) {
+        if (!closeHeld(lane, switch (reason) {
             .idle => .pass_idle,
             .cap => .pass_cap,
             .ending => .pass_ending,
             .redo => .pass_redo,
-        });
-        if (!self.redoPending()) {
-            for (self.lanes()) |*each| each.loss.redo_alone = false;
-        }
-    }
-
-    fn laneRefs(self: *Store, buf: *[compiled_lanes]*Lane) []*Lane {
-        const slots = self.lanes();
-        for (slots, buf[0..slots.len]) |*lane, *slot| slot.* = lane;
-        return buf[0..slots.len];
+        }, null)) return error.StoreFenced;
+        if (!lane.host.redoPending()) lane.loss.redo_alone = false;
     }
 
     fn closeAllHeld(first: *Lane, cause: CommitCause) error{StoreFenced}!void {
-        const self = first.host;
-        var refs: [compiled_lanes]*Lane = undefined;
-        const all = self.laneRefs(&refs);
-        var closed: [compiled_lanes]bool = undefined;
-        closeGroups(all, .pass_end, cause, null, closed[0..all.len]);
-        if (std.mem.indexOfScalar(bool, closed[0..all.len], false) != null) return error.StoreFenced;
+        var failed = false;
+        for (first.host.lanes()) |*lane| {
+            if (!closeHeld(lane, cause, null)) failed = true;
+        }
+        if (failed) return error.StoreFenced;
     }
 
-    const GroupEnd = enum { pass_end, writer };
-
-    fn closeGroups(set: []const *Lane, end: GroupEnd, cause: CommitCause, follow: ?*PreflightRead, ok: []bool) void {
-        comptime std.debug.assert(@import("builtin").is_test or @sizeOf([compiled_lanes]GroupCommit) <= 40 * 1024);
-        std.debug.assert(set.len <= compiled_lanes and ok.len == set.len);
-        std.debug.assert(follow == null or set.len == 1);
-        std.debug.assert(end == .pass_end or follow == null);
-        if (set.len == 0) return;
-        var executors: [compiled_lanes]BatchExecutor = undefined;
-        var begun: [compiled_lanes]?BatchExecutor.Begun = @splat(null);
-        var closing: [compiled_lanes]GroupCommit = undefined;
-        for (set, ok, 0..) |lane, *done, i| {
-            std.debug.assert(lane.host.queue().owned());
-            if (end == .pass_end) rewindLost(lane);
-            done.* = true;
-            if (end == .pass_end and !write_batch.outlived(lane.shard.batch)) continue;
-            executors[i] = .{ .lane = lane, .follow = follow };
-            const offer: ?write_batch.Group = if (end == .writer) lane.groupFacts() else null;
-            begun[i] = executors[i].beginGroup(offer, cause, &closing[i]);
-        }
-        var members: [compiled_lanes]engine_api.Member = undefined;
-        var member_count: usize = 0;
-        var lead: ?*Lane = null;
-        for (set, 0..) |lane, i| {
-            const started = if (begun[i]) |state| state.started else false;
-            if (!started) continue;
-            members[member_count] = engine_api.Member.of(GroupCommit, &closing[i], &lane.engine);
-            member_count += 1;
-            lead = lead orelse lane;
-        }
-        if (lead) |first| Lane.driveMembers(first, members[0..member_count]);
-        for (0..set.len) |i| {
-            const started = if (begun[i]) |state| state.started else false;
-            if (started) if (closing[i].executor.failure) |err| {
-                begun[i].?.outcome = err;
-            };
-        }
-        for (set, 0..) |lane, i| {
-            const state: BatchExecutor.Begun = begun[i] orelse continue;
-            const finished = executors[i].endGroup(state);
-            ok[i] = finished;
-            if (!finished and end == .pass_end) rewindLost(lane);
-        }
+    fn closeHeld(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) bool {
+        std.debug.assert(lane.host.queue().owned());
+        rewindLost(lane);
+        if (!write_batch.outlived(lane.shard.batch)) return true;
+        var executor: BatchExecutor = .{ .lane = lane, .follow = follow };
+        if (executor.finishGroup(null, cause)) return true;
+        rewindLost(lane);
+        return false;
     }
 
     fn requestDurable(lane: *Lane, cause: CommitCause, follow: ?*PreflightRead) ?Ticket {
-        var closed: [1]bool = undefined;
-        closeGroups(&.{lane}, .pass_end, cause, follow, &closed);
-        return requestTicket(lane, closed[0]);
+        return requestTicket(lane, closeHeld(lane, cause, follow));
     }
 
     fn requestTicket(lane: *Lane, closed: bool) ?Ticket {
@@ -2185,283 +2111,84 @@ pub const Store = struct {
             .done => return 0,
             .work => |work| work,
         };
-        return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
+        return self.admitModelsFrom(admission_kind, faults, start, preparation, batch, selected, &completion);
     }
-
-    pub const Sets = struct {
-        pub fn admitModelSet(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions) !usize {
-            const Slot = AdmissionUnit.Slot;
-            const Shared = AdmissionUnit.Shared;
-            comptime std.debug.assert(@sizeOf(Slot) <= 60 * 1024);
-            batch.len = 0;
-            var completion: Queue.Completion = .rejected;
-            errdefer if (completion == .rejected) discardAdmissions(batch, start);
-            if (batch.out.len == 0) return 0;
-            const selected = switch (try self.admissionSelect(admission_kind, preparation, batch.out.len)) {
-                .done => return 0,
-                .work => |work| work,
-            };
-            errdefer preparation.deinit();
-            if (selected.select.target != null) return self.admitModelsFrom(null, admission_kind, faults, start, preparation, batch, selected, &completion);
-            if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
-            var order: TurnOrder = .{};
-            if (self.lanes().len == 1) {
-                order.lanes[0] = 0;
-                order.len = 1;
-            } else {
-                order = try self.queue().run(turnOrderHeld, self.bind(), .{TurnRequest.model});
-            }
-            if (order.len == 0) return 0;
-            std.debug.assert(start == null or self.lanes().len == 1);
-            var shared: Shared = .{
-                .kind = admission_kind,
-                .faults = faults,
-                .start = start,
-                .preparation = preparation,
-                .skip = selected.select.skip,
-                .left = batch.out.len,
-                .lanes_left = order.len,
-            };
-            var slots: [compiled_lanes]Slot = undefined;
-            var set: [compiled_lanes]Queue.SetItem = undefined;
-            const count: usize = order.len;
-            for (order.lanes[0..count], 0..) |index, n| {
-                const lane = &self.lanes()[index];
-                const slot = &slots[n];
-                set[n] = slot.init(lane, &shared, n);
-            }
-            self.queue().writeSet(set[0..count], Lane.driveSet);
-            completion = .{ .accepted = null };
-            var failure: ?anyerror = null;
-            var flagged: ?*Lane = null;
-            var tally: model_admission_domain.SetLanes = .{};
-            for (slots[0..count], set[0..count]) |*slot, done| {
-                const rejected = done.completion == .rejected;
-                if (rejected) {
-                    var lost: ModelAdmissions = .{ .out = slot.admitted[0..slot.n], .len = slot.n };
-                    discardAdmissions(&lost, start);
-                } else {
-                    for (slot.admitted[0..slot.n]) |admission| batch.add(admission);
-                }
-                if (slot.result) |_| {
-                    if (done.completion.lost()) failure = failure orelse error.StoreFenced;
-                } else |err| failure = failure orelse err;
-                tally.count(.{ .rejected = rejected, .began = done.began, .fallback = slot.fallback });
-                if (rejected) continue;
-                if (slot.fallback and flagged == null) flagged = Lane.fromContext(done.context);
-            }
-            self.bind().noteAdmissions(tally.joined, tally.fallbacks);
-            if (failure) |err| return err;
-            if (flagged) |lane| if (batch.len < batch.out.len) {
-                std.debug.assert(start == null or batch.len == 0);
-                var rest: ModelAdmissions = .{ .out = batch.out[batch.len..] };
-                var fallback: Queue.Completion = .rejected;
-                _ = self.admitModelsFrom(lane, admission_kind, faults, start, preparation, &rest, .{ .select = .{ .skip = shared.skip } }, &fallback) catch |err| {
-                    if (fallback == .rejected) discardAdmissions(&rest, start);
-                    batch.len += rest.len;
-                    return err;
-                };
-                batch.len += rest.len;
-                return batch.len;
-            };
-            return batch.len;
-        }
-
-        pub fn settleActionAttemptSet(self: *Store, items: []const ActionSettleItem, results: []anyerror!ActionSettlement) void {
-            const Slot = ActionUnit;
-            comptime std.debug.assert(@sizeOf(Slot) <= 32 * 1024);
-            std.debug.assert(items.len >= 1 and items.len <= self.lanes().len and results.len == items.len);
-            var slots: [compiled_lanes]Slot = undefined;
-            var set: [compiled_lanes]Queue.SetItem = undefined;
-            var n: usize = 0;
-            for (items, results, 0..) |item, *result, at| {
-                set[n] = slots[n].init(self, item, at) catch |err| {
-                    result.* = err;
-                    continue;
-                };
-                n += 1;
-            }
-            if (n == 0) return;
-            self.queue().writeSet(set[0..n], Lane.driveSet);
-            for (slots[0..n], set[0..n]) |*slot, done| results[slot.at] = slot.run.setAnswer(done);
-        }
-
-        pub fn settleModelSuccessSet(self: *Store, items: []const SettleItem, results: []anyerror!?ActionAttemptAdmission) void {
-            const Slot = OutputUnit;
-            comptime std.debug.assert(@sizeOf(Slot) <= 40 * 1024);
-            std.debug.assert(items.len >= 1 and items.len <= self.lanes().len and results.len == items.len);
-            var slots: [compiled_lanes]Slot = undefined;
-            var set: [compiled_lanes]Queue.SetItem = undefined;
-            var n: usize = 0;
-            for (items, results, 0..) |item, *result, at| {
-                set[n] = slots[n].init(self, item, at) catch |err| {
-                    result.* = err;
-                    continue;
-                };
-                n += 1;
-            }
-            if (n == 0) return;
-            self.queue().writeSet(set[0..n], Lane.driveSet);
-            for (slots[0..n], set[0..n]) |*slot, done| results[slot.at] = slot.run.setAnswer(done);
-        }
-    };
 
     pub const AdmissionUnit = struct {
         const T = model_admission_domain.AdmitModel;
         const Group = T.Group;
-        pub const Shared = struct {
-            kind: ModelAdmissionKind,
-            faults: Faults,
-            start: ?historical_domain.RequestStart,
-            preparation: *model_admission_domain.AdmissionPreparation,
-            skip: ?change_ring.Id,
-            left: usize,
-            lanes_left: usize,
-        };
-        pub const Slot = struct {
-            shared: *Shared,
-            index: usize,
-            resumable: Group.Resumable,
-            entry: Entry,
-            starting: ?T.Starting = null,
-            inputs: [transition.cohort_max]T.Input,
-            contexts: [transition.cohort_max]T.Context,
-            picks: [transition.cohort_max]ready_set.Pick,
-            answers: [transition.cohort_max]Group.Answer,
-            admitted: [transition.cohort_max]AttemptAdmission,
-            width: usize = 0,
-            n: usize = 0,
-            credited: bool = false,
-            fallback: bool = false,
-            result: anyerror!usize = 0,
+        faults: Faults,
+        run: Group.Resumable,
+        entry: Entry,
+        starting: ?T.Starting = null,
+        inputs: [transition.cohort_max]T.Input,
+        contexts: [transition.cohort_max]T.Context,
+        picks: [transition.cohort_max]ready_set.Pick,
+        answers: [transition.cohort_max]Group.Answer,
+        admitted: [transition.cohort_max]AttemptAdmission,
+        width: usize = 0,
+        n: usize = 0,
+        fallback: bool = false,
+        result: anyerror!usize = 0,
 
-            pub fn init(slot: *@This(), lane: *Lane, shared: *Shared, n: usize) Queue.SetItem {
-                slot.shared = shared;
-                slot.index = n;
-                slot.n = 0;
-                slot.fallback = false;
-                slot.result = 0;
-                const member: engine_api.Member = .of(Group.Resumable, &slot.resumable, &lane.engine);
-                return .{
-                    .context = lane,
-                    .run = &slot.resumable,
-                    .begin = &Slot.beginLane,
-                    .end = &Slot.finishLane,
-                    .rerun = &Slot.redoLane,
-                    .after = &Slot.stamp,
-                    .advance = member.advance,
-                    .answered = member.answered,
-                    .awaitAnswer = member.awaitAnswer,
-                };
+        pub fn begin(slot: *AdmissionUnit, lane: *Lane, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize, start: ?historical_domain.RequestStart, faults: Faults) bool {
+            std.debug.assert(width > 0 and width <= 4);
+            if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(lane.host.io);
+            slot.* = .{ .faults = faults, .run = undefined, .entry = undefined, .inputs = undefined, .contexts = undefined, .picks = undefined, .answers = undefined, .admitted = undefined };
+            slot.entry = enter(lane, .none) catch |err| {
+                slot.result = err;
+                return false;
+            };
+            slot.fallback = !lane.current();
+            if (slot.fallback) {
+                slot.entry.release();
+                return false;
             }
-
-            fn slotOf(item: *Queue.SetItem) *@This() {
-                const resumable: *Group.Resumable = @ptrCast(@alignCast(item.run));
-                return @fieldParentPtr("resumable", resumable);
+            slot.starting = lane.requestStarting(start);
+            const members = model_admission_domain.AdmitModel.Input.cohort(lane, admission_kind, null, preparation, if (slot.starting) |*value| value else null, slot.picks[0..@min(width, slot.picks.len)], &slot.inputs, &slot.contexts);
+            if (members.len == 0) {
+                slot.entry.release();
+                return false;
             }
+            slot.width = members.len;
+            slot.run.start(&slot.entry, members, slot.answers[0..members.len], model_admission_domain.AdmitModel.Input.options(members, faults));
+            return true;
+        }
 
-            pub fn beginLane(item: *Queue.SetItem) bool {
-                const slot = slotOf(item);
-                if (slot.index == 0) if (slot.shared.faults.admission_timing) |timing| {
-                    timing.acquired_ns = Faults.AdmissionTiming.now(Lane.fromContext(item.context).host.io);
-                };
-                return admitModelLaneHeld(item);
+        pub fn finish(slot: *AdmissionUnit, lane: *Lane, began: bool) void {
+            defer if (slot.faults.admission_timing) |timing| {
+                timing.released_ns = Faults.AdmissionTiming.now(lane.host.io);
+            };
+            if (!began) return;
+            slot.run.deinit();
+            var admissions: ModelAdmissions = .{ .out = slot.admitted[0..] };
+            var stale: T.Stale = .{};
+            var result: anyerror!usize = 0;
+            var deferred = false;
+            if (slot.run.outcome) |selected| {
+                deferred = model_admission_domain.AdmitModel.Input.oldestDeferred(slot.answers[0..slot.width], selected);
+                result = model_admission_domain.AdmitModel.Input.gather(slot.inputs[0..slot.width], slot.answers[0..slot.width], selected, &admissions, &stale);
+            } else |err| {
+                result = err;
             }
-
-            fn admitModelLaneHeld(item: *Queue.SetItem) bool {
-                const slot = slotOf(item);
-                const shared = slot.shared;
-                const lane = Lane.fromContext(item.context);
-                slot.n = 0;
-                slot.width = 0;
-                slot.fallback = false;
-                slot.result = 0;
-                slot.credited = false;
-                slot.entry = enter(lane, .none) catch |err| {
-                    slot.result = err;
-                    return false;
-                };
-                slot.fallback = !lane.current();
-                if (slot.fallback) {
-                    slot.entry.release();
-                    return false;
-                }
-                const remaining = @max(shared.lanes_left, 1);
-                shared.lanes_left -|= 1;
-                slot.credited = true;
-                const most = @min(transition.cohort_max, (shared.left + remaining - 1) / remaining);
-                if (most == 0) {
-                    slot.entry.release();
-                    return false;
-                }
-                slot.starting = lane.requestStarting(shared.start);
-                const members = model_admission_domain.AdmitModel.Input.cohort(lane, shared.kind, shared.skip, if (slot.index == 0) shared.preparation else null, if (slot.starting) |*value| value else null, slot.picks[0..most], &slot.inputs, &slot.contexts);
-                if (members.len == 0) {
-                    slot.entry.release();
-                    return false;
-                }
-                slot.width = members.len;
-                shared.left -|= members.len;
-                slot.resumable.start(&slot.entry, members, slot.answers[0..members.len], model_admission_domain.AdmitModel.Input.options(members, shared.faults));
-                return true;
-            }
-
-            pub fn finishLane(item: *Queue.SetItem) void {
-                const slot = slotOf(item);
-                defer if (slot.shared.faults.admission_timing) |timing| {
-                    timing.released_ns = Faults.AdmissionTiming.now(Lane.fromContext(item.context).host.io);
-                };
-                if (!item.began) return;
-                slot.resumable.deinit();
-                var admissions: ModelAdmissions = .{ .out = slot.admitted[0..] };
-                var stale: T.Stale = .{};
-                var result: anyerror!usize = 0;
-                var deferred = false;
-                if (slot.resumable.outcome) |selected| {
-                    deferred = model_admission_domain.AdmitModel.Input.oldestDeferred(slot.answers[0..slot.width], selected) and slot.shared.skip == null;
-                    result = model_admission_domain.AdmitModel.Input.gather(slot.inputs[0..slot.width], slot.answers[0..slot.width], selected, &admissions, &stale);
+            if (result) |_| {
+                if (stale.len != 0 and slot.entry.lane.unit != null) {
+                    slot.entry.lane.ready.distrust();
+                    slot.fallback = deferred;
+                } else if (refreshStaleModels(&slot.entry, &stale)) |_| {
+                    slot.fallback = deferred or admissions.len == 0;
                 } else |err| {
                     result = err;
                 }
-                if (result) |_| {
-                    if (stale.len != 0 and slot.entry.lane.unit != null) {
-                        slot.entry.lane.ready.distrust();
-                        slot.fallback = deferred;
-                    } else if (refreshStaleModels(&slot.entry, &stale)) |_| {
-                        slot.fallback = deferred or admissions.len == 0;
-                    } else |err| {
-                        result = err;
-                    }
-                } else |_| {}
-                slot.result = slot.entry.finish(error{}, result);
-                slot.n = admissions.len;
-                slot.entry.release();
-            }
+            } else |_| {}
+            slot.result = slot.entry.finish(error{}, result);
+            slot.n = admissions.len;
+            slot.entry.release();
+        }
 
-            fn redoLane(item: *Queue.SetItem) void {
-                const slot = slotOf(item);
-                var lost: ModelAdmissions = .{ .out = slot.admitted[0..slot.n], .len = slot.n };
-                discardAdmissions(&lost, slot.shared.start);
-                slot.n = 0;
-                if (slot.credited) {
-                    slot.shared.left += slot.width;
-                    slot.shared.lanes_left += 1;
-                }
-                slot.credited = false;
-                item.began = admitModelLaneHeld(item);
-                if (item.began) {
-                    slot.resumable.outcome = transition.drive(Group.Resumable.Error!transition.Selection, &slot.resumable);
-                    finishLane(item);
-                }
-            }
-
-            pub fn stamp(item: *Queue.SetItem) void {
-                const slot = slotOf(item);
-                const lane = Lane.fromContext(item.context);
-                for (slot.admitted[0..slot.n]) |*answer| answer.* = watchedFrom(lane, answer.*).?;
-                if (slot.n != 0 and lane.unit == null) lane.host.turnServed(lane);
-            }
-        };
+        pub fn stamp(slot: *AdmissionUnit, lane: *Lane) void {
+            for (slot.admitted[0..slot.n]) |*answer| answer.* = watchedFrom(lane, answer.*).?;
+        }
     };
 
     fn admissionSelect(self: *Store, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize) !union(enum) { done, work: model_admission_domain.AdmitModel.Work } {
@@ -2480,14 +2207,12 @@ pub const Store = struct {
         return .{ .work = work };
     }
 
-    fn admitModelsFrom(self: *Store, first: ?*Lane, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, first_work: model_admission_domain.AdmitModel.Work, completion: *Queue.Completion) !usize {
+    fn admitModelsFrom(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.RequestStart, preparation: *model_admission_domain.AdmissionPreparation, batch: *ModelAdmissions, first_work: model_admission_domain.AdmitModel.Work, completion: *Queue.Completion) !usize {
         errdefer preparation.deinit();
         if (faults.admission_timing) |timing| timing.requested_ns = Faults.AdmissionTiming.now(self.io);
         var work = first_work;
-        var pinned: ?*Lane = if (work == .select and work.select.target == null) first else null;
         while (true) {
-            const lane = if (pinned) |chosen| chosen else try self.modelLane(work);
-            pinned = null;
+            const lane = try self.modelLane(work);
             switch (try self.queue().writeWithCompletion(admitModelsWatched, lane, .{ admission_kind, faults, start, preparation, batch, work }, completion)) {
                 .done => |n| {
                     if (n != 0) try self.markTurnServed(lane);
@@ -3072,10 +2797,8 @@ pub const Store = struct {
         stopped: content_parts.Saving,
         captures: agents_md_domain.Saving,
         input: Settle.Input,
-        at: usize,
-        pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem, at: usize) !Queue.SetItem {
+        pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
             try item.result.value.save(&slot.saving);
-            slot.at = at;
             slot.captures = .{ .candidates = item.result.agents_md };
             slot.input = .{
                 .binding = item.binding,
@@ -3091,7 +2814,7 @@ pub const Store = struct {
                 .io = self.io,
                 .claimant = item.result.claimant,
             };
-            return slot.run.setItem(self.bindTo(&item.binding.session), &slot.t, &slot.input, item.faults);
+            slot.t = .{ .input = slot.input };
         }
     };
 
@@ -3724,14 +3447,6 @@ pub const Store = struct {
         return historical_domain.readPage(self, page);
     }
 
-    pub fn readRequestPageSet(self: *Store, pages: []const *RequestPage, results: []anyerror!void) void {
-        return historical_domain.readPageSet(self, pages, results);
-    }
-
-    pub fn runReadSet(self: *Store, set: []Queue.SetItem) void {
-        self.queue().runSet(set, Lane.driveSet);
-    }
-
     pub fn readHistoricalMessagePart(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
         return self.queue().run(readHistoricalMessagePartHeld, self.bindTo(&page.binding.session), .{page});
     }
@@ -4078,23 +3793,17 @@ pub const Store = struct {
         t: Settle,
         scratch: model_settlement_domain.SettlementScratch,
         input: Settle.Input,
-        at: usize,
 
-        pub fn stamp(item: *Queue.SetItem) void {
-            const run: *transition.Run(Settle) = @ptrCast(@alignCast(item.run));
-            const input: *const Settle.Input = @ptrCast(@alignCast(item.input.?));
-            const reserved = input.bash orelse return;
-            const result = run.answer catch return;
-            _ = bashWatchedFrom(@ptrCast(@alignCast(item.context)), reserved.out, result);
+        pub fn stamp(slot: *OutputUnit, lane: *Lane) void {
+            const reserved = slot.input.bash orelse return;
+            const result = slot.run.answer catch return;
+            _ = bashWatchedFrom(lane, reserved.out, result);
         }
-        pub fn init(slot: *OutputUnit, self: *Store, item: SettleItem, at: usize) !Queue.SetItem {
+        pub fn init(slot: *OutputUnit, self: *Store, item: SettleItem) !void {
             if (item.bash) |reserved| try action_domain.validateTimeout(reserved.timeout_ms);
             EntryTrace.fromSettlement(item.faults.settlement_trace).mark(.requested);
-            slot.at = at;
             slot.input = .{ .io = self.io, .binding = item.binding, .output = item.output, .faults = item.faults, .scratch = &slot.scratch, .bash = item.bash };
-            var unit = slot.run.setItem(self.bindTo(&item.binding.session), &slot.t, &slot.input, item.faults);
-            unit.after = &OutputUnit.stamp;
-            return unit;
+            slot.t = .{ .input = slot.input };
         }
     };
 
@@ -4225,7 +3934,7 @@ pub const Faults = struct {
         acquired_ns: u64,
         released_ns: u64,
 
-        fn now(io: std.Io) u64 {
+        pub fn now(io: std.Io) u64 {
             return @intCast(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds);
         }
     };
@@ -4259,7 +3968,6 @@ pub const SettlementTrace = struct {
 };
 
 pub const AttemptBinding = attempt.AttemptBinding;
-pub const SetItem = Queue.SetItem;
 
 pub const TestingOracle = struct {
     lock: *const fn () void,
@@ -4476,10 +4184,6 @@ pub const Lane = struct {
         return true;
     }
 
-    pub fn planMember(lane: *Lane, comptime Plan: type, run: *Plan.Resumable) engine_api.Member {
-        return .of(Plan.Resumable, run, &lane.engine);
-    }
-
     pub fn attach(lane: *Lane, phase: *const Phase, wake: DispatchWake.Sender) void {
         const inbox = &lane.inbox;
         const queue = lane.host.queue();
@@ -4543,7 +4247,7 @@ pub const Lane = struct {
         return if (lane.unit) |phase| phase.* == .idle else true;
     }
 
-    const batch: Queue.Batch = .{ .offline = offline, .allowed = allowed, .start = startBatch, .finish = finishBatch, .finish_set = finishSet, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
+    const batch: Queue.Batch = .{ .offline = offline, .allowed = allowed, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .request = requestBatch, .wait = waitBatch };
 
     pub fn beginSurvey(lane: *Lane, reader: anytype, paused: bool, capacity: action_domain.Capacity) readiness_domain.Ready.Queued {
         lane.survey = .{ .asked = if (paused) .paused else .running, .capacity = capacity };
@@ -4648,12 +4352,6 @@ pub const Lane = struct {
         return executor.finishGroup(if (may_hold) lane.groupFacts() else null, .retry);
     }
 
-    fn finishSet(contexts: []const *anyopaque, ok: []bool) void {
-        var refs: [compiled_lanes]*Lane = undefined;
-        for (contexts, 0..) |context, i| refs[i] = fromContext(context);
-        Store.closeGroups(refs[0..contexts.len], .writer, .retry, null, ok);
-    }
-
     fn batchClosed(context: *anyopaque) bool {
         const lane = fromContext(context);
         return write_batch.closed(lane.shard.batch);
@@ -4691,39 +4389,6 @@ pub const Lane = struct {
 
     fn waitBatch(context: *anyopaque, serial: u64) Queue.Settlement {
         return Store.waitObservation(fromContext(context), serial);
-    }
-
-    pub fn driveSet(set: []Queue.SetItem) void {
-        comptime std.debug.assert(Queue.set_max <= engine_api.max_awaited);
-        var members: [Queue.set_max]engine_api.Member = undefined;
-        var count: usize = 0;
-        var lead: ?*Lane = null;
-        for (set) |item| {
-            if (!item.began) continue;
-            const lane: *Lane = fromContext(item.context);
-            members[count] = .{
-                .context = item.run,
-                .advance = item.advance,
-                .answered = item.answered,
-                .awaitAnswer = item.awaitAnswer,
-                .lane = &lane.engine,
-            };
-            lead = lead orelse lane;
-            count += 1;
-        }
-        if (count == 0) return;
-        driveMembers(lead orelse unreachable, members[0..count]);
-    }
-
-    fn driveMembers(lead: *Lane, members: []const engine_api.Member) void {
-        if (comptime !metrics_enabled) {
-            engine_api.driveSet(members);
-            return;
-        }
-        const io: std.Io = lead.host.io;
-        const started: std.Io.Timestamp = std.Io.Clock.awake.now(io);
-        engine_api.driveSet(members);
-        lead.noteSet(members.len, @intCast(started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds()));
     }
 
     pub fn forgetEmptyMail(lane: *Lane) void {
@@ -4800,18 +4465,6 @@ pub const Lane = struct {
 
     pub fn noteCohort(lane: *Lane, name: []const u8, members: usize, before: mysql_metrics.Sample) void {
         if (lane.engine == .mysql) lane.engine.mysql.noteCohort(name, members, before);
-    }
-
-    pub fn noteSet(lane: *Lane, width: usize, wall_ns: u64) void {
-        if (lane.engine == .mysql) lane.engine.mysql.noteSet(width, wall_ns);
-    }
-
-    pub fn notePages(lane: *Lane, joined: usize, fallbacks: usize) void {
-        if (lane.engine == .mysql) lane.engine.mysql.notePages(joined, fallbacks);
-    }
-
-    pub fn noteAdmissions(lane: *Lane, joined: usize, fallbacks: usize) void {
-        if (lane.engine == .mysql) lane.engine.mysql.noteAdmissions(joined, fallbacks);
     }
 
     fn landGroupTickets(lane: *Lane, cut: Syncer.Cut) void {
@@ -5506,15 +5159,6 @@ pub const GroupCommit = struct {
             closing.executor.failure = err;
         };
         closing.delay.hold();
-    }
-
-    pub fn settled(closing: *GroupCommit) bool {
-        if (closing.delay.pending() or !closing.answered()) {
-            if (@import("builtin").is_test) transition.Delay.note(GroupCommit);
-            return false;
-        }
-        closing.receive() catch {};
-        return true;
     }
 
     pub fn advance(closing: *GroupCommit) transition.Progress(EngineFailure!void) {

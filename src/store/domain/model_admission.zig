@@ -58,56 +58,6 @@ const accepted_resolutions = store_schema.accepted_resolutions;
 pub const ModelAdmissionKind = admission_rule.Kind;
 pub const AdmissionProgress = union(enum) { progress, done: ?AttemptAdmission };
 
-pub const SetLanes = struct {
-    joined: usize = 0,
-    fallbacks: usize = 0,
-
-    pub const Facts = struct { rejected: bool, began: bool, fallback: bool };
-
-    pub fn count(self: *SetLanes, lane: Facts) void {
-        if (lane.rejected) return;
-        if (lane.fallback) {
-            self.fallbacks += 1;
-        } else if (lane.began) {
-            self.joined += 1;
-        }
-    }
-};
-
-test "a set lane joins only when it began and did not fall back" {
-    const joined: SetLanes.Facts = .{ .rejected = false, .began = true, .fallback = false };
-    const idle: SetLanes.Facts = .{ .rejected = false, .began = false, .fallback = false };
-    const rejected: SetLanes.Facts = .{ .rejected = true, .began = true, .fallback = false };
-    const rejected_after_fallback: SetLanes.Facts = .{ .rejected = true, .began = true, .fallback = true };
-    const fallback_before_begin: SetLanes.Facts = .{ .rejected = false, .began = false, .fallback = true };
-    const began_then_fallback: SetLanes.Facts = .{ .rejected = false, .began = true, .fallback = true };
-    const rows = [_]struct { lane: SetLanes.Facts, joined: usize, fallbacks: usize }{
-        .{ .lane = joined, .joined = 1, .fallbacks = 0 },
-        .{ .lane = idle, .joined = 0, .fallbacks = 0 },
-        .{ .lane = rejected, .joined = 0, .fallbacks = 0 },
-        .{ .lane = rejected_after_fallback, .joined = 0, .fallbacks = 0 },
-        .{ .lane = fallback_before_begin, .joined = 0, .fallbacks = 1 },
-        .{ .lane = began_then_fallback, .joined = 0, .fallbacks = 1 },
-    };
-    for (rows) |row| {
-        var tally: SetLanes = .{};
-        tally.count(row.lane);
-        try std.testing.expectEqual(row.joined, tally.joined);
-        try std.testing.expectEqual(row.fallbacks, tally.fallbacks);
-    }
-}
-
-test "a set totals its lanes across a mix of joined, idle, rejected and fallen-back lanes" {
-    var tally: SetLanes = .{};
-    tally.count(.{ .rejected = false, .began = true, .fallback = false });
-    tally.count(.{ .rejected = false, .began = true, .fallback = false });
-    tally.count(.{ .rejected = false, .began = false, .fallback = false });
-    tally.count(.{ .rejected = true, .began = true, .fallback = false });
-    tally.count(.{ .rejected = false, .began = true, .fallback = true });
-    tally.count(.{ .rejected = false, .began = false, .fallback = true });
-    try std.testing.expectEqual(2, tally.joined);
-    try std.testing.expectEqual(2, tally.fallbacks);
-}
 const complete_tool_results_sql =
     store_schema.resolutionIs("current.resolution_code", .tool_proposals) ++ " AND EXISTS(" ++
     " SELECT 1 FROM model_output_item item WHERE item.operation_id=current.operation_id AND item.item_ordinal>=0 AND item.session_ref=current.session_ref AND item.item_kind=3" ++

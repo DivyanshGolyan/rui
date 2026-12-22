@@ -5,7 +5,7 @@ const Store = core.Store;
 const Lane = core.Lane;
 const admission = @import("domain/model_admission.zig");
 const history = @import("domain/historical.zig");
-const Step = core.SetItem;
+
 const Client = core.LaneLoan;
 const Submit = @import("domain/command.zig").SubmitMessage;
 const transition = @import("transition.zig");
@@ -45,14 +45,8 @@ const Bash = struct {
     faults: core.Faults,
     result: anyerror!?action.ActionAttemptAdmission,
 
-    fn of(step: *Step) *Bash {
-        const run: *Plan.Resumable = @ptrCast(@alignCast(step.run));
-        return @fieldParentPtr("run", run);
-    }
-
-    fn begin(step: *Step) bool {
-        const b = of(step);
-        b.entry = core.enter(@ptrCast(@alignCast(step.context)), .none) catch |err| {
+    fn begin(b: *Bash, lane: *Lane) bool {
+        b.entry = core.enter(lane, .none) catch |err| {
             b.result = err;
             return false;
         };
@@ -60,9 +54,7 @@ const Bash = struct {
         return true;
     }
 
-    fn end(step: *Step) void {
-        if (!step.began) return;
-        const b = of(step);
+    fn finish(b: *Bash) void {
         b.run.deinit();
         defer b.entry.release();
         b.result = b.entry.finish(error{}, b.gather());
@@ -79,27 +71,16 @@ const Bash = struct {
         };
     }
 
-    fn stamp(step: *Step) void {
-        const b = of(step);
+    fn stamp(b: *Bash) void {
         b.result = Store.bashWatchedFrom(b.entry.lane, b.reservation.out, b.result catch return);
-    }
-};
-
-const Admission = struct {
-    shared: Store.AdmissionUnit.Shared,
-    slot: Store.AdmissionUnit.Slot,
-
-    fn begin(a: *Admission, lane: *Lane, kind: admission.ModelAdmissionKind, preparation: *admission.AdmissionPreparation, width: usize, start: ?history.RequestStart, faults: core.Faults) Step {
-        assert(width > 0 and width <= 4);
-        a.shared = .{ .kind = kind, .faults = faults, .start = start, .preparation = preparation, .skip = null, .left = width, .lanes_left = 1 };
-        return a.slot.init(lane, &a.shared, 0);
     }
 };
 
 pub const Unit = struct {
     lane: *Lane,
     phase: Lane.Phase = .idle,
-    step: Step = undefined,
+    began: bool = undefined,
+    rejected: bool = false,
     closing: core.GroupCommit = undefined,
     group: core.BatchExecutor.Begun = undefined,
     work: Work = undefined,
@@ -110,7 +91,7 @@ pub const Unit = struct {
         message: struct { caller: *Client, t: Submit, run: transition.Run(Submit) },
         bash: Bash,
         arguments: Arguments,
-        admission: Admission,
+        admission: Store.AdmissionUnit,
         page: history.PageUnit,
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
         seal: struct { t: history.RecordSeal, input: history.RecordSeal.Input, run: transition.Run(history.RecordSeal) },
@@ -170,11 +151,11 @@ pub const Unit = struct {
             .survey => |*s| .{ .survey = s.result },
             .preflight, .message => .client,
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
-            .admission => |*a| .{ .admission = .{ .saved = a.slot.admitted[0..a.slot.n], .result = a.slot.result, .fallback = a.slot.fallback } },
+            .admission => |*a| .{ .admission = .{ .saved = a.admitted[0..a.n], .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
-            .model => |*m| .{ .model = .{ .binding = m.input.binding, .result = m.run.setAnswer(u.step) } },
-            .bash => |*b| .{ .bash = if (u.step.completion.lost()) error.StoreFenced else b.result },
-            .action => |*a| .{ .action = .{ .binding = a.input.binding, .result = a.run.setAnswer(u.step) } },
+            .model => |*m| .{ .model = .{ .binding = m.input.binding, .result = m.run.provenAnswer(u.lost()) } },
+            .bash => |*b| .{ .bash = if (u.lost()) error.StoreFenced else b.result },
+            .action => |*a| .{ .action = .{ .binding = a.input.binding, .result = a.run.provenAnswer(u.lost()) } },
         };
     }
 
@@ -202,6 +183,7 @@ pub const Unit = struct {
 
     fn select(u: *Unit, comptime tag: std.meta.Tag(Work)) void {
         assert(u.idle());
+        u.rejected = false;
         u.work = @unionInit(Work, @tagName(tag), undefined);
     }
 
@@ -220,7 +202,8 @@ pub const Unit = struct {
                 u.select(.message);
                 u.work.message.caller = caller;
                 const m = &u.work.message;
-                u.beginStep(m.run.setItem(lane, &m.t, &job.input, job.faults));
+                m.t = .{ .input = job.input };
+                u.beginWrite(m, job.faults);
             },
             .preflight => {
                 const query: *Store.PreflightRead = @fieldParentPtr("loan", caller);
@@ -271,19 +254,21 @@ pub const Unit = struct {
         b.reservation = reservation;
         b.faults = faults;
         b.input[0] = .{ .id = pick.key, .session = pick.session, .capacity = reservation.capacity, .timeout_ms = reservation.timeout_ms, .handle = sender, .workspace = reservation.offer().workspace() };
-        const member = lane.planMember(Bash.Plan, &b.run);
-        u.beginStep(.{ .context = lane, .run = &b.run, .begin = Bash.begin, .end = Bash.end, .after = Bash.stamp, .advance = member.advance, .answered = member.answered, .awaitAnswer = member.awaitAnswer });
+        Lane.startBatch(lane);
+        u.running(b.begin(lane));
         return true;
     }
 
     pub fn admit(u: *Unit, kind: admission.ModelAdmissionKind, preparation: *admission.AdmissionPreparation, width: usize, start: ?history.RequestStart, faults: core.Faults) !bool {
         assert(u.idle());
         const lane = u.lane;
+        if (faults.admission_timing) |timing| timing.requested_ns = core.Faults.AdmissionTiming.now(lane.host.io);
         if (!try lane.beginAdmission(width)) return false;
         defer lane.endAdmission();
         u.select(.admission);
-        u.beginStep(u.work.admission.begin(u.lane, kind, preparation, width, start, faults));
-        const slot = &u.work.admission.slot;
+        const slot = &u.work.admission;
+        Lane.startBatch(lane);
+        u.running(slot.begin(lane, kind, preparation, width, start, faults));
         for (slot.inputs[0..slot.width], 0..) |*input, i| {
             assert(u.lane.homes(&input.session));
             lane.selectSession(input.session);
@@ -295,26 +280,32 @@ pub const Unit = struct {
     pub fn read(u: *Unit, page: *history.RequestPage) !void {
         assert(u.idle() and page.belongsTo(u.lane));
         u.select(.page);
-        if (u.work.page.init(u.lane.host, page, 0)) |item| return u.beginStep(item);
+        if (u.work.page.init(u.lane.host, page)) {
+            switch (u.work.page.unit) {
+                inline else => |*p| u.running(p.run.beginUnit(u.lane, &p.t, .{})),
+            }
+            return;
+        }
         const question = page.read.?.question;
         if (question == .record_seal) {
             u.select(.seal);
             const seal = &u.work.seal;
             seal.input = page.sealInput();
-            u.beginStep(seal.run.setItem(u.lane, &seal.t, &seal.input, .{}));
+            seal.t = .{ .input = seal.input };
+            u.beginWrite(seal, .{});
         } else {
             u.select(.query);
             const query = &u.work.query;
             query.t = .{ .view = page, .question = question, .data = &query.scratch };
-            u.beginStep(query.run.readItem(u.lane, &query.t));
+            u.running(query.run.beginUnit(u.lane, &query.t, .{}));
         }
     }
 
     pub fn finishPage(u: *Unit, page: *history.RequestPage) !void {
         switch (u.work) {
-            .page => |*p| try p.finish(page, &u.step),
+            .page => |*p| try p.finish(page),
             .seal => |*seal| {
-                try seal.run.setAnswer(u.step);
+                try seal.run.provenAnswer(u.lost());
                 page.keepRead(.{ .question = page.read.?.question, .answer = .record_seal });
             },
             .query => |*query| {
@@ -328,21 +319,64 @@ pub const Unit = struct {
     pub fn settleModel(u: *Unit, item: Store.SettleItem) !void {
         assert(u.idle() and u.lane.homes(&item.binding.session));
         u.select(.model);
-        u.beginStep(try u.work.model.init(u.lane.host, item, 0));
+        try u.work.model.init(u.lane.host, item);
+        u.beginWrite(&u.work.model, item.faults);
     }
 
     pub fn settleAction(u: *Unit, item: Store.ActionSettleItem) !void {
         assert(u.idle() and u.lane.homes(&item.binding.session));
         u.select(.action);
-        u.beginStep(try u.work.action.init(u.lane.host, item, 0));
+        try u.work.action.init(u.lane.host, item);
+        u.beginWrite(&u.work.action, item.faults);
     }
 
-    fn beginStep(u: *Unit, step: Step) void {
-        assert(step.context == @as(*anyopaque, u.lane));
-        if (u.work != .page and u.work != .query) Lane.startBatch(u.lane);
-        u.step = step;
-        u.step.began = u.step.begin(&u.step);
+    fn beginWrite(u: *Unit, job: anytype, faults: core.Faults) void {
+        Lane.startBatch(u.lane);
+        u.running(job.run.beginUnit(u.lane, &job.t, faults));
+    }
+
+    fn running(u: *Unit, began: bool) void {
+        u.began = began;
         u.enterPhase(.running);
+    }
+
+    pub fn lost(u: *const Unit) bool {
+        assert(u.idle());
+        return u.rejected;
+    }
+
+    const Poll = enum { ready, advance, wait };
+
+    fn poll(u: *Unit, comptime op: Poll) bool {
+        return switch (u.work) {
+            .survey, .preflight, .arguments => unreachable,
+            .page => |*page| switch (page.unit) {
+                inline else => |*p| pollRun(&p.run, op),
+            },
+            inline else => |*job| pollRun(&job.run, op),
+        };
+    }
+
+    fn pollRun(run: anytype, comptime op: Poll) bool {
+        switch (op) {
+            .ready => return run.answered(),
+            .advance => return run.settled(),
+            .wait => run.awaitAnswer(),
+        }
+        return true;
+    }
+
+    fn finishRun(u: *Unit) void {
+        if (u.work == .admission) return u.work.admission.finish(u.lane, u.began);
+        if (!u.began) return;
+        switch (u.work) {
+            .survey, .preflight, .arguments, .admission => unreachable,
+            .page => |*page| switch (page.unit) {
+                inline else => |*p| p.run.finishUnit(),
+            },
+            .bash => |*b| b.finish(),
+            inline else => |*job| job.run.finishUnit(),
+        }
     }
 
     pub fn awaitForTesting(u: *Unit) void {
@@ -353,7 +387,7 @@ pub const Unit = struct {
             .survey => u.work.survey.reader.awaitAnswer(),
             .preflight => u.work.preflight.reader.awaitAnswer(),
             .arguments => unreachable,
-            .running => u.step.awaitAnswer(u.step.run),
+            .running => _ = u.poll(.wait),
             .closing => u.closing.awaitAnswer(),
         }
     }
@@ -364,14 +398,13 @@ pub const Unit = struct {
             .survey => u.work.survey.reader.answered(),
             .preflight => u.work.preflight.reader.answered(),
             .arguments => u.work.arguments.reader.rawAnswered(),
-            .running => !u.step.began or u.step.answered(u.step.run),
+            .running => !u.began or u.poll(.ready),
             .closing => !u.group.started or u.closing.answered(),
         };
     }
 
     pub fn advance(u: *Unit) bool {
         assert(!u.idle());
-        const step = &u.step;
         const lane = u.lane;
         if (u.phase == .survey) {
             const s = &u.work.survey;
@@ -403,10 +436,9 @@ pub const Unit = struct {
         }
         var executor: core.BatchExecutor = .{ .lane = lane };
         if (u.phase == .running) {
-            if (step.began and !step.advance(step.run)) return false;
-            step.end(step);
+            if (u.began and !u.poll(.advance)) return false;
+            u.finishRun();
             if (u.work == .page or u.work == .query) {
-                step.completion = .{ .accepted = null };
                 u.enterPhase(.idle);
                 return true;
             }
@@ -418,24 +450,27 @@ pub const Unit = struct {
             .done => |outcome| u.group.outcome = outcome,
         };
         if (executor.endGroup(u.group) and !lane.host.isFenced()) {
-            step.completion = .{ .accepted = .durable };
-            if (step.began) if (step.after) |after| after(step);
+            if (u.began) switch (u.work) {
+                .admission => |*a| a.stamp(lane),
+                .model => |*m| m.stamp(lane),
+                .bash => |*b| b.stamp(),
+                else => {},
+            };
         } else {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
-            step.completion = .rejected;
+            u.rejected = true;
         }
         u.enterPhase(.idle);
         switch (u.work) {
             .action => |*a| lane.releaseSession(a.input.binding.session),
             .model => |*m| {
-                if (m.run.setAnswer(step.*) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.input.binding.session);
+                if (m.run.provenAnswer(u.lost()) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.input.binding.session);
             },
-            .message => |*m| m.caller.finish(lane.host.io, m.run.setAnswer(step.*)),
-            .admission => |*a| {
-                const slot = &a.slot;
+            .message => |*m| m.caller.finish(lane.host.io, m.run.provenAnswer(u.lost())),
+            .admission => |*slot| {
                 for (slot.inputs[0..slot.width]) |*input| {
                     for (slot.admitted[0..slot.n]) |*saved| {
-                        if (std.mem.eql(u8, &saved.session, &input.session) and !step.completion.lost()) {
+                        if (std.mem.eql(u8, &saved.session, &input.session) and !u.lost()) {
                             lane.authorize(saved.permit.binding);
                             break;
                         }
@@ -443,7 +478,7 @@ pub const Unit = struct {
                 }
             },
             .bash => |*b| if (b.result catch null) |saved| {
-                if (!step.completion.lost()) lane.authorize(saved.permit.binding);
+                if (!u.lost()) lane.authorize(saved.permit.binding);
             } else lane.releaseSession(b.input[0].session),
             else => {},
         }

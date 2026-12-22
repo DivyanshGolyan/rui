@@ -1295,34 +1295,32 @@ pub const PageQuery = struct {
 };
 
 pub const PageUnit = struct {
-    at: usize,
     question: RequestPage.Question,
     unit: union(enum) {
         settings: struct { run: transition.Run(SettingsQuery), t: SettingsQuery, scratch: SettingsQuery.Scratch },
         entry: struct { run: transition.Run(EntryQuery), t: EntryQuery, batch: BatchRead },
     },
-    pub fn init(slot: *PageUnit, self: *Store, page: *RequestPage, at: usize) ?store_core.SetItem {
+    pub fn init(slot: *PageUnit, self: *Store, page: *RequestPage) bool {
         const read: *RequestPage.Read = page.read.?;
         std.debug.assert(read.answer == null);
-        const lane: *store_core.Lane = self.bindTo(&page.binding.session);
         switch (read.question) {
             .settings => |out| {
-                slot.* = .{ .at = at, .question = read.question, .unit = .{ .settings = undefined } };
+                slot.* = .{ .question = read.question, .unit = .{ .settings = undefined } };
                 const unit = &slot.unit.settings;
                 unit.t = .{ .view = page, .out = out, .selector = self.storedSelector(), .scratch = &unit.scratch };
-                return unit.run.readItem(lane, &unit.t);
+                return true;
             },
             .entry => |after| {
-                slot.* = .{ .at = at, .question = read.question, .unit = .{ .entry = undefined } };
+                slot.* = .{ .question = read.question, .unit = .{ .entry = undefined } };
                 const unit = &slot.unit.entry;
                 unit.t = .{ .view = page, .after = after, .batch = &unit.batch };
-                return unit.run.readItem(lane, &unit.t);
+                return true;
             },
-            else => return null,
+            else => return false,
         }
     }
-    pub fn finish(slot: *PageUnit, page: *RequestPage, done: *const store_core.SetItem) !void {
-        const answer: anyerror!RequestPage.Answer = if (done.completion.lost()) error.StoreFenced else switch (slot.unit) {
+    pub fn finish(slot: *PageUnit, page: *RequestPage) !void {
+        const answer: anyerror!RequestPage.Answer = switch (slot.unit) {
             .settings => |*unit| if (unit.run.answer) |_| RequestPage.Answer.settings else |err| err,
             .entry => |*unit| if (unit.run.answer) |found| RequestPage.Answer{ .entry = .{ .ready = found } } else |err| err,
         };
@@ -1334,34 +1332,6 @@ pub const PageUnit = struct {
         }
     }
 };
-
-pub noinline fn readPageSet(self: *Store, pages: []const *RequestPage, results: []anyerror!void) void {
-    const Slot = PageUnit;
-    comptime std.debug.assert(@sizeOf(Slot) <= 4096);
-    std.debug.assert(results.len == pages.len);
-    var slots: [store_core.compiled_lanes]Slot = undefined;
-    var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
-    var n: usize = 0;
-    for (pages, results, 0..) |page, *result, at| {
-        const lane: *store_core.Lane = self.bindTo(&page.binding.session);
-        const taken: bool = for (set[0..n]) |earlier| {
-            if (earlier.context == @as(*anyopaque, lane)) break true;
-        } else false;
-        if (!taken) if (slots[n].init(self, page, at)) |item| {
-            set[n] = item;
-            n += 1;
-            continue;
-        };
-        result.* = readPage(self, page);
-    }
-    self.bind().notePages(n, pages.len - n);
-    if (n == 0) return;
-    self.runReadSet(set[0..n]);
-    for (slots[0..n], set[0..n]) |*slot, *done| {
-        const page: *RequestPage = pages[slot.at];
-        results[slot.at] = slot.finish(page, done);
-    }
-}
 
 noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
     return switch (question) {

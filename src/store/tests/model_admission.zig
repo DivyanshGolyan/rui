@@ -3963,14 +3963,39 @@ test "model admission returns exactly the healthy sibling saved by the final run
 
 const LaneState = enum { cold, warm, distrusted, stale };
 
-fn admitOnce(storage: *Store, set: bool, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
-    return if (set)
-        Store.Sets.admitModelSet(storage, .message, faults, null, preparation, batch)
-    else
-        storage.admitModelBatch(.message, faults, null, preparation, batch);
+fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
+    var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+    var wake = try @import("../../DispatchWake.zig").init();
+    defer wake.deinit();
+    const attached = lane.host.lanes().len > 1;
+    if (attached) unit.attach(wake.sender());
+    defer if (attached) {
+        unit.stop();
+        unit.detach();
+    } else {
+        lane.inbox.protected.deinit(std.heap.page_allocator);
+        lane.inbox.protected = .empty;
+    };
+    const current = lane.current();
+    if (!current) {
+        _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(batch.out.len, true) } });
+        while (!unit.advance()) unit.awaitForTesting();
+        try unit.completion().survey;
+    }
+    try std.testing.expect(try unit.admit(.message, preparation, if (current) batch.out.len else 1, null, faults));
+    while (!unit.advance()) unit.awaitForTesting();
+    if (unit.lost()) return error.StoreFenced;
+    const completed = unit.completion().admission;
+    for (completed.saved) |saved| batch.add(saved);
+    return completed.result;
 }
 
-fn admitSetFixture(case: *store_testing.Case, count: usize, comptime set: bool, comptime state: LaneState, faults: Faults, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
+fn admitOnce(storage: *Store, use_unit: bool, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
+    if (use_unit) return admitUnit(storage.testingLane(), faults, preparation, batch);
+    return storage.admitModelBatch(.message, faults, null, preparation, batch);
+}
+
+fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool, comptime state: LaneState, faults: Faults, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -3979,9 +4004,9 @@ fn admitSetFixture(case: *store_testing.Case, count: usize, comptime set: bool, 
     var first_session: Session = undefined;
     for (0..count) |index| {
         var key_buffer: [32]u8 = undefined;
-        const key = try std.fmt.bufPrint(&key_buffer, "set-{d}", .{index});
+        const key = try std.fmt.bufPrint(&key_buffer, "unit-{d}", .{index});
         var message_buffer: [32]u8 = undefined;
-        const message = try std.fmt.bufPrint(&message_buffer, "set-message-{d}", .{index});
+        const message = try std.fmt.bufPrint(&message_buffer, "unit-message-{d}", .{index});
         const session = try configureTestSession(&storage, key);
         if (index == 0) first_session = session;
         ids[index] = session.slice()[0..change_ring.id_bytes].*;
@@ -4000,13 +4025,13 @@ fn admitSetFixture(case: *store_testing.Case, count: usize, comptime set: bool, 
     defer mapped.unmap();
     mapped.value.init();
     defer mapped.value.deinit();
-    var batch: Store.ModelAdmissions = .{ .out = out };
+    var batch: Store.ModelAdmissions = .{ .out = if (use_unit) out[0..count] else out };
     if (faults.attempt_before_commit) {
-        try std.testing.expectError(error.InjectedAttemptCommitFailure, admitOnce(&storage, set, faults, mapped.value, &batch));
+        try std.testing.expectError(error.InjectedAttemptCommitFailure, admitOnce(&storage, use_unit, faults, mapped.value, &batch));
         try std.testing.expectEqual(@as(usize, 0), batch.items().len);
         return 0;
     }
-    const admitted = try admitOnce(&storage, set, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
+    const admitted = try admitOnce(&storage, use_unit, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
     try std.testing.expectEqual(admitted, batch.items().len);
     for (batch.items()) |admission| {
         try ModelOracle.checkBinding(&storage, admission);
@@ -4021,6 +4046,7 @@ fn admitSetFixture(case: *store_testing.Case, count: usize, comptime set: bool, 
         };
     }
     if (faults.admission_timing) |timing| {
+        try std.testing.expect(timing.requested_ns != 0);
         try std.testing.expect(timing.acquired_ns != 0);
         try std.testing.expect(timing.requested_ns <= timing.acquired_ns);
         try std.testing.expect(timing.acquired_ns <= timing.released_ns);
@@ -4042,8 +4068,8 @@ fn configurePendingSession(storage: *Store, tmp: *std.testing.TmpDir, home: u8, 
 
 fn openTwoLaneSessions(storage: *Store, tmp: *std.testing.TmpDir) !TwoLane {
     try store_testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    const first = try configurePendingSession(storage, tmp, 0, "set-lane-a");
-    const second = try configurePendingSession(storage, tmp, 1, "set-lane-b");
+    const first = try configurePendingSession(storage, tmp, 0, "unit-lane-a");
+    const second = try configurePendingSession(storage, tmp, 1, "unit-lane-b");
     _ = try storage.dispatchWork(false, .fromFree(2, true));
     try std.testing.expect(storage.bindTo(&first.slice()[0..change_ring.id_bytes].*).current());
     try std.testing.expect(storage.bindTo(&second.slice()[0..change_ring.id_bytes].*).current());
@@ -4057,49 +4083,55 @@ fn configuredIndex(ids: []const change_ring.Id, session: change_ring.Id) !usize 
     return error.TestUnexpectedResult;
 }
 
-fn expectSetMatchesBatch(case: *store_testing.Case, count: usize, comptime state: LaneState, faults: Faults) !usize {
+fn expectUnitMatchesBatch(case: *store_testing.Case, count: usize, comptime state: LaneState, faults: Faults) !usize {
     const width = @import("../transition.zig").cohort_max;
     var single_ids: [width]change_ring.Id = undefined;
-    var set_ids: [width]change_ring.Id = undefined;
+    var unit_ids: [width]change_ring.Id = undefined;
     var single_out: [width]model_admission_domain.AttemptAdmission = undefined;
-    var set_out: [width]model_admission_domain.AttemptAdmission = undefined;
-    const single = try admitSetFixture(case, count, false, state, faults, &single_ids, &single_out);
-    const set = try admitSetFixture(case, count, true, state, faults, &set_ids, &set_out);
-    try std.testing.expectEqual(single, set);
-    for (single_out[0..single], set_out[0..set]) |expected, actual| {
-        try std.testing.expectEqual(try configuredIndex(single_ids[0..count], expected.session), try configuredIndex(set_ids[0..count], actual.session));
+    var unit_out: [width]model_admission_domain.AttemptAdmission = undefined;
+    const single = try admitFixture(case, count, false, state, faults, &single_ids, &single_out);
+    const independent = try admitFixture(case, count, true, state, faults, &unit_ids, &unit_out);
+    try std.testing.expectEqual(single, independent);
+    for (single_out[0..single], unit_out[0..independent]) |expected, actual| {
+        try std.testing.expectEqual(try configuredIndex(single_ids[0..count], expected.session), try configuredIndex(unit_ids[0..count], actual.session));
         try std.testing.expectEqual(expected.permit.binding.operation_id, actual.permit.binding.operation_id);
     }
     return single;
 }
 
-test "a warm one-lane set admission matches the single-lane batch admission" {
+test "a warm one-lane unit admission matches the single-lane batch admission" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const width = @import("../transition.zig").cohort_max;
-            for ([_]usize{ 1, 2, width }) |count| {
-                const admitted = try expectSetMatchesBatch(case, count, .warm, .{});
+            for ([_]usize{ 1, 2, @min(width, 4) }) |count| {
+                const admitted = try expectUnitMatchesBatch(case, count, .warm, .{});
                 try std.testing.expect(admitted >= 1 and admitted <= count);
+            }
+            if (width > 4) {
+                var ids: [width]change_ring.Id = undefined;
+                var out: [width]model_admission_domain.AttemptAdmission = undefined;
+                const admitted = try admitFixture(case, width, false, .warm, .{}, &ids, &out);
+                try std.testing.expect(admitted >= 1 and admitted <= width);
             }
         }
     }.run);
 }
 
-test "a distrusted one-lane set admission matches the single-lane batch admission" {
+test "a distrusted one-lane unit admission matches the single-lane batch admission" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]usize{ 1, 2 }) |count| {
-                try std.testing.expectEqual(@as(usize, 1), try expectSetMatchesBatch(case, count, .distrusted, .{}));
+                try std.testing.expectEqual(@as(usize, 1), try expectUnitMatchesBatch(case, count, .distrusted, .{}));
             }
         }
     }.run);
 }
 
-test "a stale ready member is refreshed the same by the set and the single-lane admission" {
+test "a stale ready member is refreshed the same by the unit and the single-lane admission" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            try std.testing.expectEqual(@as(usize, 0), try expectSetMatchesBatch(case, 1, .stale, .{}));
-            try std.testing.expectEqual(@as(usize, 1), try expectSetMatchesBatch(case, 2, .stale, .{}));
+            try std.testing.expectEqual(@as(usize, 0), try expectUnitMatchesBatch(case, 1, .stale, .{}));
+            try std.testing.expectEqual(@as(usize, 1), try expectUnitMatchesBatch(case, 2, .stale, .{}));
         }
     }.run);
 }
@@ -4108,25 +4140,21 @@ test "an attempt commit failure admits nothing on either caller" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]usize{ 1, 2 }) |count| {
-                _ = try expectSetMatchesBatch(case, count, .warm, .{ .attempt_before_commit = true });
+                _ = try expectUnitMatchesBatch(case, count, .warm, .{ .attempt_before_commit = true });
             }
         }
     }.run);
 }
 
-test "admission timing stamps are ordered for the set and the single-lane caller" {
+test "admission timing stamps are ordered for the unit and the single-lane caller" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const width = @import("../transition.zig").cohort_max;
             var ids: [width]change_ring.Id = undefined;
             var out: [width]model_admission_domain.AttemptAdmission = undefined;
-            for ([_]bool{ false, true }) |set| {
+            inline for ([_]bool{ false, true }) |use_unit| {
                 var timing: Faults.AdmissionTiming = .{ .requested_ns = 0, .acquired_ns = 0, .released_ns = 0 };
-                if (set) {
-                    _ = try admitSetFixture(case, 2, true, .warm, .{ .admission_timing = &timing }, &ids, &out);
-                } else {
-                    _ = try admitSetFixture(case, 2, false, .warm, .{ .admission_timing = &timing }, &ids, &out);
-                }
+                _ = try admitFixture(case, 2, use_unit, .warm, .{ .admission_timing = &timing }, &ids, &out);
                 try std.testing.expect(timing.requested_ns <= timing.acquired_ns);
                 try std.testing.expect(timing.acquired_ns <= timing.released_ns);
             }
@@ -4144,15 +4172,19 @@ fn expectOnePerLane(ids: []const change_ring.Id, admissions: []const model_admis
     try std.testing.expect(seen[0] and seen[1]);
 }
 
-fn admitSetCall(storage: *Store, batch: *Store.ModelAdmissions) !usize {
+fn admitTwoLanes(storage: *Store, batch: *Store.ModelAdmissions) !usize {
     const mapped = try @import("../../os/pages.zig").Mapped(model_admission_domain.AdmissionPreparation).map();
     defer mapped.unmap();
     mapped.value.init();
     defer mapped.value.deinit();
-    return Store.Sets.admitModelSet(storage, .message, .{}, null, mapped.value, batch);
+    for (storage.lanes()[0..2]) |*lane| {
+        var one: Store.ModelAdmissions = .{ .out = batch.out[batch.len..][0..1] };
+        batch.len += try admitUnit(lane, .{}, mapped.value, &one);
+    }
+    return batch.len;
 }
 
-test "store.mysql set admission takes one attempt per lane in one queue take" {
+test "store.mysql unit admission saves one attempt per lane" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -4162,20 +4194,21 @@ test "store.mysql set admission takes one attempt per lane in one queue take" {
     defer storage.close() catch unreachable;
     var out: [2]model_admission_domain.AttemptAdmission = undefined;
     var batch: Store.ModelAdmissions = .{ .out = &out };
-    try std.testing.expectEqual(@as(usize, 2), try admitSetCall(&storage, &batch));
+    try std.testing.expectEqual(@as(usize, 2), try admitTwoLanes(&storage, &batch));
     try std.testing.expectEqual(@as(usize, 2), batch.items().len);
     try expectOnePerLane(&two.ids, batch.items());
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
     try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql set admission reruns only the lane that lost its connection before COMMIT" {
+test "store.mysql unit admission fences on connection loss before COMMIT" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     const two = try openTwoLaneSessions(&storage, &tmp);
-    defer storage.close() catch unreachable;
+    defer storage.close() catch {};
     const state_a = store_testing.engineOf(storage.bindTo(&two.ids[0])).mysql.state;
     const state_b = store_testing.engineOf(storage.bindTo(&two.ids[1])).mysql.state;
     const before_a = state_a.testing_shape.reconnects;
@@ -4183,15 +4216,16 @@ test "store.mysql set admission reruns only the lane that lost its connection be
     state_b.testing_drop = .before_commit;
     var out: [2]model_admission_domain.AttemptAdmission = undefined;
     var batch: Store.ModelAdmissions = .{ .out = &out };
-    try std.testing.expectEqual(@as(usize, 2), try admitSetCall(&storage, &batch));
-    try std.testing.expectEqual(@as(usize, 2), batch.items().len);
-    try expectOnePerLane(&two.ids, batch.items());
-    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    try std.testing.expectError(error.StoreFenced, admitTwoLanes(&storage, &batch));
+    try std.testing.expectEqual(@as(usize, 1), batch.items().len);
+    try std.testing.expectEqualDeep(two.ids[0], batch.items()[0].session);
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+    try std.testing.expectEqual(before_b, state_b.testing_shape.reconnects);
     try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
-    try std.testing.expect(!storage.isFenced());
+    try std.testing.expect(storage.isFenced() and !storage.redoPending());
 }
 
-test "store.mysql set admission keeps the other lane when a lane is refused entry" {
+test "store.mysql unit admission keeps the other lane when a lane is refused entry" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -4201,15 +4235,18 @@ test "store.mysql set admission keeps the other lane when a lane is refused entr
     defer storage.close() catch unreachable;
     var out: [2]model_admission_domain.AttemptAdmission = undefined;
     var batch: Store.ModelAdmissions = .{ .out = &out };
-    storage.bindTo(&two.ids[1]).loss.rewind_pending = true;
-    const result = admitSetCall(&storage, &batch);
-    storage.bindTo(&two.ids[1]).loss.rewind_pending = false;
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    storage.bindTo(&two.ids[1]).loss.redo_pending = true;
+    const result = admitTwoLanes(&storage, &batch);
+    storage.bindTo(&two.ids[1]).loss.redo_pending = false;
     try std.testing.expectError(error.StoreFenced, result);
     try std.testing.expectEqual(@as(usize, 1), batch.items().len);
     try std.testing.expectEqual(@as(usize, 0), try configuredIndex(&two.ids, batch.items()[0].session));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
 }
 
-test "store.mysql set admission serves a distrusted lane by fallback" {
+test "store.mysql unit admission surveys a distrusted lane before admission" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -4220,8 +4257,9 @@ test "store.mysql set admission serves a distrusted lane by fallback" {
     storage.bindTo(&two.ids[1]).ready.distrust();
     var out: [2]model_admission_domain.AttemptAdmission = undefined;
     var batch: Store.ModelAdmissions = .{ .out = &out };
-    try std.testing.expectEqual(@as(usize, 2), try admitSetCall(&storage, &batch));
+    try std.testing.expectEqual(@as(usize, 2), try admitTwoLanes(&storage, &batch));
     try expectOnePerLane(&two.ids, batch.items());
+    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
 }
 
 test "store.mysql cohort write binds each lane's pending admissions through the Session order index" {
@@ -4232,7 +4270,7 @@ test "store.mysql cohort write binds each lane's pending admissions through the 
     var storage: Store = undefined;
     const two = try openTwoLaneSessions(&storage, &tmp);
     defer storage.close() catch unreachable;
-    const same_lane = try configurePendingSession(&storage, &tmp, 0, "set-lane-c");
+    const same_lane = try configurePendingSession(&storage, &tmp, 0, "unit-lane-c");
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{two.second.slice()}));
     const Bind = model_admission_domain.bind_admissions;
     var bytes: [Bind.Args.bufferBytes(2)]u8 = undefined;

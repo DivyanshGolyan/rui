@@ -468,12 +468,12 @@ pub const Connection = struct {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
         if (self.probe == null) return self.wait(self.receiveInterest().events());
-        try awaitAnyReadable(&.{self}, .{});
+        try waitReadable(&.{self}, .{});
     }
 
     pub const max_awaited = Waker.max_sockets;
 
-    pub fn awaitAnyReadable(connections: []const *Connection, initial: Waker.Wait) Error!void {
+    pub fn waitReadable(connections: []const *Connection, initial: Waker.Wait) Error!void {
         std.debug.assert(connections.len <= max_awaited);
         var interest = initial;
         for (connections) |connection| {
@@ -1479,7 +1479,7 @@ test "an answer on one of two connections wakes the wait, and the other keeps wa
         var lanes = [_]*Connection{ quiet, answering };
         std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         while (!(answering.arrived() catch |err| break :drive err)) {
-            Connection.awaitAnyReadable(&lanes, .{}) catch |err| break :drive err;
+            Connection.waitReadable(&lanes, .{}) catch |err| break :drive err;
         }
         std.testing.expect(!(quiet.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         break :drive {};
@@ -1524,7 +1524,7 @@ test "a lost connection fails only its lane in the wait" {
         std.testing.expect(!(closing.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         close_now.set(std.testing.io);
-        Connection.awaitAnyReadable(&lanes, .{}) catch |err| break :drive err;
+        Connection.waitReadable(&lanes, .{}) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, closing.arrived()) catch |err| break :drive err;
         std.testing.expect(!(holding.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expect(!holding.lost) catch |err| break :drive err;
@@ -1578,26 +1578,26 @@ test "a silent deadline loses only the expired lane across dispatch wakes" {
             wake.drain();
             const pending = wake.waitUntil(Waker.afterMs(10_000));
             wake.wake();
-            Connection.awaitAnyReadable(lanes[0..count], pending) catch |err| break :drive err;
+            Connection.waitReadable(lanes[0..count], pending) catch |err| break :drive err;
             std.testing.expect(!(first.arrived() catch |err| break :drive err)) catch |err| break :drive err;
             std.testing.expectEqual(deadline, first.probe.?.deadline_ns) catch |err| break :drive err;
         }
         wake.drain();
-        Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.nowNs())) catch |err| break :drive err;
+        Connection.waitReadable(&lanes, wake.waitUntil(Waker.nowNs())) catch |err| break :drive err;
         std.testing.expect(!first.lost and !second.lost) catch |err| break :drive err;
         second.ciphertext = "pending";
         std.testing.expectEqual(Connection.Progress.readable, first.receiveInterest()) catch |err| break :drive err;
         std.testing.expectEqual(Connection.Progress.writable, second.receiveInterest()) catch |err| break :drive err;
-        Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+        Connection.waitReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expectEqual(Connection.Progress.readable, second.receiveInterest()) catch |err| break :drive err;
         first.probe.?.deadline_ns = 0;
-        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
+        std.testing.expectError(error.DeadlineExceeded, Connection.waitReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, first.arrived()) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         second.probe.?.deadline_ns = 0;
         wake.wake();
-        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
+        std.testing.expectError(error.DeadlineExceeded, Connection.waitReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
         std.testing.expect(second.lost) catch |err| break :drive err;
         var still_pending = wake.waitUntil(0);
         std.testing.expect(still_pending.poll() catch |err| break :drive err) catch |err| break :drive err;
