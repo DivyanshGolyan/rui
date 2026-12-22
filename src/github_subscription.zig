@@ -5,6 +5,7 @@ const comment_stream = @import("github_comment_stream.zig");
 const std = @import("std");
 const sources = @import("github_sources.zig");
 const sample = @import("github_sample.zig");
+const Cache = @import("github_rest_cache.zig");
 const Client = @import("github_client.zig").Client;
 const Limits = @import("github_client.zig").Limits;
 const Subscription = @import("github_selector.zig").Subscription;
@@ -168,7 +169,9 @@ test "GitHub shifted repository page retries from the last complete sample" {
     var cancel = std.atomic.Value(bool).init(false);
     const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture") };
     var limits: Limits = .{};
-    var client: Client = .{ .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
+    var cache = Cache.init(std.testing.allocator);
+    defer cache.clear();
+    var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
     const target = try @import("github_target.zig").parse("https://github.com/a/b");
     const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issues\"]}", .{});
     const sub = (try @import("github_selector.zig").parse(arena, args, .repository)).ok;
@@ -182,8 +185,8 @@ test "GitHub shifted repository page retries from the last complete sample" {
     ;
     const clean = "[" ++ second ++ "," ++ first ++ "]";
     for ([_]Text{ "[" ++ first ++ "]", "[" ++ second ++ "]", clean, clean }, 0..) |body, index| {
-        if (index == 1) try client.cache.put(arena, try arena.dupe(u8, path ++ "2"), .{ .status = 200, .body = try arena.dupe(u8, clean) });
-        try client.cache.put(arena, try arena.dupe(u8, path ++ "1"), .{ .status = 200, .body = try arena.dupe(u8, body), .link = if (index == 1) try arena.dupe(u8, "<https://api.github.com" ++ path ++ "2>; rel=\"next\"") else null });
+        if (index == 1) try client.cache.store(path ++ "2", .{ .status = 200, .body = try arena.dupe(u8, clean) });
+        try client.cache.store(path ++ "1", .{ .status = 200, .body = try arena.dupe(u8, body), .link = if (index == 1) try arena.dupe(u8, "<https://api.github.com" ++ path ++ "2>; rel=\"next\"") else null });
         const outcome = try poll(arena, arena, &journal, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
         try std.testing.expect(outcome == .wait);
         try std.testing.expectEqual(@as(u32, @intFromBool(index == 1)), plan[0].schedule.failures);
@@ -194,6 +197,7 @@ test "GitHub shifted repository page retries from the last complete sample" {
 const Peer = @import("http").testing.Peer;
 const PollPeer = struct {
     peer: *Peer,
+    edits: usize = 0,
     deadline: transport.Deadline,
     done: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
@@ -206,7 +210,11 @@ const PollPeer = struct {
         return self.deadline;
     }
 
-    fn publish(_: *PollPeer, notice: Text) !bool {
+    fn publish(self: *PollPeer, notice: Text) !bool {
+        if (std.mem.indexOf(u8, notice, "changed on page two") != null) {
+            self.edits += 1;
+            return false;
+        }
         if (std.mem.indexOf(u8, notice, "AuthenticationFailed") == null) return error.UnexpectedDelivery;
         return false;
     }
@@ -216,7 +224,7 @@ const PollPeer = struct {
         return self.done.load(.acquire);
     }
 
-    fn exercise(comptime Scenario: type, requests: usize) !void {
+    fn exercise(comptime Scenario: type, requests: usize, comptime check: ?fn (*Peer) anyerror!void) !void {
         const io = std.testing.io;
         const peer = try Peer.start(std.testing.allocator, .{ .on_request = Scenario.respond });
         defer peer.stop();
@@ -229,6 +237,7 @@ const PollPeer = struct {
         };
         try pending.await(io);
         try std.testing.expectEqual(requests, peer.streams.items.len);
+        if (check) |verify| try verify(peer);
     }
 };
 
@@ -255,7 +264,9 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
             const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture-secret") };
             const url = self.peer.url();
             var limits: Limits = .{};
-            var client: Client = .{ .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
+            var cache = Cache.init(std.testing.allocator);
+            defer cache.clear();
+            var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
             const target = try @import("github_target.zig").parse("https://github.com/a/b/runs/18");
             const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{}", .{});
             const sub = (try @import("github_selector.zig").parse(arena, args, .check_run)).ok;
@@ -276,7 +287,7 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
             try std.testing.expectError(error.AuthenticationFailed, poll(arena, arena, &journal, &client, target, sub, rejected, self, retry.wait, 0));
             try std.testing.expectEqualStrings("success", result.object.get("check_run").?.object.get("conclusion").?.string);
         }
-    }, 3);
+    }, 3, null);
 }
 
 test "GitHub poll continues across primary limits and wakes for the next usable source" {
@@ -312,7 +323,9 @@ test "GitHub poll continues across primary limits and wakes for the next usable 
                 var journal = Journal.init(try fixture.open());
                 defer fixture.deinit();
                 var limits: Limits = .{};
-                var client: Client = .{ .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
+                var cache = Cache.init(std.testing.allocator);
+                defer cache.clear();
+                var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
                 var plan = [_]sources.Source{
                     .{ .name = if (graphql_first) thread else comment },
                     .{ .name = "merge_queue" },
@@ -327,7 +340,7 @@ test "GitHub poll continues across primary limits and wakes for the next usable 
                 try std.testing.expect(result.wait < plan[0].schedule.next);
             }
         }
-    }, 4);
+    }, 4, null);
 }
 
 test "GitHub incomplete attempts degrade run and job sources while preserving current deliveries" {
@@ -394,19 +407,21 @@ test "GitHub closure drains healthy comments with or without a lifecycle baselin
         var cancel = std.atomic.Value(bool).init(false);
         const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture") };
         var limits: Limits = .{};
-        var client: Client = .{ .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
+        var cache = Cache.init(std.testing.allocator);
+        defer cache.clear();
+        var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
         const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/1");
         const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issue_comment\"]}", .{});
         const sub = (try @import("github_selector.zig").parse(arena, args, .issue)).ok;
         const plan = try sources.plan(arena, .issue, sub);
-        try client.cache.put(arena, try arena.dupe(u8, issue), .{ .status = if (available) 200 else 503, .body = try arena.dupe(u8, if (available) opened else "{}") });
-        try client.cache.put(arena, try arena.dupe(u8, comments), .{ .status = 200, .body = try arena.dupe(u8, "[]") });
+        try client.cache.store(issue, .{ .status = 200, .body = try arena.dupe(u8, if (available) opened else "{}") });
+        try client.cache.store(comments, .{ .status = 200, .body = try arena.dupe(u8, "[]") });
         try std.testing.expect((try poll(arena, arena, &journal, &client, target, sub, plan, &sink, 0, 0)) == .wait);
         try std.testing.expectEqual(available, plan[0].checkpoint != null);
         try std.testing.expect(plan[1].checkpoint != null);
         plan[1].schedule.next = plan[0].schedule.next + 60;
-        try client.cache.put(arena, try arena.dupe(u8, issue), .{ .status = 200, .body = try arena.dupe(u8, closed) });
-        try client.cache.put(arena, try arena.dupe(u8, comments), .{ .status = 200, .body = try arena.dupe(u8, last) });
+        try client.cache.store(issue, .{ .status = 200, .body = try arena.dupe(u8, closed) });
+        try client.cache.store(comments, .{ .status = 200, .body = try arena.dupe(u8, last) });
         const result = try poll(arena, arena, &journal, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
         try std.testing.expect(result == .finish);
         try std.testing.expectEqual(1, sink.count);
@@ -429,4 +444,66 @@ test "GitHub poll waits for a source whose schedule and required budgets are rea
         };
         try std.testing.expectEqual(case.expected, nextPoll(&plan, .pull_request, .{ .rest = case.rest, .graphql = case.graphql }, 50));
     }
+}
+
+test "GitHub conditional REST polls revalidate every page and deliver only the changed second page" {
+    const Scenario = struct {
+        const path = "/repos/a/b/issues/7/comments?per_page=100&page=";
+        const next = "<https://api.github.com" ++ path ++ "2>; rel=\"next\"";
+        const first = "W/\"page-one\"";
+        const second = "\"page-two\"";
+        const changed = "\"page-two-edited\"";
+
+        fn comment(comptime id: Text, comptime body: Text) Text {
+            return "[{\"id\":" ++ id ++ ",\"html_url\":\"https://github.com/a/b/issues/7#issuecomment-" ++ id ++ "\",\"user\":{\"login\":\"a\",\"type\":\"User\"},\"body\":\"" ++ body ++ "\"}]";
+        }
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const one = std.mem.eql(u8, stream.path.items, path ++ "1");
+            if (!one and !std.mem.eql(u8, stream.path.items, path ++ "2")) return peer.respond(stream, 400, "{}");
+            const edited = peer.streams.items.len > 4;
+            const tag: Text = if (one) first else if (edited) changed else second;
+            if (std.mem.eql(u8, stream.if_none_match.items, tag)) return peer.respond(stream, 304, "");
+            if (one) return peer.respondHeaders(stream, 200, comment("1", "unchanged"), &.{ .{ .name = "etag", .value = tag }, .{ .name = "link", .value = next } });
+            peer.respondHeaders(stream, 200, if (edited) comment("2", "changed on page two") else comment("2", "old"), &.{.{ .name = "etag", .value = tag }});
+        }
+
+        fn checkReplies(peer: *Peer) !void {
+            var full: usize = 0;
+            for (peer.streams.items) |stream| if (stream.response.len > 0) {
+                full += 1;
+            };
+            try std.testing.expectEqual(3, full);
+            for (peer.streams.items, [_]Text{ "", "", first, second, first, second, first, changed }) |stream, expected| {
+                try std.testing.expectEqualStrings(expected, stream.if_none_match.items);
+            }
+        }
+
+        fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer memory.deinit();
+            const arena = memory.allocator();
+            var fixture: backing.TestPool = undefined;
+            var journal = Journal.init(try fixture.open());
+            defer fixture.deinit();
+            const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture-secret") };
+            const url = self.peer.url();
+            var limits: Limits = .{};
+            var cache = Cache.init(std.testing.allocator);
+            defer cache.clear();
+            var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
+            const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/7");
+            const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issue_comment\"]}", .{});
+            const sub = (try @import("github_selector.zig").parse(arena, args, .issue)).ok;
+            var plan = [_]sources.Source{.{ .name = "issue_comment" }};
+            for ([_]usize{ 0, 0, 1, 1 }) |edits| {
+                const result = try poll(arena, arena, &journal, &client, target, sub, &plan, self, plan[0].schedule.next, 0);
+                try std.testing.expect(result == .wait);
+                try std.testing.expectEqual(0, plan[0].schedule.failures);
+                try std.testing.expectEqual(edits, self.edits);
+            }
+        }
+    };
+    try PollPeer.exercise(Scenario, 8, Scenario.checkReplies);
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const transport = @import("github_transport.zig");
+const Cache = @import("github_rest_cache.zig");
 const Reply = @import("github_reply.zig").Reply;
 const Allocator = std.mem.Allocator;
 const Response = transport.Response;
@@ -41,11 +42,12 @@ pub const Limits = struct {
 
 pub const Client = struct {
     io: std.Io,
+    login: []const u8,
     secret: *const transport.Secret,
     deadline: transport.Deadline,
     cancel: transport.Cancel,
     origin: if (test_hooks) ?[]const u8 else void,
-    cache: std.StringHashMapUnmanaged(Response) = .empty,
+    cache: *Cache,
     memory: Allocator,
     limits: *Limits,
     revoked: bool = false,
@@ -57,13 +59,7 @@ pub const Client = struct {
     }
 
     pub fn endPoll(self: *Client) void {
-        var it = self.cache.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.deinit(self.memory);
-            self.memory.free(entry.key_ptr.*);
-        }
-        self.cache.deinit(self.memory);
-        self.cache = .empty;
+        if (self.revoked) self.cache.clear() else self.cache.endPoll();
     }
 
     fn check(self: *Client, budget: Budget) !void {
@@ -77,37 +73,31 @@ pub const Client = struct {
     }
 
     pub fn get(self: *Client, arena: Allocator, endpoint: transport.Endpoint) !Response {
-        var buffer: transport.Endpoint.PathBuffer = undefined;
-        const path = try endpoint.path(&buffer);
-        if (!self.revoked) if (self.cache.get(path)) |saved| return clone(arena, saved);
-        return self.fetch(arena, endpoint, path);
+        return self.fetch(arena, endpoint, .shared);
     }
 
     pub fn getFresh(self: *Client, arena: Allocator, endpoint: transport.Endpoint) !Response {
-        var buffer: transport.Endpoint.PathBuffer = undefined;
-        const path = try endpoint.path(&buffer);
-        if (self.cache.fetchRemove(path)) |old| {
-            var response = old.value;
-            response.deinit(self.memory);
-            self.memory.free(old.key);
-        }
-        return self.fetch(arena, endpoint, path);
+        return self.fetch(arena, endpoint, .fresh);
     }
 
-    fn fetch(self: *Client, arena: Allocator, endpoint: transport.Endpoint, path: []const u8) !Response {
+    fn fetch(self: *Client, arena: Allocator, endpoint: transport.Endpoint, read: Cache.Read) !Response {
+        if (self.revoked) return error.AuthenticationFailed;
+        var buffer: transport.Endpoint.PathBuffer = undefined;
+        const path = try endpoint.path(&buffer);
+        self.cache.bind(if (test_hooks) self.origin orelse "" else "", self.login, self.secret.bytes);
+        const validator = switch (self.cache.request(path, read)) {
+            .reuse => |saved| return Cache.copy(arena, saved),
+            .fetch => |tag| tag,
+        };
+        errdefer self.cache.forget(path);
         try self.check(.rest);
-        const response = if (test_hooks and self.origin != null)
-            try transport.getForTest(arena, self.io, self.secret, endpoint, null, self.deadline, self.cancel, self.origin.?)
+        var response = if (test_hooks and self.origin != null)
+            try transport.getForTest(arena, self.io, self.secret, endpoint, validator, self.deadline, self.cancel, self.origin.?)
         else
-            try transport.get(arena, self.io, self.secret, endpoint, null, self.deadline, self.cancel);
-        errdefer {
-            var dropped = response;
-            dropped.deinit(arena);
-        }
+            try transport.get(arena, self.io, self.secret, endpoint, validator, self.deadline, self.cancel);
+        errdefer response.deinit(arena);
         try self.inspect(.rest, response);
-        if (response.status == 200 and self.cache.count() < 8 and response.body.len <= 512 * 1024) {
-            try self.cache.put(self.memory, try self.memory.dupe(u8, path), try clone(self.memory, response));
-        }
+        try self.cache.accept(arena, path, &response);
         return response;
     }
 
@@ -122,13 +112,13 @@ pub const Client = struct {
         return response;
     }
 
-    pub fn verify(self: *Client, login: []const u8) !void {
+    pub fn verify(self: *Client) !void {
         var response = try self.get(self.memory, .identity);
         defer response.deinit(self.memory);
         const reply: Reply = .{ .status = response.status, .retry_after = response.retry_after, .rate_remaining = response.rate_remaining, .rate_reset = response.rate_reset };
         try reply.admit();
         const parsed = try std.json.parseFromSliceLeaky(std.json.Value, self.memory, response.body, .{});
-        if (!@import("github_observation.zig").sameLogin(parsed, login)) return error.AuthenticationFailed;
+        if (!@import("github_observation.zig").sameLogin(parsed, self.login)) return error.AuthenticationFailed;
     }
 
     fn inspect(self: *Client, api: Api, response: Response) !void {
@@ -172,14 +162,6 @@ fn secondaryMessage(value: std.json.Value) bool {
     return message == .string and std.ascii.findIgnoreCase(message.string, "secondary rate limit") != null;
 }
 
-fn clone(arena: Allocator, response: Response) !Response {
-    var copy: Response = .{ .status = response.status, .body = try arena.dupe(u8, response.body) };
-    inline for (.{ "etag", "link", "retry_after", "rate_remaining", "rate_reset" }) |key| {
-        if (@field(response, key)) |value| @field(copy, key) = try arena.dupe(u8, value);
-    }
-    return copy;
-}
-
 test "GitHub exhausted REST response blocks uncached followup requests" {
     var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer memory.deinit();
@@ -187,7 +169,11 @@ test "GitHub exhausted REST response blocks uncached followup requests" {
     var cancel = std.atomic.Value(bool).init(false);
     const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture") };
     var limits: Limits = .{};
+    var cache = Cache.init(std.testing.allocator);
+    defer cache.clear();
     var client: Client = .{
+        .cache = &cache,
+        .login = "a",
         .limits = &limits,
         .io = std.testing.io,
         .secret = &secret,
@@ -198,7 +184,7 @@ test "GitHub exhausted REST response blocks uncached followup requests" {
     };
     try client.inspect(.rest, .{ .status = 200, .body = try arena.dupe(u8, "{}"), .rate_remaining = try arena.dupe(u8, "0") });
     const pull: transport.Endpoint = .{ .resource = "/repos/a/b/pulls/42" };
-    try client.cache.put(arena, try arena.dupe(u8, pull.resource), .{ .status = 200, .body = try arena.dupe(u8, "old head") });
+    try client.cache.store(pull.resource, .{ .status = 200, .body = try arena.dupe(u8, "old head") });
     const cached = try client.get(arena, pull);
     try std.testing.expectEqualStrings("old head", cached.body);
     try std.testing.expectError(error.RateLimited, client.getFresh(arena, pull));
@@ -268,7 +254,9 @@ test "GitHub secondary limits come from error messages and never from watched co
         const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture-secret") };
         var cancel = std.atomic.Value(bool).init(false);
         var limits: Limits = .{};
-        var client: Client = .{ .io = std.testing.io, .secret = &secret, .limits = &limits, .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake), .cancel = &cancel, .memory = arena, .origin = null };
+        var cache = Cache.init(std.testing.allocator);
+        defer cache.clear();
+        var client: Client = .{ .cache = &cache, .login = "a", .io = std.testing.io, .secret = &secret, .limits = &limits, .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake), .cancel = &cancel, .memory = arena, .origin = null };
         const now = client.currentTime();
         const result = client.inspect(case.api, .{ .status = case.status, .body = try arena.dupe(u8, case.body) });
         if (case.limited) try std.testing.expectError(error.RateLimited, result) else try result;

@@ -1,0 +1,223 @@
+const std = @import("std");
+const transport = @import("github_transport.zig");
+const Response = transport.Response;
+const Allocator = std.mem.Allocator;
+const Text = []const u8;
+const Cache = @This();
+pub const max_bytes = 2 * transport.max_body;
+
+allocator: Allocator,
+owner: ?[32]u8 = null,
+entries: [32]Entry = undefined,
+len: usize = 0,
+
+const Entry = struct {
+    path: []u8,
+    reply: Response,
+    current: bool,
+
+    fn size(path: Text, reply: Response) usize {
+        return path.len + reply.body.len + (if (reply.etag) |tag| tag.len else 0) + (if (reply.link) |link| link.len else 0);
+    }
+};
+
+pub fn init(allocator: Allocator) Cache {
+    return .{ .allocator = allocator };
+}
+
+pub fn clear(self: *Cache) void {
+    while (self.len != 0) self.remove(self.len - 1);
+    self.owner = null;
+}
+
+pub fn bind(self: *Cache, origin: Text, login: Text, token: Text) void {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_]Text{ origin, login, token }) |part| {
+        hash.update(part);
+        hash.update("\x00");
+    }
+    const owner = hash.finalResult();
+    if (self.owner) |previous| if (!std.mem.eql(u8, &previous, &owner)) self.clear();
+    self.owner = owner;
+}
+
+pub fn endPoll(self: *Cache) void {
+    var i = self.len;
+    while (i != 0) {
+        i -= 1;
+        const entry = &self.entries[i];
+        if (entry.reply.etag == null) self.remove(i) else entry.current = false;
+    }
+}
+
+fn find(self: *const Cache, path: Text) ?usize {
+    for (self.entries[0..self.len], 0..) |*entry, i| {
+        if (std.mem.eql(u8, path, entry.path)) return i;
+    }
+    return null;
+}
+
+fn remove(self: *Cache, i: usize) void {
+    const entry = &self.entries[i];
+    entry.reply.deinit(self.allocator);
+    @import("secret_value.zig").wipeAndFree(self.allocator, entry.path, .fromByteUnits(1), @returnAddress());
+    self.len -= 1;
+    if (i != self.len) entry.* = self.entries[self.len];
+}
+
+pub fn forget(self: *Cache, path: Text) void {
+    if (self.find(path)) |i| self.remove(i);
+}
+
+pub fn retained(self: *const Cache) usize {
+    var size: usize = @sizeOf(Cache);
+    for (self.entries[0..self.len]) |*entry| size += Entry.size(entry.path, entry.reply);
+    return size;
+}
+
+fn makeRoom(self: *Cache, size: usize) bool {
+    while (self.len == self.entries.len or self.retained() + size > max_bytes) {
+        var largest: ?usize = null;
+        var largest_size = size;
+        for (self.entries[0..self.len], 0..) |*entry, i| {
+            const candidate = Entry.size(entry.path, entry.reply);
+            if (candidate <= largest_size) continue;
+            largest = i;
+            largest_size = candidate;
+        }
+        self.remove(largest orelse return false);
+    }
+    return true;
+}
+
+pub const Read = enum { shared, fresh };
+const Request = union(enum) { reuse: Response, fetch: ?Text };
+
+pub fn request(self: *const Cache, path: Text, read: Read) Request {
+    const i = self.find(path) orelse return .{ .fetch = null };
+    const entry = &self.entries[i];
+    if (read == .shared and entry.current) return .{ .reuse = entry.reply };
+    return .{ .fetch = entry.reply.etag };
+}
+
+fn validTag(tag: Text) bool {
+    const quoted = std.mem.cutPrefix(u8, tag, "W/") orelse tag;
+    if (quoted.len < 2 or quoted[0] != '"' or quoted[quoted.len - 1] != '"') return false;
+    for (quoted[1 .. quoted.len - 1]) |byte| if (byte < 0x20 or byte == '"' or byte == 0x7f) return false;
+    return true;
+}
+
+pub fn copy(allocator: Allocator, reply: Response) !Response {
+    var result: Response = .{ .status = reply.status, .body = try allocator.dupe(u8, reply.body) };
+    errdefer result.deinit(allocator);
+    if (reply.etag) |tag| result.etag = try allocator.dupe(u8, tag);
+    if (reply.link) |link| result.link = try allocator.dupe(u8, link);
+    return result;
+}
+
+pub fn store(self: *Cache, path: Text, reply: Response) !void {
+    self.forget(path);
+    if (reply.status != 200) return;
+    var saved = reply;
+    if (saved.etag) |tag| if (!validTag(tag)) {
+        saved.etag = null;
+    };
+    if (!self.makeRoom(Entry.size(path, saved))) return;
+    const key = try self.allocator.dupe(u8, path);
+    errdefer self.allocator.free(key);
+    self.entries[self.len] = .{ .path = key, .reply = try copy(self.allocator, saved), .current = true };
+    self.len += 1;
+}
+
+pub fn accept(self: *Cache, arena: Allocator, path: Text, response: *Response) !void {
+    if (response.status != 304) return self.store(path, response.*);
+    errdefer self.forget(path);
+    const entry = &self.entries[self.find(path) orelse return error.InvalidResponse];
+    const tag = entry.reply.etag orelse return error.InvalidResponse;
+    if (response.body.len != 0) return error.InvalidResponse;
+    if (response.etag) |sent| if (!std.mem.eql(u8, tag, sent)) return error.InvalidResponse;
+    const replay = try copy(arena, entry.reply);
+    response.deinit(arena);
+    response.* = replay;
+    entry.current = true;
+}
+
+test "GitHub conditional REST cache decides reuse, replacement and invalidation per URL" {
+    const a = std.testing.allocator;
+    var cache = Cache.init(a);
+    defer cache.clear();
+    const path = "/repos/a/b/issues?page=1";
+    const weak = "W/\"first tag\"";
+    const strong = "\"second\"";
+    const Case = struct {
+        before: ?Text,
+        status: u16,
+        tag: ?Text = null,
+        body: Text = "",
+        want: Text = "",
+        invalid: bool = false,
+        login: Text = "a",
+        token: Text = "one",
+        origin: Text = "host",
+    };
+    for ([_]Case{
+        .{ .before = null, .status = 200, .tag = weak, .body = "first", .want = "first" },
+        .{ .before = weak, .status = 304, .want = "first" },
+        .{ .before = weak, .status = 200, .tag = strong, .body = "second", .want = "second" },
+        .{ .before = strong, .status = 304, .tag = strong, .want = "second" },
+        .{ .before = strong, .status = 503, .tag = weak, .body = "busy", .want = "busy" },
+        .{ .before = null, .status = 304, .invalid = true },
+        .{ .before = null, .status = 200, .tag = strong },
+        .{ .before = strong, .status = 304, .tag = weak, .invalid = true },
+        .{ .before = null, .status = 200, .tag = strong },
+        .{ .before = strong, .status = 304, .body = "invalid", .invalid = true },
+        .{ .before = null, .status = 200, .tag = "*" },
+        .{ .before = null, .status = 200, .tag = weak },
+        .{ .before = null, .status = 200, .tag = strong, .token = "two" },
+        .{ .before = null, .status = 200, .tag = weak, .token = "two", .login = "b" },
+        .{ .before = null, .status = 304, .token = "two", .login = "b", .origin = "other", .invalid = true },
+    }) |case| {
+        cache.bind(case.origin, case.login, case.token);
+        const tag = cache.request(path, .shared).fetch;
+        if (case.before) |expected| try std.testing.expectEqualStrings(expected, tag.?) else try std.testing.expect(tag == null);
+        try std.testing.expect(cache.request("/repos/a/b/issues?page=2", .shared).fetch == null);
+        var response: Response = .{ .status = case.status, .body = try a.dupe(u8, case.body), .etag = if (case.tag) |value| try a.dupe(u8, value) else null };
+        defer response.deinit(a);
+        const result = cache.accept(a, path, &response);
+        if (case.invalid) {
+            try std.testing.expectError(error.InvalidResponse, result);
+            try std.testing.expect(cache.request(path, .shared).fetch == null);
+        } else {
+            try result;
+            try std.testing.expectEqualStrings(case.want, response.body);
+            try std.testing.expectEqual(if (case.status == 304) @as(u16, 200) else case.status, response.status);
+        }
+        cache.endPoll();
+    }
+}
+
+test "GitHub conditional REST cache evicts the largest representation first and misses cost one full read" {
+    const a = std.testing.allocator;
+    var cache = Cache.init(a);
+    defer cache.clear();
+    const big = try a.alloc(u8, transport.max_body);
+    defer a.free(big);
+    @memset(big, 'a');
+    var response: Response = .{ .status = 200, .etag = try a.dupe(u8, "\"tag\""), .body = big };
+    defer a.free(response.etag.?);
+    for ([_]Text{ "/small", "/big", "/medium" }, [_]usize{ 64, big.len, big.len - 32 }) |path, length| {
+        response.body = big[0..length];
+        try cache.accept(a, path, &response);
+        cache.endPoll();
+        try std.testing.expect(cache.retained() <= max_bytes);
+    }
+    try std.testing.expect(cache.request("/small", .shared).fetch != null);
+    try std.testing.expect(cache.request("/big", .shared).fetch == null);
+    try std.testing.expect(cache.request("/medium", .shared).fetch != null);
+    response.body = big[0..128];
+    try cache.accept(a, "/big", &response);
+    try std.testing.expect(cache.request("/big", .shared) == .reuse);
+    try std.testing.expectEqualStrings("\"tag\"", cache.request("/big", .fresh).fetch.?);
+    cache.endPoll();
+    try std.testing.expect(cache.request("/big", .shared).fetch != null);
+}
