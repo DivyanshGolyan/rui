@@ -387,13 +387,14 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
         fn cause(comptime Cause: type) Cause {
             var widest: ?Cause = null;
             var bytes: usize = 0;
-            inline for (std.meta.fields(Cause)) |field| {
-                if (@typeInfo(field.type) != .@"enum") continue;
-                const detail = tag(field.type);
-                const length = field.name.len + @tagName(detail).len;
+            inline for (comptime std.meta.tags(std.meta.Tag(Cause))) |kind| {
+                const Detail = @FieldType(Cause, @tagName(kind));
+                if (@typeInfo(Detail) != .@"enum") continue;
+                const detail = tag(Detail);
+                const length = @tagName(kind).len + @tagName(detail).len;
                 if (length > bytes) {
                     bytes = length;
-                    widest = @unionInit(Cause, field.name, detail);
+                    widest = @unionInit(Cause, @tagName(kind), detail);
                 }
             }
             return widest.?;
