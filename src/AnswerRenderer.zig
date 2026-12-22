@@ -1886,7 +1886,7 @@ test "SUI-167 an assistant answer leaves out printable citations wherever they s
         }
     };
     const viewport: Destination = .{ .viewport = .unicode };
-    const diagram = "```" ++ marker ++ "mermaid " ++ marker ++ "\nA -->" ++ marker ++ " B\n```" ++ marker ++ "\nafter " ++ marker ++ " it";
+    const diagram = "```" ++ marker ++ "mermaid " ++ marker ++ "\nA -->" ++ marker ++ " B\n```" ++ marker ++ "\nafter" ++ marker ++ " it";
     for (0..diagram.len + 1) |split| {
         var captured: Capture = .{};
         var output = std.Io.Writer.Allocating.init(std.testing.allocator);

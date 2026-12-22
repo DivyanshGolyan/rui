@@ -8,7 +8,7 @@ const open = "【";
 
 pub const max_held = 256;
 
-const Step = enum { pass, keep, drop, elide, reject };
+const Step = enum { pass, keep, drop, reject };
 
 const Move = struct { next: State, step: Step };
 const reject_move: Move = .{ .next = .idle, .step = .reject };
@@ -34,7 +34,7 @@ const State = enum {
             .mark_2 => if (byte == separator[2]) .{ .next = .id_start, .step = .keep } else if (byte != close[2]) reject_move else .{ .next = .idle, .step = .drop },
             .printable => switch (printable(bytes)) {
                 .keep => .{ .next = .printable, .step = .keep },
-                .drop => .{ .next = .idle, .step = .elide },
+                .drop => .{ .next = .idle, .step = .drop },
                 .reject => reject_move,
             },
         };
@@ -44,18 +44,15 @@ const State = enum {
 pub const Filter = struct {
     drop_printable: bool = false,
     state: State = .idle,
-    before: enum { indentation, text, space } = .indentation,
-    swallow: bool = false,
     buf: [max_held + 1]u8 = undefined,
     anchor: u16 = 0,
     head: u16 = 0,
     tail: u16 = 0,
 
-    pub fn unchangedPrefix(self: *Filter, bytes: []const u8, boundary: u8) []const u8 {
-        if (self.state != .idle or self.swallow) return bytes[0..0];
+    pub fn unchangedPrefix(self: *const Filter, bytes: []const u8, boundary: u8) []const u8 {
+        if (self.state != .idle) return bytes[0..0];
         const stops: []const u8 = if (self.drop_printable) &.{ lead[0], boundary, open[0] } else &.{ lead[0], boundary };
         const end = std.mem.indexOfAny(u8, bytes, stops) orelse bytes.len;
-        for (bytes[0..end]) |byte| self.follow(byte);
         return bytes[0..end];
     }
 
@@ -78,19 +75,12 @@ pub const Filter = struct {
             const byte = self.buf[self.head];
             switch (self.step(byte)) {
                 .pass => {
-                    if (self.swallow and byte == ' ') {
-                        self.swallow = false;
-                    } else try self.emit(byte, out);
+                    try out.put(byte);
                     self.head += 1;
                     self.anchor = self.head;
                 },
                 .keep => self.head += 1,
                 .drop => {
-                    self.head += 1;
-                    self.anchor = self.head;
-                },
-                .elide => {
-                    self.swallow = self.before == .space;
                     self.head += 1;
                     self.anchor = self.head;
                 },
@@ -111,23 +101,9 @@ pub const Filter = struct {
     }
 
     fn reject(self: *Filter, out: anytype) !void {
-        try self.emit(self.buf[self.anchor], out);
+        try out.put(self.buf[self.anchor]);
         self.anchor += 1;
         self.head = self.anchor;
-    }
-
-    fn emit(self: *Filter, byte: u8, out: anytype) !void {
-        try out.put(byte);
-        self.swallow = false;
-        self.follow(byte);
-    }
-
-    fn follow(self: *Filter, byte: u8) void {
-        self.before = switch (byte) {
-            '\n' => .indentation,
-            ' ' => if (self.before == .indentation) .indentation else .space,
-            else => .text,
-        };
     }
 
     fn step(self: *Filter, byte: u8) Step {
@@ -321,25 +297,25 @@ test "SUI-167 printable citations are dropped wherever they stand" {
     const private = "\u{e200}cite\u{e202}turn0\u{e201}";
     const digits: [printable_limit - "【†source】".len]u8 = @splat('0');
     const changed = [_]struct { []const u8, []const u8 }{
-        .{ "a 【0†source】 b", "a b" },
+        .{ "a 【0†source】 b", "a  b" },
         .{ "a【12†L003】b", "ab" },
         .{ "a 【4†L5-L67】.", "a ." },
         .{ "a【0†source】 b", "a b" },
-        .{ "a 【0†source】  b", "a  b" },
+        .{ "\t 【0†source】 b", "\t  b" },
         .{ "a 【0†source】\nb", "a \nb" },
         .{ "【0†source】 b", " b" },
         .{ "a\n  【0†source】  b", "a\n    b" },
         .{ "a\n【0†source】 b", "a\n b" },
-        .{ "a 【0†source】【1†L2】 b", "a b" },
-        .{ "a 【0†source】 【1†L2】 b", "a b" },
+        .{ "a 【0†source】【1†L2】 b", "a  b" },
+        .{ "a 【0†source】 【1†L2】 b", "a   b" },
         .{ "【" ++ digits ++ "†source】", "" },
         .{ "【【0†source】", "【" },
         .{ "a 【0†source【2†L3】 b", "a 【0†source b" },
-        .{ "`x【0†source】` 【1†L2】 b", "`x` b" },
-        .{ "```\na【0†source】\n```\nb 【1†L2】 c", "```\na\n```\nb c" },
+        .{ "`x【0†source】` 【1†L2】 b", "`x`  b" },
+        .{ "```\na【0†source】\n```\nb 【1†L2】 c", "```\na\n```\nb  c" },
         .{ "[x](/tmp/x【0†source】)", "[x](/tmp/x)" },
-        .{ "a 【0†source】" ++ private ++ " b", "a b" },
-        .{ "a " ++ private ++ "【0†source】 b", "a b" },
+        .{ "a 【0†source】" ++ private ++ " b", "a  b" },
+        .{ "a " ++ private ++ "【0†source】 b", "a  b" },
         .{ private ++ " b", " b" },
         .{ "\u{e200}cite【0†source】 x", "\u{e200}cite x" },
     };
