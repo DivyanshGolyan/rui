@@ -226,6 +226,7 @@ const Limits = server_host.Limits;
 const SettlementTrace = server_host.SettlementTrace;
 const default_bash_path = server_host.default_bash_path;
 const test_pause = @import("testing/pause.zig");
+const sign_in = @import("testing/sign_in.zig");
 
 fn reachAction(run: *Run, point: test_pause.Point, binding: store_module.ActionAttemptBinding) void {
     run.shared.probes.reach(point, .{
@@ -4673,7 +4674,7 @@ test "cancelled authentication holds custody until the worker answers" {
     const scratch = try std.testing.allocator.create(credentials.Scratch);
     defer std.testing.allocator.destroy(scratch);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try auth.testing.install(io, tmp.dir, &path_buffer, scratch);
+    const path = try sign_in.install(io, tmp.dir, &path_buffer, scratch);
     defer auth.testing.release(&worker);
     for ([_]bool{ false, true }) |ready| {
         var records: [1]execution.CustodyRecord = @splat(.{});
@@ -4726,7 +4727,7 @@ test "cancelled authentication holds custody until the worker answers" {
         try std.testing.expectEqual(@as(u64, 4), host.scratch_used.load(.acquire));
         try std.testing.expect(execution_state.custody.reserve() == null);
         if (ready) {
-            try auth.testing.lease(&worker, path, scratch);
+            try sign_in.lease(&worker, path, scratch);
         } else auth.testing.stage(&worker, .{ .failed = .{ .err = error.AuthenticationFailed } });
         try std.testing.expect(advanceAuthentication(&run, &reactor, .{ .slot = slot, .active = &slot.model_authenticating }, &request));
         try std.testing.expect(slot.* == .free);
@@ -5056,7 +5057,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try auth.testing.lease(&worker, path, scratch);
+    try sign_in.lease(&worker, path, scratch);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(worker.idle() and work.auth == .none);
     try std.testing.expect(reactor.listings.get(kind) != null and work.credential != null);
@@ -5071,7 +5072,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try auth.testing.lease(&worker, path, scratch);
+    try sign_in.lease(&worker, path, scratch);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(worker.idle() and work.auth == .none and !reactor.listingPending());
     try std.testing.expect(work.credential == null and work.response == null);

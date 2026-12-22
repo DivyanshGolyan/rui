@@ -3,6 +3,7 @@ const std = @import("std");
 const server_mcp_settings = @import("server_mcp_settings.zig");
 const providers = @import("providers.zig");
 const test_poll = @import("test_poll");
+const sign_in = @import("testing/sign_in.zig");
 const auth_refresh = @import("mcp/auth_refresh.zig");
 const auth_machine = @import("mcp/auth_machine.zig");
 
@@ -189,45 +190,12 @@ pub const AuthWorker = struct {
 };
 
 pub const testing = if (@import("builtin").is_test) struct {
-    const credentials = @import("codex_credentials.zig");
-
-    pub fn install(io: std.Io, dir: std.Io.Dir, path_buffer: []u8, scratch: *credentials.Scratch) ![]const u8 {
-        var private = try dir.createDirPathOpen(io, "private", .{
-            .permissions = .fromMode(0o700),
-        });
-        private.close(io);
-        var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const root_len = try dir.realPath(io, &root);
-        const path = try std.fmt.bufPrint(path_buffer, "{s}/private/auth", .{root[0..root_len]});
-        var record = credentials.Record{
-            .generation = 0,
-            .account_id = .{},
-            .id_token = .{},
-            .access_token = .{},
-            .refresh_token = .{},
-            .expires_at = 4_102_444_800,
-            .refreshed_at = 1_750_000_000,
-        };
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&record));
-        try record.account_id.set("test-account");
-        try record.id_token.set("aaa.bbb.ccc");
-        try record.access_token.set("aaa.bbb.ccc");
-        try record.refresh_token.set("test-refresh");
-        try credentials.install(path, &record, null, scratch);
-        return path;
-    }
-
     pub fn requested(worker: *const AuthWorker) AuthWorker.Job {
         return worker.state.requested;
     }
 
     pub fn stage(worker: *AuthWorker, state: AuthWorker.State) void {
         worker.state = state;
-    }
-
-    pub fn lease(worker: *AuthWorker, path: []const u8, scratch: *credentials.Scratch) !void {
-        try credentials.leaseInto(path, &worker.credential, scratch);
-        worker.state = .ready;
     }
 
     pub fn release(worker: *AuthWorker) void {
@@ -353,7 +321,7 @@ test "authentication handoff borrows the sole credential lease and releases it o
     const scratch = try std.testing.allocator.create(credentials.Scratch);
     defer std.testing.allocator.destroy(scratch);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try testing.install(io, tmp.dir, &path_buffer, scratch);
+    const path = try sign_in.install(io, tmp.dir, &path_buffer, scratch);
     try credentials.leaseInto(path, &worker.credential, scratch);
     worker.state = .ready;
     defer if (worker.state == .ready or worker.state == .in_use) worker.credential.release();
