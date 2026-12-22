@@ -521,6 +521,17 @@ pub const TestingStoreOptions = struct {
 pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
 
+pub fn openLiveMysqlLanes(storage: *Store, tmp: *std.testing.TmpDir) !void {
+    if (store_core.compiled_lanes < 2 or !try mysql_testing.available()) return error.SkipZigTest;
+    try testingStoreLanes(&.{ .engine = .mysql }, storage, tmp, std.testing.io);
+}
+
+pub fn loseMysqlGroupOn(storage: *Store, lane: *store_core.Lane) !void {
+    try interruptMysqlGroupOn(storage, lane, 9000500);
+    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(mysql_testing.insertHeld, lane, .{@as(u64, 9000501)}));
+    try std.testing.expect(storage.redoPending());
+}
+
 pub fn interruptMysqlGroup(storage: *Store) !void {
     try interruptMysqlGroupOn(storage, storage.testingLane(), 9000500);
 }
