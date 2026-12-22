@@ -1,5 +1,6 @@
 const std = @import("std");
 const core = @import("sign_in.zig");
+const connection_form = @import("connection_form.zig");
 const Attempt = core.Attempt;
 const Action = core.Action;
 const Field = core.Field;
@@ -12,34 +13,19 @@ pub const Freeze = union(enum) {
     form,
 };
 
-pub const Target = union(enum) {
-    provider: Provider,
-    anthropic,
+pub const Frozen = union(enum) { account: Provider, saved, reusable };
 
-    pub fn keepsSaved(self: Target, attempt: Attempt) bool {
-        return switch (self) {
-            .provider => |provider| attempt.keepsSaved(provider),
-            .anthropic => attempt == .recheck,
-        };
-    }
-};
-pub const Frozen = struct { target: ?Target = null, saved: bool = false };
-
-pub fn freeze(attempt: Attempt, action: Action, frozen: Frozen) Freeze {
-    if (attempt == .recheck or (attempt == .existing and action != .reuse and frozen.saved)) {
-        const target = frozen.target orelse return .nothing;
-        return if (frozen.saved and (target == .anthropic or target.provider == .openai)) .again else .nothing;
-    }
-    if (attempt == .key) return .form;
-    if (action == .reuse) return .{ .account = action.reuse };
-    return .{ .account = switch (attempt) {
-        .browser => .chatgpt,
-        .device => .codex,
-        else => if (frozen.target) |target| switch (target) {
-            .provider => |provider| provider,
-            .anthropic => return .nothing,
-        } else .chatgpt,
-    } };
+pub fn freeze(attempt: Attempt, action: Action, frozen: ?Frozen) Freeze {
+    return switch (attempt) {
+        .key => .form,
+        .browser => .{ .account = .chatgpt },
+        .device => .{ .account = .codex },
+        .recheck => if (frozen != null and frozen.? == .saved) .again else .nothing,
+        .existing => if (action == .reuse) .{ .account = action.reuse } else switch (frozen orelse return .nothing) {
+            .saved, .reusable => .again,
+            .account => |provider| .{ .account = provider },
+        },
+    };
 }
 
 pub const FormFacts = struct {
@@ -68,24 +54,72 @@ pub fn formModel(facts: FormFacts) FormAnswer {
     return .{ .model = model };
 }
 
+pub const Setup = union(enum) {
+    account: core.Provider,
+    reuse,
+    save: struct { name: ?@import("connection_name.zig").Name = null, change: connection_form.ConnectionChange },
+    recheck,
+};
+
+pub const FormInput = struct {
+    base: []const u8,
+    key: []const u8,
+    model: []const u8,
+    refused: ?Field,
+    openai: connection_form.OpenAiForm,
+    recommended: []const u8,
+};
+
+pub const FormDecision = union(enum) {
+    invalid: @FieldType(FormAnswer, "invalid"),
+    ready: struct {
+        setup: Setup,
+        model: ?[]const u8,
+        provider: ?[]const u8 = null,
+        set_default: bool = false,
+    },
+};
+
+pub fn freezeForm(setup: core.State.Setup, input: FormInput) FormDecision {
+    const key = input.key;
+    const custom = setup.form == .custom;
+    const model = switch (formModel(.{
+        .refused = input.refused,
+        .anthropic = setup.form == .anthropic,
+        .custom = custom,
+        .endpoint_valid = !custom or connection_form.validResponsesBase(input.base),
+        .key = if (key.len == 0) setup.form == .builtin and input.openai.reusable else @import("secret_value.zig").valid(key),
+        .model = input.model,
+        .recommended = input.recommended,
+    })) {
+        .invalid => |invalid| return .{ .invalid = invalid },
+        .anthropic => return .{ .ready = .{ .setup = .{ .save = .{ .change = .{ .anthropic = key } } }, .model = null, .set_default = setup.set_default } },
+        .model => |value| value,
+    };
+    if (key.len == 0) return .{ .ready = .{ .setup = .reuse, .provider = "openai", .model = model } };
+    const change: connection_form.ConnectionChange = if (custom)
+        .{ .add = .{ .label = "Custom", .base_url = input.base, .credential = .{ .pasted_key = key }, .dialect = .@"openai-responses/2" } }
+    else if (input.openai.revision) |revision|
+        .{ .edit = .{ .expected = revision, .patch = .{ .credential = .{ .pasted_key = key } } } }
+    else
+        .{ .standard_openai = key };
+    return .{ .ready = .{ .model = model, .setup = .{ .save = .{ .name = if (custom) null else input.openai.name, .change = change } } } };
+}
+
 test "a recheck or a retry over a saved connection runs the frozen connection again, and other attempts freeze the account they name" {
-    const Case = struct { attempt: Attempt, action: Action = .connect, frozen: Frozen = .{}, expected: Freeze };
-    const openai_saved: Frozen = .{ .target = .{ .provider = .openai }, .saved = true };
+    const Case = struct { attempt: Attempt, action: Action = .connect, frozen: ?Frozen = null, expected: Freeze };
     for ([_]Case{
-        .{ .attempt = .recheck, .frozen = .{ .target = .anthropic, .saved = true }, .expected = .again },
-        .{ .attempt = .recheck, .frozen = openai_saved, .expected = .again },
-        .{ .attempt = .recheck, .frozen = .{ .target = .{ .provider = .openai } }, .expected = .nothing },
-        .{ .attempt = .recheck, .frozen = .{ .target = .{ .provider = .chatgpt }, .saved = true }, .expected = .nothing },
+        .{ .attempt = .recheck, .frozen = .saved, .expected = .again },
+        .{ .attempt = .recheck, .frozen = .reusable, .expected = .nothing },
+        .{ .attempt = .recheck, .frozen = .{ .account = .codex }, .expected = .nothing },
         .{ .attempt = .recheck, .expected = .nothing },
-        .{ .attempt = .existing, .action = .retry, .frozen = openai_saved, .expected = .again },
-        .{ .attempt = .existing, .action = .retry, .frozen = .{ .target = .{ .provider = .codex }, .saved = true }, .expected = .nothing },
-        .{ .attempt = .existing, .action = .{ .reuse = .codex }, .frozen = openai_saved, .expected = .{ .account = .codex } },
-        .{ .attempt = .existing, .action = .retry, .frozen = .{ .target = .{ .provider = .codex } }, .expected = .{ .account = .codex } },
-        .{ .attempt = .existing, .action = .retry, .expected = .{ .account = .chatgpt } },
-        .{ .attempt = .browser, .frozen = openai_saved, .expected = .{ .account = .chatgpt } },
+        .{ .attempt = .existing, .action = .retry, .frozen = .saved, .expected = .again },
+        .{ .attempt = .existing, .action = .retry, .frozen = .reusable, .expected = .again },
+        .{ .attempt = .existing, .action = .{ .reuse = .codex }, .frozen = .saved, .expected = .{ .account = .codex } },
+        .{ .attempt = .existing, .action = .retry, .frozen = .{ .account = .codex }, .expected = .{ .account = .codex } },
+        .{ .attempt = .browser, .frozen = .saved, .expected = .{ .account = .chatgpt } },
         .{ .attempt = .device, .expected = .{ .account = .codex } },
-        .{ .attempt = .key, .frozen = openai_saved, .expected = .form },
-        .{ .attempt = .key, .action = .{ .reuse = .codex }, .expected = .form },
+        .{ .attempt = .key, .frozen = .saved, .expected = .form },
     }) |case| {
         errdefer std.debug.print("case {any}\n", .{case});
         try std.testing.expectEqual(case.expected, freeze(case.attempt, case.action, case.frozen));
@@ -126,4 +160,37 @@ test "Anthropic admission requires a key and no refusal, without an endpoint or 
         const result = formModel(.{ .anthropic = true, .key = key, .refused = if (refused) .key else null, .endpoint_valid = false });
         if (key and !refused) try std.testing.expect(result == .anthropic) else try std.testing.expectEqual(Field.key, result.invalid.field);
     };
+}
+
+test "Sign-in freezes a reusable source or the exact named change admitted by the form" {
+    const name = @import("provider_route.zig").nameOf(.openai);
+    const revision: connection_form.SavedRevision = @splat(7);
+    const saved: connection_form.OpenAiForm = .{ .revision = revision, .reusable = true };
+    const base = "https://custom.example/v1";
+    const key = "sk-test";
+    const model = "served-model";
+    const Case = struct {
+        destination: core.ApiDestination = .builtin,
+        openai: connection_form.OpenAiForm = .{},
+        pasted: []const u8 = key,
+        url: []const u8 = base,
+        expected: FormDecision,
+    };
+    const invalid_key: FormDecision = .{ .invalid = .{ .field = .key, .issue = "Enter one API key without spaces. Pasted keys stay masked." } };
+    for ([_]Case{
+        .{ .pasted = "", .expected = invalid_key },
+        .{ .pasted = "sk test", .expected = invalid_key },
+        .{ .openai = saved, .pasted = "sk test", .expected = invalid_key },
+        .{ .openai = saved, .pasted = "", .expected = .{ .ready = .{ .model = model, .provider = "openai", .setup = .reuse } } },
+        .{ .expected = .{ .ready = .{ .model = model, .setup = .{ .save = .{ .name = name, .change = .{ .standard_openai = key } } } } } },
+        .{ .openai = .{ .name = null }, .expected = .{ .ready = .{ .model = model, .setup = .{ .save = .{ .change = .{ .standard_openai = key } } } } } },
+        .{ .openai = saved, .expected = .{ .ready = .{ .model = model, .setup = .{ .save = .{ .name = name, .change = .{ .edit = .{ .expected = revision, .patch = .{ .credential = .{ .pasted_key = key } } } } } } } } },
+        .{ .destination = .custom, .url = "http://custom.example", .expected = .{ .invalid = .{ .field = .base, .issue = "Use an HTTPS base URL without credentials, query or fragment." } } },
+        .{ .destination = .custom, .expected = .{ .ready = .{ .model = model, .setup = .{ .save = .{ .change = .{ .add = .{ .label = "Custom", .base_url = base, .credential = .{ .pasted_key = key }, .dialect = .@"openai-responses/2" } } } } } } },
+        .{ .destination = .anthropic, .expected = .{ .ready = .{ .model = null, .set_default = true, .setup = .{ .save = .{ .change = .{ .anthropic = key } } } } } },
+    }) |case| {
+        const state: core.State = .{ .destination = case.destination };
+        const actual = freezeForm(state.setup(), .{ .base = case.url, .key = case.pasted, .model = model, .refused = null, .openai = case.openai, .recommended = "recommended-model" });
+        try std.testing.expectEqualDeep(case.expected, actual);
+    }
 }
