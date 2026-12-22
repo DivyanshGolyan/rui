@@ -43,6 +43,10 @@ pub fn Watched(comptime Visitor: type) type {
 
         const Child = @typeInfo(Visitor).pointer.child;
 
+        pub fn damage(w: *const @This(), err: anyerror) ?error{SessionDamaged} {
+            return if (!w.failed and err == error.CorruptStore) error.SessionDamaged else null;
+        }
+
         pub fn Result(comptime method: []const u8) type {
             return @typeInfo(@TypeOf(@field(Child, method))).@"fn".return_type.?;
         }
@@ -453,18 +457,24 @@ fn queuePending(a: anytype, session_ref: []const u8, facts: *CurrentFacts, press
     if (facts.work.outcome()) |found| if (found.content_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.outcome);
 }
 
+fn continueCurrent(a: anytype, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure, phase: enum { head, pending }) !bool {
+    if (phase == .head) {
+        try queuePending(a, session_ref, facts, pressure);
+    } else {
+        if (facts.work.stage != .done) try facts.work.advance();
+        if (facts.compaction.stage != .done) try pressure.advance(&facts.compaction);
+    }
+    const work = facts.work.queue(a);
+    const compaction = facts.compaction.queue(a);
+    return phase == .head or work or compaction;
+}
+
 fn runCurrentReads(a: *EdgeReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
     try runCurrent(a);
-    try queuePending(a, session_ref, facts, pressure);
-    var work_more = facts.work.queue(a);
-    var compaction_more = facts.compaction.queue(a);
+    _ = try continueCurrent(a, session_ref, facts, pressure, .head);
     while (true) {
         try runCurrent(a);
-        if (work_more) try facts.work.advance();
-        if (compaction_more) try pressure.advance(&facts.compaction);
-        work_more = facts.work.queue(a);
-        compaction_more = facts.compaction.queue(a);
-        if (!work_more and !compaction_more) break;
+        if (!try continueCurrent(a, session_ref, facts, pressure, .pending)) break;
     }
 }
 
@@ -589,9 +599,7 @@ pub const CurrentPage = struct {
     rows: Rows = undefined,
     values: session_report.Current = undefined,
     pressure: Pressure = .{},
-    stage: enum { settings, metadata, sources, head, pending, more, lists } = .settings,
-    work: bool = false,
-    compaction: bool = false,
+    stage: enum { settings, metadata, sources, head, pending, lists } = .settings,
 
     pub fn init(self: *CurrentPage, session: []const u8) void {
         self.* = .{ .session = session };
@@ -629,17 +637,9 @@ pub const CurrentPage = struct {
                 queueHead(a, facts);
                 self.stage = .head;
             },
-            .head => {
-                try queuePending(a, self.session, facts, &self.pressure);
-                self.stage = .pending;
-            },
-            .pending, .more => {
-                if (self.work) try facts.work.advance();
-                if (self.compaction) try self.pressure.advance(&facts.compaction);
-                self.work = facts.work.queue(a);
-                self.compaction = facts.compaction.queue(a);
-                if (self.work or self.compaction) {
-                    self.stage = .more;
+            .head, .pending => {
+                if (try continueCurrent(a, self.session, facts, &self.pressure, if (self.stage == .head) .head else .pending)) {
+                    self.stage = .pending;
                 } else {
                     const counted = try facts.counts.judge();
                     self.values = try valuesNow(a.lane.host.io, self.session, current, facts, counted);
@@ -659,6 +659,10 @@ pub const CurrentPage = struct {
     }
 
     pub fn deliver(self: *CurrentPage, watched: anytype) !void {
+        self.visit(watched) catch |err| return watched.damage(err) orelse err;
+    }
+
+    fn visit(self: *CurrentPage, watched: anytype) !void {
         if (!self.found.get()) return watched.call("missing", .{cli_value.ReportProfile.current});
         try watched.call("current", .{ cli_value.ReportProfile.current, &self.values });
         inline for (current_lists, 0..) |L, i| {
@@ -844,3 +848,39 @@ fn presentedCode(code: []const u8) error{CorruptStore}!tool_presentation.ToolPre
 }
 
 const optional = rsql.Positive.optional;
+
+test "Current page separates damaged stored rows from visitor failures" {
+    const Visitor = struct {
+        fail: bool,
+        pub fn current(_: *@This(), _: cli_value.ReportProfile, _: *const session_report.Current) !void {}
+        pub fn missing(_: *@This(), _: cli_value.ReportProfile) !void {
+            unreachable;
+        }
+        pub fn open(v: *@This(), _: session_report.List) !void {
+            if (v.fail) return error.CorruptStore;
+        }
+        pub fn row(_: *@This(), _: *const session_report.Row) !void {
+            unreachable;
+        }
+        pub fn end(_: *@This()) !void {
+            unreachable;
+        }
+        pub fn tail(_: *@This()) !void {
+            unreachable;
+        }
+    };
+    const page = try std.testing.allocator.create(CurrentPage);
+    defer std.testing.allocator.destroy(page);
+    page.init("aaaaaa");
+    defer page.deinit();
+    page.found = .found;
+    var damaged: unresolved_actions.Row = undefined;
+    damaged.permission_mode = 1;
+    damaged.authorized = false;
+    try std.testing.expect(page.rows[1].visit(&damaged));
+    var visitor: Visitor = .{ .fail = false };
+    var watched: Watched(*Visitor) = .{ .visitor = &visitor };
+    try std.testing.expectError(error.SessionDamaged, page.deliver(&watched));
+    visitor.fail = true;
+    try std.testing.expectError(error.CorruptStore, page.deliver(&watched));
+}

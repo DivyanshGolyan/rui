@@ -2099,7 +2099,7 @@ pub const Store = struct {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
                         return false;
                     }
-                    if (err == error.CorruptStore) return error.SessionDamaged;
+                    if (watched.damage(err)) |damage| return damage;
                 }
                 try entry.finishCapture(watched.failed, result);
                 return true;
