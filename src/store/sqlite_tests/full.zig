@@ -498,14 +498,13 @@ test "Full history answers a later row's failure before a kept row's content, wh
         try submitTestMessage(&storage, &tmp, "double-fault-0", "double-fault-0", session.slice(), "first");
         try submitTestMessage(&storage, &tmp, "double-fault-1", "double-fault-1", session.slice(), "second");
         try submitTestMessage(&storage, &tmp, "double-fault-2", "double-fault-2", session.slice(), "third");
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON; UPDATE content SET payload=CAST('fi' AS BLOB) " ++
-            "WHERE content_id=(SELECT m.content_id FROM admission m WHERE m.command_key='double-fault-0'); PRAGMA ignore_check_constraints=OFF");
+        try store_testing.failReadsExcept(&storage, "content", "content_id,slot,digest,byte_length,private,form");
         if (later_fails) {
             try store_testing.sqlite_only.exec(&storage, "UPDATE admission SET admission_position=(SELECT m.admission_position FROM admission m WHERE m.command_key='double-fault-0') " ++
                 "WHERE command_key='double-fault-2'; " ++
                 "UPDATE admission SET admission_position=admission_position+10 WHERE command_key='double-fault-1'", .{});
             try std.testing.expectError(error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
-        } else try std.testing.expectError(error.CorruptStore, testingFullHistory(&storage, &tmp, session.slice(), null));
+        } else try std.testing.expectError(error.ContentReadFailed, testingFullHistory(&storage, &tmp, session.slice(), null));
     }
 }
 

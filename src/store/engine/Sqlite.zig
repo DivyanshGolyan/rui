@@ -496,7 +496,8 @@ const Corpus = struct {
     fn register(self: *Sqlite, session: []const u8, position: u64, kind: api.Kind) !void {
         std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
         std.debug.assert(kind != .label);
-        const stmt = try self.cachedStatic("INSERT INTO corpus_publication(session_ref,position,kind) VALUES(?1,?2,?3)");
+        const stmt = try self.cachedStatic("INSERT INTO corpus_publication(key,session_ref,position,kind) " ++
+            "SELECT 1+max(corpus_indexed+(corpus_field+corpus_byte_offset+corpus_chunk>0),coalesce((SELECT max(key) FROM corpus_publication),0)),?1,?2,?3 FROM store WHERE slot=1");
         defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
@@ -732,6 +733,7 @@ const Corpus = struct {
 
         fn chunk(self: *Indexer, field: api.Field, part: ?u32, offset: u64, text: []const u8, linked: bool) !void {
             if (text.len == 0) return;
+            if (!std.unicode.utf8ValidateSlice(text)) return error.CorruptStore;
             if (self.progress.chunk == std.math.maxInt(u24)) return error.InvalidCorpusProgress;
             defer sqlite.resetUnstepped(self.insert);
             try sqlite.bindI64(self.insert, 1, self.base_row + self.progress.chunk);
@@ -827,7 +829,8 @@ const Corpus = struct {
         const part = c.sqlite3_column_int64(stmt, 2);
         const base = std.math.cast(u64, c.sqlite3_column_int64(stmt, 3)) orelse return error.CorruptStore;
         const ordinal = if (part == -1) null else std.math.cast(u32, part) orelse return error.CorruptStore;
-        if (!try matchText(out, field, ordinal, base, text[0..length], word, words)) return error.CorruptStore;
+        const matched = matchText(out, field, ordinal, base, text[0..length], word, words) catch |err| return if (err == error.InvalidUtf8) false else err;
+        if (!matched) return error.CorruptStore;
         return true;
     }
 

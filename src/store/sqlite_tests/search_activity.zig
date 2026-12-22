@@ -986,7 +986,7 @@ test "corpus damage after indexing omits only the stale hit" {
 
 test "corpus damage to a partly indexed publication or its progress leaves a healthy message searchable" {
     const api = @import("../../session_search.zig");
-    const Damage = enum { deleted, replaced, offset };
+    const Damage = enum { deleted, replaced, outgrown, offset, encoding };
     for (std.enums.values(Damage)) |damage| for ([_]bool{ false, true }) |reopen| {
         errdefer std.debug.print("publication {t}, reopen={}\n", .{ damage, reopen });
         var tmp = std.testing.tmpDir(.{});
@@ -1000,13 +1000,18 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
         @memset(text, ' ');
         @memcpy(text[0.."amber".len], "amber");
         try submitTestMessage(&storage, &tmp, "long", "long", session.slice(), text);
-        if (damage == .deleted) try submitTestMessage(&storage, &tmp, "short", "short", session.slice(), "amber short");
+        if (damage == .deleted or damage == .encoding) try submitTestMessage(&storage, &tmp, "short", "short", session.slice(), "amber short");
         try std.testing.expect(try storage.catchUpCorpus());
         try std.testing.expect(try storage.catchUpCorpus());
-        if (damage == .offset)
-            try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_byte_offset=1<<40 WHERE slot=1", .{})
-        else
-            try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication WHERE session_ref=?1)", .{session.slice()});
+        switch (damage) {
+            .offset => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_byte_offset=1<<40 WHERE slot=1", .{}),
+            .encoding => try store_testing.sqlite_only.exec(&storage, "UPDATE content SET payload=CAST(substr(payload,1,590000)||x'20616D62657220FF20'||substr(payload,590010) AS BLOB) WHERE byte_length=614400", .{}),
+            .deleted, .replaced, .outgrown => try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication WHERE session_ref=?1)", .{session.slice()}),
+        }
+        if (damage == .outgrown) {
+            @memcpy(text[0.."amber longer".len], "amber longer");
+            try submitTestMessage(&storage, &tmp, "longer", "longer", session.slice(), text);
+        }
         if (damage == .replaced) try submitTestMessage(&storage, &tmp, "short", "short", session.slice(), "amber short");
         if (reopen) {
             try storage.close();
@@ -1017,6 +1022,10 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
         defer std.testing.allocator.destroy(page);
         try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
         try std.testing.expectEqual(1, page.count);
+        if (damage == .outgrown) {
+            try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("longer") } }, page);
+            try std.testing.expectEqual(1, page.count);
+        }
         try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM corpus_fts WHERE rowid<(SELECT min(key) FROM corpus_publication)*16777216", .{}));
     };
 }
