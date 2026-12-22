@@ -144,6 +144,22 @@ pub const Connection = struct {
     cipher_in: [tls.max_record_bytes]u8,
     cipher_len: usize,
     cipher_out: [tls.max_record_bytes]u8,
+    plaintext: []const u8,
+    ciphertext: []const u8,
+
+    pub const Progress = enum {
+        done,
+        readable,
+        writable,
+
+        pub fn events(self: Progress) i16 {
+            return switch (self) {
+                .done => unreachable,
+                .readable => std.c.POLL.IN,
+                .writable => std.c.POLL.OUT,
+            };
+        }
+    };
 
     pub fn open(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
         defer if (options.password_to_wipe) |bytes| std.crypto.secureZero(u8, bytes);
@@ -195,6 +211,8 @@ pub const Connection = struct {
         self.session = null;
         self.tls_active = false;
         self.cipher_len = 0;
+        self.plaintext = &.{};
+        self.ciphertext = &.{};
         errdefer self.disconnect();
         self.client = try .init(.{
             .user = options.user,
@@ -455,6 +473,11 @@ pub const Connection = struct {
     }
 
     pub fn sendBatch(self: *Connection) Error!void {
+        try self.startBatch();
+        try self.finishSend();
+    }
+
+    pub fn startBatch(self: *Connection) Error!void {
         self.sent_mark = self.writer.end;
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
@@ -466,7 +489,7 @@ pub const Connection = struct {
         self.settings_due = self.messageSettings().len != 0;
         self.quiet_due = self.quiet;
         self.assign_last = self.assign_end;
-        try self.transmit(self.send_buffer[0..end]);
+        self.plaintext = self.send_buffer[0..end];
     }
 
     pub fn beginQuery(self: *Connection, text_len: usize) (Error || mysql.QueryError)!*std.Io.Writer {
@@ -487,8 +510,7 @@ pub const Connection = struct {
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
         try self.flushStream();
-        std.debug.assert(self.stream_left.? == 0);
-        self.stream_left = null;
+        std.debug.assert(self.stream_left == null);
     }
 
     pub fn query(self: *Connection, text: []const u8) (Error || mysql.QueryError)!void {
@@ -516,10 +538,16 @@ pub const Connection = struct {
     }
 
     fn flushStream(self: *Connection) Error!void {
-        const bytes = self.send_buffer[0..self.writer.end];
-        std.debug.assert(bytes.len <= self.stream_left.?);
-        try self.transmit(bytes);
-        self.stream_left.? -= bytes.len;
+        self.startChunk();
+        try self.finishSend();
+    }
+
+    pub fn startChunk(self: *Connection) void {
+        std.debug.assert(self.plaintext.len == 0 and self.ciphertext.len == 0);
+        std.debug.assert(self.writer.end <= self.stream_left.?);
+        self.plaintext = self.send_buffer[0..self.writer.end];
+        self.stream_left.? -= self.writer.end;
+        if (self.stream_left.? == 0) self.stream_left = null;
         self.writer.end = 0;
     }
 
@@ -619,17 +647,19 @@ pub const Connection = struct {
         }
     }
 
-    fn sendRaw(self: *Connection, bytes: []const u8) Error!void {
-        var sent: usize = 0;
-        while (sent < bytes.len) {
-            const count = std.c.send(self.fd, bytes[sent..].ptr, bytes.len - sent, socket_os.send_flags);
+    fn flushPending(self: *Connection, pending: *[]const u8) Error!Progress {
+        while (pending.len != 0) {
+            const count = std.c.send(self.fd, pending.ptr, pending.len, socket_os.send_flags);
             switch (std.posix.errno(count)) {
-                .SUCCESS => sent += @intCast(count),
+                .SUCCESS => if (count == 0) return error.ConnectionLost else {
+                    pending.* = pending.*[@intCast(count)..];
+                },
                 .INTR => {},
-                .AGAIN => try self.wait(std.c.POLL.OUT),
+                .AGAIN => return .writable,
                 else => return error.ConnectionLost,
             }
         }
+        return .done;
     }
 
     fn receiveRaw(self: *Connection, buffer: []u8, mode: Wait) Error!usize {
@@ -649,15 +679,31 @@ pub const Connection = struct {
     }
 
     fn transmit(self: *Connection, plain: []const u8) Error!void {
-        if (!self.tls_active) return self.sendRaw(plain);
-        var rest = plain;
-        while (rest.len > 0) {
+        self.plaintext = plain;
+        try self.finishSend();
+    }
+
+    fn finishSend(self: *Connection) Error!void {
+        errdefer self.lost = true;
+        while (true) switch (try self.stepSend()) {
+            .done => return,
+            else => |interest| try self.wait(interest.events()),
+        };
+    }
+
+    pub fn stepSend(self: *Connection) Error!Progress {
+        if (self.lost) return error.ConnectionLost;
+        errdefer self.lost = true;
+        if (!self.tls_active) return self.flushPending(&self.plaintext);
+        while (true) {
+            if (try self.flushPending(&self.ciphertext) != .done) return .writable;
+            if (self.plaintext.len == 0) return .done;
             var wire: tls.Wire = .{ .in = &.{}, .out = &self.cipher_out };
             // OpenSSL: a write retried after SSL_ERROR_WANT_WRITE must pass the same bytes.
-            const transfer = self.session.?.write(&wire, rest);
-            try self.sendRaw(wire.out[0..wire.out_used]);
+            const transfer = self.session.?.write(&wire, self.plaintext);
+            self.ciphertext = wire.out[0..wire.out_used];
             switch (transfer) {
-                .bytes => |count| rest = rest[count..],
+                .bytes => |count| self.plaintext = self.plaintext[count..],
                 .want_write => {},
                 .want_read, .closed => return error.ConnectionLost,
             }
@@ -721,7 +767,8 @@ pub const Connection = struct {
     }
 
     fn settle(self: *Connection, wire: *const tls.Wire) Error!void {
-        try self.sendRaw(wire.out[0..wire.out_used]);
+        self.ciphertext = wire.out[0..wire.out_used];
+        while (try self.flushPending(&self.ciphertext) != .done) try self.wait(std.c.POLL.OUT);
         if (wire.in_used == 0) return;
         std.mem.copyForwards(u8, &self.cipher_in, self.cipher_in[wire.in_used..self.cipher_len]);
         self.cipher_len -= wire.in_used;
@@ -729,7 +776,7 @@ pub const Connection = struct {
 
     fn startTls(self: *Connection, request_len: usize) Error!void {
         if (self.in_start != self.in_end) return error.ProtocolViolation;
-        try self.sendRaw(self.send_buffer[0..request_len]);
+        try self.transmit(self.send_buffer[0..request_len]);
         const session = &self.session.?;
         while (true) {
             var wire: tls.Wire = .{ .in = self.cipher_in[0..self.cipher_len], .out = &self.cipher_out };
@@ -1623,4 +1670,56 @@ test "a head statement's error is the message's answer and ends it" {
     };
     try peer.join();
     try driven;
+}
+
+test "a paused batch resumes byte for byte while another connection answers" {
+    const allocator = std.testing.allocator;
+    const packet = try allocator.alloc(u8, batch_bytes + prefix_len);
+    defer allocator.free(packet);
+    std.mem.writeInt(u24, packet[0..3], batch_bytes + 1, .little);
+    packet[3] = 0;
+    packet[4] = 3;
+    for (packet[prefix_len..], 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 23));
+    var release: std.Io.Event = .unset;
+    const steps = cached_login ++ [_]Peer.Step{
+        .{ .hold = &release }, .{ .expect = packet }, .{ .send = &okPacket(1, 0, false) }, .{ .expect = &quit },
+    };
+    const short_steps = cached_login ++ [_]Peer.Step{
+        .{ .expect = mysql.cached_tcp.chunks[3][1] }, .{ .send = &okPacket(1, 0, false) }, .{ .expect = &quit },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [128]u8 = undefined;
+    const path = try tmpSocket(&tmp, &path_buffer);
+    var peer = try Peer.unix(path, &steps);
+    try peer.start();
+    defer peer.join() catch @panic("batch peer failed");
+    defer release.set(std.testing.io);
+    const stalled = try allocator.create(Connection);
+    defer allocator.destroy(stalled);
+    try openCached(stalled, path, 10_000);
+    defer stalled.close();
+    const capacity: c_int = 8192;
+    try std.testing.expectEqual(0, std.c.setsockopt(stalled.fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&capacity), @sizeOf(c_int)));
+    try stalled.batch().writeAll(packet[prefix_len..]);
+    try stalled.startBatch();
+    try std.testing.expectEqual(Connection.Progress.writable, try stalled.stepSend());
+
+    var other_tmp = std.testing.tmpDir(.{});
+    defer other_tmp.cleanup();
+    var other_buffer: [128]u8 = undefined;
+    const other_path = try tmpSocket(&other_tmp, &other_buffer);
+    var other_peer = try Peer.unix(other_path, &short_steps);
+    try other_peer.start();
+    defer other_peer.join() catch @panic("query peer failed");
+    const other = try allocator.create(Connection);
+    defer allocator.destroy(other);
+    try openCached(other, other_path, 10_000);
+    defer other.close();
+    try other.query(mysql.cached_tcp.chunks[3][1][prefix_len..]);
+    try std.testing.expect(try other.next() == .ok);
+    try std.testing.expectEqual(Connection.Progress.writable, try stalled.stepSend());
+    release.set(std.testing.io);
+    try stalled.finishSend();
+    try std.testing.expect(try stalled.next() == .ok);
 }
