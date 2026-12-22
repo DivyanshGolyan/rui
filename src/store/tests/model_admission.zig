@@ -837,7 +837,7 @@ test "a model handoff trusts its admission until a control may have reached its 
                     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
                     try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
                     admitted = (try shared_fixtures.admitRetryForTesting(&storage)) orelse return error.ExpectedRetry;
-                    try std.testing.expect(admitted.watch == null);
+                    try std.testing.expect(admitted.watch != null);
                 }
                 const binding = admitted.permit.binding;
                 switch (between) {
