@@ -4,7 +4,6 @@ import os
 import pathlib
 import subprocess
 import tempfile
-import threading
 
 from canonical_fixture import ERROR, ERROR_BYTES, ReplyProxy
 from control_fixture import StreamingEndpoint
@@ -117,9 +116,8 @@ def prove_archive(root, home):
 def prove_running_archive(root):
     store = root / "running-archive-store"
     endpoint = StreamingEndpoint()
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     host = None
-    thread.start()
+    endpoint.start()
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         reference = fixture.configure(root, store, "running-archive-config", None, "gpt-6-sol")
@@ -143,9 +141,7 @@ def prove_running_archive(root):
                 fixture.stop_host(host)
         finally:
             endpoint.release.set()
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
+            endpoint.retire()
 
 
 def main():

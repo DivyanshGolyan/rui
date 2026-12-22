@@ -27,8 +27,7 @@ def stop_receipt_case(state, library):
     endpoint = fixture.SuccessEndpoint([], responses_by_input={
         "hello": (fixture.sse_answer("capture", "reason", "message", answer.decode())[0], provider_release),
         "stop": (fixture.ResponseSpec(b"unused", {}), stop_release)})
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     host = diagnostics = inspector = None
     try:
         host, _ = start_ready_process(fixture.host_arguments(store,
@@ -107,13 +106,11 @@ def stop_receipt_case(state, library):
                             controls=("stop-interrupt",))
                             if diagnostics is not None else None,
                         provider_release.set, stop_release.set,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                        endpoint.retire):
             try:
                 dispose()
             except BaseException as error:
                 errors.append(error)
-        if thread.is_alive():
-            errors.append(AssertionError("Stop endpoint thread did not retire"))
         if errors:
             if incoming_error is None:
                 raise errors[0]
