@@ -1413,6 +1413,7 @@ test "indexing at shutdown stops between batches when its time is up and resumes
     const pending = "SELECT count(*) FROM corpus_publication WHERE key > (SELECT corpus_indexed FROM store)";
     try server_execution.drainCorpus(&storage, 0);
     try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+    try std.testing.expect(try testing.sqliteQueryU64(storage.sqliteDatabase(), "SELECT corpus_byte_offset FROM store", .{}) > 0);
     try server_execution.drainCorpus(&storage, std.math.maxInt(u64));
     try std.testing.expectEqual(0, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
 }
