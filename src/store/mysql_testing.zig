@@ -3949,3 +3949,28 @@ fn proveTerminal(kind: TerminalCase) !void {
     try job.loan.result;
     try std.testing.expect(reply == .accepted and !storage.isFenced());
 }
+
+pub const HostSchedule = struct {
+    pub const queueBash = action_set.queueSetBash;
+
+    pub fn expectAnswer(storage: *Store, operation: u64, text: []const u8) !void {
+        const digest = protocol.contentDigest(text);
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(
+            storage,
+            "SELECT count(*) FROM model_call m JOIN model_output_item i ON i.operation_id=m.operation_id " ++
+                "JOIN content c ON c.content_id=i.message_content_id WHERE m.operation_id=?1 AND m.resolution_code='answer' AND m.output_item_count=1 AND c.digest=?2",
+            .{ operation, testing.Blob{ .bytes = &digest } },
+        ));
+    }
+
+    pub fn open(storage: *Store, tmp: *std.testing.TmpDir) !void {
+        if (!try available()) return error.SkipZigTest;
+        try testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        transition.Delay.watch(store_core.GroupCommit);
+    }
+
+    pub fn close(storage: *Store) void {
+        _ = transition.Delay.stop();
+        storage.close() catch unreachable;
+    }
+};

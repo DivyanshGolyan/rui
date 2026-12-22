@@ -517,6 +517,11 @@ pub const Connections = struct {
         } else server.* = .{ .background_after_ms = null };
     }
 
+    pub fn anySignIn(self: Connections) bool {
+        for (self.servers) |*server| if (signedIn(server) != null) return true;
+        return false;
+    }
+
     pub fn nextRefresh(self: Connections) ?Refresh {
         if (self.live) |live| {
             var it = live.targets();
@@ -646,6 +651,17 @@ pub fn nowMs(io: std.Io) u64 {
     return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, std.time.ns_per_ms));
 }
 
+test "MCP startup checks configured sign-ins even when scratch is available" {
+    const gpa = std.testing.allocator;
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var connections = try Connections.init(gpa, std.testing.io, settings, "/host", "/home");
+    defer connections.deinit(gpa);
+    try std.testing.expect(!connections.anySignIn());
+}
+
 test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
     const gpa = std.testing.allocator;
     const settings = try gpa.create(hs.Settings);
@@ -670,8 +686,9 @@ test "MCP Host runtime owns HTTP targets and the child's argv, cwd and envp" {
         }.none,
     }, &failure);
     try hs.anchor(settings, "/host");
-    var runtime = try Connections.init(gpa, std.testing.io, (try hs.seal(settings, &failure)).get(), "/host", null);
+    var runtime = try Connections.init(gpa, std.testing.io, (try hs.seal(settings, &failure)).get(), "/host", "/home");
     defer runtime.deinit(gpa);
+    try std.testing.expect(!runtime.anySignIn());
     settings.deinit();
     const web = runtime.find("web").?.sendable().?;
     try std.testing.expectEqual(runtime.find("slow").?.sendable().?.transport, web.transport);
@@ -833,6 +850,7 @@ test "live MCP refresh visits each current and fallback before pinned retirees a
     var entries = [_]*Server{ &servers[0], &servers[2] };
     var registry: Registry = .{ .entries = &entries, .len = entries.len, .retired = &servers[3] };
     var connections: Connections = .{ .servers = &servers, .live = &registry };
+    try std.testing.expect(connections.anySignIn());
     for ([_]usize{ 0, 1, 2, 4 }) |i| {
         const refresh = connections.nextRefresh().?;
         defer refresh.server.release();
