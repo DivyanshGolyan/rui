@@ -106,7 +106,7 @@ const FormFault = enum { inspect, map };
 fn ensureFormWithFault(self: *Self, fault: ?FormFault) !*Form {
     if (self.form) |mapped| return mapped.value;
     if (fault == .inspect) return error.InjectedConnectionInspectFailure;
-    const original: host_start.OpenAiForm = if (self.state.destination == .builtin) try host_start.openAiForm(self.init, self.target.slice()) else .{};
+    const original: host_start.OpenAiForm = if (self.state.setup().form == .builtin) try host_start.openAiForm(self.init, self.target.slice()) else .{};
     if (fault == .map) return error.InjectedFormMapFailure;
     const mapped = try pages.Mapped(Form).map();
     mapped.value.init(original, self.selectors.model);
@@ -236,7 +236,7 @@ fn runAttempt(self: *Self) !Published {
         .key, .existing, .recheck => switch (frozen.setup) {
             .account => if (!publish()) return error.LoginInterrupted,
             .reuse => {
-                if (!(try host_start.openAiForm(init_, store)).reusable) return error.ConnectionSuperseded;
+                try host_start.requireReusableOpenAi(init_, store);
                 if (!publish()) return error.LoginInterrupted;
             },
             .save => |save| {
@@ -283,7 +283,7 @@ fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published 
             break :save if (preferences.update(home, receipt.defaults(), &readiness)) |_| {} else |err| err;
         },
     };
-    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent, if (frozen.setup == .account) null else &self.task.cancellation), .connection = connection };
+    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent, if (frozen.setup == .account) null else self.task.requests().cancellation), .connection = connection };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
     std.debug.assert(self.task.thread == null);
@@ -448,46 +448,25 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
 
 fn freezeForm(self: *Self) !bool {
     const form = try self.ensureForm();
-    const custom = self.state.destination == .custom;
-    const connection = @import("connection.zig");
-    var buffer: [@import("endpoint_value.zig").max_endpoint_bytes]u8 = undefined;
-    const valid = !custom or connection.previewRequestUrl(&buffer, form.base.text(), connection.Family.responses.defaultPath(), false) != null;
-    const key = form.key.text();
-    const model: ?[]const u8 = switch (sign_in_freeze.formModel(.{
-        .anthropic = self.state.setup().anthropic,
+    const answer = switch (sign_in_freeze.freezeForm(self.state.setup(), .{
         .refused = form.refusedField(),
-        .endpoint_valid = valid,
-        .custom = custom,
-        .key = form.validKey(),
+        .base = form.base.text(),
+        .key = form.key.text(),
         .model = form.model.text(),
-        .recommended = @import("product_defaults.zig").recommended_model,
+        .openai = form.openai,
     })) {
         .invalid => |invalid| {
             if (invalid.issue) |words| self.issue = words;
             _ = self.state.step(.{ .invalid = invalid.field });
             return false;
         },
-        .anthropic => null,
-        .model => |model| model,
+        .ready => |ready| ready,
     };
-    var intent: selection.Intent = .{ .store = if (self.target.slice().len == 0) self.selectors.store else self.target.slice(), .model = model };
-    if (key.len == 0) {
-        intent.provider = "openai";
-        self.run.frozen = .{ .set_default = false, .intent = intent, .setup = .reuse };
-        return true;
-    }
-    const change: host_start.ConnectionChange = switch (self.state.destination) {
-        .anthropic => .{ .anthropic = key },
-        .custom => .{ .add = .{ .label = "Custom", .base_url = form.base.text(), .credential = .{ .pasted_key = key }, .dialect = .@"openai-responses/2" } },
-        .builtin => if (form.openai.revision) |revision|
-            .{ .edit = .{ .expected = revision, .patch = .{ .credential = .{ .pasted_key = key } } } }
-        else
-            .{ .standard_openai = key },
+    self.run.frozen = .{
+        .set_default = answer.set_default,
+        .intent = .{ .store = if (self.target.slice().len == 0) self.selectors.store else self.target.slice(), .provider = answer.provider, .model = answer.model },
+        .setup = answer.setup,
     };
-    self.run.frozen = .{ .set_default = self.state.setup().set_default and self.state.setup().anthropic, .intent = intent, .setup = .{ .save = .{
-        .name = if (self.state.destination == .builtin) form.openai.name else null,
-        .change = change,
-    } } };
     return true;
 }
 
@@ -615,7 +594,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 fn pasteEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !bool {
-    if (self.state.setup().anthropic and self.state.current() == .api and self.paste != .ignore) {
+    if (self.state.setup().form == .anthropic and self.state.current() == .api and self.paste != .ignore) {
         const focused = self.layout.drawn.shown().activeField(self.state, self.task.thread != null) == .key;
         const paste = @import("panel_editor.zig").KeyPaste.check(input, self.paste == .field, focused, &self.issue);
         if (paste == .cancel) if (self.form) |form| form.value.wipeKey();
@@ -803,7 +782,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const title: []const u8 = switch (self.state.current()) {
         .account => if (self.state.setup().set_default) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
-        .api => if (self.state.setup().anthropic) "Connect to Anthropic" else "Connect with an API key",
+        .api => if (self.state.setup().form == .anthropic) "Connect to Anthropic" else "Connect with an API key",
         .browser => "Continue in your browser",
         .device => "Use a device code",
         .stopping => "Stopping sign-in",
@@ -838,12 +817,13 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             if (self.form) |mapped| {
                 const form = mapped.value;
                 const field_width = Panel.valueWidth(room) -| 1;
-                if (self.state.setup().anthropic) {
+                if (self.state.setup().form == .anthropic) {
                     try appendEditor(&rows, ctx, Form.label(.key), &form.key, .key, field_width, "Paste your Anthropic API key");
                 } else {
-                    if (self.state.destination == .custom) try appendEditor(&rows, ctx, Form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
+                    const custom = self.state.offers(.base);
+                    if (custom) try appendEditor(&rows, ctx, Form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
                     try appendEditor(&rows, ctx, Form.label(.key), &form.key, .key, field_width, if (form.openai.reusable) "Existing source (type to replace)" else "Paste your API key");
-                    try appendEditor(&rows, ctx, Form.label(.model), &form.model, .model, field_width, if (self.state.destination == .custom) "Required for custom services" else @import("product_defaults.zig").recommended_model);
+                    try appendEditor(&rows, ctx, Form.label(.model), &form.model, .model, field_width, if (custom) "Required for custom services" else @import("product_defaults.zig").recommended_model);
                 }
                 try button(&buttons, a, "Connect", .connect, .connect);
             }

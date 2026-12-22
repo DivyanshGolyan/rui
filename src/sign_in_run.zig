@@ -12,16 +12,10 @@ pub const Activation = struct {
     default_failed: bool = false,
     launch: ?host_launch.Result = null,
 };
-const Name = @import("connection_name.zig").Name;
 pub const Frozen = struct {
     set_default: bool = true,
     intent: selection.Intent,
-    setup: union(enum) {
-        account: core.Provider,
-        reuse,
-        save: struct { name: ?Name = null, change: host_start.ConnectionChange },
-        recheck,
-    },
+    setup: @import("sign_in_freeze.zig").Setup,
 };
 pub const Host = union(landing.Host) { failed: anyerror, active: Activation };
 pub const Settled = struct { landing: landing.Landing, connected: ?Activation };

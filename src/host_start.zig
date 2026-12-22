@@ -10,6 +10,7 @@ const launch_readiness = @import("launch_readiness.zig");
 const cli_args = @import("cli_args.zig");
 const providers = @import("providers.zig");
 const served_connection = @import("connection.zig");
+const connection_form = @import("connection_form.zig");
 const protocol = @import("protocol.zig");
 const api_key = @import("api_key.zig");
 const provider_login = @import("provider_login.zig");
@@ -335,7 +336,7 @@ fn newConnectionKeyPath(init: std.process.Init, gpa: std.mem.Allocator, parent: 
     return std.fmt.allocPrint(gpa, "{s}/.{s}-{s}.key", .{ parent, name, std.fmt.bytesToHex(random, .lower) });
 }
 
-pub const SavedRevision = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+pub const SavedRevision = connection_form.SavedRevision;
 
 pub const SavedConnection = struct {
     name: served_connection.Name,
@@ -487,37 +488,12 @@ fn readSavedConnectionSettings(init: std.process.Init, dir: []const u8, scratch:
     return settings;
 }
 
-pub const CredentialEdit = union(enum) {
-    keyless,
-    pasted_key: []const u8,
-    file: []const u8,
-    environment: []const u8,
-    command: []const u8,
-};
-
-pub const ConnectionPatch = struct {
-    label: ?[]const u8 = null,
-    base_url: ?[]const u8 = null,
-    credential: ?CredentialEdit = null,
-    dialect: ?protocol.Codec = null,
-    catalog_provider: union(enum) { keep, clear, set: []const u8 } = .keep,
-};
+pub const CredentialEdit = connection_form.CredentialEdit;
+pub const ConnectionPatch = connection_form.ConnectionPatch;
 
 const anthropic_preset = @embedFile("connection_presets/anthropic.json");
 
-pub const ConnectionChange = union(enum) {
-    standard_openai: []const u8,
-    anthropic: []const u8,
-    add: struct {
-        label: []const u8,
-        base_url: []const u8,
-        credential: CredentialEdit,
-        dialect: protocol.Codec,
-        catalog_provider: ?[]const u8 = null,
-    },
-    edit: struct { expected: SavedRevision, patch: ConnectionPatch },
-    remove: SavedRevision,
-};
+pub const ConnectionChange = connection_form.ConnectionChange;
 
 pub const PublicationCheck = struct {
     name: served_connection.Name,
@@ -1128,11 +1104,7 @@ fn connectionReadiness(init: std.process.Init, served: *const served_connection.
     return .configured;
 }
 
-pub const OpenAiForm = struct {
-    name: ?served_connection.Name = openai_name,
-    revision: ?SavedRevision = null,
-    reusable: bool = false,
-};
+pub const OpenAiForm = connection_form.OpenAiForm;
 
 fn standardOpenAi(connection: *const served_connection.Connection) bool {
     const format = connection.endpointFor(.responses) orelse return false;
@@ -1140,6 +1112,10 @@ fn standardOpenAi(connection: *const served_connection.Connection) bool {
     var buffer: [providers.Connected.max_url_bytes]u8 = undefined;
     const resolved = served_connection.resolveEndpoint(connection, format, &buffer) catch return false;
     return std.mem.eql(u8, resolved.url, openai_endpoint);
+}
+
+pub fn requireReusableOpenAi(init: std.process.Init, dir: []const u8) !void {
+    if (!(try openAiForm(init, dir)).reusable) return error.ConnectionSuperseded;
 }
 
 pub fn openAiForm(init: ?std.process.Init, dir: []const u8) !OpenAiForm {
