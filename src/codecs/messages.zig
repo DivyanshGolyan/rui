@@ -548,7 +548,11 @@ const Phase = enum(u8) {
                 .content_block_stop => .between_blocks,
                 else => null,
             },
-            .stopping => if (event == .message_stop) .stopped else null,
+            .stopping => switch (event) {
+                .message_delta => .stopping,
+                .message_stop => .stopped,
+                else => null,
+            },
             .stopped => null,
         };
     }
@@ -606,8 +610,9 @@ fn normalizeEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8,
         },
         .content_block_stop => return blockStop(stream, scan, out),
         .message_delta => {
+            const stopping = stream.phase == .stopping;
             try messageDelta(stream, scan, data);
-            if (stream.next_index != 0 or stream.stop != .end_turn or stream.operation != .assistant_response) return false;
+            if (stopping or stream.phase != .stopping or stream.next_index != 0 or stream.stop != .end_turn or stream.operation != .assistant_response) return false;
             out.literal("{\"type\":\"text\"}");
             return true;
         },
@@ -738,7 +743,7 @@ fn blockStop(stream: *Stream, scan: *const Scan, out: *codec_abi.Normalized) any
 fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!void {
     const next = stream.phase.next(.message_delta) orelse return orderError(stream);
     const stop_member = try scan.value(.delta_stop_reason).required();
-    if (stop_member.kind != .string) return reasonError(.expected_json_string);
+    if (try stop_member.optionalString() == null) return messageUsage(stream, scan);
     const word = stop_member.decoded() orelse "";
     const stop: Stop = switch (std.meta.stringToEnum(Stop, word) orelse .other) {
         .none => .other,
@@ -749,13 +754,18 @@ fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!v
         details.category = try detailCopy(Buffer(max_category_bytes), data, scan, .stop_details_category);
         details.explanation = try detailCopy(Buffer(max_explanation_bytes), data, scan, .stop_details_explanation);
     }
+    if (stream.phase == .stopping and stream.stop != stop) return reasonError(.contradictory_provider_output);
+    try messageUsage(stream, scan);
     stream.stop = stop;
+    stream.details = details;
+    stream.phase = next;
+}
+
+fn messageUsage(stream: *Stream, scan: *const Scan) anyerror!void {
     stream.input = countOr(scan.value(.usage_input), stream.input);
     stream.cache_write = countOr(scan.value(.usage_cache_write), stream.cache_write);
     stream.cache_read = countOr(scan.value(.usage_cache_read), stream.cache_read);
-    stream.output = countOr(try scan.value(.usage_output).once(), null);
-    stream.details = details;
-    stream.phase = next;
+    stream.output = countOr(try scan.value(.usage_output).once(), stream.output);
 }
 
 fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slot) anyerror!?Buf {
@@ -1346,6 +1356,30 @@ test "Messages usage takes the latest cumulative counts and defaults only option
     }
 }
 
+test "Messages deltas update usage until the message stops and settle its stop reason once" {
+    const Delta = struct { stop: []const u8, usage: []const u8, whole: bool = false, outcome: []const u8 = accepted };
+    const cases = [_]struct { deltas: []const Delta, want: codec_abi.Usage }{
+        .{ .deltas = &.{ .{ .stop = "null", .usage = "{\"output_tokens\":4}" }, .{ .stop = "\"end_turn\"", .usage = "{\"output_tokens\":7}", .whole = true } }, .want = .{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 7 } },
+        .{ .deltas = &.{ .{ .stop = "\"end_turn\"", .usage = "{\"output_tokens\":4}", .whole = true }, .{ .stop = "null", .usage = "{\"input_tokens\":0,\"output_tokens\":7}" } }, .want = .{ .uncached = 0, .cache_read = 0, .cache_write = 0, .output = 7 } },
+        .{ .deltas = &.{ .{ .stop = "\"end_turn\"", .usage = "{\"output_tokens\":7}", .whole = true }, .{ .stop = "\"end_turn\"", .usage = "{}" } }, .want = .{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 7 } },
+        .{ .deltas = &.{ .{ .stop = "\"end_turn\"", .usage = "{\"output_tokens\":7}", .whole = true }, .{ .stop = "\"tool_use\"", .usage = "{}", .whole = true, .outcome = contradictory } }, .want = .{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 7 } },
+    };
+    for (cases) |case| {
+        var stream = begin(.assistant_response);
+        var scratch: InterpretScratch = .{};
+        var out: codec_abi.Normalized = .{};
+        normalize(&stream, &scratch, probes_at_0[0], &out);
+        for (case.deltas) |delta| {
+            var buf: [160]u8 = undefined;
+            normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{s}}},\"usage\":{s}}}", .{ delta.stop, delta.usage }), &out);
+            try std.testing.expectEqualStrings(delta.outcome, streamOutcome(&out));
+            try std.testing.expectEqual(delta.whole, out.whole);
+        }
+        normalize(&stream, &scratch, probes_at_0[5], &out);
+        try std.testing.expectEqual(case.want, interpretEvent(&stream, &scratch, out.slice()[0].literal).what.completed.usage.report.counts);
+    }
+}
+
 test "Messages empty turns yield one partless message only for a blockless end_turn" {
     const p = probes_at_0;
     const cases = [_]struct { operation: codec_abi.Operation = .assistant_response, blocks: []const []const u8, stop: []const u8, empty: bool }{
@@ -1382,7 +1416,7 @@ test "CM-79 each stream event is accepted only in the phase that allows it, and 
         .{ .prefix = &.{p[0]}, .probes = &probes_at_0, .expect = .{ contradictory, accepted, contradictory, contradictory, accepted, contradictory, accepted, accepted } },
         .{ .prefix = &.{ p[0], p[1] }, .probes = &probes_at_0, .expect = .{ contradictory, contradictory, accepted, accepted, contradictory, contradictory, accepted, accepted } },
         .{ .prefix = &.{ p[0], p[1], p[3] }, .probes = &probes_at_1, .expect = .{ contradictory, accepted, contradictory, contradictory, accepted, contradictory, accepted, accepted } },
-        .{ .prefix = &.{ p[0], p[4] }, .probes = &probes_at_0, .expect = .{ contradictory, contradictory, contradictory, contradictory, contradictory, accepted, accepted, accepted } },
+        .{ .prefix = &.{ p[0], p[4] }, .probes = &probes_at_0, .expect = .{ contradictory, contradictory, contradictory, contradictory, accepted, accepted, accepted, accepted } },
         .{ .prefix = &.{ p[0], p[4], p[5] }, .probes = &probes_at_0, .expect = .{ late, late, late, late, late, late, accepted, accepted } },
     };
     for (rows) |row| {
