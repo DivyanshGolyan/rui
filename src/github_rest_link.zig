@@ -27,7 +27,7 @@ const Iterator = struct {
     }
 };
 
-fn pageNumber(comptime T: type, text: []const u8) ?T {
+fn positiveNumber(comptime T: type, text: []const u8) ?T {
     if (text.len == 0) return null;
     for (text) |c| if (!std.ascii.isDigit(c)) return null;
     const number = std.fmt.parseUnsigned(T, text, 10) catch return null;
@@ -39,19 +39,48 @@ pub const Continuation = union(enum) {
     sequential: usize,
 };
 
-pub fn validate(header: []const u8, request_path: []const u8, repository_id: ?u64, continuation: Continuation) error{InvalidLink}!bool {
-    const named_path = std.mem.cutPrefix(u8, request_path, "/repos/") orelse return error.InvalidLink;
-    const request_query = std.mem.indexOfScalar(u8, named_path, '?') orelse return error.InvalidLink;
-    const owner_end = std.mem.indexOfScalar(u8, named_path[0..request_query], '/') orelse return error.InvalidLink;
-    const repo_end = std.mem.indexOfScalarPos(u8, named_path[0..request_query], owner_end + 1, '/') orelse return error.InvalidLink;
-    const repository = named_path[0..repo_end];
-    const operation = named_path[repo_end..request_query];
-    const filters = named_path[request_query + 1 ..];
-    var id_buffer: [20]u8 = undefined;
-    const canonical_id = if (repository_id) |id|
-        if (id != 0) std.fmt.bufPrint(&id_buffer, "{d}", .{id}) catch unreachable else null
-    else
-        null;
+pub const Repository = struct {
+    name: ?[]const u8 = null,
+    id: ?u64 = null,
+
+    pub fn prefix(resource: []const u8) ?[]const u8 {
+        const path = resource[0 .. std.mem.indexOfScalar(u8, resource, '?') orelse resource.len];
+        var parts = std.mem.splitScalar(u8, std.mem.cutPrefix(u8, path, "/") orelse return null, '/');
+        const kind = parts.next() orelse return null;
+        if (std.mem.eql(u8, kind, "repos")) {
+            if ((parts.next() orelse return null).len == 0) return null;
+        } else if (!std.mem.eql(u8, kind, "repositories")) return null;
+        if ((parts.next() orelse return null).len == 0) return null;
+        return path[0 .. parts.index orelse path.len];
+    }
+
+    pub fn matches(self: Repository, path: []const u8) bool {
+        if (std.mem.cutPrefix(u8, path, "/repos/")) |name| return std.ascii.eqlIgnoreCase(name, self.name orelse return false);
+        const id = numericId(path) orelse return false;
+        return self.id == id;
+    }
+
+    pub fn numericId(path: []const u8) ?u64 {
+        const number = std.mem.cutPrefix(u8, path, "/repositories/") orelse return null;
+        if (number.len == 0 or number[0] == '0') return null;
+        return positiveNumber(u64, number);
+    }
+};
+
+pub const Aliases = struct {
+    redirected: ?[]const u8 = null,
+    id: ?u64 = null,
+};
+
+pub fn validate(header: []const u8, request_path: []const u8, aliases: Aliases, continuation: Continuation) error{InvalidLink}!bool {
+    const path, const filters = std.mem.cutScalar(u8, request_path, '?') orelse return error.InvalidLink;
+    const original = Repository.prefix(path) orelse return error.InvalidLink;
+    const operation = path[original.len..];
+    if (operation.len == 0) return error.InvalidLink;
+    const resource = aliases.redirected orelse original;
+    const id = Repository.numericId(resource);
+    if (id != null and aliases.id != null and id != aliases.id) return error.InvalidLink;
+    const repository: Repository = .{ .name = std.mem.cutPrefix(u8, resource, "/repos/"), .id = id orelse aliases.id };
 
     var entries: Iterator = .{ .remaining = header };
     var has_next = false;
@@ -59,13 +88,7 @@ pub fn validate(header: []const u8, request_path: []const u8, repository_id: ?u6
     while (try entries.next()) |entry| {
         const query = std.mem.indexOfScalar(u8, entry.target, '?') orelse return error.InvalidLink;
         const linked_repo = std.mem.cutSuffix(u8, entry.target[0..query], operation) orelse return error.InvalidLink;
-        const same_repo = if (std.mem.cutPrefix(u8, linked_repo, "/repos/")) |name|
-            std.ascii.eqlIgnoreCase(name, repository)
-        else if (std.mem.cutPrefix(u8, linked_repo, "/repositories/")) |id|
-            if (canonical_id) |expected| std.mem.eql(u8, id, expected) else false
-        else
-            false;
-        if (!same_repo) return error.InvalidLink;
+        if (!repository.matches(linked_repo)) return error.InvalidLink;
         const number = matchingPage(entry.target[query + 1 ..], filters) orelse return error.InvalidLink;
         switch (continuation) {
             .bounded_probe => {
@@ -95,7 +118,7 @@ fn matchingPage(query: []const u8, expected: []const u8) ?usize {
     while (parts.next()) |part| {
         if (std.mem.startsWith(u8, part, "page=")) {
             if (page != null) return null;
-            page = pageNumber(usize, part[5..]) orelse return null;
+            page = positiveNumber(usize, part[5..]) orelse return null;
             continue;
         }
         var filters = std.mem.splitScalar(u8, expected, '&');
@@ -145,7 +168,7 @@ fn expectLink(operation: []const u8, serialized: []const u8, continuation: Conti
     defer a.free(request);
     const header = try std.fmt.allocPrint(a, "<{s}{s}{s}?{s}>; rel=\"{s}\"", .{ origin, repo, operation, query, relation });
     defer a.free(header);
-    try std.testing.expectEqual(expected, validate(header, request, id, continuation));
+    try std.testing.expectEqual(expected, validate(header, request, .{ .id = id }, continuation));
 }
 
 test "PRW-6 every REST pagination endpoint requires the request origin, repository, operation and filters" {
@@ -234,7 +257,7 @@ test "PRW-6 every REST pagination endpoint requires the request origin, reposito
         defer a.free(request);
         const link = try std.fmt.allocPrint(a, "<{s}{s}{s}?{s}>; rel=\"next\"", .{ origin, named, case.operation, case.query });
         defer a.free(link);
-        try std.testing.expectError(reject, validate(link, request, id, case.continuation));
+        try std.testing.expectError(reject, validate(link, request, .{ .id = id }, case.continuation));
     }
 }
 
@@ -262,7 +285,26 @@ test "PRW-6 bounded probes and sequential reads interpret continuation within th
         .{ .links = "", .probe = error.InvalidLink, .sequential = error.InvalidLink },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.probe, validate(case.links, request, 10, .bounded_probe));
-        try std.testing.expectEqual(case.sequential, validate(case.links, request, 10, .{ .sequential = 4 }));
+        try std.testing.expectEqual(case.probe, validate(case.links, request, .{ .id = 10 }, .bounded_probe));
+        try std.testing.expectEqual(case.sequential, validate(case.links, request, .{ .id = 10 }, .{ .sequential = 4 }));
     }
+}
+
+test "GitHub GET redirects keep links scoped to the responding repository, operation and filters" {
+    const path = "/repos/old/name/issues?state=open&page=1";
+    const named = "/repos/new/name";
+    const numeric = "/repositories/44";
+    const origin = "<https://api.github.com";
+    const next = "/issues?state=open&page=2>; rel=\"next\"";
+    const Row = struct { aliases: Aliases, link: []const u8, want: error{InvalidLink}!bool };
+    for ([_]Row{
+        .{ .aliases = .{ .redirected = named }, .link = origin ++ named ++ next, .want = true },
+        .{ .aliases = .{ .redirected = numeric }, .link = origin ++ numeric ++ next, .want = true },
+        .{ .aliases = .{ .redirected = named, .id = 44 }, .link = origin ++ numeric ++ next, .want = true },
+        .{ .aliases = .{ .redirected = numeric, .id = 45 }, .link = origin ++ numeric ++ next, .want = error.InvalidLink },
+        .{ .aliases = .{ .redirected = named }, .link = origin ++ "/repos/other/name" ++ next, .want = error.InvalidLink },
+        .{ .aliases = .{ .redirected = numeric }, .link = origin ++ "/repositories/45" ++ next, .want = error.InvalidLink },
+        .{ .aliases = .{ .redirected = named }, .link = origin ++ named ++ "/pulls?state=open&page=2>; rel=\"next\"", .want = error.InvalidLink },
+        .{ .aliases = .{ .redirected = named }, .link = origin ++ named ++ "/issues?state=closed&page=2>; rel=\"next\"", .want = error.InvalidLink },
+    }) |row| try std.testing.expectEqual(row.want, validate(row.link, path, row.aliases, .{ .sequential = 1 }));
 }

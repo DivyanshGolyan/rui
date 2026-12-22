@@ -1,5 +1,6 @@
 const std = @import("std");
 const http = @import("http");
+const Reply = @import("github_reply.zig").Reply;
 const watch = @import("github_pr_watch.zig");
 const descriptor = @import("github_pr_watch_descriptor.zig");
 const secrets = @import("secret_value.zig");
@@ -9,7 +10,9 @@ pub const Cancel = *const std.atomic.Value(bool);
 pub const Deadline = std.Io.Clock.Timestamp;
 const max_helper_output = 64 * 1024;
 const max_token = 4096;
-pub const max_body = 2 * 1024 * 1024;
+pub const Response = @import("github_response.zig");
+const Cache = @import("github_rest_cache.zig");
+pub const max_body = Response.max_body;
 pub const max_accounts = 100;
 pub const max_login_bytes = descriptor.max_login_bytes;
 
@@ -203,46 +206,38 @@ fn mergeQueueBody(allocator: std.mem.Allocator, pr: watch.PrKey) ![]u8 {
     }, .{});
 }
 
-pub const Response = struct {
-    status: u16,
-    body: []u8,
-    etag: ?[]u8 = null,
-    link: ?[]u8 = null,
-    retry_after: ?[]u8 = null,
-    rate_remaining: ?[]u8 = null,
-    rate_reset: ?[]u8 = null,
-
-    pub fn deinit(self: *Response, allocator: std.mem.Allocator) void {
-        secrets.wipeAndFree(allocator, self.body, .fromByteUnits(@alignOf(u8)), @returnAddress());
-        inline for (.{ "etag", "link", "retry_after", "rate_remaining", "rate_reset" }) |field| {
-            if (@field(self, field)) |value| {
-                secrets.wipeAndFree(allocator, value, .fromByteUnits(@alignOf(u8)), @returnAddress());
-            }
-        }
-        self.* = undefined;
-    }
-};
-
 const Receiver = struct {
     allocator: std.mem.Allocator,
     response: *Response,
+    location: ?[]u8 = null,
     failed: bool = false,
     pub fn observe(self: *Receiver, _: *http.Stream, event: http.Event) http.Verdict {
         switch (event) {
             .head => |head| if (head.kind == .final) {
                 self.response.status = head.status;
                 for (head.fields) |field| {
-                    const dest: ?*?[]u8 = if (std.ascii.eqlIgnoreCase(field.name, "etag")) &self.response.etag else if (std.ascii.eqlIgnoreCase(field.name, "link")) &self.response.link else if (std.ascii.eqlIgnoreCase(field.name, "retry-after")) &self.response.retry_after else if (std.ascii.eqlIgnoreCase(field.name, "x-ratelimit-remaining")) &self.response.rate_remaining else if (std.ascii.eqlIgnoreCase(field.name, "x-ratelimit-reset")) &self.response.rate_reset else null;
-                    if (dest) |slot| {
-                        if (slot.* != null or field.value.len > 8192) {
-                            self.failed = true;
-                            return .refuse;
-                        }
-                        slot.* = self.allocator.dupe(u8, field.value) catch {
-                            self.failed = true;
-                            return .refuse;
-                        };
+                    const slot = if (std.ascii.eqlIgnoreCase(field.name, "location"))
+                        &self.location
+                    else if (std.ascii.eqlIgnoreCase(field.name, "etag"))
+                        &self.response.etag
+                    else if (std.ascii.eqlIgnoreCase(field.name, "link"))
+                        &self.response.link
+                    else if (std.ascii.eqlIgnoreCase(field.name, "retry-after"))
+                        &self.response.retry_after
+                    else if (std.ascii.eqlIgnoreCase(field.name, "x-ratelimit-remaining"))
+                        &self.response.rate_remaining
+                    else if (std.ascii.eqlIgnoreCase(field.name, "x-ratelimit-reset"))
+                        &self.response.rate_reset
+                    else
+                        continue;
+                    if (slot.* != null or field.value.len > 8192) {
+                        self.failed = true;
+                        return .refuse;
                     }
+                    slot.* = self.allocator.dupe(u8, field.value) catch {
+                        self.failed = true;
+                        return .refuse;
+                    };
                 }
             },
             else => {},
@@ -253,22 +248,22 @@ const Receiver = struct {
 
 const github_origin = "https://api.github.com";
 
-pub fn get(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel) !Response {
-    return getAt(allocator, io, secret, endpoint, etag, deadline, cancel, github_origin, http.proxyFromEnvironment());
+pub fn get(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, fetch: ?*Cache.Fetch, deadline: Deadline, cancel: Cancel) !Response {
+    return getAt(allocator, io, secret, endpoint, fetch, deadline, cancel, github_origin, http.proxyFromEnvironment());
 }
 
 pub const getForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) getLoopback else {};
 
-fn getLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
+fn getLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, fetch: ?*Cache.Fetch, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
     try @import("github_watch_origin.zig").validateLoopback(origin);
-    return getAt(allocator, io, secret, endpoint, etag, deadline, cancel, origin, null);
+    return getAt(allocator, io, secret, endpoint, fetch, deadline, cancel, origin, null);
 }
 
-fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
+fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, fetch: ?*Cache.Fetch, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
     try check(io, deadline, cancel);
     var buffer: Endpoint.PathBuffer = undefined;
     const suffix = try endpoint.path(&buffer);
-    return send(allocator, io, secret, origin, suffix, .{ .get = etag }, deadline, cancel, proxy);
+    return send(allocator, io, secret, origin, suffix, .{ .get = fetch }, deadline, cancel, proxy);
 }
 
 const ReviewThreads = struct {
@@ -476,44 +471,79 @@ test "a GitHub request sends its fixed fields, a GET its validator only when it 
     }
 }
 
-fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin: []const u8, suffix: []const u8, request: Request, deadline: Deadline, cancel: Cancel, proxy: ?http.Proxy) !Response {
-    const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, suffix });
-    defer allocator.free(url);
+const Read = union(enum) {
+    get: ?*Cache.Fetch,
+    graphql: []const u8,
+
+    fn request(self: Read) Request {
+        return switch (self) {
+            .get => |fetch| .{ .get = if (fetch) |f| f.validator() else null },
+            .graphql => |body| .{ .graphql = body },
+        };
+    }
+};
+
+fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin: []const u8, suffix: []const u8, read: Read, deadline: Deadline, cancel: Cancel, proxy: ?http.Proxy) !Response {
     const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{secret.bytes});
     defer {
         secrets.wipeAndFree(allocator, auth, .fromByteUnits(@alignOf(u8)), @returnAddress());
     }
-    var response: Response = .{ .status = 0, .body = try allocator.alloc(u8, max_body) };
-    errdefer response.deinit(allocator);
+    const body = try allocator.alloc(u8, max_body);
+    defer secrets.wipeAndFree(allocator, body, .fromByteUnits(1), @returnAddress());
     var client: http.Client = undefined;
     try client.init(allocator, io, .{ .stream_capacity = 1, .inactivity_ns = 30 * std.time.ns_per_s, .connect_timeout_ns = 10 * std.time.ns_per_s, .proxy = proxy });
     defer client.deinit();
-    const target = try client.addEndpoint(url);
-    const planned = try request.plan(auth);
+    var path = suffix;
+    var next: Reply.PathBuffer = undefined;
+    var hops: usize = 0;
+    while (true) : (hops += 1) {
+        try check(io, deadline, cancel);
+        var buffer: [http.max_url_bytes]u8 = undefined;
+        const url = std.fmt.bufPrint(&buffer, "{s}{s}", .{ origin, path }) catch return error.InvalidUrl;
+        var response: Response = .{ .status = 0, .body = &.{} };
+        errdefer response.deinit(allocator);
+        var receiver: Receiver = .{ .allocator = allocator, .response = &response };
+        defer if (receiver.location) |value| secrets.wipeAndFree(allocator, value, .fromByteUnits(1), @returnAddress());
+        const planned = try read.request().plan(auth);
+        const len = try exchange(&client, try client.addEndpoint(url), &planned, body, &receiver, io, deadline, cancel);
+        if (read == .get) {
+            const reply: Reply = .{ .status = response.status };
+            if (try reply.redirect(url, receiver.location, hops, &next)) |redirect| {
+                if (@import("github_observation.zig").reflects(secret.bytes, &.{redirect})) return error.InvalidResponse;
+                if (read.get) |fetch| fetch.follow(redirect);
+                path = redirect;
+                response.deinit(allocator);
+                continue;
+            }
+        }
+        if (hops != 0) {
+            if (@import("github_rest_link.zig").Repository.prefix(path)) |repo| response.redirected_repo = try allocator.dupe(u8, repo);
+        }
+        response.body = try allocator.dupe(u8, body[0..len]);
+        return response;
+    }
+}
+
+fn exchange(client: *http.Client, target: http.Endpoint, planned: *const Request.Plan, body: []u8, receiver: *Receiver, io: std.Io, deadline: Deadline, cancel: Cancel) !usize {
     var stream: http.Stream = .idle;
     try client.prepare(&stream, .{
         .endpoint = target,
         .method = planned.method,
         .fields = planned.sent(),
         .body = .{ .bytes = planned.body },
-        .sink = .{ .buffer = response.body },
+        .sink = .{ .buffer = body },
     });
     defer {
         client.cancel(&stream);
         stream.deinit();
     }
     client.launch(&stream);
-    var receiver: Receiver = .{ .allocator = allocator, .response = &response };
     while (true) {
         try check(io, deadline, cancel);
-        try client.drive(&receiver);
+        try client.drive(receiver);
         if (client.nextFinished()) |_| {
-            if (receiver.failed or stream.end().?.cause != .complete or response.status == 0) return error.RequestFailed;
-            const len: usize = @intCast(stream.responseLength());
-            const exact = try allocator.dupe(u8, response.body[0..len]);
-            secrets.wipeAndFree(allocator, response.body, .fromByteUnits(@alignOf(u8)), @returnAddress());
-            response.body = exact;
-            return response;
+            if (receiver.failed or stream.end().?.cause != .complete or receiver.response.status == 0) return error.RequestFailed;
+            return @intCast(stream.responseLength());
         }
         const left = deadline.durationFromNow(io).raw.toMilliseconds();
         if (left <= 0) return error.Timeout;

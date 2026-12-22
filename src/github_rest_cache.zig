@@ -1,15 +1,16 @@
 const std = @import("std");
-const transport = @import("github_transport.zig");
-const Response = transport.Response;
+const Response = @import("github_response.zig");
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
 const Cache = @This();
-pub const max_bytes = 2 * transport.max_body;
+pub const max_bytes = 2 * Response.max_body;
 
 allocator: Allocator,
 owner: ?[32]u8 = null,
 entries: [32]Entry = undefined,
 len: usize = 0,
+
+const retained_fields = .{ "etag", "link", "redirected_repo" };
 
 const Entry = struct {
     path: []u8,
@@ -17,7 +18,11 @@ const Entry = struct {
     current: bool,
 
     fn size(path: Text, reply: Response) usize {
-        return path.len + reply.body.len + (if (reply.etag) |tag| tag.len else 0) + (if (reply.link) |link| link.len else 0);
+        var bytes = path.len + reply.body.len;
+        inline for (retained_fields) |field| {
+            if (@field(reply, field)) |value| bytes += value.len;
+        }
+        return bytes;
     }
 };
 
@@ -90,14 +95,34 @@ fn makeRoom(self: *Cache, size: usize) bool {
     return true;
 }
 
-pub const Read = enum { shared, fresh };
-const Request = union(enum) { reuse: Response, fetch: ?Text };
+pub const Fetch = struct {
+    cache: *Cache,
+    path: Text,
+    buffer: @import("github_reply.zig").Reply.PathBuffer = undefined,
 
-pub fn request(self: *const Cache, path: Text, read: Read) Request {
-    const i = self.find(path) orelse return .{ .fetch = null };
-    const entry = &self.entries[i];
-    if (read == .shared and entry.current) return .{ .reuse = entry.reply };
-    return .{ .fetch = entry.reply.etag };
+    pub fn validator(self: *const Fetch) ?Text {
+        const i = self.cache.find(self.path) orelse return null;
+        return self.cache.entries[i].reply.etag;
+    }
+
+    pub fn follow(self: *Fetch, target: Text) void {
+        self.cache.forget(self.path);
+        @memcpy(self.buffer[0..target.len], target);
+        self.path = self.buffer[0..target.len];
+    }
+};
+
+pub const Read = enum { shared, fresh };
+const Request = union(enum) { reuse: Response, fetch: Fetch };
+
+pub fn request(self: *Cache, path: Text, read: Read) Request {
+    if (read == .shared) {
+        if (self.find(path)) |i| {
+            const entry = &self.entries[i];
+            if (entry.current) return .{ .reuse = entry.reply };
+        }
+    }
+    return .{ .fetch = .{ .cache = self, .path = path } };
 }
 
 fn validTag(tag: Text) bool {
@@ -110,8 +135,9 @@ fn validTag(tag: Text) bool {
 pub fn copy(allocator: Allocator, reply: Response) !Response {
     var result: Response = .{ .status = reply.status, .body = try allocator.dupe(u8, reply.body) };
     errdefer result.deinit(allocator);
-    if (reply.etag) |tag| result.etag = try allocator.dupe(u8, tag);
-    if (reply.link) |link| result.link = try allocator.dupe(u8, link);
+    inline for (retained_fields) |field| {
+        if (@field(reply, field)) |value| @field(result, field) = try allocator.dupe(u8, value);
+    }
     return result;
 }
 
@@ -136,7 +162,9 @@ pub fn accept(self: *Cache, arena: Allocator, path: Text, response: *Response) !
     const tag = entry.reply.etag orelse return error.InvalidResponse;
     if (response.body.len != 0) return error.InvalidResponse;
     if (response.etag) |sent| if (!std.mem.eql(u8, tag, sent)) return error.InvalidResponse;
-    const replay = try copy(arena, entry.reply);
+    var saved = entry.reply;
+    if (response.redirected_repo) |repo| saved.redirected_repo = repo;
+    const replay = try copy(arena, saved);
     response.deinit(arena);
     response.* = replay;
     entry.current = true;
@@ -147,9 +175,14 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
     var cache = Cache.init(a);
     defer cache.clear();
     const path = "/repos/a/b/issues?page=1";
+    const moved = "/repositories/44/issues?page=1";
+    const repository = "/repositories/44";
     const weak = "W/\"first tag\"";
     const strong = "\"second\"";
     const Case = struct {
+        key: Text = path,
+        redirect: ?Text = null,
+        redirected_repo: ?Text = null,
         before: ?Text,
         status: u16,
         tag: ?Text = null,
@@ -161,7 +194,14 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
         origin: Text = "host",
     };
     for ([_]Case{
-        .{ .before = null, .status = 200, .tag = weak, .body = "first", .want = "first" },
+        .{ .redirect = moved, .before = null, .status = 200, .tag = weak, .body = "old repo", .want = "old repo", .redirected_repo = repository },
+        .{ .before = null, .status = 304, .tag = weak, .invalid = true },
+        .{ .key = "/repositories/44/issues?page=2", .before = null, .status = 304, .tag = weak, .invalid = true },
+        .{ .redirect = moved, .before = weak, .status = 304, .want = "old repo", .redirected_repo = repository },
+        .{ .before = null, .status = 200, .tag = weak, .body = "reused name", .want = "reused name" },
+        .{ .key = moved, .before = weak, .status = 304, .want = "old repo", .redirected_repo = repository },
+        .{ .before = weak, .status = 304, .want = "reused name" },
+        .{ .before = weak, .status = 200, .tag = weak, .body = "first", .want = "first" },
         .{ .before = weak, .status = 304, .want = "first" },
         .{ .before = weak, .status = 200, .tag = strong, .body = "second", .want = "second" },
         .{ .before = strong, .status = 304, .tag = strong, .want = "second" },
@@ -178,18 +218,27 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
         .{ .before = null, .status = 304, .token = "two", .login = "b", .origin = "other", .invalid = true },
     }) |case| {
         cache.bind(case.origin, case.login, case.token);
-        const tag = cache.request(path, .shared).fetch;
+        var fetch = cache.request(case.key, .shared).fetch;
+        if (case.redirect) |target| fetch.follow(target);
+        const tag = fetch.validator();
         if (case.before) |expected| try std.testing.expectEqualStrings(expected, tag.?) else try std.testing.expect(tag == null);
-        try std.testing.expect(cache.request("/repos/a/b/issues?page=2", .shared).fetch == null);
+        try std.testing.expect(cache.request("/repos/a/b/issues?page=2", .shared).fetch.validator() == null);
         var response: Response = .{ .status = case.status, .body = try a.dupe(u8, case.body), .etag = if (case.tag) |value| try a.dupe(u8, value) else null };
         defer response.deinit(a);
-        const result = cache.accept(a, path, &response);
+        if (case.status == 200) {
+            if (case.redirected_repo) |repo| response.redirected_repo = try a.dupe(u8, repo);
+        }
+        const result = cache.accept(a, fetch.path, &response);
         if (case.invalid) {
             try std.testing.expectError(error.InvalidResponse, result);
-            try std.testing.expect(cache.request(path, .shared).fetch == null);
+            try std.testing.expect(cache.request(fetch.path, .shared).fetch.validator() == null);
         } else {
             try result;
             try std.testing.expectEqualStrings(case.want, response.body);
+            if (case.redirected_repo) |repo| {
+                try std.testing.expectEqualStrings(repo, response.redirected_repo orelse return error.MissingRepository);
+                if (case.status == 200) try std.testing.expectEqual(@sizeOf(Cache) + moved.len + weak.len + case.body.len + repo.len, cache.retained());
+            } else try std.testing.expect(response.redirected_repo == null);
             try std.testing.expectEqual(if (case.status == 304) @as(u16, 200) else case.status, response.status);
         }
         cache.endPoll();
@@ -200,7 +249,7 @@ test "GitHub conditional REST cache evicts the largest representation first and 
     const a = std.testing.allocator;
     var cache = Cache.init(a);
     defer cache.clear();
-    const big = try a.alloc(u8, transport.max_body);
+    const big = try a.alloc(u8, Response.max_body);
     defer a.free(big);
     @memset(big, 'a');
     var response: Response = .{ .status = 200, .etag = try a.dupe(u8, "\"tag\""), .body = big };
@@ -211,13 +260,13 @@ test "GitHub conditional REST cache evicts the largest representation first and 
         cache.endPoll();
         try std.testing.expect(cache.retained() <= max_bytes);
     }
-    try std.testing.expect(cache.request("/small", .shared).fetch != null);
-    try std.testing.expect(cache.request("/big", .shared).fetch == null);
-    try std.testing.expect(cache.request("/medium", .shared).fetch != null);
+    try std.testing.expect(cache.request("/small", .shared).fetch.validator() != null);
+    try std.testing.expect(cache.request("/big", .shared).fetch.validator() == null);
+    try std.testing.expect(cache.request("/medium", .shared).fetch.validator() != null);
     response.body = big[0..128];
     try cache.accept(a, "/big", &response);
     try std.testing.expect(cache.request("/big", .shared) == .reuse);
-    try std.testing.expectEqualStrings("\"tag\"", cache.request("/big", .fresh).fetch.?);
+    try std.testing.expectEqualStrings("\"tag\"", cache.request("/big", .fresh).fetch.validator().?);
     cache.endPoll();
-    try std.testing.expect(cache.request("/big", .shared).fetch != null);
+    try std.testing.expect(cache.request("/big", .shared).fetch.validator() != null);
 }

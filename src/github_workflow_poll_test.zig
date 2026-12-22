@@ -44,6 +44,7 @@ const PollFixture = struct {
     runs: []const u8 = poll_test_first,
     run_count: usize = 1,
     run_link: ?[]const u8 = null,
+    redirected_repo: ?[]const u8 = null,
     rollup_response: ?[]const u8 = poll_test_rollup,
     candidate_rows: ?[]const u8 = "[" ++ poll_test_candidate ++ "]",
     candidate_link: ?[]const u8 = null,
@@ -52,8 +53,7 @@ const PollFixture = struct {
     calls: [4]usize = @splat(0),
     exact_runs: ?*[exact_limit]workflow.RunId = null,
 
-    const Reply = struct { value: Value, link: ?[]const u8 = null };
-    pub fn read(self: *PollFixture, request: Read) !?Reply {
+    pub fn read(self: *PollFixture, request: Read) !?poll.Reply {
         const bytes = switch (request) {
             .rollup => blk: {
                 self.calls[1] += 1;
@@ -90,7 +90,7 @@ const PollFixture = struct {
                 .exact_attempt => null,
             },
         };
-        return .{ .value = try std.json.parseFromSliceLeaky(Value, self.scratch, bytes, .{}), .link = link };
+        return .{ .value = try std.json.parseFromSliceLeaky(Value, self.scratch, bytes, .{}), .link = link, .redirected_repo = self.redirected_repo };
     }
 };
 
@@ -120,9 +120,13 @@ test "PRW-ACTIONS run discovery requires links scoped to its REST request" {
         try std.testing.expectEqual(.partial, result.coverage);
         try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
     }
-    for ([_][]const u8{ canonical, "<https://api.github.com/repos/Base/Repo/actions/runs" ++ filters ++ ">; rel=\"last\"" }) |link| {
+    for ([_]PollFixture{
+        .{ .scratch = a, .run_link = canonical },
+        .{ .scratch = a, .run_link = "<https://api.github.com/repos/Base/Repo/actions/runs" ++ filters ++ ">; rel=\"last\"" },
+        .{ .scratch = a, .run_link = "<https://api.github.com/repos/new/repo/actions/runs" ++ filters ++ ">; rel=\"last\"", .redirected_repo = "/repos/new/repo" },
+    }) |case| {
         var state: State = .{};
-        var fixture: PollFixture = .{ .scratch = a, .run_link = link };
+        var fixture = case;
         const result = try sample(a, &fixture, pr, head, pull, &state, &tracker);
         try std.testing.expectEqual(.complete, result.coverage);
         try std.testing.expectEqual(@as(usize, 1), result.current.len);

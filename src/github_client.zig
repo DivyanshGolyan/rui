@@ -85,19 +85,19 @@ pub const Client = struct {
         var buffer: transport.Endpoint.PathBuffer = undefined;
         const path = try endpoint.path(&buffer);
         self.cache.bind(if (test_hooks) self.origin orelse "" else "", self.login, self.secret.bytes);
-        const validator = switch (self.cache.request(path, read)) {
+        var fetch_state = switch (self.cache.request(path, read)) {
             .reuse => |saved| return Cache.copy(arena, saved),
-            .fetch => |tag| tag,
+            .fetch => |pending| pending,
         };
-        errdefer self.cache.forget(path);
+        errdefer self.cache.forget(fetch_state.path);
         try self.check(.rest);
         var response = if (test_hooks and self.origin != null)
-            try transport.getForTest(arena, self.io, self.secret, endpoint, validator, self.deadline, self.cancel, self.origin.?)
+            try transport.getForTest(arena, self.io, self.secret, endpoint, &fetch_state, self.deadline, self.cancel, self.origin.?)
         else
-            try transport.get(arena, self.io, self.secret, endpoint, validator, self.deadline, self.cancel);
+            try transport.get(arena, self.io, self.secret, endpoint, &fetch_state, self.deadline, self.cancel);
         errdefer response.deinit(arena);
         try self.inspect(.rest, response);
-        try self.cache.accept(arena, path, &response);
+        try self.cache.accept(arena, fetch_state.path, &response);
         return response;
     }
 

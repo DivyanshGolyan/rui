@@ -507,3 +507,60 @@ test "GitHub conditional REST polls revalidate every page and deliver only the c
     };
     try PollPeer.exercise(Scenario, 8, Scenario.checkReplies);
 }
+
+test "GitHub conditional REST redirects revalidate only the address that answered" {
+    const Scenario = struct {
+        const original = "/repos/a/b/issues?page=1";
+        const moved = "/repositories/44/issues?page=1";
+        const other = "/repositories/45/issues?page=1";
+        const tag = "\"same-tag\"";
+        const Hop = struct { path: Text, validator: Text = "", status: u16, location: ?Text = null, body: Text = "" };
+        const hops = [_]Hop{
+            .{ .path = original, .status = 301, .location = moved },
+            .{ .path = moved, .status = 200, .body = "moved" },
+            .{ .path = original, .status = 301, .location = moved },
+            .{ .path = moved, .validator = tag, .status = 304 },
+            .{ .path = original, .status = 200, .body = "reused" },
+            .{ .path = original, .validator = tag, .status = 302, .location = other },
+            .{ .path = other, .status = 304 },
+            .{ .path = original, .status = 307, .location = moved },
+            .{ .path = moved, .validator = tag, .status = 304 },
+        };
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (stream.index >= hops.len) return peer.respond(stream, 400, "");
+            const hop = hops[stream.index];
+            if (hop.location) |location| return peer.respondHeaders(stream, hop.status, "", &.{.{ .name = "location", .value = location }});
+            peer.respondHeaders(stream, hop.status, hop.body, &.{.{ .name = "etag", .value = tag }});
+        }
+
+        fn checkReplies(peer: *Peer) !void {
+            for (peer.streams.items, hops) |stream, hop| {
+                try std.testing.expectEqualStrings(hop.path, stream.path.items);
+                try std.testing.expectEqualStrings(hop.validator, stream.if_none_match.items);
+            }
+        }
+
+        fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            const a = std.testing.allocator;
+            const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
+            const url = self.peer.url();
+            var limits: Limits = .{};
+            var cache = Cache.init(a);
+            defer cache.clear();
+            var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = a, .origin = url[0 .. url.len - "/v1/responses".len] };
+            for ([_]?Text{ "moved", "moved", "reused", null, "moved" }) |expected| {
+                defer client.endPoll();
+                const result = client.get(a, .{ .resource = original });
+                if (expected) |body| {
+                    var response = try result;
+                    defer response.deinit(a);
+                    try std.testing.expectEqualStrings(body, response.body);
+                    if (std.mem.eql(u8, body, "moved")) try std.testing.expectEqualStrings("/repositories/44", response.redirected_repo orelse return error.MissingRepository);
+                } else try std.testing.expectError(error.InvalidResponse, result);
+            }
+        }
+    };
+    try PollPeer.exercise(Scenario, Scenario.hops.len, Scenario.checkReplies);
+}

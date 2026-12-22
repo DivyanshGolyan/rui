@@ -50,7 +50,8 @@ pub const Pages = struct {
         var reply: transport.Response = try client.get(self.arena, .{ .resource = path });
         defer reply.deinit(self.arena);
         const repo = try decode(struct { id: u64, full_name: Text }, self.arena, reply);
-        if (repo.id == 0 or !std.ascii.eqlIgnoreCase(repo.full_name, path["/repos/".len..])) return invalid;
+        const repository: link.Repository = .{ .name = repo.full_name, .id = repo.id };
+        if (repo.id == 0 or !repository.matches(reply.redirected_repo orelse path)) return invalid;
         return repo.id;
     }
 
@@ -64,8 +65,11 @@ pub const Pages = struct {
         const rows = try decode([]const T, arena, reply);
         if (rows.len > link.page_size) return invalid;
         if (reply.link) |header| {
-            if (self.repository_id == null and std.mem.indexOf(u8, header, "/repositories/") != null) self.repository_id = try self.repositoryId(client);
-            self.done = !try link.validate(header, path, self.repository_id, .{ .sequential = self.page });
+            if (self.repository_id == null) {
+                if (reply.redirected_repo) |repo| self.repository_id = link.Repository.numericId(repo);
+                if (self.repository_id == null and std.mem.indexOf(u8, header, "/repositories/") != null) self.repository_id = try self.repositoryId(client);
+            }
+            self.done = !try link.validate(header, path, .{ .redirected = reply.redirected_repo, .id = self.repository_id }, .{ .sequential = self.page });
             if (!self.done and rows.len == 0) return invalid;
         } else self.done = rows.len < link.page_size;
         self.page += 1;
@@ -77,6 +81,7 @@ const Fixture = struct {
     body: Text = "[]",
     header: ?Text = null,
     metadata: ?Text = null,
+    redirected_repo: ?Text = null,
     status: u16 = 200,
 
     const path = "/repos/a/b/issues";
@@ -89,7 +94,11 @@ const Fixture = struct {
 
     fn get(self: Fixture, a: Allocator, endpoint: transport.Endpoint) !transport.Response {
         if (std.mem.eql(u8, endpoint.resource, "/repos/a/b")) {
-            return .{ .status = 200, .body = try a.dupe(u8, self.metadata orelse return error.UnexpectedLookup) };
+            return .{
+                .status = 200,
+                .body = try a.dupe(u8, self.metadata orelse return error.UnexpectedLookup),
+                .redirected_repo = if (self.redirected_repo) |repo| try a.dupe(u8, repo) else null,
+            };
         }
         if (!std.mem.startsWith(u8, endpoint.resource, path ++ "?per_page=100&page=")) return error.UnexpectedPath;
         return .{ .status = self.status, .body = try a.dupe(u8, self.body), .link = if (self.header) |h| try a.dupe(u8, h) else null };
@@ -103,6 +112,8 @@ test "GitHub pages validate numeric aliases and retain decoded strings after wip
     for ([_]Fixture{
         .{ .body = "[\"first\"]", .header = Fixture.named },
         .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"A/B\"}" },
+        .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"a/c\"}", .redirected_repo = "/repos/a/c" },
+        .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"a/c\"}", .redirected_repo = "/repositories/44" },
     }) |client| {
         var pages = try Fixture.pages(a);
         const rows = (try pages.next(Text, client)).?;
@@ -176,4 +187,81 @@ test "GitHub GraphQL replies separate a rate limit from other errors and malform
         .{ .body = "{\"data\":{},\"errors\":[{\"type\":\"FORBIDDEN\"}]}", .err = invalid },
         .{ .body = "[]", .err = invalid },
     }) |case| try std.testing.expectError(case.err, graphql(a, Client{ .body = case.body }, request));
+}
+
+test "GitHub GET redirects preserve pagination, final replies and the original API origin" {
+    const Peer = @import("http").testing.Peer;
+    const first = "/repositories/44/issues?per_page=100&page=1";
+    const second = "/repos/new/name/issues?per_page=100&page=2";
+    const Reads = struct {
+        peer: *Peer,
+        other: *Peer,
+        origin: Text,
+        deadline: transport.Deadline,
+        cancel: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const other: *Peer = @ptrCast(@alignCast(peer.options.context.?));
+            const path = stream.path.items;
+            if (std.mem.eql(u8, path, Fixture.path ++ "?per_page=100&page=1")) return peer.respondHeaders(stream, 301, "moved", &.{.{ .name = "location", .value = first }});
+            if (std.mem.eql(u8, path, first)) return peer.respondHeaders(stream, 200, "[1]", &.{.{ .name = "link", .value = Fixture.numeric }});
+            if (std.mem.eql(u8, path, Fixture.path ++ "?per_page=100&page=2")) return peer.respondHeaders(stream, 302, "", &.{.{ .name = "location", .value = "../../new/name/issues?per_page=100&page=2" }});
+            if (std.mem.eql(u8, path, second)) return peer.respondHeaders(stream, 200, "[2]", &.{.{ .name = "link", .value = "<https://api.github.com/repos/new/name/issues?per_page=100&page=1>; rel=\"prev\"" }});
+            if (std.mem.eql(u8, path, "/repos/a/b/limits")) return peer.respondHeaders(stream, 308, "", &.{.{ .name = "location", .value = "/moved/limits" }});
+            if (std.mem.eql(u8, path, "/moved/limits")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = "again" }});
+            if (std.mem.eql(u8, path, "/moved/again")) return peer.respondHeaders(stream, 403, "{}", &.{.{ .name = "retry-after", .value = "90" }});
+            if (std.mem.eql(u8, path, "/graphql")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = "/user" }});
+            if (std.mem.eql(u8, path, "/user")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = other.url() }});
+            peer.respond(stream, 404, "");
+        }
+
+        fn get(self: *@This(), a: Allocator, endpoint: transport.Endpoint) !transport.Response {
+            return transport.getForTest(a, std.testing.io, &secret, endpoint, null, self.deadline, &self.cancel, self.origin);
+        }
+
+        fn run(self: *@This()) anyerror!void {
+            defer self.done.store(true, .release);
+            var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer storage.deinit();
+            const a = storage.allocator();
+            var pages = try Fixture.pages(a);
+            for ([_]u8{ 1, 2 }) |number| try std.testing.expectEqualSlices(u8, &.{number}, (try pages.next(u8, self)).?);
+            try std.testing.expect(try pages.next(u8, self) == null);
+            var limited = try self.get(std.testing.allocator, .{ .resource = "/repos/a/b/limits" });
+            defer limited.deinit(std.testing.allocator);
+            try std.testing.expectError(error.RateLimited, decode(std.json.Value, a, limited));
+            try std.testing.expectError(error.CrossOriginRedirectRefused, self.get(std.testing.allocator, .identity));
+            var post = try transport.readMergeQueueForTest(a, std.testing.io, &secret, .{ .owner = "a", .repo = "b", .number = 1 }, self.deadline, &self.cancel, self.origin);
+            defer post.deinit(a);
+            try std.testing.expectEqual(307, post.status);
+        }
+
+        fn step(self: *@This()) !bool {
+            try self.peer.pump();
+            try self.other.pump();
+            return self.done.load(.acquire);
+        }
+    };
+    const io = std.testing.io;
+    const other = try Peer.start(std.testing.allocator, .{});
+    defer other.stop();
+    const peer = try Peer.start(std.testing.allocator, .{ .on_request = Reads.respond, .context = other });
+    defer peer.stop();
+    var reads: Reads = .{
+        .peer = peer,
+        .other = other,
+        .origin = peer.url()[0 .. peer.url().len - "/v1/responses".len],
+        .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }),
+    };
+    var pending = try std.Io.concurrent(io, Reads.run, .{&reads});
+    @import("test_poll").waitUntil(io, reads.deadline, &reads, Reads.step) catch |err| {
+        reads.cancel.store(true, .release);
+        _ = pending.cancel(io) catch {};
+        return err;
+    };
+    try pending.await(io);
+    try std.testing.expectEqual(0, other.seen.connections);
+    try std.testing.expectEqual(9, peer.seen.requests);
 }

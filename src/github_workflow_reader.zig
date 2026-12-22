@@ -2,7 +2,9 @@ const std = @import("std");
 const watch = @import("github_pr_watch.zig");
 const workflow = @import("github_workflow_attempt.zig");
 const wire = @import("github_ci_wire.zig");
-const Read = @import("github_workflow_requests.zig").Read;
+const poll = @import("github_workflow_poll.zig");
+const Read = poll.Read;
+const Reply = poll.Reply;
 const Value = std.json.Value;
 
 pub fn retryExact(err: anyerror) bool {
@@ -21,8 +23,6 @@ pub fn RunReader(comptime Client: type) type {
         pr: watch.PrKey,
         current: std.AutoHashMapUnmanaged(u64, Value) = .empty,
         exact: std.AutoHashMapUnmanaged(workflow.Attempt.Key, ?Observation) = .empty,
-
-        const Reply = struct { value: Value, link: ?[]const u8 };
 
         pub fn recovered(self: *const @This(), key: workflow.Attempt.Key) !Observation {
             return (self.exact.get(key) orelse return error.InvalidResponse) orelse error.InvalidResponse;
@@ -63,7 +63,11 @@ pub fn RunReader(comptime Client: type) type {
                 .exact_attempt => |key| try self.exact.put(a, key, try wire.observation(a, .workflow_run, value, false)),
                 .candidates => {},
             };
-            return .{ .value = value, .link = if (response.link) |header| try a.dupe(u8, header) else null };
+            return .{
+                .value = value,
+                .link = if (response.link) |header| try a.dupe(u8, header) else null,
+                .redirected_repo = if (response.redirected_repo) |path| try a.dupe(u8, path) else null,
+            };
         }
     };
 }
