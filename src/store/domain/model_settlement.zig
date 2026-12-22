@@ -160,6 +160,7 @@ pub const ValidatedOutput = struct {
     answer_item_ordinal: ?u64 = null,
     answer_length: u64,
     answer_digest: [32]u8,
+    ending: codec_abi.Ending,
     response_id: Bounded(256),
     model_evidence: Bounded(775),
     request_id: Bounded(256),
@@ -1460,7 +1461,7 @@ const ItemUnits = struct {
             batch.call_count += 1;
         }
         const inspection = units.inspection orelse return;
-        if (inspectOutputCall(inspection.io, inspection.output.source, name, arguments, inspection.offered)) |facts| {
+        if (inspectOutputCall(inspection.io, inspection.output, name, arguments, inspection.offered)) |facts| {
             if (facts.tool == null and !facts.removed) {
                 batch.history_needed = true;
                 if (!batch.add(.ofBytes(tool_defs.removed_tool_result, false))) return units.markUnfit();
@@ -1869,7 +1870,7 @@ const Settlement = struct {
         while (try metadata.next()) |record| {
             if (record.tag == .item) break;
             const name, _, const arguments = try shape.accept(record) orelse continue;
-            const facts = try inspectOutputCall(s.io, s.output.source, name, arguments, &s.tools);
+            const facts = try inspectOutputCall(s.io, s.output, name, arguments, &s.tools);
             return (facts.tool == null and !facts.removed) or tool_defs.classifyCall(&facts) != null;
         }
         return error.CorruptOutputMetadata;
@@ -2013,7 +2014,7 @@ const Settlement = struct {
         const arguments = try savedField(batch, record);
         s.positions.added(.{ .item = name.decoded_length + call_id.decoded_length + record.decoded_length });
         if (Batch.duplicate(&batch.call_duplicates, index)) return error.InvalidProviderEnvelope;
-        const call_facts = try inspectOutputCall(s.io, s.output.source, name, record, &s.tools);
+        const call_facts = try inspectOutputCall(s.io, s.output, name, record, &s.tools);
         const settled = tool_defs.CallSettlement.of(&call_facts, s.permission_mode, s.first_item_position + record.ordinal);
         const rejection_content_id: ?u64 = if (settled.rejection()) |code| id: {
             var buffer: [192]u8 = undefined;
@@ -2569,12 +2570,20 @@ noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.I
     }
 }
 
-noinline fn inspectOutputCall(io: std.Io, source: std.Io.File, name: OutputMetadataRecord, arguments: OutputMetadataRecord, offered: *const tool_record.Offered) !tool_defs.CallFacts {
-    var call_name: output_format.NameReader = .{ .io = io, .file = source, .position = name.start, .end = try name.end() };
+noinline fn inspectOutputCall(io: std.Io, output: *const ValidatedOutput, name: OutputMetadataRecord, arguments: OutputMetadataRecord, offered: *const tool_record.Offered) !tool_defs.CallFacts {
+    var call_name: output_format.NameReader = .{ .io = io, .file = output.source, .position = name.start, .end = try name.end() };
     var encoded: output_format.JsonStringSource = .{
-        .encoded = .{ .io = io, .file = source, .position = arguments.start, .end = try arguments.end() },
+        .encoded = .{ .io = io, .file = output.source, .position = arguments.start, .end = try arguments.end() },
     };
-    return tool_defs.inspectCall(&call_name, name.decoded_length, &encoded, offered);
+    var facts = try tool_defs.inspectCall(&call_name, name.decoded_length, &encoded, offered);
+    if (output.ending == .length_limit and facts.tool != null) {
+        var again: output_format.JsonStringSource = .{
+            .encoded = .{ .io = io, .file = output.source, .position = arguments.start, .end = try arguments.end() },
+        };
+        facts.cut_off = !try tool_defs.checkJsonObjectArguments(&again);
+        if (facts.cut_off and tool_record.runnerOf(&facts.tool.?).takesForeignArguments()) facts.invalid_json_arguments = true;
+    }
+    return facts;
 }
 
 pub fn validateJsonBytes(bytes: []const u8) !bool {
@@ -2634,6 +2643,7 @@ test "only the answer item carries the answer, as the empty content or its own t
             .answer_item_ordinal = case.answer_item,
             .answer_length = case.answer_length,
             .answer_digest = case.answer_digest,
+            .ending = .whole,
             .response_id = .{},
             .model_evidence = .{},
             .request_id = .{},

@@ -51,6 +51,7 @@ pub fn cause(code: []const u8, provider: ?connection.Name) Cause {
     if (std.mem.eql(u8, code, failure_class.authentication_backend_failed)) return .{ .words = "Rui couldn't get credentials for the provider" };
     if (std.mem.eql(u8, code, "malformed_provider_output")) return .{ .words = "The model's reply didn't come through" };
     if (std.mem.eql(u8, code, failure_class.reasoning_deadline_exceeded)) return .{ .words = "The turn ran out of its time budget" };
+    if (std.mem.eql(u8, code, failure_class.output_limit)) return .{ .words = "The reply hit the model's length limit" };
     return switch (failure_class.of(code)) {
         .policy => .{ .words = "Refused by the provider" },
         .quota => .{ .words = "Out of quota", .place = (if (provider) |known| if (provider_route.builtInOf(known)) |built_in| built_in.facts().usage else null else null) orelse "Settings" },
@@ -110,6 +111,7 @@ test "MRK-2 failure causes provide the appropriate explanation and advice" {
     const cases = [_]Case{
         .{ .code = "malformed_provider_output", .words = "The model's reply didn't come through" },
         .{ .code = "provider_reasoning_deadline_exceeded", .words = "The turn ran out of its time budget" },
+        .{ .code = "provider_output_limit", .words = "The reply hit the model's length limit" },
         .{ .code = "provider_policy", .words = "Refused by the provider" },
         .{ .code = "provider_quota", .words = "Out of quota", .place = "Settings" },
         .{ .code = "provider_quota", .words = "Out of quota", .provider = connection.Name.parse("codex"), .place = "Settings" },

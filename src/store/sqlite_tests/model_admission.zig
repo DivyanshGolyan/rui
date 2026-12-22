@@ -464,6 +464,7 @@ test "continued accepted output allows model revisions and keeps public text rea
         .answer_item_ordinal = 0,
         .answer_length = "answer".len,
         .answer_digest = protocol.contentDigest("answer"),
+        .ending = .whole,
         .response_id = .{},
         .model_evidence = testing_absent_model_evidence,
         .request_id = .{},

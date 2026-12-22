@@ -195,7 +195,7 @@ pub const Encoder = struct {
                         out.literal("\",\"name\":\"");
                         out.content(0, .json_string_v1);
                         out.literal("\",\"input\":");
-                        out.content(2, .verbatim);
+                        out.object(2);
                         self.item = .call;
                     },
                     .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => return error.Declined,
@@ -1007,7 +1007,7 @@ fn completed(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Ve
             .report = .{ .code = report(try optionalRange(scan, .refusal_category)), .message = report(try optionalRange(scan, .refusal_explanation)) },
         } };
     }
-    if (std.mem.eql(u8, word, "max_tokens")) return failure(.incomplete_provider_output);
+    const ending: codec_abi.Ending = if (std.mem.eql(u8, word, "max_tokens")) .length_limit else .whole;
     if (std.mem.eql(u8, word, "model_context_window_exceeded")) return failure(.context_overflow);
     if (std.mem.eql(u8, word, "schema_enforcement_failed")) {
         return .{ .failed = .{
@@ -1016,7 +1016,7 @@ fn completed(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Ve
             .report = .{ .code = report(stop.range), .message = null },
         } };
     }
-    if (!std.mem.eql(u8, word, "end_turn") and !std.mem.eql(u8, word, "tool_use")) return failure(.unsupported_response_status);
+    if (ending == .whole and !std.mem.eql(u8, word, "end_turn") and !std.mem.eql(u8, word, "tool_use")) return failure(.unsupported_response_status);
     const id = try contents(scan, .id);
     if (id.length == 0) return reasonError(.empty_provider_identity);
     const model = try contents(scan, .model);
@@ -1024,6 +1024,7 @@ fn completed(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Ve
     if (usage.kind != .object) return reasonError(.unexpected_json_delimiter);
     _ = data;
     return .{ .completed = .{
+        .ending = ending,
         .check = null,
         .response_id = id,
         .served_model = if (model.length == 0) null else model,
@@ -1233,6 +1234,7 @@ fn encodeSteps(encoder: *Encoder, steps: []const Step, out: *std.Io.Writer) !voi
         for (pieces.slice()) |piece| switch (piece) {
             .literal => |bytes| try out.writeAll(bytes),
             .content => |content| try out.writeAll(one.strings[content.handle]),
+            .object => |handle| try out.writeAll(one.strings[handle]),
             .base64 => |handle| {
                 var buffer: [64]u8 = undefined;
                 try out.writeAll(std.base64.standard.Encoder.encode(&buffer, one.strings[handle]));

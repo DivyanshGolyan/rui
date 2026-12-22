@@ -317,6 +317,7 @@ pub const Importer = struct {
             .answer_item_ordinal = validated.answer_item_ordinal,
             .answer_length = validated.answer_length,
             .answer_digest = validated.answer_digest,
+            .ending = validated.ending,
             .response_id = validated.evidence.response_id,
             .model_evidence = accepted.model_evidence,
             .request_id = .{},
