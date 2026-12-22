@@ -2,6 +2,7 @@ const std = @import("std");
 const action_attempt = @import("action_attempt.zig");
 const Admission = @import("execution_turn.zig").Admission;
 const Lifecycle = @import("server_host.zig").Lifecycle;
+const McpManager = @import("mcp_management.zig").Manager;
 const server_github_pr_watch = @import("server_github_pr_watch.zig");
 const server_mcp = @import("server_mcp.zig");
 const McpToolCalls = @import("server_mcp_tools.zig").Calls;
@@ -47,17 +48,16 @@ pub const HostedActions = struct {
         return false;
     }
 
-    pub fn service(self: *HostedActions, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, lifecycle: *const Lifecycle, clock: anytype, controls: u64, comptime after_mcp: anytype, after_mcp_args: anytype) bool {
+    pub fn service(self: *HostedActions, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, lifecycle: *const Lifecycle, clock: anytype, controls: u64) bool {
         const call_progress = self.mcp.service(parts, results, servers);
         const management_progress = self.mcp_tools.service(false);
-        const between_progress = @call(.auto, after_mcp, after_mcp_args);
         const image_progress = self.images.service(results);
         const watch_progress = self.watches.service(results);
         const timer_progress = self.timers.service(results.allocator, lifecycle, clock, controls);
-        return call_progress or management_progress or between_progress or image_progress or watch_progress or timer_progress;
+        return call_progress or management_progress or image_progress or watch_progress or timer_progress;
     }
 
-    pub fn admit(self: *HostedActions, comptime kind: std.meta.Tag(store.CoreWork), call: anytype, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, management: anytype) Admission {
+    pub fn admit(self: *HostedActions, comptime kind: std.meta.Tag(store.CoreWork), call: anytype, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, management: ?*McpManager) Admission {
         return switch (kind) {
             .mcp => self.mcp.admit(parts, results, servers, call),
             .read_image => self.images.admit(parts, results, call),
@@ -68,12 +68,11 @@ pub const HostedActions = struct {
         };
     }
 
-    pub fn shutdown(self: *HostedActions, results: tool_result.Results, comptime release_slots: anytype, release_slots_args: anytype) void {
+    pub fn shutdown(self: *HostedActions, results: tool_result.Results) void {
         _ = self.mcp_tools.service(true);
         self.timers.shutdown(results.allocator);
         self.watches.shutdown(results);
         self.mcp.shutdown(results);
-        @call(.auto, release_slots, release_slots_args);
         self.images.shutdown(results);
     }
 };

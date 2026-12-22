@@ -1481,7 +1481,8 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     };
     var hosted: HostedActions = .init(run.shared.github_environment, run.shared.probes.githubFixtureOrigin());
     const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
-    defer hosted.shutdown(toolResults(run), shutdownExecution, .{ run, workspace });
+    defer shutdownExecution(run, workspace);
+    defer hosted.shutdown(toolResults(run));
 
     serveTurns(run, workspace, reactor, &hosted, attempts);
 }
@@ -1685,8 +1686,9 @@ const NativeTurn = struct {
             }
         }
         const sign_in_progress = serviceSignIns(self.run);
-        const hosted_progress = self.hosted.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers, self.run.shared.lifecycle, self, self.controlGeneration(), serviceRelist, .{self.run});
-        return advanceBash(self.run, self.workspace, .now(self.run.shared.io, .awake)) or hosted_progress or sign_in_progress;
+        const hosted_progress = self.hosted.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers, self.run.shared.lifecycle, self, self.controlGeneration());
+        const relist_progress = serviceRelist(self.run);
+        return advanceBash(self.run, self.workspace, .now(self.run.shared.io, .awake)) or hosted_progress or relist_progress or sign_in_progress;
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
