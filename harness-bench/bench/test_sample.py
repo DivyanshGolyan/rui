@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bench import sample
 
@@ -105,6 +106,23 @@ class SampleTest(unittest.TestCase):
             self.assertIn(grandchild, found)
             self.assertGreater(sample.rollup(proc.pid)[1], 0)
             proc.stdin.close()
+
+    def test_only_a_gone_process_has_no_memory(self):
+        for error in (FileNotFoundError, ProcessLookupError):
+            with self.subTest(error=error), mock.patch.object(Path, 'read_text', side_effect=error):
+                self.assertEqual(sample.rollup(1), (0, 0, 0))
+        with mock.patch.object(Path, 'read_text', side_effect=PermissionError), self.assertRaises(PermissionError):
+            sample.rollup(1)
+
+    def test_an_error_in_the_sampler_thread_reaches_the_next_sample(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(sample.Sampler, 'take', side_effect=PermissionError('denied')):
+            sampler = sample.Sampler(Path(directory, 'samples'), os.getpid())
+            sampler.thread.join(10)
+            self.assertFalse(sampler.thread.is_alive())
+            with self.assertRaisesRegex(sample.Failed, 'PermissionError: denied'):
+                sampler.sample()
+            sampler.stop()
 
     def test_own_memory_is_the_proportional_anonymous_and_shared_pages(self):
         text = ('00400000-7ffd0000 ---p 00000000 00:00 0    [rollup]\n'

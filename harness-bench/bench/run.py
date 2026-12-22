@@ -86,6 +86,14 @@ def host_description(state_root):
             'state_filesystem': filesystem(state_root, Path('/proc/self/mountinfo').read_text())}
 
 
+def check_rollup(text):
+    if text is None:
+        raise UsageError('/proc/self/smaps_rollup is missing or cannot be read; memory cannot be measured')
+    missing = [name for name in ('Pss_Anon', 'Pss_Shmem') if f'\n{name}:' not in text]
+    if missing:
+        raise UsageError(f"/proc/self/smaps_rollup lacks {', '.join(missing)}; this kernel is too old")
+
+
 def git_commit():
     def git(*args):
         return subprocess.run(['git', '-C', str(ROOT), *args], capture_output=True, text=True).stdout.strip()
@@ -386,12 +394,17 @@ class Run:
             index = len(self.levels)
             self.current = {'level': index, 'agents': self.header['levels'][index], 'started_ns': 0,
                             'kills_before': 0, 'start': None}
-        used = {}
+        used, reasons = {}, [reason]
         if self.sampler:
-            self.sampler.sample('broke')
-            used = self.used(None, None, None)
+            try:
+                self.sampler.sample('broke')
+                used = self.used(None, None, None)
+            except sample.Failed as error:
+                outcome = 'invalid'
+                if str(error) != reason:
+                    reasons.append(str(error))
         self.add({'level': self.current['level'], 'agents': self.current['agents'],
-                  **broken(outcome, [reason], self.oom_kills()), **used})
+                  **broken(outcome, reasons, self.oom_kills()), **used})
 
     def finish(self):
         self.stage = 'drain'
@@ -454,7 +467,7 @@ def drain(session):
         session.finish()
     except HarnessFailed as error:
         return 'fail', str(error)
-    except Invalid as error:
+    except (Invalid, sample.Failed) as error:
         return 'invalid', str(error)
     except OSError as error:
         return 'invalid', f'{type(error).__name__}: {error}'
@@ -555,6 +568,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         raise UsageError(f'unknown box {box_kind!r}')
     if box_kind == 'systemd' and os.geteuid() != 0:
         raise UsageError('the systemd box needs root')
+    check_rollup(sample.read_text('/proc/self/smaps_rollup'))
     try:
         header, rows = workload.plan(levels, seed, **(timing or {}))
     except ValueError as error:
@@ -602,7 +616,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
             session.drive(fill(manifest['adapter'], values))
         except HarnessFailed as error:
             session.break_level('fail', str(error))
-        except (Invalid, box.Refused) as error:
+        except (Invalid, box.Refused, sample.Failed) as error:
             session.break_level('invalid', str(error))
         except OSError as error:
             session.break_level('invalid', f'{type(error).__name__}: {error}')

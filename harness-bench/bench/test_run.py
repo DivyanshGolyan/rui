@@ -62,6 +62,16 @@ class PiecesTest(unittest.TestCase):
             self.assertEqual(run.wrong_files(work, expected), ['agent-1/a'])
 
 
+class RollupTest(unittest.TestCase):
+    def test_a_kernel_that_cannot_tell_own_memory_apart_is_refused(self):
+        head = '00400000-7ffd0000 ---p 00000000 00:00 0    [rollup]\nPss: 5 kB\n'
+        run.check_rollup(f'{head}Pss_Anon: 2 kB\nPss_Shmem: 0 kB\n')
+        for text, named in ((f'{head}Pss_Shmem: 0 kB\n', 'lacks Pss_Anon;'),
+                            (f'{head}Pss_Anon: 2 kB\n', 'lacks Pss_Shmem;'), (None, 'is missing')):
+            with self.subTest(named), self.assertRaisesRegex(run.UsageError, named):
+                run.check_rollup(text)
+
+
 class MemoryTest(unittest.TestCase):
     def test_sums_are_peaks_of_one_sample_and_per_agent_excludes_commands_and_cache(self):
         def row(adapter, harness, commands):
