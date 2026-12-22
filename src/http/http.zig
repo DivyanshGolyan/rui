@@ -63,6 +63,7 @@ pub const ProtocolRequirement = enum { negotiated, h2_required };
 pub const Cleartext = enum { h2_prior_knowledge, http1 };
 
 pub const Options = struct {
+    endpoint_limit: u8 = max_endpoints,
     stream_capacity: u32,
     inactivity_ns: u64,
     connect_timeout_ns: u64,

@@ -53,6 +53,31 @@ class PiecesTest(unittest.TestCase):
         with self.assertRaisesRegex(run.UsageError, '--set codex='):
             run.fill(['{codex}'], {})
 
+    def test_shared_project_changes_the_tool_arguments_and_keeps_the_checks(self):
+        default = run.load_manifest('opencode')
+        self.assertEqual(default, run.load_manifest('opencode', {'shared_project': '0'}))
+        shared = run.load_manifest('opencode', {'shared_project': '1'})
+        self.assertEqual((default['name'], shared['name']), ('opencode', 'opencode-shared'))
+        self.assertNotIn('--shared-project', default['adapter'])
+        self.assertEqual(shared['adapter'], [*default['adapter'], '--shared-project'])
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            work = out / 'work'
+            path = default['directory'] / 'harness.json'
+            original = json.loads(path.read_text())
+            self.assertEqual(run.profile_args(default, out, work), ['--harness', str(path)])
+            args = run.profile_args(shared, out, work)
+            self.assertEqual(args, ['--harness', str(out / 'harness.json'), '--work-dir', str(work)])
+            profile = json.loads((out / 'harness.json').read_text())
+        for kind, arguments in shared['shared_project'].items():
+            original['tools'][kind]['arguments'] = arguments
+        self.assertEqual(profile, {**original, 'name': shared['name']})
+
+    def test_unknown_project_setups_are_refused(self):
+        for harness, setting in (('opencode', 'maybe'), ('null', '1')):
+            with self.subTest(harness=harness), self.assertRaisesRegex(run.UsageError, 'shared_project'):
+                run.load_manifest(harness, {'shared_project': setting})
+
     def test_the_filesystem_is_the_deepest_mount_holding_the_path(self):
         mounts = ('20 1 8:1 / / rw - ext4 /dev/a rw\n'
                   '21 20 0:5 / /data rw shared:1 - btrfs /dev/b rw\n'
@@ -474,6 +499,23 @@ class LevelsTest(unittest.TestCase):
                 self.assertIn(f'idle size={size.label} score=None (seed round-1-a has no finished confirm run)',
                               report.summary(directory))
         with self.assertRaisesRegex(run.UsageError, 'holds results of'):
+            report.summary(self.root)
+
+    def test_shared_and_per_agent_projects_never_resume_or_score_together(self):
+        path = Path(self.harness) / 'manifest.json'
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'shared_project': {}}))
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK]}))
+        for name, settings, other in (('idle', {}, {'shared_project': '1'}), ('idle-shared', {'shared_project': '1'}, {})):
+            directory = self.root / name / 'runs'
+            lines = []
+            score = report.find(self.harness, 'none', SMALL, directory, start=2, top=2, settings=settings,
+                                bin_dir=self.root / 'bin', say=lines.append)
+            self.assertEqual(score['harness'], name)
+            self.assertEqual(report.results(directory)[0]['harness'], name)
+            self.assertTrue(all(line.startswith(name + ' ') for line in lines))
+            with self.assertRaisesRegex(run.UsageError, 'holds results'):
+                report.confirm(self.harness, 'none', SMALL, directory, 'round-1-a', settings=other)
+        with self.assertRaisesRegex(run.UsageError, 'holds results'):
             report.summary(self.root)
 
     def test_a_climb_stops_at_once_when_the_adapter_never_starts(self):

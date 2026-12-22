@@ -177,8 +177,41 @@ pub const HeaderObservation = struct {
     turn_state: ?TurnStateSink = null,
 };
 
+pub const Formats = struct {
+    by_family: std.EnumMap(connection.Family, connection.Resolved) = .empty,
+
+    pub fn one(format: connection.Resolved) Formats {
+        var formats: Formats = .{};
+        formats.put(format);
+        return formats;
+    }
+
+    pub fn testingResponses(target: []const u8) Formats {
+        if (!@import("builtin").is_test) @compileError("test-only Responses format");
+        return .one(.{ .url = target, .codec = .@"openai-responses/2" });
+    }
+
+    pub fn url(self: *const Formats, family: connection.Family) ?[]const u8 {
+        return (self.by_family.get(family) orelse return null).url;
+    }
+
+    pub fn put(self: *Formats, format: connection.Resolved) void {
+        self.by_family.put(format.family(), format);
+    }
+
+    pub fn only(self: *const Formats) connection.Resolved {
+        std.debug.assert(self.by_family.count() == 1);
+        for (std.enums.values(connection.Family)) |family| {
+            if (self.by_family.get(family)) |format| return format;
+        }
+        unreachable;
+    }
+};
+
+pub const Endpoints = connection_names.NameArray(Formats);
+
 pub const Options = struct {
-    endpoints: connection_names.NameArray([]const u8),
+    endpoints: Endpoints,
     ca_file: ?[]const u8 = null,
     capacity: usize,
     inactivity_seconds: i64,
@@ -329,13 +362,16 @@ pub const Credentials = struct {
 
 pub const Reactor = struct {
     comptime {
-        const required_endpoints = connection.max_served + ListingSlot.count;
-        if (http.max_endpoints < required_endpoints)
-            @compileError("provider request and independent listing URLs exceed H2 endpoint capacity");
+        const required_origins = connection.max_served + ListingSlot.count;
+        if (http.max_endpoints < required_origins)
+            @compileError("provider requests and independent listings exceed H2 origin capacity");
     }
 
+    const FamilyEndpoints = std.EnumMap(connection.Family, http.Endpoint);
+    const endpoint_limit = connection.max_served * std.enums.values(connection.Family).len + ListingSlot.count;
+
     client: http.Client,
-    endpoints: connection_names.NameArray(http.Endpoint),
+    endpoints: connection_names.NameArray(FamilyEndpoints),
     io: std.Io,
     observation: HeaderObservation,
     scratch_path: []const u8,
@@ -389,6 +425,7 @@ pub const Reactor = struct {
             streams = std.math.add(usize, streams, @intFromBool(url != null)) catch return error.TransportCapacityTooLarge;
         }
         try self.client.init(allocator, io, .{
+            .endpoint_limit = endpoint_limit,
             .stream_capacity = std.math.cast(u32, streams) orelse return error.TransportCapacityTooLarge,
             .inactivity_ns = interval_ns,
             .connect_timeout_ns = interval_ns,
@@ -396,8 +433,13 @@ pub const Reactor = struct {
             .proxy = proxy,
         });
         errdefer self.client.deinit();
-        for (options.endpoints.names[0..options.endpoints.len], options.endpoints.values[0..options.endpoints.len]) |name, url| {
-            try self.endpoints.set(name, try self.client.addEndpoint(url));
+        for (options.endpoints.names[0..options.endpoints.len], options.endpoints.values[0..options.endpoints.len]) |name, formats| {
+            var registered: FamilyEndpoints = .empty;
+            for (std.enums.values(connection.Family)) |family| {
+                const format = formats.by_family.get(family) orelse continue;
+                registered.put(family, try self.client.addEndpoint(format.url));
+            }
+            try self.endpoints.set(name, registered);
         }
         for (options.listing_urls.values, &self.listing_endpoints.values, ListingSlot.all) |url, *endpoint, kind| {
             if (url) |value| endpoint.* = self.client.addEndpoint(value) catch |err| {
@@ -406,6 +448,11 @@ pub const Reactor = struct {
                 continue;
             };
         }
+    }
+
+    pub fn requestEndpoint(self: *const Reactor, name: connection.Name, codec: connection.Codec) error{IncompatibleConnection}!http.Endpoint {
+        const registered = self.endpoints.find(name) orelse return error.IncompatibleConnection;
+        return registered.get(connection.codecFamily(codec)) orelse error.IncompatibleConnection;
     }
 
     pub fn startListing(self: *Reactor, kind: ListingSlot, fetch: *ListingFetch, fields: []const http.Field, response: []u8) !void {
@@ -877,6 +924,7 @@ pub const Transfer = struct {
         var fields: [http.max_fields]http.Field = undefined;
         var count = (try requestFields(request.codec, &request.headers, options.fields, &fields)).len;
         if (count + @intFromBool(options.routing != null) > http.max_fields) return error.TooManyProviderHeaders;
+        const endpoint = try reactor.requestEndpoint(request.provider, request.codec);
         const response = ResponseCapture.init(
             reactor.io,
             reactor.scratch_path,
@@ -918,7 +966,7 @@ pub const Transfer = struct {
             }
         };
         try reactor.client.prepare(&self.stream, .{
-            .endpoint = reactor.endpoints.get(request.provider).?,
+            .endpoint = endpoint,
             .fields = fields[0..count],
             .body = .{ .file = .{
                 .handle = request.file.handle,
@@ -1131,7 +1179,7 @@ test "Reactor registers every provider and independent listing subset without en
             .credentials = &credentials,
         };
         for (request_urls, provider_route.built_in_names, 0..) |value, name, bit| {
-            if (served_mask & (@as(usize, 1) << @intCast(bit)) != 0) try options.endpoints.set(name, value);
+            if (served_mask & (@as(usize, 1) << @intCast(bit)) != 0) try options.endpoints.set(name, .testingResponses(value));
         }
         for (listing_slots, listing_urls, 0..) |slot, value, bit| {
             if (listing_mask & (@as(usize, 1) << @intCast(bit)) != 0) options.listing_urls.set(slot, value);
@@ -1164,14 +1212,21 @@ test "EXR-102 Reactor registers every served connection's request and listing en
     var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
     defer credentials.deinit();
     options.credentials = &credentials;
-    var request_urls: [connection.max_served][48]u8 = undefined;
+    var request_urls: [connection.max_served][std.enums.values(connection.Family).len][48]u8 = undefined;
     var listing_urls: [connection.max_served][48]u8 = undefined;
     var names: [connection.max_served][8]u8 = undefined;
     for (0..connection.max_served) |index| {
         const name = try std.fmt.bufPrint(&names[index], "c{d}", .{index});
-        const request = try std.fmt.bufPrint(&request_urls[index], "http://127.0.0.1:{d}/responses", .{index + 1});
+        var formats: Formats = .{};
+        for (std.enums.values(connection.Family), &request_urls[index]) |family, *buffer| {
+            const url = try std.fmt.bufPrint(buffer, "http://127.0.0.1:{d}{s}", .{ index + 1, family.defaultPath() });
+            const codec = for (connection.configurable_codecs) |codec| {
+                if (connection.codecFamily(codec) == family) break codec;
+            } else return error.TestUnexpectedResult;
+            formats.put(.{ .url = url, .codec = codec });
+        }
         const listing = try std.fmt.bufPrint(&listing_urls[index], "http://127.0.0.1:{d}/models", .{index + 1});
-        try options.endpoints.set(connection.Name.parse(name).?, request);
+        try options.endpoints.set(connection.Name.parse(name).?, formats);
         options.listing_urls.set(ListingSlot.ofConnection(index), listing);
     }
     options.listing_urls.set(.catalog, "http://127.0.0.1:99/catalog");
@@ -1180,17 +1235,19 @@ test "EXR-102 Reactor registers every served connection's request and listing en
     defer reactor.deinit();
     try std.testing.expectEqual(@as(?http.EndpointError, null), reactor.catalog_endpoint_error);
     try std.testing.expectEqual(@as(usize, connection.max_served), reactor.endpoints.len);
+    try std.testing.expectError(error.TooManyEndpoints, reactor.client.addEndpoint("http://127.0.0.1:1/extra"));
+    for (reactor.endpoints.values[0..reactor.endpoints.len]) |registered| try std.testing.expectEqual(std.enums.values(connection.Family).len, registered.count());
     for (ListingSlot.all) |slot| try std.testing.expect(reactor.listing_endpoints.get(slot) != null);
 }
 
 test "EXR-102 Reactor holds an endpoint for every name of a full served set" {
-    var endpoints: connection_names.NameArray([]const u8) = .{};
+    var endpoints: Endpoints = .{};
     var urls: [connection.max_served][40]u8 = undefined;
     var names: [connection.max_served][8]u8 = undefined;
     for (0..connection.max_served) |index| {
         const name = try std.fmt.bufPrint(&names[index], "c{d}", .{index});
         const url = try std.fmt.bufPrint(&urls[index], "http://127.0.0.1:{d}/responses", .{index + 1});
-        try endpoints.set(connection.Name.parse(name).?, url);
+        try endpoints.set(connection.Name.parse(name).?, .testingResponses(url));
     }
     var used: std.atomic.Value(u64) = .init(0);
     var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
@@ -1209,15 +1266,15 @@ test "EXR-102 Reactor holds an endpoint for every name of a full served set" {
         const name = try std.fmt.bufPrint(&names[index], "c{d}", .{index});
         try std.testing.expect(reactor.endpoints.get(connection.Name.parse(name).?) != null);
     }
-    try std.testing.expectEqual(@as(?http.Endpoint, null), reactor.endpoints.get(connection.Name.parse("absent").?));
+    try std.testing.expectError(error.IncompatibleConnection, reactor.requestEndpoint(connection.Name.parse("absent").?, .@"openai-responses/2"));
 }
 
-pub fn builtInEndpoints(fields: anytype) connection_names.NameArray([]const u8) {
+pub fn builtInEndpoints(fields: anytype) Endpoints {
     if (!@import("builtin").is_test) @compileError("test-only endpoint table");
-    var endpoints: connection_names.NameArray([]const u8) = .{};
+    var endpoints: Endpoints = .{};
     inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |name| {
         if (@as(?[]const u8, @field(fields, name))) |url| {
-            endpoints.set(connection.Name.parse(name).?, url) catch unreachable;
+            endpoints.set(connection.Name.parse(name).?, .testingResponses(url)) catch unreachable;
         }
     }
     return endpoints;
@@ -1256,7 +1313,7 @@ test "catalog endpoint setup failure leaves HTTP provider and listing usable" {
         try std.testing.expectEqual(@as(?Completion, null), try reactor.nextCompletion(false));
     }
     var required = options;
-    try required.endpoints.set(provider_route.nameOf(.openai), "https://example.com/responses");
+    try required.endpoints.set(provider_route.nameOf(.openai), .testingResponses("https://example.com/responses"));
     try std.testing.expectError(error.InvalidCaFile, reactor.init(std.testing.allocator, std.testing.io, required));
 }
 
@@ -1525,7 +1582,7 @@ test "model timings start at handoff and capture only the first HTTP response ev
     for (0..4) |ordinal| {
         Clock.awake_ns = @as(i96, @intCast(ordinal + 1)) * std.time.ns_per_s;
         try reactor.client.prepare(&transfer.stream, .{
-            .endpoint = reactor.endpoints.get(provider_route.nameOf(.codex)).?,
+            .endpoint = try reactor.requestEndpoint(provider_route.nameOf(.codex), .@"openai-responses/2"),
             .fields = &.{},
             .body = .{ .bytes = "" },
             .sink = .{ .buffer = &sink },
@@ -1801,7 +1858,7 @@ test "CM-52 allowance Transfer start freezes native attempt and defaults off" {
         .chatgpt = "http://127.0.0.1:1/chatgpt",
         .openai = "http://127.0.0.1:1/openai",
     });
-    try endpoints.set(connection.Name.parse("alpha").?, "http://127.0.0.1:1/alpha");
+    try endpoints.set(connection.Name.parse("alpha").?, .testingResponses("http://127.0.0.1:1/alpha"));
     try reactor.initForTesting(std.testing.allocator, io, .{
         .endpoints = endpoints,
         .credentials = &credentials,

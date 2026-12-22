@@ -6,7 +6,6 @@ import shlex
 import sqlite3
 import subprocess
 import sys
-import threading
 
 from host_process import dispose_all, HostDiagnostics, PauseGate
 import model_fixture as fixture
@@ -187,25 +186,10 @@ def source_revision():
     return result.stdout.strip() if result.returncode == 0 else "unavailable-source-export"
 
 
-def dispose_owner_case(host, endpoint, thread):
-    def shutdown():
-        if thread is not None and thread.ident is not None:
-            try:
-                endpoint.shutdown()
-            except BaseException:
-                dispose_all(endpoint.shutdown)
-                raise
-
-    def join():
-        if thread is not None and thread.ident is not None:
-            thread.join(timeout=5)
-            assert not thread.is_alive(), "Bash owner endpoint thread did not retire"
-
+def dispose_owner_case(host, endpoint):
     dispose_all(
         lambda: fixture.stop_host(host) if host is not None else None,
-        shutdown,
-        lambda: endpoint.server_close() if endpoint is not None else None,
-        join,
+        lambda: endpoint.retire() if endpoint is not None else None,
     )
 
 
@@ -219,10 +203,9 @@ def stage_action(state, store, name, command, stdin=None):
     responses = []
     add_exchange(responses, name, command, stdin=stdin)
     endpoint = fixture.SuccessEndpoint(responses)
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     host = None
     try:
-        endpoint_thread.start()
+        endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         session = configure(state, store, f"{name}-config")
         fixture.message(state, store, f"{name}-message", session, "execute")
@@ -236,7 +219,7 @@ def stage_action(state, store, name, command, stdin=None):
         )
         return session, action
     finally:
-        dispose_owner_case(host, endpoint, endpoint_thread)
+        dispose_owner_case(host, endpoint)
 
 
 def start_case(state, name, transition, command, stdin="x"):
@@ -247,8 +230,7 @@ def start_case(state, name, transition, command, stdin="x"):
     responses = []
     add_exchange(responses, name, command, answer=f"{name} completed", stdin=stdin)
     endpoint = fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     keeper = PauseGate(transition)
     host = fixture.start_host(
         store,
@@ -260,22 +242,19 @@ def start_case(state, name, transition, command, stdin="x"):
     diagnostics = HostDiagnostics(host)
     session = configure(state, store, f"{name}-configure", permission="bypass")
     fixture.message(state, store, f"{name}-message", session, "run")
-    return store, marker, endpoint, thread, keeper, host, diagnostics, session
+    return store, marker, endpoint, keeper, host, diagnostics, session
 
 
-def finish_case(original_host, recovered_host, keeper, endpoint, thread):
+def finish_case(original_host, recovered_host, keeper, endpoint):
     incoming_error = sys.exc_info()[1]
     errors = []
     for dispose in (lambda: fixture.stop_host(original_host) if original_host is not None else None,
                     lambda: fixture.stop_host(recovered_host) if recovered_host is not None else None,
-                    keeper.close, endpoint.shutdown, endpoint.server_close,
-                    lambda: thread.join(timeout=5)):
+                    keeper.close, endpoint.retire):
         try:
             dispose()
         except BaseException as error:
             errors.append(error)
-    if thread.is_alive():
-        errors.append(AssertionError("Bash recovery endpoint thread did not retire"))
     if errors:
         if incoming_error is None:
             raise errors[0]

@@ -432,8 +432,7 @@ class HeldResponseBoundaryTests(unittest.TestCase):
                 patch.object(socket, "getfqdn", side_effect=OSError("reverse DNS unavailable")):
             endpoint = transport.HeldEndpoint()
         endpoint.release_first.set()
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        thread.start()
+        endpoint.start()
         try:
             for text in ("first", "second"):
                 connection = http.client.HTTPConnection("127.0.0.1", endpoint.server_port, timeout=3)
@@ -455,10 +454,7 @@ class HeldResponseBoundaryTests(unittest.TestCase):
                 self.assertEqual(endpoint.active, 0)
         finally:
             release_tail.set()
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
-            self.assertFalse(thread.is_alive())
+            endpoint.retire()
 
 
 class HeldPopulationCleanupTests(unittest.TestCase):
@@ -488,10 +484,10 @@ class HeldPopulationCleanupTests(unittest.TestCase):
     def run_caller(self, caller, *, fail_body, fail_start=False, eof_oracle=False, omitted_eof=None, held_report=None, leaked_descriptor=False):
         calls = []
         primary = AssertionError("original held population body failure")
-        secondary = RuntimeError("endpoint shutdown failure")
+        secondary = RuntimeError("endpoint retirement failure")
         endpoint = SimpleNamespace(server_port=1, lock=contextlib.nullcontext(),
             first_ready=SimpleNamespace(wait=lambda timeout: True), requests=[],
-            connections=[], active=1, maximum_active=1, h2_connections=1, serve_forever=lambda: None)
+            connections=[], active=1, maximum_active=1, h2_connections=1, start=lambda: None)
         released = [False]
 
         def release():
@@ -500,15 +496,12 @@ class HeldPopulationCleanupTests(unittest.TestCase):
 
         endpoint.release_first = SimpleNamespace(set=release)
 
-        def shutdown():
-            calls.append("shutdown")
+        def retire():
+            calls.append("retire")
             if not eof_oracle:
                 raise secondary
 
-        endpoint.shutdown = shutdown
-        endpoint.server_close = lambda: calls.append("close")
-        thread = SimpleNamespace(start=lambda: None,
-            join=lambda *, timeout: calls.append(("join", timeout)), is_alive=lambda: False)
+        endpoint.retire = retire
 
         def start(*args, **kwargs):
             if fail_start:
@@ -592,7 +585,6 @@ class HeldPopulationCleanupTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             for owner, name, value in (
                     (transport, "HeldEndpoint", lambda **kwargs: endpoint),
-                    (transport.threading, "Thread", lambda **kwargs: thread),
                     (transport.time, "sleep", lambda _: None),
                     (transport.subprocess, "check_output", lambda *a, **k: "0"),
                     (transport, "open_descriptors", descriptors),
@@ -633,7 +625,7 @@ class HeldPopulationCleanupTests(unittest.TestCase):
         order = ["release", "stop"]
         if fail_start:
             order.remove("stop")
-        expected_disposals = [*order, "shutdown", "close", ("join", 5)]
+        expected_disposals = [*order, "retire"]
         self.assertEqual(calls[-len(expected_disposals):], expected_disposals)
         if not fail_body and not fail_start:
             self.assertEqual(len(endpoint.requests), 8 if omitted_eof else 16)
@@ -880,7 +872,7 @@ class ObservationDeadlineTests(unittest.TestCase):
                         endpoint.lock = contextlib.nullcontext()
                         endpoint.requests = [(f"held-0-{i}", b"") for i in range(population)]
                         endpoint.active, endpoint.h2_connections = 1, 1
-                        endpoint.serve_forever = endpoint.shutdown = endpoint.server_close = lambda: None
+                        endpoint.start = endpoint.retire = lambda: None
 
                         def observe(store, key, *, deadline=None):
                             if deadline is None:
@@ -956,8 +948,6 @@ class ObservationDeadlineTests(unittest.TestCase):
                                 (transport.subprocess, "check_output", lambda *a, **k: "0")):
                                 stack.enter_context(patch.object(owner, attribute, side_effect=value))
                             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-                            mocked_thread = stack.enter_context(patch.object(transport.threading, "Thread"))
-                            mocked_thread.return_value.is_alive.return_value = False
                             with self.assertRaisesRegex(AssertionError, "original deadline") if late else self.assertRaises(Released):
                                 root = pathlib.Path(temporary)
                                 if name == "round_trip":

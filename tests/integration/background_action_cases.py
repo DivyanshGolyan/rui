@@ -3,7 +3,6 @@ import json
 import shlex
 import subprocess
 import sys
-import threading
 import time
 
 import model_fixture as fixture
@@ -54,11 +53,10 @@ def prove_native_background(state, *, deadline=None):
         if name in ("approval", "running"):
             responses.append(fixture.sse_answer(f"{name}-final-answer", f"{name}-final-reason", f"{name}-final-message", "final delivered")[0])
         endpoint = fixture.SuccessEndpoint(responses)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
         host = session = pid = diagnostics = None
         evidence = {"case": name, "capacity": capacity}
         try:
-            thread.start()
+            endpoint.start()
             host = fixture.start_host(case / "store", f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=capacity)
             diagnostics = HostDiagnostics(host)
             store = case / "store"
@@ -183,7 +181,7 @@ def prove_native_background(state, *, deadline=None):
                 gate.release,
                 lambda: fixture.command("session", "stop", "--store", store, "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host.poll() is None else None,
                 lambda: fixture.wait_for(lambda: not process_exists(pid), "owned producer disposal", timeout=5) if pid is not None else None,
-                lambda: dispose_owner_case(host, endpoint, thread),
+                lambda: dispose_owner_case(host, endpoint),
                 lambda: (case / "witness.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"),
                 lambda: (case / "host.stderr").write_bytes(diagnostics.tail()) if failed and diagnostics is not None else None,
                 lambda: print("Native background Host diagnostics: " + diagnostics.tail()[-4096:].decode(errors="replace"), file=sys.stderr) if failed and diagnostics is not None else None,
@@ -215,7 +213,6 @@ def prove_model_transcript_read(state, *, deadline=None):
     responses = []
     add_exchange(responses, "read-target", "exec " + shlex.join([sys.executable, "-c", producer]), answer="producer accepted", timeout_ms=30000)
     endpoint = fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     host = session = pid = None
     evidence = {}
 
@@ -245,7 +242,7 @@ def prove_model_transcript_read(state, *, deadline=None):
         evidence[label] = {"expected": expected, "provider_output": outputs[0]}
 
     try:
-        thread.start()
+        endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         configured = command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
@@ -295,7 +292,7 @@ def prove_model_transcript_read(state, *, deadline=None):
             gate.release,
             lambda: command("session", "stop", "--store", store, "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host is not None and host.poll() is None else None,
             lambda: fixture.wait_for(lambda: not process_exists(pid), "owned model-read producer disposal", timeout=5) if pid is not None else None,
-            lambda: dispose_owner_case(host, endpoint, thread),
+            lambda: dispose_owner_case(host, endpoint),
             lambda: (case / "witness.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"),
             lambda: (case / "provider-requests.json").write_text(json.dumps([json.loads(body) for body in endpoint.requests], ensure_ascii=False, indent=2) + "\n"),
         )
@@ -326,7 +323,6 @@ def prove_automatic_background(state, *, deadline=None):
         add_exchange(responses, name, "exec " + shlex.join([sys.executable, "-c", producer]), answer="model continued", timeout_ms=timeout)
         responses.append(fixture.sse_answer(name + "-delivered", name + "-reason", name + "-message", "final woke model")[0])
         endpoint = fixture.SuccessEndpoint(responses)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
         host = session = pid = None
         evidence = {"case": name, "capacity": 2, "threshold_ms": 100, "timeout_ms": timeout}
 
@@ -337,7 +333,7 @@ def prove_automatic_background(state, *, deadline=None):
             return fixture.command(*args, timeout=min(15, max(0.1, deadline - time.monotonic())), **options)
 
         try:
-            thread.start()
+            endpoint.start()
             host = fixture.start_host(case / "store", f"http://127.0.0.1:{endpoint.server_port}/responses", "--set", "execution.backgroundAfterMs=100", call_ceiling=2)
             store = case / "store"
             session = configure(case, store, "configure", workspace=workspace)
@@ -373,7 +369,7 @@ def prove_automatic_background(state, *, deadline=None):
             evidence.update(action=identity, requests=len(endpoint.requests), final=final["final"])
             outcomes.append(evidence)
         finally:
-            dispose_all(gate.release, lambda: dispose_owner_case(host, endpoint, thread), lambda: (case / "witness.json").write_text(json.dumps(evidence, indent=2) + "\n"))
+            dispose_all(gate.release, lambda: dispose_owner_case(host, endpoint), lambda: (case / "witness.json").write_text(json.dumps(evidence, indent=2) + "\n"))
     return outcomes
 
 
@@ -398,7 +394,6 @@ def prove_message_background_and_stop(state, *, deadline=None):
         fixture.sse_tool_calls("message-target-calls", [("bash", "message-target-call", args)]),
         fixture.sse_answer("message-answer", "message-reason", "message-output", "message acknowledged")[0],
     ])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     host = session = pid = None
     evidence = {}
 
@@ -406,7 +401,7 @@ def prove_message_background_and_stop(state, *, deadline=None):
         return fixture.wait_for(observe, description, deadline=deadline)
 
     try:
-        thread.start()
+        endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         configured = fixture.command(
             "session", "configure", "--store", store, "--key", "configure", "--record", case / "configure.json",
@@ -456,7 +451,7 @@ def prove_message_background_and_stop(state, *, deadline=None):
             gate.release,
             lambda: fixture.command("session", "stop", "--store", store, "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host is not None and host.poll() is None else None,
             lambda: fixture.wait_for(lambda: not process_exists(pid), "owned producer disposal", timeout=5) if pid is not None else None,
-            lambda: dispose_owner_case(host, endpoint, thread),
+            lambda: dispose_owner_case(host, endpoint),
             lambda: (case / "witness.json").write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"),
             lambda: (case / "provider-requests.json").write_text(json.dumps([json.loads(body) for body in endpoint.requests], ensure_ascii=False, indent=2) + "\n"),
             lambda: retain_failure_state("message background and stop failure state", case) if failed else None,
@@ -488,10 +483,9 @@ def prove_client_action_stop(state, *, deadline=None):
             fixture.sse_tool_calls("stop-calls", [("bash", "held", arguments)]),
             fixture.sse_answer("stop-answer", "stop-reason", "stop-message", "original answer")[0],
         ])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
         host = session = None
         try:
-            thread.start()
+            endpoint.start()
             store = case / "store"
             host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
             session = configure(case, store, "configure", workspace=workspace)
@@ -537,7 +531,7 @@ def prove_client_action_stop(state, *, deadline=None):
             dispose_all(
                 gate.release,
                 lambda: fixture.command("session", "stop", "--store", case / "store", "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host.poll() is None else None,
-                lambda: dispose_owner_case(host, endpoint, thread),
+                lambda: dispose_owner_case(host, endpoint),
                 lambda: retain_failure_state("client Action stop failure state", case) if failed else None,
             )
     return outcomes
@@ -584,7 +578,6 @@ printf 'ordinary stdout final\\n'
         fixture.sse_answer("value-two", "value-two-reason", "value-two-message", "second received")[0],
         fixture.sse_answer("final", "final-reason", "final-message", "final received")[0],
     ])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     host = session = pid = diagnostics = None
     store = case / "store"
     evidence = {}
@@ -593,7 +586,7 @@ printf 'ordinary stdout final\\n'
         return fixture.wait_for(observe, description, deadline=deadline)
 
     try:
-        thread.start()
+        endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", call_ceiling=2)
         diagnostics = HostDiagnostics(host)
         session = configure(case, store, "configure", workspace=workspace)
@@ -663,7 +656,7 @@ printf 'ordinary stdout final\\n'
         dispose_all(
             *(gate.release for gate in gates),
             lambda: fixture.command("session", "stop", "--store", store, "--session", session, "--key", "dispose", "--record", case / "dispose.json") if failed and session is not None and host is not None and host.poll() is None else None,
-            lambda: dispose_owner_case(host, endpoint, thread),
+            lambda: dispose_owner_case(host, endpoint),
             lambda: (case / "provider-requests.json").write_text(json.dumps([json.loads(body) for body in endpoint.requests], ensure_ascii=False, indent=2) + "\n"),
             lambda: (case / "host.stderr").write_bytes(diagnostics.tail()) if failed and diagnostics is not None else None,
             lambda: retain_failure_state("background action values failure state", case) if failed else None,

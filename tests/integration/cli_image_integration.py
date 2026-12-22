@@ -4,7 +4,6 @@ import json
 import shutil
 import subprocess
 import tempfile
-import threading
 import time
 
 import host_process
@@ -96,8 +95,7 @@ def run_case(root, provider, operation):
     endpoint = fixture.SuccessEndpoint([
         fixture.ResponseSpec(b"retry", {"Retry-After": "0"}, 503), answer,
     ])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     processes = []
     try:
         store = state / "store"
@@ -159,7 +157,7 @@ def run_case(root, provider, operation):
             assert base64.b64decode(part["image_url"][len(prefix):], validate=True) == expected, part
         assert str(first) not in json.dumps(right) and str(second) not in json.dumps(right)
     finally:
-        fixture.dispose_dispatch(processes, {endpoint: thread}, [])
+        fixture.dispose_dispatch(processes, [endpoint], [])
 
 
 def cli_rules(root):
@@ -170,8 +168,7 @@ def cli_rules(root):
         fixture.sse_answer("stdin-answer", "reason2", "message2", "received")[0],
         fixture.sse_answer("terminal-answer", "reason3", "message3", "received")[0],
     ])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     processes = []
     try:
         store = state / "store"
@@ -225,7 +222,7 @@ def cli_rules(root):
         assert len(parts) == 1 and parts[0]["type"] == "input_image", parts
         assert base64.b64decode(parts[0]["image_url"].split(",", 1)[1], validate=True) == png, parts
     finally:
-        fixture.dispose_dispatch(processes, {endpoint: thread}, [])
+        fixture.dispose_dispatch(processes, [endpoint], [])
 
 
 def unsupported_model(root):
@@ -234,8 +231,7 @@ def unsupported_model(root):
     image = state / "image.png"
     image.write_bytes((fixture.ROOT / "src/codecs/fixtures/image-input/pixel.png").read_bytes())
     endpoint = fixture.SuccessEndpoint([fixture.sse_answer("text-only", "reason", "message", "received")[0]])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     processes = []
     try:
         store = state / "store"
@@ -254,7 +250,7 @@ def unsupported_model(root):
             {"type": "input_text", "text": "[Image omitted: this model does not accept images.]"},
         ], parts
     finally:
-        fixture.dispose_dispatch(processes, {endpoint: thread}, [])
+        fixture.dispose_dispatch(processes, [endpoint], [])
 
 
 def main():
