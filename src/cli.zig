@@ -1737,17 +1737,21 @@ fn launchHost(init: std.process.Init, request: host_start.Spawn, ops: host_start
     const incompatible = result.outcome == .failed and result.outcome.failed.cause.kind == .incompatible;
     if (!activation.startHandoverWanted(incompatible, request.frozen != null)) return;
     const home = init.environ_map.get("HOME") orelse return;
-    var batch = @import("host_coordinator.zig").restart(init, init.gpa, .{
-        .home = home,
-        .scope = .{ .store = request.dir },
-    }, if (progress == null) .ignore else .inherit) catch |err| return host_start.launchFailure(result, .setup, err, null);
-    defer batch.deinit(init.gpa);
-    const own = batch.selected(request.dir);
+    const own = handoverHost(init, home, request.dir, progress) catch |err| return host_start.launchFailure(result, .setup, err, null);
     switch (activation.startStep(own)) {
         .attach => host_start.spawn(init, request, ops, progress, result),
         .keep_incompatible => {},
         .report => host_start.handoverFailed(result, own),
     }
+}
+
+fn handoverHost(init: std.process.Init, home: []const u8, store: []const u8, progress: ?HostLaunchProgress) anyerror!@import("host_activation.zig").Selected {
+    var batch = try @import("host_coordinator.zig").restart(init, init.gpa, .{
+        .home = home,
+        .scope = .{ .store = store },
+    }, if (progress == null) .ignore else .inherit);
+    defer batch.deinit(init.gpa);
+    return batch.selected(store);
 }
 
 pub fn reportHostLaunch(io: std.Io, result: *const HostLaunchResult, quiet: bool, overrides: bool, shown: usize) !void {
@@ -2562,6 +2566,7 @@ const OverviewEntry = struct {
 const OverviewLaunch = struct {
     host: host_start.Ops = .{},
     apply_settings: ?*const client.Cancellation = null,
+    handover: *const @TypeOf(handoverHost) = handoverHost,
     restart: *const fn (?*anyopaque, std.process.Init, []const u8, []const u8, *const client.Cancellation) anyerror!@import("host_activation.zig").Selected = restartChosen,
 
     fn restartChosen(_: ?*anyopaque, init: std.process.Init, home: []const u8, store: []const u8, cancellation: *const client.Cancellation) !@import("host_activation.zig").Selected {
@@ -2647,10 +2652,13 @@ fn overviewProviderReady(init: std.process.Init, store: []const u8) provider_sel
 }
 
 fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []const u8, snapshot: *const new_session_selection.Snapshot, choice: new_session_selection.Choice, ops: OverviewLaunch, result: *HostLaunchResult) void {
-    launchHost(init, .{ .dir = store }, ops.host, null, result);
-    if (result.outcome == .failed) return;
-    if (ops.apply_settings) |cancellation| if (result.outcome.ready.adopted) {
-        const selected = ops.restart(ops.host.context, init, home, store, cancellation) catch |err| return launchFailure(result, .setup, err, null);
+    if (ops.apply_settings) |cancellation| guided: {
+        host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
+        const selected = (switch (result.outcome) {
+            .failed => |*failure| if (failure.cause.kind == .incompatible) ops.handover(init, home, store, null) else return,
+            .ready => |*ready| if (ready.adopted) ops.restart(ops.host.context, init, home, store, cancellation) else break :guided,
+        }) catch |err| return launchFailure(result, .setup, err, null);
+        if (result.outcome == .failed and @import("host_activation.zig").startStep(selected) == .keep_incompatible) return;
         switch (selected.attachment()) {
             .refused => return host_start.handoverFailed(result, selected),
             .instance => |instance| host_start.attachVerified(init.io, store, ops.host, instance, result),
@@ -2659,8 +2667,8 @@ fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []
                 if (result.outcome == .ready and result.outcome.ready.adopted) return host_start.handoverFailed(result, .{ .outcome = .replacement_observed });
             },
         }
-        if (result.outcome == .failed) return;
-    };
+    } else launchHost(init, .{ .dir = store }, ops.host, null, result);
+    if (result.outcome == .failed) return;
     if (!snapshot.serves(choice, &result.outcome.ready.facts.capabilities.connections)) {
         const selector = result.outcome.ready.selector;
         launchFailure(result, .provider_unserved, error.HostModelUnavailable, selector.slice());
@@ -5540,7 +5548,7 @@ fn closeDescriptor(fd: std.posix.fd_t) void {
 }
 
 const LaunchFixture = struct {
-    const Scenario = enum { success, os_error, refusal, timeout, missing_key, already_ready, closed, full, identity, competitor, competitor_pending, competitor_absent, competitor_died, access, interrupted, migration_success, migration_timeout, migration_both, migration_eof, migration_final };
+    const Scenario = enum { success, os_error, refusal, timeout, missing_key, already_ready, incompatible, closed, full, identity, competitor, competitor_pending, competitor_absent, competitor_died, access, interrupted, migration_success, migration_timeout, migration_both, migration_eof, migration_final };
     scenario: Scenario,
     launches: usize = 0,
     observations: usize = 0,
@@ -5584,6 +5592,7 @@ const LaunchFixture = struct {
             self.deadline_valid = self.deadline_valid and deadline == expected;
         }
         if (self.scenario == .access) return .access_failure;
+        if (self.scenario == .incompatible) return .incompatible;
         const ready = self.scenario == .already_ready or (self.launches != 0 and switch (self.scenario) {
             .success, .missing_key, .competitor, .migration_final => true,
             .competitor_pending => self.reads >= 2,
@@ -6453,7 +6462,7 @@ fn saveScopedOpenAI(init: std.process.Init, store: []const u8) !void {
     _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .standard_openai = "only-scoped-key" }, &failure);
 }
 
-test "Host launch guided activation applies saved settings before checking an adopted Host" {
+test "Host launch guided activation attaches after restarting an adopted or incompatible Host" {
     const Restart = struct {
         const activation = @import("host_activation.zig");
         const current: activation.Outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = true } };
@@ -6463,13 +6472,26 @@ test "Host launch guided activation applies saved settings before checking an ad
         var token: client.Cancellation = .{};
         var calls: usize = 0;
         var host_gone: bool = false;
+        var launch_fixture: *LaunchFixture = undefined;
+
+        fn handover(_: std.process.Init, _: []const u8, store: []const u8, progress: ?HostLaunchProgress) !activation.Selected {
+            try std.testing.expect(launch_fixture.scenario == .incompatible);
+            try std.testing.expect(progress == null);
+            launch_fixture.scenario = .already_ready;
+            return finish(store);
+        }
 
         fn run(raw: ?*anyopaque, _: std.process.Init, _: []const u8, store: []const u8, cancellation: *const client.Cancellation) !activation.Selected {
-            try std.testing.expectEqualStrings(expected_store, store);
+            try std.testing.expect(LaunchFixture.cast(raw) == launch_fixture and launch_fixture.scenario != .incompatible);
             try std.testing.expect(cancellation == &token);
+            return finish(store);
+        }
+
+        fn finish(store: []const u8) !activation.Selected {
+            try std.testing.expectEqualStrings(expected_store, store);
             calls += 1;
-            if (outcome == .ready) LaunchFixture.cast(raw).openai = true;
-            if (host_gone) LaunchFixture.cast(raw).scenario = .success;
+            if (outcome == .ready) launch_fixture.openai = true;
+            if (host_gone) launch_fixture.scenario = .success;
             return .{ .outcome = outcome };
         }
     };
@@ -6488,6 +6510,10 @@ test "Host launch guided activation applies saved settings before checking an ad
         .{ .scenario = .success, .exact = false, .launches = 1 },
         .{},
         .{ .restart = Restart.restarted },
+        .{ .scenario = .incompatible, .restart = Restart.restarted },
+        .{ .scenario = .incompatible, .restart = Restart.restarted, .host_gone = true, .failure = "replacement Host observed" },
+        .{ .scenario = .incompatible, .restart = .{ .unsupported = .of(.not_start_eligible) }, .failure = "different Rui version" },
+        .{ .scenario = .incompatible, .restart = .not_needed, .host_gone = true, .launches = 1 },
         .{ .restart = .{ .ready = .{ .instance = @splat(1), .pid = 2, .settings_matched = false } }, .failure = "settings not verified" },
         .{ .restart = .{ .ready = .{ .instance = @splat(2), .pid = 2, .settings_matched = true } }, .failure = "replacement Host observed" },
         .{ .host_gone = true, .restart = Restart.restarted, .failure = "replacement Host observed" },
@@ -6519,21 +6545,22 @@ test "Host launch guided activation applies saved settings before checking an ad
         const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
         try saveScopedOpenAI(init, store);
         var fixture: LaunchFixture = .{ .scenario = case.scenario, .exact_identity = case.exact, .delay_refusal = case.delayed, .openai = case.openai };
+        Restart.launch_fixture = &fixture;
         Restart.expected_store = store;
         Restart.calls = 0;
         Restart.outcome = case.restart;
         Restart.host_gone = case.host_gone;
-        const activation = try activateOverviewUsing(init, .{ .store = store, .provider = "openai", .model = "custom-model" }, .{ .host = fixture.ops(), .apply_settings = &Restart.token, .restart = Restart.run });
+        const activation = try activateOverviewUsing(init, .{ .store = store, .provider = "openai", .model = "custom-model" }, .{ .host = fixture.ops(), .apply_settings = &Restart.token, .handover = Restart.handover, .restart = Restart.run });
         try std.testing.expectEqualStrings("custom-model", activation.binding.model.slice());
         try std.testing.expectEqualStrings("openai", activation.binding.provider.slice());
-        const adopted = case.scenario != .success or !case.exact;
-        try std.testing.expectEqual(@as(usize, @intFromBool(adopted)), Restart.calls);
+        const existing = case.scenario != .success or !case.exact;
+        try std.testing.expectEqual(@as(usize, @intFromBool(existing)), Restart.calls);
         if (case.failure) |words| {
             try std.testing.expect(activation.launch.?.outcome == .failed);
             try std.testing.expectEqualStrings(words, activation.launch.?.summary().words());
         } else {
             try std.testing.expect(activation.launch.?.outcome == .ready);
-            try std.testing.expectEqual(adopted and !case.host_gone, activation.launch.?.outcome.ready.adopted);
+            try std.testing.expectEqual(existing and !case.host_gone, activation.launch.?.outcome.ready.adopted);
         }
         try std.testing.expectEqual(case.launches, fixture.launches);
         try std.testing.expectEqual(@as(usize, 0), fixture.assignments);
