@@ -650,7 +650,11 @@ const Steps = struct {
 };
 
 fn nonEmpty(member: *const Member) anyerror!?Range {
-    const range = (try member.optionalString()) orelse return null;
+    return nonEmptyRange(try member.optionalString());
+}
+
+fn nonEmptyRange(value: ?Range) ?Range {
+    const range = value orelse return null;
     return if (range.length == 0) null else range;
 }
 
@@ -714,9 +718,9 @@ fn eventOf(ordinal: u64, scratch: *InterpretScratch, data: []const u8, indices: 
 }
 
 fn metaOf(scan: *const Scan) anyerror!Meta {
-    const id = try scan.value(.id).optionalString();
+    const id = try nonEmpty(scan.value(.id));
     if (id) |range| if (range.length > max_id_bytes) return reasonError(.provider_value_too_long);
-    const model = try scan.value(.model).optionalString();
+    const model = try nonEmpty(scan.value(.model));
     if (model) |range| if (range.length > codec_abi.max_model_bytes) return reasonError(.provider_value_too_long);
     if (scan.value(.choice).count > 1) return reasonError(.invalid_provider_index);
     if (try scan.value(.choice_index).once()) |index| if (index.plainCount() != 0) return reasonError(.invalid_provider_index);
@@ -1183,6 +1187,44 @@ const Assembled = struct {
 
 fn invalid(comptime reason: Reason) []const u8 {
     return comptime invalidText(reason);
+}
+
+test "Chat completion keeps the last nonempty ID and model independently across chunks" {
+    const blank = "{\"id\":\"\",\"model\":\"\",";
+    const content = "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}";
+    const stop = "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}";
+    const annotation = "\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_filter_results\":{}}]}";
+    const rows = [_]struct { chunks: []const []const u8, id: ?[]const u8 = "chatcmpl-1", model: []const u8 = "m", usage: bool = false }{
+        .{ .chunks = &.{ role_chunk, blank ++ content, "{" ++ stop } },
+        .{ .chunks = &.{ role_chunk, blank ++ stop } },
+        .{ .chunks = &.{ stop_chunk, blank ++ annotation } },
+        .{ .chunks = &.{ role_chunk, "{\"id\":\"\",\"model\":\"new\"," ++ content, "{" ++ stop }, .model = "new" },
+        .{ .chunks = &.{ role_chunk, "{\"id\":\"new\",\"model\":\"\"," ++ stop }, .id = "new" },
+        .{ .chunks = &.{ stop_chunk, "{\"id\":\"  \"," ++ annotation }, .id = "  " },
+        .{ .chunks = &.{ stop_chunk, "{\"choices\":[],\"usage\":" ++ reported_usage ++ "}" }, .usage = true },
+        .{ .chunks = &.{ blank ++ content, "{" ++ stop }, .id = null },
+        .{ .chunks = &.{"{" ++ stop}, .id = null },
+    };
+    for (rows, 0..) |row, at| {
+        errdefer std.debug.print("Chat identity row {d}\n", .{at});
+        var stream = begin(.assistant_response);
+        var scratch: InterpretScratch = .{};
+        var assembled: Assembled = .{};
+        for (row.chunks) |data| assembled.feed(&stream, &scratch, data);
+        assembled.feed(&stream, &scratch, done_marker);
+        const data = assembled.document(assembled.count - 1);
+        const event = interpretEvent(&stream, &scratch, data);
+        const id = row.id orelse {
+            try std.testing.expectEqual(Reason.empty_provider_identity, event.what.failed.reason);
+            continue;
+        };
+        try std.testing.expect(event.what == .completed);
+        const done = event.what.completed;
+        try std.testing.expectEqualStrings(id, rangeBytes(data, done.response_id));
+        try std.testing.expectEqualStrings(row.model, rangeBytes(data, done.served_model.?));
+        try std.testing.expectEqual(row.usage, done.usage == .report);
+        if (row.usage) try std.testing.expectEqual(codec_abi.Usage{ .uncached = 8, .cache_read = 4, .cache_write = 0, .output = 5 }, done.usage.report.counts.?);
+    }
 }
 
 test "CC-6 each chunk's steps close and open whole documents, one step per pass, in the stream's order" {
