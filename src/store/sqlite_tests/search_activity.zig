@@ -1035,6 +1035,42 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
     };
 }
 
+test "corpus damage to a later part removes the earlier part's chunks whatever count was saved" {
+    const api = @import("../../session_search.zig");
+    for ([_]bool{ false, true }) |forget| for ([_]bool{ false, true }) |reopen| {
+        errdefer std.debug.print("forget={}, reopen={}\n", .{ forget, reopen });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try configureTestSession(&storage, "holder");
+        const text = try std.testing.allocator.alloc(u8, 600 * 1024);
+        defer std.testing.allocator.free(text);
+        @memset(text, ' ');
+        @memcpy(text[0.."amber".len], "amber");
+        try store_testing.submitTestMessageParts(&storage, &tmp, "parts", session.slice(), &.{ .{ .bytes = text }, .{ .bytes = "tail" } });
+        try submitTestMessage(&storage, &tmp, "next", "next", session.slice(), "later");
+        try std.testing.expect(try storage.catchUpCorpus());
+        const sql = store_testing.sqlite_only;
+        try sql.exec(&storage, "UPDATE store SET corpus_field=1,corpus_byte_offset=0 WHERE slot=1", .{});
+        if (forget) try sql.exec(&storage, "UPDATE store SET corpus_chunk=0 WHERE slot=1", .{});
+        try sql.exec(&storage, "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT part_content_id FROM content_part WHERE ordinal=1)", .{});
+        if (reopen) {
+            try storage.close();
+            try testingStore(&storage, &tmp, std.testing.io);
+        }
+        while (try storage.catchUpCorpus()) {}
+        const page = try std.testing.allocator.create(api.Page);
+        defer std.testing.allocator.destroy(page);
+        for ([_][]const u8{ "amber", "later" }, 0..) |word, found| {
+            try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from(word) } }, page);
+            try std.testing.expectEqual(found, page.count);
+        }
+        try std.testing.expect(!storage.isFenced());
+    };
+}
+
 test "corpus damage that empties the index queue leaves the next message searchable" {
     const api = @import("../../session_search.zig");
     const Queue = enum { unread, partial, partial_twice, partial_past_gap, indexed, rebuilding };

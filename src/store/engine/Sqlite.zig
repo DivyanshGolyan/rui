@@ -639,7 +639,7 @@ const Corpus = struct {
             }
             switch (outcome) {
                 .visited => {},
-                .damaged, .foreign_progress => if (indexer.progress.chunk != 0) try removeChunks(self, publication.key, publication.key),
+                .damaged, .foreign_progress => try removeChunks(self, publication.key, publication.key),
                 .unfinished => {
                     state.progress = indexer.progress;
                     break;
