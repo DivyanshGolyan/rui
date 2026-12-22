@@ -305,6 +305,13 @@ pub fn run(state: *State, context: anytype) Outcome {
     return outcome;
 }
 
+pub fn finish(context: anytype) void {
+    while (!context.redoPending() and !context.storeFenced()) {
+        if (!context.settleResponses()) break;
+        if (!context.responseGroup().close(context, .ending)) break;
+    }
+}
+
 pub const GroupFacts = struct {
     progressed: bool,
     redo_pending: bool,
@@ -769,6 +776,12 @@ const Recording = struct {
         return &self.group;
     }
 
+    fn storeFenced(self: *const Recording) bool {
+        return self.fenced;
+    }
+
+    const settleResponses = serviceCompletions;
+
     fn serviceCompletions(self: *Recording) bool {
         self.record(.completion);
         const before = self.completions_available;
@@ -837,6 +850,36 @@ test "a pass redoes a lost connection's work first, closes its group last, and s
         try std.testing.expectEqual(case.redos, context.redos);
         try std.testing.expectEqual(case.lifecycle, context.lifecycle_count != 0);
         try std.testing.expectEqual(@as(usize, @intFromBool(case.lifecycle)), context.closes);
+    }
+}
+
+test "finish closes each ready response group until empty, fenced or awaiting redo" {
+    const Case = struct {
+        ready: usize = 17,
+        fenced: bool = false,
+        redo: bool = false,
+        lose_on_close: bool = false,
+        close_fence: bool = false,
+        left: usize,
+        closes: usize,
+    };
+    for ([_]Case{
+        .{ .ready = 0, .left = 0, .closes = 0 },
+        .{ .left = 0, .closes = 2 },
+        .{ .fenced = true, .left = 17, .closes = 0 },
+        .{ .redo = true, .left = 17, .closes = 0 },
+        .{ .lose_on_close = true, .left = 1, .closes = 1 },
+        .{ .close_fence = true, .left = 1, .closes = 1 },
+    }) |case| {
+        var context = idle();
+        context.completions_available = case.ready;
+        context.fenced = case.fenced;
+        context.redo_pending = case.redo;
+        context.lose_at = if (case.lose_on_close) .close else null;
+        context.close_fence = case.close_fence;
+        finish(&context);
+        try std.testing.expectEqual(case.left, context.completions_available);
+        try std.testing.expectEqual(case.closes, context.closes);
     }
 }
 

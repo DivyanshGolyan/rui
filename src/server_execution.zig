@@ -968,7 +968,7 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
 fn serveIndependent(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hosted: *HostedActions, attempts: action_attempt.Parts) void {
     workspace.turn_state = .{};
     var measurement: lifecycle_measurement.Measurement = .{};
-    var native: NativeTurn = .{ .run = run, .workspace = workspace, .reactor = reactor, .measurement = &measurement, .hosted = hosted, .attempts = attempts };
+    var native = NativeTurn.init(run, workspace, reactor, &measurement, hosted, attempts);
     serveHomes(&native, run.shared.store.lanes(), null) catch |err| run.shared.lifecycle.fenceDispatch("independent MySQL lanes", err);
 }
 
@@ -1397,16 +1397,8 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hos
     var drain: host_drain.Watch = .{};
     const index_corpus = run.shared.store.kind() == .sqlite;
     var pace: corpus_pace.Pace = .{};
-    const turn = NativeTurn{
-        .run = run,
-        .reactor = reactor,
-        .workspace = workspace,
-        .measurement = &measurement,
-        .hosted = hosted,
-        .attempts = attempts,
-    };
     while (!run.shared.lifecycle.executionEnding()) {
-        var native = turn;
+        var native = NativeTurn.init(run, workspace, reactor, &measurement, hosted, attempts);
         run.shared.lifecycle.resetDispatchWake();
         run.shared.store.passAlone(run.slots.status().occupied <= 1);
         run.shared.store.notePass(reactor);
@@ -1426,8 +1418,8 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hos
             .terminate => break,
         }
     }
-    var ending = turn;
-    _ = ending.serviceResponseGroups(.ending);
+    var ending = NativeTurn.init(run, workspace, reactor, &measurement, hosted, attempts);
+    execution_turn.finish(&ending);
     traceStop(run, &measurement);
 }
 
@@ -1517,6 +1509,10 @@ const NativeTurn = struct {
     hosted: *HostedActions,
     attempts: action_attempt.Parts,
     scheduled_retry: execution_turn.ScheduledRetry = .unknown,
+
+    fn init(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, measurement: *lifecycle_measurement.Measurement, hosted: *HostedActions, attempts: action_attempt.Parts) NativeTurn {
+        return .{ .run = run, .workspace = workspace, .reactor = reactor, .measurement = measurement, .hosted = hosted, .attempts = attempts };
+    }
 
     pub fn now(self: *NativeTurn) std.Io.Clock.Timestamp {
         return std.Io.Clock.Timestamp.now(self.run.shared.io, .awake);
@@ -1861,18 +1857,16 @@ const NativeTurn = struct {
         return &self.run.group;
     }
 
-    fn serviceResponseGroups(self: *NativeTurn, phase: enum { pass, ending }) bool {
-        var serviced = false;
-        while (!self.redoPending() and !self.run.shared.store.isFenced()) {
-            if (!serviceResponses(self.run, self.reactor, self.workspace)) break;
-            serviced = true;
-            if (phase == .pass or !self.run.group.close(self, .ending)) break;
-        }
-        return serviced;
+    pub fn storeFenced(self: *const NativeTurn) bool {
+        return self.run.shared.store.isFenced();
+    }
+
+    pub fn settleResponses(self: *NativeTurn) bool {
+        return serviceResponses(self.run, self.reactor, self.workspace);
     }
 
     pub noinline fn serviceCompletions(self: *NativeTurn) bool {
-        if (self.serviceResponseGroups(.pass)) return true;
+        if (self.settleResponses()) return true;
         const reactor = self.reactor orelse return false;
         for (listing_slot.ListingSlot.all) |kind| {
             if (reactor.finishedListing(kind) == null) continue;
@@ -5029,7 +5023,7 @@ fn saveFailure(
         failure,
         disposition,
         run.shared.probes.storeFaults(.model_failure),
-        if (floor) |f| f.preparedFloor() else null,
+        if (floor) |f| f.completedFloor() else null,
     ) catch |err| {
         if (err != error.SupersededByControl) run.shared.lifecycle.fenceDispatch("model failure save", err);
         return .finished;

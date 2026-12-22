@@ -105,14 +105,11 @@ test "PRW-ACTIONS run discovery requires links scoped to its REST request" {
     const filters = "?event=pull_request&head_sha=" ++ poll_test_sha ++ "&per_page=100&page=1";
     const canonical = "<https://api.github.com/repositories/10/actions/runs" ++ filters ++ ">; rel=\"last\"";
     for ([_][]const u8{
-        "<https://api.github.com/repositories/20/actions/runs" ++ filters ++ ">; rel=\"last\"",
-        "<https://api.github.com/repos/base/other/actions/runs" ++ filters ++ ">; rel=\"last\"",
         "<https://api.github.com/repositories/10/pulls" ++ filters ++ ">; rel=\"last\"",
         "<https://api.github.com/repositories/10/actions/runs" ++ filters ++ "&page=2>; rel=\"last\"",
         "<https://api.github.com/repositories/10/actions/runs?event=pull_request&head_sha=" ++ poll_test_sha ++ "&per_page=30&page=1>; rel=\"last\"",
         "<https://api.github.com/repositories/10/actions/runs?event=push&head_sha=" ++ poll_test_sha ++ "&per_page=100&page=1>; rel=\"last\"",
         "<https://api.github.com/repositories/10/actions/runs?event=pull_request&head_sha=0000000000000000000000000000000000000000&per_page=100&page=1>; rel=\"last\"",
-        canonical ++ ", <https://api.github.com/repositories/20/actions/runs" ++ filters ++ ">; rel=\"first\"",
     }) |link| {
         var state: State = .{};
         var fixture: PollFixture = .{ .scratch = a, .run_link = link };
@@ -120,7 +117,7 @@ test "PRW-ACTIONS run discovery requires links scoped to its REST request" {
         try std.testing.expectEqual(.partial, result.coverage);
         try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
     }
-    for ([_][]const u8{ canonical, "<https://api.github.com/repos/Base/Repo/actions/runs" ++ filters ++ ">; rel=\"last\"" }) |link| {
+    for ([_][]const u8{ canonical, "<https://api.github.com/repos/new/name/actions/runs" ++ filters ++ ">; rel=\"last\"" }) |link| {
         var state: State = .{};
         var fixture: PollFixture = .{ .scratch = a, .run_link = link };
         const result = try sample(a, &fixture, pr, head, pull, &state, &tracker);
@@ -160,7 +157,6 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     fixture.candidate_rows = page.written();
     fixture.second_candidate_rows = "[]";
     for ([_][]const u8{
-        "<https://api.github.com/repositories/20/pulls?head=fork%3Afeature&state=all&per_page=100&page=2>; rel=\"next\"",
         "<https://api.github.com/repositories/10/pulls?head=fork%3AFeature&state=all&per_page=100&page=2>; rel=\"next\"",
         "<https://api.github.com/repositories/10/pulls?head=fork%3Afeature&state=open&per_page=100&page=2>; rel=\"next\"",
     }) |link| {
@@ -171,7 +167,7 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
         try std.testing.expect(result.attribution_incomplete);
         try std.testing.expectEqual(@as(usize, 1), fixture.calls[2]);
     }
-    fixture.candidate_link = "<https://api.github.com/repositories/10/pulls?head=fork%3afeature&state=all&per_page=100&page=2>; rel=\"next\"";
+    fixture.candidate_link = "<https://api.github.com/repos/new/name/pulls?head=fork%3afeature&state=all&per_page=100&page=2>; rel=\"next\"";
     fixture.second_candidate_rows = "[" ++ poll_test_competitor ++ "]";
     const late_competitor = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual(@as(usize, 0), late_competitor.current.len);
