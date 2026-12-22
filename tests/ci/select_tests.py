@@ -32,14 +32,7 @@ RUI = "src/cli.zig"
 HOST = "src/server.zig"
 CALLER = "src/client.zig"
 FUNCTIONAL_CORES = "src/logic_tests.zig"
-HOST_MODULES = ('HostDiagnostics', 'TerminalText', 'TestObservation', 'bash', 'bounded', 'call_classification', 'change_ring',
-                'codex_auth', 'codex_credential_policy', 'codex_credentials', 'codex_token_wire', 'execution',
-                'execution_turn', 'failed_responses', 'history_memo', 'message_agent_arguments', 'model_adapter',
-                'named_scratch', 'os.descriptor_limit', 'os.pages', 'output_decode', 'output_format',
-                'output_retention', 'platform', 'preference_values', 'preferences', 'protocol', 'provider',
-                'server', 'server_execution', 'server_host', 'cli_grammar', 'session_work', 'signal_stack',
-                'stderr', 'store', 'transport_policy', 'http', 'Connection', 'Engine', 'Resolver',
-                'Stream', 'proxy', 'tls', 'job', 'tls_client')
+HOST_ROOTS = (HOST, "src/preferences.zig")
 LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
@@ -230,9 +223,7 @@ class Graph:
             r'\.\{ "([^"]+\.zig)", @import', read(FUNCTIONAL_CORES).split("const cores = .{", 1)[1].split("\n};", 1)[0])}
         self.tests = {name for name in self.production if matches(name, TEST_CODE)}
         product = {source: targets - self.tests for source, targets in self.production.items() if source not in self.tests}
-        host = [HOST, *(name for module in HOST_MODULES for name in self.production
-                        if f"/{name}".endswith("/" + module.replace(".", "/") + ".zig"))]
-        self.host = self.closure(product, host)
+        self.host = self.closure(product, HOST_ROOTS)
         rui = self.closure(product, [RUI])
         callers = {}
         for source, targets in product.items():
@@ -249,10 +240,9 @@ class Graph:
             if self.scripts(scripts) & mysql_cases:
                 self.live_mysql.add(target)
             self.owners[target] = {name for name in names if matches(name, owners)}
-            owners = [*self.owners[target], *(host if HOST in owners else ())]
             self.reached[target] = self.reached.get(target, set()) | self.scripts(scripts)
-            dispatch = self.closure(callers, owners) & (self.host | {RUI})
-            self.driven[target] = ((self.closure(product, owners) | dispatch) & rui
+            dispatch = self.closure(callers, self.owners[target]) & (self.host | {RUI})
+            self.driven[target] = ((self.closure(product, self.owners[target]) | dispatch) & rui
                                    | self.closure(self.production, executables))
 
     def zig(self, name, source):

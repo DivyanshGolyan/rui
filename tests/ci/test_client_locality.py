@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from client_locality import (
     ALLOWED, CLASSIFIER, DEFAULT_IMPORT, GATE, ISSUES, MESSAGE, ORIGIN_FACT, REQUIRED_SOURCES,
     ROOT, TS_DEFAULT, allowance_growth, allowed_entries, findings, scan,
-    stale_allowances, surfaces, violations,
+    stale_messages, surface_findings, surfaces, violations,
 )
 
 
@@ -19,7 +19,7 @@ class ClientLocalityTest(unittest.TestCase):
         self.assertEqual(found, [], "\n".join(found))
 
     def test_every_allowance_is_still_needed_and_names_its_issue(self):
-        self.assertEqual(stale_allowances(), [])
+        self.assertEqual(stale_messages(surface_findings(ROOT), ALLOWED), [])
         self.assertEqual(allowed_entries((ROOT / GATE).read_text()), ALLOWED)
         for (_, rule), issue in ALLOWED.items():
             self.assertEqual(issue, ISSUES[rule])
@@ -220,9 +220,9 @@ class ClientSourceInventoryTest(unittest.TestCase):
 
     def test_removing_local_policy_requires_removing_its_allowance(self):
         allowed = {("src/cli_args.zig", DEFAULT_IMPORT): "#1621"}
-        self.assertEqual(stale_allowances(self.root, allowed), [])
+        self.assertEqual(stale_messages(surface_findings(self.root), allowed), [])
         self.write("src/cli_args.zig", "// The Host supplies defaults now.\n")
-        self.assertEqual(stale_allowances(self.root, allowed),
+        self.assertEqual(stale_messages(surface_findings(self.root), allowed),
                          [f"src/cli_args.zig: remove stale allowance for {DEFAULT_IMPORT} (#1621)"])
 
 

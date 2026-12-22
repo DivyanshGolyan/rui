@@ -82,11 +82,6 @@ def folder_row(home, path):
     return "Folder          " + home_path(home, path)
 
 
-def status_row(page, label, following):
-    flat = " ".join((composer_text(page) or page).split())
-    return flat.split(f" {label} ", 1)[1].split(f" {following} ", 1)[0]
-
-
 def invoke(home, *args, expect=0, environment=None, input=None):
     env = {**os.environ, "HOME": str(home), **(environment or {})}
     result = subprocess.run([str(fixture.RUI), *map(str, args)], env=env, capture_output=True, text=True, timeout=20, input=input)
