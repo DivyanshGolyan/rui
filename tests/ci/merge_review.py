@@ -138,14 +138,16 @@ def usage_evidence(comments, prior, api, repo, head, fixed, verdict=None):
     if not full_id(head):
         return None
     if fixed:
-        if len(interim) != 1 or prior[-1] != interim[0]:
+        if not interim or prior[-1] != interim[-1]:
             return None
-        first = interim[0]
+        first = interim[-1]
         if first["clean"] or first.get("fixed") or not full_id(first["head"]) or not ancestor(api, repo, first["head"], head):
             return None
-        head, verdict = first["head"], first
-    elif interim:
-        return None
+        return usage_evidence(comments, prior[:-1], api, repo, first["head"], False, first)
+    if interim:
+        last = interim[-1]
+        if not last["clean"] or not full_id(last["head"]) or not ancestor(api, repo, last["head"], head):
+            return None
     proof = limit_proof(api, comments, head, verdict)
     if proof and all(instant(o["when"]) < instant(proof["failed_at"]) for o in prior if o["source"] != "interim"):
         return proof
