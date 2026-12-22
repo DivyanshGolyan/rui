@@ -2765,26 +2765,6 @@ pub const Store = struct {
         chosen: ?ready_set.ActionPick = null,
         routed: ?ready_set.ActionPick = null,
 
-        pub fn resolve(input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Answer) !enum { current, gone } {
-            switch (answer.verdict) {
-                .deferred => unreachable,
-                .committed => |launch| result.* = launch.admit(input, out) catch |err| {
-                    result.* = err;
-                    return err;
-                },
-                .declined => {},
-                .gone => return .gone,
-                .failed => |err| {
-                    switch (err) {
-                        error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
-                        else => result.* = err,
-                    }
-                    return err;
-                },
-            }
-            return .current;
-        }
-
         pub fn answered(admissions: *const BashAdmissions) []const Answer {
             return admissions.answers[0..admissions.outs.len];
         }
@@ -2900,7 +2880,7 @@ pub const Store = struct {
             var failure: ?anyerror = null;
             for (selected.slice()) |i| {
                 const at = free[i];
-                const selection = BashAdmissions.resolve(inputs[i], answers[i], admissions.outs[at], &admissions.answers[at]) catch |err| {
+                const selection = entry.lane.resolveBash(inputs[i], answers[i], admissions.outs[at], &admissions.answers[at]) catch |err| {
                     failure = failure orelse err;
                     continue;
                 };
@@ -4443,6 +4423,29 @@ const Inbox = struct {
 };
 
 pub const Lane = struct {
+    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone } {
+        switch (answer.verdict) {
+            .deferred => unreachable,
+            .committed => |launch| result.* = launch.admit(input, out) catch |err| {
+                result.* = err;
+                return err;
+            },
+            .declined => {},
+            .gone => {
+                if (lane.unit != null) lane.ready.distrust();
+                return .gone;
+            },
+            .failed => |err| {
+                switch (err) {
+                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                    else => result.* = err,
+                }
+                return err;
+            },
+        }
+        return .current;
+    }
+
     pub const Phase = enum { idle, survey, preflight, arguments, running, closing };
     pub fn stopInbox(lane: *Lane) void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);

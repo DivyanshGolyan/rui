@@ -75,8 +75,7 @@ const Bash = struct {
         const selected = try b.run.outcome;
         if (selected.slice().len == 0) return null;
         var result: Store.BashAdmissions.Answer = null;
-        const selection = try Store.BashAdmissions.resolve(b.input[0], b.answer[0], b.reservation.out, &result);
-        if (selection == .gone) b.entry.lane.ready.distrust();
+        _ = try b.entry.lane.resolveBash(b.input[0], b.answer[0], b.reservation.out, &result);
         return result;
     }
 
