@@ -232,7 +232,8 @@ class OpenPrTest(unittest.TestCase):
         pr = {"number": 9, "head": {"sha": head}, "base": {"ref": "parent", "sha": base}}
         for fields in ({}, {"fixed": True}, {"head": head}, {"base": base}, {"head": head, "base": "main"},
                        {"head": "d" * 40, "base": base}, {"head": head, "base": base, "findings": "/nonexistent"},
-                       {"fixed": True, "base": base}, {"fixed": True, "head": head}):
+                       {"head": head, "fixed": True, "base": base}, {"head": "d" * 40, "fixed": True},
+                       {"head": head, "fixed": True}, {"head": head, "fixed": True, "findings": "/nonexistent"}):
             with self.subTest(fields=fields):
                 posted = []
 

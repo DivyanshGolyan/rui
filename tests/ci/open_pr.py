@@ -10,7 +10,7 @@ current-head admission and the evidence in docs/agents/landing.md#review-evidenc
   open_pr.py open --title TITLE --body-file FILE [--base main] [--ready] [--codex] [--separate-red REASON]
   open_pr.py ready
   open_pr.py resolve THREAD_ID [THREAD_ID ...]
-  open_pr.py review [--pr N] --reviewer MODEL (--head SHA --base SHA [--findings FILE] | --fixed)
+  open_pr.py review [--pr N] --reviewer MODEL --head SHA (--base SHA [--findings FILE] | --fixed)
 
 `open` refuses a second fix for the same red main while the first fix PR is active: a PR claims
 "main" when its title starts "Fix main" and claims each open main-red issue its body closes. The claim
@@ -133,14 +133,11 @@ def resolve(api, repo, pr, head, ids):
 
 def post_review(api, repo, pr, args, land=land_clean):
     head = pr["head"]["sha"]
-    if args.fixed:
-        if args.head or args.base or args.findings:
-            return 1, "Pass --fixed alone after fixing the findings."
-    elif not args.head or not args.base:
-        return 1, "Pass the reviewer's --head SHA and --base SHA."
-    elif args.head != head:
-        return 1, f"PR #{pr['number']} no longer has that review head."
-    elif not full_id(args.base):
+    if args.fixed == bool(args.base) or args.fixed and args.findings:
+        return 1, "Pass --base SHA for the reviewer's verdict, or --fixed after fixing its findings."
+    if args.head != head:
+        return 1, f"PR #{pr['number']} is at {head[:10]}, not the head you passed."
+    if args.base and not full_id(args.base):
         return 1, "Pass the full base SHA the reviewer reported."
     try:
         findings = Path(args.findings).read_text(encoding="utf-8") if args.findings else None
@@ -242,8 +239,8 @@ def main():
     review = commands.add_parser("review", help="post the reviewer's verdict", description=NEXT_STEP)
     review.add_argument("--pr", type=int)
     review.add_argument("--reviewer", required=True, help="the model that ran the review, as the verdict should name it")
-    review.add_argument("--head", metavar="SHA", help="full head SHA the reviewer reported, requires --base")
-    review.add_argument("--base", metavar="SHA", help="full base SHA the reviewer reported, requires --head")
+    review.add_argument("--head", metavar="SHA", required=True, help="full SHA reviewed, or the one holding your fixes with --fixed")
+    review.add_argument("--base", metavar="SHA", help="full base SHA the reviewer reported")
     review.add_argument("--findings", help="file holding the reviewer's findings; omit when it found none")
     review.add_argument("--fixed", action="store_true", help="record fixes on a descendant of the last posted verdict with findings")
     args = parser.parse_args()

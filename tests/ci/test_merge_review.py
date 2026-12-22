@@ -223,7 +223,7 @@ class CoverageTest(unittest.TestCase):
                         return {}
                     return self.api(method, path, fields)
 
-                args = argparse.Namespace(head=None if fixed else HEAD, base=None if fixed else BASE,
+                args = argparse.Namespace(head=HEAD, base=None if fixed else BASE,
                                           reviewer="GPT-6.3 Astra", fixed=fixed, findings=None)
                 pr = {"number": 7, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE}}
                 code, message = open_pr.post_review(api, "owner/repo", pr, args, land=lambda *_: "ready")
