@@ -384,6 +384,20 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
             return longest;
         }
 
+        fn cause(comptime Cause: type) Cause {
+            var widest: ?Cause = null;
+            var bytes: usize = 0;
+            inline for (std.meta.fields(Cause)) |field| {
+                const detail = tag(field.type);
+                const length = field.name.len + @tagName(detail).len;
+                if (length > bytes) {
+                    bytes = length;
+                    widest = @unionInit(Cause, field.name, detail);
+                }
+            }
+            return widest.?;
+        }
+
         fn reply(render: anytype, subject: anytype, results: anytype) !usize {
             var bytes: usize = 0;
             inline for (results) |result| {
@@ -602,7 +616,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     try worst_report.code.text.set(&@as([@import("failure_report.zig").max_part_bytes]u8, @splat(1)));
     try worst_report.message.text.set(&@as([@import("failure_report.zig").max_stored_bytes]u8, @splat(1)));
     const diagnostics = @import("diagnostic.zig");
-    const fact: diagnostics.Fact = .{ .cause = .{ .provider = .unsupported_output }, .effect = Worst.tag(diagnostics.Effect), .status = std.math.maxInt(u16), .declaration = std.math.maxInt(u16) };
+    const fact: diagnostics.Fact = .{ .cause = Worst.cause(diagnostics.Cause), .effect = Worst.tag(diagnostics.Effect), .status = std.math.maxInt(u16), .declaration = std.math.maxInt(u16) };
     const widest_row: @import("diagnostic_read.zig").Row = .{
         .decoder_reason = Worst.tag(@import("diagnostic_read.zig").DecoderReason),
         .subject = .{ .action = .{ .id = max, .occurrence = max, .edge = Worst.tag(@import("diagnostic_read.zig").ActionEdge) } },
