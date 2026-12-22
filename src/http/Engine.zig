@@ -25,8 +25,7 @@ session_options: *c.nghttp2_option,
 origins: [http.max_endpoints]Origin = undefined,
 pending: [http.max_endpoints]Record.Queue = undefined,
 origin_count: u8,
-endpoints: [http.max_endpoints]Endpoint = undefined,
-endpoint_count: u8,
+endpoints: std.ArrayList(Endpoint) = .empty,
 connections: Reserved(Connection),
 connections_len: u32,
 views: Reserved(policy.ConnectionView),
@@ -95,7 +94,6 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: ht
         .callbacks = callbacks.?,
         .session_options = session_options.?,
         .origin_count = 0,
-        .endpoint_count = 0,
         .connections = connections,
         .connections_len = 0,
         .views = views,
@@ -216,7 +214,8 @@ pub fn deinit(self: *Engine) void {
         connection.releaseVerification();
     }
     for (self.origins[0..self.origin_count]) |*origin| origin.lookup.deinit();
-    for (self.endpoints[0..self.endpoint_count]) |endpoint| self.allocator.free(endpoint.url);
+    for (self.endpoints.items) |endpoint| self.allocator.free(endpoint.url);
+    self.endpoints.deinit(self.allocator);
     if (self.tls_context) |*context| context.deinit();
     if (self.proxy_route) |*via| via.deinit(self.allocator);
     freeUnwritten(self.allocator, Env.Scratch, self.scratch[0..1]);
@@ -232,7 +231,8 @@ pub fn deinit(self: *Engine) void {
 pub fn addEndpoint(self: *Engine, url: []const u8) http.EndpointError!http.Endpoint {
     std.debug.assert(self.receiver == null);
     _ = try http.parseUrl(url);
-    if (self.endpoint_count == http.max_endpoints) return error.TooManyEndpoints;
+    if (self.endpoints.items.len == self.options.endpoint_limit) return error.TooManyEndpoints;
+    try self.endpoints.ensureUnusedCapacity(self.allocator, 1);
     const owned = try self.allocator.dupe(u8, url);
     errdefer self.allocator.free(owned);
     const parsed = http.parseUrl(owned) catch unreachable;
@@ -241,21 +241,21 @@ pub fn addEndpoint(self: *Engine, url: []const u8) http.EndpointError!http.Endpo
         if (origin.scheme == parsed.scheme and origin.port == parsed.port and std.mem.eql(u8, origin.host, parsed.host))
             break @intCast(index);
     } else blk: {
+        if (self.origin_count == self.origins.len) return error.TooManyEndpoints;
         self.origins[self.origin_count] = Origin.init(parsed, if (self.proxy_route) |*via| via else null);
         if (parsed.scheme == .http and self.options.cleartext == .http1) self.origins[self.origin_count].learn(.http1);
         self.pending[self.origin_count] = .{};
         self.origin_count += 1;
         break :blk self.origin_count - 1;
     };
-    self.endpoints[self.endpoint_count] = .{ .url = owned, .origin = origin_index, .path = parsed.path };
-    self.endpoint_count += 1;
-    return @fromBackingInt(@intCast(self.endpoint_count - 1));
+    self.endpoints.appendAssumeCapacity(.{ .url = owned, .origin = origin_index, .path = parsed.path });
+    return @fromBackingInt(@intCast(self.endpoints.items.len - 1));
 }
 
 pub fn prepare(self: *Engine, record: *Record, request: http.Request) http.PrepareError!void {
     std.debug.assert(self.receiver == null);
     std.debug.assert(record.state == .idle);
-    if (@backingInt(request.endpoint) >= self.endpoint_count) return error.InvalidRequest;
+    if (@backingInt(request.endpoint) >= self.endpoints.items.len) return error.InvalidRequest;
     if (request.fields.len > http.max_fields) return error.InvalidRequest;
     if (request.method == .get and switch (request.body) {
         .file => |file| file.length != 0,
@@ -386,7 +386,7 @@ fn observe(self: *Engine, record: *Record, event: http.Event) http.Verdict {
 }
 
 fn pendingOf(self: *Engine, record: *const Record) *Record.Queue {
-    return &self.pending[self.endpoints[record.endpoint].origin];
+    return &self.pending[self.endpoints.items[record.endpoint].origin];
 }
 
 fn connectionOf(self: *Engine, record: *const Record) *Connection {
@@ -487,7 +487,7 @@ fn submitPending(self: *Engine) void {
         const origin = &self.origins[origin_index];
         while (pending.head) |record| {
             const connection = &self.connections.usable()[self.route(@intCast(origin_index)) orelse break];
-            const stream_id = connection.submit(record, origin, self.endpoints[record.endpoint].path) orelse {
+            const stream_id = connection.submit(record, origin, self.endpoints.items[record.endpoint].path) orelse {
                 self.endStream(record, .local_failure);
                 continue;
             };
@@ -538,7 +538,7 @@ fn freeConnection(self: *Engine) ?*Connection {
 
 pub fn retireConnections(self: *Engine, endpoint: http.Endpoint) void {
     std.debug.assert(self.receiver == null);
-    const origin = self.endpoints[@backingInt(endpoint)].origin;
+    const origin = self.endpoints.items[@backingInt(endpoint)].origin;
     for (self.active()) |*connection| {
         if (connection.origin != origin) continue;
         switch (connection.state) {
