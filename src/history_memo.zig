@@ -245,15 +245,14 @@ pub const Table = struct {
             self.byte_limit = @min(self.byte_limit, self.bytes);
             return;
         };
-        // Available space already excludes our files. Charging them again would shrink the budget as it fills.
-        const capacity = disk.available +| self.bytes;
+        const reclaimable = disk.available +| self.bytes;
         const ceiling = if (disk.memory) default_byte_limit else max_disk_bytes;
-        self.byte_limit = @min(capacity -| store_reserve, ceiling, @max(default_byte_limit, capacity / 4));
+        self.byte_limit = @min(reclaimable -| store_reserve, ceiling, @max(default_byte_limit, reclaimable / 4));
     }
 
     fn trim(self: *Table, io: std.Io) void {
-        // A sudden loss of space must not turn one dispatch pass into thousands of unlinks.
-        for (0..16) |_| {
+        const max_drops_per_pass = 16;
+        for (0..max_drops_per_pass) |_| {
             if (self.bytes <= self.byte_limit) break;
             _ = self.drop(io, self.lru.head orelse break);
         }
@@ -278,7 +277,6 @@ pub const Table = struct {
         self.sweepStranded(io);
         const current = self.sessionSlot(next.key.session.slice());
         const held_memo: ?*const Memo = if (current) |slot| &self.entries()[slot].memo.? else null;
-        // Disk pressure can reclaim a copied prefix before this Preparation reaches begin.
         const resumed: Resume = .from(held_memo, prefix);
         if (self.entries().len == 0 or self.bytes > self.byte_limit) return null;
         if (next.length > self.byte_limit) {
