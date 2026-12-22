@@ -68,12 +68,16 @@ test "every function that enters the Store has a round budget" {
                 const Runner = enum { apply, applyGroup, beginUnit, enter };
                 if (std.meta.stringToEnum(Runner, function) != null) continue;
             }
-            const admission = std.mem.eql(u8, file.name, "Store.zig") and std.mem.startsWith(u8, source[fn_at..], "begin(slot: *AdmissionUnit,");
-            if (admission or std.mem.eql(u8, file.name, "lane_unit.zig")) {
+            if (std.mem.eql(u8, file.name, "Store.zig") and std.mem.startsWith(u8, source[fn_at..], "begin(slot: *AdmissionUnit,")) {
+                try std.testing.expect(!found.contains(.admitModelLane));
+                found.insert(.admitModelLane);
+                continue;
+            }
+            if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
                 const Phase = enum { begin, submit, receive, readArguments };
                 const phase = std.meta.stringToEnum(Phase, function) orelse return error.EntryPointWithoutBudget;
                 const point: EntryPoint = switch (phase) {
-                    .begin => if (admission) .admitModels else .admitBash,
+                    .begin => .admitBash,
                     .submit => .dispatchWork,
                     .receive => .messagePreflight,
                     .readArguments => .readOwnedContent,
@@ -114,7 +118,7 @@ test "every function that enters the Store has a round budget" {
             found.insert(point);
         }
     };
-    try std.testing.expectEqual(5, asynchronous.count());
+    try std.testing.expectEqual(4, asynchronous.count());
     try std.testing.expect(asynchronous.subsetOf(found));
     for (dispatched_points) |point| {
         try std.testing.expect(!found.contains(point));

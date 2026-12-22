@@ -66,7 +66,9 @@ const Bash = struct {
     fn gather(b: *Bash) !?action.ActionAttemptAdmission {
         const selected = try b.run.outcome;
         if (selected.slice().len == 0) return null;
-        return b.entry.lane.finishBashPick(b.input[0], b.answer[0], b.reservation.out);
+        var result: Store.BashAdmissions.Answer = null;
+        _ = try b.entry.lane.resolveBash(b.input[0], b.answer[0], b.reservation.out, &result);
+        return result;
     }
 
     fn stamp(b: *Bash) void {
