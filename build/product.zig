@@ -528,7 +528,9 @@ pub fn addMysqlLimits(b: *std.Build) *std.Build.Module {
 }
 
 pub fn addOs(b: *std.Build) *std.Build.Module {
-    return b.createModule(.{ .root_source_file = b.path("src/os/os.zig") });
+    const module = b.createModule(.{ .root_source_file = b.path("src/os/os.zig"), .link_libc = true });
+    module.addCSourceFile(.{ .file = b.path("src/os/scratch_space.c"), .flags = native_c_flags });
+    return module;
 }
 
 pub fn useOs(b: *std.Build, module: *std.Build.Module) *std.Build.Module {
@@ -542,7 +544,6 @@ pub fn addOsRoot(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Mod
     const module = addOs(b);
     module.resolved_target = target;
     module.optimize = .ReleaseSafe;
-    module.link_libc = true;
     return module;
 }
 
@@ -785,10 +786,6 @@ fn configureBashPlatform(b: *std.Build, compile: *std.Build.Step.Compile) void {
 fn configureHostLaunch(b: *std.Build, compile: *std.Build.Step.Compile) void {
     compile.root_module.addCSourceFile(.{
         .file = b.path("src/host_launch.c"),
-        .flags = native_c_flags,
-    });
-    compile.root_module.addCSourceFile(.{
-        .file = b.path("src/os/scratch_space.c"),
         .flags = native_c_flags,
     });
     addHostIdentity(b, compile.root_module);
