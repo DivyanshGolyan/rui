@@ -416,10 +416,11 @@ pub const Encoder = struct {
             }
             return;
         }
-        if (!version.reasonsPersistently() and effort == .persistent) return error.Declined;
-        if (replayed(effort) == self.carry.effort) return;
-        if (!version.carriesEffort() and self.carry.effort == null and effort != .persistent) return;
-        try self.changeEffort(effort orelse return error.Declined, out);
+        const choice = effort orelse return;
+        if (!version.reasonsPersistently() and choice == .persistent) return error.Declined;
+        if (replayed(choice) == self.carry.effort) return;
+        if (!version.carriesEffort() and self.carry.effort == null and choice != .persistent) return;
+        try self.changeEffort(choice, out);
     }
 
     fn changeEffort(self: *Encoder, effort: codec_abi.Effort, out: *Pieces) error{Declined}!void {
@@ -854,14 +855,14 @@ const Judge = struct {
 
     const max_frames = 5;
 
-    const Name = enum { type, text, refusal, annotations, cell_id, executed_tool_calls, tool_calls_complete, id, status, role, phase, internal_chat_message_metadata_passthrough, content, encrypted_content, summary, name, call_id, arguments, caller, async, namespace, encrypted_function_args };
+    const Name = enum { type, text, refusal, annotations, persistent, effort, experimental, cell_id, executed_tool_calls, tool_calls_complete, id, status, role, phase, internal_chat_message_metadata_passthrough, content, encrypted_content, summary, name, call_id, arguments, caller, async, namespace, encrypted_function_args, reasoning };
     const name_count = @typeInfo(Name).@"enum".field_names.len;
     const Names = std.bit_set.IntegerBitSet(name_count);
 
     const capacities = [max_frames]usize{
         name_count,
-        reach(&.{ type_fields, metadata_fields }),
-        reach(&.{ type_fields, refusal_fields, output_text_fields, text_fields }),
+        reach(&.{ type_fields, metadata_fields, reasoning_fields }),
+        reach(&.{ type_fields, refusal_fields, output_text_fields, text_fields, experimental_fields }),
         0,
         reach(&.{type_fields}),
     };
@@ -914,6 +915,7 @@ const Judge = struct {
     const Value = struct {
         shape: Shape = .absent,
         word: ?Word = null,
+        effort: ?codec_abi.ReplayEffort = null,
         length: u64 = 0,
         duplicate: bool = false,
         failure: ?Incompatibility = null,
@@ -941,7 +943,7 @@ const Judge = struct {
         }
     };
 
-    const Kind = enum { item, block, annotation, caller, metadata, blocks, annotations, ignored };
+    const Kind = enum { item, block, annotation, caller, metadata, reasoning, experimental, blocks, annotations, ignored };
 
     const Frame = struct {
         kind: Kind,
@@ -1046,7 +1048,8 @@ const Judge = struct {
             .reasoning => .{ .plain = &.{ .text, .encrypted_content }, .nested = &.{ .{ .summary, .summary }, .{ .content, .reasoning } } },
             .compaction => .{ .plain = &.{.encrypted_content} },
             .web_search_call => .{ .plain = &.{.encrypted_content} },
-            .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => .{},
+            .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => .{},
+            .configuration_update => .{ .plain = &.{.reasoning} },
             .function_call => .{ .plain = &.{ .name, .call_id, .arguments, .caller, .async, .namespace, .encrypted_function_args } },
             .message => .{ .plain = &.{ .role, .phase }, .nested = &.{.{ .content, .output }} },
         });
@@ -1055,6 +1058,8 @@ const Judge = struct {
     const refusal_fields: Consumed = .{ .plain = &.{.refusal} };
     const output_text_fields: Consumed = .{ .plain = &.{.text}, .nested = &.{.{ .annotations, .output }} };
     const text_fields: Consumed = .{ .plain = &.{.text} };
+    const reasoning_fields: Consumed = .{ .plain = &.{ .effort, .experimental } };
+    const experimental_fields: Consumed = .{ .plain = &.{.persistent} };
     const metadata_fields: Consumed = .{ .plain = &.{ .cell_id, .executed_tool_calls, .tool_calls_complete } };
 
     fn Rules(comptime consumed: Consumed) type {
@@ -1176,6 +1181,13 @@ const Judge = struct {
                 if (kind == .string) {
                     value.length = reader.decoded;
                     value.word = Word.of(reader);
+                    if (self.depth != 0 and self.frames[self.depth - 1].key == .effort) {
+                        const word = reader.text() orelse "";
+                        value.effort = if (self.client_clock)
+                            (if (std.mem.eql(u8, word, "disabled")) .persistent else .other)
+                        else
+                            std.meta.stringToEnum(codec_abi.ReplayEffort, word) orelse .other;
+                    }
                 }
                 self.accept(value);
             },
@@ -1240,10 +1252,12 @@ const Judge = struct {
         };
         const name = parent.key orelse return .ignored;
         if (parent.kind == .item) {
+            if (object and name == .reasoning) return .reasoning;
             if (object and name == .caller) return .caller;
             if (object and name == .internal_chat_message_metadata_passthrough) return .metadata;
             if (!object and (name == .content or name == .summary)) return .blocks;
         }
+        if (parent.kind == .reasoning and object and name == .experimental) return .experimental;
         if (parent.kind == .block and !object and name == .annotations) return .annotations;
         return .ignored;
     }
@@ -1274,6 +1288,8 @@ const Judge = struct {
             },
             .annotation, .caller => .{ .all = type_fields.duplicateIn(frame) },
             .metadata => .{ .all = metadata_fields.duplicateIn(frame) },
+            .reasoning => .{ .all = reasoning_fields.duplicateIn(frame) },
+            .experimental => .{ .all = experimental_fields.duplicateIn(frame) },
             else => .{},
         };
     }
@@ -1319,7 +1335,13 @@ const Judge = struct {
                         if (status.shape != .absent and !(try rules.word(.status)).is(.completed) and !status.is(.failed)) return error.UnsupportedItemStatus;
                         try rules.encrypted(false);
                     },
-                    .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => try item.completed(),
+                    .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => try item.completed(),
+                    .configuration_update => {
+                        try item.completed();
+                        const reasoning = try (Rules(kindFields(.configuration_update)){ .frame = frame }).get(.reasoning);
+                        if (reasoning.failure) |err| return err;
+                        result.effort = reasoning.effort;
+                    },
                     .function_call => {
                         const rules = Rules(kindFields(.function_call)){ .frame = frame };
                         if (self.source == .compaction) return error.UnsupportedProviderOutput;
@@ -1386,6 +1408,17 @@ const Judge = struct {
                 if ((try rules.get(.type)).shape == .absent) return error.UnsupportedCaller;
                 if (!(try rules.word(.type)).is(.direct)) return error.UnsupportedCaller;
             },
+            .reasoning => {
+                const rules = Rules(reasoning_fields){ .frame = frame };
+                const effort = try rules.get(.effort);
+                const experimental = try rules.get(.experimental);
+                if (experimental.failure) |err| return err;
+                result.effort = experimental.effort orelse effort.effort;
+            },
+            .experimental => {
+                const rules = Rules(experimental_fields){ .frame = frame };
+                if ((try rules.get(.persistent)).shape == .object) result.effort = if (self.client_clock) .other else .persistent;
+            },
             .metadata => {
                 const rules = Rules(metadata_fields){ .frame = frame };
                 inline for (metadata_fields.plain) |name| {
@@ -1415,7 +1448,7 @@ const Judge = struct {
 
 const EventType = enum { added, done, completed, error_event, failed, incomplete, unsupported, other };
 
-const Key = enum { type, output_index, item, response, code, @"error", message, detail, resets_at, status, id, model, output, usage, incomplete_details, reason, input_tokens, output_tokens, input_tokens_details, cached_tokens, cache_write_tokens, reasoning, effort, experimental, persistent, element, other };
+const Key = enum { type, output_index, item, response, code, @"error", message, detail, resets_at, status, id, model, output, usage, incomplete_details, reason, input_tokens, output_tokens, input_tokens_details, cached_tokens, cache_write_tokens, element, other };
 
 const EventKey = enum { type, output_index, item, response, code, @"error", message, detail, resets_at };
 const ReportKey = enum { code, type, message, detail, resets_at };
@@ -1518,7 +1551,6 @@ pub const InterpretScratch = struct {
     type: ?EventType,
     path: [6]Key,
     in_item: bool,
-    returned_effort: ?codec_abi.ReplayEffort,
     outer: std.enums.EnumArray(EventKey, Named),
     nested: std.enums.EnumArray(ReportKey, Named),
     response: std.enums.EnumArray(ResponseKey, Named),
@@ -1531,7 +1563,6 @@ pub const InterpretScratch = struct {
 
     fn init(self: *InterpretScratch, operation: codec_abi.Operation) void {
         self.type = null;
-        self.returned_effort = null;
         self.path = @splat(.other);
         self.in_item = false;
         inline for (.{ &self.outer.values, &self.nested.values, &self.response.values, &self.response_error.values, &self.usage.values, &self.details.values }) |values| {
@@ -1589,13 +1620,6 @@ pub const InterpretScratch = struct {
         const path = self.path;
         if (path[1] == .item and depth >= 2) {
             if (!self.in_item) return;
-            if (path[2] == .reasoning) {
-                if (depth == 3 and path[3] == .effort and kind == .string) {
-                    const word = reader.text() orelse "";
-                    self.returned_effort = if (self.judge.client_clock and std.mem.eql(u8, word, "disabled")) .persistent else std.meta.stringToEnum(codec_abi.ReplayEffort, word) orelse .other;
-                }
-                if (depth == 4 and path[3] == .experimental and path[4] == .persistent and kind == .object) self.returned_effort = .persistent;
-            }
             self.judge.end(reader, kind, depth - 1);
             return;
         }
@@ -1733,8 +1757,7 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
     const output_index = try outputIndex(scratch);
     at.* = .{ .stage = .item, .output_index = output_index };
     const item = try scratch.outer.getPtrConst(.item).required();
-    var decoded = try decodedItem(&scratch.judge, item.range);
-    if (decoded.kind == .configuration_update) decoded.returned_effort = scratch.returned_effort;
+    const decoded = try decodedItem(&scratch.judge, item.range);
     stream.cut_item = stream.cut_item or decoded.cut;
     return .{ .item = decoded };
 }
@@ -1750,6 +1773,7 @@ fn decodedItem(judge: *const Judge, whole: Range) Failure!codec_abi.OutputItem {
         .phase = replay_phase,
         .answer_phase = answer_phase,
         .cut = judge.cut,
+        .returned_effort = judge.result.effort,
         .omit_reasoning_text = omit_reasoning_text,
         .whole = whole,
         .id = judge.id,
@@ -2219,7 +2243,7 @@ test "every item at its longest fits max_pieces and names only handles it has" {
             var pieces: Pieces = .{ .len = 0 };
             const declined = switch (case.item) {
                 .settings => |settings| if (version.codec().clientClock()) settings.effort != .persistent else settings.effort == .persistent and !version.reasonsPersistently(),
-                .operation => |value| if (version.codec().clientClock()) value != .persistent else if (version.reasonsPersistently()) value == null else value == .persistent or value == null,
+                .operation => |value| if (version.codec().clientClock()) value != .persistent else value == .persistent and !version.reasonsPersistently(),
                 .effort_update => |value| if (version.codec().clientClock()) value != .persistent else value == .persistent and !version.reasonsPersistently(),
                 .tool => version.declaresTools(),
                 .required_read => !version.codec().clientClock(),

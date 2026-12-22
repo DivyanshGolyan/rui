@@ -63,15 +63,16 @@ fn carriesEffortSql(comptime codec: []const u8) []const u8 {
 }
 
 fn beforeWithBaseSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side, comptime own_floor: []const u8, comptime first_effort: []const u8, comptime base: []const u8) []const u8 {
-    const same = compaction_writer.replaysSql("effort_base", replay_wire.revisionSide("effort_base_model"), request);
-    const floor = replay_recipe.Recipe.floorSql(same, "effort_base.history_floor", own_floor);
-    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor @index(model_output_compaction_anchor) WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.session_position>effort_base.admission_position AND anchor.item_kind=" ++ compaction_writer.itemKindSql("effort_base", null) ++ ")");
-    const returned = "CASE WHEN " ++ same ++ " THEN effort_base.returned_effort END";
-    return "(SELECT CASE WHEN NOT " ++ carriesEffortSql(request.codec) ++ " AND (" ++ returned ++ ") IS NULL THEN " ++ first_effort ++
-        " WHEN retained.operation_id IS NOT NULL THEN " ++ effectiveSql("retained") ++ " ELSE coalesce(" ++ returned ++ ",CASE WHEN first_effort.operation_id IS NOT NULL THEN first_effort.reasoning_effort ELSE " ++ first_effort ++ " END) END FROM session effort_seed " ++
+    const replay = compaction_writer.Replay("effort_base", "effort_base_model", boundary, request);
+    const floor = replay_recipe.Recipe.floorSql(replay.compatible, "effort_base.history_floor", own_floor);
+    const anchor = replay_recipe.Recipe.anchorSql(replay.compatible, "anchor.session_position");
+    const retained = "(SELECT " ++ effectiveSql("earlier") ++ onBindingSql("earlier", session, request) ++ " AND earlier.admission_position<" ++ boundary ++
+        " AND earlier.admission_position>=max(" ++ floor ++ "+1," ++ anchor ++ ") AND " ++ effectiveSql("earlier") ++ " IS NOT NULL ORDER BY earlier.session_ref DESC,earlier.admission_position DESC LIMIT 1)";
+    return "(SELECT CASE WHEN NOT " ++ carriesEffortSql(request.codec) ++ " AND (" ++ replay.returned_effort ++ ") IS NULL THEN " ++ first_effort ++
+        " ELSE coalesce(" ++ retained ++ "," ++ replay.returned_effort ++ ",CASE WHEN first_effort.operation_id IS NOT NULL THEN first_effort.reasoning_effort ELSE " ++ first_effort ++ " END) END FROM session effort_seed " ++
         "LEFT JOIN model_call effort_base ON effort_base.operation_id=" ++ base ++ " AND effort_base.session_ref=" ++ session ++ " " ++
         "LEFT JOIN session_revision effort_base_model ON effort_base_model.session_ref=effort_base.session_ref AND effort_base_model.revision=effort_base.settings_revision " ++
-        "LEFT JOIN model_call retained ON retained.operation_id=(SELECT earlier.operation_id" ++ onBindingSql("earlier", session, request) ++ " AND earlier.admission_position<" ++ boundary ++ " AND earlier.admission_position>=max(" ++ floor ++ "+1," ++ anchor ++ ") ORDER BY earlier.session_ref DESC,earlier.admission_position DESC LIMIT 1) AND retained.session_ref=" ++ session ++ " " ++
+        replay.joins ++
         "LEFT JOIN model_call first_effort ON first_effort.operation_id=(SELECT first.operation_id" ++ onBindingSql("first", session, request) ++ " AND first.admission_position<" ++ boundary ++ first_order ++ ") AND first_effort.session_ref=" ++ session ++ " WHERE effort_seed.session_ref=" ++ session ++ ")";
 }
 

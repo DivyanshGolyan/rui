@@ -211,7 +211,7 @@ pub const RequestPage = struct {
     outputs_validated: bool = false,
     output_frontier: ?u64 = null,
     selected_base: u64 = 0,
-    returned_effort: ?ReplayEffort = null,
+    settings_update: ?struct { position: u64, effort: ?ReplayEffort } = null,
     floor: Floor = .{},
     anchor: ?u64 = null,
     output_boundary: u64 = 0,
@@ -506,11 +506,16 @@ pub const RequestPage = struct {
         const use: replay_binding.Use = if (self.output_parts.?.operation_id == self.selected_base) .selected_base else .history;
         const producer = entry.producerBinding() orelse return error.CorruptStore;
         const replay = replay_binding.decide(output.kind, producer, request, use);
-        if (replay == .omit or (output.kind == .reasoning and output.bag == null)) {
+        const missing = switch (output.kind) {
+            .configuration_update => output.bag == null or self.settings_update == null or self.settings_update.?.position != entry.position,
+            .reasoning => output.bag == null,
+            else => false,
+        };
+        if (replay == .omit or missing) {
             self.output_parts = null;
             return null;
         }
-        if (output.kind == .configuration_update) output.returned_effort = self.returned_effort;
+        if (output.kind == .configuration_update) output.returned_effort = self.settings_update.?.effort;
         self.output_parts.?.replay = replay;
         if (replay == .neutral) output.bag = null;
         return output;
@@ -1450,19 +1455,15 @@ const saved_base_sql = "(SELECT saved.operation_id FROM model_call saved @index(
 const selected_base_sql = "CASE WHEN state.context_base_position=0 THEN NULL " ++
     "ELSE coalesce(" ++ saved_base_sql ++ "," ++ compaction_writer.newestBaseSql("o.session_ref", "o.admission_position") ++ ") END";
 
-const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
-    "FROM model_output_item anchor @index(model_output_compaction_anchor) " ++
-    content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)") ++
-    "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base", null) ++ ")";
-
-const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("r")), "base.history_floor", "o.history_floor");
+const replay_base = compaction_writer.Replay("base", "base_revision", "o.admission_position", replay_wire.revisionSide("r"));
+const selected_floor_sql = replay_recipe.Recipe.floorSql(replay_base.compatible, "base.history_floor", "o.history_floor");
 const first_message_sql = "CASE WHEN coalesce(o.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
     "FROM conversation_entry first @index(conversation_entry_activity_assistant) WHERE first.session_ref=o.session_ref AND first.entry_kind=1),0) END";
 
 fn boundaryColumns(comptime compound: []const u8) []const u8 {
     return "o.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
         "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", null) ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
-        "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position,base.returned_effort," ++
+        replay_base.columns ++
         first_message_sql ++ " AS first_message," ++ compound ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("o.tool_set_id", previousToolSetSql("o.session_ref", "o.admission_position", "0")) ++ ") AS declares_after_previous," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("o.tool_set_id", previousToolSetSql("o.session_ref", "0", "0")) ++ ") AS declares_alone," ++
@@ -1480,23 +1481,22 @@ const compound_inputs_sql = "(" ++
     "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<o.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ "))";
 const compound_oracle_sql = if (@import("builtin").is_test) compound_inputs_sql else "0";
 
-const boundary_joins = "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++ base_revision_join;
-const base_revision_join = "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
+const boundary_joins = "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++ base_replay_joins;
+const base_replay_joins = "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
+    replay_base.joins;
 
 const base_oracle_sql = if (@import("builtin").is_test) "CASE WHEN state.context_base_position=0 THEN NULL ELSE " ++ saved_base_sql ++ " END" else "NULL";
 
 const stored_boundary_columns = "o.admission_position,state.context_base_position AS stored_base," ++ base_oracle_sql ++ " AS oracle_base,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
     "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", "base_revision") ++ " AS base_host," ++
-    replay_wire.operationBindingAsSql("base_revision", "base") ++ ",CASE WHEN bag.content_id IS NOT NULL THEN anchor.session_position END AS anchor_position,base.returned_effort," ++
+    replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ replay_base.columns ++
     first_message_sql ++ " AS first_message," ++ compound_oracle_sql ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
     previousToolSetSql("o.session_ref", "o.admission_position", "0") ++ " AS previous_tool_set," ++
     tool_set.declarableCountSql("tool_set") ++ " AS declarable," ++
     "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position) AS previous_position ";
 
 const stored_boundary_joins = "LEFT JOIN model_call base ON base.operation_id=state.context_base_operation AND base.admission_position<o.admission_position AND base.purpose=1 AND " ++
-    store_schema.resolutionIs("base.resolution_code", .compacted) ++ " " ++ base_revision_join ++
-    "LEFT JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=base.operation_id AND anchor.item_kind=" ++
-    compaction_writer.itemKindSql("base", "base_revision") ++ " " ++ content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)");
+    store_schema.resolutionIs("base.resolution_code", .compacted) ++ " " ++ base_replay_joins;
 
 const StoredBoundary = struct {
     admission_position: rsql.Positive,
@@ -1511,6 +1511,7 @@ const StoredBoundary = struct {
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
     anchor_position: ?rsql.Positive,
+    update_position: ?rsql.Positive,
     returned_effort: ?ReplayEffort,
     first_message: u64,
     compound_inputs: bool,
@@ -1548,6 +1549,7 @@ const Boundary = struct {
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
     anchor_position: ?rsql.Positive,
+    update_position: ?rsql.Positive,
     returned_effort: ?ReplayEffort,
     first_message: u64,
     compound_inputs: bool,
@@ -1607,7 +1609,7 @@ fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.
         view.output_frontier = 0;
         view.anchor = null;
     }
-    view.returned_effort = if (compatible) row.returned_effort else null;
+    view.settings_update = if (row.update_position) |position| .{ .position = position.get(), .effort = row.returned_effort } else null;
     view.outputs_validated = true;
     const base_floor: u64 = if (compatible) (if (row.base_floor) |floor| floor.get() else 0) else 0;
     const own_floor: u64 = if (row.own_floor) |floor| floor.get() else 0;

@@ -3668,6 +3668,12 @@ test "configuration updates after compaction retain their identity and settings"
         .{ "{\"type\":\"configuration_update\",\"id\":\"cfg\",\"reasoning\":{\"effort\":\"high\"}}", null },
         .{ "{\"type\":\"configuration_update\",\"id\":null,\"text\":{\"format\":{\"type\":\"json_object\"}}}", null },
         .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"medium\"}}", null },
+        .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"opaque\":1,\"opaque\":2,\"effort\":\"high\"}}", null },
+        .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\",\"effort\":\"high\"}}", error.DuplicateJsonField },
+        .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"low\",\"eff\\u006frt\":\"high\"}}", error.DuplicateJsonField },
+        .{ "{\"reasoning\":{},\"reason\\u0069ng\":{},\"type\":\"configuration_update\"}", error.DuplicateJsonField },
+        .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{},\"experimental\":{}}}", error.DuplicateJsonField },
+        .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{\"persistent\":{},\"pers\\u0069stent\":{}}}}", error.DuplicateJsonField },
         .{ "{\"type\":\"configuration_update\",\"id\":5}", error.ExpectedJsonString },
         .{ "{\"type\":\"unknown_update\",\"id\":\"cfg\"}", error.UnsupportedItemType },
     };

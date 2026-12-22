@@ -4205,39 +4205,7 @@ test "every replayed output item parses equal to the item the provider sent" {
 }
 
 fn settleStreamForTesting(setup: *PreparationTestSetup, binding: store.AttemptBinding, name: []const u8, sse: []const u8, codec: protocol.Codec, operation: output_format.ModelOperationKind) !void {
-    const source = try setup.tmp.dir.createFile(std.testing.io, name, .{ .read = true });
-    defer source.close(std.testing.io);
-    try source.writeStreamingAll(std.testing.io, sse);
-    try source.sync(std.testing.io);
-    var used: std.atomic.Value(u64) = .init(0);
-    var retained: ?named_scratch.Owner = null;
-    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, setup.root, "stream-metadata", .{ .used = &used, .limit = 1 << 20 }, .{}, &retained);
-    defer metadata.deinit();
-    var event_data: output_decode.EventData = undefined;
-    try event_data.init(std.testing.io, setup.root, "stream-event-data", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
-    defer event_data.deinit();
-    var interpreted: output_decode.Interpretation = undefined;
-    output_decode.interpret(output_decode.testingInterpret(), codec, std.testing.io, source, sse.len, &metadata, &event_data, operation, .{}, output_decode.testingProviderFailure(), &interpreted);
-    const accepted = switch (interpreted) {
-        .accepted => |*value| value,
-        .rejected => |*rejected| return rejected.reason,
-    };
-    const result = accepted.output;
-    try setup.storage.settleModelSuccess(binding, &.{
-        .source = result.source,
-        .source_length = result.source_length,
-        .metadata = metadata.file,
-        .item_count = result.item_count,
-        .call_count = result.call_count,
-        .returned_effort = result.returned_effort,
-        .answer_item_ordinal = result.answer_item_ordinal,
-        .answer_length = result.answer_length,
-        .answer_digest = result.answer_digest,
-        .ending = result.ending,
-        .response_id = result.evidence.response_id,
-        .model_evidence = accepted.model_evidence,
-        .request_id = .{},
-    }, .{});
+    return store.testing.settleStreamForTesting(&setup.storage, &setup.tmp, binding, name, sse, codec, operation);
 }
 
 fn sentItemsForTesting(sse: []const u8, out: [][]const u8) []const []const u8 {
@@ -4292,28 +4260,90 @@ test "a persistent reasoning turn replays every item OpenAI sent, in order" {
     try std.testing.expectEqualStrings("function_call_output", history[sent.len + 2].object.get("type").?.string);
 }
 
+fn compactWithEffort(setup: *PreparationTestSetup, codec: protocol.Codec, chosen: ?protocol.ReasoningEffort, stream: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
+    const session = try configureMemoSessionModelForTesting(setup, if (chosen == .persistent) "gpt-6.3-astra" else "model-a", chosen);
+    try store.testing.exec(&setup.storage, "UPDATE session_revision SET codec=?1 WHERE session_ref=?2", .{ @tagName(codec), session.slice() });
+    if (chosen == null) try store.testing.setLegacyNullEffortForTesting(&setup.storage, session.slice());
+    try setup.submit("first", "first", session.slice(), "start");
+    const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try setup.storage.settleModelAttemptFailure(first, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+    const compact = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleStreamForTesting(setup, compact, "returned", stream, codec, .compaction);
+    return session;
+}
+
+test "an unspecified effort leaves the returned update in force on continuation and refusal" {
+    for (responses_image_codecs) |codec| for ([_]bool{ false, true }) |refuse| {
+        errdefer std.debug.print("{t} refusal {}\n", .{ codec, refuse });
+        var setup: PreparationTestSetup = undefined;
+        try setup.init();
+        defer setup.close();
+        const session = try compactWithEffort(&setup, codec, null, automaticCompactionForTesting("high"));
+        if (refuse) {
+            var change: wire_request.ConfigureCommand = .{ .session = session };
+            try change.key.set("choose-low");
+            change.configuration.reasoning_effort.state = .value;
+            try change.configuration.reasoning_effort.value.set("low");
+            try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
+        }
+        var binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        if (refuse) {
+            try setup.storage.settleModelAttemptFailure(binding, .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = .ofMessage("unsupported_value: reasoning.effort") } }, .effort_change_refused, .{});
+            var retry = (try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
+            binding = try retry.permit.consume();
+        }
+        try std.testing.expectEqual(null, (try setup.storage.inspectSessionForTesting(session.slice())).reasoning_effort);
+        const request = try prepareMemoForTesting(&setup, binding, null, .{});
+        defer std.testing.allocator.free(request.bytes);
+        try std.testing.expectEqual(1, std.mem.count(u8, request.bytes, "configuration_update"));
+        try std.testing.expectEqual(1, std.mem.count(u8, request.bytes, "\"effort\":\"high\""));
+    };
+}
+
+test "cold replay requires the compaction entry for its returned effort" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    _ = try compactWithEffort(&setup, .@"openai-responses/2", .low, automaticCompactionForTesting("high"));
+    try store.testing.handDelete(&setup.storage, "DELETE FROM conversation_entry WHERE item_kind=4", .{});
+    const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectError(error.SessionDamaged, prepareMemoForTesting(&setup, binding, null, .{}));
+}
+
+test "cold replay omits a deleted update and its effort together" {
+    for ([_]bool{ true, false }) |payload| {
+        var setup: PreparationTestSetup = undefined;
+        try setup.init();
+        defer setup.close();
+        _ = try compactWithEffort(&setup, .@"openai-responses/2", .low, automaticCompactionForTesting("high"));
+        if (payload)
+            try store.testing.handDelete(&setup.storage, "DELETE FROM content WHERE content_id=(SELECT item_extras_content_id FROM conversation_entry WHERE item_kind=10)", .{})
+        else
+            try store.testing.handDelete(&setup.storage, "DELETE FROM conversation_entry WHERE item_kind=10", .{});
+        const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+        const request = try prepareMemoForTesting(&setup, binding, null, .{});
+        defer std.testing.allocator.free(request.bytes);
+        try std.testing.expectEqual(1, std.mem.count(u8, request.bytes, "\"encrypted_content\":\"summary\""));
+        try std.testing.expectEqual(0, std.mem.count(u8, request.bytes, "configuration_update"));
+    }
+}
+
 test "a saved Responses Session applies its effort after replay" {
     for (responses_image_codecs) |codec| for ([_]protocol.ReasoningEffort{ .low, .persistent }) |chosen| {
         if (chosen == .persistent and !codec.reasonsPersistently()) continue;
-        for ([_]protocol.ReasoningEffort{ .low, .high, .persistent }) |returned| {
+        for ([_]struct { ?protocol.ReasoningEffort, []const u8 }{
+            .{ .low, automaticCompactionForTesting("low") },
+            .{ .high, automaticCompactionForTesting("high") },
+            .{ .persistent, automaticCompactionForTesting("persistent") },
+            .{ null, automaticCompactionForTesting("disabled") },
+        }) |case| {
+            const returned, const stream = case;
             if (returned == .persistent and !codec.reasonsPersistently()) continue;
-            errdefer std.debug.print("{t} returned {t}, chosen {t}\n", .{ codec, returned, chosen });
+            errdefer std.debug.print("{t} returned {?t}, chosen {t}\n", .{ codec, returned, chosen });
             var setup: PreparationTestSetup = undefined;
             try setup.init();
             defer setup.close();
-            const session = try configureMemoSessionModelForTesting(&setup, if (chosen == .persistent) "gpt-6.3-astra" else "model-a", chosen);
-            try store.testing.exec(&setup.storage, "UPDATE session_revision SET codec=?1 WHERE session_ref=?2", .{ @tagName(codec), session.slice() });
-            try setup.submit("first", "first", session.slice(), "start");
-            const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try setup.storage.settleModelAttemptFailure(first, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
-            const compact = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
-            const stream = switch (returned) {
-                .high => automaticCompactionForTesting("high"),
-                .low => automaticCompactionForTesting("low"),
-                .persistent => automaticCompactionForTesting("persistent"),
-                else => unreachable,
-            };
-            try settleStreamForTesting(&setup, compact, "returned", stream, codec, .compaction);
+            _ = try compactWithEffort(&setup, codec, chosen, stream);
             const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             const request = try prepareMemoForTesting(&setup, binding, null, .{});
             defer std.testing.allocator.free(request.bytes);
@@ -5246,7 +5276,7 @@ test "Persistent keeps the same local clock through two compactions on every Ope
         .{ .provider = .openai, .route = .key_file },
         .{ .provider = .codex, .route = .chatgpt_device },
         .{ .provider = .chatgpt, .route = .chatgpt_plan },
-    }) |case| {
+    }) |case| for ([_][]const u8{ automaticCompactionForTesting("high"), automaticCompactionForTesting("persistent") }) |first_update| {
         var setup: PreparationTestSetup = undefined;
         try setup.init();
         defer setup.close();
@@ -5296,7 +5326,7 @@ test "Persistent keeps the same local clock through two compactions on every Ope
             };
             try std.testing.expectEqual(@as(usize, @intFromBool(index >= 2)), anchors);
             if (compact) {
-                const stream = if (index == 1) automaticCompactionForTesting("high") else automaticCompactionForTesting("disabled");
+                const stream = if (index == 1) first_update else automaticCompactionForTesting("disabled");
                 try settleStreamForTesting(&setup, binding, "clock-compaction", stream, codec, .compaction);
             } else if (index < 4) {
                 const pressure = struct {
@@ -5310,7 +5340,7 @@ test "Persistent keeps the same local clock through two compactions on every Ope
                 try std.testing.expect(try setup.storage.succeedCoreCall(work.action.binding, "UTC Unix seconds 1797725879", .{}));
             }
         }
-    }
+    };
 }
 
 test "a persistent Session keeps one clock configuration across turns and cold replay" {
