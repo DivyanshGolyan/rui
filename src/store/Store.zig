@@ -4429,29 +4429,44 @@ pub const LaneLoan = struct {
     node: std.DoublyLinkedList.Node = .{},
     wake: ?Wake = null,
     kind: Operation,
-    session: ?change_ring.Id = null,
+    order: Order = undefined,
     done: std.Io.Event = .unset,
     result: anyerror!void = error.StoreFenced,
     command_key: ?*const fn (*const LaneLoan) []const u8 = null,
 
-    fn mutatesSession(client: *const LaneLoan, session: change_ring.Id) bool {
-        return client.kind.mutates() and std.meta.eql(client.session orelse return false, session);
-    }
+    const Order = union(enum) {
+        session: change_ring.Id,
+        root: []const u8,
 
-    fn rootKey(client: *const LaneLoan) []const u8 {
-        std.debug.assert(client.session == null);
-        if (client.command_key) |key| return key(client);
-        std.debug.assert(client.kind == .read);
-        const lookup: *const LaneRead = @fieldParentPtr("loan", client);
-        return lookup.query.exists.key;
+        fn of(client: *const LaneLoan, session: []const u8) !Order {
+            if (session.len == change_ring.id_bytes) return .{ .session = session[0..change_ring.id_bytes].* };
+            if (session.len != 0) return error.MultiLaneRequiresExistingSession;
+            if (client.command_key) |key| return .{ .root = key(client) };
+            if (client.kind != .read) return error.MultiLaneRequiresExistingSession;
+            const read: *const LaneRead = @fieldParentPtr("loan", client);
+            return switch (read.query) {
+                .exists => |lookup| .{ .root = lookup.key },
+                else => error.SessionNotFound,
+            };
+        }
+
+        fn same(a: Order, b: Order) bool {
+            return switch (a) {
+                .session => |id| b == .session and std.meta.eql(id, b.session),
+                .root => |key| b == .root and std.mem.eql(u8, key, b.root),
+            };
+        }
+    };
+
+    fn mutatesSession(client: *const LaneLoan, session: change_ring.Id) bool {
+        return client.kind.mutates() and client.order.same(.{ .session = session });
     }
 
     fn followsEarlier(client: *const LaneLoan) bool {
         var previous = client.node.prev;
         while (previous) |node| : (previous = node.prev) {
             const other: *const LaneLoan = @fieldParentPtr("node", node);
-            if (!std.meta.eql(client.session, other.session)) continue;
-            if (client.session != null or std.mem.eql(u8, client.rootKey(), other.rootKey())) return true;
+            if (client.order.same(other.order)) return true;
         }
         return false;
     }
@@ -4519,7 +4534,7 @@ pub const Lane = struct {
         defer lane.inbox.mutex.unlock(lane.host.io);
         const head: *LaneLoan = @fieldParentPtr("node", lane.inbox.jobs.first orelse return .none);
         return switch (head.kind) {
-            .message => if (head.session) |session| .{ .mutation = session } else .observer,
+            .message => if (head.order == .session) .{ .mutation = head.order.session } else .observer,
             else => .observer,
         };
     }
@@ -4716,10 +4731,8 @@ pub const Lane = struct {
         };
         if (inbox.stopping or lane.host.isFenced()) return error.MultiLaneDispatchUnavailable;
         if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
-        if (session.len == change_ring.id_bytes) {
-            std.debug.assert(lane.homes(session[0..change_ring.id_bytes]));
-            client.session = session[0..change_ring.id_bytes].*;
-        } else if (session.len != 0) return error.MultiLaneRequiresExistingSession;
+        client.order = try LaneLoan.Order.of(client, session);
+        if (client.order == .session) std.debug.assert(lane.homes(&client.order.session));
         inbox.jobs.append(&client.node);
         wake.signal();
         return true;

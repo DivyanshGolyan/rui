@@ -161,11 +161,7 @@ pub const Client = struct {
             if (prepared.request.* == .inspect_session) {
                 return Replies.refuseRead(replies, reply, "session inspection", err);
             }
-            if (err == error.SessionNotFound and prepared.request.* == .configure) {
-                client.reload = try request.arena().create(store_module.CapturedSkill);
-                client.reload.?.* = skill_owner.unknownSession();
-                return client.saveConfigure(replies, null);
-            }
+            if (err == error.SessionNotFound and prepared.request.* == .configure) return client.unknownSession(replies);
             return err;
         };
         if (result == .redirected) return;
@@ -215,7 +211,10 @@ pub const Client = struct {
                 if (session.len == 0 or original.reload_skills) return request.submitRead(.{ .exists = .{ .key = original.key.slice(), .session = session } });
             },
             .exists => if (!result.exists) {
-                if (original.reload_skills) return request.submitRead(.{ .skills = session });
+                if (original.reload_skills) {
+                    if (session.len == 0) return client.unknownSession(replies);
+                    return request.submitRead(.{ .skills = session });
+                }
                 const workspace = skill_owner.rootWorkspace(&client.configuration.configuration);
                 return client.saveConfigure(replies, try skill_owner.captureInitial(alloc, replies.allocator, replies.io, workspace, replies.bash_home));
             },
@@ -227,6 +226,12 @@ pub const Client = struct {
             .latest => client.reload.?.reload.agents_md = try agents_md.changedSince(alloc, replies.allocator, replies.io, result.latest),
             else => unreachable,
         }
+        return client.saveConfigure(replies, null);
+    }
+
+    fn unknownSession(client: *Client, replies: *Replies) !void {
+        client.reload = try client.request.arena().create(store_module.CapturedSkill);
+        client.reload.?.* = skill_owner.unknownSession();
         return client.saveConfigure(replies, null);
     }
 

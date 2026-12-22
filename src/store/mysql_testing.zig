@@ -4465,6 +4465,13 @@ test "store.mysql contested creation orders only its own root lookups and writes
     for ([_]*store_core.LaneLoan{ &blocked.loan, &same.loan, &fresh.loan }) |loan| {
         try std.testing.expect(try roots.lane.enqueue(loan, "", .fixture));
     }
+    var skills: Store.SkillsState = .{};
+    var missing: store_core.LaneRead = .{ .query = .{ .skills = .{
+        .reading = .{ .session = "", .allocator = std.testing.allocator },
+        .out = &skills,
+    } } };
+    defer missing.deinit();
+    try std.testing.expectError(error.SessionNotFound, roots.lane.enqueue(&missing.loan, "", .fixture));
     try driveClient(&roots, &fresh.loan);
     try std.testing.expect(fresh.query.exists.saved == null);
     try std.testing.expect(try roots.lane.enqueue(&create.loan, "", .fixture));

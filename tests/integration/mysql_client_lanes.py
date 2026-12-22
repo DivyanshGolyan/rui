@@ -91,6 +91,30 @@ def exercise(mysql, ready, diagnostics, root):
             diagnostics.borrower_census(time.monotonic() + 6, routes)
             print(f'{kind} replay and release verified', flush=True)
 
+    owner = next(session for session in sessions if (1 + sum(session.encode())) % 2 == 0)
+    contested = 'contested-create'
+    reload_key = 'empty-reload-0'
+    assert all((1 + sum(key.encode())) % 2 == 1 for key in (contested, reload_key))
+    with contextlib.ExitStack() as clients:
+        with park(mysql, 0):
+            stop = clients.enter_context(request('session_stop', session=owner, key=contested))
+            host_process.wait_for(lambda: mysql.sql('SELECT COUNT(*) FROM performance_schema.data_lock_waits').strip() != '0',
+                                  'Stop holding the creation key')
+            number = len(routes)
+            creation = clients.enter_context(request('configure', session='', key=contested,
+                                                     configuration=h2_fixture.codex_wait_configuration(root)))
+            diagnostics.wait('connection_request_configure', subject=str(number))
+            for replayed in (False, True):
+                answer = call('configure', session='', key=reload_key, configuration={}, reload_skills=True)['answer']
+                assert answer['status'] == 'rejected' and answer['code'] == 'unknown_session', answer
+                assert answer['replayed'] is replayed, answer
+            assert not diagnostics.matching('connection_resources_released', subject=str(number))
+        head, body = h2_fixture.control.read_http_response(stop, timeout=6)
+        assert b' 200 ' in head and json.loads(body)['answer']['status'] == 'accepted', (head, body)
+        head, body = h2_fixture.control.read_http_response(creation, timeout=6)
+        assert b' 409 ' in head, (head, body)
+    diagnostics.borrower_census(time.monotonic() + 6, routes)
+
 
 def main():
     rui = Path(sys.argv[1]).resolve()
