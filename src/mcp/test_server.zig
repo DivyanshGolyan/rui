@@ -244,3 +244,15 @@ fn wake(port: u16) void {
 pub fn jsonReply(comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body;
 }
+
+pub fn listReply(comptime names: []const []const u8) []const u8 {
+    const body = comptime blk: {
+        var text: []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[";
+        for (names, 0..) |name, index| {
+            if (index != 0) text = text ++ ",";
+            text = text ++ "{\"name\":\"" ++ name ++ "\",\"inputSchema\":{\"type\":\"object\"}}";
+        }
+        break :blk text ++ "]}}";
+    };
+    return jsonReply(body);
+}
