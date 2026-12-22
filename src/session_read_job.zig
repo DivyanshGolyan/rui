@@ -25,7 +25,7 @@ const Requests = reads.Requests;
 const Status = reads.Status;
 const Line = session_line.Line;
 const Moment = session_line.Moment;
-const Inspection = @import("slash_route.zig").Inspection;
+const slash_route = @import("slash_route.zig");
 const RenderedRow = reads.RenderedRow;
 const Copied = reads.Copied;
 const SavedRequests = reads.SavedRequests;
@@ -54,73 +54,156 @@ pub const Env = struct {
     pub const Drawn = @import("feed_pieces.zig").Drawn;
 };
 
+pub const Activity = struct {
+    opening: bool = false,
+    page: FeedPolicy.Page = (FeedPolicy.Cycle{}).page(),
+    end: ?u64 = null,
+    accepted: ?Submission.Probe = null,
+    queued_line: u64 = 0,
+    line_read: ?Moment = null,
+    open_status: bool = false,
+    watch_status: bool = false,
+    read_tools: bool = false,
+
+    pub fn readsStatus(self: *const Activity) bool {
+        return self.opening or self.open_status or self.watch_status;
+    }
+};
+
+pub const Fill = struct {
+    page: FeedPolicy.Page,
+    side: enum { above, below },
+    members: ?feed_window.StepRange = null,
+
+    pub fn of(read: feed_reads.Read, page: FeedPolicy.Page, members: ?feed_window.StepRange) Fill {
+        return .{ .page = page, .side = if (read == .fill_above) .above else .below, .members = members };
+    }
+};
+
+pub const Reveal = struct { key: Key, restore: bool = false };
+
+pub const Info = union(enum) {
+    value: ChatInfo.Edit,
+    text: struct { kind: enum { model, label }, length: usize },
+
+    pub fn of(edit: ChatInfo.Edit) Info {
+        return switch (edit) {
+            .model => |value| .{ .text = .{ .kind = .model, .length = value.len } },
+            .label => |value| .{ .text = .{ .kind = .label, .length = value.len } },
+            else => .{ .value = edit },
+        };
+    }
+};
+
+pub const Inspect = union(enum) {
+    command: struct { length: usize = 0, slash: bool = false },
+    edit: Info,
+    copy_answer: @FieldType(slash_route.Inspection, "copy"),
+    copy_message: feed_window.MessageCopy,
+    requests: struct { configure_count: usize = 0, submission: ?Submission.View = null },
+};
+
+pub const Read = union(enum) {
+    activity: Activity,
+    permission: Activity,
+    fill: Fill,
+    reveal: Reveal,
+    tool: Target,
+    images: feed_window.Window.RowRefresh,
+    recall: Input.Step,
+    hint: Line.First,
+    inspection: Inspect,
+
+    pub fn phase(self: *const Read) ReadPhase {
+        return switch (self.*) {
+            .activity => .activity,
+            .permission => .permission,
+            .fill, .reveal => .fill,
+            .tool => .tool,
+            .images => .images,
+            .recall => .recall,
+            .hint => .hint,
+            .inspection => .inspection,
+        };
+    }
+
+    pub fn feed(self: *const Read) ?feed_reads.Read {
+        return switch (self.*) {
+            .activity => |activity| if (activity.opening) .opening else .scan,
+            .permission => .scan,
+            .fill => |fill| if (fill.side == .above) .fill_above else .fill_below,
+            .reveal => .fill_below,
+            .tool, .images, .recall, .hint, .inspection => null,
+        };
+    }
+
+    pub fn activityPage(self: *const Read) ?*const Activity {
+        return switch (self.*) {
+            .activity, .permission => |*activity| activity,
+            else => null,
+        };
+    }
+
+    pub fn activityOrIdle(self: *const Read) *const Activity {
+        return self.activityPage() orelse &.{};
+    }
+
+    pub fn rowRefresh(self: *const Read) ?feed_window.Window.RowRefresh {
+        return if (self.* == .images) self.images else null;
+    }
+
+    pub fn hintFirst(self: *const Read) ?Line.First {
+        return if (self.* == .hint) self.hint else null;
+    }
+
+    pub fn messageCopy(self: *const Read) ?feed_window.MessageCopy {
+        return if (self.* == .inspection and self.inspection == .copy_message) self.inspection.copy_message else null;
+    }
+};
+
 pub const Request = struct {
     colour: bool = false,
     unicode_script: bool = true,
     width_method: Viewport.Method = .wcwidth,
-    info: ?Info = null,
-    info_slash: bool = false,
-    configure_keys: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Original = undefined,
-    configure_count: usize = 0,
-    phase: ReadPhase = .activity,
-    cursor: protocol_reply.ActivityCursor = .{},
-    opening: bool = false,
-    feed_read: feed_reads.Read = .opening,
-    feed_page: ?FeedPolicy.Page = null,
-    reveal: ?Key = null,
-    row_refresh: ?feed_window.Window.RowRefresh = null,
-    target: ?Target = null,
-    members: ?feed_window.StepRange = null,
-    expansions: feed_window.Tools.Read = .{},
-    recall: ?Input.Step = null,
-    queued_line: u64 = 0,
-    local_message_key: ?[36]u8 = null,
-    accepted: ?Submission.Probe = null,
-    inspection_kind: Inspection = .requests,
-    message_copy: ?feed_window.MessageCopy = null,
-    command_text: [@import("pending_command.zig").command_capacity]u8 = undefined,
-    command_text_length: usize = 0,
-    inspection_submission: ?Submission.View = null,
-    open_status: bool = false,
-    watch_status: bool = false,
-    read_tools: bool = false,
-    line_read: ?Moment = null,
-    hint_first: ?Line.First = null,
-    provider: ?@import("connection.zig").Name = null,
     tiles: bool = false,
+    expansions: feed_window.Tools.Read = .{},
+    provider: ?@import("connection.zig").Name = null,
+    local_message_key: ?[36]u8 = null,
+    read: Read = .{ .activity = .{} },
+    text: [@import("pending_command.zig").command_capacity]u8 = undefined,
+    configure_keys: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Original = undefined,
 
-    const Info = union(enum) {
-        value: ChatInfo.Edit,
-        text: struct { kind: enum { model, label }, length: usize },
-    };
-
-    pub fn setInfoEdit(self: *Request, edit: ChatInfo.Edit) !void {
-        self.info = switch (try edit.copiedInto(&self.command_text)) {
-            .model => |text| .{ .text = .{ .kind = .model, .length = text.len } },
-            .label => |text| .{ .text = .{ .kind = .label, .length = text.len } },
-            else => |value| .{ .value = value },
-        };
+    pub fn holdCommand(self: *Request, line: []const u8) void {
+        @memcpy(self.text[0..line.len], line);
     }
 
-    pub fn readsStatus(self: *const Request) bool {
-        return self.opening or self.open_status or self.watch_status;
+    pub fn holdEdit(self: *Request, edit: ChatInfo.Edit) !void {
+        _ = try edit.copiedInto(&self.text);
     }
 
     pub fn reloadsSkills(self: *const Request) bool {
-        const text = self.command_text[0..self.command_text_length];
-        if (self.info != null or text.len == 0 or text[0] != '/') return false;
-        return switch (slash_commands.parse(text)) {
+        const length = switch (self.read) {
+            .inspection => |inspection| if (inspection == .command) inspection.command.length else return false,
+            else => return false,
+        };
+        const line = self.text[0..length];
+        if (line.len == 0 or line[0] != '/') return false;
+        return switch (slash_commands.parse(line)) {
             .command => |command| command.name == .@"reload-skills",
             else => false,
         };
     }
 
     pub fn infoEdit(self: *const Request) ?ChatInfo.Edit {
-        return switch (self.info orelse return null) {
+        const info = switch (self.read) {
+            .inspection => |inspection| if (inspection == .edit) inspection.edit else return null,
+            else => return null,
+        };
+        return switch (info) {
             .value => |value| value,
-            .text => |text| switch (text.kind) {
-                .model => .{ .model = self.command_text[0..text.length] },
-                .label => .{ .label = self.command_text[0..text.length] },
+            .text => |held| switch (held.kind) {
+                .model => .{ .model = self.text[0..held.length] },
+                .label => .{ .label = self.text[0..held.length] },
             },
         };
     }
@@ -133,6 +216,7 @@ pub const Job = struct {
 
     pub const Result = struct {
         work: protocol.PageWork = .{},
+        page: ?FeedPolicy.Page = null,
         line: ?Line = null,
         hint: ?session_line.Hint.Found = null,
         status: bool = false,
@@ -175,13 +259,31 @@ pub const Job = struct {
     };
 
     pub fn revealed(self: *const Job) ?Key {
-        return self.result.landed orelse self.request.reveal;
-    }
-
-    pub fn sessionProvider(self: *const Job) ?@import("connection.zig").Name {
-        return if (self.result.line) |line| line.provider else self.request.provider;
+        if (self.result.landed) |key| return key;
+        return switch (self.request.read) {
+            .reveal => |reveal| reveal.key,
+            else => null,
+        };
     }
 };
+
+test "each read gives its phase" {
+    const key: Key = .{ .position = 1 };
+    const page = (FeedPolicy.Cycle{}).page();
+    const cases = [_]struct { read: Read, phase: ReadPhase }{
+        .{ .read = .{ .activity = .{} }, .phase = .activity },
+        .{ .read = .{ .permission = .{} }, .phase = .permission },
+        .{ .read = .{ .fill = .{ .page = page, .side = .below } }, .phase = .fill },
+        .{ .read = .{ .reveal = .{ .key = key } }, .phase = .fill },
+        .{ .read = .{ .tool = .{ .tool = .{ .key = key, .open = true } } }, .phase = .tool },
+        .{ .read = .{ .images = .{ .key = key, .inserted = 0 } }, .phase = .images },
+        .{ .read = .{ .recall = .{ .from = null, .older = true, .revision = 0 } }, .phase = .recall },
+        .{ .read = .{ .hint = .{ .position = 1, .content = .unavailable } }, .phase = .hint },
+        .{ .read = .{ .inspection = .{ .command = .{} } }, .phase = .inspection },
+    };
+    try std.testing.expectEqual(@typeInfo(Read).@"union".field_names.len, cases.len);
+    for (cases) |case| try std.testing.expectEqual(case.phase, case.read.phase());
+}
 
 test "only a typed /reload-skills command reloads skills; other commands and a chat-info edit's text do not" {
     const Case = struct { text: []const u8, info: bool, reloads: bool };
@@ -195,9 +297,9 @@ test "only a typed /reload-skills command reloads skills; other commands and a c
         const request = try std.testing.allocator.create(Request);
         defer std.testing.allocator.destroy(request);
         request.* = .{};
-        @memcpy(request.command_text[0..case.text.len], case.text);
-        request.command_text_length = case.text.len;
-        if (case.info) request.info = .{ .text = .{ .kind = .label, .length = case.text.len } };
+        const edit: ChatInfo.Edit = .{ .label = case.text };
+        request.read = .{ .inspection = if (case.info) .{ .edit = .of(edit) } else .{ .command = .{ .length = case.text.len } } };
+        if (case.info) try request.holdEdit(edit) else request.holdCommand(case.text);
         try std.testing.expectEqual(case.reloads, request.reloadsSkills());
     }
 }
