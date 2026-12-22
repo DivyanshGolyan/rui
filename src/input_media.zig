@@ -148,7 +148,9 @@ pub const Scanner = struct {
 };
 
 const Gif = struct {
-    stage: enum { screen, palette, block, extension, descriptor, code_size, size, data, done } = .screen,
+    const Stage = enum { screen, palette, block, extension, descriptor, code_size, size, data, done };
+
+    stage: Stage = .screen,
     header: [9]u8 = undefined,
     at: u8 = 0,
     remaining: u16 = 0,
@@ -157,12 +159,12 @@ const Gif = struct {
     first: bool = false,
     extension: u8 = 0,
 
-    fn palette(self: *Gif, flags: u8) void {
-        self.stage = if (self.frame == .reading) .code_size else .block;
-        if (flags & 0x80 != 0) {
-            self.remaining = @as(u16, 6) << @intCast(flags & 7);
-            self.stage = .palette;
-        }
+    fn paletteBytes(flags: u8) u16 {
+        return if (flags & 0x80 != 0) @as(u16, 6) << @intCast(flags & 7) else 0;
+    }
+
+    fn afterPalette(self: *const Gif) Stage {
+        return if (self.frame == .reading) .code_size else .block;
     }
 
     fn feed(self: *Gif, byte: u8) Error!?[2]u32 {
@@ -175,19 +177,20 @@ const Gif = struct {
                 self.at = 0;
                 const x = std.mem.readInt(u16, self.header[0..2], .little);
                 const y = std.mem.readInt(u16, self.header[2..4], .little);
-                if (self.stage == .screen) {
+                const opening = self.stage == .screen;
+                self.remaining = paletteBytes(self.header[if (opening) 4 else 8]);
+                self.stage = if (self.remaining > 0) .palette else self.afterPalette();
+                if (opening) {
                     self.screen = .{ x, y };
-                    self.palette(self.header[4]);
                     return self.screen;
                 }
                 const width: u32 = std.mem.readInt(u16, self.header[4..6], .little);
                 const height: u32 = std.mem.readInt(u16, self.header[6..8], .little);
                 if (width == 0 or height == 0 or x + width > self.screen[0] or y + height > self.screen[1]) return error.MalformedImage;
-                self.palette(self.header[8]);
             },
             .palette, .data => {
                 self.remaining -= 1;
-                if (self.remaining == 0) self.stage = if (self.stage == .data) .size else if (self.frame == .reading) .code_size else .block;
+                if (self.remaining == 0) self.stage = if (self.stage == .data) .size else self.afterPalette();
             },
             .block => switch (byte) {
                 0x2c => {
