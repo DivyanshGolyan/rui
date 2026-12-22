@@ -10642,7 +10642,7 @@ const HostSchedule = struct {
                 try std.testing.expect(session.launched and session.requests == 1 and !session.settled);
                 session.proof = unit.lane.pendingTicket();
             },
-            .message => if (self.message == null) {
+            .mutation => if (unit.work.mutation == .message and self.message == null) {
                 try std.testing.expect(self.preflight);
                 self.message = unit.lane.pendingTicket();
             },

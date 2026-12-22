@@ -3754,6 +3754,10 @@ test "store.mysql lane group publishes the inline save and its proof once" {
 
 test "store.mysql lane group keeps a direct Bash permit behind the whole group proof" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |message| try directBashProof(message);
+}
+
+fn directBashProof(message: bool) !void {
     const fixtures = @import("tests.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3797,6 +3801,15 @@ test "store.mysql lane group keeps a direct Bash permit behind the whole group p
     try std.testing.expect(!lane.authorized(permit));
     try std.testing.expectError(error.LaunchDeferred, storage.withActionLaunchHandoff(permit, ticket, input.runner.bash.watch, &calls, launch));
     try unit.settleAction(settleLaneItem(action, "sibling result"));
+    if (message) {
+        try holdMember(&unit);
+        try std.testing.expect(unit.held());
+        var race: LaunchRace = .{ .permit = .{ .action = (try unit.retained.members()[0].model.answer.?).? }, .ticket = ticket };
+        try LaunchRace.submit(&unit, &tmp, session.slice(), "interrupt", "newer", &race);
+        try std.testing.expectEqual(0, race.starts);
+        try action_tests.expectResolution(&storage, permit.action_id, "cancelled", "Superseded by a newer Message before launch.");
+        return;
+    }
     try finishIndependent(&unit);
     try std.testing.expectEqual(0, calls);
     try std.testing.expect(lane.authorized(permit));
@@ -3849,7 +3862,13 @@ const LaunchRace = struct {
         }, .faults = .{} };
         try std.testing.expect(try unit.lane.enqueue(&submission.loan, session, .fixture));
         if (race.starts == 0) try std.testing.expectError(error.LaunchDeferred, race.start(storage));
-        if (!unit.idle()) {
+        if (unit.held()) {
+            try std.testing.expect(unit.continuation(true) == .advance);
+            try finishIndependent(unit);
+            try std.testing.expect(storage.durable(race.ticket));
+            try std.testing.expect(unit.lane.authorized(race.permit.action.permit.binding));
+            try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        } else if (!unit.idle()) {
             try finishIndependent(unit);
             const valid = unit.completion().standing;
             try std.testing.expectEqual(.current, try valid.result);

@@ -298,6 +298,13 @@ pub const Unit = struct {
             return responses == max_responses;
         }
 
+        fn hasPermit(g: *const Group) bool {
+            for (g.members()) |*member| {
+                if (member.* == .model and (member.model.answer.? catch null) != null) return true;
+            }
+            return false;
+        }
+
         fn answered(g: *Group, work: *const Work) bool {
             const last = &g.entries[g.len - 1];
             return switch (work.*) {
@@ -475,7 +482,7 @@ pub const Unit = struct {
         if (!u.held() or !may_hold) return .advance;
         return switch (u.lane.nextLoan()) {
             .observer => .advance,
-            .mutation => .mutation,
+            .mutation => if (u.retained.hasPermit()) .advance else .mutation,
             .none => .completion,
         };
     }
