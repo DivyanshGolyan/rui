@@ -23,6 +23,7 @@ func TestParseArgs(t *testing.T) {
 	}{
 		{name: "defaults", args: base, preamble: 50000},
 		{name: "preamble bytes", args: with("--preamble-bytes", "10"), preamble: 10},
+		{name: "settle and work dir", args: with("--settle", "--work-dir", "w"), preamble: 50000},
 		{name: "fault for one agent", args: with("--fault", "stall-reader=3"), preamble: 50000, fault: fault{name: "stall-reader", agent: 3}},
 		{name: "missing socket", args: []string{"--url", "u", "--ca", "c"}, err: "--socket is required"},
 		{name: "missing url", args: []string{"--socket", "s", "--ca", "c"}, err: "--url is required"},

@@ -928,7 +928,9 @@ DIAGNOSTIC_INTEGRATIONS = (
 
 
 QUALIFICATION_ROOT = "tests/qualification/"
-LOADGEN_ROOT = "harness-bench/loadgen/"
+HARNESS_BENCH_ROOT = "harness-bench/"
+LOADGEN_ROOT = HARNESS_BENCH_ROOT + "loadgen/"
+MIXED_WORKLOAD_IMPORTS = tuple(f"{HARNESS_BENCH_ROOT}bench/{name}.py" for name in ("__init__", "ledger", "plan"))
 
 
 def select(paths, phase, available, graph=None, contents=None, fixture_literals=None, reach=None):
@@ -976,9 +978,9 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             shortcut = True
         if matches(path, EXTRA_OWN_FILES["host-memory"]):
             linux_memory_checks = True
-            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, busy Host fixtures, loop_cost.py and its plan writer, harness-bench/loadgen)")
-        if path.startswith(LOADGEN_ROOT):
-            reasons.add("Load generator: the loadgen policy check runs its Go tests; the memory gate runs its bench")
+            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, busy Host fixtures, loop_cost.py, its plan writer and reducer, harness-bench/loadgen)")
+        if path.startswith(HARNESS_BENCH_ROOT):
+            reasons.add("Benchmark harness: the loadgen policy check runs its Go and Python tests")
             shortcut = True
         matched = shortcut
         for patterns, checks, native_checks, reason in RULES:
@@ -1144,7 +1146,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             "linux_memory_checks": linux_memory_checks, "manual_checks": sorted(manual_checks),
             "policy_skips": [unit for unit, inputs in POLICY_SELF_CHECKS
                              if not any(matches(path, inputs) for path in paths)],
-            "loadgen": any(path.startswith(LOADGEN_ROOT) for path in changed),
+            "loadgen": any(path.startswith(HARNESS_BENCH_ROOT) and not path.endswith(".md") for path in changed),
             "reasons": sorted(reasons)}
 
 
@@ -1215,7 +1217,7 @@ EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    "host-memory": ("src/codecs/fixtures/image-input/pixel.png",
                                    "tests/ci/host_memory.py", "tests/ci/busy_host.py", "tests/ci/host_history.py",
                                    I + "h2_fixture.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
-                                   "tests/ci/bash_timing.py", "tests/ci/mysql_cost.py", LOADGEN_ROOT + "*"),
+                                   "tests/ci/bash_timing.py", "tests/ci/mysql_cost.py", LOADGEN_ROOT + "*", *MIXED_WORKLOAD_IMPORTS),
                    "host-process-test": (I + "host_process.py",)}
 # Zig 0.17.1: the compiler crashes (SEGV) on some collect builds.
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store")

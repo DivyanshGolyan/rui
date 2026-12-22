@@ -63,8 +63,14 @@ func coreEvidence(e responses.Evidence) core.Evidence {
 	return out
 }
 
-func dueAt(recv int64, s core.Step, n, k int) int64 {
+func dueAt(recv int64, s core.Step, n, k int, immediate bool) int64 {
 	switch {
+	case immediate && s.HasFinish && n > 2:
+		end := n - 2
+		if s.Action != nil {
+			end = n - 4
+		}
+		return recv + s.FirstNs + int64(min(k, end))*(s.FinishNs-s.FirstNs)/int64(end)
 	case s.HasFinish && n == 1:
 		return recv + s.FinishNs
 	case s.HasFinish:
@@ -96,11 +102,11 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	n := sse.Len()
-	t.FirstDueNs = dueAt(recv, step, n, 0)
-	t.DueNs = dueAt(recv, step, n, n-2)
-	t.DoneDueNs = dueAt(recv, step, n, n-1)
 	t.DoneOutcome = "skipped"
 	s := &replyWriter{d: d, ctx: ctx, w: w, rc: http.NewResponseController(w), timer: timer, id: id, sse: sse, n: n, recv: recv, step: step, t: t}
+	t.FirstDueNs = s.dueAt(0)
+	t.DueNs = s.dueAt(n - 2)
+	t.DoneDueNs = s.dueAt(n - 1)
 	term := s.writeReply()
 	if !d.post(replyDone{id: id, t: *t, dispatchNs: dispatchNs, ev: term}) {
 		return
@@ -112,15 +118,19 @@ func (d *driver) stream(ctx context.Context, w http.ResponseWriter, id string, s
 	d.post(trailerDone{id: id, t: *t})
 }
 
+func (s *replyWriter) dueAt(k int) int64 {
+	return dueAt(s.recv, s.step, s.n, k, s.d.plan.Header.Trailer == "immediate")
+}
+
 func (s *replyWriter) writeReply() core.Event {
 	bodyEnd := s.n - 1
 	for k := 0; k < bodyEnd; {
-		if reason := s.d.waitUntil(s.ctx, s.timer, dueAt(s.recv, s.step, s.n, k)); reason != "" {
+		if reason := s.d.waitUntil(s.ctx, s.timer, s.dueAt(k)); reason != "" {
 			return core.Lost{ResponseID: s.id, Reason: reason}
 		}
 		now := clock.Now()
 		end := k + 1
-		for end < bodyEnd && dueAt(s.recv, s.step, s.n, end) <= now {
+		for end < bodyEnd && s.dueAt(end) <= now {
 			end++
 		}
 		if reason := s.write(k, end); reason != "" {
@@ -135,8 +145,8 @@ func (s *replyWriter) writeReply() core.Event {
 func (s *replyWriter) trailerDeadline() int64 {
 	h := s.d.plan.Header
 	deadline := s.recv + h.TurnTimeoutNs
-	if h.Mode == "timed" {
-		deadline = min(deadline, s.d.endNs+h.DrainNs)
+	if by := s.d.drainBy.Load(); by != 0 && !s.step.History {
+		deadline = min(deadline, by)
 	}
 	return deadline
 }
@@ -185,7 +195,7 @@ func (s *replyWriter) write(lo, hi int) string {
 	if lo == 0 {
 		s.t.FirstNs = begin
 	}
-	from := dueAt(s.recv, s.step, s.n, lo)
+	from := s.dueAt(lo)
 	if lo > 0 && s.prevEnd > from {
 		from = s.prevEnd
 	}

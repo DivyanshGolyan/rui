@@ -13,17 +13,18 @@ import (
 )
 
 const (
-	limitFrameLateP99Ns   int64   = 5e6
-	limitReleaseLateP99Ns int64   = 5e6
-	limitDispatchP99Ns    int64   = 5e6
-	limitSchedWaitP99Ns   int64   = 2e6
-	limitCPUShareMax      float64 = 0.7
-	schedMetric                   = "/sched/latencies:seconds"
-	minWindowNs           int64   = 100e6
+	schedMetric       = "/sched/latencies:seconds"
+	minWindowNs int64 = 100e6
+)
+
+var (
+	timingLimits   = limitsOut{FrameLateP99Ns: 5e6, ReleaseLateP99Ns: 5e6, DispatchP99Ns: 5e6, CPUShareMax: 0.7, SchedWaitP99Ns: 2e6}
+	breakingLimits = limitsOut{FrameLateP99Ns: 50e6, ReleaseLateP99Ns: 50e6, DispatchP99Ns: 50e6, CPUShareMax: 0.7, SchedWaitP99Ns: 20e6}
 )
 
 type healthOut struct {
 	Verdict  string      `json:"verdict"`
+	Precise  bool        `json:"precise"`
 	Reasons  []string    `json:"reasons"`
 	Limits   limitsOut   `json:"limits"`
 	Measured measuredOut `json:"measured"`
@@ -185,28 +186,27 @@ func p99(v []int64) int64 {
 	return v[(len(v)*99+99)/100-1]
 }
 
-func assess(calls []*callRow, users []*userRow, s *sampler) healthOut {
+func assess(calls []*callRow, users []*userRow, s *sampler, limits limitsOut) healthOut {
 	var frame, dispatch, blocked, release, queued []int64
 	var frameMax int64
 	for _, c := range calls {
+		if c.History || c.ReceivedNs == 0 {
+			continue
+		}
 		frame = append(frame, c.SelfLateNs)
 		dispatch = append(dispatch, c.dispatchNs)
 		blocked = append(blocked, c.BlockedNs)
 		frameMax = max(frameMax, c.SelfLateNs)
 	}
 	for _, u := range users {
+		if u.History || u.ReadyNs == 0 {
+			continue
+		}
 		release = append(release, u.ReadyNs-u.DueNs)
 		queued = append(queued, u.SubmittedNs-u.ReadyNs)
 	}
 	h := healthOut{
-		Reasons: []string{},
-		Limits: limitsOut{
-			FrameLateP99Ns:   limitFrameLateP99Ns,
-			ReleaseLateP99Ns: limitReleaseLateP99Ns,
-			DispatchP99Ns:    limitDispatchP99Ns,
-			CPUShareMax:      limitCPUShareMax,
-			SchedWaitP99Ns:   limitSchedWaitP99Ns,
-		},
+		Limits: limits,
 		Measured: measuredOut{
 			FrameLateP99Ns:    p99(frame),
 			FrameLateMaxNs:    frameMax,
@@ -218,10 +218,20 @@ func assess(calls []*callRow, users []*userRow, s *sampler) healthOut {
 			SubmitQueuedP99Ns: p99(queued),
 		},
 	}
-	m, l := h.Measured, h.Limits
+	h.Reasons = breaches(h.Measured, limits, s)
+	h.Precise = len(breaches(h.Measured, timingLimits, s)) == 0
+	h.Verdict = "valid"
+	if len(h.Reasons) > 0 {
+		h.Verdict = "invalid"
+	}
+	return h
+}
+
+func breaches(m measuredOut, l limitsOut, s *sampler) []string {
+	reasons := []string{}
 	breach := func(name string, got, limit int64) {
 		if got > limit {
-			h.Reasons = append(h.Reasons, fmt.Sprintf("%s %dns exceeds %dns", name, got, limit))
+			reasons = append(reasons, fmt.Sprintf("%s %dns exceeds %dns", name, got, limit))
 		}
 	}
 	breach("frame_late_p99", m.FrameLateP99Ns, l.FrameLateP99Ns)
@@ -229,19 +239,13 @@ func assess(calls []*callRow, users []*userRow, s *sampler) healthOut {
 	breach("dispatch_p99", m.DispatchP99Ns, l.DispatchP99Ns)
 	switch {
 	case s.cpuErr != nil:
-		h.Reasons = append(h.Reasons, "cpu share unreadable: "+s.cpuErr.Error())
+		reasons = append(reasons, "cpu share unreadable: "+s.cpuErr.Error())
 	case m.CPUShareMax > l.CPUShareMax:
-		h.Reasons = append(h.Reasons, fmt.Sprintf("cpu_share_max %.3f exceeds %.3f", m.CPUShareMax, l.CPUShareMax))
+		reasons = append(reasons, fmt.Sprintf("cpu_share_max %.3f exceeds %.3f", m.CPUShareMax, l.CPUShareMax))
 	}
-	switch {
-	case s.schedErr != nil:
-		h.Reasons = append(h.Reasons, "sched wait unreadable: "+s.schedErr.Error())
-	default:
-		breach("sched_wait_p99", m.SchedWaitP99Ns, l.SchedWaitP99Ns)
+	if s.schedErr != nil {
+		return append(reasons, "sched wait unreadable: "+s.schedErr.Error())
 	}
-	h.Verdict = "valid"
-	if len(h.Reasons) > 0 {
-		h.Verdict = "invalid"
-	}
-	return h
+	breach("sched_wait_p99", m.SchedWaitP99Ns, l.SchedWaitP99Ns)
+	return reasons
 }

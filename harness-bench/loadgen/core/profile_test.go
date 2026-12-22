@@ -150,6 +150,7 @@ func TestParseProfileRejects(t *testing.T) {
 		{"unclosed placeholder", `${command}}`, `${command`, "tools shell: unclosed ${ in arguments"},
 		{"placeholder with space", `${command}`, `${a b}`, "tools shell: ${a b} is not a key name"},
 		{"empty placeholder", `${command}`, `${}`, "tools shell: ${} is not a key name"},
+		{"unknown modifier", `${command}`, `${command|sh}`, "tools shell: ${command|sh} is not a key name"},
 		{"result_contains empty", `"result_contains":"Exit code: 0."`, `"result_contains":""`, "tools shell: result_contains is empty"},
 		{"unknown top-level key", `"users":"rui"`, `"users":"rui","extra":1`, `unknown field "extra"`},
 		{"unknown tool key", `"name":"bash",`, `"name":"bash","extra":1,`, `unknown field "extra"`},
@@ -221,5 +222,48 @@ func TestPlanCheck(t *testing.T) {
 				t.Fatalf("Check error = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestRenderRaw(t *testing.T) {
+	tool := Tool{Name: "n", Arguments: `{"cmd":"cat ${path|raw}"}`}
+	got, err := tool.Render(mustAction(t, `{"kind":"n","path":"a \"b\" <c>\n\\","sleep_ns":0,"output_bytes":0}`))
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if want := `{"cmd":"cat a \"b\" <c>\n\\"}`; got != want {
+		t.Errorf("Render = %s, want %s", got, want)
+	}
+	number := mustAction(t, `{"kind":"n","path":1,"sleep_ns":0,"output_bytes":0}`)
+	if _, err := tool.Render(number); err == nil || !strings.Contains(err.Error(), "needs a string") {
+		t.Errorf("Render error = %v, want needs a string", err)
+	}
+	if err := tool.check(number); err == nil {
+		t.Error("check accepted a number for a raw placeholder")
+	}
+}
+
+func TestHarnessProfilesRender(t *testing.T) {
+	paths, err := filepath.Glob("../../harnesses/*/harness.json")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no harness profiles: %v", err)
+	}
+	actions := map[string]*Action{
+		"shell": mustAction(t, `{"kind":"shell","command":"printf '%s\\n' \"a b\"","description":"d","sleep_ns":0,"output_bytes":0}`),
+		"read":  mustAction(t, `{"kind":"read","path":"files/f0.txt","sleep_ns":0,"output_bytes":0}`),
+		"edit":  mustAction(t, `{"kind":"edit","path":"files/f0.txt","old":"p-0-f0-aaaaaa","new":"p-0-1-0-bbbbbb","sleep_ns":0,"output_bytes":0}`),
+	}
+	for _, path := range paths {
+		p, err := LoadProfile(path)
+		if err != nil {
+			t.Errorf("LoadProfile: %v", err)
+			continue
+		}
+		for kind, action := range actions {
+			got, err := p.Tools[kind].Render(action)
+			if err != nil || !json.Valid([]byte(got)) {
+				t.Errorf("%s %s: rendered %q, %v", path, kind, got, err)
+			}
+		}
 	}
 }

@@ -26,8 +26,15 @@ Write `[DONE]` separately at `done_due_ns` (event `E - 1`). Record its
 | `cancelled` | The request context was cancelled before the trailer write. |
 | `failed` | The trailer write or flush returned an error. |
 
+A version 2 plan sets `trailer` to `immediate`. For a reply with
+`finish_ns`, `response.completed` is then due at `finish_ns`, the earlier
+events are spread evenly from `first_ns` up to it, and `[DONE]` is due at
+the same time, still as a separate write after it. In a tool reply the
+function call item's added and done events are also due at `finish_ns`,
+so a harness that starts a tool when the call arrives gets no head start.
+
 The trailer must fit within the original request timeout and, for a timed
-run, the drain deadline. A blocked trailer flush that times out is `failed`.
+run or a stopped levels run, the drain deadline. A blocked trailer flush that times out is `failed`.
 The trailer never moves `sent_ns` or revokes a sent reply. The generator
 waits for trailer outcomes before reporting a successful drain. Client
 completion is a separate observation. A provider flush cannot prove that
