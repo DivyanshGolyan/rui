@@ -4379,7 +4379,7 @@ def main(mode="all", correlation_case="all"):
         )
         time.sleep(0.2)
         assert len(recovery_endpoint.requests) == 2
-        stop_host(recovery_host)
+        stop_host_cleanly(recovery_host)
         processes.remove(recovery_host)
         database = sqlite3.connect(recovery_store / "rui.sqlite3")
         try:
