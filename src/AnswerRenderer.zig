@@ -225,7 +225,6 @@ syntax_bytes: Inline.Bits = @splat(0),
 inline_state: Inline = .{},
 diagrams: ?Diagrams = null,
 mermaid: bool = false,
-raw_line_len: u8 = 0,
 fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
@@ -259,16 +258,13 @@ line_mode: enum { prose, literal, indentation } = .prose,
 terminal_text: TerminalText = .{ .mode = .multiline },
 citations: citation_marker.Filter = .{},
 
+pub fn citationFilter(destination: Destination, assistant: bool) citation_marker.Filter {
+    return .{ .drop_printable = assistant and destination == .viewport };
+}
+
 pub fn feed(self: *Renderer, bytes: []const u8) !void {
     if (self.commands) |commands| if (!commands.preview) commands.feed(bytes);
     var drawn: Drawn = .{ .renderer = self };
-    if (self.diagrams != null and self.destination == .viewport) {
-        for (bytes) |byte| {
-            if (self.mermaid) try self.fencedByte(byte) else try self.citations.feed(byte, &drawn);
-            self.raw_line_len = if (byte == '\n') 0 else self.raw_line_len +| 1;
-        }
-        return;
-    }
     if (bytes.len == 1) return self.citations.feed(bytes[0], &drawn);
     var offset: usize = 0;
     while (offset < bytes.len) {
@@ -461,7 +457,7 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
             @memcpy(self.held[0..prefix.len], prefix);
             self.fence_len = @intCast(prefix.len);
             self.fence = fence;
-            if (self.diagrams != null and self.destination == .viewport and prefix.len == self.raw_line_len) {
+            if (self.diagrams != null and self.destination == .viewport and end == .line_end) {
                 var words = std.mem.tokenizeAny(u8, prefix[@as(usize, fence.indent) + fence.run ..], &std.ascii.whitespace);
                 self.mermaid = std.ascii.eqlIgnoreCase(words.next() orelse "", "mermaid");
             }
@@ -476,28 +472,32 @@ pub const LastCode = struct {
     line_len: usize = 0,
     offset: u64 = 0,
     line_start: u64 = 0,
+    citations: citation_marker.Filter = .{ .drop_printable = true },
     active: ?struct { body: u64, fence: Fence, closer: Fence.Closer = .{} } = null,
     last: ?Range = null,
 
     pub fn feed(self: *LastCode, bytes: []const u8) void {
         for (bytes) |byte| {
             self.offset += 1;
-            if (byte != '\n') {
-                if (self.active) |*active| {
-                    active.closer.push(active.fence, byte);
-                } else if (self.line_len < prefix_limit) {
-                    self.line[self.line_len] = byte;
-                    self.line_len += 1;
-                }
-                continue;
-            }
+            try self.citations.feed(byte, self);
+        }
+    }
+
+    pub fn put(self: *LastCode, byte: u8) error{}!void {
+        if (byte == '\n') {
             self.endLine(true);
             self.line_start = self.offset;
             self.line_len = 0;
+        } else if (self.active) |*active| {
+            active.closer.push(active.fence, byte);
+        } else if (self.line_len < prefix_limit) {
+            self.line[self.line_len] = byte;
+            self.line_len += 1;
         }
     }
 
     pub fn finish(self: *LastCode) ?Range {
+        try self.citations.finish(self);
         self.endLine(false);
         return self.last;
     }
@@ -1837,6 +1837,100 @@ test "SUI-167 an answer is drawn without the provider's citation markers" {
     try expectRendered("a\u{e200}cite and \u{e200}cite\u{e202}turn0", "a\u{e200}cite and \u{e200}cite\u{e202}turn0");
 }
 
+test "SUI-167 an assistant answer leaves out printable citations wherever they stand" {
+    const marker = "【0†source】";
+    const templates = [_][]const u8{
+        "Zig is fast. {}Rust too.",
+        "# Title {}here\n",
+        "**Bold {}** and *emphasis{}*",
+        "[a link {}](https://example.test/a)",
+        "| A {} |\n| --- |\n| b{} |\n",
+        "- item\n  continued {}",
+        "https://example.test/a{}",
+        "https://example.test/a{} next",
+        "\"/tmp/file.txt\"{}",
+        "```\ncode\n```\nafter {}it",
+        "`code{}` and\n```\nfenced{}\n```\n",
+        "[a file](/tmp/x{})",
+    };
+    for (templates) |template| {
+        var with: [256]u8 = undefined;
+        var without: [256]u8 = undefined;
+        const marked = try replaceAll(&with, template, marker);
+        const bare = try replaceAll(&without, template, "");
+        var expected = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer expected.deinit();
+        var plain: Renderer = .{ .out = &expected.writer, .destination = .{ .viewport = .wcwidth } };
+        try plain.feed(bare);
+        try plain.finish();
+        try expectCited(.{ .viewport = .wcwidth }, true, marked, expected.written());
+    }
+    const unfiltered = [_]struct { Destination, bool }{ .{ .terminal, true }, .{ .{ .viewport = .wcwidth }, false } };
+    for (unfiltered) |case| {
+        var kept = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer kept.deinit();
+        var renderer: Renderer = .{ .out = &kept.writer, .destination = case[0], .citations = citationFilter(case[0], case[1]) };
+        try renderer.feed("a " ++ marker ++ " b");
+        try renderer.finish();
+        try std.testing.expect(std.mem.indexOf(u8, kept.written(), marker) != null);
+    }
+
+    const Capture = struct {
+        body: [64]u8 = undefined,
+        len: usize = 0,
+
+        fn capture(raw: *anyopaque, body: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            @memcpy(self.body[0..body.len], body);
+            self.len = body.len;
+        }
+    };
+    const viewport: Destination = .{ .viewport = .unicode };
+    const diagram = "```" ++ marker ++ "mermaid " ++ marker ++ "\nA -->" ++ marker ++ " B\n```" ++ marker ++ "\nafter" ++ marker ++ " it";
+    for (0..diagram.len + 1) |split| {
+        var captured: Capture = .{};
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: Renderer = .{ .out = &output.writer, .destination = viewport, .citations = citationFilter(viewport, true), .diagrams = .{ .context = &captured, .capture = Capture.capture } };
+        try renderer.feed(diagram[0..split]);
+        try renderer.feed(diagram[split..]);
+        try renderer.finish();
+        try std.testing.expectEqualStrings("A --> B\n", captured.body[0..captured.len]);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), "after it") != null);
+        try std.testing.expect(std.mem.indexOf(u8, output.written(), marker) == null);
+    }
+}
+
+test "SUI-167 a marked fence opens, closes and copies as it is drawn" {
+    const marker = "【0†source】";
+    const Case = struct { text: []const u8, copied: ?[]const u8 };
+    inline for (.{ "```", "~~~" }) |fence| for ([_]Case{
+        .{ .text = fence ++ "\nold\n" ++ fence ++ "\n" ++ fence ++ "\nnew\n" ++ fence ++ marker, .copied = "new" },
+        .{ .text = fence ++ marker ++ "\nnew\n" ++ marker ++ fence ++ "\n", .copied = "new" },
+        .{ .text = fence ++ "\na" ++ marker ++ "\n" ++ fence, .copied = "a" ++ marker },
+        .{ .text = fence ++ "\nnew\n  " ++ marker ++ "  " ++ fence ++ "\nafter", .copied = null },
+    }) |case| for (0..case.text.len + 1) |split| {
+        var code: LastCode = .{};
+        code.feed(case.text[0..split]);
+        code.feed(case.text[split..]);
+        const range = code.finish();
+        try std.testing.expectEqual(case.copied != null, range != null);
+        if (case.copied) |copied| try std.testing.expectEqualStrings(copied, case.text[range.?.start..][0..range.?.length]);
+    };
+}
+
+fn expectCited(destination: Destination, assistant: bool, input: []const u8, expected: []const u8) !void {
+    for (0..input.len + 1) |split| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: Renderer = .{ .out = &output.writer, .destination = destination, .citations = citationFilter(destination, assistant) };
+        try renderer.feed(input[0..split]);
+        for (input[split..]) |byte| try renderer.feed(&.{byte});
+        try renderer.finish();
+        try std.testing.expectEqualStrings(expected, output.written());
+    }
+}
+
 fn replaceAll(buffer: []u8, template: []const u8, with: []const u8) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
     var rest = template;
@@ -3096,7 +3190,7 @@ test "nested angle candidates follow opener ancestry across image boundaries" {
     }
 }
 
-test "Mermaid captures only complete bounded fences with unchanged source across feed splits" {
+test "Mermaid captures only complete bounded fences with the source as drawn across feed splits" {
     const Probe = struct {
         seen: ?[]const u8 = null,
         fn capture(context: *anyopaque, bytes: []const u8) void {
@@ -3116,16 +3210,16 @@ test "Mermaid captures only complete bounded fences with unchanged source across
             try renderer.finish();
             if (expected) |source| {
                 try std.testing.expectEqualStrings(source, probe.seen orelse return error.MissingSource);
-                var copy: LastCode = .{};
-                copy.feed(input);
-                const range = copy.finish().?;
-                try std.testing.expectEqualStrings(source[0 .. source.len - 1], input[range.start..][0..range.length]);
             } else try std.testing.expect(probe.seen == null);
         }
     };
     const raw = "  flowchart LR\n  A-->B \u{e200}cite\u{e202}ref1\u{e201}\x1b\n";
     const input = "  ~~~~\tMeRmAiD extra\n" ++ raw ++ "~~~~~";
-    for (0..input.len + 1) |split| try Probe.check(input, split, raw);
+    for (0..input.len + 1) |split| try Probe.check(input, split, "  flowchart LR\n  A-->B \x1b\n");
+    var copy: LastCode = .{};
+    copy.feed(input);
+    const range = copy.finish().?;
+    try std.testing.expectEqualStrings(raw[0 .. raw.len - 1], input[range.start..][0..range.length]);
     for ([_][]const u8{ "```mermaid-js\nx\n```", "```text mermaid\nx\n```", "~~~mermaid\nx\n```", "```mermaid\nx", "```mermaid\nx\n```junk" }) |bad| try Probe.check(bad, 2, null);
     const open = "```mermaid\n";
     for (4095..4098) |n| for ([_][]const u8{ "\n```", "\n```\n" }) |end| {

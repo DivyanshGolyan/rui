@@ -11,7 +11,7 @@ import unittest
 import flake_sources as flake
 from flake_sources import (ROOT, ZIG_POLL_HELPER, PYTHON_POLL_HELPER, zig_blocks, zig_sleep_ordering,
     sleep_python_tree, python_sleep_ordering, sleep_ordering, sleep_keys, read_sources,
-    review_base_sources, review_base_ceiling, moved_ceiling, sleep_allowlist_problems, load_sleep_allowance)
+    ReviewBase, moved_ceiling, sleep_allowlist_problems, load_sleep_allowance)
 
 
 class FlakeSourcesTest(unittest.TestCase):
@@ -204,9 +204,9 @@ class FlakeSourcesTest(unittest.TestCase):
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
             missing = f'merge base .* has no {flake.ALLOWANCE} to compare against'
             with self.assertRaisesRegex(ValueError, missing):
-                flake.trusted_allowance(root)
+                ReviewBase(root).allowance
             with self.assertRaisesRegex(ValueError, missing):
-                flake.review_base_ceiling(root)
+                ReviewBase(root).sleep_ceiling()
             with contextlib.redirect_stderr(io.StringIO()) as errors:
                 self.assertEqual(flake.main([], root), 1)
             self.assertRegex(errors.getvalue(), missing)
@@ -218,27 +218,27 @@ class FlakeSourcesTest(unittest.TestCase):
             git('add', '.')
             git('commit', '-qm', 'seed')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-            self.assertEqual(flake.validate(flake.trusted_allowance(root)), expected)
+            self.assertEqual(flake.validate(ReviewBase(root).allowance), expected)
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(flake.main(['--seed'], root), 0)
             self.assertEqual(flake.validate(json.loads(output.getvalue())), expected)
             target.write_text(json.dumps({'tests/x.py': {'fixed_sleep': 2}}))
             with self.assertRaises(ValueError):
                 flake.validate(json.loads(target.read_text()))
-            self.assertEqual(flake.trusted_allowance(root), expected)
+            self.assertEqual(ReviewBase(root).allowance, expected)
             (root / 'tests/x.py').write_text('pass\n')
             target.write_text('{}')
             git('add', '.')
             git('commit', '-qm', 'empty allowance')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-            self.assertEqual(flake.trusted_allowance(root), {})
-            self.assertEqual(flake.review_base_ceiling(root), {})
+            self.assertEqual(ReviewBase(root).allowance, {})
+            self.assertEqual(ReviewBase(root).sleep_ceiling(), {})
             target.write_text(json.dumps({'tests/x.py': {'bad_rule': 3}}))
             git('add', '.')
             git('commit', '-qm', 'invalid rule')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
             with self.assertRaises(ValueError):
-                flake.trusted_allowance(root)
+                ReviewBase(root).allowance
 
     def test_a_rule_the_base_allowance_never_names_starts_from_the_base_tree(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -253,21 +253,21 @@ class FlakeSourcesTest(unittest.TestCase):
             git('add', '.')
             git('commit', '-qm', 'base')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-            self.assertEqual(flake.trusted_allowance(root), {'tests/x.py': {'test_double': 1, 'unfenced_keys': 2}})
+            self.assertEqual(ReviewBase(root).allowance, {'tests/x.py': {'test_double': 1, 'unfenced_keys': 2}})
             (root / flake.ALLOWANCE).write_text(json.dumps({'tests/x.py': {'test_double': 1, 'unfenced_keys': 1}}))
             git('add', '.')
             git('commit', '-qm', 'named')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
-            self.assertEqual(flake.trusted_allowance(root), {'tests/x.py': {'test_double': 1, 'unfenced_keys': 1}})
+            self.assertEqual(ReviewBase(root).allowance, {'tests/x.py': {'test_double': 1, 'unfenced_keys': 1}})
 
 
 class SleepOrderingTest(unittest.TestCase):
 
     def test_tree_matches_the_shrink_only_allowlist(self):
         tree = list(read_sources(ROOT).items())
-        base = dict(review_base_sources())
+        base = ReviewBase()
         offenses = sleep_ordering(tree)
-        ceiling = moved_ceiling(offenses, review_base_ceiling(sources=base), sleep_keys(tree), sleep_keys(base.items()))
+        ceiling = moved_ceiling(offenses, base.sleep_ceiling(), sleep_keys(tree), sleep_keys(base.sources.items()))
         self.assertEqual(sleep_allowlist_problems(offenses, load_sleep_allowance(), ceiling), [])
 
     def test_read_only_parsers_reuse_content_and_detect_edits(self):
@@ -393,7 +393,7 @@ class Handler:
     def test_review_base_sources_match_the_tree_at_that_commit(self):
         base = subprocess.run(["git", "-C", str(ROOT), "merge-base", "HEAD", "origin/main"],
                               capture_output=True, text=True, check=True).stdout.strip()
-        sources = dict(review_base_sources())
+        sources = ReviewBase().sources
         self.assertTrue(sources)
         path = min(sources)
         self.assertEqual(sources[path], subprocess.run(
@@ -417,7 +417,7 @@ class Handler:
             git("add", ".")
             git("commit", "-qm", "base")
             git("update-ref", "refs/remotes/origin/main", "HEAD")
-            self.assertEqual(review_base_ceiling(root), {("src/a.zig", "moved"): 1, ("src/a.zig", "measured"): 1})
+            self.assertEqual(ReviewBase(root).sleep_ceiling(), {("src/a.zig", "moved"): 1, ("src/a.zig", "measured"): 1})
 
     def test_every_allowlist_entry_has_a_reason(self):
         self.assertEqual([key for key, (count, reason) in load_sleep_allowance().items()

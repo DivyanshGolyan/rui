@@ -42,6 +42,7 @@ first: usize = 0,
 caps: Caps = .{ .width = .unicode },
 stopping: ToolsStopping = .{},
 now_s: u64 = 0,
+next_ms: ?u64 = null,
 userdata: ?*anyopaque = null,
 on_stop: ?*const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void = null,
 hover: Hover = .{},
@@ -154,6 +155,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const footer = layout.footer and shown.len != 0 and ctx.max.height.? > 1;
     const height: u16 = @intCast(@min(shown.len, ctx.max.height.? - @as(u16, @intFromBool(footer))));
     self.clearTargets();
+    self.next_ms = null;
     const plain = widget_style.of(self.caps, .{});
     const quiet = widget_style.of(self.caps, .{ .colour = .quiet });
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height + @as(u16, @intFromBool(footer)) });
@@ -181,7 +183,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (layout.ages) {
             const age_end = layout.names + stop_gap + age_width;
             var age_buffer: [duration_text.max_one_bytes]u8 = undefined;
-            const age = try ctx.arena.dupe(u8, duration_text.one(&age_buffer, self.now_s -| row.since));
+            const seconds = self.now_s -| row.since;
+            const age = try ctx.arena.dupe(u8, duration_text.one(&age_buffer, seconds));
+            if (duration_text.nextElapsedMs(row.since, seconds, .single)) |ms| self.next_ms = @min(self.next_ms orelse ms, ms);
             const right = line.child(.{ .x_off = @intCast(age_end - age.len) });
             _ = right.printSegment(.{ .text = age, .style = faint }, .{ .wrap = .none });
         }
@@ -233,6 +237,13 @@ test "background tools list draws each tool's words, newest line, age and stop, 
     try std.testing.expectEqualDeep(@as(?background_list.Effect, .none), background_list.press(&state, rows.listed(), list.offered(&actions), .enter));
     list.clearTargets();
     try std.testing.expectEqualDeep(background_list.Effect.none, background_list.update(&state, rows.listed(), list.offered(&actions), .{ .stop_row = 7 }));
+    for ([_]struct { count: usize, width: u16, next: ?u64 }{ .{ .count = 2, .width = 60, .next = 1_721_000 }, .{ .count = 1, .width = 60, .next = 1_780_000 }, .{ .count = 2, .width = 20, .next = null } }) |case| {
+        rows.len = case.count;
+        var sized = ctx;
+        sized.max.width = case.width;
+        _ = try list.widget().draw(sized);
+        try std.testing.expectEqual(case.next, list.next_ms);
+    }
 }
 
 test "background tools list scrolls at either edge and keeps the selection visible on resize" {

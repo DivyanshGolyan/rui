@@ -184,7 +184,7 @@ def missing_assistant_entries():
                     assert f.read_result(store, key) == b"Selected answer"
                 f.wait_for_execution_release(lambda remaining: f.command("session", "inspect", "--store", store,
                     "--session", session, timeout=remaining)["execution"], time.monotonic() + 10)
-                f.stop_host(process)
+                f.stop_host_cleanly(process)
                 process = None
                 with sqlite3.connect(store / "rui.sqlite3") as database:
                     rows = database.execute("SELECT session_position,source_operation_id,source_item_ordinal,turn_id,content_id "

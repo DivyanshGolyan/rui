@@ -245,6 +245,8 @@ class WorkingChangesTest(unittest.TestCase):
             (root / "src/a.zig").write_text("fn a() void {}\nfn b() u8 {}\n")
             (root / "notes.md").write_text("new\n")
             git("add", "notes.md")
+            self.assertEqual(unit_reach.working_changes(base, "0" * len(mapped), root)["src/a.zig"],
+                             ("fn a() void {}\nfn b() void {}\n", "fn a() void {}\nfn b() u8 {}\n", None))
             self.assertEqual(unit_reach.working_changes(base, mapped, root), {
                 "notes.md": (None, None, None),
                 "src/a.zig": ("fn a() void {}\nfn b() void {}\n", "fn a() void {}\nfn b() u8 {}\n", "fn a() void {}\n"),

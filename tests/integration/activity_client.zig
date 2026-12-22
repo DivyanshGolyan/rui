@@ -18,7 +18,7 @@ pub fn main(init: std.process.Init) !void {
     }
     const requests: client.Requests = .{ .io = init.io };
     if (args.len == 8 and std.mem.eql(u8, args[1], "page")) {
-        const reply = try requests.activityPage(args[2], args[3], .{
+        const reply = try requests.activityPage(.{ .selected = args[2] }, args[3], .{
             .end = if (std.mem.eql(u8, args[4], "null")) null else try std.fmt.parseInt(u64, args[4], 10),
             .position = try std.fmt.parseInt(u64, args[5], 10),
             .ordinal = if (std.mem.eql(u8, args[6], "null")) null else try std.fmt.parseInt(u64, args[6], 10),
@@ -37,10 +37,10 @@ pub fn main(init: std.process.Init) !void {
         try out.interface.writeByte('}');
         try out.interface.flush();
     } else if (args.len == 6 and std.mem.eql(u8, args[1], "content")) {
-        if (try requests.readActivityContent(args[2], args[3], try std.fmt.parseInt(u64, args[4], 10), try std.fmt.parseInt(u64, args[5], 10), null, std.Io.File.stdout()) != null) return error.ActivityUnavailable;
+        if (try requests.readActivityContent(.{ .selected = args[2] }, args[3], try std.fmt.parseInt(u64, args[4], 10), try std.fmt.parseInt(u64, args[5], 10), null, std.Io.File.stdout()) != null) return error.ActivityUnavailable;
     } else if (args.len == 5 and std.mem.eql(u8, args[1], "prefix")) {
         var buffer: [4096]u8 = undefined;
-        switch (try requests.readActivityPrefix(args[2], args[3], try std.fmt.parseInt(u64, args[4], 10), &buffer)) {
+        switch (try requests.readActivityPrefix(.{ .selected = args[2] }, args[3], try std.fmt.parseInt(u64, args[4], 10), &buffer)) {
             .line => |line| try std.Io.File.stdout().writeStreamingAll(init.io, line),
             .failure => return error.ActivityUnavailable,
         }

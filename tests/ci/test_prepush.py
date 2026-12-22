@@ -278,6 +278,18 @@ class PrepushTest(unittest.TestCase):
         policy = (Path(__file__).resolve().parents[2] / ".github/actions/policy/checks.sh").read_text()
         self.assertIn(" python3 -B tests/ci/comments.py\n", policy)
 
+    def test_trusted_main_alone_runs_each_gate_and_its_tests(self):
+        commands = self.commands(["tests/ci/trusted_main.py"])
+        for gate in ("caller errors", "flake sources", "client locality", "deep-modules allowance", "loop debt", "comments"):
+            with self.subTest(gate=gate):
+                self.assertIn(gate, commands)
+                module = Path(commands[gate][2]).stem
+                self.assertIn(f"tests/ci: test_{module}.py", commands)
+        self.assertEqual(commands["comments"][3:], ["--base", "BASE"])
+        self.assertIn("schema rules", commands)
+        for module in ("unit_reach", "schema_rules", "store_schema_version"):
+            self.assertIn(f"tests/ci: test_{module}.py", commands)
+
     def test_sleep_policy_selects_the_moved_owner(self):
         for path in ("src/store/creator_tests.zig", "tests/integration/host_process.py"):
             with self.subTest(path=path):
