@@ -958,6 +958,10 @@ fn serveIndependent(run: *Run, workspace: *Workspace, reactor: ?*provider.Reacto
 
 const independent = @import("execution_lanes.zig");
 
+test {
+    _ = independent;
+}
+
 const LaneLink = struct {
     unit: store_module.LaneUnit,
     ready: std.DoublyLinkedList = .{},
