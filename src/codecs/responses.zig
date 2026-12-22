@@ -966,11 +966,11 @@ const Judge = struct {
             return false;
         }
 
-        fn encrypted(self: *const Frame) Incompatibility!void {
+        fn encrypted(self: *const Frame, required: bool) Incompatibility!void {
             const value = try self.get(.encrypted_content);
             switch (value.shape) {
-                .absent => return error.ContinuationUnavailable,
-                .string => if (value.length == 0) return error.ContinuationUnavailable,
+                .absent, .string => if (required and value.length == 0) return error.ContinuationUnavailable,
+                .null_value => if (required) return error.ExpectedJsonString,
                 else => return error.ExpectedJsonString,
             }
         }
@@ -1062,9 +1062,9 @@ const Judge = struct {
                 require(.status, null);
                 return self.frame.completedOrCut();
             }
-            fn encrypted(self: Self) Incompatibility!void {
+            fn encrypted(self: Self, required: bool) Incompatibility!void {
                 require(.encrypted_content, null);
-                return self.frame.encrypted();
+                return self.frame.encrypted(required);
             }
             fn blocks(self: Self, comptime name: Name, comptime reading: Reading) Incompatibility!void {
                 require(name, reading);
@@ -1253,7 +1253,7 @@ const Judge = struct {
                         const rules = Rules(kindFields(.reasoning)){ .frame = frame };
                         try rules.completed();
                         if ((try rules.get(.text)).shape != .absent) return error.UnsupportedReasoningText;
-                        try rules.encrypted();
+                        try rules.encrypted(false);
                         try rules.blocks(.summary, .summary);
                         try rules.blocks(.content, .reasoning);
                     },
@@ -1261,18 +1261,14 @@ const Judge = struct {
                         const rules = Rules(kindFields(.compaction)){ .frame = frame };
                         if (self.operation != .compaction) return error.UnsupportedProviderOutput;
                         try rules.completed();
-                        try rules.encrypted();
+                        try rules.encrypted(true);
                     },
                     .web_search_call => {
                         const rules = Rules(kindFields(.web_search_call)){ .frame = frame };
                         if (self.operation == .compaction) return error.UnsupportedProviderOutput;
                         const status = try rules.get(.status);
                         if (status.shape != .absent and !(try rules.word(.status)).is(.completed) and !status.is(.failed)) return error.UnsupportedItemStatus;
-                        const encrypted = try rules.get(.encrypted_content);
-                        switch (encrypted.shape) {
-                            .absent, .null_value, .string => {},
-                            else => return error.ExpectedJsonString,
-                        }
+                        try rules.encrypted(false);
                     },
                     .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => try item.completed(),
                     .function_call => {
@@ -1737,7 +1733,7 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
             .whole = item.range,
             .id = members.getPtrConst(.id).range,
             .call = if (kind == .function_call) callRanges(members).? else @splat(.{ .start = 0, .length = 0 }),
-            .members = .{ .offset = item.range.start, .scope = .item, .kind = kind, .phase = phase, .array = .none, .text = .{ .start = 0, .length = 0 } },
+            .members = .{ .offset = item.range.start, .omit_bag = kind == .reasoning and judge.frames[0].lookup(.encrypted_content).length == 0, .scope = .item, .kind = kind, .phase = phase, .array = .none, .text = .{ .start = 0, .length = 0 } },
         },
     };
 }
@@ -1897,7 +1893,10 @@ pub fn nextMember(data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member
                     cursor.array = array;
                 },
                 .neutral => cursor.offset = json.valueEnd(data, @intCast(member.value)),
-                .bag => return .{ .bag = bagMember(data, &member, cursor) },
+                .bag => {
+                    const range = bagMember(data, &member, cursor);
+                    if (!cursor.omit_bag) return .{ .bag = range };
+                },
             }
         },
         .array => {

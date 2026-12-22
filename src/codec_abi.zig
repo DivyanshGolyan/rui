@@ -375,6 +375,7 @@ pub const Cursor = struct {
     phase: Phase,
     array: PartArray,
     text: Range,
+    omit_bag: bool = false,
 };
 
 pub const OutputItem = struct {

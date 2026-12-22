@@ -483,7 +483,7 @@ pub const RequestPage = struct {
         const use: replay_binding.Use = if (self.anchor == entry.position) .selected_base else .history;
         const producer = entry.producerBinding() orelse return error.CorruptStore;
         const replay = replay_binding.decide(output.kind, producer, request, use);
-        if (replay == .omit) {
+        if (replay == .omit or (output.kind == .reasoning and output.bag == null)) {
             self.output_parts = null;
             return null;
         }

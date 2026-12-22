@@ -1521,8 +1521,8 @@ fn testingObject(tmp: *std.testing.TmpDir, bytes: []const u8) !struct { file: st
 
 const replay_cases = [_]struct { item: []const u8, operation: output_format.ModelOperationKind = .assistant_response, omits_reasoning_text: bool = false, import: ?anyerror = null }{
     .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"future\":{\"nested\":[null,true]}}" },
-    .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\"}", .import = error.ContinuationUnavailable },
-    .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":null}", .import = error.ExpectedJsonString },
+    .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\"}" },
+    .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":null}" },
     .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"summary\":null}", .import = error.UnexpectedJsonDelimiter },
     .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"not reasoning\"}]}", .import = error.UnsupportedReasoningBlock },
     .{ .item = "{\"type\":\"reasoning\",\"id\":\"r\",\"encrypted_content\":\"opaque\",\"summary\":[{\"type\":\"refusal\",\"refusal\":\"not a summary\"}]}", .import = error.UnsupportedReasoningBlock },
@@ -3537,6 +3537,21 @@ test "provider proposal identity uses decoded content domain" {
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest("p-é\n"), &accepted.first_item.id_digest);
 }
 
+test "provider reasoning displays summaries independently of continuation state" {
+    const cases = [_][]const u8{ "", ",\"encrypted_content\":null", ",\"encrypted_content\":\"\"", ",\"encrypted_content\":\"opaque\"" };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (cases) |state| {
+        const reasoning = try std.mem.concat(std.testing.allocator, u8, &.{ "{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"plan\"}]", state, "}" });
+        defer std.testing.allocator.free(reasoning);
+        const sse = try testingReasoningSse(reasoning);
+        defer std.testing.allocator.free(sse);
+        const result = try validateTestingSse(&tmp, sse, 64 * 1024);
+        try std.testing.expectEqual(output_format.PartKind.summary_text, result.first_part.?.part_kind);
+        try std.testing.expectEqualSlices(u8, &protocol.contentDigest("plan"), &result.first_part.?.content_digest);
+    }
+}
+
 test "provider reasoning strings preserve raw items" {
     const values = .{
         "plain",
@@ -3586,9 +3601,6 @@ test "provider reasoning strings preserve raw items" {
 test "provider reasoning validation rejects wrong types duplicates and malformed suffixes" {
     const prefix = &@as([257]u8, @splat('a'));
     const cases = .{
-        .{ "\"summary\":[]", error.ContinuationUnavailable },
-        .{ "\"encrypted_content\":\"\"", error.ContinuationUnavailable },
-        .{ "\"encrypted_content\":null", error.ExpectedJsonString },
         .{ "\"encrypted_content\":17", error.ExpectedJsonString },
         .{ "\"encrypted_content\":{}", error.ExpectedJsonString },
         .{ "\"encrypted_content\":\"opaque\",\"text\":null", error.UnsupportedReasoningText },
