@@ -5544,6 +5544,7 @@ pub const GroupCommit = struct {
         };
         closing.survey.complete(closing.executor.failure != null, closing.executor.follow);
         if (closing.executor.failure) |err| return err;
+        if (@import("builtin").is_test and lane.unit != null) lane.hand_edits.left(lane.engine.totalChanges());
         if (lane.survey.kept == .fresh) lane.survey.kept = .ready;
     }
 };

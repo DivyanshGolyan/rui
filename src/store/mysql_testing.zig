@@ -3631,6 +3631,7 @@ fn proveIndependent(comptime fast: u8) !void {
         if (!unit.lane.current()) try surveyIndependent(&unit);
         try std.testing.expect(unit.lane.current());
         try std.testing.expect(try unit.admit(.message, &prep, 4, null, .{}));
+        try std.testing.expectEqual(4, unit.work.admission.slot.width);
         try finishIndependent(&unit);
         const cohort = &unit.work.admission.slot;
         try std.testing.expectEqual(4, try cohort.result);
