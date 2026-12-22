@@ -1835,7 +1835,7 @@ test "SUI-164 one observation read settles an accepted Message on the Store that
 }
 
 test "whole message source copies the selected Activity Markdown without reading the latest answer" {
-    const markdown = "# Heading\n\n**bold** [link](https://example.org)\n";
+    const markdown = "# Heading 【0†source】\n\n**bold** [link](https://example.org)\n";
     const texts = [_][]const u8{ "other", markdown, "latest" };
     const content: content_value.Value = .{ .text = .{ .length = markdown.len, .digest = protocol.contentDigest(markdown) } };
     var message = FakeHost.message(1).admission;
@@ -1853,6 +1853,15 @@ test "whole message source copies the selected Activity Markdown without reading
         try std.testing.expectEqualStrings(markdown, host.shown);
         try std.testing.expectEqual(markdown.len, job.result.copied.clipboard.length);
         try std.testing.expectEqual(1, host.pages);
+
+        var tools: feed_window.Tools = .{};
+        defer tools.deinit();
+        if (value == .received) try tools.set(.{ .position = 1 }, .{ .open = true });
+        var view: Job = .{ .request = .{ .read = .{ .activity = .{ .scan = .{ .page = opening_page, .line_read = .{ .revision = 1, .end = 1 } } } }, .expansions = tools.read() } };
+        host = .{ .history = 0, .tail = &.{.{ .value = value }}, .end = 1, .content_texts = &.{markdown} };
+        try host.read(&view);
+        try std.testing.expect(std.mem.indexOf(u8, host.shown, "Heading") != null);
+        try std.testing.expectEqual(value != .assistant, std.mem.indexOf(u8, host.shown, "【0†source】") != null);
     }
 }
 
@@ -4310,6 +4319,25 @@ test "feed_window a refused tool expansion preserves the selection, anchor and n
     var cache: Env.Pieces = .{};
     var job: Job = .{ .env = .{ .session = "k7m2qx", .pieces = .{ .file = file, .cache = &cache } }, .request = .{} };
     try host.readWith(&job, Domain.run);
+}
+
+test "SUI-167 an answer that draws nothing keeps no row, as an empty one" {
+    const marker = "【0†source】";
+    for ([_]struct { text: []const u8, shown: ?[]const u8 }{
+        .{ .text = "", .shown = null },
+        .{ .text = marker, .shown = null },
+        .{ .text = marker ++ marker, .shown = null },
+        .{ .text = "done" ++ marker, .shown = "done\n" },
+        .{ .text = "done", .shown = "done\n" },
+    }) |case| {
+        const ref: content_value.Reference = .{ .length = case.text.len, .digest = protocol.contentDigest(case.text) };
+        const tail = [_]FakeHost.Tail{.{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = ref } }, .final = true } } }};
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .content_texts = &.{case.text} };
+        var job: Job = .{ .env = .{}, .request = .{ .read = .{ .activity = .{ .scan = .{ .page = opening_page, .line_read = .{ .revision = 1, .end = 1 } } } } } };
+        try host.read(&job);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.shown != null)), job.result.row_count);
+        if (case.shown) |shown| try std.testing.expect(std.mem.indexOf(u8, host.shown, shown) != null);
+    }
 }
 
 test "Mermaid captures complete live and historical answer bodies while retaining literal rows" {
