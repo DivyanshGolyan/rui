@@ -67,6 +67,10 @@ fn CallsFor(comptime Manager: type) type {
 
         first: ?*Job = null,
 
+        pub fn any(self: Self) bool {
+            return self.first != null;
+        }
+
         pub fn contains(self: Self, id: u64) bool {
             var current = self.first;
             while (current) |job| : (current = job.next) if (job.attempt.binding.action_id == id) return true;

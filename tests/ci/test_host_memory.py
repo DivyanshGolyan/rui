@@ -161,11 +161,11 @@ class MixedVerdictTest(unittest.TestCase):
 class HeadlineTest(unittest.TestCase):
     def test_ci_93_public_pages_state_the_same_headline(self):
         root = Path(__file__).resolve().parents[2]
-        found = re.findall(r"^Run ([\d,]+) agents from your app in ([\d.]+) MB\.$", (root / "README.md").read_text(), re.M)
+        found = re.findall(r"^Run ([\d,]+) durable agents at once from your app in ([\d.]+) MB\.$", (root / "README.md").read_text(), re.M)
         self.assertEqual(len(found), 1)
         agents, mb = found[0]
-        self.assertIn(f"\nRun {agents} agents from your app in {mb} MB.\n", (root / "clients/ts/README.md").read_text())
-        self.assertIn(f"The README says {agents} agents run in {mb} MB.", (root / "docs/memory.md").read_text())
+        self.assertIn(f"\nRun {agents} durable agents at once from your app in {mb} MB.\n", (root / "clients/ts/README.md").read_text())
+        self.assertIn(f"The README says {agents} durable agents run at once in {mb} MB.", (root / "docs/memory.md").read_text())
 
 
 class CleanRampTest(unittest.TestCase):

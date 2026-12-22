@@ -25,8 +25,8 @@ query($owner:String!, $name:String!) {
 """
 LIMIT = "You have reached your Codex usage limits for code reviews."
 READ_ERRORS = (subprocess.CalledProcessError, OSError, KeyError, TypeError, ValueError, AttributeError)
-NEXT_STEP = ("Codex is the review. When it answers with a usage-limit error, run the pr-reviewer agent once "
-             "(.claude/agents/pr-reviewer.md) and post its verdict with `python3 tests/ci/open_pr.py review`; "
+NEXT_STEP = ("Codex is the review. When it answers with a usage-limit error, get one stand-in review "
+             "from Astra in a fresh Rui Session and post its verdict with `python3 tests/ci/open_pr.py review`; "
              "after fixing findings, post `open_pr.py review --fixed`. docs/agents/landing.md#review-evidence")
 
 

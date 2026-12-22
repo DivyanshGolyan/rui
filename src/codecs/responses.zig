@@ -1478,7 +1478,7 @@ pub const Stream = struct {
     completed: bool,
     done_marker: bool,
     item_count: u64,
-    added_active: bool,
+    announced: u64,
     cut_item: bool,
 };
 
@@ -1489,7 +1489,7 @@ pub fn begin(version: Version, operation: codec_abi.Operation) Stream {
         .completed = false,
         .done_marker = false,
         .item_count = 0,
-        .added_active = false,
+        .announced = 0,
         .cut_item = false,
     };
 }
@@ -1701,14 +1701,13 @@ fn outputIndex(scratch: *const InterpretScratch) Failure!u64 {
 }
 
 fn addedItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At) Failure!Verdict {
-    if (stream.added_active) return error.ContradictoryProviderOutput;
     const output_index = try outputIndex(scratch);
     at.* = .{ .stage = .event, .output_index = output_index };
-    if (output_index != stream.item_count) return error.ContradictoryProviderOutput;
+    if (output_index != stream.announced) return error.ContradictoryProviderOutput;
     const item = try scratch.outer.getPtrConst(.item).required();
     if (item.shape != .object) return error.UnexpectedJsonDelimiter;
     const announced = try identity(scratch.item.getPtrConst(.type), scratch.item.getPtrConst(.id));
-    stream.added_active = true;
+    stream.announced += 1;
     return .{ .added = .{ .kind = announced.kind, .id = announced.id } };
 }
 
@@ -1728,7 +1727,7 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
     const phase_member = members.getPtrConst(.phase);
     const phase: codec_abi.Phase = if (kind != .message or phase_member.count == 0 or phase_member.shape != .string) .unphased else if (phase_member.word == .commentary) .commentary else if (phase_member.word == .final_answer) .final_answer else .unphased;
     stream.item_count += 1;
-    stream.added_active = false;
+    stream.announced = @max(stream.announced, stream.item_count);
     stream.cut_item = stream.cut_item or judge.cut;
     return .{
         .item = .{
@@ -1746,7 +1745,7 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
 
 fn completedResponse(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At, ending: codec_abi.Ending) Failure!Verdict {
     at.* = .{ .stage = .response, .output_index = null };
-    if (ending == .whole and stream.added_active) return error.UnfinishedProviderOutputItem;
+    if (ending == .whole and stream.announced != stream.item_count) return error.UnfinishedProviderOutputItem;
     if (ending == .whole and stream.cut_item) return error.ContradictoryProviderOutput;
     stream.completed = true;
     var completed: codec_abi.Completed = .{

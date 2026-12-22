@@ -87,11 +87,15 @@ func environment(c config, password string) ([]string, error) {
 	return env, nil
 }
 
-func version(binary string) (string, error) {
+func version(c config, binary string, env []string) (string, error) {
 	cmd := exec.Command(binary, "--version")
-	cmd.Env = []string{"HOME=/nonexistent", "PATH=/usr/bin:/bin"}
+	cmd.Env, cmd.Dir = env, c.StateDir
 	out, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			err = fmt.Errorf("%w\n%s", err, exit.Stderr)
+		}
 		return "", fmt.Errorf("%s --version: %w", binary, err)
 	}
 	return strings.TrimSpace(string(out)), nil
@@ -107,10 +111,8 @@ func writeJSON(path string, v any) error {
 
 func writeHome(c config, installed string) error {
 	dir := filepath.Join(c.StateDir, "home", ".config", "opencode")
-	for _, d := range []string{filepath.Join(dir, "node_modules"), filepath.Join(c.StateDir, "tmp")} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return err
-		}
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules"), 0o700); err != nil {
+		return err
 	}
 	dependencies := map[string]any{"dependencies": map[string]string{plugin: installed}}
 	if err := writeJSON(filepath.Join(dir, "package.json"), dependencies); err != nil {
@@ -144,7 +146,12 @@ func startServer(c config, binary string) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	installed, err := version(binary)
+	for _, name := range []string{"home", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(c.StateDir, name), 0o700); err != nil {
+			return nil, err
+		}
+	}
+	installed, err := version(c, binary, env)
 	if err != nil {
 		return nil, err
 	}

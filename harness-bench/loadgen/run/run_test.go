@@ -120,6 +120,7 @@ func TestRunFailures(t *testing.T) {
 		{"wrong-id", "wrong-id", "tool result missing", testSleep},
 		{"early", "early", "tool result too early", time.Minute},
 		{"reject", "reject", "submit rejected", testSleep},
+		{"empty-result", "empty-result", `tool result failed proof: shell call wanted "Bash succeeded. Exit code: 0." and got 0 bytes ""`, testSleep},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,6 +140,8 @@ func TestRunFailures(t *testing.T) {
 			r := readRun(t, out)
 			if r.Status != "failed" || r.Failure == nil {
 				t.Errorf("run.json = %+v", r)
+			} else if tc.fault == "empty-result" && r.Failure.Reason != tc.reason {
+				t.Errorf("run.json reason = %q, want %q", r.Failure.Reason, tc.reason)
 			}
 			if r.Health == nil || (r.Health.Verdict != "valid" && r.Health.Verdict != "invalid") {
 				t.Errorf("run.json health = %+v", r.Health)
@@ -375,9 +378,13 @@ func (h *fakeHost) converse(text string) {
 		if h.fault == "wrong-id" {
 			id = "bogus"
 		}
+		output := "Bash succeeded. Exit code: 0.\nok"
+		if h.fault == "empty-result" {
+			output = ""
+		}
 		input = append(input,
 			map[string]any{"type": "function_call", "call_id": fc.callID, "name": fc.name, "arguments": fc.arguments},
-			map[string]any{"type": "function_call_output", "call_id": id, "output": "Bash succeeded. Exit code: 0.\nok"})
+			map[string]any{"type": "function_call_output", "call_id": id, "output": output})
 	}
 }
 
@@ -562,7 +569,8 @@ type runOut struct {
 		Verdict string `json:"verdict"`
 	} `json:"health"`
 	Failure *struct {
-		Phase string `json:"phase"`
+		Phase  string `json:"phase"`
+		Reason string `json:"reason"`
 	} `json:"failure"`
 }
 

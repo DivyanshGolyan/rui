@@ -1,5 +1,7 @@
 const std = @import("std");
-const codex_credentials = @import("codex_credentials.zig");
+const private_file = @import("private_file.zig");
+
+const blocking_io = std.Io.Threaded.global_single_threaded.io();
 
 pub const max_key_bytes = @import("secret_value.zig").max_key_bytes;
 
@@ -9,7 +11,7 @@ pub const valid = @import("secret_value.zig").valid;
 pub fn read(file: []const u8, key: *Key) !bool {
     var buffer: [max_key_bytes + 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &buffer);
-    const bytes = try codex_credentials.readPrivate(file, &buffer) orelse return false;
+    const bytes = try private_file.read(blocking_io, file, &buffer) orelse return false;
     const trimmed = trimNewline(bytes);
     if (!valid(trimmed)) return error.InvalidApiKey;
     @memcpy(key.bytes[0..trimmed.len], trimmed);
@@ -29,10 +31,10 @@ pub fn install(file: []const u8, key: []const u8) !void {
     defer std.crypto.secureZero(u8, &buffer);
     @memcpy(buffer[0..key.len], key);
     buffer[key.len] = '\n';
-    try codex_credentials.publishPrivate(file, buffer[0 .. key.len + 1]);
+    try private_file.publish(blocking_io, file, buffer[0 .. key.len + 1]);
 }
 
-pub fn create(file: []const u8, key: []const u8, published: *bool, fault: ?codex_credentials.PrivateFault) !bool {
+pub fn create(file: []const u8, key: []const u8, published: *bool, fault: ?private_file.Fault) !bool {
     if (!valid(key)) return error.InvalidApiKey;
     var bytes: [max_key_bytes + 1]u8 = undefined;
     var previous: [max_key_bytes + 2]u8 = undefined;
@@ -40,7 +42,7 @@ pub fn create(file: []const u8, key: []const u8, published: *bool, fault: ?codex
     defer std.crypto.secureZero(u8, &previous);
     @memcpy(bytes[0..key.len], key);
     bytes[key.len] = '\n';
-    return codex_credentials.createPrivateObserved(file, bytes[0 .. key.len + 1], &previous, published, fault);
+    return private_file.create(blocking_io, file, bytes[0 .. key.len + 1], &previous, published, fault);
 }
 
 pub fn trimNewline(bytes: []const u8) []const u8 {
