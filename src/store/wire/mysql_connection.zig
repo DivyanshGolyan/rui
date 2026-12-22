@@ -482,10 +482,9 @@ pub const Connection = struct {
         };
         const now = Waker.nowNs();
         var expired = false;
-        const sockets = interest.fds[interest.len - connections.len .. interest.len];
-        for (connections, sockets) |connection, fd| {
-            if (ready and fd.revents != 0) continue;
+        for (connections) |connection| {
             if (connection.probe.?.deadline_ns > now) continue;
+            if (ready and interest.isReady(connection.fd)) continue;
             connection.lost = true;
             expired = true;
         }

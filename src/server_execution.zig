@@ -880,7 +880,7 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
     const ownership = run.shared.store.mailOwnership();
     defer ownership.end();
     defer run.shared.lifecycle.finishParkedMailOnExit(run.shared.store);
-    var child_wake: child_exit_wake.Wake = .{ .dispatch = &run.shared.lifecycle.dispatch_wake };
+    var child_wake: child_exit_wake.Wake = .{ .dispatch = run.shared.lifecycle.dispatchWake() };
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
     withTransport(run, workspace, reactor, budget, &child_wake);
@@ -908,7 +908,7 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .budget = budget,
             .credentials = &run.credentials,
             .listing_urls = listing_urls,
-            .wake = &run.shared.lifecycle.dispatch_wake,
+            .wake = run.shared.lifecycle.dispatchWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 catalogUnavailable(err);
@@ -6454,8 +6454,8 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
-    host.lifecycle.dispatch_wake = try DispatchWake.init();
-    defer host.lifecycle.dispatch_wake.deinit();
+    host.lifecycle.dispatchWake().* = try DispatchWake.init();
+    defer host.lifecycle.dispatchWake().deinit();
     host.lifecycle.connectDispatchWake(&storage);
     defer storage.setCommitWake(null);
 
@@ -6509,8 +6509,8 @@ test "Session mail owner exit reports a failed parked round through the delivery
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
-    host.lifecycle.dispatch_wake = try DispatchWake.init();
-    defer host.lifecycle.dispatch_wake.deinit();
+    host.lifecycle.dispatchWake().* = try DispatchWake.init();
+    defer host.lifecycle.dispatchWake().deinit();
     host.lifecycle.connectDispatchWake(&storage);
     defer storage.setCommitWake(null);
 
@@ -6586,8 +6586,8 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    host.lifecycle.dispatch_wake = try DispatchWake.init();
-    defer host.lifecycle.dispatch_wake.deinit();
+    host.lifecycle.dispatchWake().* = try DispatchWake.init();
+    defer host.lifecycle.dispatchWake().deinit();
     host.lifecycle.connectDispatchWake(&storage);
     defer storage.setCommitWake(null);
 

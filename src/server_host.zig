@@ -320,6 +320,12 @@ pub const Lifecycle = struct {
         return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake, .store_redo = store_redo };
     }
 
+    pub fn initServing(io: std.Io, lease: *platform.StoreLease, paused: bool, pair: [2]std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
+        var lifecycle = init(io, lease, paused, pair[1], store_redo);
+        lifecycle.dispatch_wake = .fromIntake(pair);
+        return lifecycle;
+    }
+
     pub fn sampleMemory(self: *Lifecycle) ?@import("profile_memory.zig").HostSample {
         return self.memory_profile.sample(self.io);
     }
@@ -508,6 +514,10 @@ pub const Lifecycle = struct {
 
     pub fn setTurnsPaused(self: *Lifecycle, paused: bool) void {
         self.turns_paused.store(paused, .release);
+    }
+
+    pub fn dispatchWake(self: *Lifecycle) *DispatchWake {
+        return &self.dispatch_wake;
     }
 
     pub fn wakeDispatch(self: *Lifecycle) void {

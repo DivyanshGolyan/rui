@@ -1223,8 +1223,7 @@ fn serveOpened(
     defer for (intake_wake) |fd| {
         _ = std.c.close(fd);
     };
-    var lifecycle: server_host.Lifecycle = .init(io, lease, settings.execution.paused.value, intake_wake[1], storage.redoFlag());
-    lifecycle.dispatch_wake = .fromIntake(intake_wake);
+    var lifecycle: server_host.Lifecycle = .initServing(io, lease, settings.execution.paused.value, intake_wake, storage.redoFlag());
     var probes: server_host.Probes = .init(io, hooks);
     var execution_state: execution_owner.Execution = undefined;
     var allowance_diagnostic: server_host.AllowanceDiagnostic = .{};
