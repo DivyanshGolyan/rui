@@ -15,11 +15,16 @@ const Control = @import("domain/action_control.zig").Control;
 const Standing = struct {
     const rsql = @import("rsql.zig");
     const model = rsql.Read(.{
-        .sql = "SELECT o.turn_id,o.attempt_ordinal,o.resolution_code IS NOT NULL AS resolved," ++
-            "EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=o.session_ref AND m.admission_id>?3 AND " ++ @import("rules/rule.zig").render(@import("domain/sourced_input.zig").message("m")) ++ ") AS newer " ++
-            "FROM model_call o WHERE o.operation_id=?1 AND o.session_ref=?2",
-        .Args = struct { operation_id: u64, session: []const u8, cutoff: u64 },
-        .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool, newer: bool },
+        .sql = "SELECT turn_id,attempt_ordinal,resolution_code IS NOT NULL AS resolved FROM model_call WHERE operation_id=?1 AND session_ref=?2",
+        .Args = struct { operation_id: u64, session: []const u8 },
+        .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool },
+        .cardinality = .optional,
+    });
+    const newer = rsql.Read(.{
+        .sql = "SELECT m.admission_id FROM admission m @index(admission_session_id) WHERE m.session_ref=?1 AND m.admission_id>?2 AND " ++
+            @import("rules/rule.zig").render(@import("domain/sourced_input.zig").message("m")) ++ " ORDER BY m.admission_id LIMIT 1",
+        .Args = struct { session: []const u8, cutoff: u64 },
+        .Row = struct { admission_id: u64 },
         .cardinality = .optional,
     });
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
@@ -31,6 +36,7 @@ const Standing = struct {
 
     check: core.Launch,
     call: model.Result = null,
+    later: newer.Result = null,
     tool: action.dispatch_facts.Result = null,
     message: action.message_after_launch.Result = null,
 
@@ -38,11 +44,12 @@ const Standing = struct {
         const check = &t.check;
         const live = check.started();
         if (ran == null) {
+            if (!live) r.read(newer, .{ .session = &check.watch.session, .cutoff = check.watch.cutoff }, &t.later);
             switch (check.binding) {
-                .model => |*b| r.read(model, .{ .operation_id = b.operation_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.call),
+                .model => |*b| r.read(model, .{ .operation_id = b.operation_id, .session = &b.session }, &t.call),
                 .action => |*b| {
                     r.read(action.dispatch_facts, .{ .action_id = b.action_id, .parent_operation_id = b.parent_operation_id, .session = &b.session }, &t.tool);
-                    r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
+                    if (check.state == .live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
                 },
             }
             return .{ .round = .facts };
@@ -52,18 +59,15 @@ const Standing = struct {
                 const row = t.call orelse return error.StaleAttemptBinding;
                 if (row.turn_id != b.turn_id or row.attempt_ordinal != b.attempt_ordinal) return error.StaleAttemptBinding;
                 if (row.resolved) return .{ .done = .retired };
-                if (!live and row.newer) return error.MissingSupersession;
             },
             .action => |b| {
                 const row = t.tool orelse return .{ .done = .retired };
                 if (row.turn_id.get() != b.turn_id) return error.StaleActionAttemptBinding;
                 if (row.stopped) return .{ .done = .stopped };
-                if (t.message) |m| if (m.present) {
-                    if (!live) return error.MissingSupersession;
-                    if (check.state != .writing) return .{ .done = .promote };
-                };
+                if (t.message) |m| if (m.present) return .{ .done = .promote };
             },
         }
+        if (t.later != null) return error.MissingSupersession;
         return .{ .done = .current };
     }
 };
