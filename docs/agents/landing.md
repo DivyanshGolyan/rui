@@ -62,7 +62,7 @@ Keep sole-writer worktrees and actual source/API dependency order; a textual non
 Write the first versions of a stack in parallel, then land it from the front; only its front PR takes `origin/main`.
 Only the front PR gets repeated fixes, reviews and full CI.
 Carry a change into later PRs early only when it changes something they build on, such as an interface or a shared design, and has settled. Carry it once, without retesting the stack.
-Everything else waits until that PR reaches the front, where it takes in `main` once. When a PR lands, GitHub deletes its branch and retargets the next PR to `main`.
+Everything else waits until that PR reaches the front. There it takes in `main` only on a conflict, as [above](#publish-and-merge), or when the parent check below fails. When a PR lands, GitHub deletes its branch and retargets the next PR to `main`.
 Before landing the child, check that its head includes each merged parent’s final head (`git merge-base --is-ancestor PARENT_HEAD CHILD_HEAD`). Otherwise merge the missing head into it, or `origin/main` on a conflict, and wait for the new head’s CI. A squash gives `main` new commits, so a clean merge can still undo a parent’s last fix.
 After retargeting, follow [Review evidence](#review-evidence). Green admission on the same head still counts.
 
