@@ -5673,7 +5673,8 @@ const LaneMessageTest = struct {
             error.MysqlRequired => return error.SkipZigTest,
             else => return err,
         };
-        defer storage.close() catch unreachable;
+        var is_open = true;
+        defer if (is_open) storage.close() catch unreachable;
         var sessions: [2]?Session = .{ null, null };
         for (0..store_module.testing.homeDraws(store_module.compiled_lanes)) |draw| {
             var buffer: [64]u8 = undefined;
@@ -5728,6 +5729,11 @@ const LaneMessageTest = struct {
             try client.send(&units[1], b, "fourth", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
         }
         try client.send(&units[0], a, "detached", "hello", .none, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+        try storage.close();
+        is_open = false;
+        try store_module.testing.openMysql(&storage, &tmp, io, .{ .lanes = store_module.compiled_lanes });
+        is_open = true;
+        try std.testing.expect(try storage.commandExistsFor("fourth", b.slice()));
         for ([_][]const u8{ "skill", "governing", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
     }
 };

@@ -4079,7 +4079,15 @@ const LaunchRace = struct {
                 .shutdown => unreachable,
                 .launch, .person => try submit(&unit, &tmp, session, "fresh", "newer", &race),
                 .peer => try testing.drainPeerMail(&storage),
-                .stop => try action_tests.stopSessionForTesting(&storage, "stop", session),
+                .stop => {
+                    const commands = @import("domain/command.zig");
+                    var stop = try fixtures.completeSessionStop("stop", session);
+                    var scratch: commands.CancellationBatch = undefined;
+                    var stopping: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
+                    try std.testing.expect(try unit.lane.enqueue(&stopping.loan, session, .fixture));
+                    try driveClient(&unit, &stopping.loan);
+                    try std.testing.expect(stopping.reply == .accepted);
+                },
             }
             if (winner != .launch) try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
             try std.testing.expect(unit.reconcile());
