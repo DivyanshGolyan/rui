@@ -788,7 +788,7 @@ test "Host sign-in requests the signed-in call's extra scopes, stores the callba
     var lifecycle = @import("../server_host.zig").Lifecycle.init(std.testing.io, undefined, false, null, null);
     const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
     var buffer: [4096]u8 = undefined;
-    const sent = try calls.runDocsCallForTesting(.answer, &.{"HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"files:write files:read\"\r\n" ++
+    const sent = try calls.runDocsCallForTesting(.answer, &.{"fetch_page"}, "fetch_page", &.{"HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"files:write files:read\"\r\n" ++
         std.fmt.comptimePrint("Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{body.len}) ++ body}, "", signed, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer old") != null);
     const offline = try prepare(std.testing.io, url, .{ .id = "rui-test" }, null, 33418, .{}, rooms);

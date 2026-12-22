@@ -9,7 +9,10 @@ const ImageDecoder = struct {
     decoder: @import("mcp/result_parts.zig").Decoder = undefined,
 
     pub fn source(self: *ImageDecoder, image: @import("mcp/result_parts.zig").Image) error{ UnsupportedMimeType, InvalidBase64 }!@import("image_intake.zig").Source {
-        const format: @import("input_media.zig").Format = if (@import("codecs/json_document.zig").keyIs(image.mime, "image/png")) .png else if (@import("codecs/json_document.zig").keyIs(image.mime, "image/jpeg")) .jpeg else return error.UnsupportedMimeType;
+        var text: @import("codecs/json.zig").Text = .{ .length = 0 };
+        @import("codecs/json.zig").decode(image.mime, &text);
+        const mime = text.slice() orelse return error.UnsupportedMimeType;
+        const format = @import("input_media.zig").Format.fromMime(mime) orelse return error.UnsupportedMimeType;
         self.encoded = image.data;
         self.decoder = @import("mcp/result_parts.zig").Decoder.init(image.data);
         var window: [2048]u8 = undefined;
@@ -68,7 +71,7 @@ const ResultSink = struct {
             .rejected => |rejection| return self.diagnostic(switch (rejection) {
                 .reason => |reason| reason,
                 .failure => |failure| switch (failure) {
-                    inline else => |err| @errorName(err),
+                    inline else => |err| @import("input_media.zig").failureReason(err),
                 },
             }),
             .failed => |failure| {
@@ -183,5 +186,36 @@ test "MCP capture exhaustion preserves the observed execution effect" {
         try std.testing.expectEqual(case.effect, evidence.primary.effect);
         try std.testing.expectEqual(.capacity, evidence.primary.cause.storage);
         try std.testing.expectEqual(.failed, evidence.capture);
+    }
+}
+
+test "still image formats compare decoded MCP MIME without case and explain rejected bytes in place" {
+    const media = @import("input_media.zig");
+    const retention = @import("output_retention.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.posix.PATH_MAX]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var used: std.atomic.Value(u64) = .init(0);
+    var entries: [1]retention.Entry = @splat(.{});
+    var queue = retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = 1_000_000 }, &entries);
+    defer queue.cleanupAll();
+    const results: tool_result.Results = .{ .io = std.testing.io, .allocator = std.testing.allocator, .retention = &queue };
+    const Row = struct { mime: []const u8, data: []const u8, reason: []const u8 };
+    for ([_]Row{
+        .{ .mime = "image/JPEG", .data = media.fixtureBase64(media.gif_fixture), .reason = "ImageMimeMismatch" },
+        .{ .mime = "IMAGE/WEBP", .data = media.fixtureBase64(media.animated_webp), .reason = "animated images are not supported" },
+        .{ .mime = "Image\\/g\\u0049f", .data = media.fixtureBase64(media.animated_gif), .reason = "animated images are not supported" },
+        .{ .mime = "image/bmp", .data = media.fixtureBase64(media.gif_fixture), .reason = "unsupported MIME type" },
+    }) |row| {
+        const result = try results.create(1, .{ .excerpt_bytes = 10_000, .retain = false });
+        defer result.destroy();
+        const content = try std.fmt.allocPrint(std.testing.allocator, "[{{\"type\":\"image\",\"mimeType\":\"{s}\",\"data\":\"{s}\"}}]", .{ row.mime, row.data });
+        defer std.testing.allocator.free(content);
+        const rendered = renderResult(result, .{ .server_name = "test", .ended = .{ .outcome = .{ .result = .{ .content = content, .structured = null, .is_error = false } } } });
+        try std.testing.expect(rendered == .code and rendered.code == .succeeded);
+        var buffer: [128]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&buffer, "[Image unavailable: {s}]", .{row.reason});
+        try std.testing.expectEqualStrings(expected, result.finish().value.text);
     }
 }

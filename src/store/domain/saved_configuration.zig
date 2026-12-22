@@ -47,7 +47,7 @@ pub const CurrentConfiguration = struct {
     follow_defaults: ?bool = null,
 
     pub fn savedConnection(self: *const CurrentConfiguration) configuration_admission.SavedConnection {
-        return .{ .provider = self.provider, .codec = self.codec };
+        return .{ .provider = self.provider, .model = self.model.slice(), .codec = self.codec };
     }
 
     pub fn checkForReport(self: *CurrentConfiguration) error{CorruptStore}!void {

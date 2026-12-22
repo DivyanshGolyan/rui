@@ -104,7 +104,7 @@ pub const Item = union(ItemKind) {
     required_read,
 };
 
-pub const ImageMime = enum(u8) { png, jpeg };
+pub const ImageMime = @import("input_media.zig").Format;
 
 pub const max_handles = 3;
 pub const max_model_bytes = 256;
@@ -375,12 +375,14 @@ pub const Cursor = struct {
     phase: Phase,
     array: PartArray,
     text: Range,
+    omit_bag: bool = false,
 };
 
 pub const OutputItem = struct {
     kind: OutputKind,
     phase: Phase,
     answer_phase: Phase,
+    cut: bool = false,
     omit_reasoning_text: bool,
     whole: Range,
     id: ?Range,
@@ -443,7 +445,7 @@ pub const Member = union(enum) {
     bag: Range,
     part: struct { array: PartArray, kind: PartKind, text: Range },
     part_end,
-    terminal: struct { kind: OutputKind, whole: Range, id: Range },
+    terminal: struct { kind: OutputKind, id: Range, decoded: error{ContradictoryProviderOutput}!?OutputItem },
     terminal_failed: Reason,
 };
 

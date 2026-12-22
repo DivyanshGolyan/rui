@@ -117,7 +117,7 @@ def main():
         assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"head","first_kept":0}')) == "head_before_input"
         assert refusal(land(socket_path, store, session, import_id, 0, '{"kind":"user"')) == "malformed"
         assert refusal(land(socket_path, store, session, import_id, 0,
-                            '{"kind":"user","parts":[{"kind":"image","media_type":"image/gif","data":"R0lG"}]}')) == "unsupported_image"
+                            '{"kind":"user","parts":[{"kind":"image","media_type":"image/bmp","data":"R0lG"}]}')) == "unsupported_image"
         assert refusal(land(socket_path, store, session, import_id, 1, USER_ITEM)) == "session_importing"
         assert refusal(seal(socket_path, store, str(int(import_id) + 1), 0)) == "import_not_found"
 

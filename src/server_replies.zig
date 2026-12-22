@@ -120,6 +120,10 @@ pub const Replies = struct {
     bash_home: ?[]const u8,
     open_lines: ?*const line_intake.OpenLines,
 
+    pub fn supportsGeneralRequests(self: *const Replies) bool {
+        return self.store.lanes().len <= 1;
+    }
+
     fn fenceIfStoreFailed(self: *Replies, phase: []const u8, err: anyerror) void {
         if (self.store.isFenced()) self.lifecycle.fenceDispatch(phase, err);
     }
@@ -215,21 +219,24 @@ pub const Replies = struct {
         self.probes.traceSubject("control_hint_published", "command_key", command_key);
     }
 
-    pub noinline fn submitMessage(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.MessageReply {
+    const MessageError = store_module.Store.MessageRefusal || error{ OutOfMemory, UnsupportedMultiLaneCapture };
+
+    pub noinline fn submitMessage(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, receipt: ?*@import("creation_receipt.zig").Configuration) MessageError!store_module.MessageReply {
         return Replies.submitMessageInput(self, command, offer, null, receipt);
     }
 
-    fn submitMessageInput(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, loan: ?@import("InputCapture.zig").Loan, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.MessageReply {
+    fn submitMessageInput(self: *Replies, command: *const wire_request.MessageCommand, offer: *SessionEnvironments.Offer, loan: ?@import("InputCapture.zig").Loan, receipt: ?*@import("creation_receipt.zig").Configuration) MessageError!store_module.MessageReply {
         std.debug.assert(offer.value() != null);
         defer offer.deinit(self.allocator);
         var memory: std.heap.ArenaAllocator = .init(self.allocator);
         defer memory.deinit();
         const skill_owner = @import("session_skills.zig");
-        const prepared = (if (loan) |parts|
-            skill_owner.prepareMessageParts(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, parts)
-        else
-            skill_owner.prepareMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home)) catch |err|
-            return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
+        const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan) catch |err| switch (err) {
+            error.MultiLaneSessionBusy => return error.MultiLaneSessionBusy,
+            error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
+            error.UnsupportedMultiLaneCapture => return error.UnsupportedMultiLaneCapture,
+            else => return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err),
+        };
         const initial_skills = prepared.initial;
         const captured_skill = prepared.captured;
         const faults = self.probes.storeFaults(.command);
@@ -237,9 +244,9 @@ pub const Replies = struct {
             var inheritance = @import("child_environment.zig").Inheritance.init(self.environments, configuration.parent.value.slice(), self.allocator, memory.allocator()) catch |err|
                 return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err);
             defer inheritance.deinit(self.allocator);
-            return submitMessageInputToStore(self.store, command, loan, inheritance.messageCallback(), initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
+            return self.store.submitHostMessage(command, loan, inheritance.messageCallback(), initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
         };
-        const environments = self.environments orelse return submitMessageInputToStore(self.store, command, loan, null, initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
+        const environments = self.environments orelse return self.store.submitHostMessage(command, loan, null, initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
         const Install = struct {
             environments: *SessionEnvironments,
             offer: *SessionEnvironments.Offer,
@@ -253,7 +260,7 @@ pub const Replies = struct {
             }
         };
         var install: Install = .{ .environments = environments, .offer = offer };
-        return submitMessageInputToStore(self.store, command, loan, .{ .context = &install, .call = Install.call }, initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
+        return self.store.submitHostMessage(command, loan, .{ .context = &install, .call = Install.call }, initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
     }
 
     pub noinline fn submitConfigure(self: *Replies, command: *const wire_request.ConfigureCommand, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
@@ -399,10 +406,18 @@ pub const Replies = struct {
     }
 
     noinline fn replyMessage(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "message"), drop: DropMode, client_environment: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
+        if (!self.supportsGeneralRequests()) {
+            if (command.configuration != null or command.session.len != @import("change_ring.zig").id_bytes) return refuse(fd, 501, .unsupported, "multi_lane_requires_preconfigured_message");
+        }
         if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
         const receipt = if (command.configuration != null) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
         defer if (receipt) |value| self.allocator.destroy(value);
-        _ = try Replies.answerMutation(self, fd, drop, .message, command.session.slice(), try Replies.submitMessageInput(self, command, client_environment.?, parts, receipt));
+        const result = Replies.submitMessageInput(self, command, client_environment.?, parts, receipt) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const refusal: intake_transitions.Exchange.Refusal = .of(err, .other);
+            return refuse(fd, refusal.status, refusal.kind, refusal.code);
+        };
+        _ = try Replies.answerMutation(self, fd, drop, .message, command.session.slice(), result);
     }
 
     noinline fn replyControl(self: *Replies, fd: *Reply, drop: DropMode, accepted_at_ns: u64, comptime kind: command_spec.CommandKind, command: *const @FieldType(wire_request.Request, @tagName(kind))) !void {
@@ -928,20 +943,6 @@ const PublicPartsExport = struct {
     }
 };
 
-fn submitMessageInputToStore(
-    store: *store_module.Store,
-    command: *const wire_request.MessageCommand,
-    loan: ?@import("InputCapture.zig").Loan,
-    committed: ?store_module.Store.MessageCommitted,
-    initial: ?*const store_module.InitialSkills,
-    captured: ?*const store_module.MessageCapture,
-    receipt: ?*@import("creation_receipt.zig").Configuration,
-    faults: store_module.Faults,
-) store_module.MessageReply {
-    if (loan) |parts| return store.submitMessagePartsCapturedSkillsInto(command, parts, committed, initial, captured, receipt, faults) catch .infrastructure_failure;
-    return store.submitMessageCapturedSkillsInto(command, committed, initial, captured, receipt, faults);
-}
-
 fn overlayConfiguration(base: *wire_request.Configuration, override: *const wire_request.Configuration) void {
     inline for (@import("session_settings.zig").spec_entries) |entry| {
         const field = &@field(override, entry.field);
@@ -957,13 +958,27 @@ test "CM-67 host info reads each served connection's usage and account by its na
     usage.nameAccount(work, 0, "ada@example.com");
     usage.record(.{ .headers = .{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .status = 200, .observed_at = 9, .primary = week, .secondary = .{} } });
     var served: provider_route.Served = .{};
-    try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true });
-    try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true });
+    try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = true } } });
+    try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .formats = .{ .fixed = .{ .codec = .@"openai-responses/2", .web_search = true } } });
     var facts: [2]protocol.UsageFact = undefined;
     factsOf(&usage, served.items(), &facts);
     try std.testing.expectEqualDeep(protocol.UsageFact{}, facts[0]);
     try std.testing.expectEqual(@as(u64, 9), facts[1].reading.?.observed_at);
     try std.testing.expectEqualStrings("ada@example.com", facts[1].account.slice());
+}
+
+fn modelListPolicy(name: connection.Name) connection.Connection {
+    return .{
+        .name = name,
+        .label = "Work",
+        .base_url = "https://work.example/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = false }},
+        .assign = &.{},
+        .models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null },
+    };
 }
 
 test "MRF-10 the model-list reply marks a model under the connection that refused it, a success clears the mark, and a newer epoch ends it" {
@@ -972,8 +987,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     const catalog = @import("model_catalog.zig");
     const work = connection.Name.parse("work").?;
     const home = connection.Name.parse("home").?;
-    var policy: connection.Connection = undefined;
-    policy.models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null };
+    const policy = modelListPolicy(work);
     var served: providers_module.Providers = .{};
     try served.table.set(work, .{ .policy = &policy, .formats = .testingResponses("https://work.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-work" } } });
     try served.table.set(home, .{ .policy = &policy, .formats = .testingResponses("https://home.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-home" } } });
@@ -1024,8 +1038,7 @@ test "a model-list render neither records nor clears a refusal, however often it
     const providers_module = @import("providers.zig");
     const catalog = @import("model_catalog.zig");
     const work = connection.Name.parse("work").?;
-    var policy: connection.Connection = undefined;
-    policy.models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null };
+    const policy = modelListPolicy(work);
     var served: providers_module.Providers = .{};
     try served.table.set(work, .{ .policy = &policy, .formats = .testingResponses("https://work.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-work" } } });
     var lists: ModelLists = .init(io, std.testing.allocator, &served);

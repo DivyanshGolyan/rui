@@ -122,12 +122,12 @@ class CauseTest(unittest.TestCase):
                      for name in PROMOTE_AGGREGATES]
         unacquired = job("qualify / selected / macos suites (check)", conclusion="cancelled", labels=("macos-15",))
         found = causes(verdicts + [unacquired], lambda job: [], lambda job: None)
-        self.assertEqual(found, [("qualify / selected / macos suites (check)", "infra", "cancelled before any step ran")])
+        self.assertEqual(found, [("qualify / selected / macos suites (check)", "unassigned", "cancelled before any step ran")])
 
     def test_a_job_routed_to_the_personal_mac_says_so(self):
         lost = job("macos_build", conclusion="cancelled", labels=("self-hosted", "macOS", "ARM64", "rui-mac"))
         self.assertEqual(causes([lost], lambda job: [], lambda job: None),
-                         [("macos_build", "infra", "cancelled before any step ran" + PINNED)])
+                         [("macos_build", "unassigned", "cancelled before any step ran" + PINNED)])
 
     def test_infra_steps_name_steps_that_exist(self):
         text = "\n".join(path.read_text() for path in WORKFLOWS)
@@ -206,13 +206,13 @@ class WiringTest(unittest.TestCase):
         self.assertIn('failure_cause.py retry --run-id "$RUN_ID"', text)
         for private, name, event, conclusion, attempt in product(
                 (False, True), ("Selected checks", "Promote"),
-                ("pull_request", "workflow_dispatch", "schedule", "push"), ("failure", "success"), (1, 2)):
+                ("pull_request", "workflow_dispatch", "schedule", "push"), ("failure", "success"), (1, 2, 12)):
             run = dict(name=name, event=event, conclusion=conclusion, run_attempt=attempt)
             with self.subTest(private=private, **run):
                 failed = not private and conclusion == "failure"
                 comments = failed and event == "pull_request"
-                retries = failed and attempt == 1 and (
-                    event == "pull_request" or (name == "Promote" and event in ("workflow_dispatch", "schedule")))
+                retries = failed and ((event == "pull_request" and attempt == 1) or
+                                      (name == "Promote" and event in ("workflow_dispatch", "schedule")))
                 starts = holds(job, private, run)
                 self.assertEqual(starts and holds(comment, private, run), comments)
                 self.assertEqual(starts and holds(retry, private, run), retries)
@@ -225,13 +225,32 @@ class RetryTest(unittest.TestCase):
     PROMOTION = dict(RUN, name="Promote", event="workflow_dispatch")
     INFRA = [("policy", "infra", "failure at 'Install the pinned workflow linter': returned error: 504")]
 
-    def test_infrastructure_only_on_the_first_attempt_of_the_current_head_retries(self):
-        self.assertIsNone(retry_refusal(self.RUN, self.INFRA, "a" * 40))
-
-    def test_infrastructure_only_on_the_first_attempt_of_the_latest_promotion_retries(self):
-        self.assertIsNone(retry_refusal(self.PROMOTION, self.INFRA, 7))
-        unacquired = [("release / build (darwin-arm64)", "infra", "cancelled before any step ran")]
-        self.assertIsNone(retry_refusal(self.PROMOTION, unacquired, 7))
+    def test_only_unassigned_jobs_keep_retrying_on_the_latest_promotion(self):
+        waiting = dict(job("macos suites (native)", conclusion="cancelled"), runner_id=0, runner_name="")
+        upgrade = dict(waiting, name="upgrade (macos-15)")
+        network = job("policy", step("Install the pinned workflow linter", "failure"))
+        check = job("linux suites", step("Run selected targets", "failure"))
+        cases = (
+            ([waiting, upgrade], True, True),
+            ([waiting, network], True, False),
+            ([waiting, check], False, False),
+            ([dict(waiting, runner_id=7)], True, False),
+            ([dict(waiting, runner_name="hosted")], True, False),
+            ([dict(waiting, steps=[step("Set up job", "cancelled")])], True, False),
+            ([dict(waiting, labels=["rui-mac"])], False, False),
+            ([], False, False),
+        )
+        for run, attempt, newer, (jobs, first, later) in product(
+                (self.RUN, self.PROMOTION, dict(self.PROMOTION, event="schedule")), (1, 2, 12), (False, True), cases):
+            if run == self.RUN:
+                current = "b" * 40 if newer else run["head_sha"]
+                expected = not newer and attempt == 1 and first
+            else:
+                current = 8 if newer else 7
+                expected = not newer and (first if attempt == 1 else later)
+            with self.subTest(event=run["event"], attempt=attempt, newer=newer, jobs=jobs):
+                found = causes([job("qualify / qualified"), *jobs], lambda _: [], lambda _: LINTER_504)
+                self.assertEqual(retry_refusal(dict(run, run_attempt=attempt), found, current) is None, expected)
 
     def test_each_kind_of_run_retries_exactly_as_its_row_says(self):
         scheduled = dict(self.PROMOTION, event="schedule")

@@ -16,6 +16,7 @@ const product_defaults = @import("product_defaults.zig");
 const descriptor_limit = @import("os/descriptor_limit.zig");
 const execution = @import("execution.zig");
 const execution_turn = @import("execution_turn.zig");
+const execution_lanes = @import("execution_lanes.zig");
 const model_adapter = @import("model_adapter.zig");
 const failed_responses = @import("failed_responses.zig");
 const named_scratch = @import("named_scratch.zig");
@@ -396,6 +397,10 @@ const Intake = struct {
         fn headerComplete(self: *Exchange, rest: []const u8) !bool {
             self.header = try HeaderReader.parseFields(self.header_bytes.items, self.route.?);
             if (self.route == .unsupported_control) return error.UnsupportedControl;
+            if (!self.owner.replies.supportsGeneralRequests()) switch (self.route.?) {
+                .message, .host_info, .host_pause, .host_stop => {},
+                else => return error.UnsupportedMultiLaneRequest,
+            };
             if (self.route == .line) {
                 try self.owner.upgradeLine(self, rest);
                 return false;
@@ -585,7 +590,7 @@ const Intake = struct {
         self.started = 0;
     }
 
-    fn deinit(self: *Intake) void {
+    fn deinit(self: *Intake, wake_owner: enum { intake, host }) void {
         self.stopWorkers();
         self.lines.deinit();
         while (true) {
@@ -595,7 +600,9 @@ const Intake = struct {
         }
         self.exchanges.deinit(self.facts.allocator);
         self.polls.deinit(self.facts.allocator);
-        for (self.wake) |fd| _ = std.c.close(fd);
+        if (wake_owner == .intake) for (self.wake) |fd| {
+            _ = std.c.close(fd);
+        };
     }
 
     fn notify(self: *Intake) void {
@@ -1192,6 +1199,10 @@ fn serveOpened(
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
 ) !server_host.Stop {
+    try execution_lanes.validateStartup(storage.lanes().len, .{
+        .provider = served.anySignIn(),
+        .mcp = mcp_servers.anySignIn(),
+    });
     try lease.prepareScratch(hooks.fails(.startup_cleanup));
     const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
@@ -1216,11 +1227,10 @@ fn serveOpened(
     const retention_entries = try pages.mapZeroed(output_retention.Entry, retention_capacity);
     defer pages.unmapZeroed(retention_entries);
     const intake_wake = try Intake.openIntakeWake();
-    var intake_wake_owned = true;
-    defer if (intake_wake_owned) for (intake_wake) |fd| {
+    defer for (intake_wake) |fd| {
         _ = std.c.close(fd);
     };
-    var lifecycle: server_host.Lifecycle = .init(io, lease, settings.execution.paused.value, intake_wake[1], storage.redoFlag());
+    var lifecycle: server_host.Lifecycle = .initServing(io, lease, settings.execution.paused.value, intake_wake, storage.redoFlag());
     var probes: server_host.Probes = .init(io, hooks);
     var execution_state: execution_owner.Execution = undefined;
     var allowance_diagnostic: server_host.AllowanceDiagnostic = .{};
@@ -1293,8 +1303,7 @@ fn serveOpened(
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
-    intake_wake_owned = false;
-    defer intake.deinit();
+    defer intake.deinit(.host);
     intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value, &open_lines);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
@@ -1339,6 +1348,7 @@ fn serveOpened(
             unbind(endpoint);
         }
         _ = lifecycle.advance(.ending);
+        lifecycle.wakeDispatch();
         execution_thread.join();
         if (comptime test_pause.enabled) pause_owner.close();
     }
@@ -2006,7 +2016,7 @@ const HeaderReader = struct {
                 if (content_length != null) return error.DuplicateContentLength;
                 content_length = try std.fmt.parseInt(u64, value, 10);
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
-                content_type_ok = std.ascii.eqlIgnoreCase(value, "application/json");
+                content_type_ok = protocol.isJsonContentType(value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
                 wire_ok = std.mem.eql(u8, value, protocol.wire_version);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Environment-Bytes")) {
@@ -2120,35 +2130,24 @@ fn sendRequest(fd: c_int, buffer: []u8, instance: []const u8, frame: []const u8)
 }
 
 const LineDispatchWait = struct {
-    threaded: std.Io.Threaded = .init_single_threaded,
     intake: *Intake,
     service_result: anyerror!void = {},
 
     fn run(host: *Fixture, state: *execution_owner.Execution, intake: *Intake) !void {
         var wait: LineDispatchWait = .{ .intake = intake };
-        const base_io = wait.threaded.io();
-        var vtable = base_io.vtable.*;
-        vtable.futexWait = futexWait;
-        const lifecycle_io = host.lifecycle.io;
-        host.lifecycle.io = .{ .userdata = base_io.userdata, .vtable = &vtable };
-        defer host.lifecycle.io = lifecycle_io;
+        host.lifecycle.testing_wait = .{ .context = &wait, .run = service };
+        defer host.lifecycle.testing_wait = null;
         var settings = server_execution.testing_parts.settingsOf(host);
         settings.catalog_url = .off;
         executionMain(server_execution.testing_parts.sharedOf(host), settings, state);
         return wait.service_result;
     }
 
-    fn futexWait(userdata: ?*anyopaque, word: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
-        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
-        const self: *LineDispatchWait = @fieldParentPtr("threaded", threaded);
-        const lifecycle = self.intake.lifecycle;
-        if (word != @as(*const u32, @ptrCast(lifecycle.dispatchWake().event))) {
-            return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
-        }
+    fn service(context: *anyopaque) void {
+        const self: *LineDispatchWait = @ptrCast(@alignCast(context));
         self.intake.store.settle() catch return;
         self.service_result = passLines(self.intake, 0);
-        _ = lifecycle.advance(.ending);
-        return error.Canceled;
+        _ = self.intake.lifecycle.advance(.ending);
     }
 };
 
@@ -2515,7 +2514,7 @@ test "discovery identity exhaustion cannot start a new error delivery budget" {
     var vtable = std.testing.io.vtable.*;
     vtable.now = Clock.now;
     const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
-    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+    var host = try Fixture.intake(io, undefined);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
@@ -2908,7 +2907,8 @@ test "retired reserved exchanges cannot block their successors while workers are
     for (std.enums.values(Route)) |route| {
         if (!route.isControl() and route != .host_info) continue;
         for ([_]Intake.Exchange.State{ .retired, .closed }) |retired_state| {
-            var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined, .intake_capacity = descriptor_capacity.minimum_intake };
+            var host = try Fixture.intake(std.testing.io, undefined);
+            host.intake_capacity = descriptor_capacity.minimum_intake;
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, undefined);
             var execution_state: execution_owner.Execution = undefined;
@@ -2984,7 +2984,8 @@ test "disconnected reserved peers release classification while half-closed peers
     for ([_][]const u8{ "host-info", "control/session-stop" }) |path| {
         for ([_]bool{ false, true }) |half_closed| {
             for ([_]bool{ true, false }) |body| {
-                var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = undefined, .intake_capacity = descriptor_capacity.minimum_intake };
+                var host = try Fixture.intake(std.testing.io, &lease);
+                host.intake_capacity = descriptor_capacity.minimum_intake;
                 var host_parts: TestParts = undefined;
                 host_parts.attach(&host, &lease);
                 var execution_state: execution_owner.Execution = undefined;
@@ -3051,7 +3052,7 @@ test "disconnected reserved peers release classification while half-closed peers
 test "file-free retirement releases intake places before acceptance with occupied workers" {
     for ([_]?Route{ null, .host_info, .host_stop, .configure, .inspect }) |route| {
         for ([_]bool{ false, true }) |service_workers| {
-            var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+            var host = try Fixture.intake(std.testing.io, undefined);
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, undefined);
             var execution_state: execution_owner.Execution = undefined;
@@ -3102,7 +3103,7 @@ test "intake teardown releases healthy peers before retrying retained scratch" {
     try lease.paths.scratch.set(root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)]);
     var vtable = std.testing.io.vtable.*;
     vtable.sleep = Probe.sleep;
-    var host = Fixture{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host = try Fixture.intake(.{ .userdata = std.testing.io.userdata, .vtable = &vtable }, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -3111,7 +3112,7 @@ test "intake teardown releases healthy peers before retrying retained scratch" {
     var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), null, &replies);
     intake.wake = try Intake.openIntakeWake();
     {
-        defer intake.deinit();
+        defer intake.deinit(.intake);
         for (0..2) |_| {
             var sockets: [2]c_int = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
@@ -3138,7 +3139,8 @@ test "retired ordinary capture still consumes its intake classification and reso
         var lease: platform.StoreLease = undefined;
         lease.paths = .{};
         try lease.paths.scratch.set(root);
-        var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = undefined, .intake_capacity = descriptor_capacity.minimum_intake };
+        var host = try Fixture.intake(std.testing.io, &lease);
+        host.intake_capacity = descriptor_capacity.minimum_intake;
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
@@ -3218,7 +3220,7 @@ test "retired ordinary capture still consumes its intake classification and reso
 }
 
 test "shutdown fences every unhanded route while preserving request and reply custody" {
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+    var host = try Fixture.intake(std.testing.io, undefined);
     var host_parts: TestParts = undefined;
     var lease: platform.StoreLease = undefined;
     lease.paths = .{};
@@ -3323,7 +3325,7 @@ test "shutdown fences every unhanded route while preserving request and reply cu
 }
 
 test "intake accepts and physically retires a hundred incomplete exchanges" {
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+    var host = try Fixture.intake(std.testing.io, undefined);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
@@ -3336,7 +3338,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
         return err;
     };
     var intake_owned = true;
-    defer if (intake_owned) intake.deinit();
+    defer if (intake_owned) intake.deinit(.intake);
     var sockets: [100][2]std.posix.fd_t = undefined;
     var count: usize = 0;
     defer {
@@ -3356,7 +3358,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 100), intake.exchanges.items.len);
-    intake.deinit();
+    intake.deinit(.intake);
     intake_owned = false;
     for (sockets) |pair| {
         try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(pair[0], std.c.F.GETFL));
@@ -3430,7 +3432,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
                     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &intake.wake));
                     try setNonblocking(intake.wake[0]);
-                    defer intake.deinit();
+                    defer intake.deinit(.intake);
                     var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
                     var open = true;
                     defer if (open) listener.deinit(io);
@@ -3590,7 +3592,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
             for (wake) |fd| _ = std.c.close(fd);
             return err;
         };
-        defer intake.deinit();
+        defer intake.deinit(.intake);
         var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
         const partial_header = try address.connect(std.testing.io);
         defer partial_header.socket.close(std.testing.io);
@@ -3704,7 +3706,7 @@ test "readable ingress cannot cross its header or body deadline" {
     try lease.paths.scratch.set(root);
     var vtable = std.testing.io.vtable.*;
     vtable.now = Clock.now;
-    var host = Fixture{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host = try Fixture.intake(.{ .userdata = std.testing.io.userdata, .vtable = &vtable }, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -3777,7 +3779,7 @@ test "ingress resumes its peer wait after local capture completion" {
     var vtable = std.testing.io.vtable.*;
     vtable.now = Clock.now;
     Clock.nanoseconds = std.time.ns_per_s;
-    var host = Fixture{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host = try Fixture.intake(.{ .userdata = std.testing.io.userdata, .vtable = &vtable }, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -3831,7 +3833,7 @@ test "a Message's environment header and entries are checked before admission" {
     var lease: platform.StoreLease = undefined;
     lease.paths = .{};
     try lease.paths.scratch.set(root);
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host = try Fixture.intake(std.testing.io, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -3983,12 +3985,7 @@ test "exchange retirement retains failed ingress cleanup through retry" {
     try paths.scratch.set(root);
     var lease: platform.StoreLease = undefined;
     lease.paths = paths;
-    var host = Fixture{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .lease = &lease,
-        .store = undefined,
-    };
+    var host = try Fixture.intake(std.testing.io, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -5537,4 +5534,169 @@ test "MCP management runs on the control worker" {
     try std.testing.expectEqual(protocol.Kind.mcp_manage, route.kind());
     try std.testing.expect(route.isControl());
     try std.testing.expect(!Route.atomicOnly(route));
+}
+
+test "dispatch wake and intake use independent directions of the Host socket pair" {
+    const pair = try Intake.openIntakeWake();
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    const Wake = @import("DispatchWake.zig");
+    var dispatch: Wake = .fromIntake(pair);
+    var interest = dispatch.waitUntil(Wake.nowNs());
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(pair[1], "x", 1));
+    try std.testing.expect(!try interest.poll());
+    dispatch.signal();
+    try std.testing.expect(try interest.poll());
+    dispatch.reset();
+    try std.testing.expect(!try interest.poll());
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 1), std.c.read(pair[0], &byte, 1));
+    try std.testing.expectEqual(@as(u8, 'x'), byte[0]);
+}
+
+const LaneMessageTest = struct {
+    const Wake = @import("DispatchWake.zig");
+    const Session = protocol.Bounded(protocol.max_session_bytes);
+    const Race = enum { none, reserve, shutdown };
+    const Window = enum { preflight, submission };
+
+    replies: *Replies,
+    wake: *Wake,
+    request: *wire_request.Request,
+    reply: Reply = undefined,
+    done: std.atomic.Value(bool) = .init(false),
+    result: anyerror!void = undefined,
+
+    fn worker(self: *LaneMessageTest, offer: *SessionEnvironments.Offer) void {
+        self.result = prepareTest(self.replies, &self.reply, .{ .route = .message, .content_length = 0 }, self.request, offer, null);
+        self.done.store(true, .release);
+        self.wake.signal();
+    }
+
+    fn intervene(unit: *store_module.LaneUnit, id: change_ring.Id, race: Race) !void {
+        switch (race) {
+            .reserve => {
+                try std.testing.expect(try unit.lane.beginAdmission(1));
+                defer unit.lane.endAdmission();
+                unit.lane.selectSession(id);
+            },
+            .shutdown => unit.stop(),
+            .none => {},
+        }
+    }
+
+    fn send(self: *LaneMessageTest, unit: *store_module.LaneUnit, session: Session, key: []const u8, text: []const u8, race: Race, window: Window, status: []const u8, code: []const u8) !void {
+        const id = session.slice()[0..change_ring.id_bytes].*;
+        try std.testing.expect(self.replies.store.bindTo(&id) == unit.lane);
+        self.request.* = .{ .message = .{ .session = session, .text = .{ .state = .value, .borrowed = text.ptr, .length = text.len, .digest = protocol.contentDigest(text) } } };
+        try self.request.message.key.set(key);
+        try self.request.message.store.set(self.replies.lease.paths.store_identity.slice());
+        var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
+        defer offer.deinit(std.testing.allocator);
+        self.reply.init(std.testing.io, std.testing.allocator, null);
+        defer self.reply.deinit();
+        self.done.store(false, .release);
+        if (window == .preflight) try intervene(unit, id, race);
+        var preflight = false;
+        {
+            const thread = try std.Thread.spawn(.{}, worker, .{ self, &offer });
+            defer thread.join();
+            errdefer unit.stop();
+            while (true) {
+                self.wake.reset();
+                if (self.done.load(.acquire)) break;
+                if (!unit.receive()) {
+                    var wait = self.wake.waitUntil(Wake.afterMs(10_000));
+                    try std.testing.expect(try wait.poll());
+                    continue;
+                }
+                if (unit.phase == .preflight) {
+                    preflight = true;
+                    if (window == .submission) try intervene(unit, id, race);
+                }
+                while (!unit.idle() and !unit.advance()) unit.awaitForTesting();
+            }
+        }
+        try self.result;
+        try std.testing.expectEqual(window == .submission, preflight);
+        const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &self.reply);
+        defer std.testing.allocator.free(wire);
+        try std.testing.expect(std.mem.startsWith(u8, wire, status));
+        try std.testing.expect(std.mem.indexOf(u8, wire, code) != null);
+        if (std.mem.eql(u8, status, "HTTP/1.1 200 ")) try std.testing.expect(std.mem.indexOf(u8, wire, session.slice()) != null);
+        try std.testing.expect(!self.replies.store.isFenced() and self.replies.lifecycle.launchAllowed());
+    }
+
+    fn run() !void {
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        (try tmp.dir.createFile(io, ".git", .{})).close(io);
+        var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+        var storage: store_module.Store = undefined;
+        try store_module.testing.hostSchedule.open(&storage, &tmp);
+        defer store_module.testing.hostSchedule.close(&storage);
+        var sessions: [2]?Session = .{ null, null };
+        for (0..store_module.testing.homeDraws(store_module.compiled_lanes)) |draw| {
+            var buffer: [64]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buffer, "message-home-{d}", .{draw});
+            const configuration = try store_module.testingCompleteConfiguration(key, "", root, "model-a");
+            const configured = try storage.configure(&configuration, .{});
+            const session = configured.accepted.session;
+            const home = storage.homeOf(session.slice()[0..change_ring.id_bytes]);
+            if (home < sessions.len) sessions[home] = session;
+            if (sessions[0] != null and sessions[1] != null) break;
+        } else return error.TestUnexpectedResult;
+        const a = sessions[0].?;
+        const b = sessions[1].?;
+        var lease: platform.StoreLease = undefined;
+        lease.paths = .{};
+        try lease.paths.store_identity.set(root);
+        try lease.paths.scratch.set(root);
+        var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+        var parts: TestParts = undefined;
+        parts.attach(&host, &lease);
+        var execution_state: execution_owner.Execution = undefined;
+        execution_state.init(&.{}, null, &parts.lifecycle, &host.scratch_used, null);
+        var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
+        try std.testing.expect(!replies.supportsGeneralRequests());
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var client: LaneMessageTest = .{ .replies = &replies, .wake = &wake, .request = try std.testing.allocator.create(wire_request.Request) };
+        defer std.testing.allocator.destroy(client.request);
+        const units = try std.testing.allocator.alloc(store_module.LaneUnit, 2);
+        defer std.testing.allocator.free(units);
+        {
+            for (units, 0..) |*unit, index| {
+                unit.* = .{ .lane = &storage.lanes()[index] };
+                unit.attach(wake.sender());
+            }
+            defer for (units) |*unit| {
+                unit.stop();
+                unit.detach();
+            };
+            try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
+            (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
+            try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
+            try tmp.dir.deleteFile(io, "AGENTS.md");
+            for ([_]Window{ .submission, .preflight }, [_][]const u8{ "late-busy", "early-busy" }, [_][]const u8{ "first", "second" }) |window, key, sibling| {
+                try client.send(&units[0], a, key, "hello", .reserve, window, "HTTP/1.1 409 ", "multi_lane_session_busy");
+                try client.send(&units[1], b, sibling, "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+                units[0].lane.releaseSession(a.slice()[0..change_ring.id_bytes].*);
+            }
+            try client.send(&units[0], a, "late-stop", "hello", .shutdown, .submission, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+            try client.send(&units[1], b, "third", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+            try client.send(&units[0], a, "early-stop", "hello", .shutdown, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+            try client.send(&units[1], b, "fourth", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+        }
+        try client.send(&units[0], a, "detached", "hello", .none, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
+        for ([_][]const u8{ "skill", "governing", "late-busy", "early-busy", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
+    }
+};
+
+test "store.mysql Host Message refusals at both enqueues keep sibling service available" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    try LaneMessageTest.run();
 }

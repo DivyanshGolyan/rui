@@ -18,7 +18,7 @@ const Binder = Store.Binder;
 
 pub const driver: @FieldType(Store, "mail") = .{
     .configure = Producer(commands.Configure).submit,
-    .submit_message = Producer(commands.SubmitMessage).submit,
+    .submit_message = submitMessage,
     .start_agent = Producer(commands.StartAgent).submit,
     .poll = poll,
     .finish_parked = mail_round.finishParked,
@@ -98,6 +98,15 @@ fn forHost(db: *Store, original: anytype) @TypeOf(original) {
 
 fn configureHeld(lane: *Lane, input: commands.Configure.Input, faults: core.Faults) !commands.Configure.Result {
     return transition.apply(lane, commands.Configure, forHost(lane.host, input), faults);
+}
+
+fn submitMessage(db: *Store, dispatch: Store.MessageDispatch, input: commands.SubmitMessage.Input, faults: core.Faults) !void {
+    if (db.lanes().len > 1) {
+        const session = input.sessionRef();
+        var client: core.LaneMessage = .{ .input = forHost(db, input), .faults = faults };
+        if (try db.bindToRef(session).post(&client.loan, session, dispatch)) return;
+    }
+    return Producer(commands.SubmitMessage).submit(db, input, faults);
 }
 
 fn submitMessageWithModelHeld(lane: *Lane, input: commands.SubmitMessage.Input, faults: core.Faults) !commands.SubmitMessage.Result {

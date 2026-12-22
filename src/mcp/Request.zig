@@ -170,10 +170,7 @@ fn take(self: *Request, bytes: []const u8) Error!?Outcome {
         return null;
     }
     var rest = bytes;
-    while (rest.len != 0) {
-        const step = self.stream.next(rest, writer) catch return error.AnswerTooLarge;
-        rest = rest[step.used..];
-        if (!step.dispatched) break;
+    while (self.stream.nextMessage(&rest, writer) catch return error.AnswerTooLarge) {
         try self.seal();
         switch (try reply.readMessage(self.evidence(), self.id)) {
             .notification, .progress => if (self.capture) |capture| {
@@ -259,7 +256,7 @@ test "a JSON body of only a notification is not an answer" {
 }
 
 test "an SSE reply skips progress and answers with the response event" {
-    const progress = ": keep-alive\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+    const progress = ": keep-alive\n\nid: 42\r\ndata: \r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
     const answer = "data: " ++ tools_result ++ "\n\n";
     var script: Script = .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n" ++
         std.fmt.comptimePrint("{x}\r\n", .{progress.len + 10}) ++ progress ++ answer[0..10] ++ "\r\n" ++
@@ -271,7 +268,7 @@ test "an SSE reply skips progress and answers with the response event" {
 
 test "an SSE reply that ends without the answer is a lost request" {
     var script: Script = .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" ++
-        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n" };
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata:\n\n" };
     var buffer: [256]u8 = undefined;
     try std.testing.expectError(error.NoAnswer, run(&script, &buffer));
 }

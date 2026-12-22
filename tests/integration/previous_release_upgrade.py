@@ -16,7 +16,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
 
 import model_fixture as fixture
@@ -413,8 +412,7 @@ def main():
                                expected.decode())[0],
             fixture.sse_answer("fresh-response", "fresh-reasoning", "fresh-message", fresh.decode())[0],
         ])
-        thread = threading.Thread(target=endpoint.serve_forever)
-        thread.start()
+        endpoint.start()
         seed = None
         attempted_restart = False
         detached_released = False
@@ -583,9 +581,7 @@ def main():
             dispose_all(
                 *host_disposals,
                 confirm_release,
-                endpoint.shutdown,
-                endpoint.server_close,
-                lambda: thread.join(timeout=5),
+                endpoint.retire,
             )
         if args.running_host or supported:
             with contextlib.closing(sqlite3.connect((store / "rui.sqlite3").as_uri() + "?mode=ro", uri=True)) as database:

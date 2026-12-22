@@ -37,7 +37,7 @@ pub fn parse(url: []const u8) Invalid!Target {
     var parts = std.mem.splitScalar(u8, url[prefix.len..], '/');
     const owner = parts.next() orelse return invalid;
     const repo = parts.next() orelse return invalid;
-    if (!validOwner(owner) or repo.len > 100 or !validSegment(repo)) return invalid;
+    if (!validRepository(owner, repo)) return invalid;
     const subject = try parseSubject(&parts);
     if (parts.next() != null) return invalid;
     return .{ .owner = owner, .repo = repo, .subject = subject };
@@ -105,10 +105,14 @@ fn discussion(parts: *Parts, value: []const u8, is_pr: bool) Invalid!Subject {
     return invalid;
 }
 
-fn positiveId(text: []const u8) Invalid!u64 {
+pub fn positiveId(text: []const u8) Invalid!u64 {
     if (text.len == 0 or text.len > 20 or text[0] == '0') return invalid;
     for (text) |c| if (!std.ascii.isDigit(c)) return invalid;
     return std.fmt.parseInt(u64, text, 10) catch invalid;
+}
+
+pub fn validRepository(owner: []const u8, repo: []const u8) bool {
+    return validOwner(owner) and repo.len <= 100 and validSegment(repo);
 }
 
 fn validOwner(s: []const u8) bool {

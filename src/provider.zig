@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const std = @import("std");
 const catalog_etag = @import("catalog_etag.zig");
 const http = @import("http");
@@ -15,7 +16,6 @@ const transport_policy = @import("transport_policy.zig");
 const codec_abi = @import("codec_abi.zig");
 const codecs = @import("codecs.zig");
 const pages = @import("os/pages.zig");
-const child_exit_wake = @import("child_exit_wake.zig");
 
 pub const nghttp2_version = http.nghttp2_version;
 pub const openssl_version = http.openssl_version;
@@ -220,7 +220,7 @@ pub const Options = struct {
     budget: ScratchBudget,
     credentials: *Credentials,
     listing_urls: ListingArray(?[]const u8) = .initFill(null),
-    wake: ?child_exit_wake.Wake = null,
+    wake: ?DispatchWake.Sender = null,
 };
 
 pub fn listingFailure(err: anyerror) protocol.ModelRefreshCause {
@@ -383,7 +383,7 @@ pub const Reactor = struct {
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
     failure: ?http.DriveError = null,
-    wake: ?child_exit_wake.Wake,
+    wake: ?DispatchWake.Sender,
 
     pub fn bindOwner(self: *Reactor, served: connection.Name, owner: RoutingOwner) u64 {
         const table = self.observation.turn_state orelse return 0;
@@ -554,7 +554,7 @@ pub const Reactor = struct {
     }
 
     fn signalFinished(self: *Reactor) void {
-        if (self.wake) |wake| wake.event.set(wake.io);
+        if (self.wake) |wake| wake.signal();
     }
 
     pub fn stop(self: *Reactor) void {
@@ -783,47 +783,65 @@ pub const SealedResponse = struct {
     }
 };
 
+pub const RetryDelay = transport_policy.RetryDelay;
+
 const HeaderContext = struct {
     observed: Observed = .{},
     turn_state: ?TurnStateKey = null,
     turn_state_seen: bool = false,
-    successful_block: bool = false,
-    retry_after_ms: u64 = 0,
-    retry_after_deadline_ms: i64 = 0,
-    has_retry_after_ms: bool = false,
-    has_retry_after_deadline_ms: bool = false,
+    final_status: u16 = 0,
+    should_retry: ?bool = null,
+    delay_ms: ?u64 = null,
+    deadline_ms: ?i64 = null,
+    retry_after_ms: ?u64 = null,
     local_failure: bool = false,
 
-    fn retryAfterMs(self: *const HeaderContext) ?u64 {
-        return if (self.has_retry_after_ms) self.retry_after_ms else null;
+    fn outcome(self: *const HeaderContext, cause: transport_policy.Cause, status: ?u16) error{InvalidHttpEvidence}!transport_policy.TransferOutcome {
+        return transport_policy.outcome(.{
+            .cause = cause,
+            .status = status,
+            .headers_local_failure = self.local_failure,
+            .should_retry = self.should_retry,
+            .retry_after_ms = self.retryDelay().ms,
+            .retry_after_deadline_ms = self.retryDelay().deadline_ms,
+        });
     }
 
-    fn retryAfterDeadlineMs(self: *const HeaderContext) ?i64 {
-        return if (self.has_retry_after_deadline_ms) self.retry_after_deadline_ms else null;
+    fn retryDelay(self: *const HeaderContext) RetryDelay {
+        if (self.retry_after_ms) |ms| return .{ .ms = ms };
+        return .{ .ms = self.delay_ms, .deadline_ms = self.deadline_ms };
+    }
+
+    fn rateLimit(self: *const HeaderContext, status: ?u16) ?RetryDelay {
+        return if (status == 429) self.retryDelay() else null;
     }
 
     fn block(self: *HeaderContext, kind: @FieldType(http.Head, "kind"), status: u16) void {
-        self.successful_block = kind == .final and status >= 200 and status < 300;
+        self.final_status = if (kind == .final) status else 0;
     }
 
     fn field(self: *HeaderContext, names: *const codec_abi.ObservedHeaders, turn_state_sink: ?TurnStateSink, name: []const u8, raw: []const u8, now_seconds: i64) error{ InvalidValue, OutOfMemory }!void {
+        if (self.final_status == 0) return;
         const value = std.mem.trim(u8, raw, " \t");
         // RFC 9113 8.2.1: field names are lowercase, and nghttp2 enforces it.
         if (std.mem.eql(u8, name, "retry-after")) {
             if (transport_policy.parseRetryAfter(value, now_seconds)) |constraint| switch (constraint) {
-                .delay_ms => |delay| {
-                    self.retry_after_ms = @max(self.retry_after_ms, delay);
-                    self.has_retry_after_ms = true;
-                },
-                .deadline_ms => |deadline| {
-                    self.retry_after_deadline_ms = @max(self.retry_after_deadline_ms, deadline);
-                    self.has_retry_after_deadline_ms = true;
-                },
+                .delay_ms => |delay| self.delay_ms = @max(self.delay_ms orelse 0, delay),
+                .deadline_ms => |deadline| self.deadline_ms = @max(self.deadline_ms orelse 0, deadline),
             };
             return;
         }
+        if (std.mem.eql(u8, name, "retry-after-ms")) {
+            if (transport_policy.parseRetryAfterMs(value, now_seconds)) |delay| self.retry_after_ms = @max(self.retry_after_ms orelse 0, delay);
+            return;
+        }
+        if (std.mem.eql(u8, name, "x-should-retry")) {
+            if (std.mem.eql(u8, value, "false")) self.should_retry = false;
+            if (std.mem.eql(u8, value, "true") and self.should_retry == null) self.should_retry = true;
+            return;
+        }
         if (names.turn_state.len != 0 and std.mem.eql(u8, name, names.turn_state)) {
-            if (!self.successful_block or self.turn_state_seen) return;
+            if (self.final_status < 200 or self.final_status >= 300 or self.turn_state_seen) return;
             self.turn_state_seen = true;
             if (value.len == 0 or value.len > max_turn_state_bytes) return;
             for (value) |byte| if (byte < 0x20 or byte > 0x7e) return;
@@ -1002,15 +1020,13 @@ pub const Transfer = struct {
         self.reactor.budget.release(self.request.charged);
     }
 
+    pub fn rateLimit(self: *const Transfer) ?RetryDelay {
+        return self.headers.rateLimit(self.stream.status());
+    }
+
     fn outcome(self: *const Transfer) error{InvalidHttpEvidence}!transport_policy.TransferOutcome {
         const end = self.stream.end().?;
-        return transport_policy.outcome(.{
-            .cause = policyCause(end.cause),
-            .status = self.stream.status(),
-            .headers_local_failure = self.headers.local_failure,
-            .retry_after_ms = self.headers.retryAfterMs(),
-            .retry_after_deadline_ms = self.headers.retryAfterDeadlineMs(),
-        });
+        return self.headers.outcome(policyCause(end.cause), self.stream.status());
     }
 
     pub fn takeResponse(self: *Transfer) SealedResponse {
@@ -1101,7 +1117,8 @@ test "idle reactor reports zero finished transfers and no completion" {
 test "EXR-109 Reactor signals the dispatch wake it was given when a failure is recorded, and no other" {
     for ([_]bool{ false, true }) |given| {
         var used: std.atomic.Value(u64) = .init(0);
-        var event: std.Io.Event = .unset;
+        var event = try DispatchWake.init();
+        defer event.deinit();
         var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
         defer credentials.deinit();
         var reactor: Reactor = undefined;
@@ -1112,7 +1129,7 @@ test "EXR-109 Reactor signals the dispatch wake it was given when a failure is r
             .inactivity_seconds = 1,
             .scratch_path = "/nonexistent",
             .budget = .{ .used = &used, .limit = 1 },
-            .wake = if (given) .{ .event = &event, .io = std.testing.io } else null,
+            .wake = if (given) event.sender() else null,
         });
         defer reactor.deinit();
         reactor.fail(error.PollFailed);
@@ -1363,6 +1380,42 @@ test "a Transfer's credential use ends at its first response head, once" {
     try std.testing.expectEqual(@as(?*SharedCredential, null), reactor.credentials.head);
 }
 
+test "a Transfer reports a rate limit from its stream's final status after refused headers or trailers" {
+    const delayed: http.Field = .{ .name = "retry-after", .value = "7" };
+    const oversized: http.Field = .{ .name = "correlation", .value = &@as([257]u8, @splat('x')) };
+    const cases = [_]struct { status: ?u16, fields: []const http.Field = &.{}, verdict: http.Verdict = .accept, limit: ?RetryDelay }{
+        .{ .status = 429, .fields = &.{delayed}, .limit = .{ .ms = 7000 } },
+        .{ .status = 429, .fields = &.{ delayed, oversized }, .verdict = .refuse, .limit = .{ .ms = 7000 } },
+        .{ .status = 429, .fields = &.{oversized}, .verdict = .refuse, .limit = .{} },
+        .{ .status = 503, .fields = &.{delayed}, .limit = null },
+        .{ .status = null, .limit = null },
+    };
+    var reactor: Reactor = undefined;
+    reactor.io = std.testing.io;
+    reactor.observation = .{};
+    reactor.listings = .initFill(null);
+    var transfer: Transfer = undefined;
+    transfer.reactor = &reactor;
+    transfer.observe = &.{ .request_id = "correlation" };
+    transfer.allowance_source = null;
+    transfer.allowance = null;
+    transfer.timing = null;
+    transfer.credential = null;
+    for (cases) |case| {
+        transfer.stream = .idle;
+        const record = http.test_access.recordOf(&transfer.stream);
+        _ = record.apply(.{ .status = 103 });
+        transfer.headers = .{};
+        if (case.status) |status| {
+            _ = record.apply(.{ .status = status });
+            try std.testing.expectEqual(case.verdict, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = status, .fields = case.fields } }));
+            _ = record.apply(.{ .status = 200 });
+            _ = reactor.observe(&transfer.stream, .{ .head = .{ .kind = .trailers, .status = 0, .fields = &.{.{ .name = "retry-after", .value = "600" }} } });
+        }
+        try std.testing.expectEqual(case.limit, transfer.rateLimit());
+    }
+}
+
 test "a Transfer that fails to start releases its credential use" {
     var reactor: Reactor = undefined;
     var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
@@ -1403,18 +1456,72 @@ fn observeLines(context: *HeaderContext, names: *const codec_abi.ObservedHeaders
     }
 }
 
-test "duplicate Retry-After headers retain both independent constraints" {
-    var context: HeaderContext = .{};
-    try observeLines(&context, &.{}, null, &.{
-        "retry-after: 12",
-        "retry-after: Tue, 14 Nov 2023 22:13:21 GMT",
-        "retry-after: 3",
-        "retry-after: 9223372036854775",
-        "retry-after: Tue, 14 Nov 2023 22:13:19 GMT",
-        "retry-after: invalid",
-    });
-    try std.testing.expectEqual(@as(?u64, 12_000), context.retryAfterMs());
-    try std.testing.expectEqual(@as(?i64, 1_700_000_001_000), context.retryAfterDeadlineMs());
+test "retry directives override the default for HTTP errors only" {
+    const cases = [_]struct { status: u16, lines: []const []const u8, want: transport_policy.Disposition, interrupted: transport_policy.Disposition = .temporary_connection }{
+        .{ .status = 503, .lines = &.{"x-should-retry: false"}, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 429, .lines = &.{"x-should-retry: false"}, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 408, .lines = &.{"x-should-retry: false"}, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 400, .lines = &.{"x-should-retry: false"}, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 400, .lines = &.{}, .want = .permanent_http },
+        .{ .status = 400, .lines = &.{"x-should-retry: true"}, .want = .temporary_http },
+        .{ .status = 401, .lines = &.{"x-should-retry: true"}, .want = .permanent_http },
+        .{ .status = 401, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
+        .{ .status = 200, .lines = &.{"x-should-retry: true"}, .want = .success },
+        .{ .status = 302, .lines = &.{"x-should-retry: true"}, .want = .permanent_http },
+        .{ .status = 503, .lines = &.{"x-should-retry: 0"}, .want = .temporary_http },
+        .{ .status = 400, .lines = &.{"x-should-retry: yes"}, .want = .permanent_http },
+        .{ .status = 503, .lines = &.{ "x-should-retry: false", "x-should-retry: true" }, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 429, .lines = &.{ "x-should-retry: true", "x-should-retry: false" }, .want = .permanent_http, .interrupted = .permanent_transport },
+    };
+    for (cases) |case| {
+        var context: HeaderContext = .{};
+        const names: codec_abi.ObservedHeaders = .{ .request_id = "correlation" };
+        try observeLines(&context, &names, null, &.{ ":status 103", "x-should-retry: false", "correlation: early" });
+        context.block(.final, case.status);
+        try observeLines(&context, &names, null, &.{"correlation: final"});
+        defer context.observed.deinit();
+        try observeLines(&context, &names, null, case.lines);
+        const result = try context.outcome(.complete, case.status);
+        try std.testing.expectEqual(case.want, result.transport_finished.disposition);
+        const interrupted = try context.outcome(.reset_by_peer, case.status);
+        try std.testing.expectEqual(case.interrupted, interrupted.transport_finished.disposition);
+    }
+}
+
+test "Retry-After-Ms takes precedence over Retry-After seconds and dates in either order" {
+    const date = "retry-after: Tue, 14 Nov 2023 22:13:21 GMT";
+    const cases = [_]struct { lines: []const []const u8, delay: ?u64 = null, deadline: ?i64 = null }{
+        .{ .lines = &.{"retry-after-ms: 30000"}, .delay = 30_000 },
+        .{ .lines = &.{ "retry-after-ms: 30000", "retry-after-ms: 1" }, .delay = 30_000 },
+        .{ .lines = &.{ "retry-after: 60", "retry-after-ms: 1234" }, .delay = 1234 },
+        .{ .lines = &.{ "retry-after-ms: 1234", "retry-after: 60" }, .delay = 1234 },
+        .{ .lines = &.{ date, "retry-after-ms: 0" }, .delay = 0 },
+        .{ .lines = &.{ "retry-after-ms: 0", date }, .delay = 0 },
+        .{ .lines = &.{ "retry-after-ms: 1_0", date }, .deadline = 1_700_000_001_000 },
+        .{ .lines = &.{ "retry-after: 2", "retry-after-ms: 9223372036854775807" }, .delay = 2000 },
+        .{ .lines = &.{ "retry-after-ms: -1", "retry-after-ms: +2", "retry-after-ms: 1.5", "retry-after-ms: invalid" } },
+        .{ .lines = &.{
+            "retry-after: 12",
+            date,
+            "retry-after: 3",
+            "retry-after: 9223372036854775",
+            "retry-after: Tue, 14 Nov 2023 22:13:19 GMT",
+            "retry-after: invalid",
+        }, .delay = 12_000, .deadline = 1_700_000_001_000 },
+    };
+    for (cases) |case| {
+        var context: HeaderContext = .{};
+        try observeLines(&context, &.{}, null, &.{ ":status 103", "retry-after: 600", "retry-after-ms: 600000" });
+        context.block(.final, 429);
+        try observeLines(&context, &.{}, null, case.lines);
+        const evidence = (try context.outcome(.complete, 429)).transport_finished;
+        try std.testing.expectEqual(case.delay, evidence.retry_after_ms);
+        try std.testing.expectEqual(case.deadline, evidence.retry_after_deadline_ms);
+        context.block(.trailers, 0);
+        try observeLines(&context, &.{}, null, &.{ "retry-after: 600", "retry-after-ms: 600000" });
+        try std.testing.expectEqual(RetryDelay{ .ms = case.delay, .deadline_ms = case.deadline }, context.rateLimit(429));
+        for ([_]?u16{ null, 200, 503 }) |status| try std.testing.expectEqual(null, context.rateLimit(status));
+    }
 }
 
 test "response observations use caller-selected names and reject contradictions" {
@@ -1424,6 +1531,7 @@ test "response observations use caller-selected names and reject contradictions"
         .alternate_model = "other-model",
     };
     var context: HeaderContext = .{};
+    context.block(.final, 200);
     defer context.observed.deinit();
     try observeLines(&context, &names, null, &.{ "openai-model: unrelated", "served-model: alpha", "other-model: beta", "correlation: ref-1" });
     try std.testing.expectEqualStrings("alpha", context.observed.get(.model));
@@ -1446,6 +1554,7 @@ test "response observations keep their real length and reject empty, invalid UTF
     try std.testing.expectEqualStrings("", context.observed.get(.alternate_model));
     for ([_][]const u8{ "served-model: ", "served-model: caf\xc3", "served-model: " ++ @as([protocol.max_model_bytes + 1]u8, @splat('m')) }) |line| {
         var rejected: HeaderContext = .{};
+        rejected.block(.final, 200);
         defer rejected.observed.deinit();
         try std.testing.expectError(error.InvalidValue, observeLines(&rejected, &names, null, &.{line}));
         try std.testing.expectEqual(@as(usize, 0), rejected.observed.bytes.len);

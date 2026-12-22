@@ -121,6 +121,14 @@ pub const Counters = extern struct {
     holds: [hold_buckets]u64 = @splat(0),
     sets: Sets = .{},
 
+    pub fn synchronous(self: *Counters, site: enum { answer, raw }, elapsed: u64) void {
+        const name = switch (site) {
+            .answer => "blocking SQL answer",
+            .raw => "blocking content window",
+        };
+        self.ran(name, 1, elapsed);
+    }
+
     pub fn ran(self: *Counters, name: []const u8, trips: u64, wait_ns: u64) void {
         const slot = self.slotOf(name);
         slot.runs += 1;

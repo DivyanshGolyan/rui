@@ -9,7 +9,9 @@ test {
     _ = @import("github_forum.zig");
     _ = @import("effort_facts.zig");
     _ = @import("github_pages.zig");
+    _ = @import("github_reply.zig");
     _ = @import("github_pull.zig");
+    _ = @import("github_rest_cache.zig");
     _ = @import("github_sample.zig");
     _ = @import("github_social.zig");
     _ = @import("github_sources.zig");

@@ -60,7 +60,7 @@ Keep cleanup and resource bounds, and do not retry failed required acceptance to
 
 [Release](../../.github/workflows/release.yml) runs only inside a green [promotion](#promote) and publishes the immutable main SHA it qualified, from the archives of the qualifying run.
 Release build records `SHA256SUMS` when it packs the archives and npm tarballs. Publication checks the downloads against that record, so a byte that changed after the tests cannot ship. Only verified publication advances `stable`, which never rewinds.
-To recover an interrupted publication, rerun the promotion's failed jobs: `gh run rerun <promotion run id> --failed`. [Retry infrastructure failures](gates.md#ci-artifacts-and-caches) reruns an all-infrastructure first attempt once.
+To recover an interrupted publication, rerun the promotion's failed jobs: `gh run rerun <promotion run id> --failed`. First check whether [Retry infrastructure failures](gates.md#ci-artifacts-and-caches) is already rerunning them.
 
 Once Release has run, Promote starts the ruicode.com update, even when npm publication failed. The update builds, tests and publishes in that private repository, and stops when the site already serves the latest release. A failed start marks the `website` job red and leaves the promotion green. Start it by hand with the command in the job's error, or let the next release catch the site up.
 The `website` environment, limited to `main`, holds `WEBSITE_ACTIONS_TOKENS`: a fine-grained token with Actions write on `DivyanshGolyan/ruicode.com` only. Renew it before it expires.

@@ -1218,8 +1218,7 @@ def saved_settings_served(root, env):
     responses = []
     bash_fixture.add_exchange(responses, "timeout", "printf before; sleep 30")
     endpoint = model_fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     store = root / "saved-served"
     preset = {"model": "gpt-6-sol", "effort": "low", "compactAt": 100000,
               "tools": [], "permissionMode": "ask", "label": "Review"}
@@ -1249,8 +1248,7 @@ def saved_settings_served(root, env):
         assert result.startswith("Bash timed_out.") and "after a 500 ms total budget" in result, result
     finally:
         forced_crash_cleanup(store)
-        endpoint.shutdown()
-        endpoint.server_close()
+        endpoint.retire()
 
     tls_root = root / "saved-tls"
     tls_root.mkdir(mode=0o700)
