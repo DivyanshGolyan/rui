@@ -2542,7 +2542,7 @@ test "discovery identity exhaustion cannot start a new error delivery budget" {
     var vtable = std.testing.io.vtable.*;
     vtable.now = Clock.now;
     const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
-    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+    var host = try Fixture.intake(io, undefined);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
@@ -2935,7 +2935,8 @@ test "retired reserved exchanges cannot block their successors while workers are
     for (std.enums.values(Route)) |route| {
         if (!route.isControl() and route != .host_info) continue;
         for ([_]Intake.Exchange.State{ .retired, .closed }) |retired_state| {
-            var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined, .intake_capacity = descriptor_capacity.minimum_intake };
+            var host = try Fixture.intake(std.testing.io, undefined);
+            host.intake_capacity = descriptor_capacity.minimum_intake;
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, undefined);
             var execution_state: execution_owner.Execution = undefined;
@@ -3011,7 +3012,8 @@ test "disconnected reserved peers release classification while half-closed peers
     for ([_][]const u8{ "host-info", "control/session-stop" }) |path| {
         for ([_]bool{ false, true }) |half_closed| {
             for ([_]bool{ true, false }) |body| {
-                var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = undefined, .intake_capacity = descriptor_capacity.minimum_intake };
+                var host = try Fixture.intake(std.testing.io, &lease);
+                host.intake_capacity = descriptor_capacity.minimum_intake;
                 var host_parts: TestParts = undefined;
                 host_parts.attach(&host, &lease);
                 var execution_state: execution_owner.Execution = undefined;
@@ -3078,7 +3080,7 @@ test "disconnected reserved peers release classification while half-closed peers
 test "file-free retirement releases intake places before acceptance with occupied workers" {
     for ([_]?Route{ null, .host_info, .host_stop, .configure, .inspect }) |route| {
         for ([_]bool{ false, true }) |service_workers| {
-            var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+            var host = try Fixture.intake(std.testing.io, undefined);
             var host_parts: TestParts = undefined;
             host_parts.attach(&host, undefined);
             var execution_state: execution_owner.Execution = undefined;
@@ -3129,7 +3131,7 @@ test "intake teardown releases healthy peers before retrying retained scratch" {
     try lease.paths.scratch.set(root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)]);
     var vtable = std.testing.io.vtable.*;
     vtable.sleep = Probe.sleep;
-    var host = Fixture{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host = try Fixture.intake(.{ .userdata = std.testing.io.userdata, .vtable = &vtable }, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -3165,7 +3167,8 @@ test "retired ordinary capture still consumes its intake classification and reso
         var lease: platform.StoreLease = undefined;
         lease.paths = .{};
         try lease.paths.scratch.set(root);
-        var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = undefined, .intake_capacity = descriptor_capacity.minimum_intake };
+        var host = try Fixture.intake(std.testing.io, &lease);
+        host.intake_capacity = descriptor_capacity.minimum_intake;
         var host_parts: TestParts = undefined;
         host_parts.attach(&host, &lease);
         var execution_state: execution_owner.Execution = undefined;
@@ -3245,7 +3248,7 @@ test "retired ordinary capture still consumes its intake classification and reso
 }
 
 test "shutdown fences every unhanded route while preserving request and reply custody" {
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+    var host = try Fixture.intake(std.testing.io, undefined);
     var host_parts: TestParts = undefined;
     var lease: platform.StoreLease = undefined;
     lease.paths = .{};
@@ -3350,7 +3353,7 @@ test "shutdown fences every unhanded route while preserving request and reply cu
 }
 
 test "intake accepts and physically retires a hundred incomplete exchanges" {
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined };
+    var host = try Fixture.intake(std.testing.io, undefined);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);
     var execution_state: execution_owner.Execution = undefined;
@@ -3731,7 +3734,7 @@ test "readable ingress cannot cross its header or body deadline" {
     try lease.paths.scratch.set(root);
     var vtable = std.testing.io.vtable.*;
     vtable.now = Clock.now;
-    var host = Fixture{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host = try Fixture.intake(.{ .userdata = std.testing.io.userdata, .vtable = &vtable }, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -3804,7 +3807,7 @@ test "ingress resumes its peer wait after local capture completion" {
     var vtable = std.testing.io.vtable.*;
     vtable.now = Clock.now;
     Clock.nanoseconds = std.time.ns_per_s;
-    var host = Fixture{ .io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable }, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host = try Fixture.intake(.{ .userdata = std.testing.io.userdata, .vtable = &vtable }, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -3858,7 +3861,7 @@ test "a Message's environment header and entries are checked before admission" {
     var lease: platform.StoreLease = undefined;
     lease.paths = .{};
     try lease.paths.scratch.set(root);
-    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = undefined };
+    var host = try Fixture.intake(std.testing.io, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
@@ -4010,12 +4013,7 @@ test "exchange retirement retains failed ingress cleanup through retry" {
     try paths.scratch.set(root);
     var lease: platform.StoreLease = undefined;
     lease.paths = paths;
-    var host = Fixture{
-        .io = std.testing.io,
-        .allocator = std.testing.allocator,
-        .lease = &lease,
-        .store = undefined,
-    };
+    var host = try Fixture.intake(std.testing.io, &lease);
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, &lease);
     var execution_state: execution_owner.Execution = undefined;
