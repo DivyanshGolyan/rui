@@ -1,0 +1,13 @@
+{"name": "codex",
+ "version_command": ["{codex}", "--version"],
+ "adapter": ["{adapter}", "--codex", "{codex}", "--catalog", "{catalog}"],
+ "build": [["go", "build", "-o", "{adapter}", "."], "."],
+ "defaults": {"codex": "codex", "catalog": ""},
+ "persistence": "The Codex app server saves each non-ephemeral thread under CODEX_HOME on local disk.",
+ "settings": [
+  {"setting": "approvalPolicy never, sandbox danger-full-access", "why": "Commands run without approval or sandbox, as the rules require."},
+  {"setting": "ephemeral false", "why": "Conversations must be saved to disk."},
+  {"setting": "model catalog: the gpt-5.5 entry under the benchmark's model name", "why": "Codex needs a catalog entry for the model it is asked to use."},
+  {"setting": "plugins, analytics, feedback and update check off", "why": "No request leaves the machine."},
+  {"setting": "request_max_retries 0, stream_max_retries 0, supports_websockets false", "why": "A retry would be an unplanned model call, and the fake model speaks HTTP only."},
+  {"setting": "optOutNotificationMethods", "why": "The adapter only needs the end of each turn."}]}

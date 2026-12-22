@@ -1,0 +1,7 @@
+{"name": "null",
+ "profile": "../../loadgen/harness/null.json",
+ "version_command": ["echo", "loadgen null"],
+ "adapter": ["python3", "{harness}/adapter.py", "--loadgen", "{loadgen}"],
+ "build": null,
+ "persistence": "Saves nothing. It is the load generator's own stand-in, used to check the benchmark itself.",
+ "settings": [{"setting": "--settle", "why": "Plan version 2 ends a turn only when the harness settles it."}]}

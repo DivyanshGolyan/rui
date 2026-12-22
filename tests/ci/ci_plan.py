@@ -61,6 +61,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['targets'] = sorted(normalize(set(p['targets']) | core) | PROMOTION_EXTRA_TARGETS)
         p['targets'] = sorted(set(p['targets']) | live_mysql_suites(p['targets'], p['mysql_suites']))
         p['native_targets'] = sorted(normalize(set(p['native_targets']) | core))
+        p['typecheck_macos'] = False
         p['retry'] = False
     elif ready_pr:
         p['carried'] = sorted(set(carried) & set(p['fast_targets']))

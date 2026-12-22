@@ -202,10 +202,6 @@ def violations(root=ROOT, allowed=ALLOWED):
     return violation_messages(surface_findings(root), allowed)
 
 
-def stale_allowances(root=ROOT, allowed=ALLOWED):
-    return stale_messages(surface_findings(root), allowed)
-
-
 def allowed_entries(source):
     declarations = [node.value for node in ast.parse(source).body if isinstance(node, ast.Assign)
                     and any(isinstance(target, ast.Name) and target.id == "ALLOWED" for target in node.targets)]

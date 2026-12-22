@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Inventory recognizable flake sources and ratchet their exact per-file counts.
 
-Bootstrap from the origin/main merge base when the allowance does not yet exist.
-Run with --seed to print the trusted bootstrap as JSON.
+The origin/main merge base's allowance is the ceiling.
+Run with --seed to print the trusted allowance as JSON.
 """
 import argparse
 import ast
@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tokenize
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -266,38 +267,23 @@ def compare(actual, allowed, trusted):
     return failures
 
 
+def base_allowance(root, base):
+    if not git(root, 'ls-tree', '--name-only', base, '--', ALLOWANCE).strip():
+        raise ValueError(f'merge base {base} has no {ALLOWANCE} to compare against; rebase onto current origin/main')
+    return validate(json.loads(git(root, 'show', f'{base}:{ALLOWANCE}')))
+
+
 def trusted_allowance(root=ROOT):
     base = git(root, 'merge-base', 'HEAD', 'origin/main').strip()
-    paths = git(root, 'ls-tree', '--name-only', base, '--', ALLOWANCE).strip()
-    data = json.loads(git(root, 'show', f'{base}:{ALLOWANCE}')) if paths else {}
-    if paths:
-        data = validate(data)
-        named = {rule for rules in data.values() for rule in rules}
-        if named >= set(RULES) - {'fixed_sleep'}:
-            return data
-        for path, rules in inventory_sources(trusted_sources(root, base)).items():
-            for rule, count in rules.items():
-                if rule not in named and rule != 'fixed_sleep':
-                    data.setdefault(path, {})[rule] = count
+    data = base_allowance(root, base)
+    named = {rule for rules in data.values() for rule in rules}
+    if named >= set(RULES) - {'fixed_sleep'}:
         return data
-    sources = trusted_sources(root, base)
-    inventory = inventory_sources(sources)
-    for rules in inventory.values():
-        rules.pop('fixed_sleep', None)
-    old = {}
-    harness = sources.get('tests/ci/test_harness_contracts.py')
-    if harness:
-        matches = [node.value for node in ast.parse(harness).body if isinstance(node, ast.Assign)
-                   and getattr(node.targets[0], 'id', None) == 'SLEEP_ORDERED']
-        if len(matches) != 1:
-            raise ValueError('trusted base has no single SLEEP_ORDERED allowlist')
-        old = ast.literal_eval(matches[0])
-    found = sleep_ordering(sources.items())
-    for key in set(found) | set(old):
-        count = max(found.get(key, 0), old.get(key, (0, ''))[0])
-        reason = old.get(key, (0, 'Existing fixed sleep recorded at migration'))[1]
-        inventory.setdefault(key[0], {}).setdefault('fixed_sleep', {})[key[1]] = [count, reason]
-    return validate({path: rules for path, rules in inventory.items() if rules})
+    for path, rules in inventory_sources(trusted_sources(root, base)).items():
+        for rule, count in rules.items():
+            if rule not in named and rule != 'fixed_sleep':
+                data.setdefault(path, {})[rule] = count
+    return data
 
 
 ZIG_POLL_HELPER = ("src/testing/poll.zig", "waitUntil")
@@ -430,10 +416,6 @@ def sleep_keys(sources):
     return keys
 
 
-def tree_sources(root=ROOT):
-    return iter(read_sources(root).items())
-
-
 def review_base_sources(root=ROOT):
     base = git(root, "merge-base", "HEAD", "origin/main").strip()
     return iter(trusted_sources(root, base).items())
@@ -443,20 +425,7 @@ def review_base_ceiling(root=ROOT, sources=None):
     sources = sources or dict(review_base_sources(root))
     ceiling = sleep_ordering(sources.items())
     base = git(root, "merge-base", "HEAD", "origin/main").strip()
-    try:
-        data = json.loads(git(root, "show", f"{base}:{ALLOWANCE}"))
-    except subprocess.CalledProcessError:
-        data = {}
-    has_allowance = bool(git(root, 'ls-tree', '--name-only', base, '--', ALLOWANCE).strip())
-    if has_allowance and all(not isinstance(rules.get('fixed_sleep'), int) for rules in data.values()):
-        for key, (count, _) in sleep_allowances(data).items():
-            ceiling[key] = max(ceiling[key], count)
-        return ceiling
-    allowlists = [node.value for node in ast.parse(sources["tests/ci/test_harness_contracts.py"]).body
-                  if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "SLEEP_ORDERED"]
-    if len(allowlists) != 1:
-        raise AssertionError("review base has no single SLEEP_ORDERED allowlist")
-    for key, (count, _) in ast.literal_eval(allowlists[0]).items():
+    for key, (count, _) in sleep_allowances(base_allowance(root, base)).items():
         ceiling[key] = max(ceiling[key], count)
     return ceiling
 
@@ -516,7 +485,11 @@ def main(argv=None, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seed', action='store_true', help='print the trusted origin/main allowance')
     args = parser.parse_args(argv)
-    trusted = trusted_allowance(root)
+    try:
+        trusted = trusted_allowance(root)
+    except ValueError as error:
+        print(f'Flake source gate failed: {error}', file=sys.stderr)
+        return 1
     if args.seed:
         print(json.dumps(trusted, indent=2, sort_keys=True))
         return 0

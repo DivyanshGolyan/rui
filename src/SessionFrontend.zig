@@ -6818,6 +6818,11 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
                 try held.deliver(&scratch, .tick);
             },
             .idle_worker => {
+                held.self.lender.chat_reads = struct {
+                    fn linked(_: *anyopaque) overview_view.ChatReads {
+                        return .linked;
+                    }
+                }.linked;
                 armActivityRead(held);
                 try finishReader(held, &ctx, RowWorkers.ok);
                 try settleFollowUps(held);
@@ -11397,6 +11402,7 @@ test "a sparse tail failure on cold start remains unavailable until a successful
         const held = fixture.held;
         const self = &held.self;
         try fixture.page(.opening, &.{.{ .key = 316, .text = "" }}, false, true);
+        self.pace.next_ns = std.math.maxInt(i96);
         const next = (try self.nextRead(.defer_margin)).?.feed;
         try std.testing.expectEqual(feed_reads.Read.fill_above, next.read);
         try self.scroll(false, 1);
@@ -14943,6 +14949,7 @@ test "navigation keeps the origin inert after a sparse failure until explicit ke
         held.root.visit(.{ .select = visit });
         held.root.visit(.{ .bound = visits.bind(visit, held.self.session).? });
         try fixture.page(.opening, &.{.{ .key = 316, .text = "" }}, false, true);
+        self.pace.next_ns = std.math.maxInt(i96);
         const next = (try self.nextRead(.defer_margin)).?.feed;
         const job = self.freeze(.fill);
         job.request.feed_read = next.read;

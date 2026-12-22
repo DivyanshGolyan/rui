@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -19,6 +20,7 @@ type Event interface{ isEvent() }
 
 type (
 	Start struct{ Now int64 }
+	Seed  struct{ Now int64 }
 	Due   struct {
 		Agent int
 		Now   int64
@@ -46,10 +48,16 @@ type (
 	Lost struct {
 		ResponseID, Reason string
 	}
+	Settled struct {
+		Agent, Turn int
+		Now         int64
+		Err         string
+	}
 	Tick struct{ Now int64 }
 )
 
 func (Start) isEvent()       {}
+func (Seed) isEvent()        {}
 func (Due) isEvent()         {}
 func (Accepted) isEvent()    {}
 func (Rejected) isEvent()    {}
@@ -57,6 +65,7 @@ func (Request) isEvent()     {}
 func (ArgsWriting) isEvent() {}
 func (Sent) isEvent()        {}
 func (Lost) isEvent()        {}
+func (Settled) isEvent()     {}
 func (Tick) isEvent()        {}
 
 type Effect interface{ isEffect() }
@@ -70,6 +79,7 @@ type (
 		Agent, Turn int
 		Text        string
 		DueNs       int64
+		History     bool
 	}
 	Reply struct {
 		Agent, Turn, Call int
@@ -83,6 +93,7 @@ type (
 		ResponseID string
 		State      string
 	}
+	Seeded  struct{}
 	Drained struct{ At int64 }
 	Fail    struct{ Failure }
 )
@@ -91,6 +102,7 @@ func (SubmitAt) isEffect() {}
 func (Submit) isEffect()   {}
 func (Reply) isEffect()    {}
 func (Proof) isEffect()    {}
+func (Seeded) isEffect()   {}
 func (Drained) isEffect()  {}
 func (Fail) isEffect()     {}
 
@@ -118,9 +130,11 @@ const (
 	stStreaming
 	stResultDue
 	stDone
+	stQueued
+	stSettling
 )
 
-var stateNames = [...]string{"Offset", "Submit", "Streaming", "ResultDue", "Done"}
+var stateNames = [...]string{"Offset", "Submit", "Streaming", "ResultDue", "Done", "Queued", "Settling"}
 
 func (s agentState) String() string { return stateNames[s] }
 
@@ -133,6 +147,11 @@ type agent struct {
 	prompt     string
 	accepted   bool
 	answered   bool
+	answeredNs int64
+	history    bool
+	baseNs     int64
+	settled    bool
+	settledNs  int64
 	streaming  *reply
 	owedTool   *reply
 	lastID     string
@@ -147,6 +166,7 @@ type reply struct {
 	call     int
 	isTool   bool
 	tool     Tool
+	proof    string
 	sleepNs  int64
 	sentNs   int64
 	argsSeen bool
@@ -161,7 +181,13 @@ type Machine struct {
 	inflight map[string]*reply
 	replies  int
 	open     int
+	settle   bool
 	started  bool
+	seeding  bool
+	unseeded int
+	queued   int
+	joined   int
+	level    levelState
 	failed   bool
 	drained  bool
 	startNs  int64
@@ -178,9 +204,19 @@ func NewMachine(plan *Plan, profile *Profile) *Machine {
 		owed:     map[string]int{},
 		inflight: map[string]*reply{},
 		open:     len(plan.Agents),
+		joined:   len(plan.Agents),
+		level:    levelState{rows: plan.Agents},
+		settle:   plan.Header.Version == 2 && profile != nil && profile.Users == "line",
 	}
 	for i, rows := range plan.Agents {
 		m.agents[i].rows = rows
+		if rows[0].History {
+			m.agents[i].state = stQueued
+			m.unseeded++
+		}
+	}
+	if plan.Header.Mode == "levels" {
+		m.open, m.joined, m.unseeded = 0, 0, 0
 	}
 	return m
 }
@@ -190,11 +226,26 @@ func (m *Machine) Step(ev Event) []Effect {
 		return nil
 	}
 	m.out = nil
-	if _, ok := ev.(Start); !ok && !m.started {
-		m.failNone("internal", "internal: event before start")
-		return m.out
+	switch ev.(type) {
+	case Start, Seed:
+	default:
+		if !m.started && !m.seeding {
+			m.failNone("internal", "internal: event before start")
+			return m.out
+		}
 	}
+	m.beginWindowBefore(ev)
 	switch e := ev.(type) {
+	case Opened:
+		m.onOpened(e.Now)
+	case Next:
+		m.onNext(e.Now)
+	case Repeat:
+		m.onRepeat(e.Now)
+	case Stop:
+		m.onStop(e.Now)
+	case Seed:
+		m.onSeed(e.Now)
 	case Start:
 		m.onStart(e.Now)
 	case Due:
@@ -211,6 +262,8 @@ func (m *Machine) Step(ev Event) []Effect {
 		m.onSent(e)
 	case Lost:
 		m.onLost(e)
+	case Settled:
+		m.onSettled(e)
 	case Tick:
 		m.onTick(e)
 	default:
@@ -219,19 +272,21 @@ func (m *Machine) Step(ev Event) []Effect {
 	return m.out
 }
 
+func (m *Machine) Joined() int { return m.joined }
+
 func (m *Machine) Times() (start, begin, end int64) {
 	return m.startNs, m.beginNs, m.endNs
 }
 
 func (m *Machine) Cursors(limit int) (list []Cursor, total int) {
-	for i := range m.agents {
+	for i := range m.agents[:m.joined] {
 		a := &m.agents[i]
 		if a.state == stDone {
 			continue
 		}
 		total++
 		if len(list) < limit {
-			list = append(list, Cursor{Agent: i, Turn: a.turn, State: a.state.String(), Owed: a.owedText()})
+			list = append(list, Cursor{Agent: i, Turn: a.turn, State: a.state.String(), Owed: a.owedText(m.settle)})
 		}
 	}
 	return list, total
@@ -242,12 +297,22 @@ func (m *Machine) onStart(now int64) {
 		m.failNone("internal", "internal: start twice")
 		return
 	}
-	m.started = true
+	if m.unseeded > 0 {
+		m.failNone("internal", "internal: start before the history is seeded")
+		return
+	}
+	m.started, m.seeding = true, false
 	m.startNs = now
+	if m.hdr.Mode == "levels" {
+		m.join(0)
+		return
+	}
 	m.beginNs = now + m.hdr.WarmupNs
 	m.endNs = m.beginNs + m.hdr.WindowNs
 	for i := range m.agents {
-		at := now + m.agents[i].rows[0].OffsetNs
+		a := &m.agents[i]
+		a.baseNs = now
+		at := now + a.rows[a.next].OffsetNs
 		if m.hdr.Mode == "timed" && at >= m.endNs {
 			m.setState(i, stDone, now)
 			continue
@@ -257,24 +322,49 @@ func (m *Machine) onStart(now int64) {
 	m.checkDrained(now)
 }
 
+func (m *Machine) onSeed(now int64) {
+	if m.started || m.seeding || m.unseeded == 0 {
+		m.failNone("internal", "internal: seed with nothing to seed")
+		return
+	}
+	m.seeding = true
+	for range m.hdr.HistoryTurnsParallel {
+		m.seedNext(now)
+	}
+}
+
+func (m *Machine) seedNext(now int64) {
+	for m.queued < m.joined {
+		i := m.queued
+		m.queued++
+		if m.agents[i].state == stQueued {
+			m.owe(i, now, now)
+			return
+		}
+	}
+}
+
 func (m *Machine) onDue(e Due) {
 	if !m.valid(e.Agent) {
 		return
 	}
 	a := &m.agents[e.Agent]
+	if a.state == stDone && m.level.phase == lvStopped {
+		return
+	}
 	if a.state != stOffset {
 		m.failAgent(e.Agent, "internal", "internal: due while "+a.state.String())
 		return
 	}
-	m.owe(e.Agent, m.startNs+a.rows[0].OffsetNs, e.Now)
+	m.owe(e.Agent, a.baseNs+a.rows[a.next].OffsetNs, e.Now)
 }
 
 func (m *Machine) owe(i int, dueNs, now int64) {
 	a := &m.agents[i]
-	a.prompt = a.rows[a.next].Prompt
-	m.owed[a.prompt] = i
+	a.prompt, a.history = a.rows[a.next].Prompt, a.rows[a.next].History
+	m.owed[firstLine(a.prompt)] = i
 	m.setState(i, stSubmit, now)
-	m.emit(Submit{Agent: i, Turn: a.turn, Text: a.prompt, DueNs: dueNs})
+	m.emit(Submit{Agent: i, Turn: a.turn, Text: a.prompt, DueNs: dueNs, History: a.history})
 }
 
 func (m *Machine) onAccepted(e Accepted) {
@@ -291,9 +381,53 @@ func (m *Machine) onAccepted(e Accepted) {
 		return
 	}
 	a.accepted = true
-	if a.answered {
-		m.finishTurn(e.Agent, e.Now)
+	m.completeTurn(e.Agent, e.Now)
+}
+
+func (m *Machine) completeTurn(i int, now int64) {
+	a := &m.agents[i]
+	if !a.answered || !a.accepted || (m.settle && !a.settled) {
+		return
 	}
+	due := now
+	if m.settle {
+		due = max(a.settledNs, a.answeredNs)
+	}
+	m.finishTurn(i, due, now)
+}
+
+func (m *Machine) onSettled(e Settled) {
+	known := e.Agent >= 0 && e.Agent < len(m.agents)
+	switch {
+	case e.Err != "" && known:
+		a := &m.agents[e.Agent]
+		m.fail(Failure{Phase: "settle", Agent: e.Agent, Turn: e.Turn, HasAgent: true,
+			State: a.state.String(), Reason: e.Err})
+		return
+	case e.Err != "":
+		m.failNone("settle", e.Err)
+		return
+	case !m.settle:
+		m.failNone("internal", "internal: settlement in a run that expects none")
+		return
+	case !m.valid(e.Agent):
+		return
+	}
+	a := &m.agents[e.Agent]
+	var wrong string
+	switch {
+	case !m.submitting(e.Agent, e.Turn):
+		wrong = "which is not in progress"
+	case a.settled:
+		wrong = "twice"
+	case !a.answered && (a.streaming == nil || a.streaming.isTool):
+		wrong = "before the model's final answer"
+	default:
+		a.settled, a.settledNs = true, e.Now
+		m.completeTurn(e.Agent, e.Now)
+		return
+	}
+	m.failAgent(e.Agent, "settle", fmt.Sprintf("harness settled turn %d of agent %d %s", e.Turn, e.Agent, wrong))
 }
 
 func (m *Machine) onRejected(e Rejected) {
@@ -309,12 +443,12 @@ func (m *Machine) onRejected(e Rejected) {
 
 func (m *Machine) submitting(i, turn int) bool {
 	a := &m.agents[i]
-	return a.state != stOffset && a.state != stDone && a.turn == turn
+	return a.state != stOffset && a.state != stDone && a.state != stQueued && a.turn == turn
 }
 
 func (m *Machine) onRequest(e Request) {
-	i, ok := m.owed[e.Ev.UserText]
-	if !ok {
+	i, ok := m.owed[firstLine(e.Ev.UserText)]
+	if !ok || m.agents[i].prompt != e.Ev.UserText {
 		m.failNone("request", "unknown request")
 		return
 	}
@@ -343,8 +477,16 @@ func (m *Machine) onFollowUp(i int, e Request) {
 		return
 	}
 	proof := "unproven"
+	output := res[len(res)-1].Output
 	if r.tool.ResultContains != "" {
-		if !strings.Contains(res[len(res)-1].Output, r.tool.ResultContains) {
+		if !strings.Contains(output, r.tool.ResultContains) {
+			m.failAgent(i, "request", "tool result failed proof")
+			return
+		}
+		proof = "verified"
+	}
+	if r.proof != "" {
+		if !holds(output, r.proof) {
 			m.failAgent(i, "request", "tool result failed proof")
 			return
 		}
@@ -359,9 +501,26 @@ func (m *Machine) onFollowUp(i int, e Request) {
 	m.startReply(i, e.Now)
 }
 
+func holds(output, proof string) bool {
+	if strings.Contains(output, proof) {
+		return true
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal([]byte(output), &parts) != nil {
+		return false
+	}
+	var text strings.Builder
+	for _, p := range parts {
+		text.WriteString(p.Text)
+	}
+	return strings.Contains(text.String(), proof)
+}
+
 func (m *Machine) startReply(i int, now int64) {
 	a := &m.agents[i]
-	if m.hdr.Mode == "timed" && now >= m.endNs {
+	if m.started && m.ended(now) {
 		cutoff := Step{Agent: i, Turn: a.turn, Call: a.call, HasFinish: true, ReplyBytes: m.hdr.CutoffReplyBytes}
 		m.sendReply(i, cutoff, true, now)
 		return
@@ -391,7 +550,7 @@ func (m *Machine) sendReply(i int, s Step, cutoff bool, now int64) {
 			m.failAgent(i, "internal", "internal: "+err.Error())
 			return
 		}
-		r.isTool, r.tool, r.sleepNs = true, tool, s.Action.SleepNs
+		r.isTool, r.tool, r.sleepNs, r.proof = true, tool, s.Action.SleepNs, s.Action.Proof
 		eff.ToolName, eff.Arguments = tool.Name, args
 		a.owedTool = r
 	}
@@ -433,6 +592,7 @@ func (m *Machine) onSent(e Sent) {
 	}
 	delete(m.inflight, e.ResponseID)
 	a := &m.agents[r.agent]
+	defer m.countSent(e.Now)
 	if a.streaming == r {
 		a.streaming = nil
 	}
@@ -447,11 +607,13 @@ func (m *Machine) onSent(e Sent) {
 		m.checkDrained(e.Now)
 		return
 	}
-	a.answered = true
-	m.setState(r.agent, stSubmit, e.Now)
-	if a.accepted {
-		m.finishTurn(r.agent, e.Now)
+	a.answered, a.answeredNs = true, e.Now
+	waiting := stSubmit
+	if m.settle {
+		waiting = stSettling
 	}
+	m.setState(r.agent, waiting, e.Now)
+	m.completeTurn(r.agent, e.Now)
 }
 
 func (m *Machine) onLost(e Lost) {
@@ -463,30 +625,57 @@ func (m *Machine) onLost(e Lost) {
 	m.failReply(r, "reply", "reply lost: "+e.Reason)
 }
 
-func (m *Machine) finishTurn(i int, now int64) {
+func (m *Machine) finishTurn(i int, due, now int64) {
 	a := &m.agents[i]
-	delete(m.owed, a.prompt)
+	delete(m.owed, firstLine(a.prompt))
+	if a.history {
+		m.finishHistoryTurn(i, due, now)
+		return
+	}
 	more := a.next < len(a.rows)
-	if m.hdr.Mode == "timed" && now < m.endNs && !more {
+	if m.hdr.Mode != "fixed" && !m.ended(now) && !more {
 		m.failAgent(i, "plan", "plan exhausted")
 		return
 	}
-	if more && (m.hdr.Mode == "fixed" || now < m.endNs) {
-		a.turn++
-		a.call = 0
-		a.accepted, a.answered = false, false
-		a.lastID, a.lastCall = "", 0
-		m.owe(i, now, now)
+	if more && !m.ended(now) {
+		a.nextTurn()
+		m.owe(i, due, now)
 		return
 	}
 	m.setState(i, stDone, now)
 	m.checkDrained(now)
 }
 
+func (m *Machine) finishHistoryTurn(i int, due, now int64) {
+	a := &m.agents[i]
+	a.nextTurn()
+	if a.rows[a.next].History {
+		m.owe(i, due, now)
+		return
+	}
+	m.setState(i, stOffset, now)
+	m.unseeded--
+	m.seedNext(now)
+	switch {
+	case m.unseeded > 0:
+	case m.hdr.Mode == "levels":
+		m.joinDone(now)
+	default:
+		m.emit(Seeded{})
+	}
+}
+
+func (a *agent) nextTurn() {
+	a.turn++
+	a.call = 0
+	a.accepted, a.answered, a.settled = false, false, false
+	a.lastID, a.lastCall = "", 0
+}
+
 func (m *Machine) onTick(e Tick) {
 	for i := range m.agents {
 		a := &m.agents[i]
-		if a.state == stOffset || a.state == stDone {
+		if a.state == stOffset || a.state == stDone || a.state == stQueued {
 			continue
 		}
 		if e.Now-a.since > m.hdr.TurnTimeoutNs {
@@ -498,9 +687,11 @@ func (m *Machine) onTick(e Tick) {
 		m.failReply(r, "deadline", "deadline: reply "+r.id+" not sent")
 		return
 	}
-	if m.hdr.Mode == "timed" && m.open > 0 && e.Now > m.endNs+m.hdr.DrainNs {
+	if m.started && m.ended(e.Now) && m.open > 0 && e.Now > m.endNs+m.hdr.DrainNs {
 		m.failNone("drain", "drain deadline")
+		return
 	}
+	m.closeOnTime(e.Now)
 }
 
 func (m *Machine) overdueReply(now int64) *reply {
@@ -569,9 +760,12 @@ func (m *Machine) failReply(r *reply, phase, reason string) {
 		ResponseID: r.id, State: m.agents[r.agent].state.String(), Reason: reason})
 }
 
-func (a *agent) owedText() string {
+func (a *agent) owedText(settle bool) string {
 	if a.state == stOffset {
 		return "first message"
+	}
+	if a.state == stQueued {
+		return "history"
 	}
 	var parts []string
 	if a.call == 0 {
@@ -585,6 +779,9 @@ func (a *agent) owedText() string {
 	}
 	if a.owedTool != nil {
 		parts = append(parts, "tool result for "+a.owedTool.id+"-call")
+	}
+	if settle && !a.settled {
+		parts = append(parts, "settlement")
 	}
 	return strings.Join(parts, ", ")
 }

@@ -34,6 +34,14 @@ type errorLine struct {
 	Reason string `json:"reason"`
 }
 
+type settled struct {
+	Type   string `json:"type"`
+	Agent  int    `json:"agent"`
+	Turn   int    `json:"turn"`
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+}
+
 type writer struct {
 	lines chan writeReq
 }

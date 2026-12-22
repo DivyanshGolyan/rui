@@ -9,7 +9,7 @@ Breaks the PR tier misses, including two PRs that pass alone but break `main` to
 The owner accepted on 18 Nov 2026 that the fast PR tier lets more breaks reach `main`, found there within hours.
 A Store schema edit compiles every unit partition on the PR tier ([enforced by test_ci_plan.py](../../tests/ci/test_ci_plan.py)).
 
-[ci_plan.py](../../tests/ci/ci_plan.py) keeps native macOS, `typecheck-macos`, the previous-release upgrade, renderer contracts, the cache-execution proof and the Linux-memory checks out of the PR tier and runs them at promotion. The owner accepted on 18 Nov 2026 that a defect only those checks catch surfaces at promotion rather than on the PR; over five measured days they took about 48% of PR runner-minutes. Scheduled promotion applies the same selection to each batch since `stable`.
+[ci_plan.py](../../tests/ci/ci_plan.py) keeps native macOS, `typecheck-macos`, the previous-release upgrade, renderer contracts, the cache-execution proof and the Linux-memory checks out of the PR tier. Promotion runs them, except `typecheck-macos`: its native macOS build compiles the same sources, with the unit test roots in Debug. The owner accepted on 18 Nov 2026 that a defect only those checks catch surfaces at promotion rather than on the PR; over five measured days they took about 48% of PR runner-minutes. Scheduled promotion applies the same selection to each batch since `stable`.
 
 The [previous installed-release upgrade](../../.github/workflows/previous-release-upgrade.yml) runs on both systems in every promotion. Its fixture is a pinned v0.88.0 Host on wire 22, so the check also gates observation of a Host on another wire. Fixtures with unconfirmed release stay private on the runner at the path the job log records.
 

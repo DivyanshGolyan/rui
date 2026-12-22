@@ -171,22 +171,6 @@ pub fn readTokens(arena: std.mem.Allocator, status: u16, json: []const u8) Token
     return .{ .access_token = wire.access_token, .refresh_token = wire.refresh_token, .expires_in = wire.expires_in, .scope = wire.scope };
 }
 
-/// MCP Step-Up Authorization Flow: the step-up scope is every scope already asked
-/// for, then each challenged one not among them, space-separated.
-pub fn unionScope(writer: *std.Io.Writer, held: []const u8, challenged: []const u8) std.Io.Writer.Error!void {
-    var first = true;
-    var held_scopes = std.mem.tokenizeScalar(u8, held, ' ');
-    while (held_scopes.next()) |scope| try writeScope(writer, scope, &first);
-    var wanted = std.mem.tokenizeScalar(u8, challenged, ' ');
-    while (wanted.next()) |scope| if (!contains(held, scope)) try writeScope(writer, scope, &first);
-}
-
-fn writeScope(writer: *std.Io.Writer, scope: []const u8, first: *bool) std.Io.Writer.Error!void {
-    if (!first.*) try writer.writeByte(' ');
-    first.* = false;
-    try writer.writeAll(scope);
-}
-
 pub fn contains(scopes: []const u8, scope: []const u8) bool {
     var each = std.mem.tokenizeScalar(u8, scopes, ' ');
     while (each.next()) |held| if (std.mem.eql(u8, held, scope)) return true;
@@ -275,19 +259,4 @@ test "a token answer is a Bearer token, and each refusal says whether to sign in
         .{ .status = 200, .json = "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"refresh_token\":\"\"}", .err = error.InvalidAnswer },
         .{ .status = 200, .json = "{\"token_type\":\"Bearer\"}", .err = error.InvalidAnswer },
     }) |case| try std.testing.expectError(case.err, readTokens(arena, case.status, case.json));
-}
-
-test "a step-up asks for every scope already asked for plus the challenged ones" {
-    var buffer: [128]u8 = undefined;
-    const Case = struct { held: []const u8, challenged: []const u8, want: []const u8 };
-    for ([_]Case{
-        .{ .held = "files:read", .challenged = "files:write", .want = "files:read files:write" },
-        .{ .held = "files:read repo", .challenged = "repo files:write  files:read", .want = "files:read repo files:write" },
-        .{ .held = "", .challenged = "a b", .want = "a b" },
-        .{ .held = "a", .challenged = "", .want = "a" },
-    }) |case| {
-        var writer: std.Io.Writer = .fixed(&buffer);
-        try unionScope(&writer, case.held, case.challenged);
-        try std.testing.expectEqualStrings(case.want, writer.buffered());
-    }
 }

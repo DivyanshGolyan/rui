@@ -32,7 +32,7 @@ const digests = blk: {
 };
 const host_tool_set: tools.HostToolSet = .{ .records = &records, .digests = &digests };
 const reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"page payload\"}]}}");
-const arguments = "{\"q\":\"first\",\"rui_call_description\":\"Read docs\",\"unexpected\":\"must not leave Host\"}";
+const arguments = "{\"q\":\"first\",\"rui_call_description\":\"Read docs\",\"unlisted\":\"for the server to judge\"}";
 const second_arguments = "{\"q\":\"second\",\"rui_call_description\":\"Read next\"}";
 const image_png = @embedFile("codecs/fixtures/image-input/pixel.png");
 const image_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
@@ -42,7 +42,7 @@ const Case = enum { success, image, image_bad, image_exhausted, image_stop_race,
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
-test "Host MCP forwards schema-only arguments and metadata into a historical continuation" {
+test "Host MCP forwards the model's arguments and metadata into a historical continuation" {
     try run(.success);
 }
 
@@ -126,7 +126,7 @@ fn run(case: Case) !void {
     try store.testingSubmitMessage(storage, &tmp, "mcp-message", "mcp-message", session.slice(), "fetch");
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     const calls = [_]store.TestingCall{
-        .{ .item_id = "item-1", .name = "fetch_page", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"q\\\":\\\"first\\\",\\\"rui_call_description\\\":\\\"Read docs\\\",\\\"unexpected\\\":\\\"must not leave Host\\\"}", .decoded_arguments = arguments },
+        .{ .item_id = "item-1", .name = "fetch_page", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"q\\\":\\\"first\\\",\\\"rui_call_description\\\":\\\"Read docs\\\",\\\"unlisted\\\":\\\"for the server to judge\\\"}", .decoded_arguments = arguments },
         .{ .item_id = "item-2", .name = "fetch_page", .encoded_call_id = "call-2", .decoded_call_id = "call-2", .encoded_arguments = "{\\\"q\\\":\\\"second\\\",\\\"rui_call_description\\\":\\\"Read next\\\"}", .decoded_arguments = second_arguments },
     };
     const count: usize = if (case == .two_calls) 2 else 1;
@@ -302,7 +302,8 @@ fn run(case: Case) !void {
             try std.testing.expectEqualStrings("tools/call", body.get("method").?.string);
             const params = body.get("params").?.object;
             const args = params.get("arguments").?.object;
-            try std.testing.expectEqual(@as(usize, 1), args.count());
+            try std.testing.expectEqual(@as(usize, if (ordinal == 0) 2 else 1), args.count());
+            if (ordinal == 0) try std.testing.expectEqualStrings("for the server to judge", args.get("unlisted").?.string);
             try std.testing.expectEqualStrings(if (ordinal == 0) "first" else "second", args.get("q").?.string);
             const meta = params.get("_meta").?.object;
             try std.testing.expectEqual(@as(usize, 6), meta.count());

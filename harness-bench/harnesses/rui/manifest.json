@@ -1,0 +1,13 @@
+{"name": "rui",
+ "version_command": ["{rui}", "--version"],
+ "adapter": ["{adapter}", "--rui", "{rui}"],
+ "build": [["go", "build", "-o", "{adapter}", "."], "."],
+ "defaults": {"rui": "rui"},
+ "persistence": "The Rui Host saves conversations in its Store, a database in a directory on local disk.",
+ "settings": [
+  {"setting": "permissionMode bypass", "why": "Commands run without approval or sandbox, as the rules require."},
+  {"setting": "tools [bash]", "why": "The plan's shell, read and edit calls all use Rui's shell tool."},
+  {"setting": "effort medium", "why": "A fixed request value; the fake model ignores it."},
+  {"setting": "providers.codex.unauthenticated true, network.caFile", "why": "The fake model has no credentials and its own certificate."},
+  {"setting": "models.catalogUrl unreachable", "why": "No request leaves the machine."},
+  {"setting": "interface.lineCapacity raised above 32 lines of 256 sessions", "why": "Lets the adapter watch every agent's session."}]}

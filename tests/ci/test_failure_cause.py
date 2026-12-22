@@ -1,3 +1,4 @@
+from itertools import product
 from pathlib import Path
 import re
 import unittest
@@ -179,18 +180,43 @@ class WiringTest(unittest.TestCase):
         self.assertIn("if: ${{ needs.batch.outputs.size != '0' && needs.batch.outputs.reuse != 'true' }}", qualify)
         self.assertNotIn("always()", qualify)
 
-    def test_the_retry_runs_trusted_code_once_per_failed_pr_run_or_promotion(self):
+    def test_one_job_runs_trusted_code_to_comment_on_and_retry_a_failed_run(self):
         text = (ROOT / ".github/workflows/infra-retry.yml").read_text()
         self.assertIn("workflows: [Selected checks, Promote]", text)
-        for condition in ("github.event.workflow_run.conclusion == 'failure'",
-                          "github.event.workflow_run.event == 'pull_request'",
-                          "github.event.workflow_run.name == 'Promote' && "
-                          "(github.event.workflow_run.event == 'workflow_dispatch' || "
-                          "github.event.workflow_run.event == 'schedule')",
-                          "github.event.workflow_run.run_attempt == 1"):
-            self.assertIn(condition, text)
+        self.assertEqual(re.findall(r"(?m)^  (\S+):$", text.split("\njobs:\n", 1)[1]), ["retry"])
         self.assertIn("ref: ${{ github.sha }}", text)
+        for permission in ("contents: read", "actions: write", "checks: read", "pull-requests: write"):
+            self.assertIn(f"\n      {permission}\n", text)
+
+        def holds(expression, private, run):
+            expression = expression.replace("github.event.repository.private", repr(private))
+            expression = re.sub(r"github\.event\.workflow_run\.(\w+)", lambda match: repr(run[match[1]]), expression)
+            expression = expression.replace("!cancelled()", "True").replace("!False", "True").replace("!True", "False")
+            return eval(expression.replace("&&", "and").replace("||", "or"), {"__builtins__": {}})
+
+        condition = r"if: \$\{\{ (.*) \}\}$"
+        job = re.search(rf"(?m)^    {condition}", text)[1]
+        steps = re.split(r"(?m)^      - ", text)[2:]
+        scripts = [re.search(r"tests/ci/(\w+\.py \w+)", step)[1] for step in steps]
+        self.assertEqual(scripts, ["admission_notice.py comment", "failure_cause.py retry"],
+                         "a rerun replaces the attempt the comment reads")
+        comment, retry = (re.search(rf"(?m)^        {condition}", step)[1] for step in steps)
+        self.assertIn("!cancelled() && ", retry, "a failed comment leaves the retry running")
+        self.assertNotIn("continue-on-error", text, "either failure fails the job")
         self.assertIn('failure_cause.py retry --run-id "$RUN_ID"', text)
+        for private, name, event, conclusion, attempt in product(
+                (False, True), ("Selected checks", "Promote"),
+                ("pull_request", "workflow_dispatch", "schedule", "push"), ("failure", "success"), (1, 2)):
+            run = dict(name=name, event=event, conclusion=conclusion, run_attempt=attempt)
+            with self.subTest(private=private, **run):
+                failed = not private and conclusion == "failure"
+                comments = failed and event == "pull_request"
+                retries = failed and attempt == 1 and (
+                    event == "pull_request" or (name == "Promote" and event in ("workflow_dispatch", "schedule")))
+                starts = holds(job, private, run)
+                self.assertEqual(starts and holds(comment, private, run), comments)
+                self.assertEqual(starts and holds(retry, private, run), retries)
+                self.assertEqual(starts, comments or retries)
 
 
 class RetryTest(unittest.TestCase):

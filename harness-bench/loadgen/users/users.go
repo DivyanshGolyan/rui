@@ -8,8 +8,14 @@ type Outcome struct {
 	Err         string
 }
 
+type Settlement struct {
+	Agent, Turn int
+	At          int64
+	Err         string
+}
+
 type Client interface {
-	Prepare(agents int) error
+	Open(from, to int) error
 	Submit(agent, turn int, text string, done func(Outcome))
 	Close() error
 }

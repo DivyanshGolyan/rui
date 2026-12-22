@@ -25,6 +25,7 @@ from one_reply import one_reply
 CALLER = pathlib.Path(sys.argv[2]).resolve()
 SESSION = None
 TEXT = "é中🙂\n\\\"/" * 12000
+KEPT_REPLY_FILES = 2
 
 
 def caller(store, mode, *args, session=None, ok=True, timeout=10):
@@ -234,7 +235,7 @@ def main():
             assert history(store, stopped_end)[1] == stopped, "invalid cursors damaged healthy Store"
             wait_for(lambda: inspect_execution(store, SESSION)["custody_occupied"] == "0", "reader/effect release")
             if baseline is not None:
-                wait_for(lambda: host_resources(process.pid)[1] == baseline[1] + provider_connections(process.pid, endpoint.server_port),
+                wait_for(lambda: host_resources(process.pid)[1] == baseline[1] + KEPT_REPLY_FILES + provider_connections(process.pid, endpoint.server_port),
                          "reader FD restoration")
             print("activity repeated-reader idle Linux RSS/FDs:", before_reads, host_resources(process.pid))
             print("activity retained-idle Linux RSS/FDs:", baseline, host_resources(process.pid))
