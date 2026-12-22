@@ -2030,10 +2030,7 @@ pub const Store = struct {
         var token: ?change_ring.SessionToken = null;
         while (!try self.readSessionReportStep(session_ref, profile, visitor, &pressure, &token)) {
             if (mapped == null) mapped = try @import("../os/pages.zig").Mapped(PressureRead).map();
-            const read = mapped.?.value;
-            try pressure.prepare(read);
-            while (!try self.advancePartsPressure(read)) {}
-            pressure.read = read;
+            try pressure.resolve(self, mapped.?.value);
         }
     }
 
@@ -2057,7 +2054,7 @@ pub const Store = struct {
                 const entry = try enter(lane, .none);
                 defer entry.release();
                 const generation = self.commitGeneration();
-                if (pressure.read != null and self.unchangedSessionHeld(token.*, generation) == null) pressure.read = null;
+                if (pressure.hasRead() and self.unchangedSessionHeld(token.*, generation) == null) pressure.* = .{};
                 var access: EdgeReadAccess = .open(&entry);
                 defer access.deinit();
                 const result = session_report_read.readSessionReportWithPressure(&access, session_ref, profile, watched, pressure);
@@ -4316,7 +4313,7 @@ pub fn Mutation(comptime T: type) type {
 
         fn commandKey(client: *const LaneLoan) []const u8 {
             const job: *const @This() = @fieldParentPtr("loan", client);
-            return if (T == command_domain.StopSession) job.input.key else job.input.command.key.slice();
+            return if (T.client_operation == .stop) job.input.key else job.input.command.key.slice();
         }
     };
 }

@@ -1122,9 +1122,7 @@ test "compound report preparation can cancel and restarts stale pressure before 
             const mapped = try @import("../../os/pages.zig").Mapped(Read).map();
             defer mapped.unmap();
             const read = mapped.value;
-            const coverage = pressure.needed.?;
-            read.init(coverage.session, coverage.covered, coverage.frontier, coverage.results, std.math.maxInt(i64));
-            read.boundary = pressure.needed_boundary;
+            try pressure.prepare(read);
             defer read.deinit();
             var steps: usize = 0;
             while (read.cursor == null) : (steps += 1) {
@@ -1134,21 +1132,13 @@ test "compound report preparation can cancel and restarts stale pressure before 
             read.deinit();
             try std.testing.expect(read.cursor == null);
             try std.testing.expect(!storage.isFenced());
-            read.init(coverage.session, coverage.covered, coverage.frontier, coverage.results, std.math.maxInt(i64));
-            read.boundary = pressure.needed_boundary;
-            while (!try storage.advancePartsPressure(read)) {}
-            pressure.read = read;
+            try pressure.resolve(&storage, read);
             try submitTestMessage(&storage, &tmp, "report-pressure-later", "report-pressure-later", session.slice(), "later");
             try std.testing.expect(!try storage.readSessionReportStep(session.slice(), .current, &reply, &pressure, &token));
-            try std.testing.expect(pressure.read == null);
+            try std.testing.expect(!pressure.hasRead());
             try std.testing.expectEqual(@as(u64, 0), capture.length);
             try std.testing.expectEqual(@as(usize, 0), capture.buffered);
-            const fresh = pressure.needed.?;
-            read.deinit();
-            read.init(fresh.session, fresh.covered, fresh.frontier, fresh.results, std.math.maxInt(i64));
-            read.boundary = pressure.needed_boundary;
-            while (!try storage.advancePartsPressure(read)) {}
-            pressure.read = read;
+            try pressure.resolve(&storage, read);
             try std.testing.expect(try storage.readSessionReportStep(session.slice(), .current, &reply, &pressure, &token));
             var report = try capture.seal();
             defer report.deinit();

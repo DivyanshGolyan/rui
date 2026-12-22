@@ -1145,6 +1145,13 @@ pub const PartsPressure = struct {
             self.ready = false;
         }
 
+        pub fn initReport(self: *Read, span: Coverage, boundary: u64, rule: ?ImageCostRule) void {
+            self.deinit();
+            self.init(span.session, span.covered, span.frontier, span.results, std.math.maxInt(i64));
+            self.boundary = boundary;
+            self.rule = rule;
+        }
+
         pub fn deinit(self: *Read) void {
             if (self.cursor) |mapped| mapped.unmap();
             self.cursor = null;

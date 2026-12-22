@@ -63,18 +63,29 @@ pub fn Watched(comptime Visitor: type) type {
 const PressureRead = model_admission_domain.PartsPressure.Read;
 
 pub const Pressure = struct {
-    pub fn prepare(self: *Pressure, read: *PressureRead) !void {
-        const coverage = self.needed orelse return error.CorruptStore;
-        read.deinit();
-        read.init(coverage.session, coverage.covered, coverage.frontier, coverage.results, std.math.maxInt(i64));
-        read.boundary = self.needed_boundary;
-        read.rule = self.needed_rule;
-    }
-
-    read: ?*const model_admission_domain.PartsPressure.Read = null,
+    read: ?*const PressureRead = null,
     needed: ?model_admission_domain.PartsPressure.Coverage = null,
     needed_boundary: u64 = std.math.maxInt(i64),
     needed_rule: ?@import("../../model_binding.zig").ImageCostRule = null,
+
+    pub fn prepare(self: *Pressure, read: *PressureRead) !void {
+        read.initReport(self.needed orelse return error.CorruptStore, self.needed_boundary, self.needed_rule);
+    }
+
+    pub fn resolve(self: *Pressure, store: anytype, read: *PressureRead) !void {
+        try self.prepare(read);
+        while (!try store.advancePartsPressure(read)) {}
+        self.complete(read);
+    }
+
+    fn complete(self: *Pressure, read: *const PressureRead) void {
+        std.debug.assert(read.ready);
+        self.read = read;
+    }
+
+    pub fn hasRead(self: *const Pressure) bool {
+        return self.read != null;
+    }
 
     fn advance(self: *Pressure, read: *model_admission_domain.CompactionRead) !void {
         read.advance(self.read) catch |err| {
@@ -622,8 +633,10 @@ pub const CurrentPage = struct {
     lists: ListStream(*Stream) = undefined,
     pressure: Pressure = .{},
     weighing: ?@import("../../os/pages.zig").Mapped(PressureRead) = null,
-    stage: enum { settings, metadata, sources, head, pending, pressure, lists } = .settings,
+    stage: Stage = .settings,
     step: PressureRead.Step = .local,
+
+    const Stage = enum { settings, metadata, sources, head, pending, pressure, lists };
 
     pub fn init(self: *CurrentPage, session: []const u8, visitor: anytype) void {
         self.* = .{ .session = session, .stream = .init(visitor) };
@@ -644,7 +657,7 @@ pub const CurrentPage = struct {
         configuration_domain.readSaved(a, self.session, &self.current, &self.found);
     }
 
-    pub fn receive(self: *CurrentPage, a: *EdgeReadAccess, loan: anytype) !bool {
+    pub fn receive(self: *CurrentPage, a: anytype, loan: anytype) !bool {
         loan.receiveAnswer() catch |err| {
             if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse error.CorruptStore;
             return err;
@@ -675,8 +688,8 @@ pub const CurrentPage = struct {
                     if (err != error.PartsPressureRequired) return err;
                     if (self.weighing == null) self.weighing = try @import("../../os/pages.zig").Mapped(PressureRead).map();
                     try self.pressure.prepare(self.weighing.?.value);
-                    self.stage = .pressure;
-                    return self.weigh(a, loan);
+                    self.stage = try self.weigh(a, loan);
+                    return false;
                 };
                 if (more) {
                     self.stage = .pending;
@@ -690,7 +703,7 @@ pub const CurrentPage = struct {
             },
             .pressure => {
                 self.weighing.?.value.received(self.step);
-                return self.weigh(a, loan);
+                self.stage = try self.weigh(a, loan);
             },
             .lists => {
                 try self.lists.finish();
@@ -702,16 +715,15 @@ pub const CurrentPage = struct {
         return false;
     }
 
-    fn weigh(self: *CurrentPage, a: *EdgeReadAccess, loan: anytype) !bool {
+    fn weigh(self: *CurrentPage, a: anytype, loan: anytype) !Stage {
         const read = self.weighing.?.value;
         while (!read.ready) {
             self.step = try read.queueStep(loan);
-            if (self.step != .local) return false;
+            if (self.step != .local) return .pressure;
         }
-        self.pressure.read = read;
-        self.stage = .settings;
+        self.pressure.complete(read);
         self.start(a);
-        return false;
+        return .settings;
     }
 };
 
