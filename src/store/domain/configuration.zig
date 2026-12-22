@@ -1328,7 +1328,9 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
 
     if (request.session.len == 0) if (request.initial_skills) |captured| if (captured.* == .unavailable) return .{ .rejected = .skills_unavailable };
 
-    const codec = reads.step.validating.destination.codec;
+    const destination = &reads.step.validating.destination;
+    if (!destination.binding.allowsModel(next.model.slice())) return .{ .rejected = .model_not_allowed };
+    const codec = destination.codec;
     reads.applied.codec = if (created or next.codec != codec) codec else null;
     next.codec = codec;
     reads.validated.content_actions = content_actions;
