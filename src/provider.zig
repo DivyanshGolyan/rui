@@ -765,10 +765,6 @@ const HeaderContext = struct {
         return .{ .ms = self.delay_ms, .deadline_ms = self.deadline_ms };
     }
 
-    fn rateLimit(self: *const HeaderContext) ?RetryDelay {
-        return if (self.final_status == 429) self.retryDelay() else null;
-    }
-
     fn block(self: *HeaderContext, kind: @FieldType(http.Head, "kind"), status: u16) void {
         self.final_status = if (kind == .final) status else 0;
     }
@@ -973,7 +969,7 @@ pub const Transfer = struct {
     }
 
     pub fn rateLimit(self: *const Transfer) ?RetryDelay {
-        return self.headers.rateLimit();
+        return if (self.stream.status() == 429) self.headers.retryDelay() else null;
     }
 
     fn outcome(self: *const Transfer) error{InvalidHttpEvidence}!transport_policy.TransferOutcome {
@@ -1423,13 +1419,9 @@ test "Retry-After-Ms takes precedence over Retry-After seconds and dates in eith
         const evidence = (try context.outcome(.complete, 429)).transport_finished;
         try std.testing.expectEqual(case.delay, evidence.retry_after_ms);
         try std.testing.expectEqual(case.deadline, evidence.retry_after_deadline_ms);
-        const pause: RetryDelay = .{ .ms = case.delay, .deadline_ms = case.deadline };
-        for (std.enums.values(transport_policy.Cause)) |cause| {
-            _ = try context.outcome(cause, 429);
-            try std.testing.expectEqual(pause, context.rateLimit().?);
-        }
-        context.block(.final, 503);
-        try std.testing.expectEqual(null, context.rateLimit());
+        context.block(.trailers, 0);
+        try observeLines(&context, &.{}, null, &.{ "retry-after: 600", "retry-after-ms: 600000" });
+        try std.testing.expectEqual(RetryDelay{ .ms = case.delay, .deadline_ms = case.deadline }, context.retryDelay());
     }
 }
 
