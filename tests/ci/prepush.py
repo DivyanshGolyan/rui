@@ -47,7 +47,7 @@ from caller_errors import inventory_path
 import fixture_user
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
-from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, changed_paths, matches, select, tree_graph
+from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import live_engines
@@ -56,6 +56,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 SOURCE_POLICY = (
+    ((TRUSTED_MAIN,), (("test_caller_errors.py", "*"), ("test_flake_sources.py", "*"), ("test_comments.py", "*"),
+                       ("test_unit_reach.py", "*"), ("test_schema_rules.py", "*"), ("test_store_schema_version.py", "*"))),
     (ACCEPTANCE_INPUTS, (("native_acceptance_test.py", "*"),)),
     (CLIENT_LOCALITY_INPUTS, (("test_client_locality.py", "*"),)),
     (DEEP_MODULES_ALLOWANCE_INPUTS, (("test_deep_modules_allowance.py", "*"),)),
@@ -470,7 +472,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
     zig = [path for path in existing if path.endswith(".zig")]
     if zig:
         yield "zig fmt", ["zig", "fmt", "--check", "--ast-check", *zig]
-    if any(inventory_path(path) for path in paths):
+    if TRUSTED_MAIN in paths or any(inventory_path(path) for path in paths):
         yield "caller errors", [sys.executable, "-B", "tests/ci/caller_errors.py"]
     if any(path.endswith(".zig")
            or (path.startswith("tests/") and path.endswith(".py"))
@@ -488,7 +490,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
     elif any(comment_rule.in_scope(path) for path in paths):
         yield "comments", [sys.executable, "-B", "tests/ci/comments.py", "--base", base,
                            *[path for path in paths if comment_rule.in_scope(path)]]
-    if any(source in paths for source in SCHEMA_SOURCES):
+    if TRUSTED_MAIN in paths or any(source in paths for source in SCHEMA_SOURCES):
         yield "schema rules", [sys.executable, "-B", "tests/ci/schema_rules.py", "check"]
     generation = {"openapi.json", *GENERATED[1:], "clients/ts/scripts/generate-settings.mjs"}
     if mode == "full" and any(path.startswith("src/") for path in paths):

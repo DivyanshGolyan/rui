@@ -13,27 +13,14 @@ from pathlib import Path
 
 import comment_lex as lex
 import comment_rule as rule
-from caller_errors import git
+import trusted_main
 
 ROOT = Path(__file__).resolve().parents[2]
 DOC = "CODING_STANDARDS.md, Comments"
 
 
 def tracked(root):
-    listed = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"], encoding="utf-8")
-    return [path for path in listed.split("\0") if path]
-
-
-def changed(root, base):
-    listed = subprocess.check_output(["git", "-C", str(root), "diff", "--name-only", "-z", base, "--"],
-                                     encoding="utf-8")
-    return {path for path in listed.split("\0") if path}
-
-
-def blob(root, ref, path):
-    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{ref}:{path}"], capture_output=True).returncode:
-        return None
-    return subprocess.check_output(["git", "-C", str(root), "show", f"{ref}:{path}"])
+    return trusted_main.git(root, "ls-files", "-z").decode().split("\0")[:-1]
 
 
 def scanned(path, data):
@@ -62,7 +49,7 @@ def refusals(root, paths, failures):
 
 
 def added(root, base, paths):
-    modified = changed(root, base)
+    modified = set(trusted_main.git(root, "diff", "--name-only", "-z", base, "--").decode().split("\0")[:-1])
     before, after = {}, {}
     for path in paths:
         if path not in modified:
@@ -70,7 +57,7 @@ def added(root, base, paths):
         now = read(root, path)
         if now is not None:
             after[path] = rule.constraints(path, *now)
-        old = blob(root, base, path)
+        old = trusted_main.blob(root, base, path)
         prior = None if old is None or not rule.in_scope(path) else scanned(path, old)
         if prior is not None:
             before[path] = rule.constraints(path, *prior)
@@ -78,10 +65,10 @@ def added(root, base, paths):
 
 
 def check(root, args, failures):
-    base = args.base or git(root, "merge-base", "HEAD", "origin/main")
-    trusted_bytes = blob(root, base, rule.ALLOWANCE)
+    base = args.base or trusted_main.merge_base(root)
+    source = trusted_main.text(root, base, rule.ALLOWANCE)
     allowed = rule.parse((root / rule.ALLOWANCE).read_text(encoding="utf-8"))
-    trusted = None if trusted_bytes is None else rule.parse(trusted_bytes.decode("utf-8"))
+    trusted = None if source is None else rule.parse(source)
     checked = args.paths or tracked(root)
     scope = set(args.paths) if args.paths else None
     judgment = rule.judge(refusals(root, checked, failures), allowed, scope)
