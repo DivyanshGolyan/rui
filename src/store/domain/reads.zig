@@ -405,14 +405,16 @@ fn Publications(comptime forward: bool) type {
     const ended = if (FeedRole.ending(true) == .hidden) "outcome_code<>'" ++ TurnOutcome.completed_code ++ "'" else "outcome_code IS NOT NULL";
     comptime std.debug.assert(FeedRole.ending(false) == .row and FeedRole.published_tool == .step);
     comptime std.debug.assert(@backingInt(FeedRole.setting) == 0);
+    // MySQL: with a one-row estimate, FORCE INDEX can scan an entire covering index.
+    // Checking each publication's payload keeps these reads on the position range.
     return rsql.Read(.{
-        .sql = "WITH messages(position,ordinal,steps,at) AS (SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_user) " ++
+        .sql = "WITH messages(position,ordinal,steps,at) AS (SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_user) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.source_kind IN (" ++ feedSources(true, false) ++ ") AND e.session_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+            "UNION ALL SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++
             "coalesce(b.background_at,nullif(a.resolved_at,0),nullif(op.resolved_at,0)) " ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT i.session_position,0,1,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
+            "UNION ALL SELECT i.session_position,0,CASE WHEN i.hosted_action IS NOT NULL THEN 1 END,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
             "WHERE i.session_ref=?1 AND i.item_kind=5 AND i.session_position BETWEEN ?2 AND ?3 " ++
             "), events(position,ordinal,steps,at) AS (SELECT admission_position,0,CASE WHEN source_kind IN (" ++ feedSources(false, true) ++ ") THEN 1 ELSE 0 END,admitted_at FROM admission @index(admission_activity) " ++
             "WHERE session_ref=?1 AND source_kind IN (" ++ feedSources(false, false) ++ ") AND admission_position BETWEEN ?2 AND ?3 " ++

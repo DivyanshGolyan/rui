@@ -347,6 +347,14 @@ pub fn historyStatistics(storage: *Store, comptime freeze: bool) !void {
     inline for (.{ "model_call", "model_output_item", "admission", "turn", "conversation_entry" }) |table| try run("ALTER TABLE " ++ table ++ options);
 }
 
+pub fn reopenPublications(storage: *Store) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try run("FLUSH TABLES conversation_entry, model_output_item");
+    try run("SELECT 1 FROM conversation_entry, model_output_item LIMIT 0");
+}
+
 pub fn analyzeTables(storage: *Store) !void {
     const statement = comptime blk: {
         var text: []const u8 = "ANALYZE TABLE ";

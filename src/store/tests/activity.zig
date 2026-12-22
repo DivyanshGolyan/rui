@@ -2812,6 +2812,8 @@ test "grouped Activity batch work stays bounded when one publication has many or
                 try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const session = try configureTestSession(&storage, "batch-config");
+                if (engine.rerun) try store_testing.HistoryStats.beforeSeed(&storage);
+                defer if (engine.rerun) store_testing.HistoryStats.restore(&storage);
                 const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
                 const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
@@ -2827,6 +2829,7 @@ test "grouped Activity batch work stays bounded when one publication has many or
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1001,?1,1001,1001,1001,'cancelled',?2,1)", .{ session.slice(), end + 1 });
                 try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + 2, session.slice() });
                 try store_testing.reloadIdentities(&storage);
+                if (engine.rerun) try store_testing.HistoryStats.reopenPublications(&storage);
                 var folded: protocol.ActivityPage = .{ .view = .grouped, .limit = 1, .kinds = @import("../../activity_read.zig").conversation, .end = end };
                 try folded.session.set(session.slice());
                 for ([_]u64{ end - 1, end }) |from| {
