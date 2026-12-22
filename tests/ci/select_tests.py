@@ -650,19 +650,81 @@ CLIENT_LOCALITY_INPUTS = ("src/*.zig", "clients/ts/src/*", "tests/ci/client_loca
 
 
 CI_CODE_INPUTS = ("tests/ci/*", ".github/*")
+BUILD_INPUTS = (*CI_CODE_INPUTS, "build.zig", "build.zig.zon", "build/*")
+RELEASE_INPUTS = (*CI_CODE_INPUTS, "release/*", "install.sh", "src/download_policy.zig",
+                  "tests/integration/os_semantics.py")
+HOST_PROCESS_INPUTS = ("tests/integration/host_process.py", "tests/integration/live_engines.py",
+                       "tests/integration/network_variables.py", "tests/integration/os_semantics.py",
+                       "tests/integration/pause_client.py")
+HOST_FIXTURE_INPUTS = (*BUILD_INPUTS, "openapi.json", "release/platforms.json", "src/http/http.zig",
+                       "src/store/migrations.zig", *HOST_PROCESS_INPUTS)
+MODEL_FIXTURE_INPUTS = (*HOST_FIXTURE_INPUTS, "tests/integration/control_fixture.py",
+                        "tests/integration/fixture_socket.py", "tests/integration/h2_fixture.py",
+                        "tests/integration/model_fixture.py", "tests/integration/product_defaults.py",
+                        "src/action_receipt.zig", "src/built_in_tool.zig", "src/model_catalog*.zig",
+                        "src/model_instructions*", "src/product_defaults.zig")
+VERIFY_RUI_INPUTS = (*MODEL_FIXTURE_INPUTS, ".claude/skills/*",
+                     *(f"tests/integration/{name}.py" for name in (
+                         "bash_fixture", "codex_fixture", "codex_integration", "peer_integration",
+                         "session_list_fixture", "terminal_leader", "terminal_process", "terminal_screen",
+                         "upgrade_fixture")),
+                     "src/overview_view.zig", "src/serve_grammar.zig", "src/store/rsql_table.zig",
+                     "src/codecs/fixtures/image-input/*")
 
-POLICY_SELF_CHECKS = (
-    ("test_selection.FullCheckPartitionTest",
-     ("tests/ci/*", "build.zig", "tests/integration/check.sh", "tests/integration/host_process.py",
-      "tests/integration/live_engines.py", "tests/integration/requirements.txt", "openapi.json")),
-    ("test_admission", ("tests/ci/*", ".github/*", "build.zig")),
-    ("test_release_publication", ("tests/ci/*",)),
-    ("test_build_artifact", ("tests/ci/*",)),
-    ("test_client_locality", CLIENT_LOCALITY_INPUTS),
-    ("test_formal_models", ("tests/formal/*", "tests/ci/test_formal_models.py", "tests/ci/formal_evidence.py")),
-    ("test_promotion", CI_CODE_INPUTS),
-    ("test_store_engine_boundary", (*CI_CODE_INPUTS, "src/store*")),
+POLICY_SELF_CHECK_GROUPS = (
+    (CI_CODE_INPUTS, (
+        "test_caller_errors.TrustedPending", "test_comments", "test_conflict_alert", "test_deep_modules_allowance",
+        "test_docs_only", "test_flake_sources.FlakeSourcesTest", "test_fresh_candidate",
+        "test_historical_upgrade_artifact", "test_mac_runner", "test_release_under_test", "test_screens_cleanup",
+        "test_sparse_checkouts", "test_typescript_policy")),
+    (BUILD_INPUTS, (
+        "test_build_artifact", "test_carry_results", "test_ci_plan", "test_coverage", "test_pr_shape",
+        "test_promote_native_partitions", "test_promotion", "test_rsql_collector_fingerprint")),
+    ((*BUILD_INPUTS, *HOST_PROCESS_INPUTS), (
+        "test_quarantine.ListedTest", "test_quarantine.RunSelectedTest",
+        "test_selection.AssertedTextSelectionTest", "test_selection.BinarySourceSelectionTest",
+        "test_selection.RuleMatchTest")),
+    ((*CI_CODE_INPUTS, "src/build_*"), ("test_build_transport",)),
+    ((*BUILD_INPUTS, "release/*", "openapi.json", "tests/formal/check.py"), ("test_admission",)),
+    ((*BUILD_INPUTS, ".claude/*"), ("test_agent_hooks",)),
+    ((*BUILD_INPUTS, "tests/integration/check.sh", "src/unit_test_partition.zig"), ("test_unit_roots",)),
+    (RELEASE_INPUTS, ("test_release.PlanTest", "test_release_publication")),
+    ((*RELEASE_INPUTS, *HOST_FIXTURE_INPUTS, "src/platform.zig", "src/store_path.zig",
+      "tests/integration/installer_integration.py"), ("test_installer_boundary",)),
+    (HOST_FIXTURE_INPUTS, ("test_case_deadline", "test_policy_suite", "test_prepush", "test_prepush_red")),
+    ((*HOST_FIXTURE_INPUTS, "tests/integration/check.sh", "src/unit_test_partition.zig"),
+     ("test_store_shards.LauncherTest", "test_unit_reach")),
+    ((*HOST_FIXTURE_INPUTS, ".agents/*", "tests/integration/requirements.txt"), ("test_fixture_user",)),
+    (MODEL_FIXTURE_INPUTS, ("test_control_fixture",)),
+    ((*MODEL_FIXTURE_INPUTS, "harness-bench/loadgen/*"), ("test_loop_cost",)),
+    (VERIFY_RUI_INPUTS, (
+        "test_verify_rui", "test_verify_rui_build_here", "test_verify_rui_host_serve",
+        "test_verify_rui_seed_fixture", "test_verify_rui_shots")),
+    ((*CI_CODE_INPUTS, "build.zig", "tests/integration/check.sh", *HOST_PROCESS_INPUTS,
+      "tests/integration/requirements.txt", "openapi.json"),
+     ("test_selection.FullCheckPartitionTest",)),
+    (CLIENT_LOCALITY_INPUTS, ("test_client_locality",)),
+    (("tests/formal/*", "tests/ci/test_formal_models.py", "tests/ci/formal_evidence.py"), ("test_formal_models",)),
+    ((*CI_CODE_INPUTS, "src/store*"), ("test_store_engine_boundary",)),
 )
+POLICY_SELF_CHECKS = tuple((unit, inputs) for inputs, units in POLICY_SELF_CHECK_GROUPS for unit in units)
+
+
+@cache
+def unit_source(unit):
+    module, _, name = unit.partition(".")
+    path = ROOT / "tests/ci" / f"{module}.py"
+    source = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if not name:
+        return source
+    return "\n".join(ast.get_source_segment(source, node) for node in ast.parse(source).body
+                     if not isinstance(node, ast.ClassDef) or node.name == name
+                     or not any(getattr(member, "name", "").startswith("test_") for member in node.body))
+
+
+def unchanged_self_checks(paths):
+    return [unit for unit, inputs in POLICY_SELF_CHECKS
+            if not any(matches(path, inputs) or path in unit_source(unit) for path in paths)]
 
 
 SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integration", "canonical-failure-integration",
@@ -1134,8 +1196,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             "cache_execution_checks": cache_execution_checks,
             "typecheck_macos": typecheck_macos,
             "linux_memory_checks": linux_memory_checks, "manual_checks": sorted(manual_checks),
-            "policy_skips": [unit for unit, inputs in POLICY_SELF_CHECKS
-                             if not any(matches(path, inputs) for path in paths)],
+            "policy_skips": unchanged_self_checks({*changed, *paths}),
             "loadgen": any(path.startswith(HARNESS_BENCH_ROOT) and not path.endswith(".md") for path in changed),
             "reasons": sorted(reasons)}
 

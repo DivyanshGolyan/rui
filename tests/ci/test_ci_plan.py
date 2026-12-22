@@ -45,6 +45,7 @@ class PlanTest(unittest.TestCase):
     def test_only_a_pull_request_may_skip_policy_self_checks(self):
         for event_name, draft, promotion, skips in (('pull_request', False, False, ['test_unchanged']),
                                                     ('pull_request', True, False, ['test_unchanged']),
+                                                    ('pull_request', False, True, []),
                                                     ('schedule', False, False, []),
                                                     ('workflow_dispatch', False, False, []),
                                                     ('workflow_dispatch', False, True, [])):
