@@ -53,8 +53,6 @@ class CatalogDiagnosticsTest(unittest.TestCase):
             return {"active_capacity": capacity if capacity is not None else "1"}
 
         endpoint = Mock(server_port=1234, requests=[{}] * requests)
-        thread = Mock()
-        thread.is_alive.return_value = False
         required = subprocess.CompletedProcess([], required_code, required_stdout, required_stderr)
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             stack.enter_context(patch.object(catalog.tempfile, "mkdtemp", return_value=directory))
@@ -65,7 +63,6 @@ class CatalogDiagnosticsTest(unittest.TestCase):
             calls = stack.enter_context(patch.object(catalog.h2_fixture, "closed_host_request", side_effect=request))
             mandatory = stack.enter_context(patch.object(catalog.subprocess, "run", return_value=required))
             stack.enter_context(patch.object(catalog.fixture, "SuccessEndpoint", return_value=endpoint))
-            stack.enter_context(patch.object(catalog.threading, "Thread", return_value=thread))
             stack.enter_context(patch.object(catalog.fixture, "command", return_value={
                 "answer": {"status": configured, "session": "fixture"}}))
             message = stack.enter_context(patch.object(catalog.fixture, "message"))
@@ -92,8 +89,7 @@ class CatalogDiagnosticsTest(unittest.TestCase):
                                      trust_environment)
                 self.assertEqual(calls.call_count, 6)
                 message.assert_called_once()
-                endpoint.shutdown.assert_called_once()
-                thread.join.assert_called_once()
+                endpoint.retire.assert_called_once()
 
     def test_absent_optional_diagnostics_do_not_gate_canonical_work(self):
         for case in DIAGNOSTICS:

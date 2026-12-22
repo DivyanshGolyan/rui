@@ -150,7 +150,7 @@ def main():
         store = state / "store"
         environment = {"PATH": os.environ["PATH"], "HOME": str(home), "OPENAI_API_KEY": "sk-fixture-only"}
         endpoint = SkillsEndpoint()
-        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+        endpoint.start()
         url = f"http://127.0.0.1:{endpoint.server_address[1]}/responses"
 
         def start():
@@ -543,7 +543,7 @@ def main():
         if host is not None:
             disposals.append(lambda: stop_process(host))
         if endpoint is not None:
-            disposals.extend((endpoint.shutdown, endpoint.server_close))
+            disposals.append(endpoint.retire)
         if state is not None:
             disposals.append(lambda: shutil.rmtree(state))
         dispose_all(*disposals)
