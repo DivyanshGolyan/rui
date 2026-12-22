@@ -104,9 +104,37 @@ class DrainTest(unittest.TestCase):
                         session.events.put(event)
                     levels = [{'agents': agents, 'outcome': 'pass', 'failed': [], 'reasons': []}
                               for agents in (2, 3)]
-                    run.after_drain(levels, run.drain(session), kills)
+                    run.after_close(levels, run.drain(session), kills)
                     result = run.concluded(levels, [], [2, 3])
                     self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
+
+
+class LateKillTest(unittest.TestCase):
+    def test_a_kill_reported_late_replaces_only_a_broken_or_invalid_answer(self):
+        cases = (
+            ('lost reply and a kill', 'fail', ['correct'], 1, ('fail', ['memory'])),
+            ('invalid and a kill', 'invalid', [], 1, ('fail', ['memory'])),
+            ('slow and a kill', 'fail', ['delay'], 1, ('fail', ['delay'])),
+            ('passed and a kill', 'pass', [], 1, ('fail', ['memory'])),
+            ('lost reply without a kill', 'fail', ['correct'], 0, ('fail', ['correct'])),
+        )
+        for name, outcome, failed, kills, expected in cases:
+            with self.subTest(name):
+                level = {'agents': 2, 'outcome': outcome, 'failed': failed, 'reasons': ['why']}
+                run.after_close([level], None, kills)
+                self.assertEqual((level['outcome'], level['failed']), expected)
+                self.assertEqual('why' in level['reasons'], outcome != 'pass')
+
+    def test_only_slurm_lines_report_a_kill(self):
+        cases = (
+            ('[2026-12-22T07:52:54.875] error: Detected 2 oom_kill events in StepId=821.0. '
+             'Some of the step tasks have been OOM Killed.', True),
+            ('srun: error: gossypium: task 0: Out Of Memory', True),
+            ('Error: tool said out of memory, expecting an oom_kill event', False),
+        )
+        for line, expected in cases:
+            with self.subTest(line):
+                self.assertEqual(run.slurm_oom(f'started\n{line}\n'), expected)
 
 
 STAND_IN = '''#!/usr/bin/env python3
