@@ -677,8 +677,9 @@ const Corpus = struct {
         fn visit(self: *Indexer, source: *const store_core.Entry, found: ?Publication.Item) !store_core.CorpusVisit {
             const item = found orelse return .damaged;
             self.field = 0;
+            const saved = self.progress;
             const outcome = try source.visitCorpus(item.session.slice(), item.position, item.kind, self);
-            return if (outcome == .visited and (self.progress.field > self.field or self.progress.offset != 0)) .foreign_progress else outcome;
+            return if (outcome == .visited and self.field <= saved.field and !std.meta.eql(saved, .{})) .foreign_progress else outcome;
         }
 
         fn selectField(self: *Indexer) bool {
@@ -891,7 +892,6 @@ const Corpus = struct {
             if (self.expected.field != field or self.expected.part != part) return;
             if (self.expected.byte_offset > length) return error.CorpusWitnessRead;
             var buffer: [api.max_snippet_bytes]u8 = undefined;
-            _ = try reader.readWithAccess(read_context, length -| 1, buffer[0..1]);
             const count = try reader.readWithAccess(read_context, self.expected.byte_offset, buffer[0..self.expected.snippet.len]);
             self.matched = self.expected.snippet.eql(buffer[0..count]);
             return error.CorpusWitnessRead;
