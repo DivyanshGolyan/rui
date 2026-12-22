@@ -144,7 +144,7 @@ def post_review(api, repo, pr, args, verify=interim_evidence, land=land_clean):
     reviewed = args.head or pr["head"]["sha"]
     proof = verify(pr["number"], repo, api, reviewed, args.fixed)
     if not proof:
-        return 1, f"PR #{pr['number']} needs a verified Codex usage limit for one interim review and any correction."
+        return 1, f"PR #{pr['number']} needs a verified Codex usage limit for this interim review or correction."
     body = review_comment(reviewed, args.reviewer, findings, args.fixed, proof)
     api("POST", f"repos/{repo}/issues/{pr['number']}/comments", [("body", body)])
     posted = f"Posted the review verdict on PR #{pr['number']} at {reviewed[:10]}."
