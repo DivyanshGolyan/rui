@@ -1,10 +1,10 @@
 package null
 
 import (
+	"harnessbench/loadgen/codec"
+	"harnessbench/loadgen/core"
 	"testing"
 	"time"
-
-	"harnessbench/loadgen/codec/responses"
 )
 
 func TestParseFault(t *testing.T) {
@@ -170,8 +170,8 @@ func TestSettledLines(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			answer := toolThenAnswer("true")
 			if tc.name == "a failed turn" {
-				answer = func(_ responses.Evidence, id string) responses.Reply {
-					return responses.Reply{ResponseID: id, ToolName: "read", Arguments: `{"path":"f"}`}
+				answer = func(_ core.Evidence, id string) codec.Reply {
+					return codec.Reply{ResponseID: id, ToolName: "read", Arguments: `{"path":"f"}`}
 				}
 			}
 			m := newFakeModel(t, answer, nil)

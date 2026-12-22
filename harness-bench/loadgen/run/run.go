@@ -14,8 +14,16 @@ import (
 	"runtime"
 	"time"
 
+	"harnessbench/loadgen/codec"
+	"harnessbench/loadgen/codec/anthropic"
+	"harnessbench/loadgen/codec/responses"
 	"harnessbench/loadgen/core"
 )
+
+var codecs = map[string]codec.Codec{
+	"openai-responses":   responses.Codec{},
+	"anthropic-messages": anthropic.Codec{},
+}
 
 func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("loadgen run", flag.ContinueOnError)
@@ -90,24 +98,30 @@ func newDriver(planDir, harness, out string, cpus int, stdout, stderr io.Writer)
 	if err := plan.Check(prof); err != nil {
 		return nil, err
 	}
-	if !prof.TLS || !prof.HTTP2 {
-		return nil, errors.New("harness must use tls and http2")
-	}
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return nil, err
 	}
-	cert, err := newCertificate(out)
-	if err != nil {
-		return nil, err
+	var cert tls.Certificate
+	caFile := ""
+	if prof.TLS {
+		if cert, err = newCertificate(out); err != nil {
+			return nil, err
+		}
+		caFile = filepath.Join(out, "cert.pem")
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
 
+	origin := "http://127.0.0.1"
+	if prof.TLS {
+		origin = "https://localhost"
+	}
 	d := &driver{
 		plan:    plan,
 		prof:    prof,
+		codec:   codecs[prof.Wire],
 		mach:    core.NewMachine(plan, prof),
 		planDir: planDir,
 		harness: harness,
@@ -115,32 +129,39 @@ func newDriver(planDir, harness, out string, cpus int, stdout, stderr io.Writer)
 		cpus:    cpus,
 		stdout:  stdout,
 		stderr:  stderr,
-		url:     fmt.Sprintf("https://localhost:%d%s", ln.Addr().(*net.TCPAddr).Port, prof.Route),
-		caFile:  filepath.Join(out, "cert.pem"),
+		url:     fmt.Sprintf("%s:%d%s", origin, ln.Addr().(*net.TCPAddr).Port, prof.Route),
+		caFile:  caFile,
 		events:  make(chan any, 256),
 		stop:    make(chan struct{}),
 		result:  -1,
 		phase:   "idle",
 		byID:    map[string]*callRow{},
 		byTurn:  map[[2]int]*userRow{},
+
+		auxCount: map[string]int{},
 	}
 	if plan.Header.Mode == "levels" {
 		d.lv = newLevelRun(len(plan.Agents))
 	}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(prof.TLS && prof.HTTP2)
 	d.srv = &http.Server{
-		Handler: http.HandlerFunc(d.serveCall),
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			NextProtos:   []string{"h2"},
-		},
+		Handler:   http.HandlerFunc(d.serveCall),
+		Protocols: protocols,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams:          prof.MaxStreams,
 			MaxReceiveBufferPerStream:     4<<20 - 1,
 			MaxReceiveBufferPerConnection: 4<<20 - 1,
 		},
 	}
+	serve := func() error { return d.srv.Serve(ln) }
+	if prof.TLS {
+		d.srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
+		serve = func() error { return d.srv.ServeTLS(ln, "", "") }
+	}
 	go func() {
-		if err := d.srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			d.post(failEvent{f: failure{Phase: "serve", Reason: err.Error()}})
 		}
 	}()

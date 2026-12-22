@@ -159,10 +159,11 @@ func writeRunFile(path string, rf runFile) error {
 	return os.WriteFile(path, append(b, '\n'), 0o644)
 }
 
-func writeLedger(out string, calls []*callRow, users []*userRow, rf runFile) error {
+func writeLedger(out string, calls []*callRow, users []*userRow, aux []auxRow, rf runFile) error {
 	return errors.Join(
 		writeNDJSON(filepath.Join(out, "calls.ndjson"), calls),
 		writeNDJSON(filepath.Join(out, "users.ndjson"), users),
+		writeNDJSON(filepath.Join(out, "aux.ndjson"), aux),
 		writeRunFile(filepath.Join(out, "run.json"), rf),
 	)
 }

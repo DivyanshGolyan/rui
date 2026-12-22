@@ -454,10 +454,10 @@ func (b *builder) prompt(s *Step, r *rawRow) error {
 	if r.Prompt == nil || *r.Prompt == "" {
 		return errors.New("prompt is required on call 0")
 	}
-	if b.prompts[*r.Prompt] {
+	if b.prompts[firstLine(*r.Prompt)] {
 		return fmt.Errorf("duplicate prompt on agent %d turn %d", s.Agent, s.Turn)
 	}
-	b.prompts[*r.Prompt] = true
+	b.prompts[firstLine(*r.Prompt)] = true
 	s.Prompt = *r.Prompt
 	return nil
 }

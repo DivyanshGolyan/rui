@@ -10,7 +10,9 @@ from bench.ledger import NS
 
 GROUPS = ('adapter', 'harness', 'commands')
 RULE = ('adapter is the process the box started; harness is every other process alive when the first level started, '
-        'or running the same executable as one of those; commands are all the rest')
+        'or running the same executable as one of those or a program in the manifest\'s harness_programs; '
+        'commands are all the rest; an adapter or harness process keeps its CPU time after it exits, '
+        'except what it spent after its last sample, which counts as commands')
 TICKS = os.sysconf('SC_CLK_TCK')
 SAMPLE_NS = NS
 EVENTS_WAIT_S = 0.1
@@ -22,25 +24,26 @@ class Process(NamedTuple):
     exe: str
     own_s: float
     reaped_s: float
+    start_ticks: int = 0
 
 
 def parse_stat(text):
     head, _, tail = text.rpartition(')')
     fields = tail.split()
     utime, stime, cutime, cstime = (int(value) / TICKS for value in fields[11:15])
-    return int(head.split(' ', 1)[0]), int(fields[1]), utime + stime, cutime + cstime
+    return int(head.split(' ', 1)[0]), int(fields[1]), utime + stime, cutime + cstime, int(fields[19])
 
 
 def read_process(pid):
     try:
-        pid, ppid, own, reaped = parse_stat(Path(f'/proc/{pid}/stat').read_text())
+        pid, ppid, own, reaped, start = parse_stat(Path(f'/proc/{pid}/stat').read_text())
     except (FileNotFoundError, ProcessLookupError):
         return None
     try:
         exe = os.readlink(f'/proc/{pid}/exe')
     except OSError:
         exe = ''
-    return Process(pid, ppid, exe, own, reaped)
+    return Process(pid, ppid, exe, own, reaped, start)
 
 
 def all_processes():
@@ -60,27 +63,47 @@ def descendants(table, root):
     return found
 
 
-def classify(processes, adapter, harness_pids, harness_exes):
+def classify(processes, adapter, harness_pids, harness_exes, harness_programs=()):
     groups = {name: [] for name in GROUPS}
     for process in processes:
         if process.pid == adapter:
             groups['adapter'].append(process)
-        elif harness_pids is None or process.pid in harness_pids or process.exe and process.exe in harness_exes:
+        elif (harness_pids is None or process.pid in harness_pids or process.exe and process.exe in harness_exes
+              or process.exe in harness_programs or os.path.basename(process.exe) in harness_programs):
             groups['harness'].append(process)
         else:
             groups['commands'].append(process)
     return groups
 
 
-def cpu_seconds(groups, usage_s=None):
-    spent = {name: sum(process.own_s for process in groups[name]) for name in ('adapter', 'harness')}
-    if usage_s is None:
-        parents = groups['adapter'] + groups['harness']
-        spent['commands'] = (sum(process.reaped_s for process in parents)
-                             + sum(process.own_s + process.reaped_s for process in groups['commands']))
-    else:
-        spent['commands'] = max(0.0, usage_s - spent['adapter'] - spent['harness'])
-    return spent
+class CpuAccount:
+    def __init__(self):
+        self.seen = {}
+
+    def spent(self, groups, usage_s=None):
+        present, command_s = set(), 0.0
+        for name, processes in groups.items():
+            for process in processes:
+                key = process.pid, process.start_ticks
+                present.add(key)
+                if name != 'commands':
+                    self.seen[key] = name, process.own_s
+                elif not process.exe and key in self.seen:
+                    self.seen[key] = self.seen[key][0], process.own_s
+                    command_s += process.reaped_s
+                else:
+                    self.seen.pop(key, None)
+                    command_s += process.own_s + process.reaped_s
+        spent = {name: sum(own for group, own in self.seen.values() if group == name)
+                 for name in ('adapter', 'harness')}
+        if usage_s is None:
+            command_s += sum(process.reaped_s for process in groups['adapter'] + groups['harness'])
+            command_s -= sum(own for key, (group, own) in self.seen.items()
+                             if group == 'harness' and key not in present)
+        else:
+            command_s = usage_s - spent['adapter'] - spent['harness']
+        spent['commands'] = max(0.0, command_s)
+        return spent
 
 
 def parse_keyed(text):
@@ -142,10 +165,12 @@ def cgroup_sample(group):
 
 
 class Sampler:
-    def __init__(self, path, adapter, excluded=(), group=None):
+    def __init__(self, path, adapter, excluded=(), group=None, harness_programs=()):
         self.adapter, self.excluded, self.group = adapter, set(excluded), group
+        self.harness_programs = set(harness_programs)
         self.rows = []
         self.harness_pids, self.harness_exes = None, set()
+        self.cpu = CpuAccount()
         self.oom_kills = 0
         self.lock = threading.Lock()
         self.wake = threading.Event()
@@ -175,7 +200,8 @@ class Sampler:
             row = {'t_ns': time.monotonic_ns()}
             if mark:
                 row['mark'] = mark
-            groups = classify(self.processes(), self.adapter, self.harness_pids, self.harness_exes)
+            groups = classify(self.processes(), self.adapter, self.harness_pids, self.harness_exes,
+                              self.harness_programs)
             if not any(groups.values()):
                 return None
             if self.group:
@@ -183,7 +209,7 @@ class Sampler:
                 self.oom_kills = max(self.oom_kills, row.get('oom_kill', 0))
             memory = {name: [rollup(process.pid) for process in groups[name]] for name in GROUPS}
             usage = row.get('usage_usec')
-            row['cpu_s'] = cpu_seconds(groups, None if usage is None else usage / 1e6)
+            row['cpu_s'] = self.cpu.spent(groups, None if usage is None else usage / 1e6)
             row['private_bytes'] = {name: sum(one[1] for one in memory[name]) for name in GROUPS}
             row['processes'] = {name: len(groups[name]) for name in GROUPS}
             if not self.group:

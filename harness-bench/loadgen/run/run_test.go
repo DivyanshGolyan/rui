@@ -37,7 +37,6 @@ func TestDueAt(t *testing.T) {
 		{"events per second", core.Step{FirstNs: 10, EventsPerS: 1000}, 3, false, []int64{110, 1000110, 2000110}},
 		{"first only", core.Step{FirstNs: 10}, 2, false, []int64{110, 110}},
 		{"immediate trailer", core.Step{FirstNs: 10, FinishNs: 30, HasFinish: true}, 4, true, []int64{110, 120, 130, 130}},
-		{"immediate tool call", core.Step{FirstNs: 10, FinishNs: 30, HasFinish: true, Action: &core.Action{}}, 6, true, []int64{110, 120, 130, 130, 130, 130}},
 		{"immediate cutoff", core.Step{HasFinish: true}, 4, true, []int64{100, 100, 100, 100}},
 		{"immediate without finish", core.Step{FirstNs: 10, EventsPerS: 1000}, 3, true, []int64{110, 1000110, 2000110}},
 	}
@@ -45,7 +44,11 @@ func TestDueAt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := make([]int64, tc.n)
 			for k := range got {
-				got[k] = dueAt(100, tc.step, tc.n, k, tc.immediate)
+				at, of := k, tc.n-1
+				if tc.immediate {
+					at, of = min(k, tc.n-2), tc.n-2
+				}
+				got[k] = dueAt(100, tc.step, k, at, of)
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("dueAt = %v, want %v", got, tc.want)
@@ -222,10 +225,10 @@ func writePlan(t *testing.T, dir string, agents, turns int, toolSleep time.Durat
 	return planDir
 }
 
-func writeProfile(t *testing.T, dir string) string {
+func writeProfile(t *testing.T, dir string, set ...map[string]any) string {
 	t.Helper()
 	path := filepath.Join(dir, "harness.json")
-	writeJSON(t, path, map[string]any{
+	profile := map[string]any{
 		"version": 1, "name": "fake", "wire": "openai-responses",
 		"transport": map[string]any{"tls": true, "http2": true, "max_streams": 100},
 		"route":     "/responses",
@@ -235,7 +238,11 @@ func writeProfile(t *testing.T, dir string) string {
 			"result_contains": "Bash succeeded. Exit code: 0.",
 		}},
 		"aux": []any{}, "users": "line",
-	})
+	}
+	for _, s := range set {
+		maps.Copy(profile, s)
+	}
+	writeJSON(t, path, profile)
 	return path
 }
 
@@ -261,13 +268,15 @@ type fakeHost struct {
 
 func startFakeHost(t *testing.T, dir, url, caFile, fault string) *fakeHost {
 	t.Helper()
-	pemBytes, err := os.ReadFile(caFile)
-	if err != nil {
-		t.Fatal(err)
-	}
 	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
-		t.Fatal("cert.pem holds no certificate")
+	if caFile != "" {
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			t.Fatal("cert.pem holds no certificate")
+		}
 	}
 	h := &fakeHost{
 		sock:  filepath.Join(dir, "users.sock"),
@@ -342,6 +351,10 @@ func (h *fakeHost) serveConn(c net.Conn) {
 type toolCall struct{ callID, name, arguments string }
 
 func (h *fakeHost) converse(text string) {
+	if strings.HasSuffix(h.url, "/v1/messages") {
+		h.converseMessages(text)
+		return
+	}
 	input := []any{map[string]any{
 		"type": "message", "role": "user",
 		"content": []any{map[string]any{"type": "input_text", "text": text}},
@@ -511,6 +524,7 @@ func handshake(t *testing.T, s *session, dir, fault string, agents int) *fakeHos
 }
 
 type callOut struct {
+	HTTP          string  `json:"http"`
 	Agent         int     `json:"agent"`
 	Turn          int     `json:"turn"`
 	Call          int     `json:"call"`
@@ -539,6 +553,7 @@ type userOut struct {
 }
 
 type runOut struct {
+	AuxCalls      int    `json:"aux_calls"`
 	Status        string `json:"status"`
 	PlanDigest    string `json:"plan_digest"`
 	HarnessDigest string `json:"harness_digest"`
