@@ -472,6 +472,7 @@ pub fn searchCorpus(self: *Sqlite, source: *const store_core.Entry, request: *co
 
 const Corpus = struct {
     const stride = search_cursor.stride;
+    const last_key = std.math.maxInt(i64) / stride - 1;
     const wordByte = search_cursor.wordByte;
     const CursorState = search_cursor.Cursor;
     const scan_limit = 128;
@@ -618,13 +619,13 @@ const Corpus = struct {
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
             const publication = try metadata(self, .next, state.indexed) orelse {
-                try removeChunks(self, state.indexed + 1, state.latest);
+                try removeChunks(self, state.indexed + 1, last_key);
                 state.indexed = state.latest;
                 state.progress = .{};
                 break;
             };
             if (publication.key != state.indexed + 1) {
-                try removeChunks(self, state.indexed + 1, publication.key);
+                try removeChunks(self, state.indexed + 1, last_key);
                 state.indexed = publication.key - 1;
                 state.progress = .{};
             }

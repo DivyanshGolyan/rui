@@ -1036,7 +1036,7 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
 
 test "corpus damage that empties the index queue leaves the next message searchable" {
     const api = @import("../../session_search.zig");
-    const Queue = enum { unread, partial, partial_twice, indexed, rebuilding };
+    const Queue = enum { unread, partial, partial_twice, partial_past_gap, indexed, rebuilding };
     for (std.enums.values(Queue)) |queue| for ([_]bool{ false, true }) |reopen| {
         errdefer std.debug.print("queue {t}, reopen={}\n", .{ queue, reopen });
         var tmp = std.testing.tmpDir(.{});
@@ -1054,10 +1054,11 @@ test "corpus damage that empties the index queue leaves the next message searcha
         switch (queue) {
             .unread => {},
             .partial => try std.testing.expect(try storage.catchUpCorpus()),
-            .partial_twice => {
+            .partial_twice, .partial_past_gap => {
                 try std.testing.expect(try storage.catchUpCorpus());
                 try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication)", .{});
                 try std.testing.expect(try storage.catchUpCorpus());
+                if (queue == .partial_past_gap) try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_indexed=0 WHERE slot=1", .{});
             },
             .indexed => while (try storage.catchUpCorpus()) {},
             .rebuilding => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_initial=2 WHERE slot=1", .{}),
