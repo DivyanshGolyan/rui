@@ -1,3 +1,4 @@
+const DispatchWake = @import("../../DispatchWake.zig");
 const std = @import("std");
 const write_batch = @import("../write_batch.zig");
 const timing = @import("../ticket_timing.zig");
@@ -619,6 +620,16 @@ pub fn awaitAny(lanes: []const *Mysql) Settled {
     return awaitLanes(lanes);
 }
 
+pub fn awaitDispatch(lanes: []const *Mysql, wait: DispatchWake.Wait) void {
+    var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
+    for (lanes, connections[0..lanes.len]) |lane, *connection| {
+        if (lane.state.pass_settled) return;
+        connection.* = &lane.state.connection;
+        if (connection.*.arrived() catch return) return;
+    }
+    wire.Connection.awaitAnyReadable(connections[0..lanes.len], wait) catch {};
+}
+
 fn awaitLanes(lanes: []const *Mysql) Settled {
     var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
     for (lanes, connections[0..lanes.len]) |lane, *connection| connection.* = &lane.state.connection;
@@ -627,7 +638,7 @@ fn awaitLanes(lanes: []const *Mysql) Settled {
             const arrived = lane.answered() catch |err| return .{ .lane = index, .failure = err };
             if (arrived) return .{ .lane = index, .failure = null };
         }
-        wire.Connection.awaitAnyReadable(connections[0..lanes.len]) catch {};
+        wire.Connection.awaitAnyReadable(connections[0..lanes.len], null) catch {};
     }
 }
 
@@ -1567,4 +1578,64 @@ test "mysql reconnect login owns its credentials even with ssl-ca trust" {
     try std.testing.expectEqualStrings("secret", options.password);
     try std.testing.expectEqualStrings("db", options.database);
     try std.testing.expect(options.address.tcp_tls.trust == .system);
+}
+
+test "dispatch poll probes buffered TLS beside a lane waiting on a lock" {
+    const readU64 = @import("../mysql_testing.zig").readU64;
+    var environ = try std.testing.environ.createMap(std.testing.allocator);
+    defer environ.deinit();
+    const port = environ.get("RUI_TEST_MYSQL_PORT") orelse {
+        if ((try @import("../wire/required_engines.zig").fromEnviron(&environ)).contains(.mysql)) return error.MissingMysqlTlsPort;
+        return error.SkipZigTest;
+    };
+    const options: wire.Options = .{
+        .address = .{ .tcp_tls = .{
+            .host = "127.0.0.1",
+            .port = try std.fmt.parseInt(u16, port, 10),
+            .trust = .{ .ca_file = environ.get("RUI_TEST_MYSQL_CA") orelse return error.MissingCa },
+        } },
+        .user = "root",
+        .password = environ.get("RUI_TEST_MYSQL_ROOT_PASSWORD") orelse return error.MissingPassword,
+        .database = "mysql",
+    };
+    var refusal: std.Io.Writer.Discarding = .init(&.{});
+    var lane: Mysql = .{ .state = try createState(null, std.testing.io) };
+    defer destroyState(lane.state);
+    const connection = &lane.state.connection;
+    try connection.open(options, &refusal.writer);
+    defer connection.close();
+    var sibling: Mysql = .{ .state = try createState(null, std.testing.io) };
+    defer destroyState(sibling.state);
+    const pending = &sibling.state.connection;
+    try pending.open(options, &refusal.writer);
+    defer pending.close();
+    try connection.query("SELECT CONNECTION_ID()");
+    const id = try readU64(connection);
+    var buffer: [128]u8 = undefined;
+    const lock = try std.fmt.bufPrint(&buffer, "SELECT GET_LOCK('dispatch-{d}', 60)", .{id});
+    try connection.query(lock);
+    try std.testing.expectEqual(@as(u64, 1), try readU64(connection));
+    try pending.query(lock);
+    try std.testing.expect(!try pending.arrived());
+    var wake = try DispatchWake.init();
+    defer wake.deinit();
+    try connection.query("SELECT 7");
+    var socket_wait: DispatchWake.Wait = .{};
+    socket_wait.add(connection.fd, std.c.POLL.IN, DispatchWake.afterMs(10_000));
+    try std.testing.expect(try socket_wait.poll());
+    const into = connection.cipher_in[connection.cipher_len..];
+    const bytes = std.c.recv(connection.fd, into.ptr, into.len, 0);
+    try std.testing.expect(bytes > 0);
+    connection.cipher_len += @intCast(bytes);
+    const deadline = DispatchWake.afterMs(10_000);
+    while (true) {
+        awaitDispatch(&.{ &sibling, &lane }, wake.waitUntil(deadline));
+        try std.testing.expect(DispatchWake.nowNs() < deadline);
+        if (try connection.arrived()) break;
+    }
+    try std.testing.expect(!try pending.arrived());
+    try std.testing.expectEqual(@as(u64, 7), try readU64(connection));
+    try connection.query("SELECT RELEASE_ALL_LOCKS()");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(connection));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(pending));
 }

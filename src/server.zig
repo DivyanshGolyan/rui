@@ -585,7 +585,7 @@ const Intake = struct {
         self.started = 0;
     }
 
-    fn deinit(self: *Intake) void {
+    fn deinit(self: *Intake, wake_owner: enum { intake, host }) void {
         self.stopWorkers();
         self.lines.deinit();
         while (true) {
@@ -595,7 +595,9 @@ const Intake = struct {
         }
         self.exchanges.deinit(self.facts.allocator);
         self.polls.deinit(self.facts.allocator);
-        for (self.wake) |fd| _ = std.c.close(fd);
+        if (wake_owner == .intake) for (self.wake) |fd| {
+            _ = std.c.close(fd);
+        };
     }
 
     fn notify(self: *Intake) void {
@@ -1216,11 +1218,10 @@ fn serveOpened(
     const retention_entries = try pages.mapZeroed(output_retention.Entry, retention_capacity);
     defer pages.unmapZeroed(retention_entries);
     const intake_wake = try Intake.openIntakeWake();
-    var intake_wake_owned = true;
-    defer if (intake_wake_owned) for (intake_wake) |fd| {
+    defer for (intake_wake) |fd| {
         _ = std.c.close(fd);
     };
-    var lifecycle: server_host.Lifecycle = .init(io, lease, settings.execution.paused.value, intake_wake[1], storage.redoFlag());
+    var lifecycle: server_host.Lifecycle = .initServing(io, lease, settings.execution.paused.value, intake_wake, storage.redoFlag());
     var probes: server_host.Probes = .init(io, hooks);
     var execution_state: execution_owner.Execution = undefined;
     var allowance_diagnostic: server_host.AllowanceDiagnostic = .{};
@@ -1293,8 +1294,7 @@ fn serveOpened(
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
-    intake_wake_owned = false;
-    defer intake.deinit();
+    defer intake.deinit(.host);
     intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value, &open_lines);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
@@ -1339,6 +1339,7 @@ fn serveOpened(
             unbind(endpoint);
         }
         _ = lifecycle.advance(.ending);
+        lifecycle.wakeDispatch();
         execution_thread.join();
         if (comptime test_pause.enabled) pause_owner.close();
     }
@@ -2120,35 +2121,24 @@ fn sendRequest(fd: c_int, buffer: []u8, instance: []const u8, frame: []const u8)
 }
 
 const LineDispatchWait = struct {
-    threaded: std.Io.Threaded = .init_single_threaded,
     intake: *Intake,
     service_result: anyerror!void = {},
 
     fn run(host: *Fixture, state: *execution_owner.Execution, intake: *Intake) !void {
         var wait: LineDispatchWait = .{ .intake = intake };
-        const base_io = wait.threaded.io();
-        var vtable = base_io.vtable.*;
-        vtable.futexWait = futexWait;
-        const lifecycle_io = host.lifecycle.io;
-        host.lifecycle.io = .{ .userdata = base_io.userdata, .vtable = &vtable };
-        defer host.lifecycle.io = lifecycle_io;
+        host.lifecycle.testing_wait = .{ .context = &wait, .run = service };
+        defer host.lifecycle.testing_wait = null;
         var settings = server_execution.testing_parts.settingsOf(host);
         settings.catalog_url = .off;
         executionMain(server_execution.testing_parts.sharedOf(host), settings, state);
         return wait.service_result;
     }
 
-    fn futexWait(userdata: ?*anyopaque, word: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
-        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
-        const self: *LineDispatchWait = @fieldParentPtr("threaded", threaded);
-        const lifecycle = self.intake.lifecycle;
-        if (word != @as(*const u32, @ptrCast(lifecycle.dispatchWake().event))) {
-            return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
-        }
+    fn service(context: *anyopaque) void {
+        const self: *LineDispatchWait = @ptrCast(@alignCast(context));
         self.intake.store.settle() catch return;
         self.service_result = passLines(self.intake, 0);
-        _ = lifecycle.advance(.ending);
-        return error.Canceled;
+        _ = self.intake.lifecycle.advance(.ending);
     }
 };
 
@@ -3111,7 +3101,7 @@ test "intake teardown releases healthy peers before retrying retained scratch" {
     var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), null, &replies);
     intake.wake = try Intake.openIntakeWake();
     {
-        defer intake.deinit();
+        defer intake.deinit(.intake);
         for (0..2) |_| {
             var sockets: [2]c_int = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
@@ -3336,7 +3326,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
         return err;
     };
     var intake_owned = true;
-    defer if (intake_owned) intake.deinit();
+    defer if (intake_owned) intake.deinit(.intake);
     var sockets: [100][2]std.posix.fd_t = undefined;
     var count: usize = 0;
     defer {
@@ -3356,7 +3346,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 100), intake.exchanges.items.len);
-    intake.deinit();
+    intake.deinit(.intake);
     intake_owned = false;
     for (sockets) |pair| {
         try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(pair[0], std.c.F.GETFL));
@@ -3430,7 +3420,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
                     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &intake.wake));
                     try setNonblocking(intake.wake[0]);
-                    defer intake.deinit();
+                    defer intake.deinit(.intake);
                     var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
                     var open = true;
                     defer if (open) listener.deinit(io);
@@ -3590,7 +3580,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
             for (wake) |fd| _ = std.c.close(fd);
             return err;
         };
-        defer intake.deinit();
+        defer intake.deinit(.intake);
         var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
         const partial_header = try address.connect(std.testing.io);
         defer partial_header.socket.close(std.testing.io);
@@ -5537,4 +5527,23 @@ test "MCP management runs on the control worker" {
     try std.testing.expectEqual(protocol.Kind.mcp_manage, route.kind());
     try std.testing.expect(route.isControl());
     try std.testing.expect(!Route.atomicOnly(route));
+}
+
+test "dispatch wake and intake use independent directions of the Host socket pair" {
+    const pair = try Intake.openIntakeWake();
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    const Wake = @import("DispatchWake.zig");
+    var dispatch: Wake = .fromIntake(pair);
+    var interest = dispatch.waitUntil(Wake.nowNs());
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(pair[1], "x", 1));
+    try std.testing.expect(!try interest.poll());
+    dispatch.signal();
+    try std.testing.expect(try interest.poll());
+    dispatch.reset();
+    try std.testing.expect(!try interest.poll());
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 1), std.c.read(pair[0], &byte, 1));
+    try std.testing.expectEqual(@as(u8, 'x'), byte[0]);
 }

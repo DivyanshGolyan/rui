@@ -1,3 +1,4 @@
+const DispatchWake = @import("../DispatchWake.zig");
 const opening = @import("opening.zig");
 const action_domain = @import("domain/action.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
@@ -2372,9 +2373,10 @@ fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void 
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
-    var wake: std.Io.Event = .unset;
-    storage.commitWake().store(&wake, .release);
-    defer storage.commitWake().store(null, .release);
+    var wake: DispatchWake = .{};
+    var registration: Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), wake.sender());
+    defer storage.detachDispatch(&registration);
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expect(!wake.isSet());
     _ = try configureTestSession(&storage, "wake-config");

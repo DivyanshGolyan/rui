@@ -1,3 +1,4 @@
+const DispatchWake = @import("../DispatchWake.zig");
 const store_slice = @import("../store_slice.zig");
 const K = @import("build_options").store_lanes;
 comptime {
@@ -797,12 +798,60 @@ pub const Store = struct {
 
     pub fn peerCommitted(self: *Store) void {
         self.mailState().notice_pending.store(true, .release);
-        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+        self.notifyDispatch(null);
     }
 
-    pub fn commitWake(self: *Store) *std.atomic.Value(?*std.Io.Event) {
+    pub const WaitingLane = Lane;
+
+    pub fn awaitDispatch(waiting: []const *WaitingLane, wait: DispatchWake.Wait) void {
+        var pending: [K]*Mysql = undefined;
+        for (waiting, pending[0..waiting.len]) |lane, *slot| slot.* = &lane.engine.mysql;
+        Mysql.awaitDispatch(pending[0..waiting.len], wait);
+    }
+
+    pub const DispatchRegistration = struct {
+        owned: [K]bool = @splat(false),
+        sender: DispatchWake.Sender,
+        next: ?*DispatchRegistration,
+    };
+
+    pub fn attachDispatch(self: *Store, entry: *DispatchRegistration, owned: []const Lane, sender: DispatchWake.Sender) void {
+        const list = self.commitWakes();
+        const head = list.lock(self.io);
+        defer list.unlock(self.io);
+        entry.* = .{ .sender = sender, .next = head.* };
+        for (owned) |*lane| {
+            std.debug.assert(lane.host == self);
+            entry.owned[lane.index] = true;
+        }
+        head.* = entry;
+    }
+
+    pub fn detachDispatch(self: *Store, entry: *DispatchRegistration) void {
+        const list = self.commitWakes();
+        var link = list.lock(self.io);
+        defer list.unlock(self.io);
+        while (link.*) |current| : (link = &current.next) {
+            if (entry == current) {
+                link.* = current.next;
+                return;
+            }
+        }
+        unreachable;
+    }
+
+    fn notifyDispatch(self: *Store, lane: ?*const Lane) void {
+        const list = self.commitWakes();
+        var cursor = list.lock(self.io).*;
+        defer list.unlock(self.io);
+        while (cursor) |entry| : (cursor = entry.next) {
+            if (lane == null or entry.owned[lane.?.index]) entry.sender.signal();
+        }
+    }
+
+    fn commitWakes(self: *Store) *Guarded(?*DispatchRegistration) {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        return &owned.commit_wake;
+        return &owned.commit_wakes;
     }
 
     pub fn commitSubscriber(self: *Store) *std.atomic.Value(?*const CommitSubscriber) {
@@ -831,7 +880,7 @@ pub const Store = struct {
         advanceRecorded(stamps[0..active.len], lane.index, touched, generation);
         for (active, stamps[0..active.len]) |*candidate, stamp| candidate.recorded = stamp;
         self.unlockChanges();
-        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+        self.notifyDispatch(null);
         return .{ .generation = generation, .previous = previous };
     }
 
@@ -1168,8 +1217,8 @@ pub const Store = struct {
     }
 
     fn landedWoken(context: *anyopaque) void {
-        const self = Lane.fromContext(context).host;
-        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+        const lane = Lane.fromContext(context);
+        lane.host.notifyDispatch(if (lane.host.isFenced()) null else lane);
     }
 
     fn landedFailed(context: *anyopaque, err: anyerror) void {
@@ -4562,7 +4611,7 @@ pub const Lane = struct {
             break :confirmed lane.recorded;
         };
         lane.syncer.landGroup(.{ .serial = cut.serial, .generation = confirmed }, if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
-        if (lane.host.commitWake().load(.acquire)) |wake| wake.set(lane.host.io);
+        lane.host.notifyDispatch(lane);
     }
 
     fn releaseBulkMemory(lane: *Lane, at: enum { saved, batch_finished }) void {
@@ -4637,7 +4686,7 @@ const OutOfLine = struct {
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
     staged_writes: std.atomic.Value(u64) = .init(0),
-    commit_wake: std.atomic.Value(?*std.Io.Event),
+    commit_wakes: Guarded(?*Store.DispatchRegistration),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     settled_generation: std.atomic.Value(u64),
     loss: HostLoss,
@@ -4724,7 +4773,7 @@ fn createRing(count: u8) error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.staged_writes = .init(0);
-    owned.commit_wake = .init(null);
+    owned.commit_wakes = .init(null);
     owned.commit_subscriber = .init(null);
     owned.settled_generation = .init(0);
     owned.loss = .{};
@@ -5637,6 +5686,53 @@ test "a commit advances only the lanes whose chats it touched" {
 test "L1 L13b a Host opens every compiled lane on MySQL and one on SQLite" {
     try std.testing.expectEqual(K, hostLanes(true));
     try std.testing.expectEqual(@as(u8, 1), hostLanes(false));
+}
+
+test "dispatch wake registrations share commits, own lane completions and detach in either order" {
+    for (0..2) |first| {
+        var storage: Store = .{ .mail = undefined, .io = std.testing.io, .selector = .{}, .changes = try createRing(@min(K, 2)) };
+        defer destroyRing(storage.changes);
+        const active = storage.lanes();
+        for (active, 0..) |*lane, index| {
+            lane.* = .{ .host = &storage, .index = @intCast(index), .engine = .{ .sqlite = undefined }, .syncer = Store.laneSyncer(lane, storage.io) };
+        }
+        var wakes: [2]DispatchWake = .{ .{}, .{} };
+        var registrations: [2]Store.DispatchRegistration = undefined;
+        storage.attachDispatch(&registrations[0], active[0..1], wakes[0].sender());
+        storage.attachDispatch(&registrations[1], active[1..], wakes[1].sender());
+        storage.peerCommitted();
+        for (&wakes) |*wake| {
+            try std.testing.expect(wake.isSet());
+            wake.reset();
+        }
+        _ = Store.recordCommit(&active[0], &change_ring.Touched{ .everything = true }, null);
+        for (&wakes) |*wake| {
+            try std.testing.expect(wake.isSet());
+            wake.reset();
+        }
+        for (active, 0..) |*lane, index| {
+            Store.landedWoken(lane);
+            try std.testing.expect(wakes[index].isSet() and !wakes[1 - index].isSet());
+            wakes[index].reset();
+            _ = lane.syncer.askHeld();
+            lane.landGroupTickets(lane.syncer.capture());
+            try std.testing.expect(wakes[index].isSet() and !wakes[1 - index].isSet());
+            wakes[index].reset();
+        }
+        try std.testing.expectEqual(error.StoreFenced, fence(&storage, error.StoreFenced));
+        Store.landedWoken(&active[0]);
+        for (&wakes) |*wake| {
+            try std.testing.expect(wake.isSet());
+            wake.reset();
+        }
+        storage.detachDispatch(&registrations[first]);
+        storage.peerCommitted();
+        try std.testing.expect(!wakes[first].isSet() and wakes[1 - first].isSet());
+        wakes[1 - first].reset();
+        storage.detachDispatch(&registrations[1 - first]);
+        storage.peerCommitted();
+        try std.testing.expect(!wakes[0].isSet() and !wakes[1].isSet());
+    }
 }
 
 test "L1 L14 lanes returns the active lanes only" {

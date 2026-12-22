@@ -35,11 +35,12 @@ def revisions(head, base, test):
 
 
 def store_test(head, test, results, name, socket, password):
-    mysql_server.start(name, socket, password, '--network', 'none', command=mysql_server.UNIT_SERVER_COMMAND)
-    mysql_server.wait_ready(name)
+    port, ca = mysql_server.start_tls(name, socket, password, '--env', 'MYSQL_ROOT_HOST=%',
+                                      command=mysql_server.UNIT_SERVER_COMMAND)
     record = results / 'mysql.txt'
     env = {**os.environ, live_engines.REQUIRE: 'sqlite,mysql', live_engines.MYSQL_SOCKET: mysql_server.socket_path(socket),
-           live_engines.MYSQL_ROOT_PASSWORD: password, live_engines.MYSQL_RECORD: str(record)}
+           live_engines.MYSQL_ROOT_PASSWORD: password, live_engines.MYSQL_RECORD: str(record),
+           live_engines.MYSQL_PORT: port, live_engines.MYSQL_CA: ca}
     subprocess.run(['zig', 'build', 'test-store', '-j1', '--summary', 'all', f'-Dtest-filter={test}'],
                    cwd=head, env=env, check=True)
     check_record(record)
