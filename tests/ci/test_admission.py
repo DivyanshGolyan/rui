@@ -1255,7 +1255,7 @@ class PromoteJobGraphTest(unittest.TestCase):
         website = job(text, 'website')
         self.assertIn('continue-on-error: true', website)
         self.assertIn('environment: website', website)
-        self.assertIn('GH_TOKEN: ${{ secrets.WEBSITE_ACTIONS_TOKEN }}', website)
+        self.assertIn('GH_TOKEN: ${{ secrets.WEBSITE_ACTIONS_TOKENS }}', website)
         start = 'workflow run browser-trial.yml --repo DivyanshGolyan/ruicode.com --ref main -f publish=true'
         for status in (0, 1):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
