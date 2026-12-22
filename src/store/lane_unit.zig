@@ -7,7 +7,32 @@ const admission = @import("domain/model_admission.zig");
 const history = @import("domain/historical.zig");
 const Step = core.SetItem;
 const Client = core.LaneLoan;
-const Submit = @import("domain/command.zig").SubmitMessage;
+const commands = @import("domain/command.zig");
+
+fn Writing(comptime T: type) type {
+    return struct {
+        const operation: Client.Operation = T.client_operation;
+        job: *core.Mutation(T),
+        t: T,
+        run: transition.Run(T),
+
+        fn finish(w: *@This(), lane: *Lane, step: Step) void {
+            const answer = w.run.setAnswer(step);
+            if (T.Result == void) return lane.finishLoan(&w.job.loan, answer);
+            w.job.reply = Store.noteControl(lane, answer catch .infrastructure_failure);
+            lane.finishLoan(&w.job.loan, {});
+        }
+    };
+}
+
+const Mutation = union(enum) {
+    message: Writing(commands.SubmitMessage),
+    configure: Writing(commands.Configure),
+    stop: Writing(commands.StopSession),
+    archive: Writing(commands.ArchiveSession),
+    interrupt: Writing(commands.InterruptModel),
+    permission: Writing(commands.DecidePermission),
+};
 const transition = @import("transition.zig");
 const action = @import("domain/action.zig");
 
@@ -107,7 +132,8 @@ pub const Unit = struct {
     const Work = union(enum) {
         survey: Survey,
         preflight: struct { caller: *Client, entry: core.Entry, reader: @import("access.zig").EdgeAccess(.read, error{}) },
-        message: struct { caller: *Client, t: Submit, run: transition.Run(Submit) },
+        mutation: Mutation,
+        read: struct { t: core.LaneRead.Query, run: transition.Run(core.LaneRead.Query) },
         bash: Bash,
         arguments: Arguments,
         admission: Admission,
@@ -168,7 +194,7 @@ pub const Unit = struct {
         assert(u.idle());
         return switch (u.work) {
             .survey => |*s| .{ .survey = s.result },
-            .preflight, .message => .client,
+            .preflight, .mutation, .read => .client,
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .admission => |*a| .{ .admission = .{ .saved = a.slot.admitted[0..a.slot.n], .result = a.slot.result, .fallback = a.slot.fallback } },
             .page, .seal, .query => .page,
@@ -215,30 +241,54 @@ pub const Unit = struct {
         const db = lane.host;
         const caller = lane.takeLoan() orelse return false;
         switch (caller.kind) {
-            .message => {
-                const job: *core.LaneMessage = @fieldParentPtr("loan", caller);
-                u.select(.message);
-                u.work.message.caller = caller;
-                const m = &u.work.message;
-                u.beginStep(m.run.setItem(lane, &m.t, &job.input, job.faults));
+            .read => {
+                u.select(.read);
+                const query = &u.work.read;
+                query.t = .{ .job = @fieldParentPtr("loan", caller) };
+                u.beginStep(query.run.readItem(lane, &query.t));
             },
-            .preflight => {
-                const query: *Store.PreflightRead = @fieldParentPtr("loan", caller);
-                assert(db.bindToRef(query.session) == lane);
+            inline else => |kind| u.beginMutation(kind, caller),
+            .permission, .preflight, .report => {
+                if (caller.kind == .permission) {
+                    const decision: *core.Mutation(commands.DecidePermission) = @fieldParentPtr("loan", caller);
+                    if (decision.input.target != null) {
+                        u.beginMutation(.permission, caller);
+                        return true;
+                    }
+                }
                 u.select(.preflight);
                 const pre = &u.work.preflight;
                 pre.caller = caller;
                 pre.entry = core.enter(lane, .none) catch |err| {
-                    caller.finish(db.io, err);
+                    lane.finishLoan(caller, err);
                     return true;
                 };
                 pre.reader.initResumable(&pre.entry);
-                query.queue(&pre.reader);
+                if (caller.kind == .permission) {
+                    const decision: *core.Mutation(commands.DecidePermission) = @fieldParentPtr("loan", caller);
+                    _ = commands.queuePermissionTarget(&pre.reader, decision.input.command, &decision.input.target);
+                } else if (caller.kind == .report) {
+                    const report: *@import("domain/session_report_read.zig").CurrentPage = @fieldParentPtr("loan", caller);
+                    report.start(&pre.reader);
+                } else {
+                    const query: *Store.PreflightRead = @fieldParentPtr("loan", caller);
+                    assert(db.bindToRef(query.session) == lane);
+                    query.queue(&pre.reader);
+                }
                 pre.reader.sendRound();
                 u.enterPhase(.preflight);
             },
         }
         return true;
+    }
+
+    fn beginMutation(u: *Unit, comptime kind: Client.Operation, caller: *Client) void {
+        u.select(.mutation);
+        u.work.mutation = @unionInit(Mutation, @tagName(kind), undefined);
+        const w = &@field(u.work.mutation, @tagName(kind));
+        comptime assert(@TypeOf(w.*).operation == kind);
+        w.job = @fieldParentPtr("loan", caller);
+        u.beginStep(w.run.setItem(u.lane, &w.t, &w.job.input, w.job.faults));
     }
 
     pub fn readArguments(u: *Unit, source: *ContentReader, start: u64, into: []u8) !void {
@@ -339,7 +389,7 @@ pub const Unit = struct {
 
     fn beginStep(u: *Unit, step: Step) void {
         assert(step.context == @as(*anyopaque, u.lane));
-        if (u.work != .page and u.work != .query) Lane.startBatch(u.lane);
+        if (u.work != .page and u.work != .query and u.work != .read) Lane.startBatch(u.lane);
         u.step = step;
         u.step.began = u.step.begin(&u.step);
         u.enterPhase(.running);
@@ -394,20 +444,44 @@ pub const Unit = struct {
         if (u.phase == .preflight) {
             const pre = &u.work.preflight;
             if (!pre.reader.answered()) return false;
-            const checked = pre.entry.finish(error{}, pre.reader.receiveRound());
+            const checked: anyerror!void = if (pre.caller.kind == .report) check: {
+                const report: *@import("domain/session_report_read.zig").CurrentPage = @fieldParentPtr("loan", pre.caller);
+                const more = pre.entry.finishSessionRead(error{ OutOfMemory, PartsPressureRequired, ReportScratchExhausted }, report.receive(&pre.reader));
+                if (more) |done| {
+                    if (!done) {
+                        pre.reader.sendRound();
+                        return false;
+                    }
+                    break :check {};
+                } else |err| break :check err;
+            } else pre.entry.finish(error{}, pre.reader.receiveRound());
             pre.reader.deinit();
             pre.entry.release();
             u.enterPhase(.idle);
-            pre.caller.finish(lane.host.io, checked);
+            if (pre.caller.kind == .permission) {
+                checked catch |err| {
+                    lane.finishLoan(pre.caller, err);
+                    return true;
+                };
+                const decision: *core.Mutation(commands.DecidePermission) = @fieldParentPtr("loan", pre.caller);
+                if (!std.mem.eql(u8, decision.input.ownerRef(), decision.input.command.session.slice())) {
+                    lane.finishLoan(pre.caller, error.PermissionRedirect);
+                    return true;
+                }
+                u.beginMutation(.permission, pre.caller);
+                return false;
+            }
+            lane.finishLoan(pre.caller, checked);
             return true;
         }
         var executor: core.BatchExecutor = .{ .lane = lane };
         if (u.phase == .running) {
             if (step.began and !step.advance(step.run)) return false;
             step.end(step);
-            if (u.work == .page or u.work == .query) {
+            if (u.work == .page or u.work == .query or u.work == .read) {
                 step.completion = .{ .accepted = null };
                 u.enterPhase(.idle);
+                if (u.work == .read) lane.finishLoan(&u.work.read.t.job.loan, u.work.read.run.answer);
                 return true;
             }
             u.group = executor.beginGroup(null, .pass_idle, &u.closing);
@@ -430,7 +504,9 @@ pub const Unit = struct {
             .model => |*m| {
                 if (m.run.setAnswer(step.*) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.input.binding.session);
             },
-            .message => |*m| m.caller.finish(lane.host.io, m.run.setAnswer(step.*)),
+            .mutation => |*mutation| switch (mutation.*) {
+                inline else => |*w| w.finish(lane, step.*),
+            },
             .admission => |*a| {
                 const slot = &a.slot;
                 for (slot.inputs[0..slot.width]) |*input| {

@@ -397,7 +397,7 @@ const Intake = struct {
             self.header = try HeaderReader.parseFields(self.header_bytes.items, self.route.?);
             if (self.route == .unsupported_control) return error.UnsupportedControl;
             if (!self.owner.replies.supportsGeneralRequests()) switch (self.route.?) {
-                .message, .host_info, .host_pause, .host_stop => {},
+                .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect, .host_info, .host_pause, .host_stop => {},
                 else => return error.UnsupportedMultiLaneRequest,
             };
             if (self.route == .line) {
