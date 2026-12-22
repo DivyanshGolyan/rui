@@ -177,11 +177,19 @@ pub const Queue = struct {
     }
 
     pub noinline fn writeWithCompletion(self: *Queue, comptime body: anytype, context: Context(body), args: anytype, completion: ?*Completion) Answer(body) {
+        return self.writeJob(body, context, args, completion, false);
+    }
+
+    pub fn writeOwned(self: *Queue, comptime body: anytype, context: Context(body), args: anytype, completion: ?*Completion) Answer(body) {
+        return self.writeJob(body, context, args, completion, true);
+    }
+
+    noinline fn writeJob(self: *Queue, comptime body: anytype, context: Context(body), args: anytype, completion: ?*Completion, own: bool) Answer(body) {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
         const Request = Write(body, @TypeOf(args));
         var request: Request = .{
-            .job = .{ .context = context, .run = Request.run, .own = false, .defers = self.defers() },
+            .job = .{ .context = context, .run = Request.run, .own = own, .defers = self.defers() },
             .args = args,
         };
         if (self.take(&request.job)) {
@@ -261,7 +269,7 @@ pub const Queue = struct {
         }
         while (true) {
             const context = if (batched) |last| last.context else null;
-            const closed = if (context) |active| self.batch.closed(active) else false;
+            const closed = if (batched) |last| last.own or self.batch.closed(last.context.?) else false;
             self.mutex.lockUncancelable(self.io);
             const next = self.head;
             if (next) |job| if (!job.own and (self.batch.offline == null or self.batch.offline.?(job.context.?)) and ran < drain_limit and !closed and (context == null or context == job.context)) {

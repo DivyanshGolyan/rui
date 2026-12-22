@@ -37,7 +37,7 @@ pub const Limits = struct {
     }
 };
 
-const door_bytes = 256 * 1024;
+const door_bytes = store.AgentsMdCandidate.door_bytes;
 
 pub fn bashLimits(io: std.Io) Limits {
     return .{ .bytes = door_bytes, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
@@ -74,6 +74,13 @@ fn reread(arena: Allocator, io: std.Io, directory: []const u8) !?[]const u8 {
 }
 
 const query_batch = 256;
+
+pub fn hasGoverningFile(arena: Allocator, io: std.Io, paths: []const []const u8) !bool {
+    for (try governingDirectories(arena, io, paths)) |directory| {
+        if (try holdsFile(arena, io, directory)) return true;
+    }
+    return false;
+}
 
 pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8, places: ?[]const []const u8, limits: Limits) !?[]const store.AgentsMdCandidate {
     const query = try arena.create(store.Store.AgentsMdQuery);

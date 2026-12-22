@@ -429,7 +429,7 @@ pub const SubmitMessage = struct {
     }
     pub fn owner(t: *const SubmitMessage) transition.Owner {
         if (t.input.plan) |plan| return transition.ownerOf(&plan.selected.sender.ref);
-        return transition.ownerOf(t.input.command.session.slice());
+        return transition.ownerOf(t.input.sessionRef());
     }
     pub const begin: ?rounds.At = .facts;
     pub const Input = struct {
@@ -445,6 +445,10 @@ pub const SubmitMessage = struct {
         reply: *MessageReply,
         receipt: ?*command_reply.CreationConfiguration,
         import_step: ?*const history_import_domain.Step = null,
+
+        pub fn sessionRef(input: *const Input) []const u8 {
+            return input.command.session.slice();
+        }
     };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.none;

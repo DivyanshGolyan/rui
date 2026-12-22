@@ -2374,8 +2374,9 @@ fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void 
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     defer storage.close() catch unreachable;
     var wake: DispatchWake = .{};
-    storage.setCommitWake(wake.sender());
-    defer storage.setCommitWake(null);
+    var registration: Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), wake.sender());
+    defer storage.detachDispatch(&registration);
     _ = try storage.dispatchWork(false, .{ .free_credit = .one, .mcp_open = true });
     try std.testing.expect(!wake.isSet());
     _ = try configureTestSession(&storage, "wake-config");

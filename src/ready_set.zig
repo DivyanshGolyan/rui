@@ -210,6 +210,10 @@ pub const ReadySet = struct {
         return set.retrying_ids.len > 0;
     }
 
+    pub fn retrySessions(set: *const ReadySet) []const Id {
+        return set.retrying_ids.slice();
+    }
+
     pub fn retryWaiting(set: *const ReadySet) bool {
         for (set.retries.slice()) |waiting| if (waiting.due_at_ms > 0) return true;
         return false;

@@ -18,7 +18,7 @@ const Binder = Store.Binder;
 
 pub const driver: @FieldType(Store, "mail") = .{
     .configure = Producer(commands.Configure).submit,
-    .submit_message = Producer(commands.SubmitMessage).submit,
+    .submit_message = submitMessage,
     .start_agent = Producer(commands.StartAgent).submit,
     .poll = poll,
     .finish_parked = mail_round.finishParked,
@@ -100,6 +100,15 @@ fn configureHeld(lane: *Lane, input: commands.Configure.Input, faults: core.Faul
     return transition.apply(lane, commands.Configure, forHost(lane.host, input), faults);
 }
 
+fn submitMessage(db: *Store, dispatch: Store.MessageDispatch, input: commands.SubmitMessage.Input, faults: core.Faults) !void {
+    if (db.lanes().len > 1) {
+        const session = input.sessionRef();
+        var client: core.LaneMessage = .{ .input = forHost(db, input), .faults = faults };
+        if (try db.bindToRef(session).post(&client.loan, session, dispatch)) return;
+    }
+    return Producer(commands.SubmitMessage).submit(db, input, faults);
+}
+
 fn submitMessageWithModelHeld(lane: *Lane, input: commands.SubmitMessage.Input, faults: core.Faults) !commands.SubmitMessage.Result {
     return transition.apply(lane, commands.SubmitMessage, forHost(lane.host, input), faults);
 }
@@ -146,10 +155,6 @@ fn Producer(comptime T: type) type {
             var buffer: [128]u8 = undefined;
             const submission = submissionFor(T, input, &buffer);
             const lane = try destination(db, input, submission);
-            if (T == commands.SubmitMessage and db.lanes().len > 1) {
-                var client: core.LaneMessage = .{ .input = forHost(db, input), .faults = faults };
-                if (try lane.post(&client.loan, input.command.session.slice())) return;
-            }
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             const seat = &db.mailState().seat;
             const observed = !db.queue().defers();

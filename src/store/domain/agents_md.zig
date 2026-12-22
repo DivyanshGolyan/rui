@@ -11,6 +11,7 @@ const workspace_path = @import("../../workspace_path.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 
 pub const Candidate = struct {
+    pub const door_bytes = 256 * 1024;
     directory: []const u8,
     text: []const u8,
 
@@ -166,10 +167,25 @@ pub const Saving = struct {
     }
 
     pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !bool {
+        return saving.saveBounded(a, faults, null);
+    }
+
+    pub fn saveBounded(saving: *Saving, a: anytype, faults: store_core.Faults, unshown_bytes: ?*usize) !bool {
+        if (unshown_bytes) |bytes| {
+            if (saving.found != null) {
+                saving.next += 1;
+                return true;
+            }
+            if (bytes.* != 0 and saving.body.length > Candidate.door_bytes -| bytes.*) {
+                saving.next = @intCast(saving.candidates.len);
+                return true;
+            }
+        }
         const capture = switch (try saving.importNext(a, faults)) {
             .more => return false,
             .done => |result| result orelse return true,
         };
+        if (unshown_bytes) |bytes| bytes.* += @intCast(capture.bytes);
         try insert(a, saving.session.?, capture.name_or_directory, capture.content_id, capture.bytes);
         return true;
     }

@@ -97,14 +97,15 @@ pub const Text = union(enum) {
 };
 
 pub fn prepareMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8) !*PreparedMessage {
-    return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, .{ .field = &command.text });
+    return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, .{ .field = &command.text }, .direct);
 }
 
-pub fn prepareMessageParts(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, loan: @import("InputCapture.zig").Loan) !*PreparedMessage {
-    return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, .{ .parts = loan });
+pub fn prepareHostMessage(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, loan: ?@import("InputCapture.zig").Loan) !*PreparedMessage {
+    const text: Text = if (loan) |parts| .{ .parts = parts } else .{ .field = &command.text };
+    return prepareMessageInput(allocator, scratch_allocator, io, store, command, home, text, .host);
 }
 
-fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, text: Text) !*PreparedMessage {
+fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, text: Text, dispatch: storage.Store.MessageDispatch) !*PreparedMessage {
     const prepared = try allocator.create(PreparedMessage);
     prepared.* = .{};
     if (command.configuration) |*configuration| {
@@ -114,9 +115,13 @@ fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.
         prepared.* = try prepareCreation(allocator, scratch_allocator, io, creationWorkspace(configuration, inherited), home, text);
     } else {
         var workspace: protocol.Bounded(protocol.max_workspace_bytes) = .{ .len = 0 };
-        switch (try store.messagePreflight(command.key.slice(), command.session.slice(), &workspace)) {
+        switch (try store.preflightMessage(dispatch, command.key.slice(), command.session.slice(), &workspace)) {
             .replay, .session_gone => return prepared,
             .fresh => {},
+        }
+        if (dispatch == .host and store.lanes().len > 1) {
+            if (try agents_md_chain.hasGoverningFile(allocator, io, &.{workspace.slice()}) or try referencesSkill(allocator, io, text)) return error.UnsupportedMultiLaneCapture;
+            return prepared;
         }
         prepared.captured = try bindAt(allocator, io, store, command.session.slice(), &.{workspace.slice()}, text);
     }
@@ -137,9 +142,7 @@ pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, s
 
 fn bindAt(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, places: ?[]const []const u8, text: Text) !?storage.MessageCapture {
     const agents_md = try agents_md_chain.unshown(allocator, io, store, session, places, .{}) orelse return null;
-    var any: AnyReference = .{};
-    try eachReference(allocator, io, text, &any);
-    if (!any.found) return with(null, agents_md);
+    if (!try referencesSkill(allocator, io, text)) return with(null, agents_md);
     const skills = store.readSkills(allocator, session) catch |err| switch (err) {
         error.SessionNotFound => return null,
         else => return err,
@@ -177,6 +180,12 @@ pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog
 fn bindFailure(allocator: std.mem.Allocator, name: []const u8, err: anyerror) !storage.MessageSkillFailure {
     const failure = try readFailure(storage.MessageSkillFailure, allocator, name, err);
     return .{ .code = failure.code, .bytes = try std.fmt.allocPrint(allocator, "Rui could not read skill {s}: {s}.", .{ name, @errorName(err) }) };
+}
+
+fn referencesSkill(allocator: std.mem.Allocator, io: std.Io, text: Text) !bool {
+    var any: AnyReference = .{};
+    try eachReference(allocator, io, text, &any);
+    return any.found;
 }
 
 const AnyReference = struct {
