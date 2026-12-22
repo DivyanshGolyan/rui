@@ -116,9 +116,9 @@ def exercise(mysql, ready, diagnostics, root):
     diagnostics.borrower_census(time.monotonic() + 6, routes)
 
 
-def main():
+def main(url, client):
     rui = Path(sys.argv[1]).resolve()
-    mysql = loop_cost.Mysql(os.environ['RUI_MYSQL_URL'], os.environ['RUI_MYSQL_CLIENT'])
+    mysql = loop_cost.Mysql(url, client)
     with contextlib.ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         interface = stack.enter_context(tempfile.TemporaryDirectory(dir='/var/tmp'))
@@ -142,5 +142,6 @@ def main():
 
 
 if __name__ == '__main__':
+    server = [os.environ.get(name) for name in ('RUI_MYSQL_URL', 'RUI_MYSQL_CLIENT')]
     host_process.enter()
-    main()
+    main(*server)
