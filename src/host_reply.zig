@@ -495,7 +495,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     var full: [provider_route.max_served]provider_route.Entry = undefined;
     for (&full, 0..) |*entry, index| {
         const name = std.fmt.bufPrint(&connection_names[index], "c{d:0>15}", .{index}) catch unreachable;
-        entry.* = .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(&@as([connection.max_label_bytes]u8, @splat('L'))).?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
+        entry.* = .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(&@as([connection.max_label_bytes]u8, @splat('L'))).?, .route = .chatgpt_device, .formats = .{ .fixed = .{ .codec = .@"openai-responses/2", .web_search = true } } };
     }
     var host_info: protocol.ResponseBuffer = .{};
     const worst_info: HostInfo = .{ .store = &escaped_store, .instance = @splat(0xff), .active_capacity = max, .intake_capacity = max, .descriptor_soft_limit = max, .started_at = max, .custody_occupied = max, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };

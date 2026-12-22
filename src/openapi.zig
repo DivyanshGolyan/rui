@@ -1031,8 +1031,7 @@ pub const Document = struct {
         }, &.{"path"});
         var formats = try d.arrayOf(format);
         try formats.object.put(d.arena, "minItems", .{ .integer = 1 });
-        const matched = try d.object(.{ .type = Value{ .string = "string" }, .@"enum" = try d.array(&.{ .{ .string = "all" }, .{ .string = "native" } }) });
-        const assignment = try d.record(.{ .models = try d.anyOf(&.{ matched, try d.arrayOf(text) }), .family = family }, &.{});
+        const assignment = try d.record(.{ .models = try d.anyOf(&.{ try d.constant("all"), try d.arrayOf(text) }), .family = family }, &.{});
         const models = try d.record(.{
             .list = try d.enumeration(connection.Models.List, false),
             .allow = try d.arrayOf(text),

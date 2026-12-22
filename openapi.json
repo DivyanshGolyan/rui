@@ -6060,11 +6060,7 @@
                 "models": {
                   "anyOf": [
                     {
-                      "type": "string",
-                      "enum": [
-                        "all",
-                        "native"
-                      ]
+                      "const": "all"
                     },
                     {
                       "type": "array",

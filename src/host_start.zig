@@ -1151,7 +1151,7 @@ test "a saved sign-in endpoint resolves back to exactly the admitted URL" {
             },
         };
         var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-        const resolved = try served_connection.resolveOnly(&parsed, &url_buffer);
+        const resolved = try served_connection.resolveEndpoint(&parsed, parsed.only().?, &url_buffer);
         try std.testing.expectEqualStrings(endpoint, resolved.url);
     }
 }
@@ -1214,7 +1214,7 @@ fn servedOpenAi(init: std.process.Init, settings: *const hs.Settings, entry: *hs
         const served = &item.value;
         if (!std.mem.eql(u8, served.name.slice(), "openai")) continue;
         var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-        const resolved = served_connection.resolveOnly(served, &url_buffer) catch return error.ConnectionUnserved;
+        const resolved = served_connection.resolveEndpoint(served, served.only() orelse return error.ConnectionUnserved, &url_buffer) catch return error.ConnectionUnserved;
         entry.endpoint = .{};
         try entry.endpoint.?.text.set(resolved.url);
         if (std.meta.activeTag(served.access()) == .none) {
@@ -1563,12 +1563,11 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
         .sign_in, .none => "credential",
         .key => "key",
     };
-    var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-    const resolved = served_connection.resolveOnly(served, &url_buffer) catch |err| return connectionFailure(failure, name, field, err);
-    const fixture = hs.fixtureEndpoint(settings, resolved.url);
-    const presentation: providers.Connected.Presentation = .{
+    var urls: [std.enums.values(served_connection.Family).len][providers.Connected.max_url_bytes]u8 = undefined;
+    const fixture = hs.fixtureEndpoint(settings, served.base_url);
+    var presentation: providers.Connected.Presentation = .{
         .label = served.label,
-        .formats = .one(resolved),
+        .formats = .{},
         .list = switch (served.models.list) {
             .openai => .openai,
             .chatgpt_plan => .chatgpt_plan,
@@ -1576,6 +1575,10 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
             .catalog => null,
         },
     };
+    for (served.formats, 0..) |endpoint, index| {
+        const resolved = served_connection.resolveEndpoint(served, endpoint, &urls[index]) catch |err| return connectionFailure(failure, name, field, err);
+        presentation.formats.put(resolved);
+    }
     switch (access) {
         .sign_in => |kind| {
             var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;

@@ -1668,7 +1668,7 @@ const SignInRefusal = struct { field: []const u8, why: []const u8 };
 
 fn signInRefusal(settings: *const Settings, served: *const connection.Connection) ?SignInRefusal {
     var url_buffer: [2048]u8 = undefined;
-    const resolved = connection.resolveOnly(served, &url_buffer) catch return .{ .field = "base_url", .why = "does not name a usable endpoint" };
+    const resolved = connection.resolveEndpoint(served, served.only().?, &url_buffer) catch return .{ .field = "base_url", .why = "does not name a usable endpoint" };
     switch (served.credential) {
         .key => return if (served.models.list == .chatgpt_plan) .{ .field = "models.list", .why = "chatgpt_plan lists the models of a ChatGPT sign-in, not of a key" } else null,
         .oauth => |oauth| {

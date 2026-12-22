@@ -957,13 +957,27 @@ test "CM-67 host info reads each served connection's usage and account by its na
     usage.nameAccount(work, 0, "ada@example.com");
     usage.record(.{ .headers = .{ .binding = std.mem.zeroes(@FieldType(@import("provider.zig").AllowanceObservation, "binding")), .provider = work, .status = 200, .observed_at = 9, .primary = week, .secondary = .{} } });
     var served: provider_route.Served = .{};
-    try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true });
-    try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true });
+    try served.put(.{ .name = connection.Name.parse("codex").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = true } } });
+    try served.put(.{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .formats = .{ .fixed = .{ .codec = .@"openai-responses/2", .web_search = true } } });
     var facts: [2]protocol.UsageFact = undefined;
     factsOf(&usage, served.items(), &facts);
     try std.testing.expectEqualDeep(protocol.UsageFact{}, facts[0]);
     try std.testing.expectEqual(@as(u64, 9), facts[1].reading.?.observed_at);
     try std.testing.expectEqualStrings("ada@example.com", facts[1].account.slice());
+}
+
+fn modelListPolicy(name: connection.Name) connection.Connection {
+    return .{
+        .name = name,
+        .label = "Work",
+        .base_url = "https://work.example/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = false }},
+        .assign = &.{},
+        .models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null },
+    };
 }
 
 test "MRF-10 the model-list reply marks a model under the connection that refused it, a success clears the mark, and a newer epoch ends it" {
@@ -972,8 +986,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     const catalog = @import("model_catalog.zig");
     const work = connection.Name.parse("work").?;
     const home = connection.Name.parse("home").?;
-    var policy: connection.Connection = undefined;
-    policy.models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null };
+    const policy = modelListPolicy(work);
     var served: providers_module.Providers = .{};
     try served.table.set(work, .{ .policy = &policy, .formats = .testingResponses("https://work.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-work" } } });
     try served.table.set(home, .{ .policy = &policy, .formats = .testingResponses("https://home.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-home" } } });
@@ -1024,8 +1037,7 @@ test "a model-list render neither records nor clears a refusal, however often it
     const providers_module = @import("providers.zig");
     const catalog = @import("model_catalog.zig");
     const work = connection.Name.parse("work").?;
-    var policy: connection.Connection = undefined;
-    policy.models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null };
+    const policy = modelListPolicy(work);
     var served: providers_module.Providers = .{};
     try served.table.set(work, .{ .policy = &policy, .formats = .testingResponses("https://work.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-work" } } });
     var lists: ModelLists = .init(io, std.testing.allocator, &served);
