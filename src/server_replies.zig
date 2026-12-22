@@ -1911,8 +1911,8 @@ test "every accepted control publishes exactly one hint before reply handling" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: store_module.Store = undefined;
-    try store_module.testing.hostSchedule.open(&storage, &tmp);
-    defer store_module.testing.hostSchedule.close(&storage);
+    try store_module.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
     var covered: std.EnumSet(command_spec.CommandKind) = .empty;
     inline for (comptime std.meta.tags(command_spec.CommandKind)) |kind| {
         if (comptime !command_spec.spec(kind).is_control) continue;
