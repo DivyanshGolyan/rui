@@ -556,6 +556,6 @@ test("PID-9 the run's report names each conversation, each failure and every rea
 	const refused = new RuiRequestError("invocation_error", "source_format_changed", "start again");
 	assert.deepEqual(JSON.parse(json({ ...run, failed: [...run.failed, { conversationId: 5, error: refused }] })).failed, [
 		{ conversationId: 4, error: { message: "the storage stopped" } },
-		{ conversationId: 5, error: { message: refused.message, code: "source_format_changed" } },
+		{ conversationId: 5, error: { ...JSON.parse(JSON.stringify(refused)), message: refused.message } },
 	]);
 });

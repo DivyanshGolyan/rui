@@ -2,7 +2,6 @@
 
 import { pathToFileURL } from "node:url";
 
-import { RuiRequestError } from "../errors.ts";
 import { Rui, type ClientOptions, type HostSettings } from "../client.ts";
 import type { SessionCreate } from "../sessions.ts";
 import type { PiStorage } from "./storage.ts";
@@ -92,7 +91,7 @@ export function report(run: PiImportAll): string[] {
 
 export function json(run: PiImportAll): string {
 	const failed = run.failed.map(({ conversationId, error }) => ({
-		conversationId, error: { message: message(error), ...(error instanceof RuiRequestError ? { code: error.code } : {}) },
+		conversationId, error: error instanceof Error ? { ...error, message: error.message } : error,
 	}));
 	return JSON.stringify({ ...run, failed });
 }
