@@ -144,7 +144,7 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             discovered = try a.alloc(workflow.Run, @intCast(total));
             expected = total;
         }
-        const more = (try nextPage(a, reply.link, request, pr, watched.key.base_repo, page)) orelse return partial;
+        const more = (try nextPage(a, reply.link, request, pr, page)) orelse return partial;
         if (more != (count + rows.len < total) or (more and rows.len != watch.observation_page_size)) return partial;
         for (rows) |row| {
             const run = (workflow.Run.parse(a, row) catch |err| switch (err) {
@@ -229,7 +229,7 @@ fn candidates(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, watched: w
         const reply = (try reader.read(.{ .rest = request })) orelse return null;
         const rows = array(reply.value) orelse return null;
         if (rows.len > watch.observation_page_size) return null;
-        const more = (try nextPage(a, reply.link, request, pr, watched.key.base_repo, page)) orelse return null;
+        const more = (try nextPage(a, reply.link, request, pr, page)) orelse return null;
         if (more and rows.len != watch.observation_page_size) return null;
         if (page == 1) result = try a.alloc(workflow.Candidate, if (rows.len == watch.observation_page_size) max_rows else rows.len);
         for (rows) |row| {
@@ -322,12 +322,12 @@ fn matchesHead(value: Value, digest: watch.Digest) bool {
     return std.mem.eql(u8, &actual, &digest);
 }
 
-fn nextPage(a: std.mem.Allocator, header: ?[]const u8, request: requests.Rest, pr: watch.PrKey, base_repo: workflow.RepoId, current: usize) !?bool {
+fn nextPage(a: std.mem.Allocator, header: ?[]const u8, request: requests.Rest, pr: watch.PrKey, current: usize) !?bool {
     const link = header orelse return false;
     const path = request.path(a, pr) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
     defer a.free(path);
-    return rest_link.validate(link, path, @backingInt(base_repo), .{ .sequential = current }) catch null;
+    return rest_link.validate(link, path, .{ .sequential = current }) catch null;
 }

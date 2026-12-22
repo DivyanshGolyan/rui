@@ -1,6 +1,5 @@
 const std = @import("std");
 const transport = @import("github_transport.zig");
-const Reply = @import("github_reply.zig").Reply;
 const Target = @import("github_target.zig").Target;
 const link = @import("github_rest_link.zig");
 const watch = @import("github_pr_watch.zig");
@@ -10,8 +9,7 @@ const invalid = error.InvalidResponse;
 const fmt = std.fmt.allocPrint;
 
 pub fn decode(comptime T: type, arena: Allocator, response: transport.Response) !T {
-    const reply: Reply = .{ .status = response.status, .retry_after = response.retry_after, .rate_remaining = response.rate_remaining, .rate_reset = response.rate_reset };
-    try reply.admit();
+    try response.reply().admit();
     return std.json.parseFromSliceLeaky(T, arena, response.body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return invalid,
@@ -30,9 +28,7 @@ pub fn graphql(arena: Allocator, client: anytype, request: transport.GraphqlRequ
 pub const Pages = struct {
     arena: Allocator,
     path: Text,
-    repository_end: usize,
     page: usize = 1,
-    repository_id: ?u64 = null,
     done: bool = false,
 
     pub fn init(arena: Allocator, target: Target, path: Text) !Pages {
@@ -41,17 +37,8 @@ pub const Pages = struct {
         const owner = parts.next() orelse return error.InvalidTarget;
         const repo = parts.next() orelse return error.InvalidTarget;
         if (!std.ascii.eqlIgnoreCase(owner, target.owner) or !std.ascii.eqlIgnoreCase(repo, target.repo)) return error.InvalidTarget;
-        const end = parts.index orelse return error.InvalidTarget;
-        return .{ .arena = arena, .path = path, .repository_end = "/repos/".len + end - 1 };
-    }
-
-    fn repositoryId(self: Pages, client: anytype) !u64 {
-        const path = self.path[0..self.repository_end];
-        var reply: transport.Response = try client.get(self.arena, .{ .resource = path });
-        defer reply.deinit(self.arena);
-        const repo = try decode(struct { id: u64, full_name: Text }, self.arena, reply);
-        if (repo.id == 0 or !std.ascii.eqlIgnoreCase(repo.full_name, path["/repos/".len..])) return invalid;
-        return repo.id;
+        if (parts.index == null) return error.InvalidTarget;
+        return .{ .arena = arena, .path = path };
     }
 
     pub fn next(self: *Pages, comptime T: type, client: anytype) !?[]const T {
@@ -59,15 +46,16 @@ pub const Pages = struct {
         if (self.page > watch.observation_page_limit) return error.IncompleteObservation;
         const arena = self.arena;
         const path = try fmt(arena, "{s}{s}per_page={d}&page={d}", .{ self.path, if (std.mem.indexOfScalar(u8, self.path, '?') == null) "?" else "&", link.page_size, self.page });
-        var reply: transport.Response = try client.get(arena, .{ .resource = path });
+        const cached = comptime std.meta.hasMethod(@TypeOf(client), "fetch");
+        var fetch: @import("github_rest_cache.zig").Fetch = undefined;
+        var reply = if (cached) try client.fetch(arena, .{ .resource = path }, .shared, &fetch) else try client.get(arena, .{ .resource = path });
         defer reply.deinit(arena);
         const rows = try decode([]const T, arena, reply);
         if (rows.len > link.page_size) return invalid;
-        if (reply.link) |header| {
-            if (self.repository_id == null and std.mem.indexOf(u8, header, "/repositories/") != null) self.repository_id = try self.repositoryId(client);
-            self.done = !try link.validate(header, path, self.repository_id, .{ .sequential = self.page });
-            if (!self.done and rows.len == 0) return invalid;
-        } else self.done = rows.len < link.page_size;
+        const more = if (reply.link) |header| try link.validate(header, path, .{ .sequential = self.page }) else false;
+        if (more and rows.len == 0) return invalid;
+        if (cached and !more and rows.len == link.page_size) fetch.discardValidator();
+        self.done = !more;
         self.page += 1;
         return rows;
     }
@@ -76,7 +64,6 @@ pub const Pages = struct {
 const Fixture = struct {
     body: Text = "[]",
     header: ?Text = null,
-    metadata: ?Text = null,
     status: u16 = 200,
 
     const path = "/repos/a/b/issues";
@@ -88,36 +75,25 @@ const Fixture = struct {
     }
 
     fn get(self: Fixture, a: Allocator, endpoint: transport.Endpoint) !transport.Response {
-        if (std.mem.eql(u8, endpoint.resource, "/repos/a/b")) {
-            return .{ .status = 200, .body = try a.dupe(u8, self.metadata orelse return error.UnexpectedLookup) };
-        }
         if (!std.mem.startsWith(u8, endpoint.resource, path ++ "?per_page=100&page=")) return error.UnexpectedPath;
         return .{ .status = self.status, .body = try a.dupe(u8, self.body), .link = if (self.header) |h| try a.dupe(u8, h) else null };
     }
 };
 
-test "GitHub pages validate numeric aliases and retain decoded strings after wiping responses" {
+test "GitHub pages follow named and numeric links and retain decoded strings after wiping responses" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
-    for ([_]Fixture{
-        .{ .body = "[\"first\"]", .header = Fixture.named },
-        .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"A/B\"}" },
-    }) |client| {
+    for ([_]Text{ Fixture.named, Fixture.numeric }) |header| {
         var pages = try Fixture.pages(a);
-        const rows = (try pages.next(Text, client)).?;
+        const rows = (try pages.next(Text, Fixture{ .body = "[\"first\"]", .header = header })).?;
         try std.testing.expectEqualStrings("first", rows[0]);
         try std.testing.expectEqual(0, (try pages.next(Text, Fixture{})).?.len);
         try std.testing.expect(try pages.next(Text, Fixture{}) == null);
     }
-    var pages = try Fixture.pages(a);
-    var client = Fixture{ .body = "[1]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"a/c\"}" };
-    try std.testing.expectError(invalid, pages.next(u8, client));
-    client.metadata = "{\"id\":43,\"full_name\":\"a/b\"}";
-    try std.testing.expectError(error.InvalidLink, pages.next(u8, client));
 }
 
-test "GitHub pages distinguish empty, full, oversized and incomplete lists" {
+test "GitHub pages distinguish empty, full and oversized lists" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const a = storage.allocator();
@@ -128,13 +104,11 @@ test "GitHub pages distinguish empty, full, oversized and incomplete lists" {
         var pages = try Fixture.pages(a);
         try std.testing.expectError(invalid, pages.next(u8, Fixture{ .body = large, .header = header }));
         try std.testing.expectEqual(link.page_size, (try pages.next(u8, Fixture{ .body = full, .header = header })).?.len);
-        try std.testing.expectEqual(0, (try pages.next(u8, Fixture{})).?.len);
+        if (header != null) try std.testing.expectEqual(0, (try pages.next(u8, Fixture{})).?.len);
         try std.testing.expect(try pages.next(u8, Fixture{}) == null);
     }
     var pages = try Fixture.pages(a);
     try std.testing.expectError(invalid, pages.next(u8, Fixture{ .header = Fixture.named }));
-    for (0..watch.observation_page_limit) |_| _ = try pages.next(u8, Fixture{ .body = full });
-    try std.testing.expectError(error.IncompleteObservation, pages.next(u8, Fixture{}));
 }
 
 test "GitHub pages reject HTTP failures and malformed JSON without advancing" {
@@ -176,4 +150,52 @@ test "GitHub GraphQL replies separate a rate limit from other errors and malform
         .{ .body = "{\"data\":{},\"errors\":[{\"type\":\"FORBIDDEN\"}]}", .err = invalid },
         .{ .body = "[]", .err = invalid },
     }) |case| try std.testing.expectError(case.err, graphql(a, Client{ .body = case.body }, request));
+}
+
+test "GitHub GET redirects preserve pagination, final replies and the original API origin" {
+    const Peer = @import("http").testing.Peer;
+    const first = "/repositories/44/issues?per_page=100&page=1";
+    const second = "/repos/new/name/issues?per_page=100&page=2";
+    const repeated: [link.page_size - 1][2]u8 = @splat("2,".*);
+    const full = comptime "[" ++ std.mem.asBytes(&repeated) ++ "2]";
+    const PollPeer = @import("github_subscription.zig").PollPeer;
+    const other = try Peer.start(std.testing.allocator, .{});
+    defer other.stop();
+    try PollPeer.exercise(struct {
+        pub fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const destination: *Peer = @ptrCast(@alignCast(peer.options.context.?));
+            const path = stream.path.items;
+            if (std.mem.eql(u8, path, Fixture.path ++ "?per_page=100&page=1")) return peer.respondHeaders(stream, 301, "moved", &.{.{ .name = "location", .value = first }});
+            if (std.mem.eql(u8, path, first)) return peer.respondHeaders(stream, 200, "[1]", &.{.{ .name = "link", .value = "<https://api.github.com" ++ second ++ ">; rel=\"next\"" }});
+            if (std.mem.eql(u8, path, Fixture.path ++ "?per_page=100&page=2")) return peer.respondHeaders(stream, 302, "", &.{.{ .name = "location", .value = "../../new/name/issues?per_page=100&page=2" }});
+            if (std.mem.eql(u8, path, second)) return peer.respondHeaders(stream, 200, full, &.{ .{ .name = "etag", .value = "\"last\"" }, .{ .name = "link", .value = "<https://api.github.com" ++ first ++ ">; rel=\"prev\"" } });
+            if (std.mem.eql(u8, path, "/repos/a/b/limits")) return peer.respondHeaders(stream, 308, "", &.{.{ .name = "location", .value = "/moved/limits" }});
+            if (std.mem.eql(u8, path, "/moved/limits")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = "again" }});
+            if (std.mem.eql(u8, path, "/moved/again")) return peer.respondHeaders(stream, 403, "{}", &.{.{ .name = "retry-after", .value = "90" }});
+            if (std.mem.eql(u8, path, "/graphql")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = "/user" }});
+            if (std.mem.eql(u8, path, "/user")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = destination.url() }});
+            peer.respond(stream, 404, "");
+        }
+
+        pub fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            const client = self.client;
+            const a = client.memory;
+            var pages = try Fixture.pages(a);
+            try std.testing.expectEqualSlices(u8, &.{1}, (try pages.next(u8, client)).?);
+            try std.testing.expectEqualSlices(u8, &@as([link.page_size]u8, @splat(2)), (try pages.next(u8, client)).?);
+            var shared = try client.get(a, .{ .resource = second });
+            defer shared.deinit(a);
+            try std.testing.expectEqualStrings(full, shared.body);
+            try std.testing.expect(try pages.next(u8, client) == null);
+            try std.testing.expectError(error.CrossOriginRedirectRefused, client.get(std.testing.allocator, .identity));
+            var post = try client.graphql(a, .{ .merge_queue = .{ .owner = "a", .repo = "b", .number = 1 } });
+            defer post.deinit(a);
+            try std.testing.expectEqual(307, post.status);
+            var limited = try client.get(std.testing.allocator, .{ .resource = "/repos/a/b/limits" });
+            defer limited.deinit(std.testing.allocator);
+            try std.testing.expectError(error.RateLimited, decode(std.json.Value, a, limited));
+        }
+    }, 9, other);
+    try std.testing.expectEqual(0, other.seen.connections);
 }

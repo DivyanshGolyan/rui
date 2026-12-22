@@ -571,6 +571,7 @@ const ScopedFixture = struct {
     corroborate: bool = false,
     requests: ?*usize = null,
     fault: ?Fault = null,
+    graphql_client: ?*@import("github_client.zig").Client = null,
 
     const Fault = enum { denied, malformed, transient };
 
@@ -592,6 +593,11 @@ const ScopedFixture = struct {
             pull
         else if (std.mem.startsWith(u8, path, "/repos/a/b/pulls?"))
             "[{\"created_at\":\"2026-11-10T12:00:00Z\"," ++ pull[1..] ++ "]"
+        else if (std.mem.endsWith(u8, path, "/attempts/1/jobs?per_page=100&page=1"))
+            if (std.mem.indexOf(u8, path, "/runs/1/") != null)
+                \\{"total_count":1,"jobs":[{"id":9,"run_id":1,"name":"test","status":"completed","conclusion":"success","html_url":"job-url"}]}
+            else
+                \\{"total_count":1,"jobs":[{"id":8,"run_id":2,"name":"test","status":"completed","conclusion":"success","html_url":"job-url"}]}
         else if (std.mem.endsWith(u8, path, "/attempts/1")) blk: {
             if (self.requests) |count| count.* += 1;
             break :blk self.exact orelse return error.UnexpectedExact;
@@ -599,12 +605,14 @@ const ScopedFixture = struct {
         return .{ .status = 200, .body = try a.dupe(u8, bytes) };
     }
 
-    pub fn graphql(self: ScopedFixture, a: Allocator, _: transport.GraphqlRequest) !transport.Response {
+    const proof =
+        \\{"data":{"repository":{"pullRequest":{"number":3,"headRefOid":"0123456789abcdef0123456789abcdef01234567","statusCheckRollup":{"commit":{"oid":"0123456789abcdef0123456789abcdef01234567"},"contexts":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"databaseId":12,"workflowRun":{"databaseId":2}}}]}}}}}}
+    ;
+
+    pub fn graphql(self: ScopedFixture, a: Allocator, request: transport.GraphqlRequest) !transport.Response {
+        if (self.graphql_client) |client| return client.graphql(a, request);
         if (!self.corroborate and self.fault != null) return self.unavailable(a);
         if (!self.corroborate) return error.UnexpectedGraphql;
-        const proof =
-            \\{"data":{"repository":{"pullRequest":{"number":3,"headRefOid":"0123456789abcdef0123456789abcdef01234567","statusCheckRollup":{"commit":{"oid":"0123456789abcdef0123456789abcdef01234567"},"contexts":{"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","checkSuite":{"databaseId":12,"workflowRun":{"databaseId":2}}}]}}}}}}
-        ;
         return .{ .status = 200, .body = try a.dupe(u8, proof) };
     }
 };
@@ -804,6 +812,48 @@ test "GitHub CI unavailable rollup or candidate evidence retains explicitly link
             try std.testing.expect(samples[0].workflow_pending);
         }
     }
+}
+
+test "GitHub CI delivers confirmed runs and jobs during GraphQL exhaustion and recovers missing proof" {
+    const PollPeer = @import("github_subscription.zig").PollPeer;
+    const Peer = @import("http").testing.Peer;
+    try PollPeer.exercise(struct {
+        pub fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            peer.respond(stream, 200, ScopedFixture.proof);
+        }
+
+        pub fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            const client = self.client;
+            const a = client.memory;
+            const pr = try @import("github_target.zig").parse("https://github.com/a/b/pull/3");
+            const args = try std.json.parseFromSliceLeaky(Value, a, "{\"only\":[\"workflow_run\",\"workflow_job\"]}", .{});
+            const sub = (try @import("github_selector.zig").parse(a, args, .pull_request)).ok;
+            const linked = comptime linkedRun("1", "3");
+            const other = comptime linkedRun("2", "3");
+            const unlinked = comptime other[0..std.mem.indexOf(u8, other, "\"pull_requests\"").?] ++ "\"check_suite_id\":12,\"pull_requests\":[]}";
+            for ([_]Text{ linked ++ "," ++ unlinked, unlinked ++ "," ++ linked }) |runs| {
+                const page = try std.fmt.allocPrint(a, "{{\"total_count\":2,\"workflow_runs\":[{s}]}}", .{runs});
+                for ([_]Text{ "workflow_run", "workflow_job" }, [_]Text{ "id", "run_id" }) |event, id_field| {
+                    client.limits.graphql = 2_000_000_120;
+                    client.poll_time = client.limits.graphql - 1;
+                    const reader: ScopedFixture = .{ .body = page, .graphql_client = client };
+                    var progress: Progress = .{};
+                    var previous: []const Observation = &.{};
+                    for ([_]i64{ 1, 2 }) |run_id| {
+                        const current = try observeScoped(a, reader, pr, event, progress.runs orelse previous, &progress);
+                        const changes = try @import("github_sample.zig").compare(a, sub, previous, current);
+                        try std.testing.expectEqual(1, changes.deliveries.items.len);
+                        const row = try wire.field(changes.deliveries.items[0].payload, event);
+                        try std.testing.expectEqual(run_id, (try wire.field(row, id_field)).integer);
+                        try std.testing.expectEqual(run_id == 1, (progress.runs orelse current)[0].workflow_pending);
+                        previous = current;
+                        client.poll_time = client.limits.graphql;
+                    }
+                }
+            }
+        }
+    }, 4, null);
 }
 
 test "GitHub CI paged head listings reject a moved total, a repeated row and a short page" {

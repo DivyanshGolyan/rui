@@ -1,10 +1,13 @@
+const transport = @import("github_transport.zig");
 const backing = @import("github_checkpoint.zig");
 const scratch = @import("github_watch_file.zig");
 const comment_stream = @import("github_comment_stream.zig");
 const std = @import("std");
 const sources = @import("github_sources.zig");
 const sample = @import("github_sample.zig");
+const Cache = @import("github_rest_cache.zig");
 const Client = @import("github_client.zig").Client;
+const Limits = @import("github_client.zig").Limits;
 const Subscription = @import("github_selector.zig").Subscription;
 const Target = @import("github_target.zig").Target;
 const Allocator = std.mem.Allocator;
@@ -75,16 +78,15 @@ fn incomplete(checkpoint: sources.Checkpoint) bool {
 pub fn poll(allocator: Allocator, results: Allocator, journal: *Journal, client: *Client, target: Target, subscription: Subscription, plan: []sources.Source, sink: anytype, now: i64, seed: u64) !Outcome {
     defer client.endPoll();
     if (client.revoked) return error.AuthenticationFailed;
-    if (client.blockedUntil(now)) |deadline| return .{ .wait = deadline };
     var terminal: ?Text = null;
-    var next: i64 = std.math.maxInt(i64);
     for (plan, 0..) |*source, i| {
+        const budget = source.budget(target.kind());
+        if (!client.beginSource(budget, now, sink.stepDeadline())) continue;
         if (terminal != null and (source.checkpoint == null or source.schedule.failures != 0)) continue;
         if (source.schedule.next <= now or terminal != null) {
             var storage = std.heap.ArenaAllocator.init(allocator);
             defer storage.deinit();
             const arena = storage.allocator();
-            if (!client.beginSource(sink.stepDeadline())) break;
             const jitter: u32 = @truncate(std.hash.Wyhash.hash(seed +% i, std.mem.asBytes(&now)));
             var batch = read(arena, client, target, source, subscription, journal, i) catch |err| {
                 switch (err) {
@@ -92,11 +94,11 @@ pub fn poll(allocator: Allocator, results: Allocator, journal: *Journal, client:
                     else => {},
                 }
                 if (terminal != null) continue;
-                if (try failure(arena, source, @max(now, sink.now()), err, client.retry_at, jitter)) |notice| {
+                const finished = @max(now, sink.now());
+                if (try failure(arena, source, finished, err, client.retryAt(budget, err, finished), jitter)) |notice| {
                     if (try sink.publish(notice)) return .{ .finish = try results.dupe(u8, notice) };
                 }
-                next = @min(next, source.schedule.next);
-                if (client.retry_at != null) break;
+                if (client.revoked) return .{ .wait = source.schedule.next };
                 continue;
             };
             _ = storage.reset(.free_all);
@@ -115,7 +117,7 @@ pub fn poll(allocator: Allocator, results: Allocator, journal: *Journal, client:
             try source.commit(&journal.history, i);
             const finished = @max(now, sink.now());
             if (batch.gap) {
-                if (try failure(arena, source, finished, error.ObservationGap, client.retry_at, jitter)) |notice| {
+                if (try failure(arena, source, finished, error.ObservationGap, client.limits.blockedUntil(budget, finished), jitter)) |notice| {
                     if (try sink.publish(notice)) return .{ .finish = try results.dupe(u8, notice) };
                 }
             } else if (source.schedule.success(finished, batch.staged.active, batch.active_run, jitter)) {
@@ -123,15 +125,21 @@ pub fn poll(allocator: Allocator, results: Allocator, journal: *Journal, client:
                 if (try sink.publish(notice)) return .{ .finish = try results.dupe(u8, notice) };
             }
         }
-        next = @min(next, source.schedule.next);
-        if (client.retry_at != null) break;
     }
     if (terminal) |result| return .{ .finish = result };
-    return .{ .wait = client.retry_at orelse @max(next, now + 1) };
+    return .{ .wait = nextPoll(plan, target.kind(), client.limits.*, now) };
+}
+
+fn nextPoll(plan: []const sources.Source, target: @import("github_target.zig").Kind, limits: Limits, now: i64) i64 {
+    var next: i64 = std.math.maxInt(i64);
+    for (plan) |source| {
+        const reset = limits.blockedUntil(source.budget(target), now) orelse now;
+        next = @min(next, @max(source.schedule.next, reset));
+    }
+    return @max(next, now +| 1);
 }
 
 test "GitHub shifted repository page retries from the last complete sample" {
-    const transport = @import("github_transport.zig");
     const Sink = struct {
         delivered: usize = 0,
         pub fn now(_: *@This()) i64 {
@@ -158,7 +166,10 @@ test "GitHub shifted repository page retries from the last complete sample" {
     defer fixture.deinit();
     var cancel = std.atomic.Value(bool).init(false);
     const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture") };
-    var client: Client = .{ .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
+    var limits: Limits = .{};
+    var cache = Cache.init(std.testing.allocator);
+    defer cache.clear();
+    var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
     const target = try @import("github_target.zig").parse("https://github.com/a/b");
     const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issues\"]}", .{});
     const sub = (try @import("github_selector.zig").parse(arena, args, .repository)).ok;
@@ -172,8 +183,8 @@ test "GitHub shifted repository page retries from the last complete sample" {
     ;
     const clean = "[" ++ second ++ "," ++ first ++ "]";
     for ([_]Text{ "[" ++ first ++ "]", "[" ++ second ++ "]", clean, clean }, 0..) |body, index| {
-        if (index == 1) try client.cache.put(arena, try arena.dupe(u8, path ++ "2"), .{ .status = 200, .body = try arena.dupe(u8, clean) });
-        try client.cache.put(arena, try arena.dupe(u8, path ++ "1"), .{ .status = 200, .body = try arena.dupe(u8, body), .link = if (index == 1) try arena.dupe(u8, "<https://api.github.com" ++ path ++ "2>; rel=\"next\"") else null });
+        if (index == 1) try client.cache.store(path ++ "2", .{ .status = 200, .body = try arena.dupe(u8, clean) });
+        try client.cache.store(path ++ "1", .{ .status = 200, .body = try arena.dupe(u8, body), .link = if (index == 1) try arena.dupe(u8, "<https://api.github.com" ++ path ++ "2>; rel=\"next\"") else null });
         const outcome = try poll(arena, arena, &journal, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
         try std.testing.expect(outcome == .wait);
         try std.testing.expectEqual(@as(u32, @intFromBool(index == 1)), plan[0].schedule.failures);
@@ -181,15 +192,83 @@ test "GitHub shifted repository page retries from the last complete sample" {
     }
 }
 
-test "GitHub poll shares reads within a cycle and observes a changed check after rate reset" {
-    const transport = @import("github_transport.zig");
-    const Peer = @import("http").testing.Peer;
-    const Fixture = struct {
-        peer: *Peer,
-        deadline: transport.Deadline,
-        done: std.atomic.Value(bool) = .init(false),
-        cancel: std.atomic.Value(bool) = .init(false),
+const Peer = @import("http").testing.Peer;
+pub const PollPeer = struct {
+    peer: *Peer,
+    client: *Client,
+    other: ?*Peer,
+    expected: Text = "AuthenticationFailed",
+    deliveries: usize = 0,
+    done: std.atomic.Value(bool) = .init(false),
 
+    fn now(_: *PollPeer) i64 {
+        return 0;
+    }
+
+    fn stepDeadline(self: *PollPeer) transport.Deadline {
+        return self.client.deadline;
+    }
+
+    fn publish(self: *PollPeer, notice: Text) !bool {
+        if (std.mem.indexOf(u8, notice, self.expected) == null) return error.UnexpectedDelivery;
+        self.deliveries += 1;
+        return false;
+    }
+
+    fn pollComments(self: *PollPeer, comment: Text, expected: []const ?usize) anyerror!void {
+        defer self.done.store(true, .release);
+        self.expected = comment;
+        const arena = self.client.memory;
+        var fixture: backing.TestPool = undefined;
+        var journal = Journal.init(try fixture.open());
+        defer fixture.deinit();
+        const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/7");
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issue_comment\"]}", .{});
+        const sub = (try @import("github_selector.zig").parse(arena, args, .issue)).ok;
+        var plan = [_]sources.Source{.{ .name = "issue_comment" }};
+        for (expected, 1..) |deliveries, attempt| {
+            const result = try poll(arena, arena, &journal, self.client, target, sub, &plan, self, plan[0].schedule.next, 0);
+            try std.testing.expect(result == .wait);
+            try std.testing.expectEqual(if (deliveries == null) attempt else 0, plan[0].schedule.failures);
+            try std.testing.expectEqual(deliveries orelse 0, self.deliveries);
+        }
+    }
+
+    fn step(self: *PollPeer) !bool {
+        try self.peer.pump();
+        if (self.other) |other| try other.pump();
+        return self.done.load(.acquire);
+    }
+
+    pub fn exercise(comptime Scenario: type, requests: usize, other: ?*Peer) !void {
+        const io = std.testing.io;
+        const peer = try Peer.start(std.testing.allocator, .{ .on_request = Scenario.respond, .context = other });
+        defer peer.stop();
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
+        const url = peer.url();
+        var limits: Limits = .{};
+        var cache = Cache.init(std.testing.allocator);
+        defer cache.clear();
+        var cancel = std.atomic.Value(bool).init(false);
+        const deadline: transport.Deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+        var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = io, .secret = &secret, .deadline = deadline, .cancel = &cancel, .memory = memory.allocator(), .origin = url[0 .. url.len - "/v1/responses".len] };
+        var fixture: PollPeer = .{ .peer = peer, .other = other, .client = &client };
+        var pending = try std.Io.concurrent(io, Scenario.run, .{&fixture});
+        @import("test_poll").waitUntil(io, deadline, &fixture, step) catch |err| {
+            cancel.store(true, .release);
+            pending.cancel(io) catch {};
+            return err;
+        };
+        try pending.await(io);
+        try std.testing.expectEqual(requests, peer.streams.items.len);
+        if (@hasDecl(Scenario, "check")) try Scenario.check(peer);
+    }
+};
+
+test "GitHub poll shares reads within a cycle and observes a changed check after rate reset" {
+    try PollPeer.exercise(struct {
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
             if (peer.streams.items.len == 3) return peer.respond(stream, 401, "{}");
             if (peer.streams.items.len == 1) return peer.respond(stream, 200,
@@ -200,32 +279,13 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
             );
         }
 
-        fn now(_: *@This()) i64 {
-            return 0;
-        }
-        fn stepDeadline(self: *@This()) transport.Deadline {
-            return self.deadline;
-        }
-        fn publish(_: *@This(), notice: Text) !bool {
-            if (std.mem.indexOf(u8, notice, "AuthenticationFailed") == null) return error.UnexpectedDelivery;
-            return false;
-        }
-        fn step(self: *@This()) !bool {
-            try self.peer.pump();
-            return self.done.load(.acquire);
-        }
-
-        fn run(self: *@This()) anyerror!void {
+        fn run(self: *PollPeer) anyerror!void {
             defer self.done.store(true, .release);
-            var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer memory.deinit();
-            const arena = memory.allocator();
+            var client = self.client.*;
+            const arena = client.memory;
             var fixture: backing.TestPool = undefined;
             var journal = Journal.init(try fixture.open());
             defer fixture.deinit();
-            const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture-secret") };
-            const url = self.peer.url();
-            var client: Client = .{ .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
             const target = try @import("github_target.zig").parse("https://github.com/a/b/runs/18");
             const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{}", .{});
             const sub = (try @import("github_selector.zig").parse(arena, args, .check_run)).ok;
@@ -235,7 +295,7 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
             const initial = try poll(arena, arena, &journal, &client, target, sub, plan, self, 0, 0);
             try std.testing.expect(initial == .wait);
             const reset = initial.wait + 10;
-            client.retry_at = reset;
+            client.limits.rest = reset;
             try std.testing.expectEqual(reset, (try poll(arena, arena, &journal, &client, target, sub, plan, self, reset - 1, 0)).wait);
             const last = try poll(arena, arena, &journal, &client, target, sub, plan, self, reset, 0);
             try std.testing.expect(last == .finish);
@@ -246,19 +306,53 @@ test "GitHub poll shares reads within a cycle and observes a changed check after
             try std.testing.expectError(error.AuthenticationFailed, poll(arena, arena, &journal, &client, target, sub, rejected, self, retry.wait, 0));
             try std.testing.expectEqualStrings("success", result.object.get("check_run").?.object.get("conclusion").?.string);
         }
-    };
-    const io = std.testing.io;
-    const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond });
-    defer peer.stop();
-    var fixture: Fixture = .{ .peer = peer, .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) };
-    var pending = try std.Io.concurrent(io, Fixture.run, .{&fixture});
-    @import("test_poll").waitUntil(io, fixture.deadline, &fixture, Fixture.step) catch |err| {
-        fixture.cancel.store(true, .release);
-        pending.cancel(io) catch {};
-        return err;
-    };
-    try pending.await(io);
-    try std.testing.expectEqual(3, peer.streams.items.len);
+    }, 3, null);
+}
+
+test "GitHub poll continues across primary limits and wakes for the next usable source" {
+    try PollPeer.exercise(struct {
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const graphql = std.mem.eql(u8, stream.path.items, "/graphql");
+            if (peer.streams.items.len % 2 == 1) {
+                if (graphql) return peer.respond(stream, 200,
+                    \\{"errors":[{"type":"RATE_LIMITED"}]}
+                );
+                return peer.respondHeaders(stream, 403, "{}", &.{.{ .name = "x-ratelimit-remaining", .value = "0" }});
+            }
+            peer.respond(stream, 200, if (graphql)
+                \\{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}
+            else
+                "[]");
+        }
+
+        fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            const arena = self.client.memory;
+            const target = try @import("github_target.zig").parse("https://github.com/a/b/pull/42");
+            const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{}", .{});
+            const sub = (try @import("github_selector.zig").parse(arena, args, .pull_request)).ok;
+            const thread = "pull_request_review_thread";
+            const comment = "issue_comment";
+            for ([_]bool{ true, false }) |graphql_first| {
+                var fixture: backing.TestPool = undefined;
+                var journal = Journal.init(try fixture.open());
+                defer fixture.deinit();
+                self.client.limits.* = .{};
+                var plan = [_]sources.Source{
+                    .{ .name = if (graphql_first) thread else comment },
+                    .{ .name = "merge_queue" },
+                    .{ .name = if (graphql_first) comment else thread },
+                };
+                const result = try poll(arena, arena, &journal, self.client, target, sub, &plan, self, self.now(), 0);
+                try std.testing.expectEqual(1, plan[0].schedule.failures);
+                try std.testing.expectEqual(0, plan[1].schedule.failures);
+                try std.testing.expect(plan[1].checkpoint == null);
+                try std.testing.expect(plan[2].checkpoint != null);
+                try std.testing.expectEqual(plan[2].schedule.next, result.wait);
+                try std.testing.expect(result.wait < plan[0].schedule.next);
+            }
+        }
+    }, 4, null);
 }
 
 test "GitHub incomplete attempts degrade run and job sources while preserving current deliveries" {
@@ -287,7 +381,6 @@ test "GitHub incomplete attempts degrade run and job sources while preserving cu
 }
 
 test "GitHub closure drains healthy comments with or without a lifecycle baseline" {
-    const transport = @import("github_transport.zig");
     const Sink = struct {
         count: usize = 0,
         fn now(_: *@This()) i64 {
@@ -325,21 +418,171 @@ test "GitHub closure drains healthy comments with or without a lifecycle baselin
         var sink: Sink = .{};
         var cancel = std.atomic.Value(bool).init(false);
         const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture") };
-        var client: Client = .{ .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
+        var limits: Limits = .{};
+        var cache = Cache.init(std.testing.allocator);
+        defer cache.clear();
+        var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = sink.stepDeadline(), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
         const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/1");
         const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issue_comment\"]}", .{});
         const sub = (try @import("github_selector.zig").parse(arena, args, .issue)).ok;
         const plan = try sources.plan(arena, .issue, sub);
-        try client.cache.put(arena, try arena.dupe(u8, issue), .{ .status = if (available) 200 else 503, .body = try arena.dupe(u8, if (available) opened else "{}") });
-        try client.cache.put(arena, try arena.dupe(u8, comments), .{ .status = 200, .body = try arena.dupe(u8, "[]") });
+        try client.cache.store(issue, .{ .status = 200, .body = try arena.dupe(u8, if (available) opened else "{}") });
+        try client.cache.store(comments, .{ .status = 200, .body = try arena.dupe(u8, "[]") });
         try std.testing.expect((try poll(arena, arena, &journal, &client, target, sub, plan, &sink, 0, 0)) == .wait);
         try std.testing.expectEqual(available, plan[0].checkpoint != null);
         try std.testing.expect(plan[1].checkpoint != null);
         plan[1].schedule.next = plan[0].schedule.next + 60;
-        try client.cache.put(arena, try arena.dupe(u8, issue), .{ .status = 200, .body = try arena.dupe(u8, closed) });
-        try client.cache.put(arena, try arena.dupe(u8, comments), .{ .status = 200, .body = try arena.dupe(u8, last) });
+        try client.cache.store(issue, .{ .status = 200, .body = try arena.dupe(u8, closed) });
+        try client.cache.store(comments, .{ .status = 200, .body = try arena.dupe(u8, last) });
         const result = try poll(arena, arena, &journal, &client, target, sub, plan, &sink, plan[0].schedule.next, 0);
         try std.testing.expect(result == .finish);
         try std.testing.expectEqual(1, sink.count);
     }
+}
+
+test "GitHub poll waits for a source whose schedule and required budgets are ready" {
+    const Case = struct { rest: i64, graphql: i64, pull: i64, thread: i64, expected: i64 };
+    for ([_]Case{
+        .{ .rest = 100, .graphql = 300, .pull = 0, .thread = 0, .expected = 100 },
+        .{ .rest = 300, .graphql = 100, .pull = 0, .thread = 0, .expected = 100 },
+        .{ .rest = 0, .graphql = 300, .pull = 200, .thread = 0, .expected = 200 },
+        .{ .rest = 0, .graphql = 300, .pull = 400, .thread = 0, .expected = 300 },
+        .{ .rest = 100, .graphql = 300, .pull = 400, .thread = 500, .expected = 300 },
+    }) |case| {
+        const plan = [_]sources.Source{
+            .{ .name = "pull_request", .schedule = .{ .next = case.pull } },
+            .{ .name = "pull_request_review_thread", .schedule = .{ .next = case.thread } },
+            .{ .name = "merge_queue" },
+        };
+        try std.testing.expectEqual(case.expected, nextPoll(&plan, .pull_request, .{ .rest = case.rest, .graphql = case.graphql }, 50));
+    }
+}
+
+test "GitHub conditional REST polls refresh full last pages and commit earlier edits up to the page limit" {
+    inline for (.{ 1000, 999, 1001, 100, 200 }) |total| {
+        const pages = @min(10, (total + 99) / 100);
+        const grows = total == 100 or total == 200;
+        const Scenario = struct {
+            const path = "/repos/a/b/issues/7/comments?per_page=100&page=";
+
+            fn respond(peer: *Peer, stream: *Peer.Stream) void {
+                const raw = std.mem.cutPrefix(u8, stream.path.items, path) orelse return peer.respond(stream, 400, "");
+                const page = std.fmt.parseInt(usize, raw, 10) catch return peer.respond(stream, 400, "");
+                const changed = stream.index >= 2 * pages;
+                const count: usize = total + @as(usize, @intFromBool(grows and changed));
+                const edit_page = if (total == 999) 2 else 1;
+                const edited = changed and !grows and page == edit_page;
+                const tag: Text = if (edited) "\"edited\"" else if (page == 1) "W/\"first\"" else "\"original\"";
+                if (std.mem.eql(u8, stream.if_none_match.items, tag)) return peer.respond(stream, 304, "");
+                const start = (page - 1) * 100;
+                if (start >= count) return peer.respond(stream, 400, "");
+                for (start..@min(page * 100, count)) |i| {
+                    stream.body.print(peer.allocator,
+                        \\{c}{{"id":{d},"html_url":"https://github.com/a/b/issues/7#issuecomment-{d}","user":{{"login":"a","type":"User"}},"body":"{s}"}}
+                    , .{ @as(u8, if (i == start) '[' else ','), i + 1, i + 1, if ((edited and i == start) or i == total) "changed" else "hello" }) catch unreachable;
+                }
+                stream.body.append(peer.allocator, ']') catch unreachable;
+                const etag: Peer.Header = .{ .name = "etag", .value = tag };
+                if (count == 100) return peer.respondHeaders(stream, 200, stream.body.items, &.{etag});
+                const more = page * 100 < count;
+                var buf: [128]u8 = undefined;
+                const header = std.fmt.bufPrint(&buf, "<https://api.github.com" ++ path ++ "{d}>; rel=\"{s}\"", .{ if (more) page + 1 else page - 1, if (more) "next" else "prev" }) catch unreachable;
+                peer.respondHeaders(stream, 200, stream.body.items, &.{ etag, .{ .name = "link", .value = header } });
+            }
+
+            fn run(self: *PollPeer) anyerror!void {
+                return self.pollComments("changed", if (total > 1000) &.{ null, null } else &.{ 0, 0, 1, 1 });
+            }
+
+            fn check(peer: *Peer) !void {
+                for (peer.streams.items[pages .. 2 * pages], 1..) |stream, page| {
+                    const expected: Text = if (page * 100 == total) "" else if (page == 1) "W/\"first\"" else "\"original\"";
+                    try std.testing.expectEqualStrings(expected, stream.if_none_match.items);
+                }
+            }
+        };
+        const requests = if (total > 1000) 2 * pages else if (grows) 4 * pages + 2 else 4 * pages;
+        try PollPeer.exercise(Scenario, requests, null);
+    }
+}
+
+test "GitHub conditional REST redirects revalidate only the address that answered" {
+    const Scenario = struct {
+        const original = "/repos/a/b/issues?page=1";
+        const moved = "/repositories/44/issues?page=1";
+        const other = "/repositories/45/issues?page=1";
+        const tag = "\"same-tag\"";
+        const Hop = struct { path: Text, validator: Text = "", status: u16, location: ?Text = null, body: Text = "" };
+        const hops = [_]Hop{
+            .{ .path = original, .status = 301, .location = moved },
+            .{ .path = moved, .status = 200, .body = "moved" },
+            .{ .path = original, .status = 301, .location = moved },
+            .{ .path = moved, .validator = tag, .status = 304 },
+            .{ .path = original, .status = 200, .body = "reused" },
+            .{ .path = original, .validator = tag, .status = 302, .location = other },
+            .{ .path = other, .status = 304 },
+            .{ .path = original, .status = 307, .location = moved },
+            .{ .path = moved, .validator = tag, .status = 304 },
+        };
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (stream.index >= hops.len) return peer.respond(stream, 400, "");
+            const hop = hops[stream.index];
+            if (hop.location) |location| return peer.respondHeaders(stream, hop.status, "", &.{.{ .name = "location", .value = location }});
+            peer.respondHeaders(stream, hop.status, hop.body, &.{.{ .name = "etag", .value = tag }});
+        }
+
+        fn check(peer: *Peer) !void {
+            for (peer.streams.items, hops) |stream, hop| {
+                try std.testing.expectEqualStrings(hop.path, stream.path.items);
+                try std.testing.expectEqualStrings(hop.validator, stream.if_none_match.items);
+            }
+        }
+
+        fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            const client = self.client;
+            const a = client.memory;
+            for ([_]?Text{ "moved", "moved", "reused", null, "moved" }) |expected| {
+                defer client.endPoll();
+                const result = client.get(a, .{ .resource = original });
+                if (expected) |body| {
+                    var response = try result;
+                    defer response.deinit(a);
+                    try std.testing.expectEqualStrings(body, response.body);
+                } else try std.testing.expectError(error.InvalidResponse, result);
+            }
+        }
+    };
+    try PollPeer.exercise(Scenario, Scenario.hops.len, null);
+}
+
+test "GitHub GET redirects wait for REST reset and follow Retry-After redirects immediately" {
+    try PollPeer.exercise(struct {
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            if (std.mem.eql(u8, stream.path.items, "/user")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = "/middle" }});
+            if (std.mem.eql(u8, stream.path.items, "/middle")) {
+                const next: Peer.Header = .{ .name = "location", .value = "/destination" };
+                if (stream.index == 1) return peer.respondHeaders(stream, 307, "", &.{ next, .{ .name = "retry-after", .value = "180" }, .{ .name = "x-ratelimit-remaining", .value = "0" }, .{ .name = "x-ratelimit-reset", .value = "2000000120" } });
+                return peer.respondHeaders(stream, 302, "", &.{ next, .{ .name = "retry-after", .value = "90" } });
+            }
+            peer.respond(stream, 200, "{}");
+        }
+
+        fn run(self: *PollPeer) anyerror!void {
+            defer self.done.store(true, .release);
+            const client = self.client;
+            const a = client.memory;
+            const limits = client.limits;
+            client.poll_time = 2_000_000_000;
+            try std.testing.expectError(error.RateLimited, client.get(a, .identity));
+            try std.testing.expectEqual(2_000_000_120, limits.blockedUntil(.rest, client.poll_time));
+            try std.testing.expectEqual(null, limits.blockedUntil(.graphql, client.poll_time));
+            client.poll_time = 2_000_000_120;
+            var response = try client.get(a, .identity);
+            defer response.deinit(a);
+            try std.testing.expectEqualStrings("{}", response.body);
+            try std.testing.expectEqual(null, limits.blockedUntil(.rest, client.poll_time));
+        }
+    }, 5, null);
 }
