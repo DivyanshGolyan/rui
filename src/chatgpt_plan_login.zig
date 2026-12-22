@@ -3,6 +3,7 @@ const loopback = @import("oauth/loopback.zig");
 const wire = @import("chatgpt_plan_wire.zig");
 const policy = @import("codex_credential_policy.zig");
 const credentials = @import("codex_credentials.zig");
+const private_file = @import("private_file.zig");
 const codex_auth = @import("codex_auth.zig");
 const os = @import("os");
 const pages = @import("os/pages.zig");
@@ -143,13 +144,14 @@ fn exchangeFailure(err: anyerror) ExchangeFailure {
 
 fn hostId(io: std.Io, path: []const u8, host_id: *[wire.host_id_len]u8) !void {
     var buffer: [wire.host_id_len + 2]u8 = undefined;
-    if (try credentials.readPrivate(path, &buffer) == null) {
+    if (try private_file.read(io, path, &buffer) == null) {
         var random: [16]u8 = undefined;
         try std.Io.randomSecure(io, &random);
         const made = wire.formatHostId(&random) ++ [_]u8{'\n'};
-        _ = try credentials.createPrivate(path, &made, &buffer);
+        var published = false;
+        _ = try private_file.create(io, path, &made, &buffer, &published, null);
     }
-    const bytes = try credentials.readPrivate(path, &buffer) orelse return error.InvalidHostId;
+    const bytes = try private_file.read(io, path, &buffer) orelse return error.InvalidHostId;
     const text = if (std.mem.endsWith(u8, bytes, "\n")) bytes[0 .. bytes.len - 1] else bytes;
     try wire.validateHostId(text);
     @memcpy(host_id, text);

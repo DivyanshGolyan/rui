@@ -119,7 +119,6 @@ pub const Settle = struct {
 pub const Applied = struct {
     end: departure.ReadEnd,
     phase: ReadPhase,
-    feed_landed: bool,
     diagnostic: bool,
     hint_owed: bool,
     labelled: bool,
@@ -139,7 +138,7 @@ pub const Apply = union(enum) {
 pub fn apply(read: Applied) Apply {
     if (read.end.preparationFailure()) return .{ .unavailable = .{ .fill = read.phase == .fill, .say = !read.diagnostic } };
     if (read.end != .complete) return .none;
-    const adopt = read.phase == .permission or (read.phase == .activity and read.feed_landed);
+    const adopt = read.phase == .permission or read.phase == .activity;
     return .{ .result = .{
         .withdraw_notice = read.phase == .tool,
         .adopt = adopt,
@@ -389,14 +388,13 @@ test "a read's result applies only when it completed, and its hint only to the f
     }.at;
     const first: First = .{ .position = 1, .content = .{ .value = .{ .text = .{ .length = 1, .digest = @splat(1) } } } };
     const replaced: First = .{ .position = 2, .content = first.content };
-    const base: Applied = .{ .end = .complete, .phase = .activity, .feed_landed = true, .diagnostic = false, .hint_owed = true, .labelled = false, .first = first, .hint_first = first, .status_adopted = false, .open_status = false, .watch_status = false };
+    const base: Applied = .{ .end = .complete, .phase = .activity, .diagnostic = false, .hint_owed = true, .labelled = false, .first = first, .hint_first = first, .status_adopted = false, .open_status = false, .watch_status = false };
     const none: Apply = .{ .result = .{ .withdraw_notice = false, .adopt = false, .status = false, .prepared_action = false, .hint = false } };
     const Case = struct { name: []const u8, read: Applied, want: Apply };
     const cases = [_]Case{
         .{ .name = "a landed scan adopts the chat", .read = base, .want = .{ .result = with(none.result, .{ .adopt = true }) } },
         .{ .name = "a fill adopts nothing", .read = with(base, .{ .phase = .fill }), .want = none },
-        .{ .name = "an activity read that did not land adopts nothing", .read = with(base, .{ .feed_landed = false }), .want = none },
-        .{ .name = "a permission read adopts and prepares its action", .read = with(base, .{ .phase = .permission, .feed_landed = false }), .want = .{ .result = with(none.result, .{ .adopt = true, .prepared_action = true }) } },
+        .{ .name = "a permission read adopts and prepares its action", .read = with(base, .{ .phase = .permission }), .want = .{ .result = with(none.result, .{ .adopt = true, .prepared_action = true }) } },
         .{ .name = "a tool withdraws the notice", .read = with(base, .{ .phase = .tool }), .want = .{ .result = with(none.result, .{ .withdraw_notice = true }) } },
         .{ .name = "an owed hint for the same first message applies", .read = with(base, .{ .phase = .hint }), .want = .{ .result = with(none.result, .{ .hint = true }) } },
         .{ .name = "a hint for a replaced first message does not", .read = with(base, .{ .phase = .hint, .hint_first = replaced }), .want = none },
@@ -408,7 +406,7 @@ test "a read's result applies only when it completed, and its hint only to the f
         .{ .name = "an adopted scan that read the status applies it", .read = with(base, .{ .status_adopted = true }), .want = .{ .result = with(none.result, .{ .adopt = true, .status = true }) } },
         .{ .name = "an adopted read for an open chat info applies the status", .read = with(base, .{ .open_status = true }), .want = .{ .result = with(none.result, .{ .adopt = true, .status = true }) } },
         .{ .name = "an adopted read for a watched status applies it", .read = with(base, .{ .phase = .permission, .watch_status = true }), .want = .{ .result = with(none.result, .{ .adopt = true, .status = true, .prepared_action = true }) } },
-        .{ .name = "a read that adopts nothing applies no status", .read = with(base, .{ .feed_landed = false, .status_adopted = true, .open_status = true, .watch_status = true }), .want = none },
+        .{ .name = "a read that adopts nothing applies no status", .read = with(base, .{ .phase = .fill, .status_adopted = true, .open_status = true, .watch_status = true }), .want = none },
         .{ .name = "a hint no longer owed does not", .read = with(base, .{ .phase = .hint, .hint_owed = false }), .want = none },
         .{ .name = "a cancelled read applies nothing", .read = with(base, .{ .end = departure.ReadEnd{ .cancelled = .{ .phase = .hint, .rendering = false } }, .phase = .hint }), .want = .none },
         .{ .name = "an absent read applies nothing", .read = with(base, .{ .end = departure.ReadEnd.absent }), .want = .none },

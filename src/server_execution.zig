@@ -7,12 +7,10 @@ const connection_names = @import("connection_names.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
 const server_mcp = @import("server_mcp.zig");
-const server_timer = @import("server_timer.zig");
-const server_github_pr_watch = @import("server_github_pr_watch.zig");
+const HostedActions = @import("server_hosted_actions.zig").HostedActions;
 const server_mcp_relist = @import("server_mcp_relist.zig");
 const server_mcp_settings = @import("server_mcp_settings.zig");
 const tool_record = @import("tool_record.zig");
-const server_read_image = @import("server_read_image.zig");
 const action_attempt = @import("action_attempt.zig");
 const bash = @import("bash.zig");
 const bash_lanes = @import("bash_lanes.zig");
@@ -235,10 +233,7 @@ const AuthWorker = struct {
     }
 };
 
-const McpToolCalls = @import("server_mcp_tools.zig").Calls;
-
 const Run = struct {
-    mcp_tools: McpToolCalls = .{},
     shared: Shared,
     settings: Settings,
     execution: *execution_owner.Execution,
@@ -1218,7 +1213,6 @@ const Workspace = struct {
     provider_failure: output_decode.ProviderFailure,
     decode: output_decode.Decode,
     listings: listing_slot.ListingArray(ListingWork),
-    image_calls: server_read_image.Calls,
     turn_state: execution_turn.State,
     extra: ExtraLanes,
     lane_files: [store_module.max_lanes]LaneFiles,
@@ -1265,7 +1259,7 @@ fn WorkspaceBefore(comptime skipped: []const []const u8) type {
 }
 
 const WorkspaceBeforeBashResult = WorkspaceBefore(&.{});
-const WorkspaceBeforeAdmissionAndDispatch = WorkspaceBefore(&.{ "model_admission", "image_calls", "turn_state" });
+const WorkspaceBeforeAdmissionAndDispatch = WorkspaceBefore(&.{ "model_admission", "turn_state" });
 
 comptime {
     const page = std.heap.page_size_min;
@@ -1489,23 +1483,15 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
         run.shared.allocator.destroy(run.bash_groups.?);
         run.bash_groups = null;
     };
-    var mcp_calls: server_mcp.Calls = .{};
-    var github_pr_watches: server_github_pr_watch.Calls = .{ .environment = run.shared.github_environment };
-    github_pr_watches.useFixtureOrigin(run.shared.probes.githubFixtureOrigin());
+    var hosted: HostedActions = .init(run.shared.github_environment, run.shared.probes.githubFixtureOrigin());
     const attempts: action_attempt.Parts = run.execution.attempts(run.shared.store, run.shared.probes, run.settings.background_after_ms);
-    workspace.image_calls = .{};
-    defer workspace.image_calls.shutdown(toolResults(run));
     defer shutdownExecution(run, workspace);
-    defer mcp_calls.shutdown(toolResults(run));
-    defer github_pr_watches.shutdown(toolResults(run));
-    var timers: server_timer.Calls = .{};
-    defer timers.shutdown(run.shared.allocator);
-    defer _ = run.mcp_tools.service(true);
+    defer hosted.shutdown(toolResults(run));
 
-    serveTurns(run, workspace, reactor, &mcp_calls, &github_pr_watches, &timers, attempts);
+    serveTurns(run, workspace, reactor, &hosted, attempts);
 }
 
-fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, github_pr_watches: *server_github_pr_watch.Calls, timers: *server_timer.Calls, attempts: action_attempt.Parts) void {
+fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hosted: *HostedActions, attempts: action_attempt.Parts) void {
     workspace.turn_state = .{ .capacity_was_full = run.custody.capacity() == 0 };
     var measurement: lifecycle_measurement.Measurement = .{};
     var heap_release: HeapRelease = .{};
@@ -1518,10 +1504,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
             .reactor = reactor,
             .workspace = workspace,
             .measurement = &measurement,
-            .mcp = mcp_calls,
-            .watches = github_pr_watches,
-            .timers = timers,
-            .images = &workspace.image_calls,
+            .hosted = hosted,
             .attempts = attempts,
         };
         run.shared.lifecycle.resetDispatchWake();
@@ -1532,7 +1515,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         const corpus: corpus_pace.Step = if (index_corpus and outcome != .terminate) catchUpCorpus(run, &pace) else .current;
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
-            .wait => |kind| switch (waitForWork(run, reactor, mcp_calls, kind, drain_wait_ms, corpus, &heap_release, &measurement)) {
+            .wait => |kind| switch (waitForWork(run, reactor, hosted, kind, drain_wait_ms, corpus, &heap_release, &measurement)) {
                 .stop => break,
                 .again => {
                     heap_release.worked = true;
@@ -1554,7 +1537,7 @@ fn traceStop(run: *Run, measurement: *lifecycle_measurement.Measurement) void {
 
 const WaitEnd = enum { waited, again, stop };
 
-fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Calls, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus: corpus_pace.Step, heap_release: *HeapRelease, measurement: *lifecycle_measurement.Measurement) WaitEnd {
+fn waitForWork(run: *Run, reactor: ?*provider.Reactor, hosted: *const HostedActions, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus: corpus_pace.Step, heap_release: *HeapRelease, measurement: *lifecycle_measurement.Measurement) WaitEnd {
     run.shared.store.requestSyncForLines() catch |err| {
         if (run.shared.store.redoPending()) return .again;
         run.shared.lifecycle.fenceDispatch("live line settlement", err);
@@ -1567,7 +1550,7 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Ca
     }
     run.shared.lifecycle.publishDispatch(.{ .occupied = @intCast(run.slots.occupied), .listing = listing, .indexing = corpus != .current, .releases = heap_release.releases });
     const kind_ms: u32 = switch (kind) {
-        .transport => if (mcp_calls.any()) 25 else transportWaitMs(&run.slots),
+        .transport => if (hosted.shortPolls(.transport)) 25 else transportWaitMs(&run.slots),
         .bash => 25,
         .idle => 100,
     };
@@ -1612,10 +1595,7 @@ const NativeTurn = struct {
     reactor: ?*provider.Reactor,
     workspace: *Workspace,
     measurement: *lifecycle_measurement.Measurement,
-    mcp: *server_mcp.Calls,
-    watches: ?*server_github_pr_watch.Calls = null,
-    timers: ?*server_timer.Calls = null,
-    images: ?*server_read_image.Calls = null,
+    hosted: *HostedActions,
     attempts: action_attempt.Parts,
     scheduled_retry: execution_turn.ScheduledRetry = .unknown,
 
@@ -1708,13 +1688,9 @@ const NativeTurn = struct {
             }
         }
         const sign_in_progress = serviceSignIns(self.run);
-        const mcp_progress = self.mcp.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers);
-        const management_progress = self.run.mcp_tools.service(false);
+        const hosted_progress = self.hosted.service(self.attempts, toolResults(self.run), self.run.settings.mcp_servers, self.run.shared.lifecycle, self, self.controlGeneration());
         const relist_progress = serviceRelist(self.run);
-        const image_progress = if (self.images) |images| images.service(toolResults(self.run)) else false;
-        const watch_progress = if (self.watches) |watches| watches.service(toolResults(self.run)) else false;
-        const timer_progress = if (self.timers) |timers| timers.service(self.run.shared.allocator, self.run.shared.lifecycle, self, self.controlGeneration()) else false;
-        return advanceBash(self.run, self.workspace, .now(self.run.shared.io, .awake)) or mcp_progress or management_progress or relist_progress or image_progress or watch_progress or timer_progress or sign_in_progress;
+        return advanceBash(self.run, self.workspace, .now(self.run.shared.io, .awake)) or hosted_progress or relist_progress or sign_in_progress;
     }
 
     pub noinline fn advanceRetainedCleanup(self: *NativeTurn, observed: std.Io.Clock.Timestamp, retry_at: *std.Io.Clock.Timestamp) bool {
@@ -1773,10 +1749,7 @@ const NativeTurn = struct {
     }
 
     pub fn workInFlight(self: *const NativeTurn) bool {
-        if (self.run.slots.occupied != 0 or self.mcp.any() or self.run.mcp_tools.first != null) return true;
-        if (self.watches) |watches| if (watches.any()) return true;
-        if (self.timers) |timers| if (timers.any()) return true;
-        return if (self.images) |images| images.any() else false;
+        return self.run.slots.occupied != 0 or self.hosted.any();
     }
 
     pub fn hasTransport(self: *const NativeTurn) bool {
@@ -1786,7 +1759,7 @@ const NativeTurn = struct {
     }
 
     pub fn hasBash(self: *const NativeTurn) bool {
-        return runsBash(&self.run.slots) or self.mcp.any() or self.run.mcp_tools.first != null or (if (self.images) |images| images.any() else false) or (if (self.watches) |watches| watches.any() else false);
+        return runsBash(&self.run.slots) or self.hosted.shortPolls(.bash);
     }
 
     pub noinline fn pollMail(self: *NativeTurn) error{Fence}!bool {
@@ -1832,7 +1805,7 @@ const NativeTurn = struct {
     }
 
     pub fn runCoreAction(self: *NativeTurn) execution_turn.Admission {
-        return runNextCoreAction(self.run, self.dispatchCapacity(), self.attempts, self.mcp, self.images, self.watches, self.timers);
+        return runNextCoreAction(self.run, self.dispatchCapacity(), self.attempts, self.hosted);
     }
 
     pub noinline fn admitBash(self: *NativeTurn) execution_turn.Admission {
@@ -2595,11 +2568,7 @@ fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
 
 fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
     const active: *const NativeTurn = @ptrCast(@alignCast(context));
-    if (active.run.mcp_tools.contains(action_id)) return true;
-    if (active.mcp.contains(action_id)) return true;
-    if (active.images) |images| if (images.contains(action_id)) return true;
-    if (active.watches) |watches| if (watches.contains(action_id)) return true;
-    if (active.timers) |timers| if (timers.contains(action_id)) return true;
+    if (active.hosted.contains(action_id)) return true;
     inline for (.{ .bash_preparing, .bash, .bash_quiet }) |kind| {
         var walk = active.run.slots.each(kind);
         while (walk.next()) |slot| if (slotBinding(slot).?.action.action_id == action_id) return true;
@@ -2776,17 +2745,14 @@ fn serviceBash(run: *Run, slot: *ExecutionSlot, workspace: *Workspace) bool {
     return made_progress;
 }
 
-noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: action_attempt.Parts, mcp: *server_mcp.Calls, images: ?*server_read_image.Calls, watches: ?*server_github_pr_watch.Calls, timers: ?*server_timer.Calls) execution_turn.Admission {
+noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: action_attempt.Parts, hosted: *HostedActions) execution_turn.Admission {
     if (!coverNextCall(run)) return .retry_later;
     const work = (run.shared.store.nextCoreWork(capacity) catch |err| {
         run.shared.lifecycle.fenceDispatch("core tool selection", err);
         return .retry_later;
     }) orelse return .no_work;
     return switch (work) {
-        .mcp => |call| mcp.admit(attempts, toolResults(run), run.settings.mcp_servers, call),
-        .read_image => |call| if (images) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
-        .github_pr_watch => |call| if (watches) |calls| calls.admit(attempts, toolResults(run), call) else .retry_later,
-        .timer => |call| if (timers) |calls| calls.admit(attempts, run.shared.allocator, run.shared.io, call) else .retry_later,
+        inline .mcp, .read_image, .github_pr_watch, .timer => |call, kind| hosted.admit(kind, call, attempts, toolResults(run), run.settings.mcp_servers, run.settings.mcp_management),
         .auto_deny => |decision| runMessageDecline(run, decision.action_id, decision.session.slice()),
         .unavailable_arguments => |call| runUnavailableArguments(run, call),
         .action => |*input| switch (input.tool) {
@@ -2795,7 +2761,7 @@ noinline fn runNextCoreAction(run: *Run, capacity: DispatchCapacity, attempts: a
             .stop_action => runStopAction(run, input),
             .read_transcript => runCoreRead(run, input, run.shared.store, read_transcript),
             .search_sessions => runCoreRead(run, input, run.shared.store, search_sessions),
-            .list_mcp_servers, .configure_mcp_server => run.mcp_tools.admit(attempts, run.shared.allocator, run.shared.io, run.settings.mcp_management, input),
+            .list_mcp_servers, .configure_mcp_server => hosted.admit(.action, input, attempts, toolResults(run), run.settings.mcp_servers, run.settings.mcp_management),
             .list_models => runCoreRead(run, input, run, ListModels),
             .curr_time => runCoreRead(run, input, run, CurrentTime),
             .start_agent => runStartAgent(run, input),
@@ -7118,13 +7084,13 @@ test "compound admission preflight releases transient custody and cancels its re
             finishCustodyNow(&run, run.slots.at(0));
         };
         var measurement: lifecycle_measurement.Measurement = .{};
-        var mcp: server_mcp.Calls = .{};
+        var hosted: HostedActions = .{};
         var native = NativeTurn{
             .run = &run,
             .reactor = null,
             .workspace = workspace,
             .measurement = &measurement,
-            .mcp = &mcp,
+            .hosted = &hosted,
             .attempts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 },
         };
         const generation = storage.commitGeneration();
@@ -7357,7 +7323,7 @@ test "message_agent live delivery drains the older pair head and the pump resume
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     const second = (try storage.nextCoreWork(.fromFree(1, true))).?.action;
     try std.testing.expectEqual(.admitted, runMessageAgent(&dispatch, &second));
@@ -7399,7 +7365,7 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
     host.lifecycle.connectDispatchWake(&storage);
@@ -7452,7 +7418,7 @@ test "Session mail owner exit reports a failed parked round through the delivery
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
     host.lifecycle.connectDispatchWake(&storage);
@@ -7529,7 +7495,7 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     host.lifecycle.connectDispatchWake(&storage);
     defer storage.commitWake().store(null, .release);
 
@@ -7604,8 +7570,8 @@ test "Session mail reconciles a committed Stop after a later bind fails and the 
     work.value.model_admission.init();
     defer work.value.model_admission.deinit();
     var measurement: lifecycle_measurement.Measurement = .{};
-    var mcp: server_mcp.Calls = .{};
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .mcp = &mcp, .attempts = owner.attempts(&storage, host.probes, null) };
+    var hosted: HostedActions = .{};
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .hosted = &hosted, .attempts = owner.attempts(&storage, host.probes, null) };
     var state: execution_turn.State = .{};
     const stop = try store_module.testingCompleteSessionStop("stop", parent.slice());
     try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
@@ -7650,7 +7616,7 @@ fn expectDeliveryFence(storage: *store_module.Store) !void {
     var parts: TestParts = undefined;
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = undefined, .attempts = undefined };
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     try std.testing.expectError(error.Fence, native.pollMail());
     try std.testing.expect(!host.lifecycle.launchAllowed());
 }
@@ -9441,10 +9407,10 @@ test "Host resolves MCP calls without Bash admission and continues the Turn" {
     var memo_entries: [custody.len]model_adapter.HistoryMemos.Entry = undefined;
     run.history_memos = .of(&memo_entries, "");
     defer run.history_memos.deinit(std.testing.io);
-    var mcp_calls: server_mcp.Calls = .{};
-    defer mcp_calls.shutdown(.{ .allocator = host.allocator, .io = host.io, .retention = host.retention });
+    var hosted: HostedActions = .{};
+    defer hosted.mcp.shutdown(.{ .allocator = host.allocator, .io = host.io, .retention = host.retention });
     var native: NativeTurn = .{
-        .mcp = &mcp_calls,
+        .hosted = &hosted,
         .run = &run,
         .reactor = null,
         .workspace = undefined,
@@ -9946,17 +9912,17 @@ test "recovery separates live Actions from model operations and sees backend rem
     var run: Run = .{ .shared = undefined, .settings = undefined, .execution = undefined, .custody = &custody };
     run.slots = testSlots(&entries, &.{.{ .provider = .{ .owner = .{ .token = custody.reserve().?, .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } } } }});
     var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = custody.reserve().?, .labels = undefined, .background_after_ms = null, .binding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } } };
-    var mcp: server_mcp.Calls = .{};
-    defer mcp.entries.deinit(std.testing.allocator);
-    var turn: NativeTurn = .{ .run = &run, .reactor = null, .workspace = undefined, .measurement = undefined, .mcp = &mcp, .attempts = undefined };
+    var hosted: HostedActions = .{};
+    defer hosted.mcp.entries.deinit(std.testing.allocator);
+    var turn: NativeTurn = .{ .run = &run, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = &hosted, .attempts = undefined };
     const actions = turn.activeActions();
     const models = turn.activeOperations();
     try std.testing.expectEqual(records.len, actions.maximum_exclusions);
     try std.testing.expectEqual(entries.len, models.maximum_exclusions);
-    try mcp.entries.append(std.testing.allocator, &active);
+    try hosted.mcp.entries.append(std.testing.allocator, &active);
     try std.testing.expect(actions.contains(5) and !models.contains(5));
     try std.testing.expect(models.contains(2) and !actions.contains(2));
-    _ = mcp.entries.pop();
+    _ = hosted.mcp.entries.pop();
     try std.testing.expect(!actions.contains(5));
 }
 
@@ -10567,8 +10533,8 @@ test "dispatch recovers deferred MySQL loss and delivers each Message once" {
     work.value.model_admission.init();
     defer work.value.model_admission.deinit();
     var measurement: lifecycle_measurement.Measurement = .{};
-    var mcp: server_mcp.Calls = .{};
-    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .mcp = &mcp, .attempts = owner.attempts(&storage, host.probes, null) };
+    var hosted: HostedActions = .{};
+    var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = work.value, .measurement = &measurement, .hosted = &hosted, .attempts = owner.attempts(&storage, host.probes, null) };
     host.lifecycle.store_redo = storage.redoFlag();
     host.lifecycle.turns_paused.store(true, .release);
     work.value.turn_state = .{};

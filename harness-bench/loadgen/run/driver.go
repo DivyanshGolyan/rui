@@ -372,7 +372,7 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			d.drainIfReady()
 		case core.Fail:
 			f := failureFrom(e.Failure)
-			if f.Phase == "request" && d.detail != nil {
+			if f.Phase == "request" && !e.Explained && d.detail != nil {
 				f.Reason += ": " + d.detail()
 			}
 			d.fail(f)

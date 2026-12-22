@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 type Evidence struct {
@@ -115,6 +116,7 @@ type Failure struct {
 	ResponseID string
 	State      string
 	Reason     string
+	Explained  bool
 }
 
 type Cursor struct {
@@ -166,6 +168,7 @@ type reply struct {
 	call     int
 	isTool   bool
 	tool     Tool
+	kind     string
 	proof    string
 	sleepNs  int64
 	sentNs   int64
@@ -480,14 +483,14 @@ func (m *Machine) onFollowUp(i int, e Request) {
 	output := res[len(res)-1].Output
 	if r.tool.ResultContains != "" {
 		if !strings.Contains(output, r.tool.ResultContains) {
-			m.failAgent(i, "request", "tool result failed proof")
+			m.failProof(i, r.kind, r.tool.ResultContains, output)
 			return
 		}
 		proof = "verified"
 	}
 	if r.proof != "" {
 		if !holds(output, r.proof) {
-			m.failAgent(i, "request", "tool result failed proof")
+			m.failProof(i, r.kind, r.proof, output)
 			return
 		}
 		proof = "verified"
@@ -499,6 +502,23 @@ func (m *Machine) onFollowUp(i int, e Request) {
 	a.owedTool = nil
 	m.emit(Proof{ResponseID: r.id, State: proof})
 	m.startReply(i, e.Now)
+}
+
+const excerptBytes = 200
+
+func proofReason(kind, wanted, output string) string {
+	shown := output
+	if len(output) > 2*excerptBytes {
+		head, tail := excerptBytes, len(output)-excerptBytes
+		for head > 0 && !utf8.RuneStart(output[head]) {
+			head--
+		}
+		for tail < len(output) && !utf8.RuneStart(output[tail]) {
+			tail++
+		}
+		shown = output[:head] + " [...] " + output[tail:]
+	}
+	return fmt.Sprintf("tool result failed proof: %s call wanted %q and got %d bytes %q", kind, wanted, len(output), shown)
 }
 
 func holds(output, proof string) bool {
@@ -550,7 +570,7 @@ func (m *Machine) sendReply(i int, s Step, cutoff bool, now int64) {
 			m.failAgent(i, "internal", "internal: "+err.Error())
 			return
 		}
-		r.isTool, r.tool, r.sleepNs, r.proof = true, tool, s.Action.SleepNs, s.Action.Proof
+		r.isTool, r.tool, r.kind, r.sleepNs, r.proof = true, tool, s.Action.Kind, s.Action.SleepNs, s.Action.Proof
 		eff.ToolName, eff.Arguments = tool.Name, args
 		a.owedTool = r
 	}
@@ -750,9 +770,19 @@ func (m *Machine) failNone(phase, reason string) {
 }
 
 func (m *Machine) failAgent(i int, phase, reason string) {
+	m.fail(m.agentFailure(i, phase, reason))
+}
+
+func (m *Machine) failProof(i int, kind, wanted, output string) {
+	f := m.agentFailure(i, "request", proofReason(kind, wanted, output))
+	f.Explained = true
+	m.fail(f)
+}
+
+func (m *Machine) agentFailure(i int, phase, reason string) Failure {
 	a := &m.agents[i]
-	m.fail(Failure{Phase: phase, Agent: i, Turn: a.turn, Call: a.lastCall, HasAgent: true,
-		ResponseID: a.lastID, State: a.state.String(), Reason: reason})
+	return Failure{Phase: phase, Agent: i, Turn: a.turn, Call: a.lastCall, HasAgent: true,
+		ResponseID: a.lastID, State: a.state.String(), Reason: reason}
 }
 
 func (m *Machine) failReply(r *reply, phase, reason string) {

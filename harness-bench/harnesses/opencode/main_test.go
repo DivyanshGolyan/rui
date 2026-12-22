@@ -261,6 +261,28 @@ func TestAgentsAgainstServer(t *testing.T) {
 	t.Logf("tools offered: %v", fake.tools)
 }
 
+func TestVersionRunsInTheStateDir(t *testing.T) {
+	for _, c := range []struct {
+		name, version, want string
+	}{
+		{"home and tmp exist", `[ "$HOME" = "$PWD/home" ] && [ -d "$HOME" ] && [ -d "$TMPDIR" ] && echo 1.0`, "exited before listening"},
+		{"failure", `echo no-such-luck >&2; exit 1`, "no-such-luck"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			binary := filepath.Join(t.TempDir(), "opencode")
+			script := "#!/bin/sh\nif [ \"$1\" = --version ]; then\n" + c.version + "\nelse\nexit 3\nfi\n"
+			if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			state := filepath.Join(t.TempDir(), "state")
+			_, err := startServer(config{ModelURL: "https://127.0.0.1:1/responses", StateDir: state}, binary)
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("start: %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
 func TestEvents(t *testing.T) {
 	status := func(kind string) string {
 		return `data: {"payload":{"type":"session.status","properties":{"sessionID":"s","status":{"type":"` + kind + `"}}}}` + "\n"

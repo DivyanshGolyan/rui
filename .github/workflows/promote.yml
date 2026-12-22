@@ -157,6 +157,24 @@ jobs:
       artifact-run: ${{ needs.batch.outputs.run }}
     secrets:
       STATEMENT_TABLE_TOKEN: ${{ secrets.STATEMENT_TABLE_TOKEN }}
+  website:
+    needs: release
+    if: ${{ !cancelled() && needs.release.result != 'skipped' }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: website
+    permissions: {}
+    steps:
+      - name: Start the ruicode.com update
+        env:
+          GH_TOKEN: ${{ secrets.WEBSITE_ACTIONS_TOKEN }}
+        run: |
+          start='gh workflow run browser-trial.yml --repo DivyanshGolyan/ruicode.com --ref main -f publish=true'
+          $start || {
+            echo "::error title=ruicode.com was not updated::The website update did not start. Check WEBSITE_ACTIONS_TOKEN in the website environment, then run: $start"
+            exit 1
+          }
   dependency_lag:
     needs: batch
     if: ${{ !cancelled() && needs.batch.outputs.weekly == 'true' }}
