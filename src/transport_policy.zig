@@ -125,6 +125,11 @@ pub const Finished = struct {
     should_retry: ?bool = null,
     retry_after_ms: ?u64 = null,
     retry_after_deadline_ms: ?i64 = null,
+
+    fn directive(finished: Finished) ?bool {
+        const status = finished.status orelse return null;
+        return if (status >= 400 and status != 401) finished.should_retry else null;
+    }
 };
 
 pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
@@ -148,7 +153,7 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
         .refused,
         .peer_silent,
         .inactive,
-        => .temporary_connection,
+        => if (finished.directive() == false) .permanent_transport else .temporary_connection,
         .local_failure => .permanent_transport,
     };
     return .{ .transport_finished = .{
@@ -192,12 +197,11 @@ pub fn unansweredWords(finished: TransferOutcome) ?[]const u8 {
 fn answered(finished: Finished) error{InvalidHttpEvidence}!Evidence {
     const status = finished.status orelse return error.InvalidHttpEvidence;
     if (status < 100 or status > 599) return error.InvalidHttpEvidence;
-    const directive = if (status == 401) null else finished.should_retry;
-    const retry = directive orelse (status == 408 or status == 429 or status >= 500);
+    const retry = finished.directive() orelse (status == 408 or status == 429 or status >= 500);
     return .{
         .disposition = if (status >= 200 and status < 300)
             .success
-        else if (status >= 400 and retry)
+        else if (retry)
             .temporary_http
         else
             .permanent_http,

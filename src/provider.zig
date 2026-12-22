@@ -765,7 +765,7 @@ const HeaderContext = struct {
     fn field(self: *HeaderContext, names: *const codec_abi.ObservedHeaders, turn_state_sink: ?TurnStateSink, name: []const u8, raw: []const u8, now_seconds: i64) error{ InvalidValue, OutOfMemory }!void {
         const value = std.mem.trim(u8, raw, " \t");
         // RFC 9113 8.2.1: field names are lowercase, and nghttp2 enforces it.
-        if (std.mem.eql(u8, name, "retry-after")) {
+        if (self.final_status != 0 and std.mem.eql(u8, name, "retry-after")) {
             if (transport_policy.parseRetryAfter(value, now_seconds)) |constraint| switch (constraint) {
                 .delay_ms => |delay| self.delay_ms = @max(self.delay_ms orelse 0, delay),
                 .deadline_ms => |deadline| self.deadline_ms = @max(self.deadline_ms orelse 0, deadline),
@@ -1358,7 +1358,7 @@ test "retry directives override the default for HTTP errors only" {
         .{ .status = 503, .lines = &.{"x-should-retry: 0"}, .want = .temporary_http },
         .{ .status = 400, .lines = &.{"x-should-retry: yes"}, .want = .permanent_http },
         .{ .status = 503, .lines = &.{ "x-should-retry: false", "x-should-retry: true" }, .want = .permanent_http },
-        .{ .status = 400, .lines = &.{ "x-should-retry: true", "x-should-retry: false" }, .want = .permanent_http },
+        .{ .status = 429, .lines = &.{ "x-should-retry: true", "x-should-retry: false" }, .want = .permanent_http },
     };
     for (cases) |case| {
         var context: HeaderContext = .{};
@@ -1367,6 +1367,9 @@ test "retry directives override the default for HTTP errors only" {
         try observeLines(&context, &.{}, null, case.lines);
         const result = try context.outcome(.complete, case.status);
         try std.testing.expectEqual(case.want, result.transport_finished.disposition);
+        const refused = case.want == .permanent_http and case.status >= 429;
+        const interrupted = try context.outcome(.reset_by_peer, case.status);
+        try std.testing.expectEqual(if (refused) .permanent_transport else transport_policy.Disposition.temporary_connection, interrupted.transport_finished.disposition);
     }
 }
 
@@ -1393,6 +1396,7 @@ test "Retry-After-Ms takes precedence over Retry-After seconds and dates in eith
     };
     for (cases) |case| {
         var context: HeaderContext = .{};
+        try observeLines(&context, &.{}, null, &.{ ":status 103", "retry-after: 600", "retry-after-ms: 600000" });
         context.block(.final, 429);
         try observeLines(&context, &.{}, null, case.lines);
         const evidence = (try context.outcome(.complete, 429)).transport_finished;
