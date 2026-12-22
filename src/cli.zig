@@ -6456,7 +6456,7 @@ test "Host launch guided activation applies saved settings before checking an ad
     const Restart = struct {
         const activation = @import("host_activation.zig");
         const current: activation.Outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = true } };
-        const restarted: activation.Outcome = .{ .ready = .{ .instance = @splat(1), .pid = 2 } };
+        const restarted: activation.Outcome = .{ .ready = .{ .instance = @splat(1), .pid = 2, .settings_matched = true } };
         var outcome: activation.Outcome = undefined;
         var expected_store: []const u8 = undefined;
         var token: client.Cancellation = .{};
@@ -6486,12 +6486,13 @@ test "Host launch guided activation applies saved settings before checking an ad
         .{ .scenario = .success, .exact = false },
         .{},
         .{ .restart = Restart.restarted },
-        .{ .restart = .{ .ready = .{ .instance = @splat(2), .pid = 2 } }, .failure = "replacement Host observed" },
+        .{ .restart = .{ .ready = .{ .instance = @splat(1), .pid = 2, .settings_matched = false } }, .failure = "settings not verified" },
+        .{ .restart = .{ .ready = .{ .instance = @splat(2), .pid = 2, .settings_matched = true } }, .failure = "replacement Host observed" },
         .{ .restart = .{ .already_ready = .{ .instance = @splat(2), .pid = 1, .settings_matched = true } }, .failure = "replacement Host observed" },
         .{ .restart = .not_needed, .fresh_start = true },
         .{ .restart = .not_needed, .failure = "replacement Host observed" },
         .{ .restart = .superseded, .failure = "newer build already running" },
-        .{ .restart = .{ .already_ready = .{ .instance = @splat(1), .pid = 1 } }, .failure = "settings not verified" },
+        .{ .restart = .{ .already_ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = false } }, .failure = "settings not verified" },
         .{ .openai = false, .restart = Restart.restarted },
         .{ .openai = false, .failure = "does not serve this provider" },
         .{ .restart = .cancelled, .failure = "activation cancelled" },

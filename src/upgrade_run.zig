@@ -212,7 +212,7 @@ const world = struct {
                 .hosts => {
                     var tally: activation.Tally = .{};
                     for (0..script.restart_failures) |_| tally.add(.{ .place = .other, .state = .{ .failed = .of(.observation, error.OutOfMemory) } });
-                    tally.add(.{ .place = .own, .state = .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 7 } } } });
+                    tally.add(.{ .place = .own, .state = .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 7, .settings_matched = true } } } });
                     trace.facts.hosts = .{ .ok = tally.finish(null) };
                 },
             }
@@ -517,8 +517,8 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         exit_class: Exit,
     };
     const empty = activation.Summary{ .counts = .{}, .guidance = .none, .own = .{ .outcome = .not_needed } };
-    const restarted = activation.Summary{ .counts = .{ .restarted = 1 }, .guidance = .none, .own = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1 } } } };
-    const current = activation.Summary{ .counts = .{ .current = 1 }, .guidance = .none, .own = .{ .outcome = .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } } } };
+    const restarted = activation.Summary{ .counts = .{ .restarted = 1 }, .guidance = .none, .own = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = true } } } };
+    const current = activation.Summary{ .counts = .{ .current = 1 }, .guidance = .none, .own = .{ .outcome = .{ .already_ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = false } } } };
     const failed_other = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .other_stores, .own = .{ .outcome = .not_needed } };
     const unsafe_host = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .local_or_unknown, .own = .{ .outcome = .{ .unconfirmed = .verifying } } };
     const cancelled = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = .local_or_unknown, .own = .{ .outcome = .cancelled } };
@@ -554,8 +554,8 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         try std.testing.expectEqual(if (selection == .released) row.exit_class else Exit.not_installable, exit(f));
     };
     const ready_outcomes = [_]activation.Outcome{
-        .{ .ready = .{ .instance = @splat(0), .pid = 1 } },
-        .{ .already_ready = .{ .instance = @splat(0), .pid = 1 } },
+        .{ .ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = true } },
+        .{ .already_ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = false } },
         .{ .client_incompatible = 1 },
     };
     const other_warnings = [_]struct { activation.Outcome, Exit }{

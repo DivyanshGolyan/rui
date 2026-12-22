@@ -22,7 +22,7 @@ fn activate(init: std.process.Init, allocator: std.mem.Allocator, options: resta
     if (c.read(release_fd, &token, 1) != 1 or token[0] != 'G') return error.FixturePipe;
     if (c.write(effect_fd, "R", 1) != 1) return error.FixturePipe;
     const entries = try allocator.alloc(report.Entry, 1);
-    entries[0] = .{ .directory = try allocator.dupe(u8, directory), .state = .{ .outcome = .{ .ready = .{ .instance = @splat(7), .pid = 321 } } } };
+    entries[0] = .{ .directory = try allocator.dupe(u8, directory), .state = .{ .outcome = .{ .ready = .{ .instance = @splat(7), .pid = 321, .settings_matched = true } } } };
     return .{ .entries = entries };
 }
 
