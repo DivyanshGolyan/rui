@@ -236,7 +236,7 @@ const set_bash_decoded = "{\"description\":\"Run\",\"cmd\":\"true\",\"timeout_ms
 const set_part_texts = [_][]const u8{ "Set part one.", "Set part two." };
 pub const set_agents_md = [_]agents_md_domain.Candidate{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }};
 
-pub fn admitSetBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, comptime label: []const u8) !action_domain.ActionAttemptBinding {
+pub fn queueSetBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, comptime label: []const u8) !void {
     try submitTestMessage(storage, tmp, label ++ "-message", label ++ "-message", session, "run");
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleCallsForTesting(storage, tmp, model, label ++ "-metadata", &.{.{
@@ -247,6 +247,10 @@ pub fn admitSetBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const 
         .encoded_arguments = set_bash_arguments,
         .decoded_arguments = set_bash_decoded,
     }});
+}
+
+pub fn admitSetBash(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, comptime label: []const u8) !action_domain.ActionAttemptBinding {
+    try queueSetBash(storage, tmp, session, label);
     return (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
 }
 
@@ -351,7 +355,7 @@ test "one-item action settlement set matches the single path" {
             const single_settled = try storage.settleActionAttemptResult(single, .succeeded, .{ .value = .{ .text = text } }, .{});
             var items = [_]Store.ActionSettleItem{.{ .binding = batch, .code = .succeeded, .result = .{ .value = .{ .text = text } }, .faults = .{} }};
             var results: [1]anyerror!ActionSettlement = undefined;
-            storage.settleActionAttemptSet(&items, &results);
+            Store.Sets.settleActionAttemptSet(&storage, &items, &results);
             try std.testing.expectEqual(single_settled, try results[0]);
             try expectResolution(&storage, single.action_id, "succeeded", text);
             try expectResolution(&storage, batch.action_id, "succeeded", text);
@@ -385,7 +389,7 @@ test "one-item action settlement set matches the single path for parts and AGENT
             const single_settled = try storage.settleActionAttemptResult(single, .succeeded, .{ .value = .{ .parts = try single_capture.seal() }, .agents_md = &set_agents_md }, .{});
             var items = [_]Store.ActionSettleItem{.{ .binding = batch, .code = .succeeded, .result = .{ .value = .{ .parts = try batch_capture.seal() }, .agents_md = &set_agents_md }, .faults = .{} }};
             var results: [1]anyerror!ActionSettlement = undefined;
-            storage.settleActionAttemptSet(&items, &results);
+            Store.Sets.settleActionAttemptSet(&storage, &items, &results);
             try std.testing.expectEqual(single_settled, try results[0]);
             try expectPartRows(&storage, single.action_id, &set_part_texts);
             try expectPartRows(&storage, batch.action_id, &set_part_texts);
@@ -408,7 +412,7 @@ test "action settlement set refuses empty text before entering the attempt" {
 
             var items = [_]Store.ActionSettleItem{.{ .binding = action, .code = .succeeded, .result = .{ .value = .{ .text = "" } }, .faults = .{} }};
             var results: [1]anyerror!ActionSettlement = undefined;
-            storage.settleActionAttemptSet(&items, &results);
+            Store.Sets.settleActionAttemptSet(&storage, &items, &results);
             try std.testing.expectError(error.InvalidActionResult, results[0]);
             try std.testing.expectEqual(
                 ActionSettlement.Outcome.effect,
@@ -439,7 +443,7 @@ test "action settlement set with an empty item commits the other item" {
                 .{ .binding = good, .code = .succeeded, .result = .{ .value = .{ .text = "Good Bash result." } }, .faults = .{} },
             };
             var results: [2]anyerror!ActionSettlement = undefined;
-            storage.settleActionAttemptSet(&items, &results);
+            Store.Sets.settleActionAttemptSet(&storage, &items, &results);
             try std.testing.expectError(error.InvalidActionResult, results[0]);
             try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
             try expectResolution(&storage, good.action_id, "succeeded", "Good Bash result.");
@@ -465,7 +469,7 @@ test "stale binding in an action settlement set fails that item and leaves the l
 
             var items = [_]Store.ActionSettleItem{.{ .binding = stale, .code = .succeeded, .result = .{ .value = .{ .text = "Late Bash result." } }, .faults = .{} }};
             var results: [1]anyerror!ActionSettlement = undefined;
-            storage.settleActionAttemptSet(&items, &results);
+            Store.Sets.settleActionAttemptSet(&storage, &items, &results);
             try std.testing.expectError(error.StaleActionAttemptBinding, results[0]);
             try expectResolution(&storage, stale.action_id, "succeeded", "First Bash result.");
 
@@ -501,7 +505,7 @@ test "stale binding among live items in an action settlement set commits the liv
                 .{ .binding = live, .code = .succeeded, .result = .{ .value = .{ .text = "Live Bash result." } }, .faults = .{} },
             };
             var results: [2]anyerror!ActionSettlement = undefined;
-            storage.settleActionAttemptSet(&items, &results);
+            Store.Sets.settleActionAttemptSet(&storage, &items, &results);
             try std.testing.expectError(error.StaleActionAttemptBinding, results[0]);
             try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
             try expectResolution(&storage, live.action_id, "succeeded", "Live Bash result.");
@@ -524,7 +528,7 @@ test "stopped action in an action settlement set settles as a session stop with 
 
             var items = [_]Store.ActionSettleItem{.{ .binding = action, .code = .succeeded, .result = .{ .value = .{ .text = "The tool finished." } }, .faults = .{} }};
             var results: [1]anyerror!ActionSettlement = undefined;
-            storage.settleActionAttemptSet(&items, &results);
+            Store.Sets.settleActionAttemptSet(&storage, &items, &results);
             const settled = try results[0];
             try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, settled.outcome);
             try std.testing.expect(!settled.kept);

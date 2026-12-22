@@ -52,7 +52,7 @@ function childTypes() {
 void childTypes;
 
 const binary = process.env.RUI_BINARY;
-test("the Host accepts a connection-only switch and refuses a different wire format", { skip: !binary }, async t => {
+test("the Host accepts connection-only switches within and across API formats", { skip: !binary }, async t => {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-switch-")));
 	let rui: Rui | undefined;
 	t.after(async () => {
@@ -61,7 +61,9 @@ test("the Host accepts a connection-only switch and refuses a different wire for
 	});
 	const connections: HostSettings["connections"] = ["first", "second", "other"].map(name => ({
 		name, label: name, base_url: "http://127.0.0.1:1/v1", credential: { kind: "none" }, headers: [], refusals: [],
-		formats: [{ family: "responses", dialect: name === "other" ? "open-responses/1" : "openai-responses/3", web_search: false }],
+		formats: [name === "other"
+			? { family: "messages", dialect: "anthropic-messages/1", web_search: false }
+			: { family: "responses", dialect: "openai-responses/3", web_search: false }],
 		assign: [], models: { list: "catalog" },
 	}));
 	rui = await Rui.connect({
@@ -69,10 +71,10 @@ test("the Host accepts a connection-only switch and refuses a different wire for
 	}, { binary: binary ?? "rui" });
 	const session = await rui.sessions.create({ workspace: root, connection: "first", model: "model-a", tools: [] }, { idempotencyKey: "root" });
 	await session.update({ connection: "second" });
-	await assert.rejects(session.update({ connection: "other" }), error => error instanceof RuiRequestError && error.code === "connection_wire_differs");
+	await session.update({ connection: "other" });
 	const report = JSON.parse((await rui.call("/v1/inspect-session", JSON.stringify({
 		version: WIRE_VERSION, kind: "inspect_session", store: rui.hostInfo?.store, session: session.id,
 	}))).toString("utf8"));
-	assert.equal(report.session.connection, "second");
+	assert.equal(report.session.connection, "other");
 	assert.equal(report.session.model, "model-a");
 });

@@ -52,6 +52,8 @@ pub const Queue = struct {
     };
 
     pub const Batch = struct {
+        offline: ?*const fn (*anyopaque) bool = null,
+        allowed: ?*const fn (*anyopaque) bool = null,
         start: *const fn (*anyopaque) void,
         finish: *const fn (*anyopaque, may_hold: bool) bool,
         finish_set: *const fn ([]const *anyopaque, []bool) void,
@@ -111,6 +113,10 @@ pub const Queue = struct {
         defer Measurement.end(self.io, began);
         var job: Job = .{ .context = context, .run = null, .own = true };
         std.debug.assert(self.take(&job));
+        if (!self.allowed(job.context.?)) {
+            self.release();
+            return error.StoreFenced;
+        }
         if (self.defers()) {
             defer self.release();
             return job.call(body, args);
@@ -142,6 +148,7 @@ pub const Queue = struct {
         var job: Job = .{ .context = context, .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
+        if (!self.allowed(job.context.?)) return error.StoreFenced;
         if (!self.defers() and self.settleNow(job.context.?, null) != .durable) return error.StoreFenced;
         return job.call(body, args);
     }
@@ -153,6 +160,11 @@ pub const Queue = struct {
         std.debug.assert(self.take(&job));
         defer self.release();
         return job.call(body, args);
+    }
+
+    fn allowed(self: *Queue, context: *anyopaque) bool {
+        const check = self.batch.allowed orelse return true;
+        return check(context);
     }
 
     pub fn noteWait(self: *Queue) void {
@@ -173,7 +185,17 @@ pub const Queue = struct {
             .job = .{ .context = context, .run = Request.run, .own = false, .defers = self.defers() },
             .args = args,
         };
-        if (self.take(&request.job)) self.drain(&request.job);
+        if (self.take(&request.job)) {
+            if (!self.allowed(request.job.context.?)) {
+                self.release();
+                if (completion) |dest| dest.* = .rejected;
+                return switch (@typeInfo(Answer(body))) {
+                    .error_union => error.StoreFenced,
+                    else => .infrastructure_failure,
+                };
+            }
+            self.drain(&request.job);
+        }
         const resolved = self.settleOutcome(request.job.context.?, request.job.completion);
         if (completion) |dest| dest.* = resolved;
         return if (resolved.lost()) lostAnswer(Answer(body), request.answer) else request.answer;
@@ -203,6 +225,10 @@ pub const Queue = struct {
         for (items) |item| std.debug.assert(item.rerun != null);
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
+        if (self.batch.offline) |offline| for (items) |item| if (!offline(item.context)) {
+            self.release();
+            return;
+        };
         const owner_only = self.ownerOnly();
         owner_only.observed = !self.defers();
         for (items, 0..) |*item, index| {
@@ -236,6 +262,7 @@ pub const Queue = struct {
         var job: Job = .{ .run = null, .own = true };
         std.debug.assert(self.take(&job));
         defer self.release();
+        if (self.batch.offline) |offline| for (items) |item| if (!offline(item.context)) return;
         const observes = !self.defers();
         for (items, 0..) |*item, index| {
             for (items[0..index]) |earlier| std.debug.assert(earlier.context != item.context);
@@ -257,6 +284,10 @@ pub const Queue = struct {
         defer Measurement.end(self.io, began);
         var job: Job = .{ .context = context, .run = null, .own = true };
         std.debug.assert(self.take(&job));
+        if (!self.allowed(job.context.?)) {
+            self.release();
+            return error.StoreFenced;
+        }
         const answer = job.call(body, args);
         if (answer) |_| {} else |_| self.release();
         return answer;
@@ -312,7 +343,7 @@ pub const Queue = struct {
             const closed = if (context) |active| self.batch.closed(active) else false;
             self.mutex.lockUncancelable(self.io);
             const next = self.head;
-            if (next) |job| if (!job.own and ran < drain_limit and !closed and (context == null or context == job.context)) {
+            if (next) |job| if (!job.own and (self.batch.offline == null or self.batch.offline.?(job.context.?)) and ran < drain_limit and !closed and (context == null or context == job.context)) {
                 self.pop();
                 self.mutex.unlock(self.io);
                 if (batched == null) {
@@ -465,7 +496,7 @@ pub const Queue = struct {
         self.release();
     }
 
-    fn hold(self: *Queue) void {
+    pub fn hold(self: *Queue) void {
         const began = Measurement.begin(self.io);
         defer Measurement.end(self.io, began);
         var job: Job = .{ .run = null, .own = true };

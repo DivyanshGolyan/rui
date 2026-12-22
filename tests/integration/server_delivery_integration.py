@@ -6,7 +6,6 @@ import pathlib
 import os_semantics
 import subprocess
 import tempfile
-import threading
 import time
 
 import control_fixture as control
@@ -63,8 +62,7 @@ def checkpoint_readers(repetitions=12_000, *, chunk_sizes=None):
         endpoint = model.SuccessEndpoint([
             model.sse_answer("checkpoint-final", "private", "answer", text)[0],
         ], chunk_sizes=chunk_sizes)
-        worker = threading.Thread(target=endpoint.serve_forever)
-        worker.start()
+        endpoint.start()
         host = peer = None
         try:
             host, ready = control.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
@@ -118,12 +116,9 @@ def checkpoint_readers(repetitions=12_000, *, chunk_sizes=None):
             peers.finish(time.monotonic() + 5)
             assert all(reused), reused
         finally:
-            def join():
-                worker.join(timeout=5)
-                assert not worker.is_alive()
             dispose_all(lambda: peer.close() if peer is not None else None,
                         lambda: stop_process(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, join)
+                        endpoint.retire)
 
 
 def main():
@@ -134,8 +129,7 @@ def main():
         text = "é中\n" + "asymmetric-0123456789\n" * 12_000
         expected = text.encode()
         endpoint = model.SuccessEndpoint([model.sse_answer("reply", "private", "answer", text)[0]])
-        worker = threading.Thread(target=endpoint.serve_forever)
-        worker.start()
+        endpoint.start()
         host = None
         held = []
         held_requests = []
@@ -245,11 +239,8 @@ def main():
             peers.finish(time.monotonic())
             host = None
         finally:
-            def join():
-                worker.join(timeout=5)
-                assert not worker.is_alive()
             dispose_all(*(peer.close for peer, _ in held), lambda: stop_process(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, join)
+                        endpoint.retire)
 
 
 if __name__ == "__main__":

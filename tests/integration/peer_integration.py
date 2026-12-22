@@ -166,7 +166,7 @@ def allocated(response):
 
 def main():
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-peer."))
-    host = foreign_host = endpoint = thread = workspace = None
+    host = foreign_host = endpoint = workspace = None
     try:
         installed = state / "opt rui" / "bin" / "rui"
         installed.parent.mkdir(parents=True)
@@ -225,8 +225,7 @@ def main():
         assert external["context"]["store"] == str(foreign_store), external
         assert (home / ".config" / "rui" / "preferences").read_bytes() == saved_defaults
         endpoint = PeerModel(workspace, foreign_store, external_session)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        thread.start()
+        endpoint.start()
         url = f"http://127.0.0.1:{endpoint.server_address[1]}/responses"
         host_env = {"PATH": os.environ["PATH"], "HOME": str(home), **SECRETS}
         host, _ = start_ready_process(
@@ -388,7 +387,7 @@ def main():
             disposals.append(lambda: stop_process(foreign_host))
         if endpoint is not None:
             disposals.append(endpoint.defaults_restored.set)
-            disposals.extend((endpoint.shutdown, endpoint.server_close))
+            disposals.append(endpoint.retire)
         if state is not None:
             disposals.append(lambda: shutil.rmtree(state))
         dispose_all(*disposals)
@@ -614,7 +613,7 @@ def concurrent_peers():
         shutil.copy2(fixture.RUI, installed)
         environment = {"PATH": os.environ["PATH"], "HOME": str(home)}
         endpoint = CohortModel(workspace)
-        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+        endpoint.start()
         host, _ = start_ready_process([installed, "host", "serve", "--store", store,
             "--test-call-ceiling", "12",
                 "--set", "providers={}",
@@ -693,7 +692,7 @@ def concurrent_peers():
         if host is not None:
             disposals.append(lambda: stop_process(host))
         if endpoint is not None:
-            disposals.extend((endpoint.shutdown, endpoint.server_close))
+            disposals.append(endpoint.retire)
         if state is not None:
             disposals.append(lambda: shutil.rmtree(state))
         dispose_all(*disposals)
