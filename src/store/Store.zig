@@ -809,7 +809,7 @@ pub const Store = struct {
         Mysql.awaitDispatch(pending[0..waiting.len], wait);
     }
 
-    pub fn setCommitWake(self: *Store, target: ?*DispatchWake) void {
+    pub fn setCommitWake(self: *Store, target: ?DispatchWake.Sender) void {
         const slot = self.commitWake();
         defer slot.unlock(self.io);
         slot.lock(self.io).* = target;
@@ -821,7 +821,7 @@ pub const Store = struct {
         if (slot.lock(self.io).*) |target| target.signal();
     }
 
-    fn commitWake(self: *Store) *Guarded(?*DispatchWake) {
+    fn commitWake(self: *Store) *Guarded(?DispatchWake.Sender) {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.commit_wake;
     }
@@ -4658,7 +4658,7 @@ const OutOfLine = struct {
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
     staged_writes: std.atomic.Value(u64) = .init(0),
-    commit_wake: Guarded(?*DispatchWake),
+    commit_wake: Guarded(?DispatchWake.Sender),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     settled_generation: std.atomic.Value(u64),
     loss: HostLoss,

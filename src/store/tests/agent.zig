@@ -631,7 +631,7 @@ test "session message writer covers message_agent start_agent and ending with wa
                     key = try std.fmt.bufPrint(&key_buffer, "rui.core/{s}/{d}", .{ name, action.binding.action_id });
                 }
                 var wake: DispatchWake = .{};
-                storage.setCommitWake(&wake);
+                storage.setCommitWake(wake.sender());
                 defer storage.setCommitWake(null);
                 var commits: TestingCommits = .{};
                 switch (source) {

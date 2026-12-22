@@ -516,8 +516,8 @@ pub const Lifecycle = struct {
         self.turns_paused.store(paused, .release);
     }
 
-    pub fn dispatchWake(self: *Lifecycle) *DispatchWake {
-        return &self.dispatch_wake;
+    pub fn dispatchSender(self: *Lifecycle) DispatchWake.Sender {
+        return self.dispatch_wake.sender();
     }
 
     pub fn wakeDispatch(self: *Lifecycle) void {
@@ -538,7 +538,7 @@ pub const Lifecycle = struct {
     }
 
     pub fn connectDispatchWake(self: *Lifecycle, store: *store_module.Store) void {
-        store.setCommitWake(&self.dispatch_wake);
+        store.setCommitWake(self.dispatchSender());
     }
 
     pub fn openUninherited(self: *Lifecycle, context: anytype, comptime open: anytype) @TypeOf(open(context)) {

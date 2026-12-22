@@ -75,12 +75,16 @@ pub const Wait = struct {
         unreachable;
     }
 
+    fn timeoutMs(self: *const Wait) c_int {
+        const left = self.deadline_ns -| nowNs();
+        const ms = std.math.divCeil(u64, left, std.time.ns_per_ms) catch unreachable;
+        return @intCast(@min(ms, std.math.maxInt(c_int)));
+    }
+
     pub fn poll(self: *Wait) error{ConnectionLost}!bool {
         std.debug.assert(self.len != 0);
         while (true) {
-            const left = self.deadline_ns -| nowNs();
-            const ms = std.math.divCeil(u64, left, std.time.ns_per_ms) catch unreachable;
-            const ready = std.c.poll(&self.fds, @intCast(self.len), @intCast(@min(ms, std.math.maxInt(c_int))));
+            const ready = std.c.poll(&self.fds, @intCast(self.len), self.timeoutMs());
             if (ready > 0) return true;
             if (ready < 0 and std.posix.errno(ready) != .INTR) return error.ConnectionLost;
             if (nowNs() >= self.deadline_ns) return false;

@@ -17,7 +17,7 @@ const Asked = struct {
 
 pub const Scanner = struct {
     io: std.Io,
-    wake: *DispatchWake,
+    wake: DispatchWake.Sender,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     asked: [capacity]Asked = undefined,
@@ -145,7 +145,7 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
 
     var event = try DispatchWake.init();
     defer event.deinit();
-    var scanner: Scanner = .{ .io = std.testing.io, .wake = &event };
+    var scanner: Scanner = .{ .io = std.testing.io, .wake = event.sender() };
     const thread = try std.Thread.spawn(.{}, Scanner.run, .{&scanner});
     defer scanner.stop(thread);
     try std.testing.expect(scanner.ask(7, .{ .pgid = lone, .leader = lone }));
@@ -166,7 +166,7 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
 test "a full scanner refuses another check" {
     var event = try DispatchWake.init();
     defer event.deinit();
-    var scanner: Scanner = .{ .io = std.testing.io, .wake = &event };
+    var scanner: Scanner = .{ .io = std.testing.io, .wake = event.sender() };
     for (0..capacity) |index| try std.testing.expect(scanner.ask(@intCast(index), .{ .pgid = 1, .leader = 1 }));
     try std.testing.expect(!scanner.ask(capacity, .{ .pgid = 1, .leader = 1 }));
 }

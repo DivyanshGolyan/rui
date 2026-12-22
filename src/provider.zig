@@ -187,7 +187,7 @@ pub const Options = struct {
     budget: ScratchBudget,
     credentials: *Credentials,
     listing_urls: ListingArray(?[]const u8) = .initFill(null),
-    wake: ?*DispatchWake = null,
+    wake: ?DispatchWake.Sender = null,
 };
 
 pub fn listingFailure(err: anyerror) protocol.ModelRefreshCause {
@@ -347,7 +347,7 @@ pub const Reactor = struct {
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
     failure: ?http.DriveError = null,
-    wake: ?*DispatchWake,
+    wake: ?DispatchWake.Sender,
 
     pub fn bindOwner(self: *Reactor, served: connection.Name, owner: RoutingOwner) u64 {
         const table = self.observation.turn_state orelse return 0;
@@ -1065,7 +1065,7 @@ test "EXR-109 Reactor signals the dispatch wake it was given when a failure is r
             .inactivity_seconds = 1,
             .scratch_path = "/nonexistent",
             .budget = .{ .used = &used, .limit = 1 },
-            .wake = if (given) &event else null,
+            .wake = if (given) event.sender() else null,
         });
         defer reactor.deinit();
         reactor.fail(error.PollFailed);

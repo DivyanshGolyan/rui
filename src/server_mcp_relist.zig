@@ -1515,8 +1515,8 @@ test "live MCP from empty startup keeps a working target on failed replacement a
     const limit = (try needs.requirement(records.len)).total;
     var budget = try @import("McpCapacity.zig").forHost(io, &needs, limit, null, false, .{});
     var custody = @import("execution.zig").CustodyPool.initialize(&records);
-    var dispatch: std.Io.Event = .unset;
-    budget.bind(&custody, &dispatch);
+    var dispatch: @import("DispatchWake.zig") = .{};
+    budget.bind(&custody, dispatch.sender());
     defer budget.unbind();
     owner.capacity = &budget;
     defer owner.deinit();
@@ -1585,8 +1585,8 @@ test "live MCP stdio removal retires the child and preserves a second server's l
     var budget: @import("McpCapacity.zig") = .{ .io = io, .room = try @import("descriptor_capacity.zig").callDescriptors(27), .startup_wakes = 0 };
     var records: [27]@import("execution.zig").CustodyRecord = @splat(.{});
     var custody = @import("execution.zig").CustodyPool.initialize(&records);
-    var dispatch: std.Io.Event = .unset;
-    budget.bind(&custody, &dispatch);
+    var dispatch: @import("DispatchWake.zig") = .{};
+    budget.bind(&custody, dispatch.sender());
     defer budget.unbind();
     owner.capacity = &budget;
     defer owner.deinit();

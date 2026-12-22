@@ -4,7 +4,7 @@ const DispatchWake = @import("DispatchWake.zig");
 const Link = std.atomic.Value(?*Wake);
 
 pub const Wake = struct {
-    dispatch: *DispatchWake,
+    dispatch: DispatchWake.Sender,
     next: Link = .init(null),
 };
 
@@ -76,7 +76,7 @@ test "a child's exit sets the attached wake and leaves the child waitable" {
     defer restore();
     var event = try DispatchWake.init();
     defer event.deinit();
-    var target: Wake = .{ .dispatch = &event };
+    var target: Wake = .{ .dispatch = event.sender() };
     attach(&target);
     defer detach(&target);
     const pid = std.c.fork();
@@ -105,8 +105,8 @@ test "child exit signals all attached loops and skips a detached loop" {
     defer first.deinit();
     var second = try DispatchWake.init();
     defer second.deinit();
-    var a: Wake = .{ .dispatch = &first };
-    var b: Wake = .{ .dispatch = &second };
+    var a: Wake = .{ .dispatch = first.sender() };
+    var b: Wake = .{ .dispatch = second.sender() };
     attach(&a);
     attach(&b);
     defer detach(&b);

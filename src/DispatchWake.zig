@@ -18,6 +18,18 @@ pub fn deinit(self: *Self) void {
     self.* = undefined;
 }
 
+pub const Sender = struct {
+    target: *Self,
+
+    pub fn signal(self: Sender) void {
+        self.target.signal();
+    }
+};
+
+pub fn sender(self: *Self) Sender {
+    return .{ .target = self };
+}
+
 pub fn signal(self: *Self) void {
     if (self.pending.swap(true, .acq_rel)) return;
     if (self.descriptor) |*descriptor| descriptor.wake();
