@@ -519,9 +519,9 @@ const Corpus = struct {
         defer sqlite.resetCached(stmt);
         if (!try row(stmt)) return error.CorruptStore;
         var result: Checkpoint = .{ .generation = .{}, .indexed = c.sqlite3_column_int64(stmt, 1), .initial = c.sqlite3_column_int64(stmt, 2), .latest = c.sqlite3_column_int64(stmt, 3), .progress = .{
-            .field = std.math.cast(u32, c.sqlite3_column_int64(stmt, 4)) orelse return error.CorruptStore,
+            .field = std.math.lossyCast(u32, c.sqlite3_column_int64(stmt, 4)),
             .offset = std.math.cast(u64, c.sqlite3_column_int64(stmt, 5)) orelse return error.CorruptStore,
-            .chunk = std.math.cast(u24, c.sqlite3_column_int64(stmt, 6)) orelse return error.CorruptStore,
+            .chunk = std.math.lossyCast(u24, c.sqlite3_column_int64(stmt, 6)),
             .skipping = c.sqlite3_column_int(stmt, 7) != 0,
         } };
         var generation: Bounded(32) = .{};

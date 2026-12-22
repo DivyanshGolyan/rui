@@ -986,7 +986,7 @@ test "corpus damage after indexing omits only the stale hit" {
 
 test "corpus damage to a partly indexed publication or its progress leaves a healthy message searchable" {
     const api = @import("../../session_search.zig");
-    const Damage = enum { deleted, replaced, outgrown, offset, at_end, field, chunk, past_last, encoding };
+    const Damage = enum { deleted, replaced, outgrown, offset, at_end, field, field_past_max, chunk, chunk_past_max, past_last, encoding };
     for (std.enums.values(Damage)) |damage| for ([_]bool{ false, true }) |reopen| {
         errdefer std.debug.print("publication {t}, reopen={}\n", .{ damage, reopen });
         var tmp = std.testing.tmpDir(.{});
@@ -1009,6 +1009,8 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
             .at_end => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_byte_offset=614400 WHERE slot=1", .{}),
             .chunk => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_chunk=0 WHERE slot=1", .{}),
             .field => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_field=1 WHERE slot=1", .{}),
+            .field_past_max => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_field=1<<32 WHERE slot=1", .{}),
+            .chunk_past_max => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_chunk=1<<24 WHERE slot=1", .{}),
             .past_last => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_field=1,corpus_byte_offset=0 WHERE slot=1", .{}),
             .encoding => try store_testing.sqlite_only.exec(&storage, "UPDATE content SET payload=CAST(substr(payload,1,590000)||x'207461696E74FF6564'||substr(payload,590010) AS BLOB) WHERE byte_length=614400", .{}),
             .deleted, .replaced, .outgrown => try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication WHERE session_ref=?1)", .{session.slice()}),
