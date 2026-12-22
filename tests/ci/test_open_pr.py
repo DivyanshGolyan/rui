@@ -212,20 +212,61 @@ class OpenPrTest(unittest.TestCase):
                 gh.assert_not_called()
                 github.assert_not_called()
 
-    def test_ready_finds_the_pr_over_rest(self):
-        head = "c" * 40
-        draft = {"number": 9, "draft": True, "head": {"sha": head}, "base": {"ref": "main"},
-                 "body": "No issue: a test body"}
-        stdout = io.StringIO()
-        with patch("sys.argv", ["open_pr.py", "ready"]), \
-             patch.object(open_pr, "branch_changes", return_value=(["docs/a.md"], [])), \
-             patch.object(open_pr, "git", side_effect=["fix/x", head, ""]), \
-             patch.object(open_pr, "origin_repo", return_value="example/rui"), \
-             patch.object(open_pr, "github", return_value=[draft]) as github, \
-             patch.object(open_pr, "gh", return_value="") as gh, redirect_stdout(stdout):
-            self.assertEqual(open_pr.main(), 0)
-        github.assert_called_once_with("GET", "repos/example/rui/pulls?state=open&head=example:fix/x")
-        gh.assert_called_once_with("pr", "ready", "9", "--repo", "example/rui")
+    def test_both_ready_paths_require_final_parent_heads_on_main(self):
+        head, base = "c" * 40, "b" * 40
+        for command in ("ready", "review"):
+            for target, status, blocked in (("main", "ahead", False), ("main", "diverged", True),
+                                            ("parent", "ahead", False), ("parent", "diverged", False),
+                                            ("main", "unreadable", True)):
+                draft = {"number": 9, "draft": True, "head": {"sha": head}, "base": {"ref": target, "sha": base},
+                         "body": "No issue: a test body"}
+                argv = ["open_pr.py", command]
+                if command == "review":
+                    argv.extend(["--reviewer", "Example", "--head", head, "--base", base])
+
+                def api(method, path, fields=()):
+                    if method == "POST":
+                        return
+                    if "pulls?state=open" in path:
+                        self.assertEqual(path, "repos/example/rui/pulls?state=open&head=example:fix/x")
+                        return [draft]
+                    if "/comments?" in path or "/reviews?" in path:
+                        return []
+                    if "/files?" in path:
+                        return [{"filename": "docs/a.md"}]
+                    self.assertEqual(target, "main")
+                    if path.endswith("/pulls/9"):
+                        return dict(draft, commits=1)
+                    if "/pulls/9/commits?" in path:
+                        return [] if status == "unreadable" else [{"sha": head}]
+                    if "/commits/" in path:
+                        return [{"number": n, "merged_at": "today", "head": {"sha": str(n)}} for n in (7, 8)]
+                    self.assertIn("/compare/", path)
+                    return {"status": status}
+
+                output = io.StringIO()
+                with self.subTest(command=command, target=target, status=status), \
+                     patch("sys.argv", argv), patch.object(open_pr, "git", side_effect=["fix/x", head, ""]), \
+                     patch.object(open_pr, "origin_repo", return_value="example/rui"), \
+                     patch.object(open_pr, "branch_changes", return_value=(["docs/a.md"], [])), \
+                     patch.object(open_pr, "github", api), patch.object(open_pr, "gh") as gh, \
+                     redirect_stdout(output), redirect_stderr(output):
+                    code = open_pr.main()
+                    if not blocked:
+                        self.assertEqual(code, 0)
+                        gh.assert_called_once_with("pr", "ready", "9", "--repo", "example/rui")
+                        if command == "review":
+                            self.assertIn("current head" if target == "main" else "parent", output.getvalue())
+                        continue
+                    gh.assert_not_called()
+                    if status == "unreadable":
+                        self.assertEqual(code, 1)
+                        self.assertIn("incomplete commit list", output.getvalue())
+                        self.assertNotIn("missing the final head", output.getvalue())
+                    else:
+                        self.assertEqual(code, int(command == "ready"))
+                        for text in ("missing the final head of #7, #8", "Merge", "push", "fresh review", "open_pr.py ready"):
+                            self.assertIn(text, output.getvalue())
 
     def test_review_requires_the_reported_head_and_base_or_a_correction(self):
         head, base = "c" * 40, "b" * 40
@@ -289,7 +330,7 @@ class OpenPrTest(unittest.TestCase):
 
     def test_landing_readies_a_draft_without_authorizing_future_pushes(self):
         ready = [("pr", "ready", "9", "--repo", "o/r")]
-        for draft, base, calls in ((True, "main", ready), (False, "main", []), (True, "parent", ready)):
+        for draft, base, calls in ((False, "main", []), (True, "parent", ready)):
             with self.subTest(draft=draft, base=base):
                 ran = []
                 message = open_pr.land_clean("o/r", {"number": 9, "draft": draft, "base": {"ref": base}},
