@@ -175,8 +175,8 @@ def review_outcomes(comments, reviews, number, warn=warning):
                 if source == "interim":
                     if state.get("fixed") is True:
                         outcome["fixed"] = True
-                    elif "usage_limit" in state:
-                        outcome["usage_limit"] = state["usage_limit"]
+                    if "base" in state:
+                        outcome["base"] = state["base"]
                 result.append(outcome)
     return sorted(result, key=lambda outcome: instant(outcome["when"]))
 

@@ -11,15 +11,13 @@ The Summary lists every behavior change in the diff, small ones included, so the
 PRs changing `src/` follow [Shape before code](../../CODING_STANDARDS.md#shape-before-code); review checks the shape.
 Every PR commit states its test commands and results.
 Open every PR with `python3 tests/ci/open_pr.py open` (see its `--help`).
-Codex reviews a draft only on request and a ready PR on each push.
-Once Codex is clean on the published head, run `python3 tests/ci/open_pr.py ready`; selected CI then runs once on that head, and the PR merges when it is green.
+Follow [Review evidence](#review-evidence) when opening, pushing fixes or changing the base. Posting a clean verdict or correction marks the draft ready and starts selected CI.
 Two PRs may open ready with `open_pr.py open --ready`, so CI runs beside review: a fix for a red `main`, and a PR other open PRs are waiting on.
-After a push, a base change, a review finding or a Codex usage limit, follow [Review evidence](#review-evidence).
 Performance changes include A/B numbers.
 
 Screens show the PR head only, with no before capture (Divyansh, 2026-12-02). A UI PR names its states on one line, `Screens: state-a, state-b`, chosen from the [feature map](../../.claude/skills/verify-rui/features/README.md); `plan` refuses a UI PR without that line or `No screen change:`.
 On every push of a ready PR, [the Screens workflow](../../.github/workflows/screens.yml) builds the head, captures those states beside the tests and publishes them; its comment reruns `admission` if `admission` finished first. Tests never wait for screens. `verify-rui frames` stays the way to look at a screen while working.
-Admission accepts a sticky screens comment for the current head, or for an earlier head that the current one only extends with commits touching no `src/` file, so capture after the last Codex fix.
+Admission accepts a sticky screens comment for the current head, or for an earlier head that the current one only extends with commits touching no `src/` file, so capture after the last review fix.
 A change that provably draws nothing different may instead carry `No screen change: <nonempty reason>` on its own line.
 Interaction changes show the sequence with a recording or labelled before/after screenshots, stating the source revision, terminal surface and limits, keeping raw capture provenance, and excluding secrets.
 Show before/after PNGs to the requester in your conversation when possible; humans may instead upload `github.com/user-attachments` media.
@@ -29,7 +27,6 @@ Keep published commits unchanged so their CI evidence keeps its SHA.
 Green means `admission` succeeded on the PR's current head; it need not rerun after `main` moves.
 When `admission` fails, [Retry infrastructure failures](../../.github/workflows/infra-retry.yml) comments the errors; editing the PR body reruns `plan` and `admission` when only those failed ([Admission notice](../../.github/workflows/admission-notice.yml)).
 The live main ruleset must keep matching [main-ruleset.json](../../.github/main-ruleset.json); no check compares them yet.
-Follow [Review](../../CODING_STANDARDS.md#review) for Codex requests and findings.
 Ship later fixes as follow-up PRs.
 
 The admin bypass in [the main ruleset](../../.github/main-ruleset.json) is a last resort for changes on the critical path. Use it only when every red or missing check is a macOS job that GitHub never assigned a runner, every check that ran passed, and an infra-retry also failed to get a runner; state why in the merge commit or a PR comment.
@@ -39,20 +36,14 @@ A PR that merely trails `main` merges as it is.
 
 ## Review evidence
 
-A clean review covers a change, not a directory. Changing what runs, what passes or what counts as evidence needs [fresh review](../../CODING_STANDARDS.md#review). A one-line test that accepts a new result changes what passes.
+Run the command printed by `open` for one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. Only if Rui is unreachable, run the Claude [pr-reviewer](../../.claude/agents/pr-reviewer.md) agent. Give either reviewer just the PR number.
 
-1. Start from the latest completed Codex summary for this PR. A receipt alone cannot clear findings. After pushing a fix, run `python3 tests/ci/open_pr.py resolve THREAD_ID…` from its published head for the threads it answered. For a ready PR into `main`, this wakes the merge workflow. Retry the same command after an interruption. If you resolve on GitHub instead, dispatch the workflow on `main` afterward.
-2. Check the full change from the reviewed commit to the candidate with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. The same head qualifies. A later head qualifies only if it descends from the reviewed commit, has the identical Git tree and shares its merge base with `main`. This proves history-only changes. Even a prose edit or an added test needs review while the checker cannot prove equivalence across different trees.
-3. After a retarget (including GitHub moving a stacked PR to `main`) or a forced base update, post a new `@codex review` comment. The gate needs an unedited maintainer request after that event and before the bot’s answer. A late answer alone still leaves the old base in doubt.
-4. If proof fails, request fresh review. If GitHub is unreadable, restore access and check again. A clean review still needs successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
+1. Post the reported full head SHA and base ref with `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA --base REF`. Include `--findings FILE` for findings. The latest completed verdict decides. Never retry a head with findings for a clean verdict.
+2. [Address findings](../../CODING_STANDARDS.md#responding-to-findings) and push the fixes. Immediately after a posted verdict with findings, use `python3 tests/ci/open_pr.py review --reviewer MODEL --fixed` on a descendant that fixes them all. A newer head can also get a fresh review.
+3. Resolve answered threads from the published head with `python3 tests/ci/open_pr.py resolve THREAD_ID…`. Retry after interruption. This wakes the merge workflow on ready PRs into `main`. Dispatch it on `main` if you resolve on GitHub.
+4. Check coverage with `python3 tests/ci/merge_review.py N` on a ready PR into `main`. A clean verdict or correction covers its head and descendants with the identical Git tree and merge base with `main`. Get fresh review for other changes, retargets and forced base updates. A correction inherits the original review’s base and time. Merge also requires successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
 
-**Codex usage limit.** Only a failed Codex summary for the reviewed commit and the bot’s usage-limit notice open this path. Get one stand-in review from GPT-6.3 Astra, in a fresh Rui Session that did not write the code. From a checkout of this repository:
-
-```bash
-echo 'Review PR #N. Follow .claude/agents/pr-reviewer.md.' | rui session start --model gpt-6.3-astra --label 'Review PR #N'
-```
-
-If Rui can't be reached, run that file as the Claude `pr-reviewer` agent instead. Post either verdict with `python3 tests/ci/open_pr.py review` (see `--help`). If it found issues, fix the class of each finding and post `open_pr.py review --reviewer MODEL --fixed` on the corrected head. The first verdict links the failed summary revision and notice. If the bot replaces its summary, the gate verifies the original in GitHub’s edit history. A clean verdict or correction marks the draft ready. Later pushes follow the same comparison above. If a push fails it after a clean verdict or correction, post `@codex review` again. Its new failed summary and limit notice open one fresh stand-in review of the new head.
+To request Codex, use `open --codex` or comment `@codex review` on the PR.
 
 [Merge reviewed PRs](../../.github/workflows/arm-reviewed.yml) checks ready owner PRs into `main` on review updates, completed checks and pushes to `main`. It asks GitHub to squash the verified SHA once. It disables an existing auto-merge request and stops that attempt. Dispatch the workflow to check again after a missed event or a read failure. For a manual merge, use `gh pr merge N --squash --match-head-commit SHA` with the full candidate SHA. These checks govern the workflow and [agent hook](../../.claude/hooks/review_before_merge.py). Direct merges on GitHub, including the [manual macOS exception](#publish-and-merge), and generated PRs are outside this automation.
 
