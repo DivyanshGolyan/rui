@@ -1,6 +1,7 @@
 const std = @import("std");
 const reply = @import("reply.zig");
 const document = @import("../codecs/json_document.zig");
+const json = @import("../codecs/json.zig");
 const result_parts = @import("result_parts.zig");
 const auth_machine = @import("auth_machine.zig");
 
@@ -35,47 +36,71 @@ fn answerCode(code: reply.Code) Code {
 
 pub const Ended = struct { server_name: []const u8, ended: Ending };
 
-fn carriesStructuredContent(text: []const u8, value: []const u8) bool {
-    const Match = struct {
-        rest: []const u8,
-        same: bool = true,
-        in_string: bool = false,
-        escaped: bool = false,
-        spaced: bool = false,
-        last: u8 = ',',
+const JsonFingerprint = struct {
+    hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
+    scalar: json.Scalar = .{},
+    in_string: bool = false,
+    spaced: bool = false,
+    last: u8 = ',',
+    malformed: bool = false,
 
-        pub fn append(self: *@This(), bytes: []const u8, _: ?u21) void {
-            for (bytes) |byte| self.same = self.same and self.take(byte);
-        }
+    const Digest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+    const string_end = "\xff";
 
-        fn take(self: *@This(), byte: u8) bool {
-            if (!self.in_string) {
-                if (std.mem.indexOfScalar(u8, whitespace, byte) != null) {
-                    self.spaced = true;
-                    return true;
-                }
-                if (self.spaced and !delimits(self.last) and !delimits(byte)) return false;
-                self.rest = std.mem.trimStart(u8, self.rest, whitespace);
+    fn ofValue(value: []const u8) Digest {
+        var self: JsonFingerprint = .{};
+        self.append(value, null);
+        return self.hash.finalResult();
+    }
+
+    fn ofText(contents: []const u8) ?Digest {
+        var self: JsonFingerprint = .{};
+        json.decodeContents(contents, &self);
+        return if (self.malformed or self.in_string) null else self.hash.finalResult();
+    }
+
+    pub fn append(self: *JsonFingerprint, bytes: []const u8, _: ?u21) void {
+        if (self.malformed) return;
+        for (bytes) |byte| self.take(byte) catch {
+            self.malformed = true;
+            return;
+        };
+    }
+
+    fn take(self: *JsonFingerprint, byte: u8) !void {
+        if (self.in_string) {
+            if (self.scalar.length != 0 or byte != '"') {
+                var decoded: Decoded = .{ .hash = &self.hash };
+                _ = try self.scalar.push(byte, &decoded);
+                return;
             }
-            if (self.rest.len == 0 or self.rest[0] != byte) return false;
-            self.rest = self.rest[1..];
-            self.spaced = false;
-            self.last = byte;
-            if (byte == '"' and !self.escaped) self.in_string = !self.in_string;
-            self.escaped = byte == '\\' and !self.escaped;
-            return true;
+            self.in_string = false;
+            self.hash.update(string_end);
+            return;
         }
+        if (std.mem.indexOfScalar(u8, " \t\r\n", byte) != null) {
+            self.spaced = true;
+            return;
+        }
+        if (self.spaced and !delimits(self.last) and !delimits(byte)) return error.SplitToken;
+        self.hash.update(&.{byte});
+        self.in_string = byte == '"';
+        self.spaced = false;
+        self.last = byte;
+    }
 
-        fn delimits(byte: u8) bool {
-            return std.mem.indexOfScalar(u8, "{}[]:,\"", byte) != null;
+    fn delimits(byte: u8) bool {
+        return std.mem.indexOfScalar(u8, "{}[]:,\"", byte) != null;
+    }
+
+    const Decoded = struct {
+        hash: *std.crypto.hash.sha2.Sha256,
+
+        pub fn append(self: *Decoded, bytes: []const u8, _: ?u21) void {
+            self.hash.update(bytes);
         }
     };
-    var match: Match = .{ .rest = std.mem.trimEnd(u8, value, whitespace) };
-    @import("../codecs/json.zig").decodeContents(text, &match);
-    return match.same and match.rest.len == 0;
-}
-
-const whitespace = " \t\r\n";
+};
 
 fn hasFollowingOutput(remaining: document.Items) bool {
     var rest = remaining;
@@ -97,6 +122,7 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                 if (result.is_error) try out.writeAll("The tool reported an error:\n");
                 var items = document.Items.init(result.content);
                 var structured = result.structured;
+                const fingerprint: ?JsonFingerprint.Digest = if (structured) |value| JsonFingerprint.ofValue(value) else null;
                 var previous: enum { none, text, image } = .none;
                 var has_text = false;
                 while (items.next()) |block| {
@@ -106,8 +132,10 @@ pub fn render(sink: anytype, ended: Ended) !Code {
                     has_text = has_text or (part != .image and (part != .text or part.text.len != 0));
                     switch (part) {
                         .text => |text| {
-                            if (structured) |value| {
-                                if (carriesStructuredContent(text, value)) structured = null;
+                            if (structured != null) {
+                                if (JsonFingerprint.ofText(text)) |digest| {
+                                    if (std.mem.eql(u8, &digest, &fingerprint.?)) structured = null;
+                                }
                             }
                             try document.writeDecoded(out, text);
                         },
@@ -421,6 +449,9 @@ test "MCP Result renders structured JSON once alongside ordered content blocks" 
         .{ .content = "[" ++ copy ++ "]", .structured = "{\"x\":2}", .code = .failed, .expected = "The tool reported an error:\n{\"x\":1}\n{\"x\":2}" },
         .{ .content = "[{\"type\":\"text\",\"text\":\"{\\n  \\\"x\\\": [1, \\\"a b\\\"]\\n}\"}]", .structured = "{\"x\":[1,\"a b\"]}", .expected = "{\n  \"x\": [1, \"a b\"]\n}" },
         .{ .content = "[{\"type\":\"text\",\"text\":\"[\\\"ab\\\"]\"}]", .structured = "[ \"a b\" ]", .expected = "[\"ab\"]\n[ \"a b\" ]" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"{\\\"caf\\\\u00e9\\\":\\\"a\\\\/\\\\\\\"b\\\"}\"}]", .structured = "{\"café\":\"a/\\u0022b\"}", .expected = "{\"caf\\u00e9\":\"a\\/\\\"b\"}" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"[\\\"a,b\\\"]\"}]", .structured = "[\"a\",\"b\"]", .expected = "[\"a,b\"]\n[\"a\",\"b\"]" },
+        .{ .content = "[{\"type\":\"text\",\"text\":\"[\\\"a\"}]", .structured = "[\"a\"]", .expected = "[\"a\n[\"a\"]" },
         .{ .content = "[{\"type\":\"text\",\"text\":\"7 2\"}]", .structured = "72", .expected = "7 2\n72" },
         .{ .content = "[" ++ spaced ++ "]", .structured = null, .expected = "A\n\n7" },
         .{ .content = "[" ++ spaced ++ "]", .structured = "7", .expected = "A\n\n7" },
