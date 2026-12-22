@@ -552,6 +552,11 @@ pub const Unit = struct {
         return true;
     }
 
+    pub fn selectedCount(u: *const Unit) usize {
+        assert(u.phase == .running);
+        return u.work.admission.width;
+    }
+
     pub fn read(u: *Unit, page: *history.RequestPage) !void {
         assert(u.idle() and page.belongsTo(u.lane));
         u.select(.page);

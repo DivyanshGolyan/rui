@@ -120,14 +120,8 @@ pub const Replies = struct {
     bash_home: ?[]const u8,
     open_lines: ?*const line_intake.OpenLines,
 
-    multi_lane: bool = false,
-
-    pub fn serveStore(self: *Replies) void {
-        self.multi_lane = self.store.lanes().len > 1;
-    }
-
     pub fn supportsGeneralRequests(self: *const Replies) bool {
-        return !self.multi_lane;
+        return self.store.lanes().len <= 1;
     }
 
     fn fenceIfStoreFailed(self: *Replies, phase: []const u8, err: anyerror) void {
@@ -411,7 +405,7 @@ pub const Replies = struct {
     }
 
     noinline fn replyMessage(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "message"), drop: DropMode, client_environment: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
-        if (self.multi_lane) {
+        if (!self.supportsGeneralRequests()) {
             if (command.configuration != null or command.session.len != @import("change_ring.zig").id_bytes) return refuse(fd, 501, .unsupported, "multi_lane_requires_preconfigured_message");
         }
         if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
