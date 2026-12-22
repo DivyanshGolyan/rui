@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import resource
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -15,11 +16,12 @@ import tempfile
 import threading
 import time
 
+import bash_fixture
 import host_process
 from host_process import HostDiagnostics, PauseGate, PeerCensus, ReleaseGate, canonical_fixture_root, dispose_all, fixture_workspace, preserve_failure_metadata, retain_failure_state, stop_process, wait_for_execution_release
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 from model_fixture import (
-    ROOT, RUI, MODEL_CONTEXT_PARTS, FailureEndpoint, ResponseSpec, SuccessEndpoint,
+    ROOT, RUI, BACKGROUND_RECEIPT_NOTE, MODEL_CONTEXT_PARTS, FailureEndpoint, ResponseSpec, SuccessEndpoint,
     assert_model_cleanup_census, classification_population, command,
     completed_observation, configure, configure_lost_reply, crash_host,
     encode_sse, finish_command, message, message_lost_reply,
@@ -585,6 +587,119 @@ def compaction_cases(state, processes, endpoints, releases):
     stop_endpoint(endpoint, endpoints)
 
 
+def start_switch_host(store, responses, processes, endpoints):
+    endpoint = SuccessEndpoint(responses)
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    endpoints[endpoint] = thread
+    thread.start()
+    base = f"http://127.0.0.1:{endpoint.server_port}"
+    connections = [
+        {"name": name, "label": name, "base_url": base + "/v1", "credential": {"kind": "none"},
+         "headers": [], "refusals": [], "assign": [], "models": {"list": listing},
+         "formats": [{"family": family, "dialect": dialect, "web_search": False}]}
+        for name, family, dialect, listing in (
+            ("chat", "chat_completions", "openai-chat-completions/1", "catalog"),
+            ("messages", "messages", "anthropic-messages/1", "anthropic"),
+        )
+    ]
+    host = start_host(store, base + "/responses", "--set", "connections=" + json.dumps(connections))
+    processes.append(host)
+    return host, endpoint
+
+
+def chat_answer():
+    return encode_sse([{"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "chat-model",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "answered on Chat"}, "finish_reason": "stop"}]}])
+
+
+def assert_bash_continuation(endpoint, name, path, args, background_action):
+    assert endpoint.paths == ["/responses", path], endpoint.paths
+    request = json.loads(endpoint.requests[1])
+    assert request["model"] == f"{name}-model" and "input" not in request, request
+    rows = [row for row in request["messages"] if row["role"] != "system"]
+    first, assistant, response, *later = rows
+    original = history(json.loads(endpoint.requests[0])["input"])
+    texts = [part["text"] for item in original if item.get("role") in ("developer", "user") for part in item["content"]]
+    assert texts[-1] == "check the ledger", texts
+    assert first == {"role": "user", "content": [{"type": "text", "text": text} for text in texts]}, first
+    assert assistant["role"] == "assistant", assistant
+    if name == "messages":
+        assert assistant["content"] == [{"type": "tool_use", "id": "ledger-call", "name": "bash", "input": args}], assistant
+        assert response["role"] == "user" and not later, rows
+        output, *followup = response["content"]
+        assert output["type"] == "tool_result" and output["tool_use_id"] == "ledger-call", output
+    else:
+        call, = assistant["tool_calls"]
+        assert call["type"] == "function" and call["id"] == "ledger-call", call
+        assert call["function"]["name"] == "bash" and json.loads(call["function"]["arguments"]) == args, call
+        output = response
+        assert output["role"] == "tool" and output["tool_call_id"] == "ledger-call", output
+        assert [row["role"] for row in later] == ([] if background_action is None else ["user"]), later
+        followup = later[0]["content"] if later else []
+    result = "Bash succeeded. Exit code: 0.\nstdout:\nledger-result"
+    if background_action is None:
+        assert output["content"] == result and not followup, response
+    else:
+        assert json.loads(output["content"]) == {
+            "action": background_action, "execution": "background", "accepted": True, "note": BACKGROUND_RECEIPT_NOTE,
+        }, output
+        assert followup == [
+            {"type": "text", "text": "next question"},
+            {"type": "text", "text": f"[Rui: background Action {background_action} reached its final Resolution. The result follows.]\n"},
+            {"type": "text", "text": result},
+        ], followup
+
+
+def tool_continuation_cases(state, processes, endpoints, releases):
+    messages = encode_sse([
+        {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "messages-model",
+            "content": [], "stop_reason": None, "usage": {"input_tokens": 10, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "answered on Messages"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
+    ], done=False)
+    for name, path, answer, expected in (
+        ("messages", "/v1/messages", messages, b"answered on Messages"),
+        ("chat", "/v1/chat/completions", chat_answer(), b"answered on Chat"),
+    ):
+        for queued in (False, True):
+            case = state / f"switch-{name}-{queued}"
+            case.mkdir(mode=0o700)
+            store = case / "store"
+            gate = ReleaseGate(case / "release")
+            releases.append(gate.release)
+            started = case / "started"
+            cmd = f'{{ : > {shlex.quote(str(started))}; IFS= read -r result && printf %s "$result"; }} < {shlex.quote(str(gate.path))}'
+            args = {"cmd": cmd, "timeout_ms": None, "description": "Read the ledger result"}
+            calls = sse_tool_calls("ledger", [("bash", "ledger-call", json.dumps(args))])
+            host, endpoint = start_switch_host(store, [calls, answer], processes, endpoints)
+            session = bash_fixture.configure(case, store, "configure", permission="bypass")
+            message(case, store, "running", session, "check the ledger")
+            wait_for(started.exists, "Bash waiting for the ledger result")
+            background_action = None
+            if queued:
+                background_action = bash_fixture.action_for(store, session)["action"]
+                message(case, store, "queued", session, "next question")
+                assert observe(store, "queued")["state"] == "queued"
+            result = command("session", "configure", "--store", store, "--record", case / "switch.json",
+                             "--session", session, "--key", "switch", "--connection", name, "--model", f"{name}-model")
+            assert result["answer"]["status"] == "accepted", result
+            assert endpoint.paths == ["/responses"], endpoint.paths
+            gate.assert_held()
+            os.write(gate.fd, b"ledger-result\n")
+            gate.release()
+            wait_for(lambda: len(endpoint.requests) >= 2, f"Bash continuation on {name}, queued={queued}")
+            assert_bash_continuation(endpoint, name, path, args, background_action)
+            for key in (["running", "queued"] if queued else ["running"]):
+                wait_for(lambda: completed_observation(store, key), key)
+                assert read_result(store, key) == expected
+            stop_host(host)
+            processes.remove(host)
+            stop_endpoint(endpoint, endpoints)
+
+
 def host_compaction_case(state, processes, endpoints, releases):
     overflow = encode_sse([{"type": "response.failed", "response": {
         "status": "failed", "error": {"code": "context_length_exceeded"},
@@ -605,20 +720,10 @@ def host_compaction_case(state, processes, endpoints, releases):
     args = {"cmd": "printf ledger-result", "timeout_ms": None, "description": "Print the ledger result"}
     calls = sse_tool_calls("ledger", [("bash", "ledger-call", json.dumps(args))])
     running = sse_answer("running", "running-r", "running-m", "finished on Responses")[0]
-    chat = encode_sse([{"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "chat-model",
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "answered on Chat"}, "finish_reason": "stop"}]}])
     back = sse_answer("back", "back-r", "back-m", "back on Responses")[0]
-    endpoint = SuccessEndpoint([covered, overflow, summary, recovered, switched, calls, (running, release), chat, back])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
-    base = f"http://127.0.0.1:{endpoint.server_port}"
-    connection = {"name": "chat", "label": "Chat", "base_url": base + "/v1", "credential": {"kind": "none"},
-                  "headers": [], "refusals": [], "assign": [], "models": {"list": "catalog"},
-                  "formats": [{"family": "chat_completions", "dialect": "openai-chat-completions/1", "web_search": False}]}
     store = state / "compaction-host-written"
-    host = start_host(store, base + "/responses", "--set", "connections=" + json.dumps([connection]))
-    processes.append(host)
+    responses = [covered, overflow, summary, recovered, switched, calls, (running, release), chat_answer(), back]
+    host, endpoint = start_switch_host(store, responses, processes, endpoints)
     session = configure(state, store, "host-config", None, "gpt-6-sol")
     instructions = state / "host-compaction-instructions.txt"
     instructions.write_text("Keep every ledger number.")
@@ -1682,6 +1787,7 @@ def main(mode="all", correlation_case="all"):
                 return
         if independent or mode == "host-compaction":
             host_compaction_case(state, processes, endpoints, releases)
+            tool_continuation_cases(state, processes, endpoints, releases)
             if mode == "host-compaction":
                 completed = True
                 return
