@@ -33,7 +33,6 @@ pub const Active = struct {
     attempt: action_attempt.Attempt = undefined,
     store: *store.Store = undefined,
     running: ?Running = null,
-    opening: ?struct { arena: std.heap.ArenaAllocator, staged: ?Running.Staged } = null,
     profile: @import("tool_record.zig").Profile = undefined,
     sign_in_generation: ?u64 = null,
     target: ?*Server = null,
@@ -41,11 +40,7 @@ pub const Active = struct {
     fn open(self: *Active, io: std.Io) !bool {
         const now = std.Io.Clock.Timestamp.now(io, .awake);
         switch (self.attempt.launch(.channel, now, .{ .active = self, .now = nowMs(io) }, begin)) {
-            .started => {
-                self.opening.?.arena.deinit();
-                self.opening = null;
-                return true;
-            },
+            .started => return true,
             .handoff => |err| {
                 if (err != error.LaunchDeferred) return err;
                 self.attempt.wakeDispatch();
@@ -57,11 +52,10 @@ pub const Active = struct {
 
     fn begin(context: anytype) !void {
         const active = context.active;
-        active.running.?.activate(active.opening.?.staged, context.now);
+        active.running.?.activate(context.now);
     }
 
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
-        if (self.opening) |*opening| opening.arena.deinit();
         if (self.target) |server| server.release();
         allocator.destroy(self);
     }
@@ -147,7 +141,7 @@ pub const Calls = struct {
         while (index > 0) {
             index -= 1;
             const active = self.entries.items[index];
-            if (active.opening != null) {
+            if (active.attempt.stage == .admitted) {
                 const started = active.open(results.io) catch |err| {
                     preparationFailed(active, err);
                     active.destroy(results);
@@ -277,8 +271,7 @@ fn preparationFailed(active: *Active, err: anyerror) void {
 
 noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Active) !void {
     var preparation = std.heap.ArenaAllocator.init(results.allocator);
-    var retained = false;
-    defer if (!retained) preparation.deinit();
+    defer preparation.deinit();
     const arena = preparation.allocator();
     const input = try arena.create(store.ActionExecutionInput);
     try active.store.readActionExecutionInput(.mcp, active.attempt.binding, input);
@@ -314,7 +307,7 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         .probing, .unavailable => return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, config.name())),
     };
     active.running = @as(Running, undefined);
-    const staged = active.running.?.prepare(results.allocator, arena, .{
+    active.running.?.prepare(results.allocator, arena, .{
         .storage = .{ .io = results.io, .directory = results.retention.scratch_path, .budget = results.retention.sharedBudget(), .action = active.attempt.binding.action_id },
         .target = target,
         .client = server_settings.client,
@@ -326,8 +319,6 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         active.running = null;
         return err;
     };
-    active.opening = .{ .arena = preparation, .staged = staged };
-    retained = true;
     _ = try active.open(results.io);
 }
 
