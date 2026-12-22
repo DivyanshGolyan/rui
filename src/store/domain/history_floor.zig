@@ -287,6 +287,10 @@ pub const Preparation = struct {
         self.* = .{ .search = .{ .operation = operation } };
     }
 
+    pub fn result(self: *const Preparation) *const Prepared {
+        return &self.prepared.?;
+    }
+
     pub fn deinit(self: *Preparation) void {
         if (self.cursor) |cursor| cursor.unmap();
         self.cursor = null;

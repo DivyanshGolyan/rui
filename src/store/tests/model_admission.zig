@@ -295,6 +295,7 @@ test "production turn preserves skipped continuation preference through actual S
             const turn = @import("../../execution_turn.zig");
             const Context = struct {
                 storage: *Store,
+                group: turn.Group = .{},
                 preparation_open: bool = true,
                 slot_changes: u64 = 0,
                 observed_open: bool = true,
@@ -468,7 +469,10 @@ test "production turn preserves skipped continuation preference through actual S
                     return false;
                 }
                 pub fn driveTransport(_: *@This()) error{Fence}!void {}
-                pub fn serviceOneCompletion(_: *@This()) bool {
+                pub fn responseGroup(self: *@This()) *turn.Group {
+                    return &self.group;
+                }
+                pub fn serviceCompletions(_: *@This()) bool {
                     return false;
                 }
                 pub fn modelPreparationAllowance(_: *@This()) turn.Allowance {

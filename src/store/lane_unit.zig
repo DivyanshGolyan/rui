@@ -160,8 +160,8 @@ pub const Unit = struct {
     }
 
     pub const Group = struct {
-        pub const max_responses = 16;
-        pub const capacity = 2 * max_responses;
+        const Responses = @import("../pass_end.zig").Group;
+        pub const capacity = 2 * Responses.limit;
 
         pub const Member = union(enum) {
             model: struct { input: Store.SettleItem, answer: ?Store.BashAdmissions.Answer = null },
@@ -177,6 +177,7 @@ pub const Unit = struct {
             }
         };
 
+        responses: Responses = .{},
         ticket: ?core.Ticket = null,
         entries: [capacity]Member = undefined,
         len: usize = 0,
@@ -186,10 +187,14 @@ pub const Unit = struct {
         }
 
         pub fn full(g: *const Group) bool {
-            if (g.len == capacity) return true;
-            var responses: usize = 0;
-            for (g.members()) |member| responses += @intFromBool(member == .model);
-            return responses == max_responses;
+            return g.len == capacity or g.responses.remaining() == 0;
+        }
+
+        fn answerModel(g: *Group, answer: Store.BashAdmissions.Answer) bool {
+            g.entries[g.len - 1].model.answer = answer;
+            _ = answer catch return false;
+            g.responses.settledResponse();
+            return true;
         }
 
         fn answered(g: *Group, work: *const Work) bool {
@@ -199,11 +204,7 @@ pub const Unit = struct {
                     last.message.answer = m.run.answer;
                     return false;
                 },
-                .model => |*m| {
-                    last.model.answer = m.run.answer;
-                    _ = m.run.answer catch return false;
-                    return true;
-                },
+                .model => |*m| g.answerModel(m.run.answer),
                 .action => |*a| {
                     last.action.answer = a.run.answer;
                     _ = a.run.answer catch return false;
@@ -314,7 +315,7 @@ pub const Unit = struct {
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
-            .bash => |*b| .{ .bash = if (u.lost()) error.StoreFenced else b.result },
+            .bash => |*b| .{ .bash = if (u.lost()) Queue.lostAnswer(@TypeOf(b.result), b.result) else b.result },
         };
     }
 
@@ -684,14 +685,20 @@ test "lane group counts responses independently of Action and Message loans" {
                 g = .{};
             }
             g.reserve(.{ .model = .{ .input = undefined } });
+            try std.testing.expect(!g.full());
+            try std.testing.expect(g.answerModel(null));
         }
         try std.testing.expectEqual(count == 16, g.full());
         const loans = g.members();
         const offset: usize = if (count > 16) 0 else 2;
         if (offset != 0) try std.testing.expect(loans[0] == .action and loans[1] == .message);
         try std.testing.expectEqual(if (count > 16) count - 16 else count, loans.len - offset);
-        for (loans[offset..]) |loan| try std.testing.expect(loan.model.answer == null);
+        for (loans[offset..]) |loan| try std.testing.expect(try loan.model.answer.? == null);
     }
+    var declined: Group = .{};
+    declined.reserve(.{ .model = .{ .input = undefined } });
+    try std.testing.expect(!declined.answerModel(error.SupersededByControl));
+    try std.testing.expectEqual(16, declined.responses.remaining());
     var actions: Group = .{};
     for (0..Group.capacity) |_| actions.reserve(.{ .action = .{ .input = undefined } });
     try std.testing.expect(actions.full());
