@@ -89,6 +89,7 @@ export interface PiUserMessage {
 /** pi-ai `AssistantMessage`. `api` names the provider dialect that wrote the reasoning payloads. */
 export interface PiAssistantMessage {
 	readonly role: "assistant";
+	readonly stopReason?: string;
 	readonly content: readonly (PiTextContent | PiThinkingContent | PiToolCall)[];
 	readonly api: string;
 	readonly model: string;

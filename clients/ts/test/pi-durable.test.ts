@@ -1,15 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { RuiRequestError } from "../src/errors.ts";
 import type { TranscriptItem } from "../src/history-import.ts";
 import { main, parseArguments, report } from "../src/pi-durable/cli.ts";
-import { listConversations, piDurableVersion, readConversation, sessionKeyOf, type PiImportAll, type PiImportOptions } from "../src/pi-durable/import.ts";
+import { importConversation, listConversations, piDurableVersion, readConversation, sessionKeyOf, type PiImportAll, type PiImportHost, type PiImportOptions } from "../src/pi-durable/import.ts";
 import { PI_DURABLE_TARGET, PI_ENTRY, type PiEntryRecord } from "../src/pi-durable/storage.ts";
 import { noneSkipped, translate, type PiSkipped } from "../src/pi-durable/transcript.ts";
 import { assistantEntry, fired, FakePiStorage, RESPONSES_SIGNATURE, resultEntry, systemEntry, userEntry } from "./pi-durable-fake.ts";
 
 function entry(id: number, kind: string, rest: Partial<PiEntryRecord> = {}): PiEntryRecord {
 	return { id, conversationId: 1, kind, ...rest };
+}
+
+const CALL_A = { role: "assistant", api: "api", model: "model", content: [{ type: "toolCall", id: "a", name: "read", arguments: {} }] } as const;
+const RESULT_A = { role: "toolResult", toolCallId: "a", toolName: "read", content: [], isError: false } as const;
+
+function callItem(outcome: "succeeded" | "lost"): TranscriptItem {
+	return {
+		kind: "assistant", dialect: "api", model: "model",
+		replies: [{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome, parts: [] } }],
+	};
 }
 
 const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; skipped?: Partial<PiSkipped> }[] = [
@@ -215,30 +226,89 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		name: "an empty assistant still closes the preceding calls even within a single contribution",
 		entries: [
 			entry(1, "app.batch", { model: [
-				{ role: "assistant", api: "api", model: "model", content: [{ type: "toolCall", id: "a", name: "read", arguments: {} }] },
+				CALL_A,
 				{ role: "user", content: "wait" },
 				{ role: "assistant", api: "api", model: "model", content: [] },
 			] }),
-			resultEntry(2, { role: "toolResult", toolCallId: "a", toolName: "read", content: [], isError: false }),
+			resultEntry(2, RESULT_A),
 		],
 		items: [
-			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome: "lost", parts: [] } }] },
+			callItem("lost"),
 			{ kind: "user", parts: [{ kind: "text", text: "wait" }] },
 		],
 		skipped: { unmatchedResult: 1 },
 	},
 	{
-		name: "a reset excludes earlier calls even if their results precede the next assistant",
+		name: "a head carrying several messages keeps each role and a reset without a head adds no boundary",
 		entries: [
-			assistantEntry(1, { role: "assistant", api: "api", model: "model", content: [{ type: "toolCall", id: "a", name: "read", arguments: {} }] }),
-			entry(2, PI_ENTRY.reset, { head: 2 }),
-			resultEntry(3, { role: "toolResult", toolCallId: "a", toolName: "read", content: [], isError: false }),
+			entry(1, PI_ENTRY.reset, { model: [{ role: "user", content: "before" }] }),
+			entry(2, "app.batch", { head: 2, model: [{ role: "system", content: "instructions" }, { role: "user", content: "after" }] }),
 		],
 		items: [
-			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome: "lost", parts: [] } }] },
+			{ kind: "user", parts: [{ kind: "text", text: "before" }] },
 			{ kind: "head", first_kept: 1 },
+			{ kind: "instructions", text: "instructions" },
+			{ kind: "user", parts: [{ kind: "text", text: "after" }] },
+		],
+	},
+	{
+		name: "a new head skips older markers and a user image is not flattened into summary text",
+		entries: [
+			userEntry(1, "first"),
+			entry(2, "app.boundary", { head: 2 }),
+			userEntry(3, "kept"),
+			entry(4, PI_ENTRY.user, { head: 2, model: [{ role: "user", content: [{ type: "text", text: "see" }, { type: "image", data: "AA==", mimeType: "image/png" }] }] }),
+		],
+		items: [
+			{ kind: "user", parts: [{ kind: "text", text: "first" }] },
+			{ kind: "head", first_kept: 1 },
+			{ kind: "user", parts: [{ kind: "text", text: "kept" }] },
+			{ kind: "head", first_kept: 2 },
+			{ kind: "user", parts: [{ kind: "text", text: "see" }, { kind: "image", media_type: "image/png", data: "AA==" }] },
+		],
+	},
+	{
+		name: "a head's messages precede the retained assistant when matching calls",
+		entries: [
+			assistantEntry(1, CALL_A),
+			entry(2, "app.boundary", { head: 1, model: [
+				{ role: "toolResult", toolCallId: "a", toolName: "read", content: [], isError: true },
+				{ role: "assistant", api: "api", model: "model", content: [] },
+			] }),
+			resultEntry(3, RESULT_A),
+		],
+		items: [
+			callItem("succeeded"),
+			{ kind: "head", first_kept: 0 },
+		],
+	},
+	{
+		name: "a newer head excludes a call made by an older marker inside its range",
+		entries: [
+			entry(1, "app.start", { head: 1, model: [CALL_A] }),
+			entry(2, "app.replace", { head: 1 }),
+			resultEntry(3, RESULT_A),
+		],
+		items: [
+			{ kind: "head", first_kept: 0 },
+			callItem("lost"),
+			{ kind: "head", first_kept: 2 },
 		],
 		skipped: { unmatchedResult: 1 },
+	},
+	{
+		name: "keeping a folded result without its call does not bring the call back into context",
+		entries: [
+			assistantEntry(1, CALL_A),
+			resultEntry(2, RESULT_A),
+			userEntry(3, "kept"),
+			entry(4, PI_ENTRY.compaction, { head: 2 }),
+		],
+		items: [
+			callItem("succeeded"),
+			{ kind: "user", parts: [{ kind: "text", text: "kept" }] },
+			{ kind: "head", first_kept: 1 },
+		],
 	},
 	{
 		name: "a display-only entry of a mapped kind changed nothing the model saw",
@@ -299,6 +369,49 @@ for (const { name, entries, items, skipped } of KINDS) {
 	});
 }
 
+for (const stopReason of ["aborted", "error", "deferred"] as const) {
+	test(`PID-1 ${stopReason} assistants contribute neither partial replies nor a boundary for results`, () => {
+		const partial = {
+			role: "assistant", api: "api", model: "model", stopReason,
+			content: [{ type: "text", text: "partial" }, { type: "toolCall", id: "b", name: "read", arguments: {} }],
+		} as const;
+		const translated = translate([
+			assistantEntry(1, CALL_A),
+			assistantEntry(2, partial),
+			entry(3, "app.batch", { model: [partial, { role: "user", content: "wait" }, { ...partial, content: [] }] }),
+			resultEntry(4, RESULT_A),
+			resultEntry(5, { role: "toolResult", toolCallId: "b", toolName: "read", content: [], isError: false }),
+		]);
+		assert.deepEqual(translated.items, [
+			callItem("succeeded"),
+			{ kind: "user", parts: [{ kind: "text", text: "wait" }] },
+		]);
+		assert.deepEqual(fired(translated.skipped), { emptyItem: 1, unmatchedResult: 1 });
+		assert.equal(translated.consumed, 3);
+	});
+}
+
+for (const kind of ["app.boundary", PI_ENTRY.user, PI_ENTRY.reset, PI_ENTRY.compaction]) {
+	for (const head of [1, 2]) {
+		for (const summary of [undefined, "handoff"]) {
+			test(`PID-1 ${kind} with head ${head} and ${summary ?? "no model"} matches only retained calls`, () => {
+				const kept = head === 1;
+				const translated = translate([
+					assistantEntry(1, CALL_A),
+					entry(2, kind, summary === undefined ? { head } : { head, model: [{ role: "user", content: summary }] }),
+					resultEntry(3, RESULT_A),
+				]);
+				assert.deepEqual(translated.items, [
+					callItem(kept ? "succeeded" : "lost"),
+					{ kind: "head", first_kept: kept ? 0 : 1, ...(summary === undefined ? {} : { summary }) },
+				]);
+				assert.deepEqual(fired(translated.skipped), kept ? {} : { unmatchedResult: 1 });
+				assert.equal(translated.consumed, kept ? 3 : 2);
+			});
+		}
+	}
+}
+
 const OPTIONS: PiImportOptions = {
 	namespace: "maps", context: "the caller's context", pageSize: 2,
 	session: { workspace: "/w", connection: "openai", model: "gpt-6-sol", effort: null, compactAt: 1000, tools: [], permissionMode: "bypass" },
@@ -356,8 +469,29 @@ test("PID-5 a conversation's Session key names its namespace and id, and no vers
 	assert.equal(sessionKeyOf("tickets", 12), "pi-durable/tickets/12");
 });
 
-test("PID-6 the source version is the pi-durable release read, or the release this spoke targets", () => {
+test("PID-6 the default release is the installed pi-durable or the release this spoke targets", () => {
 	assert.equal(piDurableVersion(), `pi-durable-${PI_DURABLE_TARGET}`);
+});
+
+test("PID-6 an older translation cannot resume even when the caller pins the Pi release", async () => {
+	for (const options of [OPTIONS, { ...OPTIONS, version: "pi-durable-1.3.0" }]) {
+		const storage = new FakePiStorage({ 7: [userEntry(1, "first"), userEntry(2, "second")] });
+		const previous = options.version ?? piDurableVersion();
+		const host: PiImportHost = {
+			sessions: { create: async () => ({ id: "abc123" }) },
+			async importHistory({ source }) {
+				assert.equal(source.system, "pi-durable");
+				assert.equal(source.id, "maps/7");
+				assert.notEqual(source.version, previous, "the Host would resume at an ordinal from the old translation");
+				assert.ok(source.version.includes(previous));
+				throw new RuiRequestError("invocation_error", "source_format_changed");
+			},
+		};
+		await assert.rejects(importConversation(host, storage, 7, options), {
+			name: "RuiRequestError", code: "source_format_changed", message: /start the import again/i,
+		});
+		assert.equal(storage.calls.size, 0);
+	}
 });
 
 test("PID-7 the command reads its arguments and refuses what it cannot run", () => {

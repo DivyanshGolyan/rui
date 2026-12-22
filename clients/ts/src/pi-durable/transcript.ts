@@ -18,7 +18,7 @@ import {
  * per entry, even on a skipped entry. Host reasoning drops are reported separately.
  */
 export interface PiSkipped {
-	/** Source: a custom entry without model messages. */
+	/** Source: a custom entry without model messages or a context head. */
 	customKind: number;
 	/** Source: a built-in entry without model messages or a context head. */
 	displayOnly: number;
@@ -70,6 +70,8 @@ export function anySkipped(skipped: PiSkipped): boolean {
 	return Object.values(skipped).some((count) => count > 0);
 }
 
+const EXCLUDED_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
+
 const DIALECTS: Readonly<Record<string, string>> = {
 	"openai-responses": "openai_responses",
 	"azure-openai-responses": "openai_responses",
@@ -84,7 +86,7 @@ interface Mark {
 	readonly ordinal: number;
 }
 
-interface Held extends Mark {
+interface Held {
 	readonly calls: Map<string, Call>;
 	readonly items: TranscriptItem[];
 }
@@ -97,12 +99,14 @@ interface Held extends Mark {
 export class PiTranslator {
 	readonly skipped: PiSkipped = noneSkipped();
 	#next = 0;
+	#consumed = 0;
 	#held: Held | undefined;
+	#lastAssistant: number | undefined;
 	readonly #marks: Mark[] = [];
 
 	/** Entries accepted so far, including each result folded into an assistant item. */
 	get consumed(): number {
-		return this.#marks.length;
+		return this.#consumed;
 	}
 
 	/** Check the translation against the number of visible entries the reader saw. */
@@ -117,29 +121,63 @@ export class PiTranslator {
 	/** The items `entry` completes, which may be none. */
 	push(entry: PiEntryRecord): TranscriptItem[] {
 		this.skipped.contextEdits += entry.edits?.length ?? 0;
+		const { head, model = [] } = entry;
+		if (head === undefined && model.length === 0) {
+			if (Object.values(PI_ENTRY).some((kind) => kind === entry.kind)) this.skipped.displayOnly += 1;
+			else this.skipped.customKind += 1;
+			return [];
+		}
+
 		const ready: TranscriptItem[] = [];
-		let first: number | undefined;
+		const messages = model.filter((message) =>
+			message.role !== "assistant" || message.stopReason === undefined || !EXCLUDED_STOP_REASONS.has(message.stopReason));
+		if (head !== undefined) {
+			this.#head(head, messages, ready);
+		} else {
+			const first = this.#next;
+			const skipped = this.#messages(entry.id, messages, ready);
+			if (this.#next !== first) this.#marks.push({ entry: entry.id, ordinal: first });
+			if (skipped !== undefined) {
+				this.skipped[skipped] += 1;
+				return ready;
+			}
+		}
+		this.#consumed += 1;
+		return ready;
+	}
+
+	/** Release the final assistant and any intervening items, leaving unanswered calls lost. */
+	end(): TranscriptItem[] {
+		return this.#flush([]);
+	}
+
+	#head(head: number, messages: readonly PiMessage[], ready: TranscriptItem[]): void {
+		const precedesAssistant = this.#lastAssistant !== undefined && this.#lastAssistant >= head;
+		if (!precedesAssistant) this.#flush(ready);
+		const output = this.#held?.items ?? ready;
+		const first_kept = this.#firstKept(head);
+		const summary = summaryOf(messages);
+		output.push(summary === undefined ? { kind: "head", first_kept } : { kind: "head", first_kept, summary });
+		this.#next += 1;
+		if (summary !== undefined || messages.length === 0) return;
+
+		const retained = this.#held;
+		this.#held = undefined;
+		this.#messages(undefined, messages, output);
+		if (precedesAssistant) {
+			this.#flush(output);
+			this.#held = retained;
+		}
+	}
+
+	#messages(entry: number | undefined, messages: readonly PiMessage[], ready: TranscriptItem[]): "emptyItem" | "unmatchedResult" | undefined {
+		let skipped: "emptyItem" | "unmatchedResult" | undefined = "emptyItem";
 		const take = (item: TranscriptItem) => {
-			first ??= this.#next;
+			skipped = undefined;
 			this.#next += 1;
 			(this.#held?.items ?? ready).push(item);
 		};
-		let model = entry.model ?? [];
-		if (entry.kind === PI_ENTRY.reset || entry.kind === PI_ENTRY.compaction) {
-			const head = entry.kind === PI_ENTRY.reset ? entry.id : entry.head ?? entry.id;
-			if (this.#held !== undefined && this.#held.entry < head) this.#flush(ready);
-			const first_kept = this.#firstKept(head);
-			const summary = summaryOf(model);
-			take(summary === undefined ? { kind: "head", first_kept } : { kind: "head", first_kept, summary });
-			if (summary !== undefined) model = [];
-		} else if (model.length === 0) {
-			if (Object.values(PI_ENTRY).some((kind) => kind === entry.kind)) this.skipped.displayOnly += 1;
-			else this.skipped.customKind += 1;
-			return ready;
-		}
-
-		let skipped: "emptyItem" | "unmatchedResult" = "emptyItem";
-		for (const message of model) {
+		for (const message of messages) {
 			switch (message.role) {
 				case "user": {
 					const parts = this.#parts(typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content);
@@ -153,26 +191,19 @@ export class PiTranslator {
 				}
 				case "assistant": {
 					this.#flush(ready);
-					const item = this.#assistant(entry.id, message);
+					if (entry !== undefined) this.#lastAssistant = entry;
+					const item = this.#assistant(message);
 					if (item !== undefined) take(item);
 					break;
 				}
 				case "toolResult": {
-					const ordinal = this.#result(message, ready);
-					if (ordinal === undefined) skipped = "unmatchedResult";
-					else first ??= ordinal;
+					if (this.#result(message, ready)) skipped = undefined;
+					else if (skipped !== undefined) skipped = "unmatchedResult";
 					break;
 				}
 			}
 		}
-		if (first === undefined) this.skipped[skipped] += 1;
-		else this.#marks.push({ entry: entry.id, ordinal: first });
-		return ready;
-	}
-
-	/** Release the final assistant and any intervening items, leaving unanswered calls lost. */
-	end(): TranscriptItem[] {
-		return this.#flush([]);
+		return skipped;
 	}
 
 	#flush(ready: TranscriptItem[]): TranscriptItem[] {
@@ -183,14 +214,14 @@ export class PiTranslator {
 		return ready;
 	}
 
-	#result(message: PiToolResultMessage, ready: TranscriptItem[]): number | undefined {
+	#result(message: PiToolResultMessage, ready: TranscriptItem[]): boolean {
 		const held = this.#held;
 		const call = held?.calls.get(message.toolCallId);
-		if (held === undefined || call === undefined) return undefined;
+		if (held === undefined || call === undefined) return false;
 		call.result = { outcome: message.isError ? "failed" : "succeeded", parts: this.#parts(message.content) };
 		held.calls.delete(message.toolCallId);
 		if (held.calls.size === 0) this.#flush(ready);
-		return held.ordinal;
+		return true;
 	}
 
 	#firstKept(head: number): number {
@@ -204,7 +235,7 @@ export class PiTranslator {
 		return this.#marks[low]?.ordinal ?? this.#next;
 	}
 
-	#assistant(entry: number, message: PiAssistantMessage): TranscriptItem | undefined {
+	#assistant(message: PiAssistantMessage): TranscriptItem | undefined {
 		const dialect = DIALECTS[message.api] ?? message.api;
 		const replies: TranscriptReply[] = [];
 		const calls = new Map<string, Call>();
@@ -225,7 +256,7 @@ export class PiTranslator {
 				replies.push(call);
 			}
 		}
-		if (calls.size !== 0) this.#held = { entry, ordinal: this.#next, calls, items: [] };
+		if (calls.size !== 0) this.#held = { calls, items: [] };
 		return replies.length === 0 ? undefined : { kind: "assistant", dialect, model: message.model, replies };
 	}
 
@@ -263,9 +294,10 @@ function instructionsOf(message: PiSystemMessage): string {
 	return parts.filter((part) => part.length !== 0).join("\n\n");
 }
 
-function summaryOf(model: readonly PiMessage[] | undefined): string | undefined {
-	const message = model?.length === 1 ? model[0]! : undefined;
-	if (message === undefined || message.role !== "user") return undefined;
+function summaryOf(model: readonly PiMessage[]): string | undefined {
+	const [message] = model;
+	if (model.length !== 1 || message?.role !== "user") return undefined;
+	if (typeof message.content !== "string" && message.content.some((block) => block.type === "image")) return undefined;
 	const text = textOf(message.content);
 	return text.length === 0 ? undefined : text;
 }

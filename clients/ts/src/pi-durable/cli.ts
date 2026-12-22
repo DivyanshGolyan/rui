@@ -21,7 +21,7 @@ export interface PiImportPlan {
 	readonly session: SessionCreate;
 	/** The pi-durable namespace these conversations belong to. `--namespace` overrides it. */
 	readonly namespace?: string;
-	/** The source format version each import records. Default: the installed pi-durable release. */
+	/** The pi-durable release to record alongside the translation version. Defaults to the installed release. */
 	readonly version?: string;
 	/** Passed to `Rui.connect`, for a Host binary somewhere other than the platform package. */
 	readonly client?: ClientOptions;
