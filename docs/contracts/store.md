@@ -20,6 +20,8 @@ Backup sidecars block migration because an interrupted older backup can leave a 
 To retry, stop every process using the Store or backup, move the backup and all its sidecars together into a separate directory keeping their filenames, then start the Host again.
 On MySQL, backup and schema application are the DB team's job (D203).
 
+Every table carries `created_at` and `updated_at`.
+MySQL indexes each of them alone, a database team's rule; SQLite indexes neither, because no SQLite statement filters or orders by them and each index costs a write per row.
 MySQL generated-leading and functional partial indexes stay unhinted, since forcing their lowered keys can turn a lookup into a full index scan.
 The MySQL admission digest is computed, not stored, so tightening its comparison changes no format.
 Unit tests create strict Stores so CI still runs the Host against every constraint.
@@ -51,6 +53,7 @@ Migration choices a reader of the step text cannot recover:
 - The step that folds Session settings makes `session_revision` the only owner of each revision's settings and drops `session_change`, `session_metadata`, `session_compaction_instructions`, `session_pin`, `session_compaction_choice`, `history_import` and `history_import_turn` in the same step (#2369). Each revision takes the compaction instructions and metadata in effect at it, the settings it changed as one bit per revision tag beside the change's Activity position and time, and its effort refusal's Operation, position and time. A revision's change rows shared one position and time and were numbered lowest tag first, so the bits give back each row's ordinal. `session` takes its pin, compaction choice and history import, and `turn` marks an imported Turn. A row whose Session or revision was already deleted is dropped with its table. The head settings stay on `session`, because the Overview, the archived window and the chat-name search read them in one row.
 - A MySQL Store whose `store` row a database team deletes gets a new row at the next open: a fresh Store id, the connected database as selector, epoch restarting at 1, and each mark at its table's highest row, so the row no longer guards identities whose rows were deleted too (#2371). A SQLite Store without its row refuses to open, as it refused missing format metadata before.
 - Step 179 copies only active `model_fact` rows with `openai_listed` into `provider_model_fact`. The old format did not identify the other providers. A nonempty legacy generation covers OpenAI only, so other providers use the bundle until a full refresh. A saved empty generation still covers every provider. A missing generation covers none. The old rows remain, and the first refresh requests the full catalog rather than reusing a validator for the old projection.
+- Step 180 drops the single-column `created_at` and `updated_at` indexes on SQLite and leaves MySQL's.
 
 The schema writes each closed value set as fixed literals, so the Store format never silently follows a code enum, and changing a set is a format change.
 Provider labels and codec names are open by design (Divyansh, 2026-10-31 provider-plugin design).
