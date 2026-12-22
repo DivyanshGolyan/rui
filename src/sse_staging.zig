@@ -31,7 +31,7 @@ pub fn place(normalized: *const codec_abi.Normalized, event: Event) error{Unsupp
     }
     if (verbatim) return .in_place;
     if (!event.pending_from_staged) return error.UnsupportedNormalizedLayout;
-    return .restart;
+    return if (copies(normalized)) .restart else .replace;
 }
 
 fn copies(normalized: *const codec_abi.Normalized) bool {
@@ -85,7 +85,8 @@ test "a normalized event is placed by its layout, staging and pending bytes" {
         .{ .layout = .empty, .discard = true, .staged = true, .want = .replace },
         .{ .layout = .verbatim, .staged = true, .want = .in_place },
         .{ .layout = .verbatim, .whole = false, .staged = true, .pending_from_staged = false, .want = .in_place },
-        .{ .layout = .literal, .staged = true, .want = .restart },
+        .{ .layout = .literal, .staged = true, .want = .replace },
+        .{ .layout = .empty, .whole = false, .staged = true, .want = .replace },
         .{ .layout = .partial_copy, .staged = true, .want = .restart },
         .{ .layout = .literal, .staged = true, .pending_from_staged = false, .want = error.UnsupportedNormalizedLayout },
         .{ .layout = .empty, .whole = false, .staged = true, .pending_from_staged = false, .want = error.UnsupportedNormalizedLayout },

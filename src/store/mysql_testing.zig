@@ -3812,6 +3812,11 @@ test "store.mysql lane group publishes the inline save and its proof once" {
 
 test "store.mysql lane group keeps a direct Bash permit behind the whole group proof" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    try proveDirectBash(false);
+    try proveDirectBash(true);
+}
+
+fn proveDirectBash(new_message: bool) !void {
     const fixtures = @import("tests.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3855,6 +3860,17 @@ test "store.mysql lane group keeps a direct Bash permit behind the whole group p
     try std.testing.expect(!lane.authorized(permit));
     try std.testing.expectError(error.LaunchDeferred, storage.withActionLaunchHandoff(permit, ticket, input.runner.bash.watch, &calls, launch));
     try unit.settleAction(settleLaneItem(action, "sibling result"));
+    if (new_message) {
+        try holdMember(&unit);
+        var race: LaunchRace = .{ .permit = .{ .action = (try unit.retained.members()[0].model.answer.?).? }, .ticket = ticket };
+        try LaunchRace.submit(&unit, &tmp, session.slice(), "fresh", "newer", &race);
+        try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+        try std.testing.expect(unit.reconcile());
+        try finishIndependent(&unit);
+        try std.testing.expectEqual(.retired, try unit.completion().standing.result);
+        try std.testing.expectEqual(0, race.starts);
+        return;
+    }
     try finishIndependent(&unit);
     try std.testing.expectEqual(0, calls);
     try std.testing.expect(lane.authorized(permit));
@@ -3886,6 +3902,15 @@ const LaunchRace = struct {
         try std.testing.expect(try storage.sendAgentMessage(action.binding, target_session, .{}) == .queued);
     }
 
+    fn recheck(race: *LaunchRace, unit: *LaneUnit) !void {
+        try std.testing.expectError(error.LaunchDeferred, race.start(unit.lane.host));
+        try std.testing.expect(unit.reconcile());
+        try finishIndependent(unit);
+        const checked = unit.completion().standing;
+        try std.testing.expectEqual(.current, try checked.result);
+        unit.lane.checkedLaunch(checked.check);
+    }
+
     fn submit(unit: *LaneUnit, tmp: *std.testing.TmpDir, session: []const u8, key: []const u8, text: []const u8, race: *LaunchRace) !void {
         const storage = unit.lane.host;
         const file = try tmp.dir.createFile(std.testing.io, "input", .{ .read = true });
@@ -3907,7 +3932,12 @@ const LaunchRace = struct {
         }, .faults = .{} };
         try std.testing.expect(try unit.lane.enqueue(&submission.loan, session, .fixture));
         if (race.starts == 0) try std.testing.expectError(error.LaunchDeferred, race.start(storage));
-        if (!unit.idle()) {
+        if (unit.held()) {
+            try std.testing.expect(unit.continuation(true) == .advance);
+            try finishIndependent(unit);
+            try std.testing.expect(unit.lane.authorized(race.permit.action.permit.binding));
+            try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        } else if (!unit.idle()) {
             try finishIndependent(unit);
             const valid = unit.completion().standing;
             try std.testing.expectEqual(.current, try valid.result);
@@ -4049,6 +4079,7 @@ const LaunchRace = struct {
                 race.channel = .write;
             }
             try submit(&unit, &tmp, session, "old-message", "run", &race);
+            try race.recheck(&unit);
             _ = try testing.configureTestSessionHomedOn(&storage, 0, 2, "unrelated");
             const ring = storage.lockChanges();
             ring.forget(ring.newest);
@@ -4056,6 +4087,7 @@ const LaunchRace = struct {
             try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
             try std.testing.expect(unit.reconcile());
             try submit(&unit, &tmp, session, "old-message", "conflict", &race);
+            try race.recheck(&unit);
             if (winner == .shutdown) {
                 unit.stop();
                 try std.testing.expectError(error.StoreFenced, race.start(&storage));
@@ -4178,6 +4210,7 @@ fn proveTerminal(kind: TerminalCase) !void {
 }
 
 pub const HostSchedule = struct {
+    pub const admitBash = action_tests.admitTestBash;
     pub const queueBash = action_tests.queueTestBash;
 
     pub fn damageMessage(storage: *Store, text: []const u8) !void {

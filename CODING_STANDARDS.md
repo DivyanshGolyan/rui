@@ -19,9 +19,8 @@ When a review finding falls under one of these, the fix names it and corrects ev
 
 [Review evidence](docs/agents/landing.md#review-evidence) says who reviews and when.
 [Landing](docs/agents/landing.md#publish-and-merge) owns publication and merge order.
-The [Code Review Rules](AGENTS.md#code-review-rules) set the grouping and order of findings.
 Reviewers apply the rules below and the [product tenets](docs/verification/gates.md#product-tenets).
-A person's signoff does not gate landing a green change with a clean review ([Landing](AGENTS.md#landing), [Review evidence](docs/agents/landing.md#review-evidence)).
+A person's signoff does not gate landing a green change with a clean review ([Review evidence](docs/agents/landing.md#review-evidence)).
 
 ### Responding to findings
 

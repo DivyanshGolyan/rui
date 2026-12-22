@@ -1887,9 +1887,7 @@ pub const Store = struct {
     fn catchUpCorpusHeld(lane: *Lane) !bool {
         const entry = try enter(lane, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(&access, reads_domain.visitCorpus));
+        return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(&entry));
     }
 
     pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
@@ -1903,9 +1901,7 @@ pub const Store = struct {
         }
         const entry = try enter(lane, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(&access, reads_domain.visitCorpus, request, out));
+        return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(&entry, request, out));
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
@@ -2016,7 +2012,7 @@ pub const Store = struct {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
                         return false;
                     }
-                    if (err == error.CorruptStore) return error.SessionDamaged;
+                    if (sessionDamaged(err)) return error.SessionDamaged;
                 }
                 try entry.finishCapture(watched.failed, result);
                 return true;
@@ -2134,8 +2130,12 @@ pub const Store = struct {
 
     pub const ModelAdmissions = model_admission_domain.Admissions;
 
+    fn closeStartedRequest(items: []const AttemptAdmission, start: ?historical_domain.RequestStart) void {
+        for (items) |answer| if (answer.request_started) start.?.view.close();
+    }
+
     fn discardAdmissions(batch: *ModelAdmissions, start: ?historical_domain.RequestStart) void {
-        for (batch.items()) |answer| if (answer.request_started) start.?.view.close();
+        closeStartedRequest(batch.items(), start);
         batch.len = 0;
     }
 
@@ -2240,7 +2240,12 @@ pub const Store = struct {
         }
 
         pub fn resolve(slot: *AdmissionUnit, lane: *Lane, lost: bool) void {
-            const proven: []AttemptAdmission = if (lost) slot.admitted[0..0] else slot.items();
+            if (lost) {
+                closeStartedRequest(slot.items(), if (slot.starting) |*starting| starting.start else null);
+                slot.n = 0;
+                slot.result = Queue.lostAnswer(anyerror!usize, slot.result);
+            }
+            const proven = slot.items();
             for (proven) |*answer| answer.* = watchedFrom(lane, answer.*).?;
             for (slot.picks[0..slot.width]) |*pick| {
                 for (proven) |*answer| {
@@ -4169,6 +4174,7 @@ pub const Launch = struct {
     watch: attempt.Watch,
     ticket: Ticket,
     state: enum { pending, opened, writing, live } = .pending,
+    recheck: bool = false,
 
     const Event = enum { submit, open, write };
 
@@ -4201,29 +4207,6 @@ const Inbox = struct {
 };
 
 pub const Lane = struct {
-    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone } {
-        switch (answer.verdict) {
-            .deferred => unreachable,
-            .committed => |launch| result.* = launch.admit(input, out) catch |err| {
-                result.* = err;
-                return err;
-            },
-            .declined => {},
-            .gone => {
-                if (lane.unit != null) lane.ready.distrust();
-                return .gone;
-            },
-            .failed => |err| {
-                switch (err) {
-                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
-                    else => result.* = err,
-                }
-                return err;
-            },
-        }
-        return .current;
-    }
-
     pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing };
     pub fn stopInbox(lane: *Lane) void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
@@ -4232,12 +4215,12 @@ pub const Lane = struct {
         while (lane.popLoan()) |client| client.finish(lane.host.io, error.MultiLaneDispatchUnavailable);
     }
 
-    pub fn nextLoan(lane: *Lane) enum { none, mutation, observer } {
+    pub fn nextLoan(lane: *Lane) union(enum) { none, mutation: change_ring.Id, observer } {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         const head: *LaneLoan = @fieldParentPtr("node", lane.inbox.jobs.first orelse return .none);
         return switch (head.kind) {
-            .message => .mutation,
+            .message => .{ .mutation = head.session },
             .preflight => .observer,
         };
     }
@@ -4261,6 +4244,15 @@ pub const Lane = struct {
         errdefer lane.inbox.mutex.unlock(lane.host.io);
         try lane.inbox.protected.ensureUnusedCapacity(std.heap.page_allocator, @intCast(width));
         return true;
+    }
+
+    pub fn noteContentRead(lane: *Lane, bytes: usize) void {
+        if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(bytes, .monotonic);
+    }
+
+    pub fn pendingTicketForTesting(lane: *Lane) Ticket {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        return Store.ticketOf(lane, lane.syncer.askHeld());
     }
 
     pub fn needsRetryRecovery(lane: *Lane) bool {
@@ -4474,6 +4466,29 @@ pub const Lane = struct {
         return lane.ready.current(lane.recorded);
     }
 
+    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone } {
+        switch (answer.verdict) {
+            .deferred => unreachable,
+            .committed => |launch| result.* = launch.admit(input, out) catch |err| {
+                result.* = err;
+                return err;
+            },
+            .declined => {},
+            .gone => {
+                if (lane.unit != null) lane.ready.distrust();
+                return .gone;
+            },
+            .failed => |err| {
+                switch (err) {
+                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                    else => result.* = err,
+                }
+                return err;
+            },
+        }
+        return .current;
+    }
+
     pub fn canStartBash(lane: *const Lane, capacity: action_domain.Capacity) bool {
         return lane.ready.canStartBash(lane.current(), capacity);
     }
@@ -4644,18 +4659,10 @@ pub const Lane = struct {
         return @ptrCast(lane.scratch(.configuration));
     }
 
-    pub fn noteContentRead(lane: *Lane, bytes: usize) void {
-        if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(bytes, .monotonic);
-    }
-
-    pub fn pendingTicket(lane: *Lane) Ticket {
-        return Store.ticketOf(lane, lane.syncer.askHeld());
-    }
-
     pub fn groupTicket(lane: *Lane) ?Ticket {
         if (lane.unit == null) return null;
         return switch (lane.shard.batch) {
-            .open, .saved => lane.pendingTicket(),
+            .open, .saved => Store.ticketOf(lane, lane.syncer.askHeld()),
             else => null,
         };
     }
@@ -4736,8 +4743,17 @@ pub const Lane = struct {
             const loan: *LaneLoan = @fieldParentPtr("node", node);
             if (loan.kind != .preflight and std.mem.eql(u8, &loan.session, &binding.session)) return error.LaunchDeferred;
         }
-        if (!lane.watchHolds(launch.watch, &.{ .control, .message })) return error.LaunchDeferred;
+        if (launch.recheck or !lane.watchHolds(launch.watch, &.{ .control, .message })) return error.LaunchDeferred;
         return launch;
+    }
+
+    fn invalidateStanding(lane: *Lane) void {
+        if (lane.unit == null) return;
+        lane.inbox.checked = null;
+        var permits = lane.inbox.protected.valueIterator();
+        while (permits.next()) |entry| if (entry.*) |*launch| {
+            launch.recheck = true;
+        };
     }
 
     pub fn changedLaunch(lane: *Lane) ?Launch {
@@ -4747,7 +4763,7 @@ pub const Lane = struct {
         var permits = lane.inbox.protected.valueIterator();
         while (permits.next()) |entry| {
             const launch = if (entry.*) |*saved| saved else continue;
-            if (!lane.watchHolds(launch.watch, &.{ .control, .message })) {
+            if (launch.recheck or !lane.watchHolds(launch.watch, &.{ .control, .message })) {
                 var check = launch.*;
                 check.watch.generation = generation;
                 check.watch.staged = lane.staged;
@@ -4764,6 +4780,7 @@ pub const Lane = struct {
         const launch = &lane.inbox.protected.getPtr(lane.authority(check.binding).?).?.*.?;
         launch.watch.generation = check.watch.generation;
         launch.watch.staged = check.watch.staged;
+        launch.recheck = false;
     }
 
     fn watchHolds(lane: *Lane, watch: attempt.Watch, hints: []const change_ring.Hint) bool {
@@ -5003,6 +5020,30 @@ const EntryTrace = union(enum) {
     }
 };
 
+pub const CorpusVisit = enum {
+    visited,
+    damaged,
+    unfinished,
+    foreign_progress,
+
+    fn of(result: anyerror!void, failure: ?anyerror) !CorpusVisit {
+        if (result) |_| return .visited else |reported| {
+            const err = failure orelse reported;
+            return switch (err) {
+                error.CorpusWitnessRead => .visited,
+                error.CorpusQuantum => .unfinished,
+                error.CorruptStore, error.ContentNotFound, error.RangeOutOfBounds => .damaged,
+                error.InvalidCorpusProgress => .foreign_progress,
+                else => if (Ordinary.contains(EngineFailure, err)) err else .damaged,
+            };
+        }
+    }
+};
+
+fn sessionDamaged(err: anyerror) bool {
+    return err == error.CorruptStore;
+}
+
 pub const Entry = struct {
     const max_result_bytes = 1024;
 
@@ -5063,14 +5104,17 @@ pub const Entry = struct {
 
     pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
-        const names = @typeInfo(@typeInfo(Result).error_union.error_set).error_set.error_names;
-        const damage = comptime if (names) |listed| for (listed) |name| {
-            if (std.mem.eql(u8, name, "CorruptStore")) break true;
-        } else false else true;
         if (result) |value| return value else |err| {
-            if (damage and err == error.CorruptStore) return error.SessionDamaged;
+            if (sessionDamaged(err)) return error.SessionDamaged;
             return self.finish(Expected, @as(Result, err));
         }
+    }
+
+    pub fn visitCorpus(self: *const Entry, session: []const u8, position: u64, kind: @import("../session_search.zig").Kind, visitor: anytype) !CorpusVisit {
+        var access: ReadAccess = .open(self);
+        defer access.deinit();
+        const result = reads_domain.visitCorpus(&access, session, position, kind, visitor);
+        return CorpusVisit.of(result, access.failure);
     }
 
     fn SessionRead(comptime Result: type) type {
@@ -5332,6 +5376,7 @@ pub const BatchExecutor = struct {
     }
 
     pub fn startRollback(executor: *BatchExecutor, faults: Faults) write_batch.Undo {
+        executor.lane.invalidateStanding();
         executor.lane.shard.touched.rolledBack();
         return .start(executor, executor.lane.shard.batch, faults.rollback_failure);
     }
@@ -5742,6 +5787,28 @@ const Survey = packed struct(u16) {
         return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
     }
 };
+
+test "corpus damage distinguishes unavailable Session rows, visitor stops and engine failures" {
+    const Case = struct { result: anyerror!void, failure: ?anyerror = null, expected: anyerror!CorpusVisit };
+    for ([_]Case{
+        .{ .result = {}, .expected = .visited },
+        .{ .result = error.CorpusWitnessRead, .expected = .visited },
+        .{ .result = error.CorpusQuantum, .expected = .unfinished },
+        .{ .result = error.ContentNotFound, .expected = .damaged },
+        .{ .result = error.RangeOutOfBounds, .expected = .damaged },
+        .{ .result = error.ContentIsParts, .expected = .damaged },
+        .{ .result = error.OutOfMemory, .expected = error.OutOfMemory },
+        .{ .result = error.CorruptStore, .expected = .damaged },
+        .{ .result = error.CorruptStore, .failure = error.CorruptStore, .expected = .damaged },
+        .{ .result = error.CorruptStore, .failure = error.StatementFailed, .expected = error.StatementFailed },
+        .{ .result = error.StatementPrepareFailed, .expected = error.StatementPrepareFailed },
+        .{ .result = error.ContentReadFailed, .expected = error.ContentReadFailed },
+        .{ .result = error.CanonicalStorageFull, .expected = error.CanonicalStorageFull },
+        .{ .result = error.InvalidCorpusProgress, .expected = .foreign_progress },
+    }) |case| {
+        try std.testing.expectEqual(case.expected, CorpusVisit.of(case.result, case.failure));
+    }
+}
 
 test "only the failed lane's connection can defer fencing or request a rewind" {
     var storage: Store = undefined;

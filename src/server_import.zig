@@ -111,7 +111,7 @@ pub const Importer = struct {
         const provider = observation.provider orelse return unrouted;
         const codec = observation.codec orelse return unrouted;
         const protocols = self.served.protocols(provider.slice());
-        if (protocols.configured == null or !protocols.servesSaved(codec)) return unrouted;
+        if (protocols.formats == null or !protocols.servesSaved(codec)) return unrouted;
         return .{ .answered = codec };
     }
 

@@ -69,6 +69,7 @@ pub const Stream = struct {
     content_length: std.ArrayList(u8),
     authorization: std.ArrayList(u8),
     accept_encoding: std.ArrayList(u8),
+    if_none_match: std.ArrayList(u8),
     test_id: std.ArrayList(u8),
     body: std.ArrayList(u8),
     complete: bool,
@@ -253,6 +254,7 @@ pub fn stop(self: *Peer) void {
         stream.content_length.deinit(self.allocator);
         stream.authorization.deinit(self.allocator);
         stream.accept_encoding.deinit(self.allocator);
+        stream.if_none_match.deinit(self.allocator);
         stream.test_id.deinit(self.allocator);
         stream.body.deinit(self.allocator);
         self.allocator.destroy(stream);
@@ -588,6 +590,7 @@ fn onBeginHeaders(session: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame
         .content_length = .empty,
         .authorization = .empty,
         .accept_encoding = .empty,
+        .if_none_match = .empty,
         .test_id = .empty,
         .body = .empty,
         .complete = false,
@@ -619,6 +622,8 @@ fn onHeader(session: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, name
         &stream.authorization
     else if (std.mem.eql(u8, field, "accept-encoding"))
         &stream.accept_encoding
+    else if (std.mem.eql(u8, field, "if-none-match"))
+        &stream.if_none_match
     else if (std.mem.eql(u8, field, "x-test-id"))
         &stream.test_id
     else

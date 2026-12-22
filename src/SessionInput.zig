@@ -15,10 +15,8 @@ pub const Image = struct {
     identity: parts.Identity,
 
     pub fn validate(bytes: []const u8) !Image {
-        var scanner = try media.Scanner.init(bytes.len, null, .{});
-        var allowance = bytes.len;
-        _ = try scanner.advance(bytes, &allowance);
-        return .{ .identity = .{ .length = bytes.len, .digest = protocol.contentDigest(bytes), .kind = .{ .image = .{ .media = try scanner.finish() } } } };
+        const metadata = try media.inspect(bytes, null, .{});
+        return .{ .identity = .{ .length = bytes.len, .digest = protocol.contentDigest(bytes), .kind = .{ .image = .{ .media = metadata } } } };
     }
 
     pub fn digest(self: Image) [32]u8 {

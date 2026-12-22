@@ -8,6 +8,7 @@ const Observation = sample.Observation;
 const Schedule = @import("github_polling.zig").Schedule;
 const Allocator = std.mem.Allocator;
 const Text = []const u8;
+const Budget = @import("github_client.zig").Budget;
 
 pub const Checkpoint = struct {
     pub fn active(self: Checkpoint) bool {
@@ -23,6 +24,13 @@ pub const Source = struct {
     name: Text,
     schedule: Schedule = .{},
     checkpoint: ?usize = null,
+
+    pub fn budget(self: Source, target: catalog.Target) Budget {
+        if (target == .discussion) return .graphql;
+        if (std.mem.eql(u8, self.name, "pull_request_review_thread")) return if (target == .review_comment) .both else .graphql;
+        if (std.mem.eql(u8, self.name, "merge_queue")) return .both;
+        return .rest;
+    }
 
     pub fn previous(self: *const Source, arena: Allocator, history: *backing.Storage) !?Checkpoint {
         const index = self.checkpoint orelse return null;
@@ -216,5 +224,29 @@ test "GitHub job cadence includes parent runs even without active jobs" {
             const saved: Checkpoint = .{ .rows = jobs, .runs = &.{run} };
             try std.testing.expectEqual(active, saved.active());
         }
+    }
+}
+
+test "GitHub source budgets account for target-specific lookups" {
+    const Case = struct { catalog.Target, Text, Budget };
+    for ([_]Case{
+        .{ .discussion, "discussion", .graphql },
+        .{ .discussion, "discussion_comment", .graphql },
+        .{ .pull_request, "pull_request_review_thread", .graphql },
+        .{ .review_comment, "pull_request_review_thread", .both },
+        .{ .pull_request, "merge_queue", .both },
+        .{ .pull_request, "pull_request", .rest },
+        .{ .pull_request, "pull_request_review", .rest },
+        .{ .review_comment, "pull_request_review_comment", .rest },
+        .{ .issue, "issue_comment", .rest },
+        .{ .pull_request, "workflow_run", .rest },
+        .{ .pull_request, "workflow_job", .rest },
+        .{ .commit, "workflow_run", .rest },
+        .{ .workflow_run, "workflow_job", .rest },
+        .{ .pull_request, "check_run", .rest },
+        .{ .pull_request, "status", .rest },
+    }) |case| {
+        const source: Source = .{ .name = case[1] };
+        try std.testing.expectEqual(case[2], source.budget(case[0]));
     }
 }

@@ -175,6 +175,39 @@ pub const Address = command_input.Address;
 pub const FieldState = command_input.FieldState;
 pub const OptionalBounded = command_input.OptionalBounded;
 
+pub fn isJsonContentType(value: []const u8) bool {
+    const end = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, value[0..end], " \t"), "application/json")) return false;
+    var rest = value[end..];
+    while (rest.len != 0) {
+        if (rest[0] != ';') return false;
+        rest = std.mem.trimStart(u8, rest[1..], " \t");
+        if (rest.len == 0 or rest[0] == ';') continue;
+        const name, const parameter = std.mem.cutScalar(u8, rest, '=') orelse return false;
+        if (!@import("http1").Parser.isToken(name)) return false;
+        rest = std.mem.trimStart(u8, afterParameterValue(parameter) orelse return false, " \t");
+    }
+    return true;
+}
+
+fn afterParameterValue(value: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, value, "\"")) {
+        const end = std.mem.findAny(u8, value, "; \t") orelse value.len;
+        if (!@import("http1").Parser.isToken(value[0..end])) return null;
+        return value[end..];
+    }
+    var i: usize = 1;
+    while (i < value.len) : (i += 1) {
+        if (value[i] == '"') return value[i + 1 ..];
+        if (value[i] == '\\') {
+            i += 1;
+            if (i == value.len) return null;
+        }
+        if (value[i] != '\t' and (value[i] < ' ' or value[i] == 0x7f)) return null;
+    }
+    return null;
+}
+
 pub fn Requests(comptime Custody: type) type {
     return struct {
         pub const ContentField = command_input.Commands(Custody).ContentField;
@@ -1238,7 +1271,7 @@ fn ParserOf(comptime Custody: type) type {
                     self.part_format = null;
                 } else if (self.part_image) {
                     if (!seen.contains(.data) or seen.contains(.text) or !seen.contains(.mime)) return error.InvalidMessage;
-                    self.part_format = if (mime.eql("image/png")) .png else if (mime.eql("image/jpeg")) .jpeg else return error.UnsupportedImage;
+                    self.part_format = @import("input_media.zig").Format.fromApiMime(mime.slice()) orelse return error.UnsupportedImage;
                 } else return error.InvalidMessage;
                 if (ordinal >= self.part_finished) return error.NeedPartEnd;
                 if (self.parts_progress) |progress| progress.* = .{ .start = start, .end = self.source.start, .count = self.part_ordinal };
@@ -3399,6 +3432,30 @@ fn parseForTest(parser: *Tested.Parser) !Tested.Request {
     var request: Tested.Request = undefined;
     try parser.parse(&request);
     return request;
+}
+
+test "Host JSON content type ignores parameters and requires the complete media type" {
+    for ([_]struct { value: []const u8, json: bool }{
+        .{ .value = "application/json", .json = true },
+        .{ .value = "application/json; charset=utf-8", .json = true },
+        .{ .value = "Application/JSON;CHARSET=\"UTF-8\"", .json = true },
+        .{ .value = "application/json \t;\tcharset=iso-8859-1", .json = true },
+        .{ .value = "application/json; x=\"a;\\\"b\"; charset=utf-8", .json = true },
+        .{ .value = "application/json;; charset=\"\";", .json = true },
+        .{ .value = "", .json = false },
+        .{ .value = "text/json; charset=utf-8", .json = false },
+        .{ .value = "application/jsonp; charset=utf-8", .json = false },
+        .{ .value = "application/json, text/plain", .json = false },
+        .{ .value = "application/json; charset", .json = false },
+        .{ .value = "application/json; charset =utf-8", .json = false },
+        .{ .value = "application/json; charset=", .json = false },
+        .{ .value = "application/json; charset=\"utf-8", .json = false },
+        .{ .value = "application/json; charset=\"utf-8\"x", .json = false },
+        .{ .value = "application/json; charset=\"a\r\"", .json = false },
+        .{ .value = "application/json; charset=utf-8, text/plain", .json = false },
+    }) |case| {
+        try std.testing.expectEqual(case.json, isJsonContentType(case.value));
+    }
 }
 
 test "semantic digest distinguishes omission, null, and value" {

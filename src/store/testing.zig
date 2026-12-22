@@ -22,7 +22,6 @@ const mysql_dialect_check = @import("mysql_dialect_check.zig");
 const required_engines = @import("wire/required_engines.zig");
 const Store = store_core.Store;
 pub const engineOf = store_core.Lane.engineOf;
-pub const admitTestBash = @import("tests/action.zig").admitTestBash;
 const command_domain = @import("domain/command.zig");
 const historical_domain = @import("domain/historical.zig");
 const replay_binding = @import("../replay_binding.zig");
@@ -290,6 +289,13 @@ pub fn testingSqliteStore(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io)
     return openSqlite(storage, tmp, io, .{});
 }
 
+fn defaultRoutes(served: *const protocol.Served) bool {
+    const defaults = (TestingStoreOptions{}).served;
+    if (served.configured.len != 0 or served.len != defaults.len) return false;
+    for (served.items(), defaults.items()) |actual, expected| if (!std.meta.eql(actual, expected)) return false;
+    return true;
+}
+
 fn openSqlite(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root_length = try tmp.dir.realPath(io, &root_buffer);
@@ -297,8 +303,7 @@ fn openSqlite(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: Te
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     const selector = options.identity orelse root;
-    const default = options.host_tool_set == &tool_defs.built_in_tool_set and
-        std.meta.eql(options.served, (TestingStoreOptions{}).served);
+    const default = options.host_tool_set == &tool_defs.built_in_tool_set and defaultRoutes(&options.served);
     if (default) if (tmp.dir.statFile(io, "store.sqlite3", .{})) |_| {} else |err| switch (err) {
         error.FileNotFound => try copyTemplate(tmp, io, database, selector),
         else => return err,
@@ -515,8 +520,18 @@ pub const TestingStoreOptions = struct {
 
 pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
-pub const mysqlAvailable = mysql_testing.available;
 pub const LaneMessage = store_core.LaneMessage;
+
+pub fn openLiveMysqlLanes(storage: *Store, tmp: *std.testing.TmpDir) !void {
+    if (store_core.compiled_lanes < 2 or !try mysql_testing.available()) return error.SkipZigTest;
+    try testingStoreLanes(&.{ .engine = .mysql }, storage, tmp, std.testing.io);
+}
+
+pub fn loseMysqlGroupOn(storage: *Store, lane: *store_core.Lane) !void {
+    try interruptMysqlGroupOn(storage, lane, 9000500);
+    try std.testing.expectError(error.CanonicalRollbackFailed, storage.queue().write(mysql_testing.insertHeld, lane, .{@as(u64, 9000501)}));
+    try std.testing.expect(storage.redoPending());
+}
 
 pub fn interruptMysqlGroup(storage: *Store) !void {
     try interruptMysqlGroupOn(storage, storage.testingLane(), 9000500);

@@ -630,18 +630,7 @@ pub const Relist = struct {
     }
 };
 
-fn listReply(comptime names: []const []const u8) []const u8 {
-    const Script = @import("mcp/test_server.zig");
-    const body = comptime blk: {
-        var text: []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[";
-        for (names, 0..) |name, index| {
-            if (index != 0) text = text ++ ",";
-            text = text ++ "{\"name\":\"" ++ name ++ "\",\"inputSchema\":{\"type\":\"object\"}}";
-        }
-        break :blk text ++ "]}}";
-    };
-    return Script.jsonReply(body);
-}
+const listReply = @import("mcp/test_server.zig").listReply;
 
 test "a re-list of one server decides every server's names from the lists now in force" {
     var mcp_client: @import("mcp/Transport.zig") = undefined;

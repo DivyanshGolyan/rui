@@ -103,7 +103,7 @@ test "the ChatGPT browser preset holds the owners' sign-in and endpoint facts" {
     const facts = provider_name.Provider.chatgpt.facts();
     try std.testing.expectEqualStrings(provider_name.Provider.chatgpt.facts().shown, value.label);
     try std.testing.expectEqualStrings(chatgpt_plan_wire.resource, value.base_url);
-    const resolved = try connection.resolve(&value, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
+    const resolved = try connection.resolveEndpoint(&value, connection.formatFor(&value, "gpt-5.1"), &buffer);
     try std.testing.expectEqualStrings(provider_name.api_endpoint, resolved.url);
     try std.testing.expectEqual(facts.codec, resolved.codec);
     try std.testing.expect(value.formats[0].web_search);
@@ -130,7 +130,7 @@ test "the ChatGPT device preset holds the owners' client and endpoint, and no ho
     const value = try testOk(allocator, presets[1][1]);
     const facts = provider_name.Provider.codex.facts();
     try std.testing.expectEqualStrings(provider_name.Provider.codex.facts().shown, value.label);
-    const resolved = try connection.resolve(&value, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
+    const resolved = try connection.resolveEndpoint(&value, connection.formatFor(&value, "gpt-5.1"), &buffer);
     try std.testing.expectEqualStrings(provider_name.managed_endpoint, resolved.url);
     try std.testing.expectEqual(facts.codec, resolved.codec);
     try std.testing.expectEqualStrings(codex_token_wire.client_id, deviceOf(value).client_id);
@@ -149,13 +149,13 @@ test "the bundled key presets hold the owners' endpoint and label, and name thei
     const openai = try testOk(allocator, presets[2][1]);
     try std.testing.expectEqual(connection.Key.Placement.bearer, keyOf(openai).placement);
     try std.testing.expectEqualStrings(provider_name.Provider.openai.facts().shown, openai.label);
-    const openai_resolved = try connection.resolve(&openai, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
+    const openai_resolved = try connection.resolveEndpoint(&openai, connection.formatFor(&openai, "gpt-5.1"), &buffer);
     try std.testing.expectEqualStrings(provider_name.api_endpoint, openai_resolved.url);
     try std.testing.expectEqual(provider_name.Provider.openai.facts().codec, openai_resolved.codec);
 
     const anthropic = try testOk(allocator, presets[3][1]);
     try std.testing.expectEqual(connection.Key.Placement.@"x-api-key", keyOf(anthropic).placement);
-    const anthropic_resolved = try connection.resolve(&anthropic, .{ .id = "claude-sonnet-4.5", .native_family = .messages }, &buffer);
+    const anthropic_resolved = try connection.resolveEndpoint(&anthropic, connection.formatFor(&anthropic, "claude-sonnet-4.5"), &buffer);
     try std.testing.expectEqual(connection.Family.messages, anthropic_resolved.family());
     try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", anthropic_resolved.url);
     try std.testing.expectEqual(provider_name.Codec.@"anthropic-messages/1", anthropic_resolved.codec);

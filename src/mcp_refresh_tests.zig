@@ -450,6 +450,13 @@ test "MCP find_tools discovers live additions only under inherited or root defau
                 for (rows[base.len..], 0..) |*record, index| {
                     record.* = .{ .name = try std.fmt.allocPrint(alloc, "docs_{d}", .{index}), .owner = .mcp, .server = "docs", .description = "other", .input_schema = "{}" };
                 }
+                if (extra != 0) {
+                    const docs = rows[base.len..];
+                    for (docs[0..6]) |*record| record.description = "Fetch_A";
+                    docs[6].name = "fetch_page_c810532d";
+                    docs[6].remote_name = "fetch.page";
+                    docs[7].name = "last_fetch_a";
+                }
                 testing.sortHostToolRecords(rows);
                 const full = hostToolSet(rows, try alloc.alloc([32]u8, rows.len));
                 var storage: store.Store = undefined;
@@ -477,10 +484,12 @@ test "MCP find_tools discovers live additions only under inherited or root defau
                 const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_a"));
                 if (scenario != .fresh) try store.opening.saveHostToolSet(&storage, &full);
-                try store.settleCallsForTesting(&storage, &tmp, model, "discover-call", &.{.{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"fetch_a\\\"}", .decoded_arguments = "{\"words\":\"fetch_a\"}" }});
+                try store.settleCallsForTesting(&storage, &tmp, model, "discover-call", &.{.{ .item_id = "find", .name = "find_tools", .encoded_call_id = "find", .decoded_call_id = "find", .encoded_arguments = "{\\\"words\\\":\\\"fetch_a FETCH.PAGE\\\"}", .decoded_arguments = "{\"words\":\"fetch_a FETCH.PAGE\"}" }});
                 const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                 const found = try @import("find_tools.zig").read(&storage, arena.allocator(), &input);
-                try @import("find_tools.zig").settle(&storage, &input, &found, null, arena.allocator(), .{});
+                const attempts: usize = if (engine.rerun) 2 else 1;
+                var search = std.heap.FixedBufferAllocator.init(try alloc.alloc(u8, attempts * 512 * 1024));
+                try @import("find_tools.zig").settle(&storage, &input, &found, null, search.allocator(), .{});
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const permitted = switch (scenario) {
                     .fresh, .existing, .partial, .inherited => true,
@@ -488,6 +497,11 @@ test "MCP find_tools discovers live additions only under inherited or root defau
                 };
                 try std.testing.expectEqual(permitted, try member(&storage, session.slice(), "fetch_a"));
                 try std.testing.expect(!try member(&storage, session.slice(), "fetch_b"));
+                if (extra != 0) {
+                    try std.testing.expect(try member(&storage, session.slice(), "docs_5"));
+                    try std.testing.expect(try member(&storage, session.slice(), "fetch_page_c810532d"));
+                    try std.testing.expect(!try member(&storage, session.slice(), "last_fetch_a"));
+                }
                 if (scenario == .partial) try std.testing.expect(!try member(&storage, session.slice(), "bash"));
                 try done(&storage, &tmp, continuation);
             }
