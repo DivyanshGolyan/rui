@@ -163,11 +163,10 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
     var seen: [std.meta.tags(std.meta.Tag(Outcome)).len]bool = @splat(false);
     for (rows) |row| {
         try std.testing.expectEqual(row.step, startStep(row.selected));
-        try std.testing.expectEqual(row.fresh or row.matching, row.selected.mayAttach());
-        try std.testing.expectEqual(row.matching, row.selected.matchesHost(instance, true));
-        try std.testing.expectEqual(row.matching or row.fresh, row.selected.matchesHost(instance, false));
-        try std.testing.expect(!row.selected.matchesHost(@splat(8), true));
-        try std.testing.expectEqual(row.fresh, row.selected.matchesHost(@splat(8), false));
+        const attachment = row.selected.attachment();
+        try std.testing.expectEqual(row.fresh, attachment == .fresh);
+        try std.testing.expectEqual(row.matching, attachment == .instance);
+        if (row.matching) try std.testing.expectEqual(instance, attachment.instance);
         if (row.selected == .outcome) seen[@backingInt(std.meta.activeTag(row.selected.outcome))] = true;
     }
     for (seen) |covered| try std.testing.expect(covered);
@@ -575,19 +574,13 @@ pub const Selected = union(enum) {
     outcome: Outcome,
     failed: EntryFailure,
 
-    pub fn mayAttach(self: Selected) bool {
-        return self == .outcome and switch (self.outcome) {
-            .ready, .already_ready => |host| host.settings_matched,
-            .not_needed => true,
-            else => false,
+    pub fn attachment(self: Selected) union(enum) { refused, fresh, instance: protocol.InstanceId } {
+        if (self == .failed) return .refused;
+        return switch (self.outcome) {
+            .ready, .already_ready => |host| if (host.settings_matched) .{ .instance = host.instance } else .refused,
+            .not_needed => .fresh,
+            else => .refused,
         };
-    }
-
-    pub fn matchesHost(self: Selected, instance: protocol.InstanceId, adopted: bool) bool {
-        if (!self.mayAttach()) return false;
-        if (self.outcome == .not_needed) return !adopted;
-        const host = if (self.outcome == .ready) self.outcome.ready else self.outcome.already_ready;
-        return std.mem.eql(u8, &host.instance, &instance);
     }
 };
 

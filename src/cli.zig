@@ -2651,11 +2651,15 @@ fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []
     if (result.outcome == .failed) return;
     if (ops.apply_settings) |cancellation| if (result.outcome.ready.adopted) {
         const selected = ops.restart(ops.host.context, init, home, store, cancellation) catch |err| return launchFailure(result, .setup, err, null);
-        if (!selected.mayAttach()) return host_start.handoverFailed(result, selected);
-        host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
+        switch (selected.attachment()) {
+            .refused => return host_start.handoverFailed(result, selected),
+            .instance => |instance| host_start.attachVerified(init.io, store, ops.host, instance, result),
+            .fresh => {
+                host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
+                if (result.outcome == .ready and result.outcome.ready.adopted) return host_start.handoverFailed(result, .{ .outcome = .replacement_observed });
+            },
+        }
         if (result.outcome == .failed) return;
-        const ready = &result.outcome.ready;
-        if (!selected.matchesHost(ready.facts.instance, ready.adopted)) return host_start.handoverFailed(result, .{ .outcome = .replacement_observed });
     };
     if (!snapshot.serves(choice, &result.outcome.ready.facts.capabilities.connections)) {
         const selector = result.outcome.ready.selector;
@@ -6458,14 +6462,14 @@ test "Host launch guided activation applies saved settings before checking an ad
         var expected_store: []const u8 = undefined;
         var token: client.Cancellation = .{};
         var calls: usize = 0;
-        var fresh_start: bool = false;
+        var host_gone: bool = false;
 
         fn run(raw: ?*anyopaque, _: std.process.Init, _: []const u8, store: []const u8, cancellation: *const client.Cancellation) !activation.Selected {
             try std.testing.expectEqualStrings(expected_store, store);
             try std.testing.expect(cancellation == &token);
             calls += 1;
             if (outcome == .ready) LaunchFixture.cast(raw).openai = true;
-            if (fresh_start) LaunchFixture.cast(raw).scenario = .success;
+            if (host_gone) LaunchFixture.cast(raw).scenario = .success;
             return .{ .outcome = outcome };
         }
     };
@@ -6474,20 +6478,21 @@ test "Host launch guided activation applies saved settings before checking an ad
         exact: bool = true,
         delayed: bool = false,
         openai: bool = true,
-        fresh_start: bool = false,
+        host_gone: bool = false,
+        launches: usize = 0,
         restart: @import("host_activation.zig").Outcome = Restart.current,
         failure: ?[]const u8 = null,
     };
     for ([_]Case{
-        .{ .scenario = .success },
-        .{ .scenario = .success, .exact = false },
+        .{ .scenario = .success, .launches = 1 },
+        .{ .scenario = .success, .exact = false, .launches = 1 },
         .{},
         .{ .restart = Restart.restarted },
         .{ .restart = .{ .ready = .{ .instance = @splat(1), .pid = 2, .settings_matched = false } }, .failure = "settings not verified" },
         .{ .restart = .{ .ready = .{ .instance = @splat(2), .pid = 2, .settings_matched = true } }, .failure = "replacement Host observed" },
-        .{ .fresh_start = true, .restart = .{ .ready = .{ .instance = @splat(2), .pid = 2, .settings_matched = true } }, .failure = "replacement Host observed" },
+        .{ .host_gone = true, .restart = Restart.restarted, .failure = "replacement Host observed" },
         .{ .restart = .{ .already_ready = .{ .instance = @splat(2), .pid = 1, .settings_matched = true } }, .failure = "replacement Host observed" },
-        .{ .restart = .not_needed, .fresh_start = true },
+        .{ .restart = .not_needed, .host_gone = true, .launches = 1 },
         .{ .restart = .not_needed, .failure = "replacement Host observed" },
         .{ .restart = .superseded, .failure = "newer build already running" },
         .{ .restart = .{ .already_ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = false } }, .failure = "settings not verified" },
@@ -6498,8 +6503,8 @@ test "Host launch guided activation applies saved settings before checking an ad
         .{ .restart = .{ .unconfirmed = .verifying }, .failure = "verify unconfirmed" },
         .{ .restart = .{ .unsupported = .of(.application_owned) }, .failure = "application-owned Host" },
         .{ .restart = .{ .refused = .{ .stage = .checking, .failure = .init(.settings_invalid, "invalid") } }, .failure = "settings refused" },
-        .{ .scenario = .competitor },
-        .{ .scenario = .competitor, .delayed = true },
+        .{ .scenario = .competitor, .launches = 1 },
+        .{ .scenario = .competitor, .delayed = true, .launches = 1 },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -6517,7 +6522,7 @@ test "Host launch guided activation applies saved settings before checking an ad
         Restart.expected_store = store;
         Restart.calls = 0;
         Restart.outcome = case.restart;
-        Restart.fresh_start = case.fresh_start;
+        Restart.host_gone = case.host_gone;
         const activation = try activateOverviewUsing(init, .{ .store = store, .provider = "openai", .model = "custom-model" }, .{ .host = fixture.ops(), .apply_settings = &Restart.token, .restart = Restart.run });
         try std.testing.expectEqualStrings("custom-model", activation.binding.model.slice());
         try std.testing.expectEqualStrings("openai", activation.binding.provider.slice());
@@ -6528,9 +6533,9 @@ test "Host launch guided activation applies saved settings before checking an ad
             try std.testing.expectEqualStrings(words, activation.launch.?.summary().words());
         } else {
             try std.testing.expect(activation.launch.?.outcome == .ready);
-            try std.testing.expectEqual(adopted and !case.fresh_start, activation.launch.?.outcome.ready.adopted);
+            try std.testing.expectEqual(adopted and !case.host_gone, activation.launch.?.outcome.ready.adopted);
         }
-        try std.testing.expectEqual(@as(usize, if (case.scenario == .already_ready and !case.fresh_start) 0 else 1), fixture.launches);
+        try std.testing.expectEqual(case.launches, fixture.launches);
         try std.testing.expectEqual(@as(usize, 0), fixture.assignments);
         if (case.scenario == .success) try std.testing.expectEqualStrings(LaunchFixture.note, activation.launch.?.startup());
         if (case.scenario == .competitor) {

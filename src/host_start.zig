@@ -3407,7 +3407,15 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     settings.* = .{};
     defer settings.deinit();
     var reach_failure: start_report.Failure = .init(.settings_invalid, "settings: could not be read");
-    if (preflight(init, typed, ops, settings, &reach_failure, result) == .settled) return;
+    const placement: ?FrozenPlacement = if (typed.frozen) |bytes| frozen: {
+        _ = decodeStart(init, bytes, typed.dir, settings, &reach_failure) catch |err| {
+            launchFailure(result, .child_refused, err, null);
+            setRefusal(init, result, reach_failure, typed.dir);
+            return;
+        };
+        break :frozen .{ .settings = settings, .bytes = bytes };
+    } else null;
+    if (preflight(init.io, typed.dir, ops, placement, result) == .settled) return;
     var wiping: secret_value.WipingAllocator = .{ .backing = std.heap.c_allocator };
     var anchoring: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer anchoring.deinit();
@@ -3428,19 +3436,19 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     launchChild(init, request, ops, progress, result, &paths, frame_bytes, &pending) catch |err| return launchFailure(result, .setup, err, paths.selector());
 }
 
+pub fn attachVerified(io: std.Io, dir: []const u8, ops: Ops, instance: protocol.InstanceId, result: *HostLaunchResult) void {
+    if (preflight(io, dir, ops, null, result) == .settled) {
+        if (result.outcome == .failed or std.mem.eql(u8, &result.outcome.ready.facts.instance, &instance)) return;
+    }
+    handoverFailed(result, .{ .outcome = .replacement_observed });
+}
+
+const FrozenPlacement = struct { settings: *const hs.Settings, bytes: []const u8 };
 const Preflight = enum { launch, settled };
 
-fn preflight(init: std.process.Init, typed: Spawn, ops: Ops, settings: *hs.Settings, reach_failure: *start_report.Failure, result: *HostLaunchResult) Preflight {
-    const io = init.io;
-    if (typed.frozen) |bytes| {
-        _ = decodeStart(init, bytes, typed.dir, settings, reach_failure) catch |err| {
-            launchFailure(result, .child_refused, err, null);
-            setRefusal(init, result, reach_failure.*, typed.dir);
-            return .settled;
-        };
-    }
-    const selection = platform.resolveClientSelection(typed.dir);
-    var resolved = selectedPaths(io, typed, settings, selection) catch {
+fn preflight(io: std.Io, dir: []const u8, ops: Ops, frozen: ?FrozenPlacement, result: *HostLaunchResult) Preflight {
+    const selection = platform.resolveClientSelection(dir);
+    var resolved = selectedPaths(io, dir, frozen, selection) catch {
         launchFailure(result, .store_access, error.StoreAccessFailed, null);
         return .settled;
     };
@@ -3506,12 +3514,12 @@ test "a launcher starts a Host only when none answers for a directory Store" {
     }
 }
 
-fn selectedPaths(io: std.Io, typed: Spawn, settings: *hs.Settings, selection: platform.ClientSelection) !?platform.Paths {
-    var resolved: platform.Paths = (if (typed.frozen != null) platform.placementPaths(io, settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, typed.dir)) catch |err| switch (err) {
+fn selectedPaths(io: std.Io, dir: []const u8, frozen: ?FrozenPlacement, selection: platform.ClientSelection) !?platform.Paths {
+    var resolved: platform.Paths = (if (frozen) |frame| platform.placementPaths(io, frame.settings) else if (selection == .mysql) selection.paths(io) else existingPlacement(io, dir)) catch |err| switch (err) {
         error.FileNotFound, error.SettingsInvalid => return null,
         else => return err,
     };
-    if (typed.frozen) |bytes| resolved.host_directory.set((settings_handoff.inspect(bytes) catch unreachable).directory) catch unreachable;
+    if (frozen) |frame| resolved.host_directory.set((settings_handoff.inspect(frame.bytes) catch unreachable).directory) catch unreachable;
     return resolved;
 }
 
