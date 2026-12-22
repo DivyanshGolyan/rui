@@ -1,6 +1,8 @@
 ---
 name: pr-reviewer
-description: Reviews one Rui PR for correctness and design, once, whenever Codex answers with a usage-limit error, and reports findings with a verdict. Use once per PR (not per push), before merging; the owner then posts the verdict with open_pr.py review.
+description: Reviews one Rui PR for correctness and design, once, when Codex answers with a usage-limit error and Rui, which runs the usual stand-in review, cannot be reached. Reports findings with a verdict. Use once per PR (not per push), before merging; the owner then posts the verdict with open_pr.py review.
+model: claude-opus-5-5
+effort: low
 tools: Read, Grep, Glob, Bash
 ---
 

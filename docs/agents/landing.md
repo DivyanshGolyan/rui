@@ -46,7 +46,13 @@ A clean review covers a change, not a directory. Changing what runs, what passes
 3. After a retarget (including GitHub moving a stacked PR to `main`) or a forced base update, post a new `@codex review` comment. The gate needs an unedited maintainer request after that event and before the bot’s answer. A late answer alone still leaves the old base in doubt.
 4. If proof fails, request fresh review. If GitHub is unreadable, restore access and check again. A clean review still needs successful `admission` on the exact head, resolved threads and any [merged parents](#concurrent-prs).
 
-**Codex usage limit.** Only a failed Codex summary for the reviewed commit and the bot’s usage-limit notice open this path. Run the [pr-reviewer agent](../../.claude/agents/pr-reviewer.md) once for the PR and post the verdict with `python3 tests/ci/open_pr.py review` (see `--help`). If it found issues, fix the class of each finding and post `open_pr.py review --reviewer MODEL --fixed` on the corrected head. The first verdict links the failed summary revision and notice. If the bot replaces its summary, the gate verifies the original in GitHub’s edit history. A clean verdict or correction marks the draft ready. Later pushes follow the same comparison above.
+**Codex usage limit.** Only a failed Codex summary for the reviewed commit and the bot’s usage-limit notice open this path. Get one stand-in review for the PR from GPT-6.3 Astra, in a fresh Rui Session that did not write the code. From a checkout of this repository:
+
+```bash
+echo 'Review PR #N. Follow .claude/agents/pr-reviewer.md.' | rui session start --model gpt-6.3-astra --label 'Review PR #N'
+```
+
+If Rui can't be reached, run that file as the Claude `pr-reviewer` agent instead. Post either verdict with `python3 tests/ci/open_pr.py review` (see `--help`). If it found issues, fix the class of each finding and post `open_pr.py review --reviewer MODEL --fixed` on the corrected head. The first verdict links the failed summary revision and notice. If the bot replaces its summary, the gate verifies the original in GitHub’s edit history. A clean verdict or correction marks the draft ready. Later pushes follow the same comparison above.
 
 [Merge reviewed PRs](../../.github/workflows/arm-reviewed.yml) checks ready owner PRs into `main` on review updates, completed checks and pushes to `main`. It asks GitHub to squash the verified SHA once. It disables an existing auto-merge request and stops that attempt. Dispatch the workflow to check again after a missed event or a read failure. For a manual merge, use `gh pr merge N --squash --match-head-commit SHA` with the full candidate SHA. These checks govern the workflow and [agent hook](../../.claude/hooks/review_before_merge.py). Direct merges on GitHub, including the [manual macOS exception](#publish-and-merge), and generated PRs are outside this automation.
 
