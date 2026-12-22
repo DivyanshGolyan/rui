@@ -1379,6 +1379,7 @@ fn serveOpened(
         execution_thread.join();
         if (comptime test_pause.enabled) pause_owner.close();
     }
+    try lifecycle.awaitHomes(storage);
     try writeReadiness(&lease.paths, instance, active_capacity, intake_capacity, descriptor_requirement, descriptor_limit_text, retention_entries.len, served.any());
     stderr.release();
     readiness_owned.* = false;
@@ -5710,6 +5711,8 @@ const LaneMessageTest = struct {
                 unit.stop();
                 unit.detach();
             };
+            parts.lifecycle.finishHomeStartup();
+            if (storage.lanes().len == units.len) try parts.lifecycle.awaitHomes(&storage);
             try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
             (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
             try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
@@ -5724,6 +5727,7 @@ const LaneMessageTest = struct {
             try client.send(&units[0], a, "early-stop", "hello", .shutdown, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
             try client.send(&units[1], b, "fourth", "hello", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
         }
+        try std.testing.expectError(error.MultiLaneDispatchUnavailable, parts.lifecycle.awaitHomes(&storage));
         try client.send(&units[0], a, "detached", "hello", .none, .preflight, "HTTP/1.1 503 ", "multi_lane_dispatch_unavailable");
         try storage.close();
         is_open = false;

@@ -1251,11 +1251,7 @@ pub const Store = struct {
     pub fn clientAvailability(self: *Store, key: []const u8, session: []const u8) enum { ready, offline } {
         if (session.len != change_ring.id_bytes and (session.len != 0 or key.len == 0)) return .offline;
         const lane = if (session.len == 0) self.bindRoot(key) else self.bindToRef(session);
-        const inbox = &lane.inbox;
-        inbox.mutex.lockUncancelable(self.io);
-        defer inbox.mutex.unlock(self.io);
-        if (inbox.wake == null or inbox.stopping or self.isFenced()) return .offline;
-        return .ready;
+        return if (lane.acceptsClients()) .ready else .offline;
     }
     pub const MessageDispatch = enum { direct, host };
     pub const MessageRefusal = error{MultiLaneDispatchUnavailable};
@@ -4481,6 +4477,13 @@ pub const Lane = struct {
     }
 
     pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing };
+    pub fn acceptsClients(lane: *Lane) bool {
+        const inbox = &lane.inbox;
+        inbox.mutex.lockUncancelable(lane.host.io);
+        defer inbox.mutex.unlock(lane.host.io);
+        return inbox.wake != null and !inbox.stopping and !lane.host.isFenced();
+    }
+
     pub fn stopInbox(lane: *Lane) void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         lane.inbox.stopping = true;

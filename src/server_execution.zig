@@ -753,6 +753,7 @@ const ListingWork = struct {
 };
 
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
+    defer shared.lifecycle.finishHomeStartup();
     const parts = execution_state.attempts(shared.store, shared.probes, settings.background_after_ms);
     var run: Run = .{ .shared = shared, .settings = settings, .execution = execution_state, .slots = .{ .pool = parts.custody }, .lane_count = @intCast(shared.store.lanes().len) };
     run.bash_pad = .init();
@@ -1413,6 +1414,7 @@ fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane, sche
     }
     run.homes = links[0..homes.len];
     for (homes) |*home| home.link.unit.attach(lifecycle.dispatchSender());
+    lifecycle.finishHomeStartup();
     defer drainHomes(native, homes);
     dispatchHomes(native, homes, schedule) catch |err| {
         lifecycle.stopDispatch("independent MySQL lanes", err);
