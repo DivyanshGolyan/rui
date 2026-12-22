@@ -3780,7 +3780,7 @@ fn completeTransfer(
     var answered_response: ?provider.SealedResponse = null;
     defer retireAnsweredResponse(&answered_response);
     const read = readErrorResponse(run, workspace, active, completion.outcome, &answered_response);
-    const decision = execution.transferDecision(completion.outcome, read.error_response);
+    const decision = execution.transferDecision(completion.outcome, read.error_response, active.transfer.rateLimit());
     var code_buffer: [96]u8 = undefined;
     var diagnostic_buffer: [512]u8 = undefined;
     const diagnostic = execution.quotaDetail(decision, &diagnostic_buffer);
@@ -3888,7 +3888,7 @@ fn failTransfer(
         .may_refresh = active.rejection == .refresh_once,
         .words = transport_policy.unansweredWords(outcome),
     });
-    if (plan.pause) |name| pauseRateLimited(run, name, failure);
+    if (plan.pause) |pause| pauseRateLimited(run, pause.connection, pause.delay);
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
         .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response, observation),
@@ -3955,12 +3955,12 @@ test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
-fn pauseRateLimited(run: *Run, name: []const u8, failure: execution.TransferFailure) void {
+fn pauseRateLimited(run: *Run, name: []const u8, delay: provider.RetryDelay) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
     run.shared.store.connectionPauses().pause(name, retry_policy.restUntil(.{
         .waits_ms = run.settings.limits.retry_waits_ms,
-        .retry_after_ms = failure.retry_after_ms,
-        .retry_after_deadline_ms = failure.retry_after_deadline_ms,
+        .retry_after_ms = delay.ms,
+        .retry_after_deadline_ms = delay.deadline_ms,
     }, now_ms));
 }
 
