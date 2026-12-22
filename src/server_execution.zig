@@ -104,12 +104,12 @@ const Run = struct {
         unreachable;
     }
 
+    pub fn awaitingFailure(self: *Run, binding: execution.CustodyBinding) bool {
+        return self.homes.len != 0 and self.homeOf(&binding.session()).unit.awaitingFailure(binding);
+    }
+
     fn release(self: *Run, slot: *ExecutionSlot) void {
-        if (self.homes.len != 0) if (Slots.slotBinding(slot)) |binding| {
-            const home = self.homeOf(&binding.session());
-            if (home.unit.awaitingFailure(binding)) return self.slots.awaitFailure(slot, self.shared.lifecycle);
-        };
-        self.slots.release(slot, &self.shared);
+        self.slots.retire(slot, self);
     }
 
     fn dispatchCapacity(self: *const Run) DispatchCapacity {
@@ -1001,7 +1001,7 @@ const SettlementLoan = union(enum) {
                 if (lost or draining) {
                     if (entry.bash) |token| run.slots.giveBack(&.{token});
                     entry.close();
-                    run.slots.release(run.slots.at(entry.slot), &run.shared);
+                    run.release(run.slots.at(entry.slot));
                     if (lost) return error.StoreFenced;
                     return;
                 }
@@ -1185,7 +1185,7 @@ const Home = struct {
         errdefer {
             if (entry.bash) |token| run.slots.giveBack(&.{token});
             entry.close();
-            run.slots.release(slot, &run.shared);
+            run.release(slot);
         }
         _ = try home.link.unit.submit(.{ .model = output });
         return true;
@@ -1232,7 +1232,7 @@ const Home = struct {
 
     fn finishFailure(run: *Run, answer: @FieldType(store_module.LaneUnit.Result, "failure")) !void {
         answer.result catch |err| if (err != error.SupersededByControl) return err;
-        if (run.slots.find(.{ .saving_failure = answer.binding })) |slot| run.slots.release(slot, &run.shared);
+        if (run.slots.find(.{ .saving_failure = answer.binding })) |slot| run.release(slot);
     }
 
     pub fn finish(home: *Home, native: *NativeTurn, draining: bool) !void {
@@ -4433,7 +4433,7 @@ fn finishTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed
     if (routed) |key| observePause(run, .service, key.provider.slice(), .interpret_output);
     var next = completed.next;
     switch (next) {
-        .cleanup => run.slots.release(slot, &run.shared),
+        .cleanup => run.release(slot),
         .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status),
         .named_scratch => |scratch| run.slots.moveSlot(run.shared.lifecycle, slot, .named_scratch, .{ .token = owner.token, .owner = scratch }),
     }
@@ -4911,7 +4911,7 @@ fn advanceRetainedCleanup(
         var walk = run.slots.each(kind);
         while (walk.next()) |slot| switch (slot.*) {
             .bash_prepared_cleanup => |*retained| {
-                if (run.homes.len != 0 and run.homeOf(&retained.binding.session).unit.awaitingFailure(.of(retained.binding))) continue;
+                if (run.awaitingFailure(.of(retained.binding))) continue;
                 retained.cleanup.cleanup(bashScratch(run)) catch continue;
                 const closing = retained.closing;
                 run.slots.moveSlot(run.shared.lifecycle, slot, .free, {});
@@ -6079,7 +6079,7 @@ test "forced refresh captures retire before custody publication across Store cla
         } });
         defer if (slot.* == .provider) {
             slot.provider.transfer.deinit();
-            fixture.run.slots.release(slot, &fixture.run.shared);
+            fixture.run.release(slot);
         };
         const body = "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes + 1]u8, @splat('x')) ++ "\"}}";
         try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
@@ -9444,7 +9444,7 @@ const PendingOverflowFixture = struct {
 
     fn deinit(self: *PendingOverflowFixture) void {
         var walk = self.run.slots.each(.model_preparing);
-        while (walk.next()) |slot| self.run.slots.release(slot, &self.run.shared);
+        while (walk.next()) |slot| self.run.release(slot);
         shutdownExecution(&self.run, self.work.value);
         self.work.unmap();
         self.retention.cleanupAll();
@@ -10606,7 +10606,7 @@ const HostSchedule = struct {
     }
 
     fn beforeSweep(self: *HostSchedule, native: *NativeTurn, homes: []Home) !?[]Home {
-        if (try self.tick(native, homes)) return null;
+        if (try self.shouldStop(native, homes)) return null;
         const index = if (self.held) self.fast else self.slow;
         return homes[index..][0..1];
     }
@@ -10677,7 +10677,7 @@ const HostSchedule = struct {
         }
     }
 
-    fn tick(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
+    fn shouldStop(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
         if (server_host.nowNs(std.testing.io) >= self.deadline) return error.HostScheduleTimeout;
         const blocked = &homes[self.slow].link.unit;
         const storage = native.run.shared.store;

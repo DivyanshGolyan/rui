@@ -426,7 +426,7 @@ fn slotToken(slot: *const ExecutionSlot) ?execution.CustodyToken {
     };
 }
 
-pub fn slotBinding(slot: *const ExecutionSlot) ?execution.CustodyBinding {
+fn slotBinding(slot: *const ExecutionSlot) ?execution.CustodyBinding {
     return switch (slot.*) {
         .free, .bash_prepared_cleanup, .named_scratch => null,
         .saving_failure => |*active| active.binding,
@@ -728,11 +728,14 @@ pub fn cancel(self: *Slots, slot: *ExecutionSlot, why: Release, lost: ?store_mod
     return .done;
 }
 
-pub fn awaitFailure(self: *Slots, slot: *ExecutionSlot, lifecycle: *server_host.Lifecycle) void {
-    self.moveSlot(lifecycle, slot, .saving_failure, .{ .token = slotToken(slot).?, .binding = slotBinding(slot).? });
+pub fn retire(self: *Slots, slot: *ExecutionSlot, run: anytype) void {
+    if (slotBinding(slot)) |binding| {
+        if (run.awaitingFailure(binding)) return self.moveSlot(run.shared.lifecycle, slot, .saving_failure, .{ .token = slotToken(slot).?, .binding = binding });
+    }
+    self.release(slot, &run.shared);
 }
 
-pub fn release(self: *Slots, slot: *ExecutionSlot, shared: anytype) void {
+fn release(self: *Slots, slot: *ExecutionSlot, shared: anytype) void {
     const traced = if (shared.probes.hooks.phase_trace) self.pool.binding(slotToken(slot).?) catch unreachable else null;
     switch (slot.*) {
         .bash_preparing => |*active| {

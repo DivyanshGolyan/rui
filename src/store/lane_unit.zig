@@ -127,12 +127,7 @@ const Bash = struct {
     fn gather(b: *Bash) !?action.ActionAttemptAdmission {
         const selected = try b.run.outcome;
         if (selected.slice().len == 0) return null;
-        return switch (b.answer[0].verdict) {
-            .committed => |launch| try launch.admit(b.input[0], b.reservation.out),
-            .failed => |err| err,
-            .gone, .declined => null,
-            .deferred => unreachable,
-        };
+        return b.entry.lane.finishBashPick(b.input[0], b.answer[0], b.reservation.out);
     }
 
     fn stamp(b: *Bash) void {
@@ -510,8 +505,9 @@ pub const Unit = struct {
         const count = try source.window.fills(start, into);
         assert(count != 0);
         u.select(.arguments);
-        u.work.arguments = .{ .entry = try core.enter(u.lane, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
+        const lane = u.lane;
         const a = &u.work.arguments;
+        a.* = .{ .entry = try core.enter(lane, .none), .reader = undefined, .source = source, .start = start, .into = into[0..count] };
         a.reader.initResumable(&a.entry);
         a.reader.sendRaw(@intCast(source.window.content_id), start, count);
         u.enterPhase(.arguments);
