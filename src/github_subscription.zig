@@ -197,7 +197,8 @@ test "GitHub shifted repository page retries from the last complete sample" {
 const Peer = @import("http").testing.Peer;
 pub const PollPeer = struct {
     peer: *Peer,
-    edits: usize = 0,
+    expected_comment: ?Text = null,
+    deliveries: usize = 0,
     deadline: transport.Deadline,
     done: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
@@ -211,12 +212,40 @@ pub const PollPeer = struct {
     }
 
     fn publish(self: *PollPeer, notice: Text) !bool {
-        if (std.mem.indexOf(u8, notice, "changed on page two") != null) {
-            self.edits += 1;
+        if (self.expected_comment) |expected| {
+            if (std.mem.indexOf(u8, notice, expected) == null) return error.UnexpectedDelivery;
+            self.deliveries += 1;
             return false;
         }
         if (std.mem.indexOf(u8, notice, "AuthenticationFailed") == null) return error.UnexpectedDelivery;
         return false;
+    }
+
+    fn pollComments(self: *PollPeer, comment: Text, expected: []const usize) anyerror!void {
+        defer self.done.store(true, .release);
+        self.expected_comment = comment;
+        var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fixture: backing.TestPool = undefined;
+        var journal = Journal.init(try fixture.open());
+        defer fixture.deinit();
+        const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture-secret") };
+        const url = self.peer.url();
+        var limits: Limits = .{};
+        var cache = Cache.init(std.testing.allocator);
+        defer cache.clear();
+        var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
+        const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/7");
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issue_comment\"]}", .{});
+        const sub = (try @import("github_selector.zig").parse(arena, args, .issue)).ok;
+        var plan = [_]sources.Source{.{ .name = "issue_comment" }};
+        for (expected) |deliveries| {
+            const result = try poll(arena, arena, &journal, &client, target, sub, &plan, self, plan[0].schedule.next, 0);
+            try std.testing.expect(result == .wait);
+            try std.testing.expectEqual(0, plan[0].schedule.failures);
+            try std.testing.expectEqual(deliveries, self.deliveries);
+        }
     }
 
     fn step(self: *PollPeer) !bool {
@@ -446,69 +475,26 @@ test "GitHub poll waits for a source whose schedule and required budgets are rea
     }
 }
 
-test "GitHub watch rejects a replacement issue at the old name after a rename" {
-    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    var cancel = std.atomic.Value(bool).init(false);
-    const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
-    var limits: Limits = .{};
-    var cache = Cache.init(std.testing.allocator);
-    defer cache.clear();
-    const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/7");
-    const base = "/repos/a/b";
-    const moved = "/repositories/44";
-    var prior: ?sources.Checkpoint = null;
-    for ([_]bool{ true, false, true }, 0..) |original, i| {
-        var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
-        defer client.endPoll();
-        const prefix: ?[]u8 = if (original) @constCast(moved) else null;
-        try cache.store(base, .{ .status = 200, .redirected_repo = prefix, .body = @constCast(if (original) "{\"id\":44,\"full_name\":\"a/c\"}" else "{\"id\":45,\"full_name\":\"a/b\"}") });
-        const body = try std.fmt.allocPrint(arena,
-            \\{{"number":7,"state":"{s}","title":"x","body":null,"html_url":"https://github.com/a/{s}/issues/7","assignees":[]}}
-        , .{ if (i == 0) "open" else "closed", if (original) "c" else "b" });
-        try cache.store(base ++ "/issues/7", .{ .status = 200, .body = body, .redirected_repo = prefix });
-        const result = sources.observe(arena, &client, target, "issues", prior);
-        if (!original) {
-            try std.testing.expectError(error.InvalidResponse, result);
-            continue;
-        }
-        prior = try result;
-        try std.testing.expectEqual(i != 0, prior.?.rows[0].terminal);
-    }
-}
-
-test "GitHub conditional REST polls revalidate renamed pages and deliver only the changed second page" {
+test "GitHub conditional REST polls revalidate every page and deliver only the changed second page" {
     const Scenario = struct {
-        const path = "/issues/7/comments?per_page=100&page=";
-        const named = "/repos/a/c" ++ path ++ "1";
-        const numeric = "/repositories/44" ++ path ++ "2";
-        const next = "<https://api.github.com" ++ numeric ++ ">; rel=\"next\"";
-        const prev = "<https://api.github.com" ++ named ++ ">; rel=\"prev\"";
+        const path = "/repos/a/b/issues/7/comments?per_page=100&page=";
+        const next = "<https://api.github.com" ++ path ++ "2>; rel=\"next\"";
         const first = "W/\"page-one\"";
         const second = "\"page-two\"";
         const changed = "\"page-two-edited\"";
 
         fn comment(comptime id: Text, comptime body: Text) Text {
-            return "[{\"id\":" ++ id ++ ",\"html_url\":\"https://github.com/a/c/issues/7#issuecomment-" ++ id ++ "\",\"user\":{\"login\":\"a\",\"type\":\"User\"},\"body\":\"" ++ body ++ "\"}]";
+            return "[{\"id\":" ++ id ++ ",\"html_url\":\"https://github.com/a/b/issues/7#issuecomment-" ++ id ++ "\",\"user\":{\"login\":\"a\",\"type\":\"User\"},\"body\":\"" ++ body ++ "\"}]";
         }
 
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
-            const request = stream.path.items;
-            if (std.mem.eql(u8, request, "/repos/a/b" ++ path ++ "1")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = named }});
-            if (std.mem.eql(u8, request, "/repos/a/b" ++ path ++ "2")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = numeric }});
-            if (std.mem.eql(u8, request, "/repos/a/b")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = "/repositories/44" }});
-            if (std.mem.eql(u8, request, "/repositories/44")) {
-                if (stream.if_none_match.items.len != 0) return peer.respond(stream, 304, "");
-                return peer.respondHeaders(stream, 200, "{\"id\":44,\"full_name\":\"a/c\"}", &.{.{ .name = "etag", .value = "\"repo\"" }});
-            }
-            const one = std.mem.eql(u8, request, named);
-            if (!one and !std.mem.eql(u8, request, numeric)) return peer.respond(stream, 400, "{}");
-            const edited = stream.index >= 12;
+            const one = std.mem.eql(u8, stream.path.items, path ++ "1");
+            if (!one and !std.mem.eql(u8, stream.path.items, path ++ "2")) return peer.respond(stream, 400, "{}");
+            const edited = peer.streams.items.len > 4;
             const tag: Text = if (one) first else if (edited) changed else second;
             if (std.mem.eql(u8, stream.if_none_match.items, tag)) return peer.respond(stream, 304, "");
             if (one) return peer.respondHeaders(stream, 200, comment("1", "unchanged"), &.{ .{ .name = "etag", .value = tag }, .{ .name = "link", .value = next } });
-            peer.respondHeaders(stream, 200, if (edited) comment("2", "changed on page two") else comment("2", "old"), &.{ .{ .name = "etag", .value = tag }, .{ .name = "link", .value = prev } });
+            peer.respondHeaders(stream, 200, if (edited) comment("2", "changed on page two") else comment("2", "old"), &.{.{ .name = "etag", .value = tag }});
         }
 
         fn checkReplies(peer: *Peer) !void {
@@ -516,43 +502,55 @@ test "GitHub conditional REST polls revalidate renamed pages and deliver only th
             for (peer.streams.items) |stream| if (stream.response.len > 0) {
                 full += 1;
             };
-            try std.testing.expectEqual(4, full);
-            const repo = "\"repo\"";
-            for ([_]Text{ "", second, second, changed }, 0..) |last, cycle| {
-                const tags = [_]Text{ "", if (cycle == 0) "" else first, "", if (cycle == 0) "" else repo, "", last };
-                for (peer.streams.items[cycle * tags.len ..][0..tags.len], tags) |stream, expected| {
-                    try std.testing.expectEqualStrings(expected, stream.if_none_match.items);
-                }
+            try std.testing.expectEqual(3, full);
+            for (peer.streams.items, [_]Text{ "", "", first, second, first, second, first, changed }) |stream, expected| {
+                try std.testing.expectEqualStrings(expected, stream.if_none_match.items);
             }
         }
 
         fn run(self: *PollPeer) anyerror!void {
-            defer self.done.store(true, .release);
-            var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
-            defer memory.deinit();
-            const arena = memory.allocator();
-            var fixture: backing.TestPool = undefined;
-            var journal = Journal.init(try fixture.open());
-            defer fixture.deinit();
-            const secret: transport.Secret = .{ .bytes = try arena.dupe(u8, "fixture-secret") };
-            const url = self.peer.url();
-            var limits: Limits = .{};
-            var cache = Cache.init(std.testing.allocator);
-            defer cache.clear();
-            var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = arena, .origin = url[0 .. url.len - "/v1/responses".len] };
-            const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/7");
-            const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"only\":[\"issue_comment\"]}", .{});
-            const sub = (try @import("github_selector.zig").parse(arena, args, .issue)).ok;
-            var plan = [_]sources.Source{.{ .name = "issue_comment" }};
-            for ([_]usize{ 0, 0, 1, 1 }) |edits| {
-                const result = try poll(arena, arena, &journal, &client, target, sub, &plan, self, plan[0].schedule.next, 0);
-                try std.testing.expect(result == .wait);
-                try std.testing.expectEqual(0, plan[0].schedule.failures);
-                try std.testing.expectEqual(edits, self.edits);
+            return self.pollComments("changed on page two", &.{ 0, 0, 1, 1 });
+        }
+    };
+    try PollPeer.exercise(Scenario, 8, Scenario.checkReplies);
+}
+
+test "GitHub conditional REST polls discover a new page after a full cached last page exactly once" {
+    const Scenario = struct {
+        const path = "/repos/a/b/issues/7/comments?per_page=100&page=";
+        const next = "<https://api.github.com" ++ path ++ "2>; rel=\"next\"";
+        const prev = "<https://api.github.com" ++ path ++ "1>; rel=\"prev\"";
+        const tags = [_]Text{ "\"one\"", "\"two\"", "\"three\"" };
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const page = std.mem.cutPrefix(u8, stream.path.items, path) orelse return peer.respond(stream, 400, "");
+            if (page.len != 1 or page[0] < '1' or page[0] > '3') return peer.respond(stream, 400, "");
+            const index: usize = page[0] - '1';
+            const tag = tags[index];
+            if (stream.index == 3) return peer.respondHeaders(stream, 304, "", &.{.{ .name = "link", .value = prev }});
+            if (std.mem.eql(u8, stream.if_none_match.items, tag)) return peer.respond(stream, 304, "");
+            const count: usize = if (index == 2) 1 else 100;
+            for (0..count) |i| {
+                const id = index * 100 + i + 1;
+                stream.body.print(peer.allocator,
+                    \\{c}{{"id":{d},"html_url":"https://github.com/a/b/issues/7#issuecomment-{d}","user":{{"login":"a","type":"User"}},"body":"hello"}}
+                , .{ @as(u8, if (i == 0) '[' else ','), id, id }) catch return peer.respond(stream, 500, "");
+            }
+            stream.body.append(peer.allocator, ']') catch return peer.respond(stream, 500, "");
+            peer.respondHeaders(stream, 200, stream.body.items, &.{ .{ .name = "etag", .value = tag }, .{ .name = "link", .value = if (index == 0) next else prev } });
+        }
+
+        fn run(self: *PollPeer) anyerror!void {
+            return self.pollComments("issuecomment-201", &.{ 0, 0, 1, 1 });
+        }
+
+        fn check(peer: *Peer) !void {
+            for (peer.streams.items, [_]Text{ "", "", tags[0], tags[1], tags[0], tags[1], "", tags[0], tags[1], tags[2] }) |stream, tag| {
+                try std.testing.expectEqualStrings(tag, stream.if_none_match.items);
             }
         }
     };
-    try PollPeer.exercise(Scenario, 24, Scenario.checkReplies);
+    try PollPeer.exercise(Scenario, 10, Scenario.check);
 }
 
 test "GitHub conditional REST redirects revalidate only the address that answered" {
@@ -599,15 +597,13 @@ test "GitHub conditional REST redirects revalidate only the address that answere
             var cache = Cache.init(a);
             defer cache.clear();
             var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = a, .origin = url[0 .. url.len - "/v1/responses".len] };
-            for ([_]?Text{ "moved", "moved", null, null, "moved" }) |expected| {
+            for ([_]?Text{ "moved", "moved", "reused", null, "moved" }) |expected| {
                 defer client.endPoll();
-                try cache.store("/repos/a/b", .{ .status = 200, .body = @constCast("{\"id\":44,\"full_name\":\"a/c\"}"), .redirected_repo = @constCast("/repositories/44") });
                 const result = client.get(a, .{ .resource = original });
                 if (expected) |body| {
                     var response = try result;
                     defer response.deinit(a);
                     try std.testing.expectEqualStrings(body, response.body);
-                    try std.testing.expectEqualStrings("/repositories/44", response.redirected_repo orelse return error.MissingRepository);
                 } else try std.testing.expectError(error.InvalidResponse, result);
             }
         }

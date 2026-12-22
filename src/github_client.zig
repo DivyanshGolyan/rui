@@ -1,6 +1,5 @@
 const std = @import("std");
 const transport = @import("github_transport.zig");
-const Repository = @import("github_rest_link.zig").Repository;
 const Cache = @import("github_rest_cache.zig");
 const Reply = @import("github_reply.zig").Reply;
 const Allocator = std.mem.Allocator;
@@ -49,14 +48,12 @@ pub const Client = struct {
     revoked: bool = false,
     poll_time: i64 = 0,
     last_request: Budget = .rest,
-    verified: ?Repository = null,
 
     fn currentTime(self: *Client) i64 {
         return @max(self.poll_time, @as(i64, @intCast(std.Io.Clock.real.now(self.io).toSeconds())));
     }
 
     pub fn endPoll(self: *Client) void {
-        self.verified = null;
         if (self.revoked) self.cache.clear() else self.cache.endPoll();
     }
 
@@ -71,34 +68,11 @@ pub const Client = struct {
     }
 
     pub fn get(self: *Client, arena: Allocator, endpoint: transport.Endpoint) !Response {
-        return self.read(arena, endpoint, .shared);
+        return self.fetch(arena, endpoint, .shared);
     }
 
     pub fn getFresh(self: *Client, arena: Allocator, endpoint: transport.Endpoint) !Response {
-        return self.read(arena, endpoint, .fresh);
-    }
-
-    pub fn repository(self: *Client, _: Allocator, base: []const u8) !Repository {
-        if (self.verified) |repo| return repo;
-        var reply = try self.fetch(self.memory, .{ .resource = base }, .shared);
-        defer reply.deinit(self.memory);
-        const repo = try @import("github_pages.zig").Repository.verify(self.memory, base, reply);
-        if (self.cache.repository_id) |id| if (repo.id != id) return error.InvalidResponse;
-        self.cache.repository_id = repo.id;
-        self.verified = repo;
-        return repo;
-    }
-
-    fn read(self: *Client, arena: Allocator, endpoint: transport.Endpoint, mode: Cache.Read) !Response {
-        var reply = try self.fetch(arena, endpoint, mode);
-        errdefer reply.deinit(arena);
-        if (endpoint != .resource or reply.status != 200) return reply;
-        if (self.cache.repository_id != null or reply.redirected_repo != null) {
-            const base = Repository.prefix(endpoint.resource) orelse return error.InvalidResponse;
-            const repo = try self.repository(arena, base);
-            if (!repo.matches(reply.redirected_repo orelse base)) return error.InvalidResponse;
-        }
-        return reply;
+        return self.fetch(arena, endpoint, .fresh);
     }
 
     fn fetch(self: *Client, arena: Allocator, endpoint: transport.Endpoint, mode: Cache.Read) !Response {

@@ -175,8 +175,6 @@ const Fixture = struct {
     pull_json: Text = open_pull,
     response: Text = "[]",
 
-    pub const repository = rest.Repository.lookup;
-
     pub fn get(self: Fixture, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
         const path = endpoint.resource;
         const body = if (std.mem.eql(u8, path, "/repos/o/r/pulls/7")) self.pull_json else self.response;
@@ -521,8 +519,6 @@ test "GitHub pull discards approvals if the head moves before or between review 
         moved: Text,
         change: enum { never, before_first, between_pages },
         changed: bool = false,
-
-        pub const repository = rest.Repository.lookup;
 
         pub fn get(self: *@This(), arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
             const path = endpoint.resource;

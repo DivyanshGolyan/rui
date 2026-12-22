@@ -7,11 +7,10 @@ pub const max_bytes = 2 * Response.max_body;
 
 allocator: Allocator,
 owner: ?[32]u8 = null,
-repository_id: ?u64 = null,
 entries: [32]Entry = undefined,
 len: usize = 0,
 
-const retained_fields = .{ "etag", "link", "redirected_repo" };
+const retained_fields = .{ "etag", "link" };
 
 const Entry = struct {
     path: []u8,
@@ -125,7 +124,7 @@ fn validTag(tag: Text) bool {
 }
 
 pub fn copy(allocator: Allocator, reply: Response) !Response {
-    var result: Response = .{ .status = reply.status, .body = try allocator.dupe(u8, reply.body) };
+    var result: Response = .{ .status = reply.status, .body = try allocator.dupe(u8, reply.body), .link_from_cache = reply.link_from_cache };
     errdefer result.deinit(allocator);
     inline for (retained_fields) |field| {
         if (@field(reply, field)) |value| @field(result, field) = try allocator.dupe(u8, value);
@@ -159,6 +158,7 @@ pub fn accept(self: *Cache, arena: Allocator, path: Text, response: *Response) !
         const candidate = if (std.mem.startsWith(u8, tag, "W/")) sent else std.mem.cutPrefix(u8, sent, "W/") orelse sent;
         if (!std.mem.eql(u8, tag, candidate)) return error.InvalidResponse;
     }
+    entry.reply.link_from_cache = response.link == null and entry.reply.link != null;
     var saved = entry.reply;
     var changed = false;
     inline for (retained_fields) |field| {
@@ -181,13 +181,11 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
     defer cache.clear();
     const path = "/repos/a/b/issues?page=1";
     const moved = "/repositories/44/issues?page=1";
-    const repository = "/repositories/44";
     const weak = "W/\"first tag\"";
     const strong = "\"second\"";
     const Case = struct {
         key: Text = path,
         redirect: ?Text = null,
-        redirected_repo: ?Text = null,
         before: ?Text,
         status: u16,
         tag: ?Text = null,
@@ -199,12 +197,12 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
         origin: Text = "host",
     };
     for ([_]Case{
-        .{ .redirect = moved, .before = null, .status = 200, .tag = weak, .body = "old repo", .want = "old repo", .redirected_repo = repository },
+        .{ .redirect = moved, .before = null, .status = 200, .tag = weak, .body = "old repo", .want = "old repo" },
         .{ .before = null, .status = 304, .tag = weak, .invalid = true },
         .{ .key = "/repositories/44/issues?page=2", .before = null, .status = 304, .tag = weak, .invalid = true },
-        .{ .redirect = moved, .before = weak, .status = 304, .want = "old repo", .redirected_repo = repository },
+        .{ .redirect = moved, .before = weak, .status = 304, .want = "old repo" },
         .{ .before = null, .status = 200, .tag = weak, .body = "reused name", .want = "reused name" },
-        .{ .key = moved, .before = weak, .status = 304, .want = "old repo", .redirected_repo = repository },
+        .{ .key = moved, .before = weak, .status = 304, .want = "old repo" },
         .{ .before = weak, .status = 304, .want = "reused name" },
         .{ .before = weak, .status = 200, .tag = weak, .body = "first", .want = "first" },
         .{ .before = weak, .status = 304, .want = "first" },
@@ -233,9 +231,6 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
         try std.testing.expect(cache.request("/repos/a/b/issues?page=2", .shared).fetch.validator() == null);
         var response: Response = .{ .status = case.status, .body = try a.dupe(u8, case.body), .etag = if (case.tag) |value| try a.dupe(u8, value) else null };
         defer response.deinit(a);
-        if (case.status == 200) {
-            if (case.redirected_repo) |repo| response.redirected_repo = try a.dupe(u8, repo);
-        }
         const result = cache.accept(a, fetch.path, &response);
         if (case.invalid) {
             try std.testing.expectError(error.InvalidResponse, result);
@@ -243,10 +238,6 @@ test "GitHub conditional REST cache decides reuse, replacement and invalidation 
         } else {
             try result;
             try std.testing.expectEqualStrings(case.want, response.body);
-            if (case.redirected_repo) |repo| {
-                try std.testing.expectEqualStrings(repo, response.redirected_repo orelse return error.MissingRepository);
-                if (case.status == 200) try std.testing.expectEqual(@sizeOf(Cache) + moved.len + weak.len + case.body.len + repo.len, cache.retained());
-            } else try std.testing.expect(response.redirected_repo == null);
             try std.testing.expectEqual(if (case.status == 304) @as(u16, 200) else case.status, response.status);
         }
         cache.endPoll();

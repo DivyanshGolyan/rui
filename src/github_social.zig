@@ -1,6 +1,5 @@
 const std = @import("std");
 const transport = @import("github_transport.zig");
-const Repository = @import("github_pages.zig").Repository;
 const Pages = @import("github_pages.zig").Pages;
 const decode = @import("github_pages.zig").decode;
 const Target = @import("github_target.zig").Target;
@@ -31,27 +30,23 @@ const Source = struct {
     target: Target,
     event: Text,
     previous: ?[]const Observation,
-    repo: *Repository,
+    base: Text,
+    web: Text,
 
     fn init(arena: Allocator, target: Target, event: Text, previous: ?[]const Observation) !Source {
-        const repo = try arena.create(Repository);
-        repo.* = .{ .base = try fmt(arena, "/repos/{s}/{s}", .{ target.owner, target.repo }) };
         return .{
             .arena = arena,
             .target = target,
             .event = event,
             .previous = previous,
-            .repo = repo,
+            .base = try fmt(arena, "/repos/{s}/{s}", .{ target.owner, target.repo }),
+            .web = try fmt(arena, "https://github.com/{s}/{s}", .{ target.owner, target.repo }),
         };
     }
 
     fn read(self: Source, client: anytype, comptime suffix: Text, args: anytype) !transport.Response {
-        const path = try fmt(self.arena, "{s}" ++ suffix, .{self.repo.base} ++ args);
-        return self.repo.read(self.arena, client, path);
-    }
-
-    fn list(self: Source, arena: Allocator, path: Text) Pages {
-        return .{ .arena = arena, .path = path, .repository = self.repo };
+        const path = try fmt(self.arena, "{s}" ++ suffix, .{self.base} ++ args);
+        return client.get(self.arena, transport.Endpoint{ .resource = path });
     }
 
     fn branch(self: Source, client: anytype, name: Text) ![]const Observation {
@@ -76,12 +71,12 @@ const Source = struct {
         };
         const last = if (old) |obj| obj.get("after").?.string else after;
         const before = if (old != null and eql(last, after)) old.?.get("before").?.string else last;
-        const url = try fmt(arena, "{s}/tree/{s}", .{ self.repo.web.slice(), name });
+        const url = try fmt(arena, "{s}/tree/{s}", .{ self.web, name });
         return single(arena, .{ .identity = ref, .terminal = deleted, .payload = try payload(arena, .{ .event = self.event, .ref = ref, .before = before, .after = after, .deleted = deleted, .html_url = url }) });
     }
 
     fn parentUrl(self: Source, number: u64, is_pr: bool) !Text {
-        return fmt(self.arena, "{s}/{s}/{d}", .{ self.repo.web.slice(), if (is_pr) "pull" else "issues", number });
+        return fmt(self.arena, "{s}/{s}/{d}", .{ self.web, if (is_pr) "pull" else "issues", number });
     }
 
     fn issue(self: Source, client: anytype, number: u64) ![]const Observation {
@@ -153,8 +148,8 @@ const Pull = struct {
 
 fn repository(source: Source, client: anytype, comptime T: type) ![]const Observation {
     const arena = source.arena;
-    const path = try fmt(arena, "{s}/{s}?state=all&sort=created&direction=desc", .{ source.repo.base, if (T == Pull) "pulls" else "issues" });
-    var pages = source.list(arena, path);
+    const path = try fmt(arena, "{s}/{s}?state=all&sort=created&direction=desc", .{ source.base, if (T == Pull) "pulls" else "issues" });
+    var pages = try Pages.init(arena, source.target, path);
     var result: std.ArrayList(Observation) = .empty;
     var known: std.AutoHashMapUnmanaged(u64, Observation) = .empty;
     var oldest: u64 = std.math.maxInt(u64);
@@ -277,8 +272,8 @@ const Discussion = struct {
     fn reactions(self: Discussion, client: anytype) ![]const Observation {
         const arena = self.source.arena;
         const url = try self.reactionUrl(client);
-        const path = if (self.anchor) |id| try fmt(arena, "{s}/{s}/comments/{d}/reactions", .{ self.source.repo.base, self.route(), id }) else try fmt(arena, "{s}/issues/{d}/reactions", .{ self.source.repo.base, self.number });
-        var pages = self.source.list(arena, path);
+        const path = if (self.anchor) |id| try fmt(arena, "{s}/{s}/comments/{d}/reactions", .{ self.source.base, self.route(), id }) else try fmt(arena, "{s}/issues/{d}/reactions", .{ self.source.base, self.number });
+        var pages = try Pages.init(arena, self.source.target, path);
         var result: std.ArrayList(Observation) = .empty;
         while (try pages.next(Reaction, client)) |rows| {
             for (rows) |row| {
@@ -307,8 +302,8 @@ const Discussion = struct {
     }
 
     fn commentPages(self: Discussion, arena: Allocator) !Pages {
-        const path = try fmt(self.source.arena, "{s}/{s}/{d}/comments", .{ self.source.repo.base, self.route(), self.number });
-        return self.source.list(arena, path);
+        const path = try fmt(self.source.arena, "{s}/{s}/{d}/comments", .{ self.source.base, self.route(), self.number });
+        return Pages.init(arena, self.source.target, path);
     }
 
     fn comments(self: Discussion, client: anytype) ![]const Observation {

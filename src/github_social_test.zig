@@ -9,16 +9,14 @@ const equal = std.testing.expectEqualStrings;
 const web = "https://github.com/a/b";
 const api = "/repos/a/b";
 
-const Page = struct { path: Text, body: Text, status: u16 = 200, link: ?Text = null, redirected_repo: ?Text = null };
+const Page = struct { path: Text, body: Text, status: u16 = 200, link: ?Text = null };
 const Client = struct {
     pages: []const Page,
-
-    pub const repository = @import("github_pages.zig").Repository.lookup;
 
     pub fn get(self: Client, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
         for (self.pages) |page| {
             if (!std.mem.eql(u8, page.path, endpoint.resource)) continue;
-            return .{ .status = page.status, .body = try arena.dupe(u8, page.body), .link = if (page.link) |h| try arena.dupe(u8, h) else null, .redirected_repo = if (page.redirected_repo) |repo| try arena.dupe(u8, repo) else null };
+            return .{ .status = page.status, .body = try arena.dupe(u8, page.body), .link = if (page.link) |h| try arena.dupe(u8, h) else null };
         }
         return error.UnexpectedResource;
     }
@@ -121,43 +119,6 @@ const note =
     \\{"id":8,"html_url":"https://github.com/a/b/issues/7#issuecomment-8","user":{"login":"alice","type":"User"},"body":"hello"}
 ;
 
-test "GitHub social reads validate canonical URLs against the repository that answered" {
-    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer storage.deinit();
-    const a = storage.allocator();
-    const target = try parse(web ++ "/issues/7");
-    const renamed = "https://github.com/a/c";
-    const ticket = try std.mem.replaceOwned(u8, a, open, web, renamed);
-    const comment = try std.mem.replaceOwned(u8, a, note, web, renamed);
-    for ([_]Text{ "/repos/a/c", "/repositories/44" }) |repo| {
-        const client = Client{ .pages = &.{
-            .{ .path = api, .body = "{\"id\":44,\"full_name\":\"a/c\"}", .redirected_repo = repo },
-            .{ .path = api ++ "/issues/7", .body = ticket, .redirected_repo = repo },
-            .{ .path = api ++ "/issues?state=all&sort=created&direction=desc&per_page=100&page=1", .body = try std.fmt.allocPrint(a, "[{s}]", .{ticket}), .redirected_repo = repo },
-            .{ .path = api ++ "/issues/7/comments?per_page=100&page=1", .body = try std.fmt.allocPrint(a, "[{s}]", .{comment}), .redirected_repo = repo },
-            .{ .path = api ++ "/issues/comments/8", .body = comment, .redirected_repo = repo },
-            .{ .path = api ++ "/issues/7/reactions?per_page=100&page=1", .body = "[{\"id\":4,\"user\":{\"login\":\"b\"},\"content\":\"heart\"}]", .redirected_repo = repo },
-        } };
-        for ([_]@TypeOf(target){ target, try parse(web) }) |subject| {
-            const items = try observe(a, client, subject, "issues", null);
-            try equal(renamed ++ "/issues/7", items[0].payload.object.get("issue").?.object.get("html_url").?.string);
-        }
-        for ([_]@TypeOf(target){ target, try parse(web ++ "/issues/7#issuecomment-8") }) |subject| {
-            const items = try observe(a, client, subject, "issue_comment", null);
-            try equal(renamed ++ "/issues/7#issuecomment-8", items[0].payload.object.get("comment").?.object.get("html_url").?.string);
-        }
-        const reactions = try observe(a, client, target, "reaction", null);
-        try equal(renamed ++ "/issues/7", reactions[0].payload.object.get("html_url").?.string);
-    }
-    for ([_]?Text{ null, "/repos/a/d", "/repositories/45" }) |repo| {
-        const client = Client{ .pages = &.{
-            .{ .path = api, .body = "{\"id\":44,\"full_name\":\"a/c\"}", .redirected_repo = "/repositories/44" },
-            .{ .path = api ++ "/issues/7", .body = ticket, .redirected_repo = repo },
-        } };
-        try std.testing.expectError(error.InvalidResponse, observe(a, client, target, "issues", null));
-    }
-}
-
 test "GitHub social reaction belongs to the exact anchored comment and has removal behavior" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
@@ -189,21 +150,6 @@ test "GitHub social anchored issue comment deletion needs a complete parent list
     try std.testing.expectError(error.AccessDenied, observe(a, denied, target, event, initial));
     const gone = Client{ .pages = &.{ missing, .{ .path = list, .body = "[]" } } };
     try expect((try observe(a, gone, target, event, initial)).len == 0);
-}
-
-test "GitHub social pagination accepts repository aliases only for the named repository" {
-    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer storage.deinit();
-    const a = storage.allocator();
-    const target = try parse(web ++ "/pull/7");
-    const path = api ++ "/pulls/7/comments?per_page=100&page=";
-    const page: Page = .{ .path = path ++ "1", .body = "[" ++ root ++ "]", .link = "<https://api.github.com/repositories/44/pulls/7/comments?per_page=100&page=2>; rel=\"next\"" };
-    const last: Page = .{ .path = path ++ "2", .body = "[" ++ reply ++ "]" };
-    const valid = Client{ .pages = &.{ page, last, .{ .path = api, .body = "{\"id\":44,\"full_name\":\"A/B\"}" } } };
-    const rows = try observe(a, valid, target, "pull_request_review_comment", null);
-    try expect(rows.len == 2);
-    const other_repo = Client{ .pages = &.{ page, last, .{ .path = api, .body = "{\"id\":45,\"full_name\":\"a/b\"}" } } };
-    try std.testing.expectError(error.InvalidLink, observe(a, other_repo, target, "pull_request_review_comment", null));
 }
 
 fn child(comptime n: Text) Text {
@@ -446,21 +392,17 @@ const LargeComments = struct {
     edited: bool = false,
     const body: Text = &@as([16 * 1024]u8, @splat('x'));
 
-    pub const repository = @import("github_pages.zig").Repository.lookup;
-
     pub fn get(self: *LargeComments, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
-        if (std.mem.eql(u8, endpoint.resource, api)) return .{ .status = 200, .body = try arena.dupe(u8, "{\"id\":44,\"full_name\":\"a/c\"}"), .redirected_repo = try arena.dupe(u8, "/repos/a/c") };
         var path: [100]u8 = undefined;
         try equal(try std.fmt.bufPrint(&path, api ++ "/issues/7/comments?per_page=100&page={d}", .{self.issued / 100 + 1}), endpoint.resource);
-        const repo = try arena.dupe(u8, "/repos/a/c");
-        if (self.issued == 900) return .{ .status = 200, .body = try arena.dupe(u8, "[]"), .redirected_repo = repo };
+        if (self.issued == 900) return .{ .status = 200, .body = try arena.dupe(u8, "[]") };
         const bytes = try arena.alloc(u8, 100 * (body.len + 200));
         bytes[0] = '[';
         var used: usize = 1;
         for (1..101) |i| {
             const id = self.issued + i;
             const row = try std.fmt.bufPrint(bytes[used..],
-                \\{{"id":{d},"html_url":"https://github.com/a/c/issues/7#issuecomment-{d}","user":{{"login":"a","type":"User"}},"body":"{s}"}},
+                \\{{"id":{d},"html_url":"https://github.com/a/b/issues/7#issuecomment-{d}","user":{{"login":"a","type":"User"}},"body":"{s}"}},
             , .{ id, id, body });
             if (self.edited and id == 900) row[row.len - 4] = 'y';
             used += row.len;
@@ -468,7 +410,7 @@ const LargeComments = struct {
         self.issued += 100;
         bytes[used - 1] = ']';
         @memset(bytes[used..], ' ');
-        return .{ .status = 200, .body = bytes, .redirected_repo = repo };
+        return .{ .status = 200, .body = bytes };
     }
 
     pub fn append(self: *LargeComments, item: Observation) !void {

@@ -517,9 +517,6 @@ fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin:
                 continue;
             }
         }
-        if (hops != 0) {
-            if (@import("github_rest_link.zig").Repository.prefix(path)) |repo| response.redirected_repo = try allocator.dupe(u8, repo);
-        }
         response.body = try allocator.dupe(u8, body[0..len]);
         return response;
     }
