@@ -18,6 +18,8 @@ pub const HostedActions = struct {
     watches: server_github_pr_watch.Calls = .{},
     timers: server_timer.Calls = .{},
 
+    const kinds = std.enums.values(std.meta.FieldEnum(HostedActions));
+
     pub fn init(environment: ?*const std.process.Environ.Map, fixture_origin: ?[]const u8) HostedActions {
         var self: HostedActions = .{ .watches = .{ .environment = environment } };
         self.watches.useFixtureOrigin(fixture_origin);
@@ -40,21 +42,28 @@ pub const HostedActions = struct {
 
     pub fn shortPolls(self: *const HostedActions, comptime wait: enum { transport, bash }) bool {
         if (wait == .transport) return self.mcp.any();
-        inline for (comptime std.meta.fieldNames(HostedActions)) |name| {
-            if (comptime !std.mem.eql(u8, name, "timers")) {
-                if (@field(self, name).any()) return true;
+        inline for (kinds) |kind| {
+            switch (kind) {
+                .timers => {},
+                else => if (@field(self, @tagName(kind)).any()) return true,
             }
         }
         return false;
     }
 
     pub fn service(self: *HostedActions, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, lifecycle: *const Lifecycle, clock: anytype, controls: u64) bool {
-        const call_progress = self.mcp.service(parts, results, servers);
-        const management_progress = self.mcp_tools.service(false);
-        const image_progress = self.images.service(results);
-        const watch_progress = self.watches.service(results);
-        const timer_progress = self.timers.service(results.allocator, lifecycle, clock, controls);
-        return call_progress or management_progress or image_progress or watch_progress or timer_progress;
+        var progress = false;
+        inline for (kinds) |kind| {
+            const advanced = switch (kind) {
+                .mcp => self.mcp.service(parts, results, servers),
+                .mcp_tools => self.mcp_tools.service(false),
+                .images => self.images.service(results),
+                .watches => self.watches.service(results),
+                .timers => self.timers.service(results.allocator, lifecycle, clock, controls),
+            };
+            progress = advanced or progress;
+        }
+        return progress;
     }
 
     pub fn admit(self: *HostedActions, comptime kind: std.meta.Tag(store.CoreWork), call: anytype, parts: action_attempt.Parts, results: tool_result.Results, servers: server_mcp.Servers, management: ?*McpManager) Admission {
@@ -69,11 +78,15 @@ pub const HostedActions = struct {
     }
 
     pub fn shutdown(self: *HostedActions, results: tool_result.Results) void {
-        _ = self.mcp_tools.service(true);
-        self.timers.shutdown(results.allocator);
-        self.watches.shutdown(results);
-        self.mcp.shutdown(results);
-        self.images.shutdown(results);
+        inline for (kinds) |kind| {
+            switch (kind) {
+                .mcp => self.mcp.shutdown(results),
+                .mcp_tools => _ = self.mcp_tools.service(true),
+                .images => self.images.shutdown(results),
+                .watches => self.watches.shutdown(results),
+                .timers => self.timers.shutdown(results.allocator),
+            }
+        }
     }
 };
 
