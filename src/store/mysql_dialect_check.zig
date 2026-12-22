@@ -729,6 +729,47 @@ pub fn historyFrom(shape: Shape, selector: []const u8, fill: Fill) !void {
     try cloneInto(template, names.history, selector);
 }
 
+var kept_histories: [16]?u64 = @splat(null);
+
+fn keptHistoryName(buffer: []u8, slot: usize) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "{s}_u{d}", .{ names.history_template, slot });
+}
+
+pub fn keepUpgradedHistory(key: u64) !void {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    var free: ?usize = null;
+    for (kept_histories, 0..) |kept, slot| {
+        if (kept == key) return;
+        if (kept == null) free = slot;
+    }
+    const slot = free orelse return;
+    var buffer: [64]u8 = undefined;
+    try cloneInto(names.history, try keptHistoryName(&buffer, slot), null);
+    kept_histories[slot] = key;
+}
+
+pub fn takeUpgradedHistory(key: u64, selector: []const u8) !bool {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    const slot = for (kept_histories, 0..) |kept, slot| {
+        if (kept == key) break slot;
+    } else return false;
+    var buffer: [64]u8 = undefined;
+    const kept = try keptHistoryName(&buffer, slot);
+    try cloneInto(kept, names.history, selector);
+    var drop: [96]u8 = undefined;
+    try setup(try std.fmt.bufPrint(&drop, "DROP DATABASE {s}", .{kept}));
+    kept_histories[slot] = null;
+    return true;
+}
+
 pub fn cloneForTesting(source: []const u8, target: []const u8) !void {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
