@@ -151,7 +151,7 @@ pub const Unit = struct {
             .survey => |*s| .{ .survey = s.result },
             .preflight, .message => .client,
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
-            .admission => |*a| .{ .admission = .{ .saved = a.admitted[0..a.n], .result = a.result, .fallback = a.fallback } },
+            .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
             .model => |*m| .{ .model = .{ .binding = m.input.binding, .result = m.run.provenAnswer(u.lost()) } },
             .bash => |*b| .{ .bash = if (u.lost()) error.StoreFenced else b.result },
@@ -269,11 +269,6 @@ pub const Unit = struct {
         const slot = &u.work.admission;
         Lane.startBatch(lane);
         u.running(slot.begin(lane, kind, preparation, width, start, faults));
-        for (slot.inputs[0..slot.width], 0..) |*input, i| {
-            assert(u.lane.homes(&input.session));
-            lane.selectSession(input.session);
-            for (slot.inputs[0..i]) |*previous| assert(!std.mem.eql(u8, &input.session, &previous.session));
-        }
         return true;
     }
 
@@ -451,7 +446,6 @@ pub const Unit = struct {
         };
         if (executor.endGroup(u.group) and !lane.host.isFenced()) {
             if (u.began) switch (u.work) {
-                .admission => |*a| a.stamp(lane),
                 .model => |*m| m.stamp(lane),
                 .bash => |*b| b.stamp(),
                 else => {},
@@ -467,16 +461,7 @@ pub const Unit = struct {
                 if (m.run.provenAnswer(u.lost()) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.input.binding.session);
             },
             .message => |*m| m.caller.finish(lane.host.io, m.run.provenAnswer(u.lost())),
-            .admission => |*slot| {
-                for (slot.inputs[0..slot.width]) |*input| {
-                    for (slot.admitted[0..slot.n]) |*saved| {
-                        if (std.mem.eql(u8, &saved.session, &input.session) and !u.lost()) {
-                            lane.authorize(saved.permit.binding);
-                            break;
-                        }
-                    } else lane.releaseSession(input.session);
-                }
-            },
+            .admission => |*slot| slot.resolve(lane, u.lost()),
             .bash => |*b| if (b.result catch null) |saved| {
                 if (!u.lost()) lane.authorize(saved.permit.binding);
             } else lane.releaseSession(b.input[0].session),

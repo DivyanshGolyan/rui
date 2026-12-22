@@ -78,7 +78,6 @@ const ReadAccess = reads_domain.ReadAccess;
 const EdgeReadAccess = reads_domain.EdgeReadAccess;
 const Engine = @import("engine.zig").Engine;
 const EngineFailure = @import("engine.zig").Failure;
-const engine_api = @import("engine.zig");
 const Sqlite = @import("engine/Sqlite.zig");
 const Kind = @import("../store_target.zig").Kind;
 const Mysql = @import("engine/Mysql.zig");
@@ -2117,7 +2116,7 @@ pub const Store = struct {
     pub const AdmissionUnit = struct {
         const T = model_admission_domain.AdmitModel;
         const Group = T.Group;
-        faults: Faults,
+        timing: ?*Faults.AdmissionTiming,
         run: Group.Resumable,
         entry: Entry,
         starting: ?T.Starting = null,
@@ -2134,7 +2133,7 @@ pub const Store = struct {
         pub fn begin(slot: *AdmissionUnit, lane: *Lane, admission_kind: ModelAdmissionKind, preparation: *model_admission_domain.AdmissionPreparation, width: usize, start: ?historical_domain.RequestStart, faults: Faults) bool {
             std.debug.assert(width > 0 and width <= 4);
             if (faults.admission_timing) |timing| timing.acquired_ns = Faults.AdmissionTiming.now(lane.host.io);
-            slot.* = .{ .faults = faults, .run = undefined, .entry = undefined, .inputs = undefined, .contexts = undefined, .picks = undefined, .answers = undefined, .admitted = undefined };
+            slot.* = .{ .timing = faults.admission_timing, .run = undefined, .entry = undefined, .inputs = undefined, .contexts = undefined, .picks = undefined, .answers = undefined, .admitted = undefined };
             slot.entry = enter(lane, .none) catch |err| {
                 slot.result = err;
                 return false;
@@ -2150,13 +2149,18 @@ pub const Store = struct {
                 slot.entry.release();
                 return false;
             }
+            for (members, 0..) |*input, i| {
+                std.debug.assert(lane.homes(&input.session));
+                for (members[0..i]) |*previous| std.debug.assert(!std.mem.eql(u8, &input.session, &previous.session));
+                lane.selectSession(input.session);
+            }
             slot.width = members.len;
             slot.run.start(&slot.entry, members, slot.answers[0..members.len], model_admission_domain.AdmitModel.Input.options(members, faults));
             return true;
         }
 
         pub fn finish(slot: *AdmissionUnit, lane: *Lane, began: bool) void {
-            defer if (slot.faults.admission_timing) |timing| {
+            defer if (slot.timing) |timing| {
                 timing.released_ns = Faults.AdmissionTiming.now(lane.host.io);
             };
             if (!began) return;
@@ -2186,8 +2190,21 @@ pub const Store = struct {
             slot.entry.release();
         }
 
-        pub fn stamp(slot: *AdmissionUnit, lane: *Lane) void {
-            for (slot.admitted[0..slot.n]) |*answer| answer.* = watchedFrom(lane, answer.*).?;
+        pub fn items(slot: *AdmissionUnit) []AttemptAdmission {
+            return slot.admitted[0..slot.n];
+        }
+
+        pub fn resolve(slot: *AdmissionUnit, lane: *Lane, lost: bool) void {
+            const proven = if (lost) slot.admitted[0..0] else slot.items();
+            for (proven) |*answer| answer.* = watchedFrom(lane, answer.*).?;
+            for (slot.inputs[0..slot.width]) |*input| {
+                for (proven) |*answer| {
+                    if (std.mem.eql(u8, &answer.session, &input.session)) {
+                        lane.authorize(answer.permit.binding);
+                        break;
+                    }
+                } else lane.releaseSession(input.session);
+            }
         }
     };
 

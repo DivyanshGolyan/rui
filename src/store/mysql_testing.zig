@@ -3452,9 +3452,9 @@ fn proveIndependent(comptime fast: u8) !void {
         try std.testing.expect(try unit.admit(.message, &prep, 4, null, .{}));
         try std.testing.expectEqual(4, unit.work.admission.width);
         try finishIndependent(&unit);
-        const cohort = &unit.work.admission;
+        const cohort = unit.completion().admission;
         try std.testing.expectEqual(4, try cohort.result);
-        const admitted = cohort.admitted[0..4].*;
+        const admitted = cohort.saved[0..4].*;
         for (expected) |ref| {
             for (admitted) |answer| {
                 if (std.mem.eql(u8, &answer.session, &ref)) {
