@@ -810,44 +810,42 @@ pub const Store = struct {
     }
 
     pub const DispatchRegistration = struct {
-        store: *Store,
-        owned: []const Lane,
+        owned: [K]bool = @splat(false),
         sender: DispatchWake.Sender,
         next: ?*DispatchRegistration,
-
-        pub fn attach(self: *DispatchRegistration, store: *Store, owned: []const Lane, sender: DispatchWake.Sender) void {
-            const list = store.commitWakes();
-            const head = list.lock(store.io);
-            defer list.unlock(store.io);
-            self.* = .{ .store = store, .owned = owned, .sender = sender, .next = head.* };
-            head.* = self;
-        }
-
-        pub fn detach(self: *DispatchRegistration) void {
-            const list = self.store.commitWakes();
-            var link = list.lock(self.store.io);
-            defer list.unlock(self.store.io);
-            while (link.*) |entry| : (link = &entry.next) {
-                if (entry == self) {
-                    link.* = entry.next;
-                    return;
-                }
-            }
-            unreachable;
-        }
-
-        fn owns(self: *const DispatchRegistration, lane: *const Lane) bool {
-            for (self.owned) |*candidate| if (candidate == lane) return true;
-            return false;
-        }
     };
+
+    pub fn attachDispatch(self: *Store, entry: *DispatchRegistration, owned: []const Lane, sender: DispatchWake.Sender) void {
+        const list = self.commitWakes();
+        const head = list.lock(self.io);
+        defer list.unlock(self.io);
+        entry.* = .{ .sender = sender, .next = head.* };
+        for (owned) |*lane| {
+            std.debug.assert(lane.host == self);
+            entry.owned[lane.index] = true;
+        }
+        head.* = entry;
+    }
+
+    pub fn detachDispatch(self: *Store, entry: *DispatchRegistration) void {
+        const list = self.commitWakes();
+        var link = list.lock(self.io);
+        defer list.unlock(self.io);
+        while (link.*) |current| : (link = &current.next) {
+            if (entry == current) {
+                link.* = current.next;
+                return;
+            }
+        }
+        unreachable;
+    }
 
     fn notifyDispatch(self: *Store, lane: ?*const Lane) void {
         const list = self.commitWakes();
         var cursor = list.lock(self.io).*;
         defer list.unlock(self.io);
         while (cursor) |entry| : (cursor = entry.next) {
-            if (lane == null or entry.owns(lane.?)) entry.sender.signal();
+            if (lane == null or entry.owned[lane.?.index]) entry.sender.signal();
         }
     }
 
@@ -5700,8 +5698,8 @@ test "dispatch wake registrations share commits, own lane completions and detach
         }
         var wakes: [2]DispatchWake = .{ .{}, .{} };
         var registrations: [2]Store.DispatchRegistration = undefined;
-        registrations[0].attach(&storage, active[0..1], wakes[0].sender());
-        registrations[1].attach(&storage, active[1..], wakes[1].sender());
+        storage.attachDispatch(&registrations[0], active[0..1], wakes[0].sender());
+        storage.attachDispatch(&registrations[1], active[1..], wakes[1].sender());
         storage.peerCommitted();
         for (&wakes) |*wake| {
             try std.testing.expect(wake.isSet());
@@ -5727,11 +5725,11 @@ test "dispatch wake registrations share commits, own lane completions and detach
             try std.testing.expect(wake.isSet());
             wake.reset();
         }
-        registrations[first].detach();
+        storage.detachDispatch(&registrations[first]);
         storage.peerCommitted();
         try std.testing.expect(!wakes[first].isSet() and wakes[1 - first].isSet());
         wakes[1 - first].reset();
-        registrations[1 - first].detach();
+        storage.detachDispatch(&registrations[1 - first]);
         storage.peerCommitted();
         try std.testing.expect(!wakes[0].isSet() and !wakes[1].isSet());
     }

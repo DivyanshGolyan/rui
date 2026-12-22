@@ -848,8 +848,8 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
         }
     };
     var registration: store_module.Store.DispatchRegistration = undefined;
-    registration.attach(run.shared.store, run.shared.store.lanes(), run.shared.lifecycle.dispatchSender());
-    defer registration.detach();
+    run.shared.store.attachDispatch(&registration, run.shared.store.lanes(), run.shared.lifecycle.dispatchSender());
+    defer run.shared.store.detachDispatch(&registration);
     const deferral = run.shared.store.queue().deferOnThisThread();
     defer deferral.end();
     const ownership = run.shared.store.mailOwnership();
@@ -6411,8 +6411,8 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     host.lifecycle.dispatch_wake = try DispatchWake.init();
     defer host.lifecycle.dispatch_wake.deinit();
     var registration: store_module.Store.DispatchRegistration = undefined;
-    registration.attach(&storage, storage.lanes(), host.lifecycle.dispatchSender());
-    defer registration.detach();
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6467,8 +6467,8 @@ test "Session mail owner exit reports a failed parked round through the delivery
     host.lifecycle.dispatch_wake = try DispatchWake.init();
     defer host.lifecycle.dispatch_wake.deinit();
     var registration: store_module.Store.DispatchRegistration = undefined;
-    registration.attach(&storage, storage.lanes(), host.lifecycle.dispatchSender());
-    defer registration.detach();
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6545,8 +6545,8 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     host.lifecycle.dispatch_wake = try DispatchWake.init();
     defer host.lifecycle.dispatch_wake.deinit();
     var registration: store_module.Store.DispatchRegistration = undefined;
-    registration.attach(&storage, storage.lanes(), host.lifecycle.dispatchSender());
-    defer registration.detach();
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);

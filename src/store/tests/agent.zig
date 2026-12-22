@@ -632,8 +632,8 @@ test "session message writer covers message_agent start_agent and ending with wa
                 }
                 var wake: DispatchWake = .{};
                 var registration: Store.DispatchRegistration = undefined;
-                registration.attach(&storage, storage.lanes(), wake.sender());
-                defer registration.detach();
+                storage.attachDispatch(&registration, storage.lanes(), wake.sender());
+                defer storage.detachDispatch(&registration);
                 var commits: TestingCommits = .{};
                 switch (source) {
                     .message_agent => {
