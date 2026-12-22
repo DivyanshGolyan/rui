@@ -63,10 +63,19 @@ test "every function that enters the Store has a round budget" {
             const fn_at = @max(std.mem.lastIndexOf(u8, before, " fn ") orelse 0, std.mem.lastIndexOf(u8, before, "\nfn ") orelse 0) + " fn ".len;
             var end = fn_at;
             while (std.ascii.isAlphanumeric(source[end]) or source[end] == '_') end += 1;
-            if (std.mem.eql(u8, file.name, runner.name) and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup") or std.mem.eql(u8, source[fn_at..end], "beginUnit") or std.mem.eql(u8, source[fn_at..end], "enter"))) continue;
+            const function = source[fn_at..end];
+            if (std.mem.eql(u8, file.name, runner.name)) {
+                const Runner = enum { apply, applyGroup, beginUnit, enter };
+                if (std.meta.stringToEnum(Runner, function) != null) continue;
+            }
+            if (std.mem.eql(u8, file.name, "Store.zig") and std.mem.startsWith(u8, source[fn_at..], "begin(slot: *AdmissionUnit,")) {
+                try std.testing.expect(!found.contains(.admitModelLane));
+                found.insert(.admitModelLane);
+                continue;
+            }
             if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
                 const Phase = enum { begin, submit, readArguments };
-                const phase = std.meta.stringToEnum(Phase, source[fn_at..end]) orelse return error.EntryPointWithoutBudget;
+                const phase = std.meta.stringToEnum(Phase, function) orelse return error.EntryPointWithoutBudget;
                 const point: EntryPoint = switch (phase) {
                     .begin => .admitBash,
                     .submit => .dispatchWork,
@@ -76,7 +85,7 @@ test "every function that enters the Store has a round budget" {
                 asynchronous.insert(point);
                 continue;
             }
-            if (std.mem.eql(u8, file.name, "Store.zig") and std.mem.eql(u8, source[fn_at..end], "beginLoanRead")) {
+            if (std.mem.eql(u8, file.name, "Store.zig") and std.mem.eql(u8, function, "beginLoanRead")) {
                 for ([_]EntryPoint{ .messagePreflight, .permissionTarget, .readSessionReport }) |point| {
                     try std.testing.expect(!asynchronous.contains(point));
                     asynchronous.insert(point);
