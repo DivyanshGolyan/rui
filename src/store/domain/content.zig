@@ -248,6 +248,10 @@ pub const ContentWindow = struct {
 
     pub fn readHeld(self: *ContentWindow, a: anytype, start: u64, destination: []u8) !void {
         if (!self.copyInline(start, destination, destination.len)) try readWindow(a, self, start, destination);
+        try self.verifyRange(start, destination);
+    }
+
+    pub fn verifyRange(self: *ContentWindow, start: u64, destination: []const u8) error{CorruptStore}!void {
         if (!self.check.absorb(self.reference, start, destination)) return error.CorruptStore;
     }
 
@@ -557,7 +561,7 @@ pub const DigestWitness = struct {
     check: *DigestCheck,
     reference: ContentReference,
 
-    fn verify(self: DigestWitness, start: u64, bytes: []const u8) error{CorruptStore}!void {
+    pub fn verify(self: DigestWitness, start: u64, bytes: []const u8) error{CorruptStore}!void {
         std.debug.assert(start == self.check.position);
         if (!self.check.absorb(self.reference, start, bytes)) return error.CorruptStore;
     }
