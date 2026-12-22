@@ -26,6 +26,7 @@ test {
     _ = @import("server_read_image.zig");
     _ = @import("server_github_pr_watch.zig");
     _ = @import("server_timer.zig");
+    _ = @import("server_hosted_actions.zig");
     _ = @import("host_start.zig");
     _ = @import("host_settings_checkpoint.zig");
     _ = @import("host_settings_file.zig");
@@ -207,7 +208,9 @@ test {
     _ = @import("line_wire.zig");
     _ = @import("line_client.zig");
     _ = @import("line_client_tests.zig");
+    _ = @import("server_auth_worker.zig");
     _ = @import("server_execution.zig");
+    _ = @import("server_execution_slots.zig");
     _ = @import("model_timing_owner_tests.zig");
     _ = @import("server_host.zig");
     _ = @import("ModelLists.zig");

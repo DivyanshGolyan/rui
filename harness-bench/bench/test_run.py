@@ -1,11 +1,17 @@
+import contextlib
+import io
 import json
+import os
 import shutil
+import signal
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from bench import report, run, sample
+from bench import __main__, box, climb, report, run, sample
+
+SMALL, LARGE = box.SIZES
 
 BROKEN = '''import json, os, socket, subprocess, sys
 
@@ -14,6 +20,7 @@ when, pidfile = sys.argv[1], sys.argv[2]
 left = subprocess.Popen(['sleep', '600'], start_new_session=True, stdout=subprocess.DEVNULL)
 open(pidfile, 'w').write(str(left.pid))
 if when == 'before-ready':
+    print('no such luck', file=sys.stderr)
     sys.exit(5)
 server = socket.socket(socket.AF_UNIX)
 server.bind(config['socket'])
@@ -128,7 +135,7 @@ class DrainTest(unittest.TestCase):
             (root / 'adapter.pid').write_text('1')
             for name, events, kills, expected in cases:
                 with self.subTest(name):
-                    session = run.Run('none', root, root, {'agents': 3, 'drain_ns': 0}, {}, {}, None)
+                    session = run.Run('none', SMALL, root, root, {'agents': 3, 'drain_ns': 0}, {}, {}, None)
                     session.loadgen = session.adapter = session.sampler = Stub()
                     for event in events:
                         session.events.put(event)
@@ -179,6 +186,37 @@ class SamplingTest(unittest.TestCase):
                     if kills:
                         expected = ('fail', 'memory', [*reasons, 'the kernel killed 1 process(es) for memory'])
                     self.assertEqual((result['outcome'], result['broke_rule'], result['reasons']), expected)
+
+
+class ReadyTimeoutTest(unittest.TestCase):
+    def test_an_exit_whose_stdout_a_descendant_holds_is_known_before_the_timeout_is_judged(self):
+        adapter = '''import subprocess, sys
+left = subprocess.Popen(['sleep', '600'], start_new_session=True)
+open(sys.argv[1], 'w').write(str(left.pid))
+if sys.argv[2:]:
+    print(sys.argv[2], flush=True)
+sys.exit(5)
+'''
+        for name, sent in (('no ready', []), ('ready sent', ['{"type":"ready"}'])):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(run, 'SETTLE_EXIT_S', 2):
+                root = Path(directory)
+                (root / 'adapter.pid').write_text('1')
+                session = run.Run('none', SMALL, root, root, {'agents': 1}, {}, {}, None)
+                session.loadgen = Stub()
+                session.adapter = run.Child('adapter', ['python3', '-c', adapter, str(root / 'left.pid'), *sent],
+                                            session.events, root / 'adapter.log', root, watch_exit=True)
+                session.adapter.proc.wait()
+                try:
+                    if sent:
+                        self.assertEqual(session.expect('ready', 0.5), {'type': 'ready'})
+                    else:
+                        with self.assertRaisesRegex(run.Invalid, 'exited with code 5'):
+                            session.expect('ready', 0.5)
+                        self.assertTrue(session.exited_before_ready)
+                finally:
+                    os.kill(int((root / 'left.pid').read_text()), signal.SIGKILL)
+                    session.adapter.stop()
 
 
 class LateKillTest(unittest.TestCase):
@@ -318,10 +356,10 @@ class LevelsTest(unittest.TestCase):
             'build': None, 'persistence': 'none', 'settings': []}))
         self.harness = str(harness)
 
-    def played(self, levels, **script):
+    def played(self, levels, size=SMALL, **script):
         (self.root / 'bin/script.json').write_text(json.dumps({'levels': levels, **script}))
         said = []
-        result = run.run(self.harness, [2, 3, 4][:len(levels)], 'round-1-a', 'none', self.root / 'out',
+        result = run.run(self.harness, [2, 3, 4][:len(levels)], 'round-1-a', 'none', size, self.root / 'out',
                          bin_dir=self.root / 'bin', say=said.append)
         self.assertEqual(len(said), len(result['levels']))
         return result
@@ -380,20 +418,114 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['files_wrong']),
                          ('fail', 0, 'correct', True))
 
+    def test_a_result_and_its_lines_name_the_size(self):
+        for size, record in ((SMALL, {'vcpus': 2, 'memory_bytes': 4 << 30}),
+                             (LARGE, {'vcpus': 4, 'memory_bytes': 8 << 30})):
+            with self.subTest(size=size):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([OK], size)
+                self.assertEqual(result['size'], record)
+                lines = report.summary(self.root / 'out')
+                self.assertTrue(all(f' size={size.label} ' in line for line in lines if not line.startswith('  ')))
+
+    def test_the_processes_own_memory_may_reach_the_size_and_no_more(self):
+        measured = run.memory_of
+        for size, own, expected in (
+                (SMALL, 4 << 30, ('pass', None)), (SMALL, (4 << 30) + 1, ('fail', 'memory')),
+                (LARGE, (4 << 30) + 1, ('pass', None)), (LARGE, 8 << 30, ('pass', None)),
+                (LARGE, (8 << 30) + 1, ('fail', 'memory'))):
+            with self.subTest(size=size, own=own), \
+                    mock.patch.object(run, 'memory_of', lambda *args: {**measured(*args), 'own_bytes': own}):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([OK], size)
+                self.assertEqual((result['outcome'], result['broke_rule']), expected)
+
+    def test_a_result_of_another_size_that_appears_during_a_run_is_not_scored(self):
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK, OK]}))
+        played = run.run
+        for size, other in ((SMALL, LARGE), (LARGE, SMALL)):
+            directory = self.root / f'shared-{size.vcpus}'
+
+            def beside(harness, levels, seed, box_kind, asked, out, **options):
+                played(harness, levels, seed, box_kind, other, directory / 'other', **options)
+                return played(harness, levels, seed, box_kind, asked, out, **options)
+
+            with self.subTest(size=size), mock.patch.object(run, 'run', beside):
+                with self.assertRaisesRegex(run.UsageError, 'holds results'):
+                    report.find(self.harness, 'none', size, directory, start=2, top=3,
+                                bin_dir=self.root / 'bin', say=lambda line: None)
+                self.assertFalse((directory / 'score.json').exists())
+
     def test_the_commands_keep_one_directory_and_resume_from_it(self):
         (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK, [{'calls': 1}]]}))
         options = dict(bin_dir=self.root / 'bin', say=lambda line: None)
+        for size, other in ((SMALL, LARGE), (LARGE, SMALL)):
+            with self.subTest(size=size):
+                directory = self.root / f'climb-{size.vcpus}'
+                score = report.find(self.harness, 'none', size, directory, start=2, top=3, **options)
+                self.assertEqual(score['size'], size.record())
+                self.assertEqual(json.loads((directory / 'score.json').read_text()), score)
+                for harness, asked in (('null', size), (self.harness, other)):
+                    with self.assertRaisesRegex(run.UsageError, 'holds results'):
+                        report.confirm(harness, 'none', asked, directory, 'round-1-a', **options)
+                self.assertEqual([one['seed'] for one in report.results(directory)], ['round-1-find'])
+                report.find(self.harness, 'none', size, directory, start=2, top=3, **options)
+                self.assertEqual(len(report.results(directory)), 1)
+                self.assertIn(f'idle size={size.label} score=None (seed round-1-a has no finished confirm run)',
+                              report.summary(directory))
+        with self.assertRaisesRegex(run.UsageError, 'holds results of'):
+            report.summary(self.root)
+
+    def test_a_climb_stops_at_once_when_the_adapter_never_starts(self):
+        harness = broken_harness(self.root / 'broken', 'before-ready')
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': []}))
         directory = self.root / 'climb'
-        report.find(self.harness, 'none', directory, start=2, top=3, **options)
-        with self.assertRaisesRegex(run.UsageError, 'holds results'):
-            report.confirm('null', 'none', directory, 'round-1-a', **options)
-        self.assertEqual([one['seed'] for one in report.results(directory)], ['round-1-find'])
-        report.find(self.harness, 'none', directory, start=2, top=3, **options)
-        self.assertEqual(len(report.results(directory)), 1)
-        self.assertIn('idle score=None (seed round-1-a has no finished confirm run)', report.summary(directory))
+        score = report.climb_all(harness, 'none', SMALL, directory, start=2, top=4, bin_dir=self.root / 'bin',
+                                 say=lambda line: None)
+        self.assertIsNone(score['score'])
+        self.assertEqual([one['outcome'] for one in report.results(directory)], ['invalid'])
+
+    def test_a_retry_that_never_becomes_ready_leaves_the_command_unfinished(self):
+        def result(seed, levels, outcome, passed, size=SMALL):
+            return {'format': run.RESULT_FORMAT, 'harness': 'null', 'seed': seed, 'levels_planned': levels,
+                    'outcome': outcome, 'passed': passed, 'broke_at': 150 if outcome == 'fail' else None,
+                    'broke_rule': 'delay' if outcome == 'fail' else None, 'files_wrong': False, 'files_checked': True,
+                    'exited_before_ready': outcome == 'invalid', 'official': False, 'box': {'kind': 'none'},
+                    'size': size.record(), 'reasons': [], 'levels': []}
+
+        def save(out, one):
+            out.mkdir(parents=True)
+            (out / 'result.json').write_text(json.dumps(one))
+            written.append(out)
+            os.utime(out / 'result.json', ns=(len(written), len(written)))
+            return one
+
+        def played(harness, levels, seed, box_kind, size, out, **options):
+            return save(out, result(seed, levels, *next(outcomes), size=size))
+
+        passed, failed_first, never_ready = ('pass', 100), ('fail', 0), ('invalid', 0)
+        first, second, third = climb.SEEDS
+        saved = [(climb.FIND_SEED, 'fail', 100), (third, *failed_first)]
+        cases = (
+            ('confirm', SMALL, [], ['confirm', '--seed', third], saved, [never_ready]),
+            ('climb', SMALL, [], ['climb'], [], [('fail', 100), passed, passed, failed_first, never_ready]),
+            ('climb-large', LARGE, ['--vcpus', '4'], ['climb'], [],
+             [('fail', 100), passed, passed, failed_first, never_ready]),
+        )
+        for name, size, flags, command, before, runs in cases:
+            with self.subTest(name), mock.patch.object(run, 'run', played), \
+                    contextlib.redirect_stdout(io.StringIO()) as said:
+                directory, written, outcomes = self.root / name, [], iter(runs)
+                for number, (seed, outcome, count) in enumerate(before):
+                    save(directory / f'saved-{number}', result(seed, [100, 150], outcome, count, size))
+                status = __main__.main([*command, *flags, '--harness', 'null', '--box', 'none', '--out', str(directory)])
+                self.assertEqual((status, list(outcomes)), (3, []))
+                seed = first if name == 'confirm' else third
+                self.assertIn(f'null size={size.label} score=None (seed {seed} has no', said.getvalue())
 
     def test_a_result_of_another_format_is_refused(self):
-        for name, result in (('missing', {}), ('different', {'format': run.RESULT_FORMAT + 1})):
+        for name, result in (('missing', {}), ('saved when a startup failure scored zero', {'format': 1}),
+                             ('different', {'format': run.RESULT_FORMAT + 1})):
             with self.subTest(name):
                 path = self.root / name / 'result.json'
                 path.parent.mkdir()
@@ -414,7 +546,7 @@ class EndToEndTest(unittest.TestCase):
         cls.temporary.cleanup()
 
     def played(self, harness, name):
-        return run.run(harness, [2, 3], 'round-1-a', 'none', self.root / name, bin_dir=self.root / 'bin',
+        return run.run(harness, [2, 3], 'round-1-a', 'none', SMALL, self.root / name, bin_dir=self.root / 'bin',
                        timing={'settle': 1, 'window': 5, 'min_calls': 1, 'max_window': 20})
 
     def test_the_null_harness_passes_every_level(self):
@@ -426,13 +558,22 @@ class EndToEndTest(unittest.TestCase):
         self.assertFalse((self.root / 'null/state').exists())
         self.assertTrue((self.root / 'null/ledger/calls.ndjson').exists())
 
-    def test_an_adapter_that_dies_fails_the_level_and_leaves_nothing_running(self):
-        for when, stage in (('before-ready', 'start'), ('on-submit', 'level 0')):
-            with self.subTest(when=when):
-                harness = broken_harness(self.root / f'harness-{when}', when)
-                result = self.played(harness, when)
-                self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['stage_reached']),
-                                 ('fail', 0, 'correct', stage))
-                self.assertIn('adapter exited with code', ' '.join(result['reasons']))
+    def test_an_adapter_that_dies_leaves_nothing_running(self):
+        cases = (
+            ('exits before ready', 'before-ready', 0, ('invalid', None, 'start', True)),
+            ('killed for memory before ready', 'before-ready', 1, ('fail', 'memory', 'start', True)),
+            ('exits after ready', 'on-submit', 0, ('fail', 'correct', 'level 0', False)),
+        )
+        for name, when, kills, expected in cases:
+            with self.subTest(name):
+                directory = name.replace(' ', '-')
+                harness = broken_harness(self.root / f'harness-{directory}', when)
+                with mock.patch.object(run.Run, 'oom_kills', lambda session: kills):
+                    result = self.played(harness, directory)
+                self.assertEqual((result['outcome'], result['broke_rule'], result['stage_reached'],
+                                  result['exited_before_ready']), expected)
+                reasons = '\n'.join(result['reasons'])
+                self.assertIn('adapter exited with code', reasons)
+                self.assertEqual('no such luck' in reasons, when == 'before-ready')
                 left = int((Path(harness) / 'left.pid').read_text())
                 self.assertFalse(Path(f'/proc/{left}').exists())

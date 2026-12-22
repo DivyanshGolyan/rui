@@ -1,6 +1,6 @@
 # Memory
 
-The README says 4,500 agents run in 30 MB.
+The README says 4,500 durable agents run at once in 30 MB.
 This page says what that measures and what it leaves out.
 
 ## How 4,500 was measured
@@ -15,6 +15,9 @@ Rui kept up with 4,500 and 4,750 agents in both runs, and with 5,000 in one of t
 At 4,500 agents it added less than 50 ms to the median Bash command and less than 0.3 seconds to 99 of 100, counted from the end of the model's answer.
 The Host's memory peaked at 27.4 and 27.9 MB.
 That peak covers the whole run, which went on to 5,750 agents.
+
+Durable means a crash or power loss loses no saved work that a client, the model or a command has seen.
+[Store](contracts/store.md) has the exact guarantee.
 
 ## What every release measures
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -120,7 +121,7 @@ func (d *driver) handle(e any) {
 		d.auxCall(e)
 	case requestEvent:
 		n := len(d.calls)
-		d.detail = e.detail
+		d.detail = func() string { return e.detail() + d.neighbours(e.parts) }
 		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), e.answer)
 		if d.lv != nil && len(d.calls) > n {
 			d.lv.received(d.calls[n], e.now)
@@ -372,7 +373,7 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			d.drainIfReady()
 		case core.Fail:
 			f := failureFrom(e.Failure)
-			if f.Phase == "request" && d.detail != nil {
+			if f.Phase == "request" && !e.Explained && d.detail != nil {
 				f.Reason += ": " + d.detail()
 			}
 			d.fail(f)
@@ -389,6 +390,42 @@ func (d *driver) drainIfReady() {
 	d.drained = true
 	d.sampler.finish()
 	say(d.stdout, d.stderr, drainedMsg{Type: "drained", AtNs: d.drainedNs})
+}
+
+func (d *driver) neighbours(parts []core.Part) string {
+	var detail string
+	var result *callRow
+	texts := make(map[string]int)
+	for i, part := range parts {
+		if part.Result == nil {
+			texts[part.Text] = i + 1
+			if strings.HasPrefix(part.Text, "[Rui: background Action ") && strings.Contains(part.Text, "reached its final Resolution") {
+				detail = " background final"
+			}
+		} else if id, ok := strings.CutSuffix(part.Result.CallID, "-call"); ok {
+			if row := d.byID[id]; row != nil && row.Kind != nil {
+				result = row
+			}
+		}
+	}
+	var prompt *core.Step
+	last := 0
+	for _, rows := range d.plan.Agents {
+		for i := range rows {
+			if at := texts[rows[i].Prompt]; rows[i].Call == 0 && at > last {
+				last, prompt = at, &rows[i]
+			}
+		}
+	}
+	if prompt != nil {
+		c := d.mach.Cursor(prompt.Agent)
+		detail += fmt.Sprintf(" prompt agent %d turn %d (now turn %d %s)", prompt.Agent, prompt.Turn, c.Turn, c.State)
+	}
+	if result != nil {
+		c := d.mach.Cursor(result.Agent)
+		detail += fmt.Sprintf(" result %s agent %d turn %d call %d (now turn %d %s)", result.ResponseID, result.Agent, result.Turn, result.Call, c.Turn, c.State)
+	}
+	return detail
 }
 
 func (d *driver) fail(f failure) {

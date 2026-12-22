@@ -25,6 +25,7 @@ import sys
 import tempfile
 
 import fixture_reach
+import trusted_main
 import unit_test_metadata
 from fixture_reach import LOCATION, OUTSIDE, changed_functions, enclosing, functions, pc_table
 
@@ -262,26 +263,18 @@ def importers_of(graph):
     return found
 
 
-def git(*arguments, root=ROOT):
-    return subprocess.run(["git", *arguments], cwd=root, capture_output=True, text=True, check=True).stdout
-
-
-def text_at(commit, path, root):
-    shown = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=root, capture_output=True, text=True)
-    return shown.stdout if shown.returncode == 0 else None
-
-
 def working_changes(base, mapped, root=ROOT):
     if subprocess.run(["git", "cat-file", "-e", f"{mapped}^{{commit}}"], cwd=root, capture_output=True).returncode:
-        subprocess.run(["git", "fetch", "-q", "origin", mapped], cwd=root, capture_output=True)
+        if subprocess.run(["git", "fetch", "-q", "origin", mapped], cwd=root, capture_output=True).returncode:
+            mapped = None
     changes = {}
-    for path in git("diff", "--no-renames", "--name-only", base, root=root).splitlines():
+    for path in trusted_main.git(root, "diff", "--no-renames", "--name-only", base).decode().splitlines():
         if not path.endswith(".zig"):
             changes[path] = (None, None, None)
             continue
         current = Path(root) / path
-        changes[path] = (text_at(base, path, root), current.read_text() if current.is_file() else None,
-                         text_at(mapped, path, root))
+        changes[path] = (trusted_main.text(root, base, path), current.read_text() if current.is_file() else None,
+                         trusted_main.text(root, mapped, path) if mapped else None)
     return changes
 
 
@@ -347,7 +340,7 @@ def main(argv):
     change.add_argument("--base", help="commit to diff the working tree against (default: merge base with origin/main)")
     options = parser.parse_args(argv)
     if options.command == "touched":
-        base = options.base or git("merge-base", "HEAD", "origin/main", root=options.root).strip()
+        base = options.base or trusted_main.merge_base(options.root)
         return touched(base, os.environ, options.root)
     if options.command == "run" and set(options.legs) - set(LEGS):
         parser.error(f"unknown legs: {' '.join(sorted(set(options.legs) - set(LEGS)))}")

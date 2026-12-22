@@ -31,7 +31,8 @@ MAX_REPEATS = workload.MAX_REPEATS
 EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
-RESULT_FORMAT = 1
+LOG_TAIL_LINES = 20
+RESULT_FORMAT = 3
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -150,7 +151,13 @@ class Child:
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
         if watch_exit:
-            threading.Thread(target=lambda: events.put((f'{name}-exit', self.proc.wait())), daemon=True).start()
+            self.watcher = threading.Thread(target=self.watch, daemon=True)
+            self.watcher.start()
+
+    def watch(self):
+        code = self.proc.wait()
+        self.reader.join(SETTLE_EXIT_S)
+        self.events.put((f'{self.name}-exit', code))
 
     def read(self):
         for line in self.proc.stdout:
@@ -207,9 +214,10 @@ def kill_leftovers(before):
 
 
 class Run:
-    def __init__(self, box_kind, root, out, header, values, env, say, programs=()):
+    def __init__(self, box_kind, size, root, out, header, values, env, say, programs=()):
         self.kind, self.root, self.out, self.say = box_kind, root, out, say
         self.programs = programs
+        self.size = size
         self.header, self.values, self.env = header, values, env
         self.agents = header['agents']
         self.events = queue.Queue()
@@ -219,7 +227,7 @@ class Run:
         self.allowed = os.sched_getaffinity(0)
         self.generator_cpus = self.allowed
         self.stage = 'start'
-        self.playing = self.dead = False
+        self.playing = self.dead = self.exited_before_ready = False
         self.levels = []
         self.current = None
 
@@ -229,6 +237,9 @@ class Run:
             try:
                 source, message = self.events.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
+                if kind == 'ready' and self.adapter.proc.poll() is not None:
+                    self.adapter.watcher.join()
+                    continue
                 error = Invalid if kind == 'listening' else HarnessFailed
                 raise error(f'no {kind!r} message within {timeout:.0f} s') from None
             if source == 'adapter-exit':
@@ -253,9 +264,13 @@ class Run:
             raise Invalid(f'the {self.kind} box did not start the adapter (exit {code})')
         self.dead = True
         reason = f'adapter exited with code {code} before {kind!r}'
-        deadline = time.monotonic() + SETTLE_EXIT_S
         self.loadgen.send(type='abort', reason=reason)
-        while kind != 'ready':
+        if kind == 'ready':
+            self.exited_before_ready = True
+            tail = (self.out / 'adapter.log').read_text(errors='replace').splitlines()[-LOG_TAIL_LINES:]
+            raise Invalid('\n'.join([f'{reason}; adapter.log ends:', *tail]))
+        deadline = time.monotonic() + SETTLE_EXIT_S
+        while True:
             try:
                 source, message = self.events.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
@@ -278,7 +293,7 @@ class Run:
         raise error(reason)
 
     def start(self):
-        count = len(self.allowed) if self.kind == 'none' else len(self.allowed) - box.CPUS
+        count = len(self.allowed) if self.kind == 'none' else len(self.allowed) - self.size.vcpus
         if count < 1:
             raise Invalid(f'the {self.kind} box leaves no CPU for the load generator')
         profile = self.values['profile']
@@ -297,9 +312,9 @@ class Run:
             'agents': self.agents}))
         cpus = ()
         if self.kind == 'systemd':
-            cpus = box.core_pair(self.allowed, box.siblings_of)
+            cpus = box.whole_cores(self.allowed, box.siblings_of, self.size.cores)
             self.unit = f'harness-bench-{os.getpid()}-{time.monotonic_ns()}.scope'
-        command = box.launch_command(self.kind, [*argv, '--config', str(config)], self.pidfile, cpus, self.unit)
+        command = box.launch_command(self.kind, self.size, [*argv, '--config', str(config)], self.pidfile, cpus, self.unit)
         self.adapter = Child('adapter', command, self.events, self.out / 'adapter.log', self.root,
                              self.env, watch_exit=True)
         self.expect('ready', READY_S)
@@ -309,8 +324,8 @@ class Run:
         adapter = int(self.pidfile.read_text())
         if self.kind != 'none':
             leaf = box.cgroup_of(Path(f'/proc/{adapter}/cgroup').read_text())
-            group, self.limits = box.read_limits(leaf)
-            box.check_limits(self.limits)
+            group, self.limits = box.read_limits(leaf, self.size)
+            box.check_limits(self.limits, self.size)
             if {os.getpid(), self.loadgen.proc.pid} & set(box.members(group)):
                 raise box.Refused(f'{group} holds the runner or the load generator as well as the adapter')
             self.group = group
@@ -369,7 +384,7 @@ class Run:
     def judged(self, measured, rows, begin, end):
         current = self.current
         used = self.used(begin, end, measured['calls'])
-        judgement = verdict.judge(measured, rows, used['memory'], box.MEMORY_BYTES)
+        judgement = verdict.judge(measured, rows, used['memory'], self.size.memory_bytes)
         seconds = (measured['end_ns'] - measured['begin_ns']) / NS
         return {'level': current['level'], 'agents': current['agents'], **judgement, **used,
                 'calls_per_s': measured['calls'] / seconds if seconds > 0 else None, 'window_s': seconds,
@@ -562,7 +577,7 @@ def concluded(levels, wrong, planned):
             'reasons': ended['reasons'] if ended else [], 'files_wrong': False}
 
 
-def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bin_dir=None, keep=False,
+def run(harness, levels, seed, box_kind, size, out, settings=None, state_root=None, bin_dir=None, keep=False,
         timing=None, say=lambda level: None):
     if box_kind not in box.KINDS:
         raise UsageError(f'unknown box {box_kind!r}')
@@ -609,7 +624,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
 
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     before = own_descendants()
-    session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values))
+    session = Run(box_kind, size, root, out, header, values, env, say, harness_programs(manifest, values))
     drain_fault = None
     try:
         try:
@@ -648,10 +663,12 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels']),
+        'exited_before_ready': session.exited_before_ready,
         'files_checked': checked, 'drain_error': drain_fault and drain_fault[1], 'stage_reached': session.stage,
         'settle_s': header['settle_ns'] / NS, 'window_s': header['window_ns'] / NS,
         'min_calls': header['min_calls'], 'max_window_s': header['max_window_ns'] / NS,
         'process_groups': sample.RULE,
+        'size': size.record(),
         'box': {'kind': box_kind, 'cpus': list(session.limits.cpus) if session.limits else None,
                 'memory_max': session.limits.memory_max if session.limits else None,
                 'swap_max': session.limits.swap_max if session.limits else None,

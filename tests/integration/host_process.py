@@ -1322,12 +1322,14 @@ class HostStartError(RuntimeError):
         self.pid = pid
 
 
+def bounded_detail(text):
+    marker = " [truncated]"
+    return text if len(text) <= 512 else text[:512 - len(marker)] + marker
+
+
 def cleanup_failure(error):
     try:
-        detail = str(error)
-        if len(detail) > 512:
-            marker = " [truncated]"
-            detail = detail[:512 - len(marker)] + marker
+        detail = bounded_detail(str(error))
     except BaseException:
         detail = "<message unavailable>"
     trace = error.__traceback__
@@ -1350,7 +1352,10 @@ def dispose_all(*disposals):
         primary = incoming_error if incoming_error is not None else errors[0][1]
         for index, error in errors:
             try:
+                nested = [] if error is primary else list(getattr(error, "__notes__", ()))
                 primary.add_note(f"Fixture disposal {index} failed: {cleanup_failure(error)}")
+                for note in nested:
+                    primary.add_note(f"Fixture disposal {index}: {bounded_detail(note)}")
             except BaseException:
                 pass
         if incoming_error is None:
@@ -1361,6 +1366,13 @@ def close_stdin(process):
     if process.stdin is not None:
         process.stdin.close()
         process.stdin = None
+
+
+def stop_host_cleanly(process):
+    process.terminate()
+    status = process.wait(timeout=10)
+    assert status == 0, status
+    stop_process(process)
 
 
 def stop_process(process, timeout=10, *, seal_observations=True):

@@ -570,6 +570,30 @@ test "a Message counts as after a Bash launch only when it came after the launch
     }
 }
 
+test "queued Bash looks up Actions from the supplied keys even before ANALYZE" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const plan = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ action_domain.AdmitNextBash.Read.sql);
+    defer _ = c.sqlite3_finalize(plan);
+    var cohort = false;
+    var keyed = false;
+    while (true) switch (c.sqlite3_step(plan)) {
+        c.SQLITE_ROW => {
+            const detail = std.mem.span(c.sqlite3_column_text(plan, 3));
+            errdefer std.debug.print("Bash plan: {s}\n", .{detail});
+            try std.testing.expect(@import("../loop_plans.zig").sqliteStepFault(detail) == null);
+            if (std.mem.startsWith(u8, detail, "SCAN json_each")) cohort = true;
+            if (std.mem.startsWith(u8, detail, "SEARCH action USING INTEGER PRIMARY KEY")) keyed = cohort;
+        },
+        c.SQLITE_DONE => break,
+        else => return error.InvalidQueryPlan,
+    };
+    try std.testing.expect(keyed);
+}
+
 test "Bash admission entry points agree on readiness" {
     const Case = enum { ready, unauthorized, resolved, attempted, closed, stopped };
     for (std.enums.values(Case)) |case| {

@@ -1,7 +1,6 @@
 import argparse
 import copy
 import json
-import tempfile
 from pathlib import Path
 import unittest
 
@@ -12,22 +11,10 @@ from pr_timeline import CODEX, review_outcomes
 FIXTURES = json.loads(Path(__file__).with_name("merge_review_fixtures.json").read_text())
 
 
-def verdict(findings, when, association="OWNER", marker="sonnet", login="DivyanshGolyan"):
+def verdict(findings, when, association="OWNER", login="DivyanshGolyan"):
     state = {"commit_sha": "7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", "has_unresolved_findings": findings}
     return {"user": {"login": login}, "author_association": association, "created_at": when,
-            "body": f"## Review\n<!-- {marker}-review-state:v1 {json.dumps(state)} -->"}
-
-
-def usage_failure(sha):
-    failed, limit = copy.deepcopy(FIXTURES["2302"])
-    failed["node_id"], limit["node_id"] = "summary", "notice"
-    failed["body"] = failed["body"].replace("11c8540936b5a2b4643070364da113443db36a83", sha)
-    return failed, limit
-
-
-def posted_interim(sha, failed, findings=None):
-    proof = {"summary": "summary", "failed_at": merge_review.code_review_time(failed), "notice": "notice"}
-    return dict(verdict(False, WHEN), body=open_pr.review_comment(sha, "agent", findings, evidence=proof))
+            "body": f"<!-- interim-review-state:v1 {json.dumps(state)} -->\n## Review"}
 
 
 def refusal(comments, reviews=()):
@@ -44,12 +31,10 @@ class MergeReviewTest(unittest.TestCase):
 
     def test_a_clean_review_passes_whoever_gave_it(self):
         self.assertIsNone(refusal([verdict(False, "2026-11-25T10:00:00Z")]))
-        self.assertIsNone(refusal([verdict(False, "2026-11-25T10:00:00Z", marker="opus")]))
 
     def test_the_latest_review_decides(self):
         comments = [verdict(False, "2026-11-25T10:00:00Z"), verdict(True, "2026-11-25T11:00:00Z")]
         self.assertIn("unresolved findings", refusal(comments))
-        self.assertIsNone(refusal(comments + [verdict(False, "2026-11-25T12:00:00Z")]))
 
     def test_a_marker_from_a_non_maintainer_never_counts(self):
         forged = verdict(False, "2026-11-25T10:00:00Z", association="NONE", login="stranger")
@@ -74,16 +59,23 @@ class MergeReviewTest(unittest.TestCase):
 REVIEWED = "a" * 40
 HEAD = "b" * 40
 BASE = "c" * 40
+OLD_BASE = "e" * 40
+GONE_BASE = "f" * 40
 TREE = "d" * 40
 BEFORE = "2026-11-25T09:55:00Z"
 WHEN = "2026-11-25T10:00:00Z"
 AFTER = "2026-11-25T10:05:00Z"
 
 
-def summary(sha):
-    state = {"code_review": {"commit_sha": sha, "has_unresolved_findings": False, "status": "completed"}}
+def summary(sha, findings=False):
+    state = {"code_review": {"commit_sha": sha, "has_unresolved_findings": findings, "status": "completed"}}
     return {"user": {"login": CODEX}, "created_at": WHEN,
             "body": f'<!-- codex-review-state:v1 {json.dumps(state)} -->\n**Code Review** <relative-time datetime="{WHEN}">'}
+
+
+def posted(head, when, findings=False, **fields):
+    state = {"commit_sha": head, "has_unresolved_findings": findings, **fields}
+    return dict(verdict(findings, when), body=f"<!-- interim-review-state:v1 {json.dumps(state)} -->")
 
 
 class CoverageTest(unittest.TestCase):
@@ -94,16 +86,12 @@ class CoverageTest(unittest.TestCase):
                    "reviewThreads": {"totalCount": 0, "nodes": []}, "timelineItems": {"nodes": []}}
         self.status = "ahead"
         self.tree = TREE
-        self.fork = BASE
+        self.forks = {}
         self.compared = []
-        self.edits = []
 
     def api(self, method, path, fields=()):
         if path == "graphql":
             self.assertEqual(method, "POST")
-            if "userContentEdits" in dict(fields)["query"]:
-                self.assertEqual(dict(fields)["id"], "summary")
-                return {"data": {"node": {"userContentEdits": {"nodes": self.edits, "totalCount": len(self.edits)}}}}
             return {"data": {"repository": {"pullRequest": self.pr}}}
         self.assertEqual(method, "GET")
         if "/comments?" in path:
@@ -113,16 +101,16 @@ class CoverageTest(unittest.TestCase):
         if "/compare/" in path:
             left, right = path.split("?")[0].split("/")[-1].split("...")
             self.compared.append((left, right))
-            fork = left if right == HEAD else (self.fork if left == HEAD else BASE)
+            fork = {OLD_BASE: BASE, GONE_BASE: GONE_BASE, BASE: self.forks.get(left, BASE)}.get(right, left)
             tree = self.tree if left == HEAD else TREE
-            return {"status": self.status, "merge_base_commit": {"sha": fork},
+            return {"status": "identical" if left == right else self.status, "merge_base_commit": {"sha": fork},
                     "base_commit": {"sha": left, "commit": {"tree": {"sha": tree}}}}
         self.fail(path)
 
     def reason(self):
         return merge_review.pr_refusal(7, api=self.api, expected_head=HEAD)
 
-    def test_the_trusted_summary_binds_to_the_full_candidate_not_a_receipt_or_claim(self):
+    def test_codex_requires_a_full_commit_and_later_findings_block(self):
         self.comments = [summary(HEAD)]
         self.assertIsNone(self.reason())
         self.assertEqual(self.compared, [])
@@ -131,8 +119,8 @@ class CoverageTest(unittest.TestCase):
                 self.comments = [summary(bad)]
                 self.assertIn("review", self.reason())
         self.assertEqual(self.compared, [])
-        self.comments = [summary(HEAD), verdict(False, AFTER)]
-        self.assertIn("usage", self.reason())
+        self.comments = [summary(HEAD, findings=True)]
+        self.assertIn("findings", self.reason())
         self.comments = [summary(HEAD)]
         self.reviews = [{"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": AFTER, "commit_id": HEAD}]
         self.assertIn("findings", self.reason())
@@ -144,7 +132,7 @@ class CoverageTest(unittest.TestCase):
     def test_history_only_followups_need_both_ancestry_and_the_complete_reviewed_change(self):
         self.assertIsNone(self.reason())
         self.assertCountEqual(self.compared, [(REVIEWED, HEAD), (REVIEWED, BASE), (HEAD, BASE)])
-        for field, value in (("tree", "e" * 40), ("tree", None), ("fork", "e" * 40), ("status", "diverged")):
+        for field, value in (("tree", "e" * 40), ("tree", None), ("forks", {HEAD: "e" * 40}), ("status", "diverged")):
             with self.subTest(field=field):
                 old = getattr(self, field)
                 setattr(self, field, value)
@@ -195,86 +183,111 @@ class CoverageTest(unittest.TestCase):
                 self.assertTrue(self.reason())
                 self.pr[field] = old
 
-    def test_only_the_recorded_codex_limit_unlocks_the_interim_review(self):
-        failed, limit = usage_failure(HEAD)
-        interim = posted_interim(HEAD, failed)
-        self.comments = [failed, limit]
-        self.assertIsNotNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, False))
-        self.assertIsNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, True))
-        self.comments.append(interim)
-        self.assertIsNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, False))
-        self.assertIsNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, True))
-        self.assertIsNone(self.reason())
-        for wrong in ([interim], [failed, interim], [limit, interim], [failed, dict(limit, created_at=AFTER), interim],
-                      [failed, limit, dict(limit, node_id="another"), interim],
-                      [failed, dict(limit, user={"login": "stranger"}), interim], [usage_failure(BASE)[0], limit, interim]):
-            self.comments = wrong
-            self.assertIn("usage", self.reason())
+    def test_reviewer_evidence_on_the_current_base(self):
+        for fields, changed, accepted in (
+            ({"base": BASE}, None, True), ({}, None, False), ({"base": BASE, "usage_limit": {}}, None, True),
+            ({"base": BASE}, AFTER, True), ({"base": OLD_BASE}, AFTER, True), ({}, BEFORE, False),
+            ({"base": GONE_BASE}, None, False), ({"base": GONE_BASE}, BEFORE, False), ({"base": "main"}, None, False),
+        ):
+            with self.subTest(fields=fields, changed=changed):
+                self.comments = [posted(HEAD, WHEN, **fields)]
+                self.pr["timelineItems"]["nodes"] = [{"createdAt": changed}] if changed else []
+                self.assertEqual(self.reason() is None, accepted)
 
-    def test_ready_summary_edits_preserve_only_the_original_verified_limit(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        findings = Path(folder.name, "findings.md")
-        findings.write_text("One issue.")
-        for fixed in (False, True):
-            with self.subTest(fixed=fixed):
-                first = REVIEWED if fixed else HEAD
-                failed, notice = usage_failure(first)
-                self.comments = [failed, notice]
+    def test_post_and_gate_agree_on_clean_reviews_and_corrections(self):
+        found = posted(REVIEWED, WHEN, True, base=BASE)
+        earlier = posted(HEAD, BEFORE, True, base=BASE)
+        broken = dict(found, body="<!-- interim-review-state:v1 {} -->")
+        for prior, fixed, status, changed, accepted in (
+            ([], False, "ahead", None, True), ([found], False, "ahead", None, True),
+            ([earlier], False, "ahead", None, False), ([earlier, summary(REVIEWED)], False, "ahead", None, False),
+            ([broken], False, "ahead", None, False), ([], True, "ahead", None, False),
+            ([posted(REVIEWED, WHEN, True)], True, "ahead", None, False),
+            ([found], True, "ahead", None, True), ([found], True, "diverged", None, False),
+            ([earlier], True, "ahead", None, False), ([found], True, "ahead", BEFORE, True),
+            ([found], True, "ahead", "2026-11-25T10:03:00Z", True), ([earlier, found], True, "ahead", None, False),
+            ([posted(REVIEWED, WHEN, True, base=GONE_BASE)], True, "ahead", BEFORE, False),
+            ([posted(REVIEWED, WHEN, True, fixed=True, base=BASE)], True, "ahead", None, False),
+            ([posted(REVIEWED, WHEN)], True, "ahead", None, False),
+            ([posted(REVIEWED, BEFORE, True), summary(REVIEWED)], True, "ahead", None, False),
+            ([summary(REVIEWED), found], True, "ahead", None, False),
+        ):
+            with self.subTest(prior=prior, fixed=fixed, status=status, changed=changed):
+                self.comments, self.status = list(prior), status
+                self.pr["timelineItems"]["nodes"] = [{"createdAt": changed}] if changed else []
+                sent = []
 
-                def post(method, path, fields=()):
+                def api(method, path, fields=()):
                     if method == "POST" and path.endswith("/comments"):
-                        self.comments.append(dict(verdict(False, AFTER if len(self.comments) > 2 else WHEN),
-                                                  body=dict(fields)["body"]))
+                        sent.append(dict(fields)["body"])
                         return {}
                     return self.api(method, path, fields)
 
-                for correction in ([False, True] if fixed else [False]):
-                    args = argparse.Namespace(head=None if correction else first, reviewer="agent", fixed=correction,
-                                              findings=findings if fixed and not correction else None)
-                    code, message = open_pr.post_review(post, "owner/repo", {"number": 7, "head": {"sha": HEAD if correction else first}},
-                                                       args, land=lambda *_: "ready")
-                    self.assertEqual(code, 0, message)
-                self.assertIsNone(self.reason())
-                old = {"editor": {"__typename": "Bot", "login": CODEX.removesuffix("[bot]")},
-                       "deletedAt": None, "editedAt": failed["created_at"], "diff": failed["body"]}
-                ready = "2026-11-25T10:07:00Z"
-                failed["body"] = failed["body"].replace(first, HEAD).replace("2026-11-25T09:42:51.687001Z", ready)
-                failed["updated_at"] = ready
-                self.edits = [dict(old, diff=failed["body"], editedAt=ready), old]
-                self.comments.append(dict(notice, node_id="later", created_at=ready))
-                self.assertIsNone(self.reason())
-                for wrong in ([], [dict(old, deletedAt=ready)], [dict(old, diff=None)],
-                              [dict(old, editor={"__typename": "User", "login": "stranger"})],
-                              [dict(old, editedAt=WHEN)], [dict(old, diff=old["diff"].replace(first, BASE))]):
-                    self.edits = wrong
-                    self.assertIsNotNone(self.reason())
-                self.edits = [old]
-                for changes in ({"node_id": "other"}, {"user": {"login": "stranger"}}, {"created_at": WHEN}):
-                    self.comments[1] = dict(notice, **changes)
-                    self.assertIsNotNone(self.reason())
-                self.comments[1] = notice
-                self.reviews = [{"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": ready, "commit_id": HEAD}]
-                self.assertIn("findings", self.reason())
-                self.reviews[0]["submitted_at"] = BEFORE
-                self.assertIn("usage", self.reason())
-                self.reviews = []
+                args = argparse.Namespace(head=HEAD, base=None if fixed else BASE,
+                                          reviewer="GPT-6.3 Astra", fixed=fixed, findings=None)
+                pr = {"number": 7, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE}}
+                code, message = open_pr.post_review(api, "owner/repo", pr, args, land=lambda *_: "ready")
+                self.assertEqual((code == 0, bool(sent)), (accepted, accepted), message)
+                candidate = posted(HEAD, AFTER, fixed=fixed, base=BASE)
+                if sent:
+                    candidate["body"] = sent[0]
+                self.comments.append(candidate)
+                reason = self.reason()
+                self.assertEqual(reason is None, accepted, reason)
 
-    def test_the_usage_fallback_must_have_been_requested_on_the_new_base(self):
-        failed, limit = usage_failure(HEAD)
-        interim = posted_interim(HEAD, failed)
-        ask = "2026-11-25T09:56:00Z"
-        self.comments = [failed, limit, interim, {"user": {"login": "owner"}, "author_association": "OWNER",
-                         "body": "@codex review", "created_at": ask, "updated_at": ask}]
-        self.pr["timelineItems"]["nodes"] = [{"createdAt": BEFORE}]
-        self.assertIn("base", self.reason())
+    def test_findings_block_and_a_review_only_covers_the_same_change(self):
+        for head, findings, tree, accepted in ((HEAD, True, TREE, False), (REVIEWED, False, TREE, True),
+                                               (REVIEWED, False, HEAD, False), (HEAD[:10], False, TREE, False)):
+            with self.subTest(head=head, findings=findings, tree=tree):
+                self.comments, self.tree = [posted(head, WHEN, findings, base=BASE)], tree
+                self.assertEqual(self.reason() is None, accepted)
+
+    def test_a_clean_verdict_from_anyone_cannot_clear_findings_on_the_same_head(self):
+        def formal(head):
+            return {"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": BEFORE, "commit_id": head}
+
+        for first, last, accepted in (
+            (posted(HEAD, BEFORE, True), summary(HEAD), False), (posted(REVIEWED, BEFORE, True), summary(HEAD), True),
+            (summary(HEAD, True), posted(HEAD, AFTER, base=BASE), False),
+            (summary(REVIEWED, True), posted(HEAD, AFTER, base=BASE), True),
+            (formal(HEAD), summary(HEAD), False), (formal(REVIEWED), summary(HEAD), True),
+            (posted(HEAD, BEFORE, True), summary(REVIEWED), False), (formal(HEAD), summary(REVIEWED), False),
+        ):
+            with self.subTest(first=first, last=last):
+                self.comments = [last] if "commit_id" in first else [first, last]
+                self.reviews = [first] if "commit_id" in first else []
+                self.assertEqual(self.reason() is None, accepted)
+
+    def test_a_base_advance_keeps_a_verdict_only_while_every_diff_it_rests_on_stays_the_same(self):
+        clean = [posted(HEAD, WHEN, base=OLD_BASE)]
+        corrected = [posted(REVIEWED, WHEN, True, base=OLD_BASE), posted(HEAD, AFTER, fixed=True, base=OLD_BASE)]
+        moved = "9" * 40
+        for comments, forks, accepted in (
+            (clean, {}, True), (clean, {HEAD: moved}, False), (corrected, {}, True),
+            (corrected, {HEAD: moved}, False), (corrected, {REVIEWED: moved}, False),
+        ):
+            with self.subTest(comments=comments, forks=forks):
+                self.comments, self.forks = comments, forks
+                self.assertEqual(self.reason() is None, accepted)
+
+    def test_a_quoted_verdict_is_not_a_verdict(self):
+        clean, found = posted(HEAD, AFTER, base=BASE), posted(HEAD, BEFORE, True, base=BASE)
+        broken = dict(found, body="<!-- interim-review-state:v1 {} -->")
+        for lead in ("As posted: ", "> ", "```\n", "## Reproduction\n```\n"):
+            with self.subTest(lead=lead):
+                self.comments = [dict(clean, body=lead + clean["body"])]
+                self.assertIn("no completed review", self.reason())
+                for quoted in (found, broken):
+                    for last in (clean, summary(HEAD)):
+                        self.comments = [dict(quoted, body=lead + quoted["body"]), last]
+                        self.assertIsNone(self.reason())
 
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
         self.comments = [summary(HEAD)]
         self.reviews = [{"user": {"login": CODEX}, "state": "COMMENTED", "submitted_at": WHEN, "commit_id": HEAD}]
         self.assertIsNotNone(self.reason())
 
-    def test_an_outage_is_not_a_usage_limit_or_a_clean_verdict(self):
+    def test_an_outage_is_not_a_clean_verdict(self):
         def outage(*args):
             raise OSError("offline")
         self.assertIn("could not verify", merge_review.pr_refusal(7, api=outage))
@@ -284,22 +297,6 @@ class CoverageTest(unittest.TestCase):
                 answer["errors"] = ["partial"]
             return answer
         self.assertIn("could not verify", merge_review.pr_refusal(7, api=partial))
-
-    def test_fixed_must_follow_the_qualified_interim_findings(self):
-        failed, limit = usage_failure(REVIEWED)
-        findings = posted_interim(REVIEWED, failed, "One issue.")
-        fixed = verdict(False, AFTER, marker="interim")
-        fixed["body"] = fixed["body"].replace("7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", HEAD)
-        self.comments = [failed, limit, findings]
-        self.assertIsNotNone(merge_review.interim_evidence(7, "owner/repo", self.api, HEAD, True))
-        self.comments.append(fixed)
-        self.assertIn("usage", self.reason())
-        fixed["body"] = fixed["body"].replace('false}', 'false, "fixed": true}')
-        self.assertIsNone(self.reason())
-        self.status = "diverged"
-        self.assertIn("usage", self.reason())
-        self.comments.remove(findings)
-        self.assertIn("usage", self.reason())
 
 
 if __name__ == "__main__":

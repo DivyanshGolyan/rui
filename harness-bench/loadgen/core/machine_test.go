@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -326,7 +327,8 @@ func TestMachineFailures(t *testing.T) {
 			stepCase{"first request", req("go", 1010), []Effect{firstReply("r1", 0)}},
 			stepCase{"arguments", ArgsWriting{ResponseID: "r1", Now: 1015}, nil},
 			stepCase{"follow-up", req("go", 1020, res("r1-call", "boom")), failed(Failure{
-				Phase: "request", Agent: 0, HasAgent: true, ResponseID: "r1", State: "Streaming", Reason: "tool result failed proof"})},
+				Phase: "request", Agent: 0, HasAgent: true, ResponseID: "r1", State: "Streaming", Explained: true,
+				Reason: `tool result failed proof: shell call wanted "Exit code: 0." and got 4 bytes "boom"`})},
 		)},
 		{"tool result too early", oneTool(shellAct("ls", 500)), append(oneAgentStart(),
 			stepCase{"first request", req("go", 1010), []Effect{firstReply("r1", 500)}},
@@ -435,17 +437,29 @@ func provenAct(kind, proof string) *Action {
 
 func TestMachineCallProof(t *testing.T) {
 	const static = "Exit code: 0. "
+	const failedProof = "tool result failed proof: "
+	long := "a" + strings.Repeat("é", 150) + strings.Repeat("z", 100) + strings.Repeat("é", 100) + "b"
 	tests := []struct {
-		name, kind, proof, output, want string
+		name, kind, proof, output, want, reason string
 	}{
-		{"both present", "shell", "P-1", static + "P-1", "verified"},
-		{"proof missing", "shell", "P-1", static + "P-2", ""},
-		{"static missing", "shell", "P-1", "P-1", ""},
-		{"proof only", "skill", "P-1", "P-1", "verified"},
-		{"neither", "skill", "", "anything", "unproven"},
-		{"content parts", "skill", "a<b/c", `[{"type":"input_text","text":"a\u003cb\/c"}]`, "verified"},
-		{"content parts plain", "skill", "P-1", `[{"type":"input_text","text":"x P-1 y"}]`, "verified"},
-		{"content parts without it", "skill", "P-1", `[{"type":"input_text","text":"x"}]`, ""},
+		{"both present", "shell", "P-1", static + "P-1", "verified", ""},
+		{"proof missing", "shell", "P-1", static + "P-2", "",
+			`shell call wanted "P-1" and got 17 bytes "Exit code: 0. P-2"`},
+		{"static missing", "shell", "P-1", "P-1", "",
+			`shell call wanted "Exit code: 0." and got 3 bytes "P-1"`},
+		{"empty output", "shell", "P-1", "", "",
+			`shell call wanted "Exit code: 0." and got 0 bytes ""`},
+		{"long output cut between runes", "skill", "P-1", long, "",
+			`skill call wanted "P-1" and got 602 bytes "a` + strings.Repeat("é", 99) + " [...] " +
+				strings.Repeat("é", 99) + `b"`},
+		{"output at the excerpt limit", "skill", "P-1", strings.Repeat("x", 400), "",
+			`skill call wanted "P-1" and got 400 bytes "` + strings.Repeat("x", 400) + `"`},
+		{"proof only", "skill", "P-1", "P-1", "verified", ""},
+		{"neither", "skill", "", "anything", "unproven", ""},
+		{"content parts", "skill", "a<b/c", `[{"type":"input_text","text":"a\u003cb\/c"}]`, "verified", ""},
+		{"content parts plain", "skill", "P-1", `[{"type":"input_text","text":"x P-1 y"}]`, "verified", ""},
+		{"content parts without it", "skill", "P-1", `[{"text":"x"}]`, "",
+			`skill call wanted "P-1" and got 14 bytes "[{\"text\":\"x\"}]"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -456,8 +470,8 @@ func TestMachineCallProof(t *testing.T) {
 			m.Step(ArgsWriting{ResponseID: "r1", Now: 1020})
 			got := m.Step(req("go", 1030, res("r1-call", tt.output)))
 			if tt.want == "" {
-				if f, ok := got[0].(Fail); !ok || f.Reason != "tool result failed proof" {
-					t.Fatalf("effects = %+v, want a proof failure", got)
+				if f, ok := got[0].(Fail); !ok || f.Reason != failedProof+tt.reason {
+					t.Fatalf("effects = %+v, want %q", got, failedProof+tt.reason)
 				}
 				return
 			}
@@ -479,8 +493,9 @@ func TestMachineProofOnlyInOwedResult(t *testing.T) {
 	m.Step(req("go", 1030, res("r1-call", "P-1")))
 	m.Step(ArgsWriting{ResponseID: "r2", Now: 1040})
 	got := m.Step(req("go", 1050, res("r1-call", "P-1 P-2"), res("r2-call", "none")))
-	if f, ok := got[0].(Fail); !ok || f.Reason != "tool result failed proof" {
-		t.Fatalf("effects = %+v, want a proof failure", got)
+	want := `tool result failed proof: skill call wanted "P-2" and got 4 bytes "none"`
+	if f, ok := got[0].(Fail); !ok || f.Reason != want {
+		t.Fatalf("effects = %+v, want %q", got, want)
 	}
 }
 

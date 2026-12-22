@@ -3031,7 +3031,7 @@ fn restoreSettings(self: *Self) anyerror!void {
 }
 
 fn hostFacts(self: *Self) HostRead {
-    const status = client.hostStatus(self.init.io, self.options.store);
+    const status = client.hostStatus(self.init.io, .{ .selected = self.options.store }, null);
     const seen: ?@TypeOf(status.ready) = if (status == .ready) status.ready else null;
     const observation: host_facts.Observation = switch (status) {
         .ready => |host| .{ .ready = .{
@@ -3054,7 +3054,7 @@ const HostLookup = struct {
     overview: *Self,
 
     pub fn pid(self: HostLookup) ?i32 {
-        const process = client.observeHostProcess(self.overview.init.io, self.overview.options.store, null) catch return null;
+        const process = client.observeHostProcess(self.overview.init.io, .{ .selected = self.overview.options.store }, null) catch return null;
         return process.pid;
     }
 };
@@ -9091,14 +9091,14 @@ const EmptySessionOwner = struct {
         session.instructions = false;
         session.archive_state = row.archive_state;
         const FeedPolicy = @import("feed_reads.zig").Policy(@import("feed_window.zig").Key);
+        const page = FeedPolicy.request(.scan, .{ .opening = .ready, .now_ns = 0, .scan_due_ns = std.math.maxInt(i96), .at_end = true }).?;
         chat.job = .{
             .env = .{ .status_taken = session },
             .request = .{
-                .phase = .activity,
-                .feed_page = FeedPolicy.request(.scan, .{ .opening = .ready, .now_ns = 0, .scan_due_ns = std.math.maxInt(i96), .at_end = true }),
-                .open_status = true,
+                .read = .{ .activity = .{ .scan = .{ .page = page, .open_status = true } } },
             },
             .result = .{
+                .page = page,
                 .status = true,
                 .work = .{ .read_version = .{ .instance = @splat(1), .generation = generation }, .work = row.work.core() },
                 .line = .{ .read = .{ .revision = row.revision, .end = row.end }, .model = row.model, .provider = view.pn(.codex), .folder = row.workspace, .effort = effort },
@@ -9108,8 +9108,6 @@ const EmptySessionOwner = struct {
                 .at_end = true,
             },
         };
-        chat.job.request.phase = .activity;
-        chat.job.request.feed_read = .scan;
         chat.reading.opening.on(.{ .landed = .opening });
         chat.screen.feed.at_start = true;
         chat.screen.feed.at_end = true;
@@ -9361,7 +9359,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     _ = current.input.append("Retained draft");
     current.input.editor().setCursor(4);
     current.pace.update(.hold);
-    current.job.request.phase = .permission;
+    current.job.request.read = .{ .permission = .{ .scan = .{ .page = (@import("feed_reads.zig").Policy(@import("feed_window.zig").Key).Cycle{}).page() } } };
     current.job.result.work.work.first_action = 17;
     current.job.result.action = 17;
     try current.files.action.writePositionalAll(std.testing.io, "$ echo safe\n", 0);

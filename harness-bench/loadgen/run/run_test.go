@@ -120,6 +120,8 @@ func TestRunFailures(t *testing.T) {
 		{"wrong-id", "wrong-id", "tool result missing", testSleep},
 		{"early", "early", "tool result too early", time.Minute},
 		{"reject", "reject", "submit rejected", testSleep},
+		{"background", "background", "background receipt instead of final output: POST /responses", testSleep},
+		{"empty-result", "empty-result", `tool result failed proof: shell call wanted "Bash succeeded. Exit code: 0." and got 0 bytes ""`, testSleep},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -133,17 +135,72 @@ func TestRunFailures(t *testing.T) {
 			if !strings.Contains(fmt.Sprint(f["reason"]), tc.reason) {
 				t.Fatalf("failed = %v, want reason containing %q", f, tc.reason)
 			}
+			if tc.fault == "background" {
+				reason := fmt.Sprint(f["reason"])
+				if strings.Contains(reason, "SECRET") || !strings.Contains(reason, "background final") || !strings.Contains(reason, "ResultDue") {
+					t.Fatalf("wrong background diagnostic %q", reason)
+				}
+			}
 			if code := s.end(); code != 1 {
 				t.Fatalf("exit %d, want 1; stderr: %s", code, s.stderr.String())
 			}
 			r := readRun(t, out)
 			if r.Status != "failed" || r.Failure == nil {
 				t.Errorf("run.json = %+v", r)
+			} else if tc.fault == "empty-result" && r.Failure.Reason != tc.reason {
+				t.Errorf("run.json reason = %q, want %q", r.Failure.Reason, tc.reason)
 			}
 			if r.Health == nil || (r.Health.Verdict != "valid" && r.Health.Verdict != "invalid") {
 				t.Errorf("run.json health = %+v", r.Health)
 			}
 		})
+	}
+}
+
+func TestNeighboursKeepsLatestToolResult(t *testing.T) {
+	plan := &core.Plan{Agents: [][]core.Step{{{Prompt: "go"}}}}
+	shell := "shell"
+	d := driver{plan: plan, mach: core.NewMachine(plan, nil), byID: map[string]*callRow{
+		"r1": {ResponseID: "r1", Kind: &shell},
+		"r2": {ResponseID: "r2", Kind: &shell, Call: 1},
+		"r3": {ResponseID: "r3", Call: 2},
+		"r4": {ResponseID: "r4", Cutoff: true},
+	}}
+	var parts []core.Part
+	for _, id := range []string{"r1", "r2", "r3", "r4", "unknown"} {
+		parts = append(parts, core.Part{Result: &core.Result{CallID: id + "-call"}})
+	}
+	if got := d.neighbours(parts); !strings.Contains(got, "result r2 agent 0 turn 0 call 1") {
+		t.Errorf("lost the latest tool result: %q", got)
+	}
+	if got := d.neighbours(parts[2:]); got != "" {
+		t.Errorf("reported a non-tool result: %q", got)
+	}
+}
+
+func TestUnknownRequestAfterTurn(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out")
+	s := startSession(t, "--plan", writePlan(t, dir, 1, 1, testSleep), "--harness", writeProfile(t, dir), "--out", out, "--cpus", "2")
+	host := handshake(t, s, dir, "", 1)
+	s.expect("drained")
+	late := fakeHost{url: host.url + "?key=SECRET", client: host.client}
+	_, _ = late.call([]any{
+		map[string]any{"role": "user", "content": "agent 0 turn 0"},
+		map[string]any{"type": "function_call_output", "call_id": "r1-call", "output": "SECRET"},
+		map[string]any{"role": "user", "content": "[Rui: background Action 1 reached its final Resolution. The result follows.]\n"},
+	})
+	f := s.expect("failed")
+	s.end()
+	reason := fmt.Sprint(f["reason"])
+	for _, want := range []string{"unknown request", "POST /responses", "body sha256=",
+		"prompt agent 0 turn 0", "result r1 agent 0 turn 0 call 0", "now turn 0 Done", "background final"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason %q lacks %q", reason, want)
+		}
+	}
+	if strings.Contains(reason, "SECRET") || readRun(t, out).Failure.Reason != reason {
+		t.Errorf("unsafe or inconsistent diagnostic %q", reason)
 	}
 }
 
@@ -375,9 +432,22 @@ func (h *fakeHost) converse(text string) {
 		if h.fault == "wrong-id" {
 			id = "bogus"
 		}
+		output := "Bash succeeded. Exit code: 0.\nok"
+		if h.fault == "empty-result" {
+			output = ""
+		}
+		if h.fault == "background" {
+			output = `{"action":"1","execution":"background","accepted":true,"note":"SECRET"}`
+		}
 		input = append(input,
 			map[string]any{"type": "function_call", "call_id": fc.callID, "name": fc.name, "arguments": fc.arguments},
-			map[string]any{"type": "function_call_output", "call_id": id, "output": "Bash succeeded. Exit code: 0.\nok"})
+			map[string]any{"type": "function_call_output", "call_id": id, "output": output})
+		if h.fault == "background" {
+			input = append(input, map[string]any{"role": "user", "content": []any{
+				map[string]any{"type": "input_text", "text": "[Rui: background Action 1 reached its final Resolution. The result follows.]\n"},
+				map[string]any{"type": "input_text", "text": "Bash succeeded. Exit code: 0.\nSECRET"},
+			}})
+		}
 	}
 }
 
@@ -562,7 +632,8 @@ type runOut struct {
 		Verdict string `json:"verdict"`
 	} `json:"health"`
 	Failure *struct {
-		Phase string `json:"phase"`
+		Phase  string `json:"phase"`
+		Reason string `json:"reason"`
 	} `json:"failure"`
 }
 

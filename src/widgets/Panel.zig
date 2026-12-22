@@ -1246,9 +1246,13 @@ pub const KeyList = struct {
             return self.valueStart(field, single) + ctx.stringWidth(field.value) + right;
         }
 
+        pub fn rightOverflow(self: Column, ctx: vxfw.DrawContext, field: Field) usize {
+            return self.width(ctx, field, true) -| ctx.max.width.?;
+        }
+
         pub fn wrapRight(self: Column, ctx: vxfw.DrawContext, field: *Field) ?Field {
             const right = field.right orelse return null;
-            if (self.width(ctx, field.*, true) <= ctx.max.width.?) return null;
+            if (self.rightOverflow(ctx, field.*) == 0) return null;
             const next: Field = .{ .label = "", .value = "", .right = right, .right_attention = field.right_attention };
             field.right = null;
             field.right_attention = false;

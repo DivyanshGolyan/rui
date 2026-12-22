@@ -834,7 +834,15 @@ fn expression(comptime dialect: rsql.Dialect, comptime table: Table, comptime te
     return rsql.render(dialect, text);
 }
 
+fn isStampIndex(comptime index: Index) bool {
+    for (catalog.stamp_columns) |name| {
+        if (index.columns.len == 1 and std.mem.eql(u8, index.columns[0], name) and std.mem.eql(u8, index.name, index.table ++ "_" ++ name)) return true;
+    }
+    return false;
+}
+
 fn onSqlite(comptime index: Index) bool {
+    if (isStampIndex(index)) return false;
     if (!tables[tablePosition(&tables, index.table)].engines.on(.sqlite)) return false;
     for (index.columns) |column| if (lacks(.sqlite, index.table, indexColumn(column).name)) return false;
     return true;
@@ -1370,6 +1378,18 @@ test "each engine's DDL holds only its own tables and columns" {
     try std.testing.expect(comptime lacks(.mysql, "content", "payload"));
     try std.testing.expect(!comptime lacks(.sqlite, "content", "payload"));
     try std.testing.expect(!comptime lacks(.mysql, "content", "digest"));
+}
+
+test "MySQL indexes every table's stamp columns and SQLite indexes none" {
+    const sqlite_ddl = comptime ddl(.sqlite);
+    const mysql_ddl = comptime ddl(.mysql);
+    inline for (tables) |table| if (comptime table.engines.on(.mysql)) {
+        inline for (catalog.stamp_columns) |name| {
+            const index = "CREATE INDEX " ++ table.name ++ "_" ++ name ++ " ON " ++ table.name ++ "(" ++ name ++ ")";
+            try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, index) != null);
+            try std.testing.expect(std.mem.indexOf(u8, sqlite_ddl, index) == null);
+        }
+    };
 }
 
 test "fresh MySQL schemas use ordinary indexes for history and report pages" {
@@ -2512,21 +2532,11 @@ fn overCreatedColumns(comptime table: Table, comptime columns: []const []const u
     }
 }
 
-fn isStampIndex(comptime index: Index) bool {
-    for (catalog.stamp_columns) |name| {
-        if (index.columns.len == 1 and std.mem.eql(u8, index.columns[0], name) and std.mem.eql(u8, index.name, index.table ++ "_" ++ name)) return true;
-    }
-    return false;
-}
-
 pub const drop_import_ordinal_for_testing: []const u8 = "DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
 
 pub const unstamp_for_testing = blk: {
     @setEvalBranchQuota(objects_quota);
     var sql: []const u8 = "";
-    for (indexes) |index| if (onSqlite(index) and isStampIndex(index)) {
-        sql = sql ++ "DROP INDEX " ++ index.name ++ ";";
-    };
     for (onEngine(&tables, .sqlite)) |table| for (table.columns) |column| if (column.stamp) {
         sql = sql ++ "ALTER TABLE " ++ table.name ++ " DROP COLUMN " ++ column.name ++ ";";
     };

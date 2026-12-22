@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"crypto/sha256"
 	"io"
 	"net/http"
 	"time"
@@ -13,15 +14,15 @@ import (
 
 func (d *driver) serveCall(w http.ResponseWriter, r *http.Request) {
 	headersNs := clock.Now()
-	body := make(head, 0, headBytes)
-	scanned, err := d.codec.Scan(io.TeeReader(r.Body, &body))
+	body := sha256.New()
+	scanned, err := d.codec.Scan(io.TeeReader(r.Body, body))
 	receivedNs := clock.Now()
 	if aux := d.prof.MatchAux(core.AuxRequest{Path: r.URL.Path, Model: scanned.Model, Tools: scanned.Tools,
 		Object: scanned.Object, System: scanned.SystemText}); aux != nil {
 		d.serveAux(w, r, scanned, aux, receivedNs)
 		return
 	}
-	detail := describe(r, scanned, body)
+	detail := describe(r, d.prof.Route, scanned, body)
 	if r.Method != http.MethodPost || r.URL.Path != d.prof.Route {
 		d.post(failEvent{f: failure{Phase: "request", Reason: "undeclared call " + detail()}})
 		http.NotFound(w, r)
