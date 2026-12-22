@@ -1,0 +1,9 @@
+{"version": 1, "name": "pi-durable", "wire": "openai-responses",
+ "transport": {"tls": true, "http2": true, "max_streams": 100},
+ "route": "/responses",
+ "tools": {
+  "shell": {"name": "bash", "arguments": "{\"command\":${command}}"},
+  "read": {"name": "read", "arguments": "{\"path\":${path}}"},
+  "edit": {"name": "edit", "arguments": "{\"path\":${path},\"edits\":[{\"oldText\":${old},\"newText\":${new}}]}", "result_contains": "Successfully replaced"}},
+ "aux": [],
+ "users": "line"}

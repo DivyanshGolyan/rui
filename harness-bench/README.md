@@ -42,6 +42,17 @@ or `--set codex=/opt/codex --set catalog=/opt/models.json`.
 `--bin-dir` is where the load generator and adapters are built; a program already there is used as it is.
 `--state-root` holds each run's harness data and agent files. An official run refuses btrfs and tmpfs.
 
+## Harnesses
+
+| Harness | Program to give it |
+| --- | --- |
+| `rui` | `--set rui=` a Rui release |
+| `codex` | `--set codex=` a Codex release, and `--set catalog=` its `models.json` |
+| `opencode` | `--set opencode=` an OpenCode release |
+| `pi-durable` | Node 22 with npm; the adapter installs the locked packages |
+| `claude-agent-sdk` | Node 22 with npm; the adapter installs the locked packages, Claude Code included |
+| `null` | none; it answers at once, and shows what the bench itself costs |
+
 ## The box
 
 | `--box` | Limit |
@@ -51,7 +62,7 @@ or `--set codex=/opt/codex --set catalog=/opt/models.json`.
 | `none` | No limit. The result is marked unofficial. |
 
 A run is refused unless the cgroup around the adapter has 4 GiB of memory, no swap and both threads of one core.
-The load generator and the runner stay on the other CPUs.
+The load generator and the runner stay on the other CPUs. Two physical cores keep the generator within its limits at 5,000 agents, so three cores in all are enough.
 
 ## What a run leaves
 
@@ -78,6 +89,12 @@ Make `harnesses/<name>/` with:
 
 1. An adapter that follows [PROTOCOL.md](PROTOCOL.md).
 2. `harness.json`: the tool names and argument forms the fake model uses for this harness, and what a successful tool result contains. Copy [harnesses/rui/harness.json](harnesses/rui/harness.json).
+   `wire` is `openai-responses` or `anthropic-messages`. `route` is the path of the model call, by default
+   `/responses` or `/v1/messages`; a query string is allowed. `model_url` ends with the route.
+   `aux` lists calls the harness makes on its own ([timing contract](loadgen/contract.md#8-auxiliary-calls)), for example
+   `{"name": "title", "match": {"path": "/v1/messages", "no_tools": true}, "reply_text": "A task", "max_per_agent": 1}`.
+   `transport` is what the harness's HTTP client can use: `{"tls": true, "http2": true, "max_streams": 100}` offers HTTP/2 and HTTP/1.1,
+   and `"tls": false, "http2": false` serves plain HTTP/1.1 for a client that cannot take a private CA ([timing contract](loadgen/contract.md#3-transport)).
 3. `manifest.json`:
 
 | Key | Value |
@@ -87,11 +104,12 @@ Make `harnesses/<name>/` with:
 | `adapter` | Command that starts the adapter. `--config FILE` is added to it. |
 | `build` | `[command, directory]` that builds the adapter into `{adapter}`, or `null`. |
 | `defaults` | Values for placeholders that `--set` overrides. |
+| `harness_programs` | Optional. Executable paths or basenames whose processes always count as harness memory and CPU, however late they start. |
 | `persistence` | How the harness saves conversations. |
 | `settings` | `{"setting": ..., "why": ...}` for every setting that differs from the default. |
 | `profile` | Path to the tool file, if it is not `harness.json`. |
 
-`{adapter}`, `{loadgen}`, `{harness}` (this directory) and any `--set` key are filled into the commands.
+`{adapter}`, `{loadgen}`, `{harness}` (this directory) and any `--set` key are filled into the commands and `harness_programs`.
 `harnesses/null` is the load generator's own stand-in and checks the benchmark itself.
 
 ## Test the benchmark

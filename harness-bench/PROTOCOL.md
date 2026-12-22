@@ -9,6 +9,7 @@ The runner starts it inside the harness's server limits:
 The adapter starts the harness, points it at `model_url`, listens on the unix socket `socket`, and prints `{"type":"ready"}` on stdout.
 `work_dir/agent-N` is agent N's working directory and already holds its files.
 `state_dir` is on local disk for the harness's own data.
+`ca_file` is empty when the model server is plain HTTP.
 Diagnostics go to stderr. A nonzero exit fails the level.
 
 The generator connects once to the socket. Each message is one line of JSON, and different agents' messages can interleave.

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"harnessbench/loadgen/clock"
+	"harnessbench/loadgen/codec"
 	"harnessbench/loadgen/codec/responses"
 	"harnessbench/loadgen/core"
 )
@@ -98,13 +99,13 @@ func TestStreamFlushError(t *testing.T) {
 			}
 			d := &driver{plan: &core.Plan{Header: core.Header{TurnTimeoutNs: int64(5 * time.Second)}}, stop: make(chan struct{}), events: make(chan any, 3)}
 			w := &flakyFlusher{header: http.Header{}, failWrite: tc.failWrite, failFlush: tc.failFlush, cancelOn: tc.cancelOn, cancel: cancel}
-			sse := responses.NewStream(responses.Reply{ResponseID: "resp-1", Text: responses.Text("abc ", 200)})
+			sse := responses.NewStream(codec.Reply{ResponseID: "resp-1", Text: codec.Text("abc ", 200)})
 			var tm timing
 			recv := clock.Now()
 			d.stream(ctx, w, "resp-1", sse, recv, tc.step, &tm, 0)
 			event := (<-d.events).(replyDone)
 			got := event.ev
-			if tm.DueNs != dueAt(recv, tc.step, sse.Len(), sse.Len()-2, false) || tm.DoneDueNs != dueAt(recv, tc.step, sse.Len(), sse.Len()-1, false) {
+			if tm.DueNs != dueAt(recv, tc.step, sse.Len()-2, sse.Len()-2, sse.Len()-1) || tm.DoneDueNs != dueAt(recv, tc.step, sse.Len()-1, sse.Len()-1, sse.Len()-1) {
 				t.Fatalf("wrong event deadlines %+v", tm)
 			}
 			if tc.wantSent {
@@ -162,7 +163,7 @@ func TestBlockedTrailerKeepsCompletion(t *testing.T) {
 			}
 			tm := timing{SentNs: 20, DoneDueNs: 25, DoneOutcome: "skipped"}
 			w := &flakyFlusher{}
-			stream := responses.NewStream(responses.Reply{ResponseID: "r1", Text: "ok"})
+			stream := responses.NewStream(codec.Reply{ResponseID: "r1", Text: "ok"})
 			writer := replyWriter{d: d, recv: 10, ctx: context.Background(), w: w, rc: http.NewResponseController(w), t: &tm, sse: stream, n: stream.Len()}
 			now := time.Unix(0, 25)
 			w.failFlush = func(p []byte, _ int) bool {

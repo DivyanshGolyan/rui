@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"harnessbench/loadgen/codec"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,8 +16,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"harnessbench/loadgen/codec/responses"
 )
 
 func argsFor(cmd string) string {
@@ -113,9 +112,9 @@ func TestPlayCumulativeRequests(t *testing.T) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		reply := responses.Reply{ResponseID: fmt.Sprintf("r%d", n), Text: fmt.Sprintf("step %d", n), ToolName: "Bash", Arguments: argsFor(cmd)}
+		reply := codec.Reply{ResponseID: fmt.Sprintf("r%d", n), Text: fmt.Sprintf("step %d", n), ToolName: "Bash", Arguments: argsFor(cmd)}
 		if k := len(req.Input); k > 0 && req.Input[k-1].Type == "function_call_output" {
-			reply = responses.Reply{ResponseID: fmt.Sprintf("r%d", n), Text: fmt.Sprintf("answer %d", n)}
+			reply = codec.Reply{ResponseID: fmt.Sprintf("r%d", n), Text: fmt.Sprintf("answer %d", n)}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, ev := range replyEvents(reply) {

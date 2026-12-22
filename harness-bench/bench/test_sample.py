@@ -26,6 +26,21 @@ class SampleTest(unittest.TestCase):
         before = sample.classify(everything, 1, None, set())
         self.assertEqual([one.pid for one in before['harness']], [2, 3, 4])
 
+    def test_a_harness_program_is_harness_however_late_it_starts(self):
+        cases = [
+            ('/opt/sdk/claude', (), 'commands'),
+            ('/opt/sdk/claude', ('/opt/sdk/claude',), 'harness'),
+            ('/opt/sdk/claude', ('claude',), 'harness'),
+            ('/other/claude', ('/opt/sdk/claude',), 'commands'),
+            ('/opt/sdk/claude-helper', ('claude',), 'commands'),
+            ('/bin/sh', ('claude',), 'commands'),
+            ('', ('claude',), 'commands'),
+        ]
+        for exe, programs, expected in cases:
+            with self.subTest(exe=exe, programs=programs):
+                groups = sample.classify([process(5, exe)], 1, set(), set(), programs)
+                self.assertEqual([name for name, found in groups.items() if found], [expected])
+
     def test_command_time_includes_reaped_children_or_is_what_the_group_leaves(self):
         groups = {'adapter': [process(1, own=1, reaped=0.5)], 'harness': [process(2, own=2, reaped=3)],
                   'commands': [process(3, own=0.25, reaped=0.25)]}

@@ -1,0 +1,13 @@
+{"name": "opencode",
+ "version_command": ["{opencode}", "--version"],
+ "adapter": ["{adapter}", "--opencode", "{opencode}"],
+ "build": [["go", "build", "-o", "{adapter}", "."], "."],
+ "defaults": {"opencode": "opencode"},
+ "persistence": "The OpenCode server saves sessions, messages and parts in an SQLite database under its data directory on local disk.",
+ "settings": [
+  {"setting": "permission allow", "why": "Commands run without approval or sandbox, as the rules require."},
+  {"setting": "custom provider with npm @ai-sdk/openai and baseURL", "why": "The bundled provider package speaks the OpenAI Responses API to the fake model."},
+  {"setting": "autoupdate false, share disabled, OPENCODE_DISABLE_AUTOUPDATE, OPENCODE_DISABLE_MODELS_FETCH", "why": "No request leaves the machine."},
+  {"setting": "~/.config/opencode already marked as having @opencode-ai/plugin installed", "why": "A real server installs it from npm once. Without network it would retry for every project directory; nothing imports it without user plugins."},
+  {"setting": "OPENCODE_SERVER_PASSWORD", "why": "The server documentation says to protect the server with basic auth."},
+  {"setting": "NODE_EXTRA_CA_CERTS set to ca_file", "why": "The fake model has its own certificate."}]}

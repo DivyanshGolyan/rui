@@ -272,6 +272,8 @@ func (m *Machine) Step(ev Event) []Effect {
 	return m.out
 }
 
+func (m *Machine) Joined() int { return m.joined }
+
 func (m *Machine) Times() (start, begin, end int64) {
 	return m.startNs, m.beginNs, m.endNs
 }
@@ -360,7 +362,7 @@ func (m *Machine) onDue(e Due) {
 func (m *Machine) owe(i int, dueNs, now int64) {
 	a := &m.agents[i]
 	a.prompt, a.history = a.rows[a.next].Prompt, a.rows[a.next].History
-	m.owed[a.prompt] = i
+	m.owed[firstLine(a.prompt)] = i
 	m.setState(i, stSubmit, now)
 	m.emit(Submit{Agent: i, Turn: a.turn, Text: a.prompt, DueNs: dueNs, History: a.history})
 }
@@ -445,8 +447,8 @@ func (m *Machine) submitting(i, turn int) bool {
 }
 
 func (m *Machine) onRequest(e Request) {
-	i, ok := m.owed[e.Ev.UserText]
-	if !ok {
+	i, ok := m.owed[firstLine(e.Ev.UserText)]
+	if !ok || m.agents[i].prompt != e.Ev.UserText {
 		m.failNone("request", "unknown request")
 		return
 	}
@@ -625,7 +627,7 @@ func (m *Machine) onLost(e Lost) {
 
 func (m *Machine) finishTurn(i int, due, now int64) {
 	a := &m.agents[i]
-	delete(m.owed, a.prompt)
+	delete(m.owed, firstLine(a.prompt))
 	if a.history {
 		m.finishHistoryTurn(i, due, now)
 		return

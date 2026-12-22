@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"harnessbench/loadgen/codec"
+	"harnessbench/loadgen/core"
 	"io"
 	"net"
 	"net/http"
@@ -20,13 +22,13 @@ import (
 )
 
 type request struct {
-	ev      responses.Evidence
+	ev      core.Evidence
 	arrived time.Time
 	headers time.Time
 	ended   time.Time
 }
 
-type answerFunc func(ev responses.Evidence, responseID string) responses.Reply
+type answerFunc func(ev core.Evidence, responseID string) codec.Reply
 
 type fakeModel struct {
 	t      *testing.T
@@ -58,12 +60,13 @@ func newFakeModel(t *testing.T, answer answerFunc, gate chan struct{}) *fakeMode
 }
 
 func (m *fakeModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	ev, err := responses.Scan(r.Body)
+	scanned, err := responses.Codec{}.Scan(r.Body)
 	if err != nil {
 		m.t.Errorf("scan request: %v", err)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	ev := scanned.Latest()
 	m.mu.Lock()
 	index := len(m.reqs)
 	m.reqs = append(m.reqs, request{ev: ev, arrived: time.Now()})
@@ -76,7 +79,7 @@ func (m *fakeModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	id := fmt.Sprintf("r%d", index+1)
 	events := replyEvents(m.answer(ev, id))
-	for _, kv := range responses.Header(id) {
+	for _, kv := range (responses.Codec{}).Header(id) {
 		w.Header().Set(kv[0], kv[1])
 	}
 	w.WriteHeader(http.StatusOK)
@@ -138,12 +141,12 @@ func (m *fakeModel) caFile(t *testing.T) string {
 }
 
 func toolThenAnswer(cmd string) answerFunc {
-	return func(ev responses.Evidence, responseID string) responses.Reply {
+	return func(ev core.Evidence, responseID string) codec.Reply {
 		if len(ev.Results) == 0 {
 			args, _ := json.Marshal(map[string]string{"cmd": cmd})
-			return responses.Reply{ResponseID: responseID, ToolName: "Bash", Arguments: string(args)}
+			return codec.Reply{ResponseID: responseID, ToolName: "Bash", Arguments: string(args)}
 		}
-		return responses.Reply{ResponseID: responseID, Text: "done"}
+		return codec.Reply{ResponseID: responseID, Text: "done"}
 	}
 }
 
@@ -297,7 +300,7 @@ func (p *nullProc) wait() int {
 	return p.code
 }
 
-func replyEvents(r responses.Reply) [][]byte {
+func replyEvents(r codec.Reply) [][]byte {
 	s := responses.NewStream(r)
 	events := make([][]byte, s.Len())
 	for k := range events {

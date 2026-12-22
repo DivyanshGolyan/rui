@@ -116,6 +116,11 @@ def environment(home):
     return env
 
 
+def harness_programs(manifest, values):
+    return [os.path.realpath(word) if os.sep in word else word
+            for word in fill(manifest.get('harness_programs', []), values)]
+
+
 def version_of(manifest, values, env):
     argv = fill(manifest['version_command'], values)
     try:
@@ -193,8 +198,9 @@ def kill_leftovers(before):
 
 
 class Run:
-    def __init__(self, box_kind, root, out, header, values, env, say):
+    def __init__(self, box_kind, root, out, header, values, env, say, programs=()):
         self.kind, self.root, self.out, self.say = box_kind, root, out, say
+        self.programs = programs
         self.header, self.values, self.env = header, values, env
         self.agents = header['agents']
         self.events = queue.Queue()
@@ -304,7 +310,8 @@ class Run:
                 raise Invalid('no CPU outside the box for the load generator')
             box.set_affinity(self.loadgen.proc.pid, self.generator_cpus)
             box.set_affinity(os.getpid(), self.generator_cpus)
-        self.sampler = sample.Sampler(self.out / 'samples.ndjson', adapter, (self.loadgen.proc.pid,), self.group)
+        self.sampler = sample.Sampler(self.out / 'samples.ndjson', adapter, (self.loadgen.proc.pid,), self.group,
+                                      self.programs)
 
     def drive(self, argv):
         listening = self.start()
@@ -575,7 +582,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
 
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     before = own_descendants()
-    session = Run(box_kind, root, out, header, values, env, say)
+    session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values))
     drain_fault = None
     try:
         try:

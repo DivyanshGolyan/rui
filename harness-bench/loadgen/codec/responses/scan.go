@@ -5,31 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"harnessbench/loadgen/codec"
+	"harnessbench/loadgen/core"
 )
-
-type Evidence struct {
-	UserText string
-	Results  []Result
-	Bytes    int
-}
-
-type Result struct {
-	CallID string
-	Output string
-}
-
-func Scan(body io.Reader) (Evidence, error) {
-	counted := &countingReader{r: body}
-	s := requestScan{dec: json.NewDecoder(counted)}
-	if err := s.object(); err != nil {
-		return Evidence{}, err
-	}
-	if _, err := io.Copy(io.Discard, counted); err != nil {
-		return Evidence{}, fmt.Errorf("read request body: %w", err)
-	}
-	s.ev.Bytes = int(counted.n)
-	return s.ev, nil
-}
 
 type item struct {
 	Type    string          `json:"type"`
@@ -39,127 +18,96 @@ type item struct {
 	Output  json.RawMessage `json:"output"`
 }
 
-type part struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
-
-type countingReader struct {
-	r io.Reader
-	n int64
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
-}
-
 type requestScan struct {
-	dec      *json.Decoder
-	ev       Evidence
+	req      codec.Request
 	sawInput bool
 	sawUser  bool
 }
 
-func (s *requestScan) object() error {
-	if err := s.delim('{'); err != nil {
-		return fmt.Errorf("request body is not a JSON object: %w", err)
+func (Codec) Scan(body io.Reader) (codec.Request, error) {
+	var s requestScan
+	n, err := codec.ReadObject(body, s.field)
+	s.req.Bytes, s.req.Object = n, err == nil
+	switch {
+	case err != nil:
+	case !s.sawInput:
+		err = errors.New("request body has no input array")
+	case !s.sawUser:
+		err = errors.New("request has no user item")
 	}
-	for s.dec.More() {
-		key, err := s.dec.Token()
-		if err != nil {
-			return fmt.Errorf("request body: %w", err)
-		}
-		if key != "input" {
-			var skipped json.RawMessage
-			if err := s.dec.Decode(&skipped); err != nil {
-				return fmt.Errorf("request body: %w", err)
-			}
-			continue
-		}
+	return s.req, err
+}
+
+func (s *requestScan) field(key string, dec *json.Decoder) error {
+	switch key {
+	case "input":
 		if s.sawInput {
 			return errors.New("request body has two input arrays")
 		}
 		s.sawInput = true
-		if err := s.input(); err != nil {
-			return err
-		}
+		return s.input(dec)
+	case "model":
+		return codec.Field(dec, key, &s.req.Model)
+	case "stream":
+		return codec.Field(dec, key, &s.req.Stream)
+	case "tools":
+		var tools []json.RawMessage
+		err := codec.Field(dec, key, &tools)
+		s.req.Tools = len(tools)
+		return err
+	case "instructions":
+		var raw json.RawMessage
+		err := codec.Field(dec, key, &raw)
+		s.req.System = append(s.req.System, raw)
+		return err
 	}
-	if err := s.delim('}'); err != nil {
-		return fmt.Errorf("request body: %w", err)
-	}
-	if !s.sawInput {
-		return errors.New("request body has no input array")
-	}
-	if !s.sawUser {
-		return errors.New("request has no user item")
-	}
-	return nil
+	return codec.Skip(dec)
 }
 
-func (s *requestScan) input() error {
-	tok, err := s.dec.Token()
+func (s *requestScan) input(dec *json.Decoder) error {
+	tok, err := dec.Token()
 	if err != nil {
 		return fmt.Errorf("input: %w", err)
 	}
 	if tok != json.Delim('[') {
 		return errors.New("input is not an array")
 	}
-	for i := 0; s.dec.More(); i++ {
+	for i := 0; dec.More(); i++ {
 		var it item
-		if err := s.dec.Decode(&it); err != nil {
+		if err := dec.Decode(&it); err != nil {
 			return fmt.Errorf("input item %d: %w", i, err)
 		}
 		if err := s.add(it); err != nil {
 			return fmt.Errorf("input item %d: %w", i, err)
 		}
 	}
-	return s.delim(']')
+	return codec.Delim(dec, ']')
 }
 
 func (s *requestScan) add(it item) error {
 	switch {
 	case it.Role == "user":
-		text, err := firstInputText(it.Content)
+		texts, err := codec.Texts(it.Content)
 		if err != nil {
-			return err
+			return fmt.Errorf("user content: %w", err)
 		}
-		s.ev.UserText = text
-		s.ev.Results = nil
+		if len(texts) == 0 {
+			texts = []string{""}
+		}
+		for _, text := range texts {
+			s.req.Parts = append(s.req.Parts, core.Part{Text: text})
+		}
 		s.sawUser = true
+	case it.Role == "system" || it.Role == "developer":
+		s.req.System = append(s.req.System, it.Content)
 	case it.Type == "function_call_output":
 		output, err := outputString(it.Output)
 		if err != nil {
 			return err
 		}
-		s.ev.Results = append(s.ev.Results, Result{CallID: it.CallID, Output: output})
+		s.req.Parts = append(s.req.Parts, core.Part{Result: &core.Result{CallID: it.CallID, Output: output}})
 	}
 	return nil
-}
-
-func (s *requestScan) delim(want json.Delim) error {
-	tok, err := s.dec.Token()
-	if err != nil {
-		return err
-	}
-	if tok != want {
-		return fmt.Errorf("expected %q, found %v", want, tok)
-	}
-	return nil
-}
-
-func firstInputText(content json.RawMessage) (string, error) {
-	var parts []part
-	if err := json.Unmarshal(content, &parts); err != nil {
-		return "", fmt.Errorf("user content: %w", err)
-	}
-	for _, p := range parts {
-		if p.Type == "input_text" {
-			return p.Text, nil
-		}
-	}
-	return "", nil
 }
 
 func outputString(raw json.RawMessage) (string, error) {

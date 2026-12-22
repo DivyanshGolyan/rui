@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"harnessbench/loadgen/clock"
+	"harnessbench/loadgen/codec"
 	"harnessbench/loadgen/core"
 	"harnessbench/loadgen/users"
 )
@@ -21,7 +22,10 @@ type (
 		err    error
 	}
 	requestEvent struct {
-		req    core.Request
+		parts  []core.Part
+		bytes  int
+		now    int64
+		detail func() string
 		answer chan core.Reply
 	}
 	replyDone struct {
@@ -49,6 +53,7 @@ type (
 type driver struct {
 	plan    *core.Plan
 	prof    *core.Profile
+	codec   codec.Codec
 	mach    *core.Machine
 	planDir string
 	harness string
@@ -73,6 +78,10 @@ type driver struct {
 	userRows []*userRow
 	byTurn   map[[2]int]*userRow
 	lv       *levelRun
+	aux      []auxRow
+	auxCount map[string]int
+	auxIDs   atomic.Int64
+	detail   func() string
 	drainBy  atomic.Int64
 
 	drained                            bool
@@ -107,12 +116,16 @@ func (d *driver) handle(e any) {
 		d.runnerFail("runner closed stdin before seal")
 	case attachedEvent:
 		d.attached(e)
+	case auxEvent:
+		d.auxCall(e)
 	case requestEvent:
 		n := len(d.calls)
-		d.apply(d.mach.Step(e.req), e.answer)
+		d.detail = e.detail
+		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), e.answer)
 		if d.lv != nil && len(d.calls) > n {
-			d.lv.received(d.calls[n], e.req.Now)
+			d.lv.received(d.calls[n], e.now)
 		}
+		d.detail = nil
 	case openedEvent:
 		d.opened(e)
 	case windowEvent:
@@ -358,7 +371,11 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			d.drainedNs = e.At
 			d.drainIfReady()
 		case core.Fail:
-			d.fail(failureFrom(e.Failure))
+			f := failureFrom(e.Failure)
+			if f.Phase == "request" && d.detail != nil {
+				f.Reason += ": " + d.detail()
+			}
+			d.fail(f)
 		default:
 			d.fail(failure{Phase: "internal", Reason: fmt.Sprintf("unexpected effect %T", eff)})
 		}
@@ -436,7 +453,7 @@ func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 		EndNs:         d.endNs,
 		DrainedNs:     d.drainedNs,
 		Calls:         len(d.calls),
-		AuxCalls:      0,
+		AuxCalls:      len(d.aux),
 	}
 	if fo != nil {
 		rf.Failure = fo
@@ -452,7 +469,7 @@ func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 		}
 		rf.Levels = d.lv.measured
 	}
-	err := writeLedger(d.out, d.calls, d.userRows, rf)
+	err := writeLedger(d.out, d.calls, d.userRows, d.aux, rf)
 	if d.client != nil {
 		if cerr := d.client.Close(); cerr != nil {
 			fmt.Fprintf(d.stderr, "loadgen run: close users: %v\n", cerr)

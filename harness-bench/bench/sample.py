@@ -10,7 +10,8 @@ from bench.ledger import NS
 
 GROUPS = ('adapter', 'harness', 'commands')
 RULE = ('adapter is the process the box started; harness is every other process alive when the first level started, '
-        'or running the same executable as one of those; commands are all the rest')
+        'or running the same executable as one of those or a program in the manifest\'s harness_programs; '
+        'commands are all the rest')
 TICKS = os.sysconf('SC_CLK_TCK')
 SAMPLE_NS = NS
 EVENTS_WAIT_S = 0.1
@@ -60,12 +61,13 @@ def descendants(table, root):
     return found
 
 
-def classify(processes, adapter, harness_pids, harness_exes):
+def classify(processes, adapter, harness_pids, harness_exes, harness_programs=()):
     groups = {name: [] for name in GROUPS}
     for process in processes:
         if process.pid == adapter:
             groups['adapter'].append(process)
-        elif harness_pids is None or process.pid in harness_pids or process.exe and process.exe in harness_exes:
+        elif (harness_pids is None or process.pid in harness_pids or process.exe and process.exe in harness_exes
+              or process.exe in harness_programs or os.path.basename(process.exe) in harness_programs):
             groups['harness'].append(process)
         else:
             groups['commands'].append(process)
@@ -142,8 +144,9 @@ def cgroup_sample(group):
 
 
 class Sampler:
-    def __init__(self, path, adapter, excluded=(), group=None):
+    def __init__(self, path, adapter, excluded=(), group=None, harness_programs=()):
         self.adapter, self.excluded, self.group = adapter, set(excluded), group
+        self.harness_programs = set(harness_programs)
         self.rows = []
         self.harness_pids, self.harness_exes = None, set()
         self.oom_kills = 0
@@ -175,7 +178,8 @@ class Sampler:
             row = {'t_ns': time.monotonic_ns()}
             if mark:
                 row['mark'] = mark
-            groups = classify(self.processes(), self.adapter, self.harness_pids, self.harness_exes)
+            groups = classify(self.processes(), self.adapter, self.harness_pids, self.harness_exes,
+                              self.harness_programs)
             if not any(groups.values()):
                 return None
             if self.group:
