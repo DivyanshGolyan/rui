@@ -518,6 +518,7 @@ pub const TestingStoreOptions = struct {
     lanes: u8 = 1,
 };
 
+pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
 
 pub fn interruptMysqlGroup(storage: *Store) !void {
