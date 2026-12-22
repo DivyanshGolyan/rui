@@ -21,6 +21,7 @@ pub const Line = struct {
     tone: Tone,
     words: []const u8,
     clock: Clock,
+    next_ms: ?u64 = null,
     call: ?Call = null,
 };
 
@@ -71,6 +72,22 @@ pub fn of(words: *[max_words_bytes]u8, state: *const WorkState, operation: ?u64,
     if (state.* == .retrying and state.retrying.due_at_ms <= now_ms) return of(words, &state.asOf(now_ms), null, now_ms);
     if (state.* == .stopping) return stopping;
     const look = looks.get(state.*) orelse return null;
+    const timing: struct { clock: Clock, next_ms: ?u64 } = switch (state.*) {
+        .retrying => |retry| retry: {
+            const seconds = std.math.divCeil(u64, retry.due_at_ms - now_ms, ms_per_s) catch unreachable;
+            break :retry .{
+                .clock = .{ .retry = .{ .attempt = retry.attempt, .seconds = seconds } },
+                .next_ms = duration_text.nextCountdownMs(retry.due_at_ms, seconds),
+            };
+        },
+        else => elapsed: {
+            const seconds = now_ms / ms_per_s -| state.since();
+            break :elapsed .{
+                .clock = .{ .elapsed = seconds },
+                .next_ms = duration_text.nextElapsedMs(state.since(), seconds, .pair),
+            };
+        },
+    };
     return .{
         .mark = markOf(state.*, look),
         .tone = look.tone,
@@ -80,10 +97,8 @@ pub fn of(words: *[max_words_bytes]u8, state: *const WorkState, operation: ?u64,
             .retrying => |*retry| if (failure_class.rateLimited(retry.cause.slice())) rate_limited else look.words,
             else => look.words,
         },
-        .clock = switch (state.*) {
-            .retrying => |retry| .{ .retry = .{ .attempt = retry.attempt, .seconds = std.math.divCeil(u64, retry.due_at_ms - now_ms, ms_per_s) catch unreachable } },
-            else => .{ .elapsed = now_ms / ms_per_s -| state.since() },
-        },
+        .clock = timing.clock,
+        .next_ms = timing.next_ms,
         .call = if (state.* == .bash and operation != null and state.bash.call != null) .{ .operation = operation.?, .ordinal = state.bash.call.? } else null,
     };
 }
@@ -243,6 +258,35 @@ test "a retry counts down whole seconds to its due time and never shows zero bef
     for ([_]struct { u64, u64 }{ .{ 1, 1 }, .{ 999, 1 }, .{ 1_000, 1 }, .{ 1_001, 2 }, .{ 17_200, 18 }, .{ 18_000, 18 } }) |case| {
         const state: WorkState = .{ .retrying = .{ .since = test_now_s - 1, .due_at_ms = test_now_ms + case[0], .cause = .{}, .attempt = 1 } };
         try std.testing.expectEqual(case[1], of(&test_words, &state, null, test_now_ms).?.clock.retry.seconds);
+    }
+}
+
+test "work clock deadlines match the first change of the displayed duration" {
+    const Case = struct { now: u64, state: WorkState, next: ?u64 };
+    const retry: WorkState = .{ .retrying = .{ .since = 1, .due_at_ms = 10_325, .attempt = 1, .cause = .{} } };
+    for ([_]Case{
+        .{ .now = 8_901, .state = .{ .working = .{ .since = 1 } }, .next = 9_000 },
+        .{ .now = 8_901, .state = .{ .working = .{ .since = 10 } }, .next = 11_000 },
+        .{ .now = 59_999, .state = .{ .bash = .{ .since = 0, .call = 1, .description = null, .running = 1, .approvals = 0 } }, .next = 60_000 },
+        .{ .now = 61_000, .state = .{ .pending = .{ .since = 1 } }, .next = 62_000 },
+        .{ .now = 7_504_999, .state = .{ .approval = .{ .since = 3 } }, .next = 7_563_000 },
+        .{ .now = 86_405_000, .state = .{ .working = .{ .since = 2 } }, .next = 90_002_000 },
+        .{ .now = 1_000 * 86_400_000, .state = .{ .working = .{ .since = 0 } }, .next = null },
+        .{ .now = 8_325, .state = retry, .next = 9_325 },
+        .{ .now = 9_324, .state = retry, .next = 9_325 },
+        .{ .now = 9_325, .state = retry, .next = 10_325 },
+        .{ .now = 10_325, .state = retry, .next = 11_000 },
+        .{ .now = 1_500, .state = .{ .retrying = .{ .since = 1, .due_at_ms = 7_503_325, .attempt = 1, .cause = .{} } }, .next = 4_325 },
+        .{ .now = 1_000, .state = .{ .stopping = .{ .since = 1 } }, .next = null },
+    }) |case| {
+        const line = of(&test_words, &case.state, null, case.now).?;
+        try std.testing.expectEqual(case.next, line.next_ms);
+        if (case.next) |at| {
+            const text = try std.testing.allocator.dupe(u8, try conversation(case.state, case.now));
+            defer std.testing.allocator.free(text);
+            try std.testing.expectEqualStrings(text, try conversation(case.state, at - 1));
+            try std.testing.expect(!std.mem.eql(u8, text, try conversation(case.state, at)));
+        }
     }
 }
 

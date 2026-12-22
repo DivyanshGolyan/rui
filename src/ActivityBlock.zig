@@ -48,6 +48,7 @@ const CallHit = struct { rows: usize, operation: u64 };
 view: View = .{},
 note_drawn: bool = false,
 call_hit: ?CallHit = null,
+drawn_clock: ?struct { row: u16, at_ms: u64 } = null,
 
 pub fn present(self: *Self, view: View) void {
     self.view = view;
@@ -189,6 +190,7 @@ fn draw(raw: *anyopaque, frame: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.S
     const self: *Self = @ptrCast(@alignCast(raw));
     const ctx = frame.withWidthMethod(self.view.method);
     self.call_hit = null;
+    self.drawn_clock = null;
     const max = ctx.max.size();
     const kept = self.plan(max.height, max.width);
     self.note_drawn = kept.queued_note_rows != 0;
@@ -294,10 +296,12 @@ fn fill(document: *BubbleDocument, text: []const u8) !void {
     try document.prepare();
 }
 
-fn printFitted(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, row: u16, column: u16, fitted: anytype, words: vaxis.Style, width: u16) void {
+fn printFitted(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, row: u16, column: u16, fitted: anytype, words: vaxis.Style, width: u16) void {
     var at = Chip.print(surface, ctx, column, row, fitted.words.kept, words, width);
     at = Chip.print(surface, ctx, at, row, fitted.words.mark, words, width);
+    if (fitted.clock.len == 0) return;
     _ = Chip.print(surface, ctx, at, row, fitted.clock, self.view.styles.quiet, width);
+    if (self.view.work.?.next_ms) |ms| self.drawn_clock = .{ .row = row, .at_ms = ms };
 }
 
 fn style(self: *const Self, value: session_view.Style) vaxis.Style {

@@ -42,6 +42,7 @@ first: usize = 0,
 caps: Caps = .{ .width = .unicode },
 stopping: ToolsStopping = .{},
 now_s: u64 = 0,
+next_ms: ?u64 = null,
 userdata: ?*anyopaque = null,
 on_stop: ?*const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void = null,
 hover: Hover = .{},
@@ -154,6 +155,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const footer = layout.footer and shown.len != 0 and ctx.max.height.? > 1;
     const height: u16 = @intCast(@min(shown.len, ctx.max.height.? - @as(u16, @intFromBool(footer))));
     self.clearTargets();
+    self.next_ms = null;
     const plain = widget_style.of(self.caps, .{});
     const quiet = widget_style.of(self.caps, .{ .colour = .quiet });
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = height + @as(u16, @intFromBool(footer)) });
@@ -181,7 +183,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         if (layout.ages) {
             const age_end = layout.names + stop_gap + age_width;
             var age_buffer: [duration_text.max_one_bytes]u8 = undefined;
-            const age = try ctx.arena.dupe(u8, duration_text.one(&age_buffer, self.now_s -| row.since));
+            const seconds = self.now_s -| row.since;
+            const age = try ctx.arena.dupe(u8, duration_text.one(&age_buffer, seconds));
+            if (duration_text.nextElapsedMs(row.since, seconds, .single)) |ms| self.next_ms = @min(self.next_ms orelse ms, ms);
             const right = line.child(.{ .x_off = @intCast(age_end - age.len) });
             _ = right.printSegment(.{ .text = age, .style = faint }, .{ .wrap = .none });
         }

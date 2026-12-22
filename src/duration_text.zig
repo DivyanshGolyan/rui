@@ -26,13 +26,36 @@ pub fn one(buffer: *[max_one_bytes]u8, seconds: u64) []const u8 {
     return std.fmt.bufPrint(buffer, "{d}{c}", .{ @min(seconds / unit.seconds, max_count), unit.suffix }) catch unreachable;
 }
 
+fn smaller(unit: Unit) Unit {
+    for (units, 0..) |candidate, index| {
+        if (candidate.suffix == unit.suffix) return units[@min(index + 1, units.len - 1)];
+    }
+    unreachable;
+}
+
+pub fn nextElapsedMs(since: u64, seconds: u64, precision: enum { single, pair }) ?u64 {
+    const unit = largest(seconds);
+    const step = switch (precision) {
+        .single => unit.seconds,
+        .pair => smaller(unit).seconds,
+    };
+    if (seconds / step >= max_seconds / step) return null;
+    const next = (seconds / step + 1) * step;
+    return std.math.mul(u64, since +| next, std.time.ms_per_s) catch null;
+}
+
+pub fn nextCountdownMs(due_at_ms: u64, seconds: u64) u64 {
+    const shown = @min(seconds, max_seconds);
+    const step = smaller(largest(shown)).seconds;
+    const below = shown / step * step - 1;
+    return due_at_ms - below * std.time.ms_per_s;
+}
+
 pub fn two(buffer: *[max_two_bytes]u8, total: u64) []const u8 {
     const seconds = @min(total, max_seconds);
     const unit = largest(seconds);
     if (unit.suffix == 's') return one(buffer[0..max_one_bytes], seconds);
-    const next = for (units, 0..) |candidate, index| {
-        if (candidate.suffix == unit.suffix) break units[index + 1];
-    } else unreachable;
+    const next = smaller(unit);
     const rest = seconds % unit.seconds / next.seconds;
     if (rest == 0) return one(buffer[0..max_one_bytes], seconds);
     return std.fmt.bufPrint(buffer, "{d}{c} {d}{c}", .{ seconds / unit.seconds, unit.suffix, rest, next.suffix }) catch unreachable;
