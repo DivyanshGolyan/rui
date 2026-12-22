@@ -1526,7 +1526,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, mcp
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
         const corpus_pending = index_corpus and outcome != .terminate and
-            catchUpCorpus(run.shared.store, &corpus_through);
+            catchUpCorpus(run, &corpus_through);
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
             .wait => |kind| switch (waitForWork(run, reactor, mcp_calls, kind, drain_wait_ms, corpus_pending, &heap_release, &measurement)) {
@@ -1576,12 +1576,12 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Ca
     return .waited;
 }
 
-fn catchUpCorpus(store: *store_module.Store, through: *?u64) bool {
-    const generation = store.commitGeneration();
+fn catchUpCorpus(run: *Run, through: *?u64) bool {
+    const generation = run.shared.store.commitGeneration();
     if (through.* == generation) return false;
-    const pending = store.catchUpCorpus() catch |err| pending: {
-        if (err != error.StoreFenced) stderr.print("rui: session search indexing paused: {s}\n", .{@errorName(err)});
-        break :pending false;
+    const pending = run.shared.store.catchUpCorpus() catch |err| {
+        run.shared.lifecycle.fenceDispatch("session search indexing", err);
+        return false;
     };
     if (!pending) through.* = generation;
     return pending;
@@ -7476,6 +7476,32 @@ test "Session mail owner exit reports a failed parked round through the delivery
     var members = storage.mailState().pairs.members.valueIterator();
     while (members.next()) |entry| try std.testing.expect(entry.state != .serving);
     try std.testing.expectEqual(0, try testing.queryU64(&storage, delivered, .{}));
+}
+
+test "a search indexing failure fences dispatch with its own error as the cause" {
+    const HostDiagnostics = @import("HostDiagnostics.zig");
+    const testing = store_module.testing;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, io);
+    defer storage.close() catch unreachable;
+    var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, undefined);
+    var writer = try HostDiagnostics.open(io, tmp.dir, HostDiagnostics.default_cap_bytes);
+    defer writer.close();
+    host.lifecycle.attachDiagnostics(&writer);
+    var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
+    try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
+    var through: ?u64 = null;
+    try std.testing.expect(!catchUpCorpus(&dispatch, &through));
+    try std.testing.expect(host.lifecycle.stopping());
+    var buffer: [4096]u8 = undefined;
+    const line = try tmp.dir.readFile(io, "diagnostics/host-1.jsonl", &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"phase\":\"session search indexing\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "\"detail\":\"CorruptStore\"") != null);
 }
 
 test "a child result parked behind a slow sync reaches its parent on the loop's next poll after an unrelated turn" {
