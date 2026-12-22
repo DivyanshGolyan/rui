@@ -872,16 +872,14 @@ fn draftCheckWords(result: anyerror!DraftCheckOutcome, out: *[max_check_words]u8
         },
     };
     var report: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
-    return switch (observed.request) {
-        .untried => listing,
-        .accepted => std.fmt.bufPrint(out, "{s} Test request accepted.", .{listing}) catch unreachable,
-        .no_answer => std.fmt.bufPrint(out, "{s} No answer to the test request.", .{listing}) catch unreachable,
+    const request = observed.request orelse return listing;
+    const codec = @tagName(request.codec);
+    return switch (request.answer) {
+        .accepted => std.fmt.bufPrint(out, "{s} {s} test request accepted.", .{ listing, codec }) catch unreachable,
+        .no_answer => std.fmt.bufPrint(out, "{s} No answer to the {s} test request.", .{ listing, codec }) catch unreachable,
         .rejected => |rejected| rejected: {
             const line = rejected.report.joined(&report);
-            break :rejected if (line.len == 0)
-                std.fmt.bufPrint(out, "{s} Provider refused the test request (HTTP {d}).", .{ listing, rejected.status }) catch unreachable
-            else
-                std.fmt.bufPrint(out, "{s} Provider refused the test request (HTTP {d}): {s}", .{ listing, rejected.status, line }) catch unreachable;
+            break :rejected std.fmt.bufPrint(out, "{s} Provider refused the {s} test request (HTTP {d}){s}{s}", .{ listing, codec, rejected.status, if (line.len == 0) "." else ": ", line }) catch unreachable;
         },
     };
 }
@@ -3064,7 +3062,7 @@ test "Connection draft Test settlement preserves the current form ticket" {
     try std.testing.expectEqual(@as(?u64, null), page.requests.check);
 }
 
-test "Connection draft Test words name the listing, then what the provider said to the test request" {
+test "Connection draft Test words name the listing, the codec and what the provider said" {
     var out: [max_check_words]u8 = undefined;
     const refusal = @import("failure_report.zig").Report.ofMessage("`input[3]` did not match any supported type");
     const cases = [_]struct { result: anyerror!DraftCheckOutcome, words: ?[]const u8 }{
@@ -3072,12 +3070,12 @@ test "Connection draft Test words name the listing, then what the provider said 
         .{ .result = .invalid, .words = "Review the connection settings and try again." },
         .{ .result = .{ .observed = .{ .listing = .unlisted } }, .words = "No model list to check. Enter a model ID manually." },
         .{ .result = .{ .observed = .{ .listing = .{ .failed = .unauthorized } } }, .words = "Model list request rejected (401 or 403)." },
-        .{ .result = .{ .observed = .{ .listing = .available, .request = .accepted } }, .words = "Model list available. Test request accepted." },
-        .{ .result = .{ .observed = .{ .listing = .{ .failed = .not_found }, .request = .no_answer } }, .words = "Model list address returned 404. Enter a model ID manually. No answer to the test request." },
-        .{ .result = .{ .observed = .{ .listing = .available, .request = .{ .rejected = .{ .status = 401, .report = .{} } } } }, .words = "Model list available. Provider refused the test request (HTTP 401)." },
+        .{ .result = .{ .observed = .{ .listing = .available, .request = .{ .codec = .@"anthropic-messages/1", .answer = .accepted } } }, .words = "Model list available. anthropic-messages/1 test request accepted." },
+        .{ .result = .{ .observed = .{ .listing = .{ .failed = .not_found }, .request = .{ .codec = .@"open-responses/1", .answer = .no_answer } } }, .words = "Model list address returned 404. Enter a model ID manually. No answer to the open-responses/1 test request." },
+        .{ .result = .{ .observed = .{ .listing = .available, .request = .{ .codec = .@"open-responses/1", .answer = .{ .rejected = .{ .status = 401, .report = .{} } } } } }, .words = "Model list available. Provider refused the open-responses/1 test request (HTTP 401)." },
         .{
-            .result = .{ .observed = .{ .listing = .available, .request = .{ .rejected = .{ .status = 400, .report = refusal } } } },
-            .words = "Model list available. Provider refused the test request (HTTP 400): `input[3]` did not match any supported type",
+            .result = .{ .observed = .{ .listing = .available, .request = .{ .codec = .@"open-responses/1", .answer = .{ .rejected = .{ .status = 400, .report = refusal } } } } },
+            .words = "Model list available. Provider refused the open-responses/1 test request (HTTP 400): `input[3]` did not match any supported type",
         },
     };
     for (cases) |case| {

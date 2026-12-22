@@ -5,14 +5,14 @@ const secrets = @import("secret_value.zig");
 const max_report_bytes = @import("outcome_code.zig").max_report_bytes;
 
 pub const max_document_bytes = @import("host_settings.zig").max_document_bytes;
-const magic = "RuiCheck2";
+const magic = "RuiCheck3";
 pub const prefix_bytes = magic.len + 4 + 2;
-const reply_head_bytes = 1 + 1 + 2 + 2;
+const reply_head_bytes = 1 + 1 + 2 + 2 + 1;
 pub const max_reply_bytes = reply_head_bytes + max_report_bytes;
 
 pub const Result = struct {
     listing: Listing,
-    request: Request = .untried,
+    request: ?Request = null,
 };
 
 pub const Listing = union(enum) {
@@ -22,8 +22,12 @@ pub const Listing = union(enum) {
     failed: protocol.ModelRefreshCause,
 };
 
-pub const Request = union(enum) {
-    untried,
+pub const Request = struct {
+    codec: protocol.Codec,
+    answer: Answer,
+};
+
+pub const Answer = union(enum) {
     accepted,
     no_answer,
     rejected: Rejection,
@@ -118,7 +122,7 @@ const Report = enum(u8) {
         };
     }
 
-    fn outcome(self: Report, request: Request) Outcome {
+    fn outcome(self: Report, request: ?Request) Outcome {
         return switch (self) {
             .invalid => .invalid,
             .credential_unavailable => .credential_unavailable,
@@ -142,23 +146,20 @@ const RequestReport = enum(u8) {
 };
 
 pub fn encodeReply(answer: Outcome, out: *[max_reply_bytes]u8) []const u8 {
-    const request: Request = switch (answer) {
-        .observed => |result| result.request,
-        .invalid, .credential_unavailable => .untried,
-    };
+    const request = if (answer == .observed) answer.observed.request else null;
     out[0] = @backingInt(Report.of(answer));
-    out[1] = @backingInt(@as(RequestReport, switch (request) {
-        .untried => .untried,
+    out[1] = @backingInt(@as(RequestReport, if (request) |sent| switch (sent.answer) {
         .accepted => .accepted,
         .no_answer => .no_answer,
         .rejected => .rejected,
-    }));
+    } else .untried));
+    out[6] = if (request) |sent| @backingInt(sent.codec) else 255;
     var line: []const u8 = "";
     var status: u16 = 0;
-    if (request == .rejected) {
-        status = request.rejected.status;
-        line = request.rejected.report.joined(out[reply_head_bytes..][0..max_report_bytes]);
-    }
+    if (request) |sent| if (sent.answer == .rejected) {
+        status = sent.answer.rejected.status;
+        line = sent.answer.rejected.report.joined(out[reply_head_bytes..][0..max_report_bytes]);
+    };
     std.mem.writeInt(u16, out[2..4], status, .little);
     std.mem.writeInt(u16, out[4..6], @intCast(line.len), .little);
     return out[0 .. reply_head_bytes + line.len];
@@ -173,9 +174,14 @@ pub fn decodeReply(bytes: []const u8) error{InvalidConnectionCheckReply}!Outcome
     if (bytes.len != reply_head_bytes + @as(usize, length)) return error.InvalidConnectionCheckReply;
     const line = bytes[reply_head_bytes..];
     if (kind != .rejected and (status != 0 or length != 0)) return error.InvalidConnectionCheckReply;
-    if ((listing == .invalid or listing == .credential_unavailable) and kind != .untried) return error.InvalidConnectionCheckReply;
-    const request: Request = switch (kind) {
-        .untried => .untried,
+    if (kind == .untried) {
+        if (bytes[6] != 255) return error.InvalidConnectionCheckReply;
+        return listing.outcome(null);
+    }
+    if (listing == .invalid or listing == .credential_unavailable) return error.InvalidConnectionCheckReply;
+    const codec = std.enums.fromInt(protocol.Codec, bytes[6]) orelse return error.InvalidConnectionCheckReply;
+    const answer: Answer = switch (kind) {
+        .untried => unreachable,
         .accepted => .accepted,
         .no_answer => .no_answer,
         .rejected => rejected: {
@@ -184,15 +190,18 @@ pub fn decodeReply(bytes: []const u8) error{InvalidConnectionCheckReply}!Outcome
             break :rejected .{ .rejected = .{ .status = status, .report = said } };
         },
     };
-    return listing.outcome(request);
+    return listing.outcome(.{ .codec = codec, .answer = answer });
 }
 
 fn expectSameOutcome(expected: Outcome, actual: Outcome) !void {
     try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
     if (expected != .observed) return;
     try std.testing.expectEqual(expected.observed.listing, actual.observed.listing);
-    const sent = expected.observed.request;
-    const got = actual.observed.request;
+    try std.testing.expectEqual(expected.observed.request == null, actual.observed.request == null);
+    const request = expected.observed.request orelse return;
+    try std.testing.expectEqual(request.codec, actual.observed.request.?.codec);
+    const sent = request.answer;
+    const got = actual.observed.request.?.answer;
     try std.testing.expectEqual(std.meta.activeTag(sent), std.meta.activeTag(got));
     if (sent != .rejected) return;
     try std.testing.expectEqual(sent.rejected.status, got.rejected.status);
@@ -206,8 +215,7 @@ test "Draft connection worker reply is bounded and preserves every evidence clas
     var cut: failure_report.Report = .{};
     _ = cut.code.append("invalid_request_error");
     _ = cut.message.append(&long);
-    const requests = [_]Request{
-        .untried,
+    const answers = [_]Answer{
         .accepted,
         .no_answer,
         .{ .rejected = .{ .status = 400, .report = failure_report.Report.ofMessage("`input[3]` did not match any supported type") } },
@@ -215,25 +223,31 @@ test "Draft connection worker reply is bounded and preserves every evidence clas
         .{ .rejected = .{ .status = 400, .report = cut } },
     };
     var buffer: [max_reply_bytes]u8 = undefined;
-    for (std.enums.values(Report)) |wire| for (requests) |request| {
-        if ((wire == .invalid or wire == .credential_unavailable) and request != .untried) continue;
-        const answer = wire.outcome(request);
-        try expectSameOutcome(answer, try decodeReply(encodeReply(answer, &buffer)));
-    };
+    for (std.enums.values(Report)) |wire| {
+        const untried = wire.outcome(null);
+        try expectSameOutcome(untried, try decodeReply(encodeReply(untried, &buffer)));
+        if (wire == .invalid or wire == .credential_unavailable) continue;
+        for (std.enums.values(protocol.Codec)) |codec| for (answers) |answer| {
+            const observed = wire.outcome(.{ .codec = codec, .answer = answer });
+            try expectSameOutcome(observed, try decodeReply(encodeReply(observed, &buffer)));
+        };
+    }
     try std.testing.expectEqual(@as(?Report, null), std.enums.fromInt(Report, 0));
     try std.testing.expectEqual(@as(?Report, null), std.enums.fromInt(Report, 255));
-    const head = encodeReply(Report.available.outcome(.accepted), &buffer);
+    const head = encodeReply(Report.available.outcome(.{ .codec = .@"open-responses/1", .answer = .accepted }), &buffer);
     try std.testing.expectEqual(@as(usize, reply_head_bytes), head.len);
     for ([_][]const u8{
         "",
         head[0..1],
-        &.{ 0, 1, 0, 0, 0, 0 },
-        &.{ @backingInt(Report.available), 0, 0, 0, 0, 0 },
-        &.{ @backingInt(Report.available), @backingInt(RequestReport.accepted), 1, 0, 0, 0 },
-        &.{ @backingInt(Report.available), @backingInt(RequestReport.rejected), 200, 0, 0, 0 },
-        &.{ @backingInt(Report.invalid), @backingInt(RequestReport.accepted), 0, 0, 0, 0 },
-        &.{ @backingInt(Report.available), @backingInt(RequestReport.rejected), 144, 1, 2, 0, 'o' },
-        &.{ @backingInt(Report.available), @backingInt(RequestReport.rejected), 144, 1, 1, 0, '\n' },
+        &.{ 0, 1, 0, 0, 0, 0, 0 },
+        &.{ @backingInt(Report.available), 0, 0, 0, 0, 0, 0 },
+        &.{ @backingInt(Report.available), @backingInt(RequestReport.accepted), 1, 0, 0, 0, 0 },
+        &.{ @backingInt(Report.available), @backingInt(RequestReport.rejected), 200, 0, 0, 0, 0 },
+        &.{ @backingInt(Report.invalid), @backingInt(RequestReport.accepted), 0, 0, 0, 0, 0 },
+        &.{ @backingInt(Report.available), @backingInt(RequestReport.rejected), 144, 1, 2, 0, 0, 'o' },
+        &.{ @backingInt(Report.available), @backingInt(RequestReport.rejected), 144, 1, 1, 0, 0, '\n' },
+        &.{ @backingInt(Report.available), @backingInt(RequestReport.accepted), 0, 0, 0, 0, 255 },
+        &.{ @backingInt(Report.available), @backingInt(RequestReport.untried), 0, 0, 0, 0, 0 },
     }) |bytes| try std.testing.expectError(error.InvalidConnectionCheckReply, decodeReply(bytes));
 }
 
@@ -268,7 +282,7 @@ test "a check request frames a document and pasted key within their bounds, and 
         .{ .magic = magic, .document = max_document_bytes + 1, .key = 0, .want = null },
         .{ .magic = magic, .document = 0, .key = secrets.max_key_bytes + 1, .want = null },
         .{ .magic = "RuiCheck1", .document = 2, .key = 0, .want = null },
-        .{ .magic = "ruiCheck2", .document = 2, .key = 0, .want = null },
+        .{ .magic = "ruiCheck3", .document = 2, .key = 0, .want = null },
     }) |row| {
         var prefix: [prefix_bytes]u8 = undefined;
         @memcpy(prefix[0..magic.len], row.magic);

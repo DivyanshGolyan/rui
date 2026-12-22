@@ -1659,20 +1659,26 @@ pub fn fixtureEndpoint(settings: *const Settings, endpoint: []const u8) bool {
 const SignInRefusal = struct { field: []const u8, why: []const u8 };
 
 fn signInRefusal(settings: *const Settings, served: *const connection.Connection) ?SignInRefusal {
-    var url_buffer: [2048]u8 = undefined;
-    const resolved = connection.resolveEndpoint(served, served.only().?, &url_buffer) catch return .{ .field = "base_url", .why = "does not name a usable endpoint" };
-    switch (served.credential) {
+    const sign_in = switch (served.access()) {
         .key => return if (served.models.list == .chatgpt_plan) .{ .field = "models.list", .why = "chatgpt_plan lists the models of a ChatGPT sign-in, not of a key" } else null,
-        .oauth => |oauth| {
+        .none => return null,
+        .sign_in => |kind| kind,
+    };
+    const format = served.only() orelse return .{ .field = "formats", .why = "a sign-in requires its single Responses format" };
+    var url_buffer: [2048]u8 = undefined;
+    const resolved = connection.resolveEndpoint(served, format, &url_buffer) catch return .{ .field = "base_url", .why = "does not name a usable endpoint" };
+    switch (sign_in) {
+        .plan => {
+            if (format.dialect != .@"openai-responses/3") return .{ .field = "credential", .why = "an oauth sign-in is served only with the openai-responses/3 dialect" };
             if (!std.mem.eql(u8, resolved.url, provider_name.api_endpoint)) return .{ .field = "base_url", .why = "an oauth sign-in is served only at the endpoint Rui's own sign-in uses" };
-            if (!std.mem.startsWith(u8, oauth.token_url, issuer_url)) return .{ .field = "credential", .why = "an oauth sign-in is served only with the token_url of Rui's own sign-in" };
+            if (!std.mem.startsWith(u8, served.credential.oauth.token_url, issuer_url)) return .{ .field = "credential", .why = "an oauth sign-in is served only with the token_url of Rui's own sign-in" };
             if (served.models.list != .chatgpt_plan) return .{ .field = "models.list", .why = "an oauth sign-in lists its models with chatgpt_plan" };
         },
-        .@"openai-device" => {
+        .device => {
+            if (format.dialect != .@"openai-responses/2") return .{ .field = "credential", .why = "an openai-device sign-in is served only with the openai-responses/2 dialect" };
             if (!std.mem.eql(u8, resolved.url, provider_name.managed_endpoint) and !fixtureEndpoint(settings, resolved.url)) return .{ .field = "base_url", .why = "an openai-device sign-in is served only at the endpoint Rui's own device sign-in uses" };
             if (served.models.list != .catalog) return .{ .field = "models.list", .why = "an openai-device sign-in lists its models with catalog" };
         },
-        .none => {},
     }
     return null;
 }

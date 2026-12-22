@@ -412,6 +412,10 @@ pub const SavedConnectionDetail = struct {
     }
 };
 
+fn editableFormat(saved_entry: *const served_connection.Connection) ?served_connection.Endpoint {
+    return if (saved_entry.assign.len == 0) saved_entry.only() else null;
+}
+
 pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: served_connection.Name, allocator: std.mem.Allocator, failure: *start_report.Failure) !?SavedConnectionDetail {
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -422,13 +426,13 @@ pub fn inspectSavedConnection(init: std.process.Init, dir: []const u8, name: ser
     for (settings.connections.entries) |*entry| {
         if (!entry.value.name.eql(name)) continue;
         const revision = try entryRevision(scratch, .{ .object = entry.document });
-        const format = entry.value.only();
+        const format = editableFormat(&entry.value);
         const label = try allocator.dupe(u8, entry.value.label);
         errdefer allocator.free(label);
         return .{
             .name = name,
             .label = label,
-            .request_path = if (format) |endpoint| try .from(endpoint.requestPath()) else null,
+            .request_path = if (entry.value.only()) |endpoint| try .from(endpoint.requestPath()) else null,
             .dialect = if (format) |endpoint| endpoint.dialect else null,
             .catalog_provider = try .from(entry.value.models.catalog_provider orelse ""),
             .base_url = try allocator.dupe(u8, entry.value.base_url),
@@ -646,7 +650,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
             var intended: Connection = .{};
             try intended.endpoint.set(endpoint);
             try intended.key_file.set(path);
-            const entry = try putOpenAiConnection(gpa, document, endpoint, path, failure);
+            const entry = try putOpenAiConnection(gpa, document, &settings.connections, endpoint, path, failure);
             return .{ .write = .{
                 .document = document.*,
                 .check = .{ .name = intent.name, .expected = .{ .entry = try entryRevision(gpa, entry) }, .intended = intended },
@@ -687,7 +691,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         const entry = if (index) |i| edit: {
             const slot = &list.array.items[i];
             slot.object = try slot.object.clone(gpa);
-            if (patch.dialect) |dialect| try putDialect(gpa, slot, dialect, failure);
+            if (patch.dialect) |dialect| try putDialect(gpa, slot, &settings.connections.entries[i].value, dialect, failure);
             if (patch.catalog_provider != .keep) {
                 const models = slot.object.getPtr("models").?;
                 models.object = try models.object.clone(gpa);
@@ -727,14 +731,11 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
     return .{ .write = .{ .document = document.*, .check = check, .key = key } };
 }
 
-fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, dialect: protocol.Codec, failure: *start_report.Failure) !void {
-    const formats = entry.object.get("formats") orelse return invalid(failure, "formats", "this connection has no format to change");
-    if (formats != .array or formats.array.items.len != 1 or formats.array.items[0] != .object)
-        return invalid(failure, "formats", "only a connection with one format can change its request format");
-    const family = formats.array.items[0].object.get("family") orelse .null;
-    if (family != .string or !std.mem.eql(u8, family.string, @tagName(served_connection.codecFamily(dialect))))
+fn putDialect(gpa: std.mem.Allocator, entry: *std.json.Value, prior: *const served_connection.Connection, dialect: protocol.Codec, failure: *start_report.Failure) !void {
+    const editable = editableFormat(prior) orelse return invalid(failure, "formats", "edit multiple formats or assignment rules in Host settings");
+    if (editable.family != served_connection.codecFamily(dialect))
         return invalid(failure, "formats", "a request format changes only within its family; add a new connection for another");
-    var format: std.json.Value = .{ .object = try formats.array.items[0].object.clone(gpa) };
+    var format: std.json.Value = .{ .object = try entry.object.get("formats").?.array.items[0].object.clone(gpa) };
     try put(gpa, &format, "dialect", .{ .string = @tagName(dialect) });
     var list: std.json.Array = .init(gpa);
     try list.append(format);
@@ -1117,11 +1118,16 @@ test "a saved sign-in endpoint resolves back to exactly the admitted URL" {
     }
 }
 
-fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, endpoint: []const u8, key_file: []const u8, failure: *start_report.Failure) !std.json.Value {
+fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, saved_connections: *const served_connection.Connections, endpoint: []const u8, key_file: []const u8, failure: *start_report.Failure) !std.json.Value {
     var list: std.json.Value = .{ .array = if (lookup(document.*, "connections")) |existing| try existing.array.clone() else .init(gpa) };
     var next = try parse(gpa, try openAiConnectionText(gpa, endpoint, key_file), failure);
     if (connectionIndex(list.array.items, "openai")) |index| {
         const prior = list.array.orderedRemove(index);
+        const responses = saved_connections.entries[index].value.endpointFor(.responses) orelse return invalid(failure, "formats", "key setup requires a Responses format on the saved connection");
+        const base = std.mem.cutSuffix(u8, endpoint, responses.requestPath()) orelse return invalid(failure, "formats", "the endpoint must end with the saved Responses path");
+        try put(gpa, &next, "base_url", .{ .string = base });
+        try put(gpa, &next, "formats", prior.object.get("formats").?);
+        try put(gpa, &next, "assign", prior.object.get("assign").?);
         var models = prior.object.get("models").?;
         if (std.mem.eql(u8, models.object.get("list").?.string, "chatgpt_plan")) {
             models.object = try models.object.clone(gpa);
@@ -1141,7 +1147,7 @@ pub fn connectionAssignment(init: std.process.Init, gpa: std.mem.Allocator, dir:
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
     var document = try saved(init, gpa, dir, settings, &failure);
-    _ = try putOpenAiConnection(gpa, &document, connection.endpoint.slice(), connection.key_file.slice(), &failure);
+    _ = try putOpenAiConnection(gpa, &document, &settings.connections, connection.endpoint.slice(), connection.key_file.slice(), &failure);
     return std.fmt.allocPrint(gpa, "connections={s}", .{try encoded(gpa, lookup(document, "connections").?)});
 }
 
@@ -1175,7 +1181,7 @@ fn servedOpenAi(init: std.process.Init, settings: *const hs.Settings, entry: *hs
         const served = &item.value;
         if (!std.mem.eql(u8, served.name.slice(), "openai")) continue;
         var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-        const resolved = served_connection.resolveEndpoint(served, served.only() orelse return error.ConnectionUnserved, &url_buffer) catch return error.ConnectionUnserved;
+        const resolved = served_connection.resolveEndpoint(served, served.endpointFor(.responses) orelse return error.ConnectionUnserved, &url_buffer) catch return error.ConnectionUnserved;
         entry.endpoint = .{};
         try entry.endpoint.?.text.set(resolved.url);
         if (std.meta.activeTag(served.access()) == .none) {
@@ -2471,6 +2477,73 @@ test "the connection form saves the request format it shows, and changes only th
     var expected = (try parse(arena.allocator(), raw_alpha, &failure)).array.items[0];
     try put(arena.allocator(), &expected.object.getPtr("formats").?.array.items[0], "dialect", .{ .string = "open-responses/1" });
     try expectJsonEqual(expected, lookup(doc, "connections").?.array.items[0]);
+}
+
+test "format rules and ordered families survive edits, draft checks and guided key setup" {
+    const gpa = std.testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const scratch = memory.allocator();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    const init = initForTest(&memory, &env);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = try testHostDir(&tmp, &path);
+    try env.put("HOME", dir);
+    var failure: start_report.Failure = undefined;
+    const messages =
+        \\{"family":"messages","dialect":"anthropic-messages/1","web_search":false},
+    ;
+    const rule =
+        \\{"models":["group-*","exact"],"family":"responses"}
+    ;
+    for ([_]struct { extra: []const u8, rules: []const u8 }{
+        .{ .extra = "", .rules = rule },
+        .{ .extra = messages, .rules = "" },
+        .{ .extra = messages, .rules = rule ++ "," ++
+            \\{"models":"all","family":"messages"}
+        },
+    }) |case| {
+        const raw = try std.fmt.allocPrint(scratch,
+            \\[{{"name":"openai","label":"Gateway","base_url":"https://example.test/v1",
+            \\ "credential":{{"kind":"key","placement":"bearer","source":{{"kind":"saved"}}}},
+            \\ "formats":[{s}{{"family":"responses","dialect":"open-responses/1","path":"/custom","web_search":true}}],
+            \\ "headers":[],"refusals":[],"assign":[{s}],"models":{{"list":"openai"}}}}]
+        , .{ case.extra, case.rules });
+        try savedEdit(init, dir, "connections", raw, &failure);
+        var detail = (try inspectSavedConnection(init, dir, openai_name, gpa, &failure)).?;
+        defer detail.deinit(gpa);
+        try std.testing.expectEqual(null, detail.dialect);
+        try std.testing.expectError(error.SettingsInvalid, editSavedConnection(init, dir, openai_name, .{ .edit = .{
+            .expected = detail.revision,
+            .patch = .{ .dialect = .@"openai-responses/2" },
+        } }, &failure));
+        const change: ConnectionChange = .{ .edit = .{ .expected = detail.revision, .patch = .{ .label = "Changed", .catalog_provider = .{ .set = "example" } } } };
+        const draft = try prepareDraftConnection(init, scratch, dir, openai_name, change, &failure);
+        const edited = try editSavedConnection(init, dir, openai_name, change, &failure);
+        try std.testing.expect(edited == .committed);
+        const settings = try scratch.create(hs.Settings);
+        settings.* = .{};
+        defer settings.deinit();
+        var document = try saved(init, scratch, dir, settings, &failure);
+        var served: hs.ProviderEntry(.api_key) = .{};
+        try std.testing.expect(try servedOpenAi(init, settings, &served));
+        try std.testing.expectEqualStrings("https://example.test/v1/custom", served.endpoint.?.slice());
+        const prior = (try parse(scratch, raw, &failure)).array.items[0];
+        const candidate = lookup(try parse(scratch, draft.input.document, &failure), "connections").?.array.items[0];
+        const committed = lookup(document, "connections").?.array.items[0];
+        try expectJsonEqual(candidate, committed);
+        try std.testing.expectEqualStrings("Changed", committed.object.get("label").?.string);
+        try std.testing.expectError(error.SettingsInvalid, putOpenAiConnection(scratch, &document, &settings.connections, openai_endpoint, "/keys/new", &failure));
+        const login = try putOpenAiConnection(scratch, &document, &settings.connections, "https://new.example/v2/custom", "/keys/new", &failure);
+        try std.testing.expectEqualStrings("https://new.example/v2", login.object.get("base_url").?.string);
+        for ([_][]const u8{ "formats", "assign" }) |field| {
+            try expectJsonEqual(prior.object.get(field).?, committed.object.get(field).?);
+            try expectJsonEqual(prior.object.get(field).?, login.object.get(field).?);
+        }
+    }
 }
 
 test "a key changed from the form keeps the header its connection saved" {
@@ -4337,11 +4410,14 @@ test "guided key setup preserves catalog and access rules and converts ChatGPT p
     var failure: start_report.Failure = undefined;
     for ([_][]const u8{ "catalog", "openai", "anthropic", "chatgpt_plan" }) |list| {
         var document = try parse(a, "{}", &failure);
-        _ = try putOpenAiConnection(a, &document, openai_endpoint, "/keys/old", &failure);
+        var connections: served_connection.Connections = .{};
+        defer connections.deinit();
+        _ = try putOpenAiConnection(a, &document, &connections, openai_endpoint, "/keys/old", &failure);
         const prior = &lookup(document, "connections").?.array.items[0];
         const models = try jsonValue(a, .{ .list = list, .allow = .{ "sample", "family-*" }, .catalog_provider = "wafer.ai" }, &failure);
         try put(a, prior, "models", models);
-        _ = try putOpenAiConnection(a, &document, "https://proxy.example/v1/responses", "/keys/new", &failure);
+        try std.testing.expectEqual(null, try connections.parseItems(a, a, lookup(document, "connections").?.array.items, checks.host_field));
+        _ = try putOpenAiConnection(a, &document, &connections, "https://proxy.example/v1/responses", "/keys/new", &failure);
         const replaced = lookup(document, "connections").?.array.items[0];
         const expected = if (std.mem.eql(u8, list, "chatgpt_plan")) "openai" else list;
         try std.testing.expectEqualStrings(expected, lookup(replaced, "models.list").?.string);

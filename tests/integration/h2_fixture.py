@@ -237,7 +237,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
                     request = json.loads(body)
                     text = next(
                         item["content"][0]["text"]
-                        for item in reversed(request["input"])
+                        for item in reversed(request["input"] if "input" in request else request["messages"])
                         if item.get("role") == "user"
                     )
                     with self.server.lock:

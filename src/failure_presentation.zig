@@ -147,7 +147,7 @@ fn nextStep(evidence: diagnostic.Evidence) ?[]const u8 {
     if (evidence.primary.cause == .credential or (evidence.renewal != null and renewalOutcome(evidence.renewal.?) == null)) return "Check the provider connection.";
     return switch (evidence.primary.cause) {
         .transport => "Check the network connection.",
-        .codec => "Check which inputs the provider supports.",
+        .codec => |reason| if (reason == .incompatible_connection) "Restore the format in Host settings or change the chat's model or connection." else "Check which inputs the provider supports.",
         .storage => "Check Store availability.",
         .provider => |reason| if (reason == .quota) "Check provider usage." else null,
         else => null,
@@ -170,6 +170,7 @@ fn writeCause(w: *Writer, cause: diagnostic.Cause, decoder_reason: ?read.Decoder
         },
         .codec => |reason| switch (reason) {
             .unknown => "Rui couldn't prepare the request.",
+            .incompatible_connection => "The connection can't use this chat's saved request format.",
             .unsupported_feature => "The request uses an unsupported feature.",
             .unsupported_item => "The request includes an unsupported input.",
             .web_search => "This request doesn't support web search.",
@@ -229,6 +230,17 @@ fn writeDetails(w: *Writer, evidence: diagnostic.Evidence) Writer.Error!void {
 
 const expect = std.testing.expect;
 const model: read.Row = .{ .subject = .{ .model = .{ .operation = 9, .attempt = 1 } }, .observed_at = 86400, .evidence = null };
+
+test "failure presentation explains a saved format the connection cannot serve" {
+    var row = model;
+    row.evidence = .{ .primary = .{ .cause = .{ .codec = .incompatible_connection }, .effect = .excluded } };
+    var buf: [1024]u8 = undefined;
+    for (std.enums.values(Audience)) |audience| {
+        var w = Writer.fixed(&buf);
+        try describe(row, .{}).write(&w, audience);
+        try expect(std.mem.startsWith(u8, w.buffered(), "The connection can't use this chat's saved request format. No model request was sent. Restore the format in Host settings or change the chat's model or connection."));
+    }
+}
 
 test "failure presentation separates authentication from renewal" {
     var buf: [1024]u8 = undefined;

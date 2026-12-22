@@ -510,6 +510,7 @@ test "provider interpretation retries clean close but not incomplete framing or 
 pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diagnostics.Evidence {
     var fact: diagnostics.Fact = .{ .effect = .excluded };
     fact.cause = switch (err) {
+        error.IncompatibleConnection => .{ .codec = .incompatible_connection },
         error.UnsupportedOutputSchemaRoute => .{ .codec = .unsupported_feature },
         error.RequestScratchExhausted => .{ .storage = .capacity },
         error.RequestSealFailed, error.InjectedRequestWriteFailure, error.InjectedRequestSealFailure => .{ .storage = .unavailable },
@@ -5961,6 +5962,8 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
 
 test "codec evidence names only a verified web search or frozen tool ordinal" {
     var preparation: Preparation = undefined;
+    const incompatible = preparationEvidence(error.IncompatibleConnection, null);
+    try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .codec = .incompatible_connection }, .effect = .excluded }, incompatible.primary);
     const unknown = preparationEvidence(error.CodecDeclined, null);
     try std.testing.expectEqualDeep(diagnostics.Fact{ .cause = .{ .codec = .unknown }, .effect = .excluded }, unknown.primary);
     preparation.item = .{ .item = .web_search, .handles = 0 };
