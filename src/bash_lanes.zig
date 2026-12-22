@@ -2,7 +2,7 @@ const std = @import("std");
 
 pub const Stage = enum { queued, preparing, parked };
 
-pub const Use = struct { lane: u8, stage: Stage };
+pub const Use = struct { lane: u8, stage: Stage, available: bool = true };
 
 pub fn Lanes(comptime count: usize) type {
     return struct {
@@ -25,7 +25,7 @@ pub fn Lanes(comptime count: usize) type {
             for (uses, 0..) |use, at| switch (use.stage) {
                 .preparing => return null,
                 .parked => {},
-                .queued => if (oldest == null) {
+                .queued => if (use.available and oldest == null) {
                     oldest = at;
                 },
             };
@@ -63,4 +63,16 @@ test "a lane is free until its call leaves the preparing slots, whatever its sta
         .{ .lane = 2, .stage = .queued },
         .{ .lane = 3, .stage = .parked },
     }, &into));
+}
+
+test "a busy Bash home cannot block a queued sibling or lend out its input" {
+    const L = Lanes(3);
+    var uses = [_]Use{ .{ .lane = 0, .stage = .queued, .available = false }, .{ .lane = 2, .stage = .queued } };
+    var into: [3]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &.{1}, L.free(&uses, &into));
+    try std.testing.expectEqual(@as(?usize, 1), L.nextToPrepare(&uses));
+    uses[0].available = true;
+    try std.testing.expectEqual(@as(?usize, 0), L.nextToPrepare(&uses));
+    uses[1].stage = .preparing;
+    try std.testing.expectEqual(@as(?usize, null), L.nextToPrepare(&uses));
 }
