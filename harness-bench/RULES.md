@@ -10,12 +10,11 @@ That is why the rules, code, settings and raw results are all public, and why ev
 
 ## The server
 
-2 vCPUs (both threads of one physical core) and 4 GB of memory, with no swap.
+Every harness gets the same server with 4 vCPUs (two physical cores) and 8 GB of memory, with no swap.
+That gives a harness room to use several processes or threads while keeping the server small.
 The operating system enforces both limits.
-The score is for this size.
-A second size, 4 vCPUs (two physical cores) and 8 GB, is reported beside it, never instead of it.
 
-Everything a harness needs runs inside them: its server or library, the small adapter that sends it messages, its database, and the commands its agents run.
+Everything a harness needs runs within those limits, including its server or library, the small adapter that sends it messages, its database, and the commands its agents run.
 The load generator runs outside, on its own cores.
 Adapters are counted for every harness, whether it is a library or a server, because a real application needs that code too.
 Results list the adapter's share separately.
@@ -59,8 +58,13 @@ Results therefore show every level, and say whether the order changes at 95% and
 
 ## What is published
 
-For every harness: the score, the first rule it broke, CPU time per model call, memory per agent, added delay, version, settings, how it saves conversations, and the raw records of every level.
-Published memory is the harness's own, without the agents' commands and the files Linux caches. A page that several processes share is counted once.
+For every harness we publish its score, the first rule it broke, version, settings and how it saves conversations.
+For each agent count we publish the raw records, added delay, CPU time per model call, memory per agent and the following measures of server use.
+
+- Average CPU use out of 4 vCPUs, including the agents' commands.
+- Peak memory used by the harness and adapter out of 8 GB, excluding the agents' commands and the files Linux caches. A page that several processes share is counted once.
+- Disk writes in bytes per second when the operating system reports them for the harness's cgroup.
+
 Crash and power-loss safety are described from each harness's documentation and marked as not tested.
 
 ## Taking part
