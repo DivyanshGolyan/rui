@@ -1,3 +1,4 @@
+const DispatchWake = @import("../../DispatchWake.zig");
 const opening = @import("../opening.zig");
 const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
@@ -629,9 +630,9 @@ test "session message writer covers message_agent start_agent and ending with wa
                     action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
                     key = try std.fmt.bufPrint(&key_buffer, "rui.core/{s}/{d}", .{ name, action.binding.action_id });
                 }
-                var wake: std.Io.Event = .unset;
-                storage.commitWake().store(&wake, .release);
-                defer storage.commitWake().store(null, .release);
+                var wake: DispatchWake = .{};
+                storage.setCommitWake(&wake);
+                defer storage.setCommitWake(null);
                 var commits: TestingCommits = .{};
                 switch (source) {
                     .message_agent => {

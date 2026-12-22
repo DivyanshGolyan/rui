@@ -36,7 +36,7 @@ pub const Execution = struct {
     ) !void {
         const budget = relist.capacity.?;
         self.start(try .growing(try budget.maximumCalls()), relist, lifecycle, scratch_used, store);
-        budget.bind(&self.custody, lifecycle.dispatchWake().event);
+        budget.bind(&self.custody, &lifecycle.dispatch_wake);
     }
 
     fn start(

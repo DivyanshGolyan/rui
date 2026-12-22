@@ -1,11 +1,14 @@
 const std = @import("std");
 
+const DispatchWake = @import("DispatchWake.zig");
+const Link = std.atomic.Value(?*Wake);
+
 pub const Wake = struct {
-    event: *std.Io.Event,
-    io: std.Io,
+    dispatch: *DispatchWake,
+    next: Link = .init(null),
 };
 
-var wake: std.atomic.Value(?*const Wake) = .init(null);
+var wake: Link = .init(null);
 var writing: std.atomic.Value(u32) = .init(0);
 
 /// POSIX: an inherited SIGCHLD disposition of SIG_IGN lets the kernel reap children
@@ -28,37 +31,59 @@ pub fn restore() void {
     std.posix.sigaction(.CHLD, &action, null);
 }
 
-pub fn attach(target: *const Wake) void {
+const editing = 1 << 31;
+
+fn beginEdit() void {
+    while (writing.fetchOr(editing, .seq_cst) & editing != 0) std.atomic.spinLoopHint();
+}
+
+fn endEdit() void {
+    _ = writing.fetchAnd(~@as(u32, editing), .seq_cst);
+}
+
+pub fn attach(target: *Wake) void {
+    beginEdit();
+    defer endEdit();
+    target.next.store(wake.load(.seq_cst), .seq_cst);
     wake.store(target, .seq_cst);
 }
 
-pub fn detach(target: *const Wake) void {
-    _ = wake.cmpxchgStrong(target, null, .seq_cst, .seq_cst);
-    while (writing.load(.seq_cst) != 0) std.atomic.spinLoopHint();
+pub fn detach(target: *Wake) void {
+    beginEdit();
+    defer endEdit();
+    var link = &wake;
+    while (link.load(.seq_cst)) |node| {
+        if (node == target) {
+            link.store(node.next.load(.seq_cst), .seq_cst);
+            break;
+        }
+        link = &node.next;
+    }
+    while (writing.load(.seq_cst) != editing) std.atomic.spinLoopHint();
 }
 
-/// Zig: an atomic swap and a std.Thread futex wake are both async-signal-safe, and
-/// setting an Event is one swap plus, when a waiter sleeps, one wake.
 fn handle(_: std.posix.SIG) callconv(.c) void {
     _ = writing.fetchAdd(1, .seq_cst);
     defer _ = writing.fetchSub(1, .seq_cst);
-    const target = wake.load(.seq_cst) orelse return;
     const saved = std.c._errno().*;
-    target.event.set(target.io);
-    std.c._errno().* = saved;
+    defer std.c._errno().* = saved;
+    var current = wake.load(.seq_cst);
+    while (current) |node| : (current = node.next.load(.seq_cst)) node.dispatch.signal();
 }
 
 test "a child's exit sets the attached wake and leaves the child waitable" {
     install();
     defer restore();
-    var event: std.Io.Event = .unset;
-    const target: Wake = .{ .event = &event, .io = std.testing.io };
+    var event = try DispatchWake.init();
+    defer event.deinit();
+    var target: Wake = .{ .dispatch = &event };
     attach(&target);
     defer detach(&target);
     const pid = std.c.fork();
     try std.testing.expect(pid >= 0);
     if (pid == 0) std.c._exit(7);
-    event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch |err| return err;
+    var wait = event.waitUntil(DispatchWake.afterMs(10_000));
+    try std.testing.expect(try wait.poll());
     try std.testing.expect(event.isSet());
     var status: c_int = 0;
     try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
@@ -73,4 +98,23 @@ test "a child's exit with no attached wake changes nothing" {
     if (pid == 0) std.c._exit(0);
     var status: c_int = 0;
     try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+}
+
+test "child exit signals all attached loops and skips a detached loop" {
+    var first = try DispatchWake.init();
+    defer first.deinit();
+    var second = try DispatchWake.init();
+    defer second.deinit();
+    var a: Wake = .{ .dispatch = &first };
+    var b: Wake = .{ .dispatch = &second };
+    attach(&a);
+    attach(&b);
+    defer detach(&b);
+    handle(.CHLD);
+    detach(&a);
+    try std.testing.expect(first.isSet() and second.isSet());
+    first.reset();
+    second.reset();
+    handle(.CHLD);
+    try std.testing.expect(!first.isSet() and second.isSet());
 }

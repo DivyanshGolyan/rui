@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const std = @import("std");
 const bash = @import("bash.zig");
 
@@ -16,7 +17,7 @@ const Asked = struct {
 
 pub const Scanner = struct {
     io: std.Io,
-    wake: *std.Io.Event,
+    wake: *DispatchWake,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     asked: [capacity]Asked = undefined,
@@ -86,7 +87,7 @@ pub const Scanner = struct {
             self.answers_len += count;
             self.scanning = 0;
             self.mutex.unlock(self.io);
-            self.wake.set(self.io);
+            self.wake.signal();
         }
     }
 };
@@ -142,7 +143,8 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
     const lone = lone_child.pid;
     const held = held_child.pid;
 
-    var event: std.Io.Event = .unset;
+    var event = try DispatchWake.init();
+    defer event.deinit();
     var scanner: Scanner = .{ .io = std.testing.io, .wake = &event };
     const thread = try std.Thread.spawn(.{}, Scanner.run, .{&scanner});
     defer scanner.stop(thread);
@@ -152,7 +154,8 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
     var into: [capacity]Answer = undefined;
     var seen: [2]?bool = .{ null, null };
     while (seen[0] == null or seen[1] == null) {
-        try event.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+        var wait = event.waitUntil(DispatchWake.afterMs(10_000));
+        try std.testing.expect(try wait.poll());
         event.reset();
         for (scanner.take(&into)) |answer| seen[@intFromBool(answer.token == 9)] = answer.alone;
     }
@@ -161,7 +164,8 @@ test "a scanner answers a lone exited leader as alone and a group with a live me
 }
 
 test "a full scanner refuses another check" {
-    var event: std.Io.Event = .unset;
+    var event = try DispatchWake.init();
+    defer event.deinit();
     var scanner: Scanner = .{ .io = std.testing.io, .wake = &event };
     for (0..capacity) |index| try std.testing.expect(scanner.ask(@intCast(index), .{ .pgid = 1, .leader = 1 }));
     try std.testing.expect(!scanner.ask(capacity, .{ .pgid = 1, .leader = 1 }));

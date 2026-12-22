@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const std = @import("std");
 const connection = @import("connection.zig");
 const ModelLists = @import("ModelLists.zig");
@@ -25,7 +26,6 @@ const store_module = @import("store.zig");
 const stderr = @import("stderr.zig");
 const host_drain = @import("host_drain.zig");
 const host_settings = @import("host_settings.zig");
-const child_exit_wake = @import("child_exit_wake.zig");
 
 pub const default_bash_timeout_ms = @import("host_settings.zig").default_bash_timeout_ms;
 pub const default_bash_path = @import("host_settings.zig").default_bash_path;
@@ -307,7 +307,8 @@ pub const Lifecycle = struct {
     turns_paused: std.atomic.Value(bool) = .init(false),
     stop_asked: std.atomic.Value(bool) = .init(false),
     drain_until_ns: std.atomic.Value(u64) = .init(0),
-    dispatch_wake: std.Io.Event = .unset,
+    dispatch_wake: DispatchWake = .{},
+    testing_wait: if (@import("builtin").is_test) ?struct { context: *anyopaque, run: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     intake_wake: ?std.posix.fd_t = null,
     launch_mutex: std.Io.Mutex = .init,
     diagnostics: ?*HostDiagnostics = null,
@@ -426,7 +427,7 @@ pub const Lifecycle = struct {
             }
             break :blk answer;
         };
-        if (answer == .drain and answer.drain.changed) self.dispatch_wake.set(self.io);
+        if (answer == .drain and answer.drain.changed) self.dispatch_wake.signal();
         return answer;
     }
 
@@ -510,7 +511,7 @@ pub const Lifecycle = struct {
     }
 
     pub fn wakeDispatch(self: *Lifecycle) void {
-        self.dispatch_wake.set(self.io);
+        self.dispatch_wake.signal();
     }
 
     pub fn resetDispatchWake(self: *Lifecycle) void {
@@ -522,18 +523,13 @@ pub const Lifecycle = struct {
     }
 
     pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32) void {
-        self.dispatch_wake.waitTimeout(self.io, .{ .duration = .{
-            .raw = .fromMilliseconds(timeout_ms),
-            .clock = .awake,
-        } }) catch {};
-    }
-
-    pub fn dispatchWake(self: *Lifecycle) child_exit_wake.Wake {
-        return .{ .event = &self.dispatch_wake, .io = self.io };
+        if (comptime @import("builtin").is_test) if (self.testing_wait) |hook| return hook.run(hook.context);
+        var wait = self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms));
+        _ = wait.poll() catch return;
     }
 
     pub fn connectDispatchWake(self: *Lifecycle, store: *store_module.Store) void {
-        store.commitWake().store(&self.dispatch_wake, .release);
+        store.setCommitWake(&self.dispatch_wake);
     }
 
     pub fn openUninherited(self: *Lifecycle, context: anytype, comptime open: anytype) @TypeOf(open(context)) {

@@ -34,7 +34,10 @@ pub fn deinit(self: *Waker) void {
 pub fn wake(self: *Waker) void {
     const one: u64 = 1;
     const bytes = std.mem.asBytes(&one);
-    _ = std.c.write(self.write_fd, bytes, if (self.write_fd == self.read_fd) bytes.len else 1);
+    while (true) {
+        const result = std.c.write(self.write_fd, bytes, if (self.write_fd == self.read_fd) bytes.len else 1);
+        if (result >= 0 or std.posix.errno(result) != .INTR) return;
+    }
 }
 
 pub fn drain(self: *Waker) void {

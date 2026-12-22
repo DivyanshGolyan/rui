@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const provider_facts = @import("provider_diagnostics.zig");
 const diagnostics = @import("diagnostic.zig");
 const std = @import("std");
@@ -1415,13 +1416,13 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
         }
     };
     run.shared.lifecycle.connectDispatchWake(run.shared.store);
-    defer run.shared.store.commitWake().store(null, .release);
+    defer run.shared.store.setCommitWake(null);
     const deferral = run.shared.store.queue().deferOnThisThread();
     defer deferral.end();
     const ownership = run.shared.store.mailOwnership();
     defer ownership.end();
     defer run.shared.lifecycle.finishParkedMailOnExit(run.shared.store);
-    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
+    var child_wake: child_exit_wake.Wake = .{ .dispatch = &run.shared.lifecycle.dispatch_wake };
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
     withTransport(run, workspace, reactor, budget, &child_wake);
@@ -1449,7 +1450,7 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .budget = budget,
             .credentials = &run.credentials,
             .listing_urls = listing_urls,
-            .wake = run.shared.lifecycle.dispatchWake(),
+            .wake = &run.shared.lifecycle.dispatch_wake,
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 catalogUnavailable(err);
@@ -1477,7 +1478,7 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     };
     if (reactor != null) run.scratch_budget = budget;
     defer run.scratch_budget = null;
-    const group_scan = startBashGroupScan(run, child_wake.event);
+    const group_scan = startBashGroupScan(run, child_wake.dispatch);
     defer if (group_scan) |thread| {
         run.bash_groups.?.stop(thread);
         run.shared.allocator.destroy(run.bash_groups.?);
@@ -2644,7 +2645,7 @@ fn changeBash(run: *Run, slot: *ExecutionSlot, comptime method: anytype, args: a
     return change.result;
 }
 
-fn startBashGroupScan(run: *Run, wake: *std.Io.Event) ?std.Thread {
+fn startBashGroupScan(run: *Run, wake: *DispatchWake) ?std.Thread {
     const scanner = run.shared.allocator.create(bash_group_scan.Scanner) catch return null;
     scanner.* = .{ .io = run.shared.io, .wake = wake };
     const thread = signal_stack.spawn(.{}, bash_group_scan.Scanner.run, .{scanner}) catch {
@@ -7368,8 +7369,10 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
     host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    defer storage.setCommitWake(null);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -7421,8 +7424,10 @@ test "Session mail owner exit reports a failed parked round through the delivery
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
     host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    defer storage.setCommitWake(null);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -7496,8 +7501,10 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
     host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    defer storage.setCommitWake(null);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);

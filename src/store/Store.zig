@@ -1,3 +1,4 @@
+const DispatchWake = @import("../DispatchWake.zig");
 const store_slice = @import("../store_slice.zig");
 const K = @import("build_options").store_lanes;
 comptime {
@@ -797,10 +798,22 @@ pub const Store = struct {
 
     pub fn peerCommitted(self: *Store) void {
         self.mailState().notice_pending.store(true, .release);
-        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+        self.notifyDispatch();
     }
 
-    pub fn commitWake(self: *Store) *std.atomic.Value(?*std.Io.Event) {
+    pub fn setCommitWake(self: *Store, target: ?*DispatchWake) void {
+        const slot = self.commitWake();
+        defer slot.unlock(self.io);
+        slot.lock(self.io).* = target;
+    }
+
+    fn notifyDispatch(self: *Store) void {
+        const slot = self.commitWake();
+        defer slot.unlock(self.io);
+        if (slot.lock(self.io).*) |target| target.signal();
+    }
+
+    fn commitWake(self: *Store) *Guarded(?*DispatchWake) {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.commit_wake;
     }
@@ -831,7 +844,7 @@ pub const Store = struct {
         advanceRecorded(stamps[0..active.len], lane.index, touched, generation);
         for (active, stamps[0..active.len]) |*candidate, stamp| candidate.recorded = stamp;
         self.unlockChanges();
-        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+        self.notifyDispatch();
         return .{ .generation = generation, .previous = previous };
     }
 
@@ -1169,7 +1182,7 @@ pub const Store = struct {
 
     fn landedWoken(context: *anyopaque) void {
         const self = Lane.fromContext(context).host;
-        if (self.commitWake().load(.acquire)) |wake| wake.set(self.io);
+        self.notifyDispatch();
     }
 
     fn landedFailed(context: *anyopaque, err: anyerror) void {
@@ -4562,7 +4575,7 @@ pub const Lane = struct {
             break :confirmed lane.recorded;
         };
         lane.syncer.landGroup(.{ .serial = cut.serial, .generation = confirmed }, if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
-        if (lane.host.commitWake().load(.acquire)) |wake| wake.set(lane.host.io);
+        lane.host.notifyDispatch();
     }
 
     fn releaseBulkMemory(lane: *Lane, at: enum { saved, batch_finished }) void {
@@ -4637,7 +4650,7 @@ const OutOfLine = struct {
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
     staged_writes: std.atomic.Value(u64) = .init(0),
-    commit_wake: std.atomic.Value(?*std.Io.Event),
+    commit_wake: Guarded(?*DispatchWake),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     settled_generation: std.atomic.Value(u64),
     loss: HostLoss,

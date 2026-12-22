@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const std = @import("std");
 const catalog_etag = @import("catalog_etag.zig");
 const http = @import("http");
@@ -15,7 +16,6 @@ const transport_policy = @import("transport_policy.zig");
 const codec_abi = @import("codec_abi.zig");
 const codecs = @import("codecs.zig");
 const pages = @import("os/pages.zig");
-const child_exit_wake = @import("child_exit_wake.zig");
 
 pub const nghttp2_version = http.nghttp2_version;
 pub const openssl_version = http.openssl_version;
@@ -187,7 +187,7 @@ pub const Options = struct {
     budget: ScratchBudget,
     credentials: *Credentials,
     listing_urls: ListingArray(?[]const u8) = .initFill(null),
-    wake: ?child_exit_wake.Wake = null,
+    wake: ?*DispatchWake = null,
 };
 
 pub fn listingFailure(err: anyerror) protocol.ModelRefreshCause {
@@ -347,7 +347,7 @@ pub const Reactor = struct {
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
     failure: ?http.DriveError = null,
-    wake: ?child_exit_wake.Wake,
+    wake: ?*DispatchWake,
 
     pub fn bindOwner(self: *Reactor, served: connection.Name, owner: RoutingOwner) u64 {
         const table = self.observation.turn_state orelse return 0;
@@ -507,7 +507,7 @@ pub const Reactor = struct {
     }
 
     fn signalFinished(self: *Reactor) void {
-        if (self.wake) |wake| wake.event.set(wake.io);
+        if (self.wake) |wake| wake.signal();
     }
 
     pub fn stop(self: *Reactor) void {
@@ -1053,7 +1053,8 @@ test "idle reactor reports zero finished transfers and no completion" {
 test "EXR-109 Reactor signals the dispatch wake it was given when a failure is recorded, and no other" {
     for ([_]bool{ false, true }) |given| {
         var used: std.atomic.Value(u64) = .init(0);
-        var event: std.Io.Event = .unset;
+        var event = try DispatchWake.init();
+        defer event.deinit();
         var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
         defer credentials.deinit();
         var reactor: Reactor = undefined;
@@ -1064,7 +1065,7 @@ test "EXR-109 Reactor signals the dispatch wake it was given when a failure is r
             .inactivity_seconds = 1,
             .scratch_path = "/nonexistent",
             .budget = .{ .used = &used, .limit = 1 },
-            .wake = if (given) .{ .event = &event, .io = std.testing.io } else null,
+            .wake = if (given) &event else null,
         });
         defer reactor.deinit();
         reactor.fail(error.PollFailed);

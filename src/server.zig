@@ -1221,6 +1221,8 @@ fn serveOpened(
         _ = std.c.close(fd);
     };
     var lifecycle: server_host.Lifecycle = .init(io, lease, settings.execution.paused.value, intake_wake[1], storage.redoFlag());
+    lifecycle.dispatch_wake = try .init();
+    defer lifecycle.dispatch_wake.deinit();
     var probes: server_host.Probes = .init(io, hooks);
     var execution_state: execution_owner.Execution = undefined;
     var allowance_diagnostic: server_host.AllowanceDiagnostic = .{};
@@ -2067,35 +2069,27 @@ fn sendRequest(fd: c_int, buffer: []u8, instance: []const u8, frame: []const u8)
 }
 
 const LineDispatchWait = struct {
-    threaded: std.Io.Threaded = .init_single_threaded,
     intake: *Intake,
     service_result: anyerror!void = {},
 
     fn run(host: *Fixture, state: *execution_owner.Execution, intake: *Intake) !void {
         var wait: LineDispatchWait = .{ .intake = intake };
-        const base_io = wait.threaded.io();
-        var vtable = base_io.vtable.*;
-        vtable.futexWait = futexWait;
-        const lifecycle_io = host.lifecycle.io;
-        host.lifecycle.io = .{ .userdata = base_io.userdata, .vtable = &vtable };
-        defer host.lifecycle.io = lifecycle_io;
+        host.lifecycle.testing_wait = .{ .context = &wait, .run = service };
+        defer host.lifecycle.testing_wait = null;
         var settings = server_execution.testing_parts.settingsOf(host);
         settings.catalog_url = .off;
         executionMain(server_execution.testing_parts.sharedOf(host), settings, state);
         return wait.service_result;
     }
 
-    fn futexWait(userdata: ?*anyopaque, word: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
-        const threaded: *std.Io.Threaded = @ptrCast(@alignCast(userdata.?));
-        const self: *LineDispatchWait = @fieldParentPtr("threaded", threaded);
-        const lifecycle = self.intake.lifecycle;
-        if (word != @as(*const u32, @ptrCast(lifecycle.dispatchWake().event))) {
-            return threaded.io().vtable.futexWait(userdata, word, expected, timeout);
-        }
-        self.intake.store.settle() catch return;
+    fn service(context: *anyopaque) void {
+        const self: *LineDispatchWait = @ptrCast(@alignCast(context));
+        defer _ = self.intake.lifecycle.advance(.ending);
+        self.intake.store.settle() catch |err| {
+            self.service_result = err;
+            return;
+        };
         self.service_result = passLines(self.intake, 0);
-        _ = lifecycle.advance(.ending);
-        return error.Canceled;
     }
 };
 
