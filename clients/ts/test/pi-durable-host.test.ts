@@ -126,6 +126,26 @@ test("PID-11 a run the storage stopped mid-conversation resumes in the same Sess
 	});
 });
 
+test("PID-11 a Pi import interrupted after text cannot resume with a GIF inserted before it", { skip }, async (t) => {
+	await withHost(t, async ({ rui, session }) => {
+		const id = await sessionOf(rui, session, 1);
+		const version = "pi-durable-1.8.0";
+		function* interrupted() {
+			yield { kind: "user", parts: [{ kind: "text", text: "once" }] } as const;
+			throw new Error("interrupted");
+		}
+		await assert.rejects(rui.importHistory({
+			session: id, source: { system: "pi-durable", version: `${version}/translation-3`, id: `${NAMESPACE}/1` }, items: interrupted(),
+		}), /interrupted/);
+		const storage = new FakePiStorage({ 1: [
+			{ id: 1, conversationId: 1, kind: PI_ENTRY.user, model: [{ role: "user", content: [{ type: "image", mimeType: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAkQBADs=" }] }] },
+			userEntry(2, "once"),
+		] });
+		await assert.rejects(importConversation(rui, storage, 1, { ...options(session), version }), { code: "source_format_changed" });
+		assert.equal(storage.calls.size, 0);
+	});
+});
+
 async function sessionOf(rui: Rui, spec: PiImportOptions["session"], conversationId: number): Promise<string> {
 	const session = await rui.sessions.create(spec, { idempotencyKey: sessionKeyOf(NAMESPACE, conversationId) });
 	return session.id;

@@ -29,14 +29,8 @@ pub const Format = enum(u8) {
         };
     }
 
-    pub fn fromMime(text: []const u8, match: enum { canonical, ignore_case }) ?Format {
-        for (all) |format| {
-            const matches = switch (match) {
-                .canonical => std.mem.eql(u8, text, format.mime()),
-                .ignore_case => std.ascii.eqlIgnoreCase(text, format.mime()),
-            };
-            if (matches) return format;
-        }
+    pub fn fromMime(text: []const u8) ?Format {
+        for (all) |format| if (std.ascii.eqlIgnoreCase(text, format.mime())) return format;
         return null;
     }
 };
@@ -202,6 +196,7 @@ const Gif = struct {
                 else => return error.MalformedImage,
             },
             .extension => {
+                if (byte == 0x01 and self.frame == .complete) return error.AnimatedImage;
                 self.extension = byte;
                 self.first = true;
                 self.stage = .size;
@@ -222,7 +217,7 @@ const Gif = struct {
                 }
                 self.first = false;
                 if (byte == 0) {
-                    if (self.frame == .reading) self.frame = .complete;
+                    if (self.frame == .reading or self.extension == 0x01) self.frame = .complete;
                     self.stage = .block;
                 } else {
                     self.remaining = byte;
@@ -257,7 +252,6 @@ const Webp = struct {
             if (self.header_len < 8) return null;
             self.size = std.mem.readInt(u32, self.header[4..8], .little);
             if (self.size > self.remaining or self.size + (self.size & 1) > self.remaining) return error.MalformedImage;
-            if (self.chunk("ANIM") or self.chunk("ANMF")) return error.AnimatedImage;
             if (self.chunk("VP8X")) {
                 if (self.image or self.canvas != null or self.size != 10) return error.MalformedImage;
             } else if (self.chunk("VP8 ") or self.chunk("VP8L")) {
@@ -976,7 +970,20 @@ const gif_control = "\x21\xf9\x04\x01\x05\x00\x00\x00";
 const gif89 = "GIF89a" ++ gif_screen ++ gif_control ++ gif_frame;
 pub const animated_gif = gif89 ++ gif_control ++ gif_frame ++ ";";
 
+test "still image formats count image and plain text graphics but skip GIF comments" {
+    const text = "\x21\x01\x0c\x00\x00\x00\x00\x01\x00\x01\x00\x01\x01\x01\x00\x01X\x00";
+    const comment = "\x21\xfe\x03\x2c\x3b\x21\x00";
+    const header = "GIF89a" ++ gif_screen ++ gif_control;
+    inline for (.{ gif_frame, text }) |first| {
+        _ = try scan(header ++ first ++ comment ++ ";", null, .{}, 1);
+        inline for (.{ gif_frame, text }) |second| {
+            try std.testing.expectError(error.AnimatedImage, scan(header ++ first ++ gif_control ++ second ++ ";", null, .{}, 1));
+        }
+    }
+}
+
 test "still image formats retain dimensions, MIME and framing across input windows" {
+    const ignored_anim = "RIFF\x6c\x00\x00\x00" ++ extended_webp[8..30] ++ animated_webp[30..44] ++ extended_webp[30..];
     const Row = struct { bytes: []const u8, mime: []const u8, width: u32, height: u32 };
     for ([_]Row{
         .{ .bytes = png_fixture, .mime = "image/png", .width = 1, .height = 1 },
@@ -985,6 +992,7 @@ test "still image formats retain dimensions, MIME and framing across input windo
         .{ .bytes = gif89 ++ ";", .mime = "image/gif", .width = 1, .height = 1 },
         .{ .bytes = webp_fixture, .mime = "image/webp", .width = 3, .height = 2 },
         .{ .bytes = lossless_webp, .mime = "image/webp", .width = 3, .height = 2 },
+        .{ .bytes = ignored_anim, .mime = "image/webp", .width = 3, .height = 2 },
         .{ .bytes = extended_webp, .mime = "image/webp", .width = 3, .height = 2 },
     }) |row| {
         for (1..row.bytes.len + 1) |window| {
@@ -1001,7 +1009,7 @@ test "still image formats reject animations, false headers and incomplete contai
     for ([_]Row{
         .{ .bytes = animated_gif, .err = error.AnimatedImage },
         .{ .bytes = animated_webp, .err = error.AnimatedImage },
-        .{ .bytes = animated_webp[0..20] ++ "\x00" ++ animated_webp[21..], .err = error.AnimatedImage },
+        .{ .bytes = animated_webp[0..20] ++ "\x00" ++ animated_webp[21..] },
         .{ .bytes = "GIF88a" ++ gif_screen ++ gif_frame ++ ";", .err = error.UnsupportedImage },
         .{ .bytes = gif_fixture[0..6] ++ "\x00" ++ gif_fixture[7..] },
         .{ .bytes = gif_fixture[0..20] ++ "\x01" ++ gif_fixture[21..] },
@@ -1028,8 +1036,6 @@ test "still image formats reject animations, false headers and incomplete contai
         try std.testing.expectError(error.ImageResourceLimit, scan(bytes, null, .{ .max_dimension = actual.width - 1 }, 1));
         try std.testing.expectError(error.ImageResourceLimit, scan(bytes, null, .{ .max_bytes = bytes.len - 1 }, 1));
     }
-    const decorated = "GIF89a" ++ gif_screen ++ "\x21\xfe\x03\x2c\x3b\x21\x00" ++ gif_frame ++ ";";
-    _ = try scan(decorated, null, .{}, 1);
 }
 
 test "still image formats keep canonical wire MIME and accept case-insensitive assertions" {
@@ -1042,11 +1048,10 @@ test "still image formats keep canonical wire MIME and accept case-insensitive a
     try std.testing.expectEqual(Format.all.len, rows.len);
     for (rows) |row| {
         try std.testing.expectEqualStrings(row.mime, row.format.mime());
-        try std.testing.expectEqual(row.format, Format.fromMime(row.mime, .canonical));
-        try std.testing.expectEqual(null, Format.fromMime(row.mixed, .canonical));
-        try std.testing.expectEqual(row.format, Format.fromMime(row.mixed, .ignore_case));
+        try std.testing.expectEqual(row.format, Format.fromMime(row.mime));
+        try std.testing.expectEqual(row.format, Format.fromMime(row.mixed));
     }
     for ([_][]const u8{ "image/jpg", "image/pngx", "image/", "text/gif", "image/bmp" }) |mime| {
-        try std.testing.expectEqual(null, Format.fromMime(mime, .ignore_case));
+        try std.testing.expectEqual(null, Format.fromMime(mime));
     }
 }

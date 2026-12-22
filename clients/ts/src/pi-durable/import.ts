@@ -8,7 +8,7 @@ import { PI_DURABLE_SYSTEM, PI_DURABLE_TARGET, type PiCursor, type PiStorage } f
 import { addSkipped, noneSkipped, PiTranslator, type PiScan, type PiSkipped } from "./transcript.ts";
 
 const PAGE = 256;
-const TRANSLATION_VERSION = 3;
+const TRANSLATION_VERSION = 4;
 
 /** What this spoke needs of a Host: a Session by idempotency key, and the import driver over the
  * three doors. `Rui` has both. */

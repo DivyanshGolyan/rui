@@ -12,7 +12,7 @@ const ImageDecoder = struct {
         var text: @import("codecs/json.zig").Text = .{ .length = 0 };
         @import("codecs/json.zig").decode(image.mime, &text);
         const mime = text.slice() orelse return error.UnsupportedMimeType;
-        const format = @import("input_media.zig").Format.fromMime(mime, .ignore_case) orelse return error.UnsupportedMimeType;
+        const format = @import("input_media.zig").Format.fromMime(mime) orelse return error.UnsupportedMimeType;
         self.encoded = image.data;
         self.decoder = @import("mcp/result_parts.zig").Decoder.init(image.data);
         var window: [2048]u8 = undefined;

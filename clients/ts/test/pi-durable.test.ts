@@ -30,9 +30,20 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		items: [{ kind: "user", parts: [{ kind: "text", text: "read notes.md" }, { kind: "text", text: "then plan.md" }] }],
 	},
 	{
-		name: "a user entry's image part carries its media type, and another type is counted",
-		entries: [entry(1, PI_ENTRY.user, { model: [{ role: "user", content: [{ type: "image", data: "AA==", mimeType: "image/png" }, { type: "image", data: "BB==", mimeType: "image/webp" }, { type: "image", data: "CC==", mimeType: "image/gif" }, { type: "image", data: "DD==", mimeType: "image/bmp" }] }] })],
-		items: [{ kind: "user", parts: [{ kind: "image", media_type: "image/png", data: "AA==" }, { kind: "image", media_type: "image/webp", data: "BB==" }, { kind: "image", media_type: "image/gif", data: "CC==" }] }],
+		name: "image declarations become canonical and unsupported types are counted",
+		entries: [entry(1, PI_ENTRY.user, { model: [{ role: "user", content: [
+			{ type: "image", data: "AA==", mimeType: "Image/PNG" },
+			{ type: "image", data: "BB==", mimeType: "Image/WeBP" },
+			{ type: "image", data: "CC==", mimeType: "Image/GIF" },
+			{ type: "image", data: "DD==", mimeType: "Image/Jpeg" },
+			{ type: "image", data: "EE==", mimeType: "Image/BMP" },
+		] }] })],
+		items: [{ kind: "user", parts: [
+			{ kind: "image", media_type: "image/png", data: "AA==" },
+			{ kind: "image", media_type: "image/webp", data: "BB==" },
+			{ kind: "image", media_type: "image/gif", data: "CC==" },
+			{ kind: "image", media_type: "image/jpeg", data: "DD==" },
+		] }],
 		skipped: { foreignImage: 1 },
 	},
 	{

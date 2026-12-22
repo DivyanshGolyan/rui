@@ -106,18 +106,33 @@ fn readLinux(io: std.Io, environment: *const std.process.Environ.Map) !?[]u8 {
 }
 
 fn readLinuxSources(io: std.Io, environment: *const std.process.Environ.Map, sources: Sources) !?[]u8 {
-    const formats = input_media.Format.all;
-    if (sources.windows) if (try runClipboard(io, environment, &windows_argv)) |bytes| return bytes;
-    if (sources.wayland) for (formats) |format| {
-        if (try runClipboard(io, environment, &.{ "wl-paste", "--no-newline", "--type", format.mime() })) |bytes| return bytes;
-    };
-    if (sources.x11) for (formats) |format| {
-        if (try runClipboard(io, environment, &.{ "xclip", "-selection", "clipboard", "-out", "-target", format.mime() })) |bytes| return bytes;
-    };
+    if (sources.windows) if (try runClipboard(io, environment, &windows_argv, .image)) |bytes| return bytes;
+    if (sources.wayland) {
+        const list = [_][]const u8{ "wl-paste", "--list-types" };
+        if (try readOffered(io, environment, &list, &.{ "wl-paste", "--no-newline", "--type" })) |bytes| return bytes;
+    }
+    const xclip = [_][]const u8{ "xclip", "-selection", "clipboard", "-out", "-target" };
+    if (sources.x11) return readOffered(io, environment, &(xclip ++ .{"TARGETS"}), &xclip);
     return null;
 }
 
-fn runClipboard(io: std.Io, environment: *const std.process.Environ.Map, argv: []const []const u8) !?[]u8 {
+fn readOffered(io: std.Io, environment: *const std.process.Environ.Map, list: []const []const u8, comptime request: []const []const u8) !?[]u8 {
+    const offers = try runClipboard(io, environment, list, .targets) orelse return null;
+    defer allocator.free(offers);
+    var names = std.EnumArray(input_media.Format, ?[]const u8).initFill(null);
+    var lines = std.mem.tokenizeAny(u8, offers, "\r\n");
+    while (lines.next()) |name| {
+        const format = input_media.Format.fromMime(name) orelse continue;
+        names.set(format, name);
+    }
+    for (input_media.Format.all) |format| {
+        const target = names.get(format) orelse continue;
+        if (try runClipboard(io, environment, request ++ .{target}, .image)) |bytes| return bytes;
+    }
+    return null;
+}
+
+fn runClipboard(io: std.Io, environment: *const std.process.Environ.Map, argv: []const []const u8, output: enum { targets, image }) !?[]u8 {
     const result = std.process.run(allocator, io, .{
         .argv = argv,
         .environ_map = environment,
@@ -129,7 +144,7 @@ fn runClipboard(io: std.Io, environment: *const std.process.Environ.Map, argv: [
     };
     defer allocator.free(result.stderr);
     errdefer allocator.free(result.stdout);
-    if (result.term == .exited and result.term.exited == 0 and try validImage(result.stdout)) return result.stdout;
+    if (result.term == .exited and result.term.exited == 0 and (output == .targets or try validImage(result.stdout))) return result.stdout;
     allocator.free(result.stdout);
     return null;
 }
@@ -189,9 +204,11 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
         .data =
         \\#!/bin/sh
         \\case "$FIXTURE_WAYLAND:$*" in
+        \\  gif:--list-types) printf 'text/plain\nImage/GIF\n'; exit 0 ;;
+        \\  *:--list-types) printf 'text/plain\nimage/%s\n' "$FIXTURE_WAYLAND"; exit 0 ;;
         \\  png:--no-newline\ --type\ image/png) exec /bin/cat "$PATH/image.png" ;;
         \\  jpeg:--no-newline\ --type\ image/jpeg) exec /bin/cat "$PATH/image.jpg" ;;
-        \\  gif:--no-newline\ --type\ image/gif) exec /bin/cat "$PATH/image.gif" ;;
+        \\  gif:--no-newline\ --type\ Image/GIF) exec /bin/cat "$PATH/image.gif" ;;
         \\  webp:--no-newline\ --type\ image/webp) exec /bin/cat "$PATH/image.webp" ;;
         \\  text:*) printf 'not an image'; exit 0 ;;
         \\esac
@@ -203,8 +220,9 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
         .sub_path = "xclip",
         .data =
         \\#!/bin/sh
-        \\[ "$*" = '-selection clipboard -out -target image/png' ] || exit 1
         \\[ "$FIXTURE_X11" = png ] || exit 1
+        \\[ "$*" = '-selection clipboard -out -target TARGETS' ] && { printf 'text/plain\nIMAGE/Png\n'; exit 0; }
+        \\[ "$*" = '-selection clipboard -out -target IMAGE/Png' ] || exit 1
         \\exec /bin/cat "$PATH/x11.png"
         ,
         .flags = .{ .permissions = .fromMode(0o700) },

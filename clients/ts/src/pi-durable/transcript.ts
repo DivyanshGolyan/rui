@@ -271,11 +271,12 @@ export class PiTranslator {
 				if (block.text.length !== 0) parts.push({ kind: "text", text: block.text });
 				continue;
 			}
-			if (!imageMime(block.mimeType)) {
+			const media_type = block.mimeType.toLowerCase();
+			if (!imageMime(media_type)) {
 				this.skipped.foreignImage += 1;
 				continue;
 			}
-			parts.push({ kind: "image", media_type: block.mimeType, data: block.data });
+			parts.push({ kind: "image", media_type, data: block.data });
 		}
 		return parts;
 	}
