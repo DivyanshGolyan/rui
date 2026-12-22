@@ -1349,7 +1349,7 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
     return .{ .ready = &reads.validated };
 }
 
-pub const ApplyRound = enum { payload, app_set, app_texts, app_records, creation, catalog, publication };
+pub const ApplyRound = enum { payload, app_set, app_texts, app_records, tool_claims, creation, catalog, publication };
 
 pub const Applying = union(enum) {
     round: ApplyRound,
@@ -1603,24 +1603,13 @@ fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *Confi
             }
             return applyContent(a, request, faults, reads);
         },
-        .app_set => {
-            const apps = &reads.apps;
-            if (apps.set) |row| {
-                apps.set_id = row.tool_set_id.get();
-                apps.phase = .done;
-                return applyContent(a, request, faults, reads);
-            }
-            apps.phase = .saving;
-            apps.saving = .{ .records = apps.declaration.?.records };
-            apps.saving.lookup(a);
-            return .{ .round = .app_texts };
-        },
+        .app_set, .app_records => return applyContent(a, request, faults, reads),
         .app_texts => switch (try reads.apps.saving.importTexts(a)) {
             .more => return .{ .round = .app_texts },
             .lookup => return .{ .round = .app_records },
-            .done => return appInsert(a, request, faults, reads),
+            .done => return applyContent(a, request, faults, reads),
         },
-        .app_records => return appInsert(a, request, faults, reads),
+        .tool_claims => return applyClaimed(a, request, faults, reads),
         .creation => {
             if (reads.candidate.taken) return drawReference(a, request.io, reads);
             return prepareCatalog(a, request, faults, reads);
@@ -1639,19 +1628,54 @@ fn prepareCatalog(a: anytype, request: *const Request, faults: Faults, reads: *C
     return finishCreation(a, request, faults, reads);
 }
 
-fn appInsert(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
+fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
+    const creating = request.session.len == 0;
+    const next = &reads.next;
     const apps = &reads.apps;
-    if (apps.phase == .required) {
-        try apps.saving.insert(a);
-        apps.phase = .declaring;
-        return applyContent(a, request, faults, reads);
+    switch (apps.phase) {
+        .idle => {
+            if (creating) if (tool_defs.requiredRead(next.codec)) |record| {
+                apps.phase = .required;
+                apps.saving = .{ .records = record[0..1] };
+                apps.saving.lookup(a);
+                return .{ .round = .app_texts };
+            };
+            apps.phase = .declaring;
+        },
+        .required => {
+            try apps.saving.insert(a);
+            apps.phase = .declaring;
+        },
+        .looking => {
+            if (apps.set) |row| {
+                apps.set_id = row.tool_set_id.get();
+                apps.phase = .done;
+            } else {
+                apps.phase = .{ .saving = null };
+                apps.saving = .{ .records = apps.declaration.?.records };
+                apps.saving.lookup(a);
+                return .{ .round = .app_texts };
+            }
+        },
+        .saving => try apps.saving.insert(a),
+        .declaring, .done => unreachable,
     }
-    apps.set_id = try tool_set.insertAppToolSet(a, apps, request.declarations);
-    apps.phase = .done;
-    return applyContent(a, request, faults, reads);
+    if (apps.phase == .declaring) {
+        if (apps.declaration) |*declaration| if (declaration.records.len != 0) {
+            apps.phase = .looking;
+            apps.digest = tool_set.toolSetDigest(&declaration.toolSet());
+            tool_set.lookupHostToolSet(a, &apps.digest, &apps.set);
+            return .{ .round = .app_set };
+        };
+        apps.phase = .done;
+    }
+    const tools = if (reads.tools) |*selection| selection else null;
+    const loaded = if (reads.loaded_tools) |*selection| selection else null;
+    if (try tool_set.claimConfiguration(a, &reads.apps, tools, loaded, request.declarations)) return .{ .round = .tool_claims };
+    return applyClaimed(a, request, faults, reads);
 }
 
-fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
+fn applyClaimed(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
     const io = request.io;
     const session = request.session;
     const configuration = &reads.configuration;
@@ -1659,23 +1683,8 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
     const created = !reads.found.get();
     const next = &reads.next;
     const content_actions = reads.validated.content_actions;
-    if (reads.apps.phase == .idle) {
-        if (creating) if (tool_defs.requiredRead(next.codec)) |record| {
-            reads.apps.phase = .required;
-            reads.apps.saving = .{ .records = record[0..1] };
-            reads.apps.saving.lookup(a);
-            return .{ .round = .app_texts };
-        };
-        reads.apps.phase = .declaring;
-    }
-    if (reads.apps.phase == .declaring) {
-        if (reads.apps.declaration) |*declaration| if (declaration.records.len != 0) {
-            reads.apps.phase = .looking;
-            reads.apps.digest = tool_set.toolSetDigest(&declaration.toolSet());
-            tool_set.lookupHostToolSet(a, &reads.apps.digest, &reads.apps.set);
-            return .{ .round = .app_set };
-        };
-        reads.apps.phase = .done;
+    if (reads.apps.phase == .saving) {
+        reads.apps.set_id = try tool_set.insertAppToolSet(a, &reads.apps, request.declarations);
     }
     reads.step = .{ .applying = undefined };
     const applied = &reads.applied;
