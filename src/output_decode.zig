@@ -2848,6 +2848,23 @@ fn messagesStream(comptime events: []const []const u8) []const u8 {
     };
 }
 
+test "a blockless end_turn yields one empty answer and usage across SSE line breaks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "", "\ndata: " }) |split| {
+        const wire = messagesStream(&.{
+            "{\"type\":\"message_start\"," ++ split ++ "\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-x\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}",
+            "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}",
+            messages_stop,
+        });
+        const accepted = try validateTestingWire(&tmp, messages_codec, wire, 64 * 1024, .assistant_response);
+        try std.testing.expectEqual(@as(?u64, 0), accepted.output.answer_item_ordinal);
+        try std.testing.expectEqual(@as(u64, 0), accepted.output.answer_length);
+        try std.testing.expectEqualStrings("item message {\"type\":\"text\"}\n", accepted.items());
+        try std.testing.expectEqual(output_format.Usage{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 1 }, accepted.usage.?);
+    }
+}
+
 test "anthropic-messages/1 interprets the recorded stream to its items, call, answer and usage" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2935,15 +2952,24 @@ test "MSG-3 a redacted thinking block is copied whole, and a refusal names its c
         "{\"type\":\"message_stop\"}",
     }), 64 * 1024, .assistant_response);
     try std.testing.expectEqualStrings("item reasoning {\"type\":\"redacted_thinking\",\"data\":\"opaque\"}\nitem message {\"type\":\"text\",\"text\":\"ok\"}\n", accepted.items());
-    try std.testing.expectError(error.PermanentProviderFailure, validateTestingWire(&tmp, messages_codec, messagesStream(&.{
+    const refusal = comptime messagesStream(&.{
         messages_start,
         "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}",
         "{\"type\":\"content_block_stop\",\"index\":0}",
         "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"no\"}},\"usage\":{\"output_tokens\":1}}",
-        "{\"type\":\"message_stop\"}",
-    }), 64 * 1024, .assistant_response));
-    try std.testing.expectEqual(@as(?transport_policy.Refusal, .policy), testingProviderFailure().refusal);
-    try expectReport("cyber: no", &testingProviderFailure().report);
+    });
+    const cases = [_]struct { update: []const u8, report: []const u8 }{
+        .{ .update = "", .report = "cyber: no" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":2}}\n\n", .report = "cyber: no" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"other\"}}}\n\n", .report = "other: no" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"explanation\":\"blocked\"}}}\n\n", .report = "cyber: blocked" },
+    };
+    inline for (cases) |case| {
+        const wire = refusal ++ case.update ++ comptime messagesData(messages_stop);
+        try std.testing.expectError(error.PermanentProviderFailure, validateTestingWire(&tmp, messages_codec, wire, 64 * 1024, .assistant_response));
+        try std.testing.expectEqual(@as(?transport_policy.Refusal, .policy), testingProviderFailure().refusal);
+        try expectReport(case.report, &testingProviderFailure().report);
+    }
 }
 
 test "MSG-4 the stop reasons that end without an answer name their failure" {

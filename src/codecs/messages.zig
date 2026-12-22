@@ -742,7 +742,7 @@ fn blockStop(stream: *Stream, scan: *const Scan, out: *codec_abi.Normalized) any
 
 fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!void {
     const next = stream.phase.next(.message_delta) orelse return orderError(stream);
-    const stop_member = try scan.value(.delta_stop_reason).required();
+    const stop_member = scan.value(.delta_stop_reason);
     if (try stop_member.optionalString() == null) return messageUsage(stream, scan);
     const word = stop_member.decoded() orelse "";
     const stop: Stop = switch (std.meta.stringToEnum(Stop, word) orelse .other) {
@@ -757,7 +757,8 @@ fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!v
     if (stream.phase == .stopping and stream.stop != stop) return reasonError(.contradictory_provider_output);
     try messageUsage(stream, scan);
     stream.stop = stop;
-    stream.details = details;
+    if (details.category) |category| stream.details.category = category;
+    if (details.explanation) |explanation| stream.details.explanation = explanation;
     stream.phase = next;
 }
 
@@ -1357,12 +1358,16 @@ test "Messages usage takes the latest cumulative counts and defaults only option
 }
 
 test "Messages deltas update usage until the message stops and settle its stop reason once" {
-    const Delta = struct { stop: []const u8, usage: []const u8, whole: bool = false, outcome: []const u8 = accepted };
-    const cases = [_]struct { deltas: []const Delta, want: codec_abi.Usage }{
-        .{ .deltas = &.{ .{ .stop = "null", .usage = "{\"output_tokens\":4}" }, .{ .stop = "\"end_turn\"", .usage = "{\"output_tokens\":7}", .whole = true } }, .want = .{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 7 } },
-        .{ .deltas = &.{ .{ .stop = "\"end_turn\"", .usage = "{\"output_tokens\":4}", .whole = true }, .{ .stop = "null", .usage = "{\"input_tokens\":0,\"output_tokens\":7}" } }, .want = .{ .uncached = 0, .cache_read = 0, .cache_write = 0, .output = 7 } },
-        .{ .deltas = &.{ .{ .stop = "\"end_turn\"", .usage = "{\"output_tokens\":7}", .whole = true }, .{ .stop = "\"end_turn\"", .usage = "{}" } }, .want = .{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 7 } },
-        .{ .deltas = &.{ .{ .stop = "\"end_turn\"", .usage = "{\"output_tokens\":7}", .whole = true }, .{ .stop = "\"tool_use\"", .usage = "{}", .whole = true, .outcome = contradictory } }, .want = .{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 7 } },
+    const Delta = struct { fields: []const u8, usage: []const u8 = "{}", whole: bool = false, outcome: []const u8 = accepted };
+    const progress = "\"stop_reason\":null";
+    const terminal = Delta{ .fields = "\"stop_reason\":\"end_turn\"", .usage = "{\"output_tokens\":7}", .whole = true };
+    const cases = [_]struct { deltas: []const Delta, input: u64 = 10, output: u64 = 7 }{
+        .{ .deltas = &.{ .{ .fields = progress, .usage = "{\"input_tokens\":0,\"output_tokens\":4}" }, terminal, .{ .fields = "", .usage = "{\"output_tokens\":9}" } }, .input = 0, .output = 9 },
+        .{ .deltas = &.{ .{ .fields = "", .usage = "{\"output_tokens\":4}" }, terminal, .{ .fields = progress, .usage = "{\"input_tokens\":0,\"output_tokens\":9}" } }, .input = 0, .output = 9 },
+        .{ .deltas = &.{ terminal, .{ .fields = terminal.fields } } },
+        .{ .deltas = &.{ terminal, .{ .fields = "\"stop_reason\":\"tool_use\"", .whole = true, .outcome = contradictory } } },
+        .{ .deltas = &.{ terminal, .{ .fields = progress ++ "," ++ progress, .whole = true, .outcome = invalidText(.duplicate_json_field) } } },
+        .{ .deltas = &.{ terminal, .{ .fields = "\"stop_reason\":1", .whole = true, .outcome = invalidText(.expected_json_string) } } },
     };
     for (cases) |case| {
         var stream = begin(.assistant_response);
@@ -1371,12 +1376,13 @@ test "Messages deltas update usage until the message stops and settle its stop r
         normalize(&stream, &scratch, probes_at_0[0], &out);
         for (case.deltas) |delta| {
             var buf: [160]u8 = undefined;
-            normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":{s}}},\"usage\":{s}}}", .{ delta.stop, delta.usage }), &out);
+            normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_delta\",\"delta\":{{{s}}},\"usage\":{s}}}", .{ delta.fields, delta.usage }), &out);
             try std.testing.expectEqualStrings(delta.outcome, streamOutcome(&out));
             try std.testing.expectEqual(delta.whole, out.whole);
         }
         normalize(&stream, &scratch, probes_at_0[5], &out);
-        try std.testing.expectEqual(case.want, interpretEvent(&stream, &scratch, out.slice()[0].literal).what.completed.usage.report.counts);
+        const usage = codec_abi.Usage{ .uncached = case.input, .cache_read = 0, .cache_write = 0, .output = case.output };
+        try std.testing.expectEqual(usage, interpretEvent(&stream, &scratch, out.slice()[0].literal).what.completed.usage.report.counts.?);
     }
 }
 

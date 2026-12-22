@@ -1189,37 +1189,52 @@ fn invalid(comptime reason: Reason) []const u8 {
     return comptime invalidText(reason);
 }
 
+test "Chat completion keeps the last nonempty ID and model independently across chunks" {
+    const blank = "{\"id\":\"\",\"model\":\"\",";
+    const content = "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}";
+    const stop = "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}";
+    const annotation = "\"choices\":[{\"index\":0,\"finish_reason\":null,\"content_filter_results\":{}}]}";
+    const rows = [_]struct { chunks: []const []const u8, id: ?[]const u8 = "chatcmpl-1", model: []const u8 = "m", usage: bool = false }{
+        .{ .chunks = &.{ role_chunk, blank ++ content, "{" ++ stop } },
+        .{ .chunks = &.{ role_chunk, blank ++ stop } },
+        .{ .chunks = &.{ stop_chunk, blank ++ annotation } },
+        .{ .chunks = &.{ role_chunk, "{\"id\":\"\",\"model\":\"new\"," ++ content, "{" ++ stop }, .model = "new" },
+        .{ .chunks = &.{ role_chunk, "{\"id\":\"new\",\"model\":\"\"," ++ stop }, .id = "new" },
+        .{ .chunks = &.{ stop_chunk, "{\"id\":\"  \"," ++ annotation }, .id = "  " },
+        .{ .chunks = &.{ stop_chunk, "{\"choices\":[],\"usage\":" ++ reported_usage ++ "}" }, .usage = true },
+        .{ .chunks = &.{ blank ++ content, "{" ++ stop }, .id = null },
+        .{ .chunks = &.{"{" ++ stop}, .id = null },
+    };
+    for (rows, 0..) |row, at| {
+        errdefer std.debug.print("Chat identity row {d}\n", .{at});
+        var stream = begin(.assistant_response);
+        var scratch: InterpretScratch = .{};
+        var assembled: Assembled = .{};
+        for (row.chunks) |data| assembled.feed(&stream, &scratch, data);
+        assembled.feed(&stream, &scratch, done_marker);
+        const data = assembled.document(assembled.count - 1);
+        const event = interpretEvent(&stream, &scratch, data);
+        const id = row.id orelse {
+            try std.testing.expectEqual(Reason.empty_provider_identity, event.what.failed.reason);
+            continue;
+        };
+        try std.testing.expect(event.what == .completed);
+        const done = event.what.completed;
+        try std.testing.expectEqualStrings(id, rangeBytes(data, done.response_id));
+        try std.testing.expectEqualStrings(row.model, rangeBytes(data, done.served_model.?));
+        try std.testing.expectEqual(row.usage, done.usage == .report);
+        if (row.usage) try std.testing.expectEqual(codec_abi.Usage{ .uncached = 8, .cache_read = 4, .cache_write = 0, .output = 5 }, done.usage.report.counts.?);
+    }
+}
+
 test "CC-6 each chunk's steps close and open whole documents, one step per pass, in the stream's order" {
     const call_open = "{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"\"}}";
-    const annotation =
-        \\{"id":"","object":"","created":0,"model":"","choices":[{"index":0,"finish_reason":null,"content_filter_results":{}}],"usage":null}
-    ;
     const Row = struct { name: []const u8, chunks: []const []const u8, documents: []const []const u8, finish: ?Reason = null };
     const rows = [_]Row{
         .{
             .name = "text over two chunks, then usage",
             .chunks = &.{ role_chunk, chunk("{\"content\":\"Hel\"}", "null"), chunk("{\"content\":\"lo\"}", "null"), stop_chunk, usage_chunk, done_marker },
             .documents = &.{ "{\"type\":\"text\",\"text\":\"Hello\"}", completedText("stop", reported_usage) },
-        },
-        .{
-            .name = "empty annotation identity after the finish",
-            .chunks = &.{ chunk("{\"content\":\"Hi\"}", "null"), stop_chunk, annotation, done_marker },
-            .documents = &.{ "{\"type\":\"text\",\"text\":\"Hi\"}", completedText("stop", "null") },
-        },
-        .{
-            .name = "an empty identity on content",
-            .chunks = &.{ role_chunk, "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":null}]}", stop_chunk, done_marker },
-            .documents = &.{ "{\"type\":\"text\",\"text\":\"Hi\"}", completedText("stop", "null") },
-        },
-        .{
-            .name = "usage without identity after the finish",
-            .chunks = &.{ stop_chunk, "{\"choices\":[],\"usage\":" ++ reported_usage ++ "}", done_marker },
-            .documents = &.{completedText("stop", reported_usage)},
-        },
-        .{
-            .name = "an empty identity on the finish itself",
-            .chunks = &.{ role_chunk, "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}", done_marker },
-            .documents = &.{completedText("stop", "null")},
         },
         .{
             .name = "refusal",
