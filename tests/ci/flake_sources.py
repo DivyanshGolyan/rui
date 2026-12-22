@@ -7,15 +7,16 @@ Run with --seed to print the trusted allowance as JSON.
 import argparse
 import ast
 from collections import Counter
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import io
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tokenize
+
+import trusted_main
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = 'tests/ci/flake_sources.json'
@@ -192,28 +193,6 @@ def check(found, allowed):
     return failures
 
 
-def git(root, *args):
-    return subprocess.check_output(['git', '-C', str(root), *args], text=True, stderr=subprocess.PIPE)
-
-
-def trusted_sources(root, base):
-    paths = git(root, 'ls-tree', '-r', '--name-only', base).splitlines()
-    paths = [p for p in paths if target(p)]
-    proc = subprocess.run(['git', '-C', str(root), 'cat-file', '--batch'],
-                          input=''.join(f'{base}:{p}\n' for p in paths).encode(),
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    stream = io.BytesIO(proc.stdout)
-    sources = {}
-    for path in paths:
-        header = stream.readline().split()
-        if len(header) != 3 or header[1] != b'blob':
-            raise ValueError(f'cannot read trusted source {path}: {header!r}')
-        sources[path] = stream.read(int(header[2])).decode()
-        if stream.read(1) != b'\n':
-            raise ValueError(f'invalid git batch response for {path}')
-    return sources
-
-
 def read_sources(root=ROOT):
     root = Path(root)
     excluded = {'.git', '.zig-cache', 'zig-cache', 'zig-out', 'zig-pkg', 'node_modules', '__pycache__', '.venv'}
@@ -267,23 +246,31 @@ def compare(actual, allowed, trusted):
     return failures
 
 
-def base_allowance(root, base):
-    if not git(root, 'ls-tree', '--name-only', base, '--', ALLOWANCE).strip():
-        raise ValueError(f'merge base {base} has no {ALLOWANCE} to compare against; rebase onto current origin/main')
-    return validate(json.loads(git(root, 'show', f'{base}:{ALLOWANCE}')))
+class ReviewBase:
+    def __init__(self, root=ROOT):
+        self.root = root
+        self.base = trusted_main.merge_base(root)
+        source = trusted_main.text(root, self.base, ALLOWANCE)
+        if source is None:
+            raise trusted_main.missing(self.base, ALLOWANCE)
+        self.allowance = validate(json.loads(source))
+        named = {rule for rules in self.allowance.values() for rule in rules}
+        if named >= set(RULES) - {"fixed_sleep"}:
+            return
+        for path, rules in inventory_sources(self.sources).items():
+            for rule, count in rules.items():
+                if rule not in named and rule != "fixed_sleep":
+                    self.allowance.setdefault(path, {})[rule] = count
 
+    @cached_property
+    def sources(self):
+        return trusted_main.sources(self.root, self.base, target)
 
-def trusted_allowance(root=ROOT):
-    base = git(root, 'merge-base', 'HEAD', 'origin/main').strip()
-    data = base_allowance(root, base)
-    named = {rule for rules in data.values() for rule in rules}
-    if named >= set(RULES) - {'fixed_sleep'}:
-        return data
-    for path, rules in inventory_sources(trusted_sources(root, base)).items():
-        for rule, count in rules.items():
-            if rule not in named and rule != 'fixed_sleep':
-                data.setdefault(path, {})[rule] = count
-    return data
+    def sleep_ceiling(self):
+        ceiling = sleep_ordering(self.sources.items())
+        for key, (count, _) in sleep_allowances(self.allowance).items():
+            ceiling[key] = max(ceiling[key], count)
+        return ceiling
 
 
 ZIG_POLL_HELPER = ("src/testing/poll.zig", "waitUntil")
@@ -416,20 +403,6 @@ def sleep_keys(sources):
     return keys
 
 
-def review_base_sources(root=ROOT):
-    base = git(root, "merge-base", "HEAD", "origin/main").strip()
-    return iter(trusted_sources(root, base).items())
-
-
-def review_base_ceiling(root=ROOT, sources=None):
-    sources = sources or dict(review_base_sources(root))
-    ceiling = sleep_ordering(sources.items())
-    base = git(root, "merge-base", "HEAD", "origin/main").strip()
-    for key, (count, _) in sleep_allowances(base_allowance(root, base)).items():
-        ceiling[key] = max(ceiling[key], count)
-    return ceiling
-
-
 def moved_ceiling(offenses, trusted, present, base):
     ceiling = Counter(trusted)
     for (path, name), count in trusted.items():
@@ -486,12 +459,12 @@ def main(argv=None, root=ROOT):
     parser.add_argument('--seed', action='store_true', help='print the trusted origin/main allowance')
     args = parser.parse_args(argv)
     try:
-        trusted = trusted_allowance(root)
+        base = ReviewBase(root)
     except ValueError as error:
         print(f'Flake source gate failed: {error}', file=sys.stderr)
         return 1
     if args.seed:
-        print(json.dumps(trusted, indent=2, sort_keys=True))
+        print(json.dumps(base.allowance, indent=2, sort_keys=True))
         return 0
     allowed = validate(json.loads((root / ALLOWANCE).read_text()))
     tree = read_sources(root)
@@ -500,12 +473,11 @@ def main(argv=None, root=ROOT):
     flat_allowed = {(path, rule): count for path, rules in allowed.items() for rule, count in rules.items()
                     if rule != 'fixed_sleep'}
     failures = check(actual, flat_allowed)
-    failures.extend(message for message in compare(allowed, allowed, trusted) if 'exceeds trusted' in message)
-    base = dict(review_base_sources(root))
+    failures.extend(message for message in compare(allowed, allowed, base.allowance) if 'exceeds trusted' in message)
     offenses = sleep_ordering(tree.items())
-    ceiling = review_base_ceiling(root, sources=base)
+    ceiling = base.sleep_ceiling()
     if ceiling.keys() - offenses.keys():
-        ceiling = moved_ceiling(offenses, ceiling, sleep_keys(tree.items()), sleep_keys(base.items()))
+        ceiling = moved_ceiling(offenses, ceiling, sleep_keys(tree.items()), sleep_keys(base.sources.items()))
     failures.extend(sleep_allowlist_problems(offenses, sleep_allowances(allowed), ceiling))
     print('\n'.join(failures))
     return int(bool(failures))
