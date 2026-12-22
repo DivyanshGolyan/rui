@@ -984,9 +984,11 @@ test "corpus damage after indexing omits only the stale hit" {
     }
 }
 
-test "corpus damage that removes a partly indexed publication leaves the next one whole" {
+test "corpus damage to a partly indexed publication or its progress leaves a healthy message searchable" {
     const api = @import("../../session_search.zig");
-    for ([_]bool{ false, true }) |reopen| {
+    const Damage = enum { deleted, replaced, offset };
+    for (std.enums.values(Damage)) |damage| for ([_]bool{ false, true }) |reopen| {
+        errdefer std.debug.print("publication {t}, reopen={}\n", .{ damage, reopen });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -998,10 +1000,14 @@ test "corpus damage that removes a partly indexed publication leaves the next on
         @memset(text, ' ');
         @memcpy(text[0.."amber".len], "amber");
         try submitTestMessage(&storage, &tmp, "long", "long", session.slice(), text);
-        try submitTestMessage(&storage, &tmp, "short", "short", session.slice(), "amber short");
+        if (damage == .deleted) try submitTestMessage(&storage, &tmp, "short", "short", session.slice(), "amber short");
         try std.testing.expect(try storage.catchUpCorpus());
         try std.testing.expect(try storage.catchUpCorpus());
-        try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication WHERE session_ref=?1)", .{session.slice()});
+        if (damage == .offset)
+            try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_byte_offset=1<<40 WHERE slot=1", .{})
+        else
+            try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication WHERE session_ref=?1)", .{session.slice()});
+        if (damage == .replaced) try submitTestMessage(&storage, &tmp, "short", "short", session.slice(), "amber short");
         if (reopen) {
             try storage.close();
             try testingStore(&storage, &tmp, std.testing.io);
@@ -1012,7 +1018,7 @@ test "corpus damage that removes a partly indexed publication leaves the next on
         try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
         try std.testing.expectEqual(1, page.count);
         try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM corpus_fts WHERE rowid<(SELECT min(key) FROM corpus_publication)*16777216", .{}));
-    }
+    };
 }
 
 test "corpus damage in the index's own bookkeeping stops indexing and search" {

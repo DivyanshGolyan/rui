@@ -4815,19 +4815,20 @@ const EntryTrace = union(enum) {
     }
 };
 
-const CorpusVisit = enum {
+pub const CorpusVisit = enum {
     visited,
     damaged,
     unfinished,
+    foreign_progress,
 
-    fn of(result: anyerror!void, failure: ?ReadAccess.Error) !CorpusVisit {
+    fn of(result: anyerror!void, failure: ?anyerror) !CorpusVisit {
         if (result) |_| return .visited else |reported| {
             const err = failure orelse reported;
             return switch (err) {
                 error.CorpusWitnessRead => .visited,
                 error.CorpusQuantum => .unfinished,
                 error.CorruptStore, error.ContentNotFound, error.RangeOutOfBounds => .damaged,
-                error.InvalidCorpusProgress => err,
+                error.InvalidCorpusProgress => .foreign_progress,
                 else => if (Ordinary.contains(EngineFailure, err)) err else .damaged,
             };
         }
@@ -5576,7 +5577,7 @@ const Survey = packed struct(u16) {
 };
 
 test "corpus damage distinguishes unavailable Session rows, visitor stops and engine failures" {
-    const Case = struct { result: anyerror!void, failure: ?ReadAccess.Error = null, expected: anyerror!CorpusVisit };
+    const Case = struct { result: anyerror!void, failure: ?anyerror = null, expected: anyerror!CorpusVisit };
     for ([_]Case{
         .{ .result = {}, .expected = .visited },
         .{ .result = error.CorpusWitnessRead, .expected = .visited },
@@ -5591,7 +5592,7 @@ test "corpus damage distinguishes unavailable Session rows, visitor stops and en
         .{ .result = error.StatementPrepareFailed, .expected = error.StatementPrepareFailed },
         .{ .result = error.ContentReadFailed, .expected = error.ContentReadFailed },
         .{ .result = error.CanonicalStorageFull, .expected = error.CanonicalStorageFull },
-        .{ .result = error.InvalidCorpusProgress, .expected = error.InvalidCorpusProgress },
+        .{ .result = error.InvalidCorpusProgress, .expected = .foreign_progress },
     }) |case| {
         try std.testing.expectEqual(case.expected, CorpusVisit.of(case.result, case.failure));
     }

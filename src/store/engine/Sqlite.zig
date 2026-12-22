@@ -622,11 +622,15 @@ const Corpus = struct {
             }
             indexer.base_row = publication.key * stride;
             indexer.progress = state.progress;
-            indexer.field = 0;
-            const outcome = if (publication.item) |item| try source.visitCorpus(item.session.slice(), item.position, item.kind, indexer) else .damaged;
+            var outcome = try indexer.visit(source, publication.item);
+            if (outcome == .foreign_progress) {
+                try removeChunks(self, publication.key, publication.key);
+                indexer.progress = .{};
+                outcome = try indexer.visit(source, publication.item);
+            }
             switch (outcome) {
                 .visited => {},
-                .damaged => if (indexer.progress.chunk != 0) try removeChunks(self, publication.key, publication.key),
+                .damaged, .foreign_progress => if (indexer.progress.chunk != 0) try removeChunks(self, publication.key, publication.key),
                 .unfinished => {
                     state.progress = indexer.progress;
                     break;
@@ -669,6 +673,12 @@ const Corpus = struct {
         budget: usize,
         buffer: [chunk_bytes]u8,
 
+        fn visit(self: *Indexer, source: *const store_core.Entry, found: ?Publication.Item) !store_core.CorpusVisit {
+            const item = found orelse return .damaged;
+            self.field = 0;
+            return source.visitCorpus(item.session.slice(), item.position, item.kind, self);
+        }
+
         fn selectField(self: *Indexer) bool {
             defer self.field += 1;
             return self.field >= self.progress.field;
@@ -698,7 +708,7 @@ const Corpus = struct {
 
         pub fn content(self: *Indexer, field: api.Field, part: ?u32, reader: anytype, read_context: anytype, length: u64) !void {
             if (!self.selectField()) return;
-            if (self.progress.offset > length) return error.CorruptStore;
+            if (self.progress.offset > length) return error.InvalidCorpusProgress;
             while (self.progress.offset < length) {
                 const wanted = @min(length - self.progress.offset, self.buffer.len);
                 if (wanted > self.budget) return error.CorpusQuantum;
