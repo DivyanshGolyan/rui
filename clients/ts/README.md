@@ -329,7 +329,10 @@ An explicit `tools: []` allows no tools.
 `provider` may be left out when the Host serves one provider.
 A creation naming `parent` inherits that Session's Workspace and provider and cannot supply either field.
 `effort: null` and `compactAt: null` request the Host defaults for the selected model.
-Updates preserve omitted settings. You can change the model or switch to another served connection of the same wire format.
+Updates preserve omitted settings. A model or connection change takes effect on the next model request.
+A request already sent finishes in its original API format.
+If tools are still running when you switch formats, the request that sends their results uses the new format, even within the same reply.
+The destination must support the Session's tools and any client clock used for persistent reasoning.
 The SDK rejects `workspace`, `parent`, `preferences` and `preset` on an update before sending the request. A local rejection leaves the key unused by that attempt.
 
 ```ts
