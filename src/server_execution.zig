@@ -9787,10 +9787,10 @@ test "prepared requests require the saved family before authentication or dispat
             defer if (preparation.state.active) preparation.cancel();
             defer if (slot.* == .model_authenticating) {
                 preparation.request.deinit(io, fixture.budget());
-                run.slots.release(slot, &run.shared);
+                run.release(slot);
             } else if (slot.* == .provider) {
                 slot.provider.transfer.deinit();
-                run.slots.release(slot, &run.shared);
+                run.release(slot);
             };
             var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
             var scratch_written = false;
