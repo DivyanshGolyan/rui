@@ -44,7 +44,6 @@ scattered-transition host_launch.Result.outcome
 scattered-transition model_adapter.Preparation.MemoSpan.source
 scattered-transition model_adapter.Preparation.State.emission
 scattered-transition model_adapter.Preparation.State.stage
-scattered-transition server_execution.AuthWorker.state
 scattered-transition server_read_image.Active.preparation_failure
 scattered-transition store/Store.Survey.kept
 scattered-transition store/access.AccessOn.phase
@@ -85,4 +84,4 @@ shell-decision bash.Execution.service 69
 shell-root cli.main 67 process entry; runs `cli_invocation.next` and maps the final failure to an exit status
 shell-root model_adapter.Preparation.steps 60 resumable request preparation under a byte and item budget
 shell-root server.serve 68 Host startup wiring and the intake reactor; rules live in intake_transitions and intake_wait
-shell-root server_execution.executionMain 66 execution thread scope; acquires and releases workers, call regions and budgets in order
+shell-root server_execution.executionMain 64 execution thread scope; acquires and releases workers, call regions and budgets in order

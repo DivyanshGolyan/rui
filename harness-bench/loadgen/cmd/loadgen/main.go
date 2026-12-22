@@ -8,7 +8,7 @@ import (
 	"harnessbench/loadgen/run"
 )
 
-const usage = "usage: loadgen run --plan DIR --harness FILE --out DIR [--cpus N]\n" +
+const usage = "usage: loadgen run --plan DIR --harness FILE --out DIR [--cpus N] [--work-dir DIR]\n" +
 	"       loadgen null --socket PATH --url URL --ca FILE [--preamble-bytes N] [--settle] [--work-dir DIR] [--fault NAME[=AGENT]]"
 
 func main() {

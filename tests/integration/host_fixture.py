@@ -7,25 +7,10 @@ import os_semantics
 from host_process import dispose_all, stop_process
 
 
-def dispose_endpoint(process, endpoint, thread, timeout):
-    def shutdown():
-        if thread.ident is not None:
-            try:
-                endpoint.shutdown()
-            except BaseException:
-                dispose_all(endpoint.shutdown)
-                raise
-
-    def join():
-        if thread.ident is not None:
-            thread.join(timeout=timeout)
-            assert not thread.is_alive(), "Endpoint thread did not retire"
-
+def dispose_endpoint(process, endpoint, timeout):
     dispose_all(
         lambda: stop_process(process) if process is not None else None,
-        shutdown,
-        endpoint.server_close,
-        join,
+        lambda: endpoint.retire(timeout),
     )
 
 

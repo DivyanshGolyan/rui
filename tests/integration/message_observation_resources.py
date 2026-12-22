@@ -117,7 +117,7 @@ def main():
         cli.fixture.ResponseSpec(b"permanent failure", {}, 422),
         (cli.fixture.sse_answer("held-answer", "held-reason", "held-message", "done")[0], release),
     ])
-    threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+    endpoint.start()
     try:
         with tempfile.TemporaryDirectory(prefix="rui-message-resources.") as temporary:
             state = pathlib.Path(temporary)
@@ -147,8 +147,7 @@ def main():
                 stop_process(host)
     finally:
         release.set()
-        endpoint.shutdown()
-        endpoint.server_close()
+        endpoint.retire()
 
 
 if __name__ == "__main__":

@@ -618,8 +618,9 @@ const SseEvents = struct {
     fn end(self: *SseEvents) !void {
         if (self.lines == 0) return;
         const staged = self.lines != 1;
-        if (!staged and self.first_line.len == 0) return error.EmptySseData;
+        self.lines = 0;
         const source = if (staged) self.events[@intCast(self.staged_start)..@intCast(self.event_data.length)] else self.first_line;
+        if (source.len == 0) return;
         while (true) {
             var normalized: codec_abi.Normalized = .{};
             if (self.plan) |plan| {
@@ -659,7 +660,6 @@ const SseEvents = struct {
             }
             if (!normalized.again) break;
         }
-        self.lines = 0;
     }
 
     fn verbatim(self: *SseEvents) !void {
@@ -671,7 +671,6 @@ const SseEvents = struct {
             .unreferenced => self.event_data.uncharge(line.len),
         }
         self.whole_start = self.event_data.length;
-        self.lines = 0;
     }
 };
 
@@ -1316,7 +1315,7 @@ test "a malformed number makes a body not JSON, which narrows nothing" {
         try std.testing.expectEqual(@as(?transport_policy.Refusal, null), classified.failure.refusal);
         try std.testing.expect(classified.failure.report.isEmpty());
         const disposition: transport_policy.Disposition = if (case.status == 429) .temporary_http else .permanent_http;
-        const failure = execution.transferDecision(.{ .transport_finished = .{ .disposition = disposition, .http_status = case.status, .retry_after_ms = 9_000 } }, classified.response).fail;
+        const failure = execution.transferDecision(.{ .transport_finished = .{ .disposition = disposition, .http_status = case.status, .retry_after_ms = 9_000 } }, classified.response, null).fail;
         try std.testing.expectEqual(if (case.status == 429) execution.FailureKind.temporary else .permanent, failure.kind);
         try std.testing.expect(failure.quota == null);
     }
@@ -2207,7 +2206,7 @@ test "SSE staging gives the grammar the same whole events under every line frami
     }
     try std.testing.expectError(error.IncompleteSseEvent, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata: " ++ completed_a ++ "\ndata: " ++ completed_b ++ "\n", 4096));
     try std.testing.expectError(error.IncompleteSseEvent, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata: " ++ completed ++ "\n", 4096));
-    try std.testing.expectError(error.EmptySseData, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata:\n\n", 4096));
+    try std.testing.expectError(error.ProviderConnectionClosed, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata:\n\n", 4096));
 }
 
 test "SSE line framing accepts spec fields and line endings without losing validation" {
@@ -2215,6 +2214,8 @@ test "SSE line framing accepts spec fields and line endings without losing valid
     const done = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}";
     const completed = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}";
     const accepted = [_][]const u8{
+        "id: 42\ndata:\n\ndata: " ++ done ++ "\n\ndata: " ++ completed ++ "\n\n",
+        "data: " ++ done ++ "\n\ndata\n\ndata: " ++ completed ++ "\n\ndata: \r\n\r\n",
         "data: " ++ done ++ "\n\ndata: " ++ completed ++ "\n\n",
         "data: " ++ done ++ "\r\n\r\ndata: " ++ completed ++ "\r\n\r\n",
         "data:" ++ done ++ "\n\ndata:" ++ completed ++ "\n\n",
@@ -2236,8 +2237,10 @@ test "SSE line framing accepts spec fields and line endings without losing valid
     }
     const rejected = [_]struct { anyerror, []const u8 }{
         .{ error.ProviderConnectionClosed, "dat: " ++ done ++ "\n\n" },
-        .{ error.EmptySseData, "data:\n\n" },
-        .{ error.EmptySseData, "data: \r\n\r\n" },
+        .{ error.ProviderConnectionClosed, "data:\n\n" },
+        .{ error.ProviderConnectionClosed, "data: \r\n\r\n" },
+        .{ error.UnexpectedJsonEnd, "data:  \n\n" },
+        .{ error.UnexpectedJsonEnd, "data:\ndata:\n\n" },
         .{ error.TrailingJson, "data: " ++ done ++ "\ndata: " ++ done ++ "\n\n" },
         .{ error.IncompleteSseEvent, "data: " ++ done ++ "\n\ndata: " ++ completed ++ "\n" },
         .{ error.IncompleteSseEvent, "data: " ++ done ++ "\n\ndata: " ++ completed },
@@ -2845,6 +2848,23 @@ fn messagesStream(comptime events: []const []const u8) []const u8 {
     };
 }
 
+test "a blockless end_turn yields one empty answer and usage across SSE line breaks" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    inline for (.{ "", "\ndata: " }) |split| {
+        const wire = messagesStream(&.{
+            "{\"type\":\"message_start\"," ++ split ++ "\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-x\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}",
+            "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}",
+            messages_stop,
+        });
+        const accepted = try validateTestingWire(&tmp, messages_codec, wire, 64 * 1024, .assistant_response);
+        try std.testing.expectEqual(@as(?u64, 0), accepted.output.answer_item_ordinal);
+        try std.testing.expectEqual(@as(u64, 0), accepted.output.answer_length);
+        try std.testing.expectEqualStrings("item message {\"type\":\"text\"}\n", accepted.items());
+        try std.testing.expectEqual(output_format.Usage{ .uncached = 10, .cache_read = 0, .cache_write = 0, .output = 1 }, accepted.usage.?);
+    }
+}
+
 test "anthropic-messages/1 interprets the recorded stream to its items, call, answer and usage" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2932,15 +2952,26 @@ test "MSG-3 a redacted thinking block is copied whole, and a refusal names its c
         "{\"type\":\"message_stop\"}",
     }), 64 * 1024, .assistant_response);
     try std.testing.expectEqualStrings("item reasoning {\"type\":\"redacted_thinking\",\"data\":\"opaque\"}\nitem message {\"type\":\"text\",\"text\":\"ok\"}\n", accepted.items());
-    try std.testing.expectError(error.PermanentProviderFailure, validateTestingWire(&tmp, messages_codec, messagesStream(&.{
+    const refusal = comptime messagesStream(&.{
         messages_start,
         "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque\"}}",
         "{\"type\":\"content_block_stop\",\"index\":0}",
         "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"no\"}},\"usage\":{\"output_tokens\":1}}",
-        "{\"type\":\"message_stop\"}",
-    }), 64 * 1024, .assistant_response));
-    try std.testing.expectEqual(@as(?transport_policy.Refusal, .policy), testingProviderFailure().refusal);
-    try expectReport("cyber: no", &testingProviderFailure().report);
+    });
+    const cases = [_]struct { update: []const u8, report: []const u8 }{
+        .{ .update = "", .report = "cyber: no" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":2}}\n\n", .report = "cyber: no" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"other\"}}}\n\n", .report = "other: no" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"explanation\":\"blocked\"}}}\n\n", .report = "cyber: blocked" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"other\",\"explanation\":null}}}\n\n", .report = "other" },
+        .{ .update = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":null}}}\n\n", .report = "no" },
+    };
+    inline for (cases) |case| {
+        const wire = refusal ++ case.update ++ comptime messagesData(messages_stop);
+        try std.testing.expectError(error.PermanentProviderFailure, validateTestingWire(&tmp, messages_codec, wire, 64 * 1024, .assistant_response));
+        try std.testing.expectEqual(@as(?transport_policy.Refusal, .policy), testingProviderFailure().refusal);
+        try expectReport(case.report, &testingProviderFailure().report);
+    }
 }
 
 test "MSG-4 the stop reasons that end without an answer name their failure" {

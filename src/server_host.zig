@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const std = @import("std");
 const connection = @import("connection.zig");
 const ModelLists = @import("ModelLists.zig");
@@ -25,7 +26,6 @@ const store_module = @import("store.zig");
 const stderr = @import("stderr.zig");
 const host_drain = @import("host_drain.zig");
 const host_settings = @import("host_settings.zig");
-const child_exit_wake = @import("child_exit_wake.zig");
 
 pub const default_bash_timeout_ms = @import("host_settings.zig").default_bash_timeout_ms;
 pub const default_bash_path = @import("host_settings.zig").default_bash_path;
@@ -298,6 +298,8 @@ test "a Host that was asked to stop ends cleanly unless intake failed, and a fen
     }
 }
 
+pub const Stop = enum(u8) { unasked, normal, forced };
+
 pub const Lifecycle = struct {
     memory_profile: @import("profile_memory.zig").Host = .{},
     io: std.Io,
@@ -305,9 +307,10 @@ pub const Lifecycle = struct {
     phase: std.atomic.Value(Phase) = .init(.open),
     controls_changed: std.atomic.Value(bool) = .init(false),
     turns_paused: std.atomic.Value(bool) = .init(false),
-    stop_asked: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(Stop) = .init(.unasked),
     drain_until_ns: std.atomic.Value(u64) = .init(0),
-    dispatch_wake: std.Io.Event = .unset,
+    dispatch_wake: DispatchWake = .{},
+    testing_wait: if (@import("builtin").is_test) ?struct { context: *anyopaque, run: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     intake_wake: ?std.posix.fd_t = null,
     launch_mutex: std.Io.Mutex = .init,
     diagnostics: ?*HostDiagnostics = null,
@@ -317,6 +320,12 @@ pub const Lifecycle = struct {
 
     pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
         return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake, .store_redo = store_redo };
+    }
+
+    pub fn initServing(io: std.Io, lease: *platform.StoreLease, paused: bool, pair: [2]std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
+        var lifecycle = init(io, lease, paused, pair[1], store_redo);
+        lifecycle.dispatch_wake = .fromIntake(pair);
+        return lifecycle;
     }
 
     pub fn sampleMemory(self: *Lifecycle) ?@import("profile_memory.zig").HostSample {
@@ -392,8 +401,13 @@ pub const Lifecycle = struct {
         return if (until == 0) null else until;
     }
 
+    pub fn ending(self: *const Lifecycle, failure: ?anyerror) !Stop {
+        try intakeEnding(failure, self.endsAsAsked());
+        return self.stop.load(.acquire);
+    }
+
     pub fn endsAsAsked(self: *const Lifecycle) bool {
-        return self.stop_asked.load(.acquire);
+        return self.stop.load(.acquire) != .unasked;
     }
 
     pub fn stopAsked(self: *Lifecycle) bool {
@@ -415,7 +429,7 @@ pub const Lifecycle = struct {
             switch (answer) {
                 .already_stopping => {},
                 .stop_now => {
-                    if (phase == .open) self.stop_asked.store(true, .release);
+                    if (phase == .open) self.stop.store(if (current == null) .normal else .forced, .release);
                     self.phase.store(.stopping, .release);
                     self.recordStop(if (current == null) .asked else .superseded);
                 },
@@ -426,7 +440,7 @@ pub const Lifecycle = struct {
             }
             break :blk answer;
         };
-        if (answer == .drain and answer.drain.changed) self.dispatch_wake.set(self.io);
+        if (answer == .drain and answer.drain.changed) self.dispatch_wake.signal();
         return answer;
     }
 
@@ -435,7 +449,7 @@ pub const Lifecycle = struct {
         defer self.launch_mutex.unlock(self.io);
         const phase = self.phase.load(.monotonic);
         if (@backingInt(phase) >= @backingInt(Phase.stopping)) return false;
-        if (phase == .open) self.stop_asked.store(true, .release);
+        if (phase == .open) self.stop.store(if (outcome == .finished) .normal else .forced, .release);
         self.phase.store(.stopping, .release);
         self.recordStop(host_drain.Record.of(outcome));
         return true;
@@ -509,8 +523,12 @@ pub const Lifecycle = struct {
         self.turns_paused.store(paused, .release);
     }
 
+    pub fn dispatchSender(self: *Lifecycle) DispatchWake.Sender {
+        return self.dispatch_wake.sender();
+    }
+
     pub fn wakeDispatch(self: *Lifecycle) void {
-        self.dispatch_wake.set(self.io);
+        self.dispatch_wake.signal();
     }
 
     pub fn resetDispatchWake(self: *Lifecycle) void {
@@ -521,19 +539,9 @@ pub const Lifecycle = struct {
         return self.dispatch_wake.isSet();
     }
 
-    pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32) void {
-        self.dispatch_wake.waitTimeout(self.io, .{ .duration = .{
-            .raw = .fromMilliseconds(timeout_ms),
-            .clock = .awake,
-        } }) catch {};
-    }
-
-    pub fn dispatchWake(self: *Lifecycle) child_exit_wake.Wake {
-        return .{ .event = &self.dispatch_wake, .io = self.io };
-    }
-
-    pub fn connectDispatchWake(self: *Lifecycle, store: *store_module.Store) void {
-        store.commitWake().store(&self.dispatch_wake, .release);
+    pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32, waiting: []const *store_module.Store.WaitingLane) void {
+        if (comptime @import("builtin").is_test) if (self.testing_wait) |hook| return hook.run(hook.context);
+        store_module.Store.awaitDispatch(waiting, self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms)));
     }
 
     pub fn openUninherited(self: *Lifecycle, context: anytype, comptime open: anytype) @TypeOf(open(context)) {
@@ -1764,6 +1772,7 @@ test "SH-127 a draining stop holds new Turns, only tightens, outlives an operato
             try std.testing.expect(!lifecycle.finishDrain(.finished));
         }
         try std.testing.expect(lifecycle.stopping() and lifecycle.endsAsAsked());
+        try std.testing.expectEqual(if (ending == .finished) Stop.normal else Stop.forced, try lifecycle.ending(null));
         try std.testing.expectEqual(host_drain.Ask.already_stopping, lifecycle.askStop(try .seconds(60)));
         try std.testing.expectEqual(platform.StoreLease.LastStop.asked, platform.StoreLease.lastStop(io, path));
     }

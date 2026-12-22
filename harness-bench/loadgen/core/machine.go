@@ -281,6 +281,11 @@ func (m *Machine) Times() (start, begin, end int64) {
 	return m.startNs, m.beginNs, m.endNs
 }
 
+func (m *Machine) Cursor(i int) Cursor {
+	a := &m.agents[i]
+	return Cursor{Agent: i, Turn: a.turn, State: a.state.String(), Owed: a.owedText(m.settle)}
+}
+
 func (m *Machine) Cursors(limit int) (list []Cursor, total int) {
 	for i := range m.agents[:m.joined] {
 		a := &m.agents[i]
@@ -289,7 +294,7 @@ func (m *Machine) Cursors(limit int) (list []Cursor, total int) {
 		}
 		total++
 		if len(list) < limit {
-			list = append(list, Cursor{Agent: i, Turn: a.turn, State: a.state.String(), Owed: a.owedText(m.settle)})
+			list = append(list, m.Cursor(i))
 		}
 	}
 	return list, total
@@ -774,6 +779,14 @@ func (m *Machine) failAgent(i int, phase, reason string) {
 }
 
 func (m *Machine) failProof(i int, kind, wanted, output string) {
+	var receipt struct {
+		Execution string `json:"execution"`
+		Accepted  bool   `json:"accepted"`
+	}
+	if json.Unmarshal([]byte(output), &receipt) == nil && receipt.Accepted && receipt.Execution == "background" {
+		m.failAgent(i, "request", "tool result failed proof: background receipt instead of final output")
+		return
+	}
 	f := m.agentFailure(i, "request", proofReason(kind, wanted, output))
 	f.Explained = true
 	m.fail(f)

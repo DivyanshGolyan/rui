@@ -304,14 +304,14 @@ test "Store configuration requires Workspace and model and, on a Host serving se
     }.run);
 }
 
-test "a Session moves to another account of its wire format, records the change, and refuses another wire format" {
+test "a Session checks retained and requested tools before recording the destination codec" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var routes = protocol.servedBuiltIns(.endpoint);
             try routes.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
-            try routes.put(.{ .name = connection.Name.parse("plain").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = false });
+            try routes.put(.{ .name = connection.Name.parse("plain").?, .label = .{}, .route = .endpoint, .codec = .@"anthropic-messages/1", .web_search = false });
             var storage: Store = undefined;
             try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
             defer storage.close() catch unreachable;
@@ -364,12 +364,16 @@ test "a Session moves to another account of its wire format, records the change,
             try other.session.set(session.slice());
             other.configuration.provider.state = .value;
             try other.configuration.provider.value.set("codex");
-            const refused = try storage.configure(&other, .{});
-            try std.testing.expect(refused == .rejected);
-            try std.testing.expectEqual(protocol.ConfigurationRejection.connection_wire_differs, refused.rejected.code);
-            const kept = try storage.inspectSessionForTesting(session.slice());
-            try std.testing.expectEqual(after.revision, kept.revision);
-            try std.testing.expectEqualStrings("work", kept.provider.?.slice());
+            const switched = try storage.configure(&other, .{});
+            try std.testing.expectEqual(after.revision + 1, switched.accepted.revision);
+            try std.testing.expectEqualStrings("codex", (try storage.inspectSessionForTesting(session.slice())).provider.?.slice());
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE revision=?1 AND codec='openai-responses/2'", .{switched.accepted.revision}));
+
+            try named.key.set("switch-without-search");
+            named.configuration.tools = try .of(&.{});
+            const messages = try storage.configure(&named, .{});
+            try std.testing.expectEqual(switched.accepted.revision + 1, messages.accepted.revision);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE revision=?1 AND codec='anthropic-messages/1'", .{messages.accepted.revision}));
         }
     }.run);
 }
@@ -469,7 +473,7 @@ test "connection switch refreshes only default-derived compaction trigger" {
     }.run);
 }
 
-test "model-only changes retain a default-derived compaction trigger" {
+test "model-only changes select the configured codec and retain a default-derived compaction trigger" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -485,11 +489,17 @@ test "model-only changes retain a default-derived compaction trigger" {
             const session = (try storage.configure(&initial, .{})).accepted.session;
             const before = (try storage.inspectSessionForTesting(session.slice())).compaction_trigger;
             var change: wire_request.ConfigureCommand = .{};
-            try change.key.set("model-only-change");
+            try store_testing.exec(&storage, "UPDATE session_revision SET codec='openai-responses/1' WHERE session_ref=?1", .{session.slice()});
+            try change.key.set("model-unchanged");
             try change.session.set(session.slice());
             change.configuration.model.state = .value;
+            try change.configuration.model.value.set("gpt-6.1-sol");
+            try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
+            try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND codec='openai-responses/1'", .{session.slice()}));
+            try change.key.set("model-only-change");
             try change.configuration.model.value.set("gpt-6.2-astra");
             try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_revision WHERE session_ref=?1 AND revision=3 AND codec='openai-responses/2'", .{session.slice()}));
             try std.testing.expectEqual(before, (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
             try std.testing.expectEqual(@as(?u64, 244800), before);
         }
@@ -933,6 +943,10 @@ test "model revisions validate retained effort and compactAt against the new cat
             const effort = try storage.configure(&patch, .{});
             try std.testing.expect(effort == .rejected);
             try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, effort.rejected.code);
+            try patch.key.set("switch-catalog-effort-before-tools");
+            patch.configuration.tools = try .of(&.{"unknown"});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.unsupported_reasoning_effort, (try storage.configure(&patch, .{})).rejected.code);
+            patch.configuration.tools = .{};
             try patch.key.set("switch-catalog-unlisted");
             try patch.configuration.model.value.set("model-b");
             try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);

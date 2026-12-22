@@ -27,7 +27,9 @@ pub const managed_endpoint = @import("provider_name.zig").managed_endpoint;
 pub const api_endpoint = @import("provider_name.zig").api_endpoint;
 
 pub const Connected = struct {
-    pub const max_url_bytes = 2048;
+    pub const max_url_bytes = provider_transport.max_endpoint_bytes;
+
+    allocator: std.mem.Allocator,
 
     len: usize = 0,
     entries: [connection.max_list]Entry = undefined,
@@ -36,20 +38,23 @@ pub const Connected = struct {
         name: connection.Name,
         label: [connection.max_label_bytes]u8 = undefined,
         label_len: usize = 0,
-        codec: provider_name.Codec = .@"openai-responses/2",
-        web_search: bool = false,
+        formats: provider_transport.Formats = .{},
         list: ?Listing = null,
-        url: [max_url_bytes]u8 = undefined,
-        url_len: usize = 0,
         key: secret_value.Key = .{},
         access: union(enum) { key, sign_in: SignInKind, none } = .key,
         record_path: [max_record_path_bytes]u8 = undefined,
         record_len: usize = 0,
         fixture: bool = false,
 
+        fn freeUrls(entry: *const Entry, allocator: std.mem.Allocator) void {
+            for (std.enums.values(connection.Family)) |family| {
+                if (entry.formats.url(family)) |url| allocator.free(url);
+            }
+        }
+
         pub fn served(entry: *const Entry, policy: ?*const connection.Connection) Served {
             return .{
-                .endpoint = entry.url[0..entry.url_len],
+                .formats = entry.formats,
                 .credential = switch (entry.access) {
                     .sign_in => |kind| switch (kind) {
                         .plan => .{ .chatgpt_plan = .{ .path = entry.record_path[0..entry.record_len] } },
@@ -59,8 +64,6 @@ pub const Connected = struct {
                     .none => .none,
                 },
                 .label = entry.label[0..entry.label_len],
-                .codec = entry.codec,
-                .web_search = entry.web_search,
                 .list = entry.list,
                 .policy = policy,
             };
@@ -72,8 +75,7 @@ pub const Connected = struct {
 
     pub const Presentation = struct {
         label: []const u8,
-        codec: provider_name.Codec,
-        web_search: bool,
+        formats: provider_transport.Formats,
         list: ?Listing = null,
     };
 
@@ -83,15 +85,20 @@ pub const Connected = struct {
         none,
     };
 
-    pub fn add(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, access: Access, fixture: bool) error{ ServedFull, InvalidCredentialPath }!void {
-        if (self.len == self.entries.len or presentation.label.len > connection.max_label_bytes or url.len > max_url_bytes) return error.ServedFull;
+    pub fn add(self: *Connected, name: connection.Name, presentation: Presentation, access: Access, fixture: bool) error{ ServedFull, InvalidCredentialPath, OutOfMemory }!void {
+        if (self.len == self.entries.len or presentation.label.len > connection.max_label_bytes) return error.ServedFull;
         if (access == .sign_in and access.sign_in.path.len > max_record_path_bytes) return error.InvalidCredentialPath;
         const entry = &self.entries[self.len];
-        entry.* = .{ .name = name, .codec = presentation.codec, .web_search = presentation.web_search, .list = presentation.list, .fixture = fixture };
+        entry.* = .{ .name = name, .list = presentation.list, .fixture = fixture };
         @memcpy(entry.label[0..presentation.label.len], presentation.label);
         entry.label_len = presentation.label.len;
-        @memcpy(entry.url[0..url.len], url);
-        entry.url_len = url.len;
+        errdefer entry.freeUrls(self.allocator);
+        for (std.enums.values(connection.Family)) |family| {
+            var format = presentation.formats.by_family.get(family) orelse continue;
+            if (format.url.len > max_url_bytes) return error.ServedFull;
+            format.url = try self.allocator.dupe(u8, format.url);
+            entry.formats.put(format);
+        }
         entry.access = switch (access) {
             .key => |key| store: {
                 @memcpy(entry.key.bytes[0..key.len], key);
@@ -116,7 +123,10 @@ pub const Connected = struct {
     }
 
     pub fn wipe(self: *Connected) void {
-        for (self.entries[0..self.len]) |*entry| entry.key.wipe();
+        for (self.entries[0..self.len]) |*entry| {
+            entry.key.wipe();
+            entry.freeUrls(self.allocator);
+        }
         self.len = 0;
     }
 };
@@ -126,7 +136,7 @@ fn connectedFind(connected: *const Connected, provider: Provider) bool {
     return false;
 }
 
-const no_connected: Connected = .{};
+const no_connected: Connected = .{ .allocator = std.testing.allocator };
 
 pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, connected: *const Connected) Providers {
     var result: Providers = .{ .configured = settings.connections.entries, .ca_file = if (settings.network.ca_file) |*ca| ca.slice() else null };
@@ -153,12 +163,10 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
                 },
             };
             result.table.set(provider_route.nameOf(named), .{
-                .endpoint = target,
+                .formats = .one(.{ .url = target, .codec = named.facts().codec, .web_search = named.runsTool("web_search") }),
                 .credential = credential,
                 .legacy_gateway = named == .openai and @import("model_binding.zig").Binding.legacyGateway(target),
                 .label = named.facts().shown,
-                .codec = named.facts().codec,
-                .web_search = named.runsTool("web_search"),
                 .list = if (named.facts().model_list == .live) credential.listing() else null,
             }) catch unreachable;
         }
@@ -412,11 +420,9 @@ pub const Headers = struct {
 };
 
 pub const Served = struct {
-    endpoint: []const u8,
+    formats: provider_transport.Formats,
     credential: Credential,
     label: []const u8 = "",
-    codec: provider_name.Codec = .@"openai-responses/2",
-    web_search: bool = false,
     list: ?Listing = null,
     legacy_gateway: bool = false,
     policy: ?*const connection.Connection = null,
@@ -430,20 +436,39 @@ pub const Served = struct {
         }
     };
 
-    pub fn modelDiscovery(self: Served) ?ModelDiscovery {
+    pub fn validate(self: *const Served, ca_file: ?[]const u8) !void {
+        for (std.enums.values(connection.Family)) |family| {
+            const target = self.formats.url(family) orelse continue;
+            try provider_transport.validateEndpoint(target);
+            try self.credential.validate(target, ca_file);
+        }
+    }
+
+    pub fn modelDiscovery(self: *const Served) ?ModelDiscovery {
         return .{
             .listing = self.list orelse return null,
-            .base = std.mem.cutSuffix(u8, self.endpoint, connection.codecFamily(self.codec).defaultPath()) orelse return null,
+            .base = if (self.policy) |own| std.mem.trimEnd(u8, own.base_url, "/") else legacy: {
+                const format = self.formats.only();
+                break :legacy std.mem.cutSuffix(u8, format.url, format.family().defaultPath()) orelse return null;
+            },
         };
     }
 
-    pub fn requestHeaders(self: Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
+    pub fn requestUrl(self: *const Served, codec: connection.Codec) error{IncompatibleConnection}![]const u8 {
+        return self.formats.url(connection.codecFamily(codec)) orelse error.IncompatibleConnection;
+    }
+
+    pub fn requestHeaders(self: *const Served, codec: connection.Codec, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
+        try self.headersForUrl(try self.requestUrl(codec), ca_file, lease, shared, headers);
+    }
+
+    fn headersForUrl(self: *const Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
         try self.credential.fields(url, ca_file, lease, shared, headers);
         if (self.policy) |own| try headers.addExtra(own.headers);
     }
 
-    pub fn listingHeaders(self: Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
-        try self.requestHeaders(url, ca_file, lease, shared, headers);
+    pub fn listingHeaders(self: *const Served, url: []const u8, ca_file: ?[]const u8, lease: ?*const Lease, shared: *provider_transport.Credentials, headers: *Headers) !void {
+        try self.headersForUrl(url, ca_file, lease, shared, headers);
         if (self.modelDiscovery()) |discovery| if (discovery.listing.header()) |field| headers.add(field);
     }
 };
@@ -482,12 +507,13 @@ pub const Providers = struct {
     pub fn served(self: *const Providers) protocol.Served {
         var out: protocol.Served = .{ .configured = self.configured };
         for (self.table.names[0..self.table.len], self.table.values[0..self.table.len]) |name, value| {
+            const format = value.formats.only();
             out.put(.{
                 .name = name,
                 .label = provider_route.Label.parse(value.label).?,
                 .route = value.credential.route(),
-                .codec = value.codec,
-                .web_search = value.web_search,
+                .codec = format.codec,
+                .web_search = format.web_search,
                 .policy = value.policy,
                 .legacy_gateway = value.legacy_gateway,
             }) catch unreachable;
@@ -549,7 +575,7 @@ test "a key goes in the header its placement names, and an Anthropic listing ask
         .{ .placement = .@"x-api-key", .name = "x-api-key", .value = "sk-ant-test" },
     };
     for (cases) |case| {
-        const served: Served = .{ .endpoint = "https://api.anthropic.example/v1/messages", .codec = .@"anthropic-messages/1", .list = .anthropic, .credential = .{ .key_file = .{ .key = "sk-ant-test", .placement = case.placement } } };
+        const served: Served = .{ .formats = .one(.{ .url = "https://api.anthropic.example/v1/messages", .codec = .@"anthropic-messages/1" }), .list = .anthropic, .credential = .{ .key_file = .{ .key = "sk-ant-test", .placement = case.placement } } };
         const discovery = served.modelDiscovery().?;
         const url = try discovery.url(std.testing.allocator);
         defer std.testing.allocator.free(url);
@@ -573,14 +599,14 @@ test "a connection's literal headers follow its credential's, claims and overflo
         .{ .name = "x-team", .from = .{ .literal = "payments" } },
         .{ .name = "x-region", .from = .{ .literal = "in" } },
     };
-    var served: Served = .{ .endpoint = "https://gateway.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-test", .fixture = false } } };
+    var served: Served = .{ .formats = .testingResponses("https://gateway.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-test", .fixture = false } } };
     var own: connection.Connection = undefined;
     own.headers = &mine;
     served.policy = &own;
     {
         var headers: Headers = .{};
         defer headers.deinit();
-        try served.requestHeaders(served.endpoint, null, null, &credentials, &headers);
+        try served.requestHeaders(.@"openai-responses/2", null, null, &credentials, &headers);
         const entries = headers.fields();
         try std.testing.expectEqual(@as(usize, 4), entries.len);
         try std.testing.expectEqualStrings("authorization", entries[0].name);
@@ -593,14 +619,14 @@ test "a connection's literal headers follow its credential's, claims and overflo
     {
         var headers: Headers = .{};
         defer headers.deinit();
-        try std.testing.expectError(error.UnservedHeader, served.requestHeaders(served.endpoint, null, null, &credentials, &headers));
+        try std.testing.expectError(error.UnservedHeader, served.requestHeaders(.@"openai-responses/2", null, null, &credentials, &headers));
     }
     const too_many: [connection.max_extra_headers + 1]connection.Header = @splat(.{ .name = "x-a", .from = .{ .literal = "a" } });
     own.headers = &too_many;
     {
         var headers: Headers = .{};
         defer headers.deinit();
-        try std.testing.expectError(error.UnservedHeader, served.requestHeaders(served.endpoint, null, null, &credentials, &headers));
+        try std.testing.expectError(error.UnservedHeader, served.requestHeaders(.@"openai-responses/2", null, null, &credentials, &headers));
     }
     inline for (.{ @import("codecs/responses.zig").RequestHeader, @import("codecs/messages.zig").RequestHeader }) |Names| {
         for (std.enums.values(Names)) |name| try std.testing.expect(host_headers.reservedForConnection(@tagName(name)));
@@ -701,15 +727,15 @@ test "a Host's served set names each provider it serves and its credential" {
     var providers: Providers = .{};
     try std.testing.expect(!providers.any());
     try std.testing.expectEqual(protocol.Route.unserved, providers.served().route("codex"));
-    providers.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:1/responses", .credential = .none }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .none }) catch unreachable;
     try std.testing.expect(providers.any() and providers.serves(provider_route.nameOf(.codex)));
     try std.testing.expectEqual(protocol.Route.endpoint, providers.served().route("codex"));
     try std.testing.expect(!providers.anySignIn());
-    providers.table.set(provider_route.nameOf(.codex), .{ .endpoint = endpoint(.codex), .credential = .{ .chatgpt_device = .{ .path = "/c" } } }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(endpoint(.codex)), .credential = .{ .chatgpt_device = .{ .path = "/c" } } }) catch unreachable;
     try std.testing.expectEqual(protocol.Route.chatgpt_device, providers.served().route("codex"));
     try std.testing.expect(providers.anySignIn());
     try std.testing.expectEqualStrings("/c", providers.get(provider_route.nameOf(.codex)).?.credential.signIn().?.path);
-    providers.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = endpoint(.chatgpt), .credential = .{ .chatgpt_plan = .{ .path = "/p" } } }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.chatgpt), .{ .formats = .testingResponses(endpoint(.chatgpt)), .credential = .{ .chatgpt_plan = .{ .path = "/p" } } }) catch unreachable;
     try std.testing.expectEqual(protocol.Route.chatgpt_plan, providers.served().route("chatgpt"));
     try std.testing.expectEqual(protocol.Route.unserved, providers.served().route("openai"));
     try std.testing.expectEqual(Authentication{ .path = "/c", .wire = .codex_device }, providers.get(provider_route.nameOf(.codex)).?.credential.signIn().?);
@@ -816,7 +842,7 @@ test "only an official legacy API endpoint provides catalog and price defaults" 
         const routes = sources.served();
         try std.testing.expectEqual(index < 2, routes.binding("openai").provider != null);
         try std.testing.expectEqual(index < 2, routes.binding("openai").imageCostRule("gpt-4.1") != null);
-        try std.testing.expectEqualStrings(target, sources.get(provider_route.nameOf(.openai)).?.endpoint);
+        try std.testing.expectEqualStrings(target, sources.get(provider_route.nameOf(.openai)).?.formats.only().url);
         try std.testing.expect(sources.liveList(provider_route.nameOf(.openai)) != null);
         try std.testing.expectEqualStrings("openai", routes.binding("codex").provider.?);
     }
@@ -850,7 +876,9 @@ test "prepared provider projection derives every credential endpoint and Host tr
     try std.testing.expectEqualStrings("relative/root.pem", served.ca_file.?);
     inline for (std.enums.values(Provider)) |named| {
         const entry = served.get(provider_route.nameOf(named)).?;
-        try std.testing.expectEqualStrings(if (comptime named.facts().credential == .api_key) "https://proxy.example/responses" else endpoint(named), entry.endpoint);
+        try std.testing.expectEqual(named.facts().codec, entry.formats.only().codec);
+        try std.testing.expectEqual(named.runsTool("web_search"), entry.formats.only().web_search);
+        try std.testing.expectEqualStrings(if (comptime named.facts().credential == .api_key) "https://proxy.example/responses" else endpoint(named), entry.formats.only().url);
         switch (comptime named.facts().credential) {
             .api_key => try std.testing.expectEqualStrings("key", entry.credential.key_file.key),
             .sign_in => try std.testing.expectEqualStrings("/tmp/" ++ @tagName(named) ++ ".json", entry.credential.signIn().?.path),
@@ -901,29 +929,29 @@ test "each route says how its model list reads, and a provider's list is live on
     var providers: Providers = .{};
     for (std.enums.values(Provider)) |name| try std.testing.expect(providers.liveList(provider_route.nameOf(name)) == null);
     try std.testing.expectEqual(@as(usize, 0), providers.liveLists());
-    providers.table.set(provider_route.nameOf(.codex), .{ .endpoint = endpoint(.codex), .credential = device }) catch unreachable;
-    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = endpoint(.openai), .credential = keyed, .list = .openai }) catch unreachable;
-    providers.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = endpoint(.chatgpt), .credential = plan, .list = .chatgpt_plan }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(endpoint(.codex)), .credential = device }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.openai), .{ .formats = .testingResponses(endpoint(.openai)), .credential = keyed, .list = .openai }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.chatgpt), .{ .formats = .testingResponses(endpoint(.chatgpt)), .credential = plan, .list = .chatgpt_plan }) catch unreachable;
     try std.testing.expect(providers.liveList(provider_route.nameOf(.codex)) == null);
     try std.testing.expectEqual(providers.get(provider_route.nameOf(.openai)).?, providers.liveList(provider_route.nameOf(.openai)).?);
     try std.testing.expectEqual(providers.get(provider_route.nameOf(.chatgpt)).?, providers.liveList(provider_route.nameOf(.chatgpt)).?);
     try std.testing.expectEqual(@as(usize, 2), providers.liveLists());
-    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .list = null }) catch unreachable;
-    providers.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:9/chat", .credential = plan, .list = .chatgpt_plan }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.openai), .{ .formats = .testingResponses("http://127.0.0.1:9/responses"), .credential = .none, .list = null }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.chatgpt), .{ .formats = .testingResponses("http://127.0.0.1:9/chat"), .credential = plan, .list = .chatgpt_plan }) catch unreachable;
     try std.testing.expect(providers.liveList(provider_route.nameOf(.openai)) == null and providers.liveList(provider_route.nameOf(.chatgpt)) == null);
-    providers.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = keyed, .list = null }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:9/responses"), .credential = keyed, .list = null }) catch unreachable;
     try std.testing.expect(providers.liveList(provider_route.nameOf(.codex)) == null);
     try std.testing.expectEqual(@as(usize, 0), providers.liveLists());
-    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .list = .openai }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.openai), .{ .formats = .testingResponses("http://127.0.0.1:9/responses"), .credential = .none, .list = .openai }) catch unreachable;
     try std.testing.expectEqual(providers.get(provider_route.nameOf(.openai)).?, providers.liveList(provider_route.nameOf(.openai)).?);
     try std.testing.expectEqual(@as(usize, 1), providers.liveLists());
-    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .list = null }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.openai), .{ .formats = .testingResponses("http://127.0.0.1:9/responses"), .credential = .none, .list = null }) catch unreachable;
     try std.testing.expectEqual(@as(usize, 0), providers.liveLists());
 
     const alpha = connection.Name.parse("alpha").?;
     const beta = connection.Name.parse("beta").?;
-    providers.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = keyed, .list = .openai }) catch unreachable;
-    providers.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = keyed }) catch unreachable;
+    providers.table.set(alpha, .{ .formats = .testingResponses("https://alpha.example/v1/responses"), .credential = keyed, .list = .openai }) catch unreachable;
+    providers.table.set(beta, .{ .formats = .testingResponses("https://beta.example/v1/responses"), .credential = keyed }) catch unreachable;
     try std.testing.expectEqual(providers.get(alpha).?, providers.liveList(alpha).?);
     try std.testing.expect(providers.liveList(beta) == null);
     try std.testing.expectEqual(@as(usize, 1), providers.liveLists());
@@ -931,13 +959,13 @@ test "each route says how its model list reads, and a provider's list is live on
     try std.testing.expectEqual(@as(?ListingSlot, null), providers.listingSlot(connection.Name.parse("gamma").?));
 }
 
-test "Draft connection and saved model discovery agree on a sibling of the format's path" {
+test "Draft and saved discovery use the connection base and only legacy endpoints require the format suffix" {
     const allocator = std.testing.allocator;
     const name = connection.Name.parse("gateway").?;
     const policy: connection.Connection = .{
         .name = name,
         .label = "Gateway",
-        .base_url = "https://gateway.example/v1",
+        .base_url = "https://gateway.example/v1/",
         .credential = .none,
         .headers = &.{},
         .refusals = &.{},
@@ -953,7 +981,7 @@ test "Draft connection and saved model discovery agree on a sibling of the forma
         .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"anthropic-messages/1", .listing = .openai, .url = null },
         .{ .endpoint = "https://gateway.example/v1/responses", .codec = .@"openai-responses/2", .listing = null, .url = null },
     }) |row| {
-        const draft: Served = .{ .endpoint = row.endpoint, .codec = row.codec, .credential = .none, .list = row.listing, .policy = &policy };
+        var draft: Served = .{ .formats = .one(.{ .url = row.endpoint, .codec = row.codec }), .credential = .none, .list = row.listing };
         var saved: Providers = .{};
         try saved.table.set(name, draft);
         const from_draft = draft.modelDiscovery();
@@ -964,23 +992,32 @@ test "Draft connection and saved model discovery agree on a sibling of the forma
             defer allocator.free(actual);
             try std.testing.expectEqualStrings(expected, actual);
         } else try std.testing.expect(from_draft == null);
+        draft.policy = &policy;
+        try saved.table.set(name, draft);
+        const configured = draft.modelDiscovery();
+        try std.testing.expectEqual(configured, if (saved.liveList(name)) |served| served.modelDiscovery() else null);
+        if (row.listing) |listing| {
+            const actual = try configured.?.url(allocator);
+            defer allocator.free(actual);
+            try std.testing.expectEqualStrings(if (listing == .anthropic) "https://gateway.example/v1/models?limit=1000" else "https://gateway.example/v1/models", actual);
+        } else try std.testing.expect(configured == null);
     }
 }
 
 test "fromSettings serves each key connection at its own URL with its own key, and nothing for an absent name" {
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
-    var connected: Connected = .{};
-    const presentation: Connected.Presentation = .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false, .list = .openai };
-    try connected.add(connection.Name.parse("alpha").?, presentation, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
-    try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/2", .web_search = false }, "https://beta.example/v1/responses", .{ .key = "sk-beta-key" }, false);
+    var connected: Connected = .{ .allocator = std.testing.allocator };
+    const presentation: Connected.Presentation = .{ .label = "Alpha", .formats = .testingResponses("https://alpha.example/v1/responses"), .list = .openai };
+    try connected.add(connection.Name.parse("alpha").?, presentation, .{ .key = "sk-alpha-key" }, false);
+    try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .formats = .testingResponses("https://beta.example/v1/responses") }, .{ .key = "sk-beta-key" }, false);
     defer connected.wipe();
     const served = fromSettings(&settings, &connected);
     try std.testing.expect(served.any() and served.serves(connection.Name.parse("alpha").?));
     const alpha = served.get(connection.Name.parse("alpha").?).?;
-    try std.testing.expectEqualStrings("https://alpha.example/v1/responses", alpha.endpoint);
+    try std.testing.expectEqualStrings("https://alpha.example/v1/responses", alpha.formats.only().url);
     try std.testing.expectEqualStrings("sk-alpha-key", alpha.credential.key_file.key);
-    try std.testing.expectEqualStrings("https://beta.example/v1/responses", served.get(connection.Name.parse("beta").?).?.endpoint);
+    try std.testing.expectEqualStrings("https://beta.example/v1/responses", served.get(connection.Name.parse("beta").?).?.formats.only().url);
     try std.testing.expectEqualStrings("sk-beta-key", served.get(connection.Name.parse("beta").?).?.credential.key_file.key);
     try std.testing.expect(served.get(connection.Name.parse("gamma").?) == null);
     try std.testing.expectEqual(protocol.Route.key_file, served.served().route("alpha"));
@@ -991,13 +1028,13 @@ test "fromSettings serves each key connection at its own URL with its own key, a
 test "a keyless connected entry yields the none credential, which sends no header, and lists by its presentation's format" {
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
-    var connected: Connected = .{};
+    var connected: Connected = .{ .allocator = std.testing.allocator };
     defer connected.wipe();
-    try connected.add(connection.Name.parse("gateway").?, .{ .label = "Gateway", .codec = .@"openai-responses/2", .web_search = false, .list = .openai }, "http://localhost:42069/v1/responses", .none, false);
+    try connected.add(connection.Name.parse("gateway").?, .{ .label = "Gateway", .formats = .testingResponses("http://localhost:42069/v1/responses"), .list = .openai }, .none, false);
     const served = fromSettings(&settings, &connected);
     const gateway = served.get(connection.Name.parse("gateway").?).?;
     try std.testing.expectEqual(@as(std.meta.Tag(Credential), .none), std.meta.activeTag(gateway.credential));
-    try std.testing.expectEqualStrings("http://localhost:42069/v1/responses", gateway.endpoint);
+    try std.testing.expectEqualStrings("http://localhost:42069/v1/responses", gateway.formats.only().url);
     try std.testing.expectEqual(protocol.Route.endpoint, served.served().route("gateway"));
     try std.testing.expectEqual(gateway, served.liveList(connection.Name.parse("gateway").?).?);
     try std.testing.expectEqual(@as(usize, 1), served.liveLists());
@@ -1017,13 +1054,13 @@ test "a built-in route lists by its credential only when the credential is authe
 test "two named sign-ins serve their own records and routes, apart from a key connection" {
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
-    var connected: Connected = .{};
+    var connected: Connected = .{ .allocator = std.testing.allocator };
     defer connected.wipe();
-    const presentation: Connected.Presentation = .{ .label = "Work", .codec = .@"openai-responses/3", .web_search = true, .list = .chatgpt_plan };
-    try connected.add(connection.Name.parse("work").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .{ .sign_in = .{ .kind = .plan, .path = "/records/work.json" } }, false);
-    try connected.add(connection.Name.parse("personal").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .{ .sign_in = .{ .kind = .plan, .path = "/records/personal.json" } }, false);
-    try connected.add(connection.Name.parse("device").?, .{ .label = "Device", .codec = .@"openai-responses/2", .web_search = false }, "https://chatgpt.example/backend-api/codex/responses", .{ .sign_in = .{ .kind = .device, .path = "/records/device.json" } }, true);
-    try connected.add(connection.Name.parse("alpha").?, .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false }, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
+    const presentation: Connected.Presentation = .{ .label = "Work", .formats = .one(.{ .url = "https://chatgpt.example/backend-api/codex/responses", .codec = .@"openai-responses/3", .web_search = true }), .list = .chatgpt_plan };
+    try connected.add(connection.Name.parse("work").?, presentation, .{ .sign_in = .{ .kind = .plan, .path = "/records/work.json" } }, false);
+    try connected.add(connection.Name.parse("personal").?, presentation, .{ .sign_in = .{ .kind = .plan, .path = "/records/personal.json" } }, false);
+    try connected.add(connection.Name.parse("device").?, .{ .label = "Device", .formats = .testingResponses("https://chatgpt.example/backend-api/codex/responses") }, .{ .sign_in = .{ .kind = .device, .path = "/records/device.json" } }, true);
+    try connected.add(connection.Name.parse("alpha").?, .{ .label = "Alpha", .formats = .testingResponses("https://alpha.example/v1/responses") }, .{ .key = "sk-alpha-key" }, false);
     const served = fromSettings(&settings, &connected);
     const table = served.served();
     try std.testing.expectEqual(protocol.Route.chatgpt_plan, table.route("work"));
@@ -1039,10 +1076,10 @@ test "a connection keeps its own facts under a built-in name, and a built-in ent
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
     settings.providers.entries.codex = .{ .credential_file = .{} };
-    var connected: Connected = .{};
+    var connected: Connected = .{ .allocator = std.testing.allocator };
     defer connected.wipe();
-    try connected.add(connection.Name.parse("openai").?, .{ .label = "Alpha", .codec = .@"openai-responses/3", .web_search = false }, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
-    try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/1", .web_search = true }, "https://beta.example/v1/responses", .{ .key = "sk-beta-key" }, false);
+    try connected.add(connection.Name.parse("openai").?, .{ .label = "Alpha", .formats = .one(.{ .url = "https://alpha.example/v1/responses", .codec = .@"openai-responses/3", .web_search = false }) }, .{ .key = "sk-alpha-key" }, false);
+    try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .formats = .one(.{ .url = "https://beta.example/v1/responses", .codec = .@"openai-responses/1", .web_search = true }) }, .{ .key = "sk-beta-key" }, false);
     const served = fromSettings(&settings, &connected).served();
     try std.testing.expectEqual(provider_name.Codec.@"openai-responses/3", served.protocols("openai").configured.?);
     try std.testing.expect(!served.binding("openai").runsTool("web_search"));
@@ -1058,17 +1095,124 @@ test "the served set holds the longest connections list beside every built-in, a
     settings.providers.entries.chatgpt = .{};
     settings.providers.entries.openai = .{};
     inline for (.{ false, true }) |replace_openai| {
-        var connected: Connected = .{};
+        var connected: Connected = .{ .allocator = std.testing.allocator };
         defer connected.wipe();
         var names: [connection.max_list][4]u8 = undefined;
         for (0..connection.max_list) |index| {
             const name = if (replace_openai and index == 0) "openai" else std.fmt.bufPrint(&names[index], "c{d}", .{index}) catch unreachable;
-            try connected.add(connection.Name.parse(name).?, .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false }, "https://alpha.example/v1/responses", .{ .key = "sk-alpha-key" }, false);
+            try connected.add(connection.Name.parse(name).?, .{ .label = "Alpha", .formats = .testingResponses("https://alpha.example/v1/responses") }, .{ .key = "sk-alpha-key" }, false);
         }
         settings.providers.entries.codex.?.credential_file = .{};
         settings.providers.entries.chatgpt.?.credential_file = .{};
         const served = fromSettings(&settings, &connected).served();
         try std.testing.expectEqual(@as(usize, connection.max_list + 3) - @intFromBool(replace_openai), served.items().len);
         try std.testing.expectEqual(protocol.Route.key_file, served.route("openai"));
+    }
+}
+
+test "each saved codec sends the connection credential to its family path and refuses an absent family" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const peer = try http.testing.Peer.start(allocator, .{});
+    defer peer.stop();
+    const name = connection.Name.parse("gateway").?;
+    const base = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1/", .{peer.port});
+    defer allocator.free(base);
+    const cases = std.EnumArray(connection.Family, struct { codec: connection.Codec, path: []const u8, missing: []const u8 }).init(.{
+        .responses = .{ .codec = .@"openai-responses/3", .path = "/v1/responses", .missing = "no-responses" },
+        .messages = .{ .codec = .@"anthropic-messages/1", .path = "/v1/custom/messages", .missing = "no-messages" },
+        .chat_completions = .{ .codec = .@"openai-chat-completions/1", .path = "/v1/chat/completions", .missing = "no-chat" },
+    });
+    const families = std.enums.values(connection.Family);
+    var formats: provider_transport.Formats = .{};
+    var urls: [families.len][256]u8 = undefined;
+    for (families, &urls) |family, *buffer| {
+        const policy: connection.Connection = .{
+            .name = name,
+            .label = "Gateway",
+            .base_url = base,
+            .credential = .none,
+            .headers = &.{},
+            .refusals = &.{},
+            .assign = &.{},
+            .models = .{ .list = .openai, .allow = null },
+            .formats = &.{.{ .family = family, .dialect = cases.get(family).codec, .web_search = family == .responses, .path = if (family == .messages) "/custom/messages" else null }},
+        };
+        formats.put(try connection.resolveOnly(&policy, buffer));
+    }
+    var connected: Connected = .{ .allocator = allocator };
+    defer connected.wipe();
+    try connected.add(name, .{ .label = "Gateway", .formats = formats }, .{ .key = "sk-shared" }, true);
+    const served = connected.entries[0].served(null);
+    try served.validate(null);
+    var endpoints: provider_transport.Endpoints = .{};
+    try endpoints.set(name, served.formats);
+    for (families) |family| {
+        var subset = served.formats;
+        subset.by_family.remove(family);
+        try endpoints.set(connection.Name.parse(cases.get(family).missing).?, subset);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var used: std.atomic.Value(u64) = .init(0);
+    var credentials: provider_transport.Credentials = .{ .allocator = allocator, .io = io };
+    defer credentials.deinit();
+    var reactor: provider_transport.Reactor = undefined;
+    try reactor.initForTesting(allocator, io, .{
+        .endpoints = endpoints,
+        .credentials = &credentials,
+        .capacity = 1,
+        .inactivity_seconds = 5,
+        .scratch_path = root[0..try tmp.dir.realPath(io, &root)],
+        .budget = .{ .used = &used, .limit = 4096 },
+    });
+    defer reactor.deinit();
+    for (std.enums.values(connection.Codec), 0..) |codec, index| {
+        const family = connection.codecFamily(codec);
+        const missing = connection.Name.parse(cases.get(family).missing).?;
+        try std.testing.expectEqual(family == .responses, served.formats.by_family.get(family).?.web_search);
+        var headers: Headers = .{};
+        defer headers.deinit();
+        var subset = served;
+        subset.formats = endpoints.get(missing).?;
+        try std.testing.expectError(error.IncompatibleConnection, subset.requestHeaders(codec, null, null, &credentials, &headers));
+        try std.testing.expectError(error.IncompatibleConnection, reactor.requestEndpoint(missing, codec));
+        try served.requestHeaders(codec, null, null, &credentials, &headers);
+        const file = try tmp.dir.createFile(io, "request", .{ .read = true });
+        var owned = true;
+        defer if (owned) file.close(io);
+        try file.writeStreamingAll(io, "{}");
+        try std.testing.expect(reactor.budget.charge(2));
+        const request: provider_transport.PreparedRequest = .{
+            .file = file,
+            .length = 2,
+            .charged = 2,
+            .structured_output = false,
+            .provider = name,
+            .codec = codec,
+            .headers = .{ .count = 0 },
+        };
+        var transfer: provider_transport.Transfer = undefined;
+        var retained: ?@import("named_scratch.zig").Owner = null;
+        try transfer.start(&reactor, &request, .{ .session = "abcdef".*, .turn_id = 1, .operation_id = @intCast(index + 1), .attempt_ordinal = 1 }, .{
+            .fields = headers.fields(),
+            .credential = headers.takeCredential(),
+        }, &retained);
+        owned = false;
+        defer transfer.deinit();
+        reactor.launch(&transfer);
+        const poll = @import("test_poll");
+        try poll.waitUntil(io, poll.after(io, .fromSeconds(5)), .{ .peer = peer, .reactor = &reactor }, struct {
+            fn finished(context: anytype) !bool {
+                try context.reactor.client.drive(context.reactor);
+                try context.peer.pump();
+                return context.reactor.finishedCount() != 0;
+            }
+        }.finished);
+        try std.testing.expectEqual(index + 1, peer.streams.items.len);
+        const sent = peer.streams.items[index];
+        try std.testing.expectEqualStrings(cases.get(family).path, sent.path.items);
+        try std.testing.expectEqualStrings("Bearer sk-shared", sent.authorization.items);
     }
 }

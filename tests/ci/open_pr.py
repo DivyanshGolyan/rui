@@ -29,7 +29,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from conflict_alert import gh, github, pages
-from merge_review import NEXT_STEP, full_id, pull_context, record, reviewer_refusal
+from land_reviewed import missing_parents
+from merge_review import NEXT_STEP, READ_ERRORS, full_id, pull_context, record, reviewer_refusal
 from pr_overlap import branch_changes, origin_repo, overlaps, report
 from pr_shape import CLOSING, ready_refusal as shape_ready_refusal, screens_required, visible_lines
 
@@ -93,6 +94,19 @@ def mark_ready(repo, number, run=None):
         return run("api", "-X", "POST", f"repos/{repo}/pulls/{number}/ccr/ready_for_review")
 
 
+def ready_draft(repo, pr, run=None):
+    number = pr["number"]
+    if pr["base"]["ref"] == "main":
+        if "commits" not in pr:
+            pr = dict(pr, commits=github("GET", f"repos/{repo}/pulls/{number}")["commits"])
+        if missing := missing_parents(github, pr, repo):
+            parents = ", ".join(f"#{parent}" for parent in missing)
+            return (f"PR #{number} is missing the final head of {parents}. Merge each missing head into the branch, "
+                    "push, get a fresh review, then run `open_pr.py ready`.")
+    mark_ready(repo, number, run)
+    return None
+
+
 def pr_changes(repo, number):
     return {row["filename"] for row in pages(github, f"repos/{repo}/pulls/{number}/files?")}, []
 
@@ -102,7 +116,8 @@ def land_clean(repo, pr, run=None, refuse=None):
     if pr["draft"]:
         if reason := (refuse or (lambda pr, repo: body_refusal(pr, repo, lambda _: pr_changes(repo, number))))(pr, repo):
             return f"{reason} Fix the body, then run `open_pr.py ready`."
-        mark_ready(repo, number, run)
+        if reason := ready_draft(repo, pr, run):
+            return reason
     if base != "main":
         return f"PR #{number} is ready on {base}; check review coverage when GitHub retargets it to main."
     return f"PR #{number} is ready. The reviewed-merge workflow checks the current head after admission."
@@ -158,8 +173,9 @@ def post_review(api, repo, pr, args, land=land_clean):
         return 0, posted
     try:
         return 0, f"{posted} {land(repo, pr)}"
-    except subprocess.CalledProcessError as error:
-        return 1, f"{posted} Could not mark it ready: {(error.stderr or str(error)).strip()}"
+    except READ_ERRORS as error:
+        detail = getattr(error, "stderr", None) or str(error)
+        return 1, f"{posted} Could not mark it ready: {detail.strip()}"
 
 
 ISSUE_REF = re.compile(r"(?:https?://github\.com/(?P<url_repo>[^/\s]+/[^/\s]+)/(?:issues|pull)/|(?P<repo>[\w.-]+/[\w.-]+)?#)"
@@ -301,13 +317,12 @@ def main():
         if refusal := ready_refusal(pr, head, bool(git("status", "--porcelain"))):
             print(refusal, file=sys.stderr)
             return 1
-        if refusal := body_refusal(pr, repo):
+        if refusal := body_refusal(pr, repo) or ready_draft(repo, pr):
             print(refusal, file=sys.stderr)
             return 1
-        mark_ready(repo, pr["number"])
         print(f"PR #{pr['number']} is ready; its full selected suite now runs on {head[:10]}.")
         return 0
-    except (subprocess.CalledProcessError, ValueError, KeyError) as error:
+    except READ_ERRORS as error:
         print(f"Cannot reach GitHub: {getattr(error, 'stderr', '') or error}", file=sys.stderr)
         return 1
 
