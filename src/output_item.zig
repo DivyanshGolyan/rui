@@ -13,7 +13,6 @@ pub const Kind = enum(u8) {
     current_time_reminder = 7,
     clock_call = 8,
     clock_call_output = 9,
-    configuration_update = 10,
 };
 
 pub const Publication = struct {
@@ -42,7 +41,6 @@ test "a settled item publishes as a call when it is a function call or a hosted 
         .{ .purpose = .assistant_response, .kind = .current_time_reminder, .hosted = false, .want = .{ .call = false, .entry = false } },
         .{ .purpose = .assistant_response, .kind = .clock_call, .hosted = false, .want = .{ .call = false, .entry = false } },
         .{ .purpose = .assistant_response, .kind = .clock_call_output, .hosted = false, .want = .{ .call = false, .entry = false } },
-        .{ .purpose = .compaction, .kind = .configuration_update, .hosted = false, .want = .{ .call = false, .entry = false } },
         .{ .purpose = .compaction, .kind = .reasoning_deadline, .hosted = false, .want = .{ .call = false, .entry = false } },
     }) |row| try std.testing.expectEqual(row.want, Publication.of(row.purpose, row.kind, row.hosted));
 }

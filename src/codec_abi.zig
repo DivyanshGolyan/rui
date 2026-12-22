@@ -61,7 +61,7 @@ pub const ItemKind = enum(u8) {
 
 pub const Effort = enum(u8) { none, low, medium, high, xhigh, max, persistent };
 pub const Author = enum(u8) { user, instruction };
-pub const OutputKind = enum(u8) { reasoning = 1, message = 2, function_call = 3, compaction = 4, web_search_call = 5, reasoning_deadline = 6, current_time_reminder = 7, clock_call = 8, clock_call_output = 9, configuration_update = 10 };
+pub const OutputKind = enum(u8) { reasoning = 1, message = 2, function_call = 3, compaction = 4, web_search_call = 5, reasoning_deadline = 6, current_time_reminder = 7, clock_call = 8, clock_call_output = 9 };
 pub const Phase = enum(u8) { unphased = 0, commentary = 1, final_answer = 2 };
 pub const PartKind = enum(u8) { opaque_block = 0, output_text = 1, refusal = 2, summary_text = 3, reasoning_text = 4 };
 pub const PartArray = enum(u8) { none = 0, content = 1, summary = 2 };
@@ -434,7 +434,7 @@ pub const Event = struct {
     what: union(enum) {
         other,
         done_marker,
-        added: struct { kind: OutputKind, id: ?Range },
+        added: struct { kind: OutputKind, id: Range },
         item: OutputItem,
         completed: Completed,
         failed: Failed,
@@ -445,7 +445,7 @@ pub const Member = union(enum) {
     bag: Range,
     part: struct { array: PartArray, kind: PartKind, text: Range },
     part_end,
-    terminal: struct { kind: OutputKind, id: ?Range, decoded: error{ContradictoryProviderOutput}!?OutputItem },
+    terminal: struct { kind: OutputKind, id: Range, decoded: error{ContradictoryProviderOutput}!?OutputItem },
     terminal_failed: Reason,
 };
 

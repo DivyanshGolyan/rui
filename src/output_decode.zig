@@ -985,7 +985,7 @@ const ItemRecords = struct {
             .function_call => .{ .fields = 0 },
             .message => .text,
             .web_search_call => .action,
-            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => .done,
+            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => .done,
         };
         return record;
     }
@@ -1219,7 +1219,7 @@ const Grammar = struct {
             .compaction => self.compacted = true,
             .message => self.answer.accept(&.{ .ordinal = ordinal, .phase = item.answer_phase, .length = records.text_length, .digest = records.text_digest, .non_whitespace = records.non_whitespace }),
             .function_call => self.call_count += 1,
-            .reasoning, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => {},
+            .reasoning, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => {},
         }
         const record: output_format.OutputMetadataRecord = .{
             .tag = .item,
@@ -3601,42 +3601,6 @@ test "provider reasoning displays summaries independently of continuation state"
         const result = try validateTestingSse(&tmp, sse, 64 * 1024);
         try std.testing.expectEqual(output_format.PartKind.summary_text, result.first_part.?.part_kind);
         try std.testing.expectEqualSlices(u8, &protocol.contentDigest("plan"), &result.first_part.?.content_digest);
-    }
-}
-
-test "configuration updates after compaction retain their identity and settings" {
-    const anchor = "{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"summary\"}";
-    const cases = [_]struct { []const u8, ?anyerror }{
-        .{ "{\"type\":\"configuration_update\",\"id\":\"cfg\",\"reasoning\":{\"effort\":\"high\"}}", null },
-        .{ "{\"type\":\"configuration_update\",\"id\":null,\"text\":{\"format\":{\"type\":\"json_object\"}}}", null },
-        .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"medium\"}}", null },
-        .{ "{\"type\":\"configuration_update\",\"id\":5}", error.ExpectedJsonString },
-        .{ "{\"type\":\"unknown_update\",\"id\":\"cfg\"}", error.UnsupportedItemType },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    for (cases) |row| {
-        const sse = try std.mem.concat(std.testing.allocator, u8, &.{
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ anchor ++ "}\n\n",
-            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":",
-            row[0],
-            "}\n\n",
-            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":",
-            row[0],
-            "}\n\n",
-            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[" ++ anchor ++ ",",
-            row[0],
-            "]}}\n\n",
-        });
-        defer std.testing.allocator.free(sse);
-        const result = validateTestingOperation(&tmp, sse, 64 * 1024, .compaction);
-        if (row[1]) |err| {
-            try std.testing.expectError(err, result);
-        } else {
-            const accepted = try result;
-            try std.testing.expectEqual(@as(u64, 2), accepted.output.item_count);
-            try std.testing.expect(std.mem.indexOf(u8, accepted.items(), row[0]) != null);
-        }
     }
 }
 

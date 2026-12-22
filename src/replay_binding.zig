@@ -47,7 +47,7 @@ pub fn decide(kind: Kind, producer: Binding, request: Binding, use: Use) Replay 
     const same_wire = producer.wire.eql(request.wire);
     const same_binding = same_wire and std.mem.eql(u8, producer.model, request.model);
     return switch (kind) {
-        .reasoning, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => if (same_binding) .exact else .omit,
+        .reasoning, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => if (same_binding) .exact else .omit,
         .compaction => if (use == .selected_base and same_binding) .exact else .omit,
         .message, .function_call => if (same_wire) .exact else .neutral,
         .web_search_call => if (same_wire) .exact else .omit,
@@ -136,14 +136,6 @@ test "decide over kind x producing relation x use" {
         .{ .kind = .clock_call_output, .use = .selected_base, .relation = 1, .replay = .omit },
         .{ .kind = .clock_call_output, .use = .selected_base, .relation = 2, .replay = .omit },
         .{ .kind = .clock_call_output, .use = .selected_base, .relation = 3, .replay = .omit },
-        .{ .kind = .configuration_update, .use = .history, .relation = 0, .replay = .exact },
-        .{ .kind = .configuration_update, .use = .history, .relation = 1, .replay = .omit },
-        .{ .kind = .configuration_update, .use = .history, .relation = 2, .replay = .omit },
-        .{ .kind = .configuration_update, .use = .history, .relation = 3, .replay = .omit },
-        .{ .kind = .configuration_update, .use = .selected_base, .relation = 0, .replay = .exact },
-        .{ .kind = .configuration_update, .use = .selected_base, .relation = 1, .replay = .omit },
-        .{ .kind = .configuration_update, .use = .selected_base, .relation = 2, .replay = .omit },
-        .{ .kind = .configuration_update, .use = .selected_base, .relation = 3, .replay = .omit },
     };
     try std.testing.expectEqual(std.meta.tags(Kind).len * 2 * relations.len, expected.len);
     for (expected) |cell| {

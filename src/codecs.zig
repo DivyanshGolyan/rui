@@ -189,14 +189,6 @@ pub fn encodeItem(encoder: *Encoder, header: *const codec_abi.ItemHeader, out: *
     };
 }
 
-pub fn replayContent(encoder: *Encoder, bytes: []const u8, last: bool) error{CodecDeclined}!void {
-    switch (encoder.*) {
-        inline else => |*state| if (@hasDecl(@TypeOf(state.*), "replayContent")) {
-            state.replayContent(bytes, last) catch return error.CodecDeclined;
-        },
-    }
-}
-
 pub fn requestHeaders(codec: Codec, settings: *const codec_abi.Settings, out: *codec_abi.Headers) void {
     switch (codec) {
         inline else => |tag| module(tag).requestHeaders(settings, out),

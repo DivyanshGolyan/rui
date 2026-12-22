@@ -2048,7 +2048,6 @@ pub fn settleCompactionForTesting(storage: *Store, tmp: *std.testing.TmpDir, bin
             .reasoning_deadline => ",\"deadline\":\"2026-12-13T01:41:46Z\",\"reason\":\"activated\"",
             .current_time_reminder => ",\"current_time\":\"2026-12-12T02:07:50Z\"",
             .clock_call => ",\"call_id\":\"k\"",
-            .configuration_update => ",\"reasoning\":{\"effort\":\"high\"}",
             .clock_call_output => ",\"call_id\":\"k\",\"output\":\"2026-12-12T02:07:51Z\"",
             .message => ",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\"}]",
         };
