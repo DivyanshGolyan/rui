@@ -48,6 +48,10 @@ pub fn changed(arena: Allocator, scratch_allocator: Allocator, io: std.Io, datab
         error.SessionNotFound => return null,
         else => return err,
     };
+    return try changedSince(arena, scratch_allocator, io, latest);
+}
+
+pub fn changedSince(arena: Allocator, scratch_allocator: Allocator, io: std.Io, latest: []const store.AgentsMdLatest) ![]const store.AgentsMdCandidate {
     const limits: Limits = .{ .bytes = door_bytes };
     var scratch: std.heap.ArenaAllocator = .init(scratch_allocator);
     defer scratch.deinit();
@@ -85,25 +89,47 @@ pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []
         };
         break :paths &.{try arena.dupe(u8, query.workspace.slice())};
     };
-    const directories = try withFiles(arena, io, try governingDirectories(arena, io, paths));
-    const batch_len = @min(directories.len, query_batch);
-    const digests = try arena.alloc([32]u8, batch_len);
-    const captured = try arena.alloc(store.Store.AgentsMdCaptured, batch_len);
-    var unseen: std.ArrayList([]const u8) = .empty;
-    var start: usize = 0;
-    while (start < directories.len) : (start += batch_len) {
-        const batch = directories[start..@min(start + batch_len, directories.len)];
-        for (batch, digests[0..batch.len]) |directory, *digest| digest.* = store.agentsMdDigest(directory);
-        query.directories = digests[0..batch.len];
-        query.captured = captured[0..batch.len];
+    var scan = try Unshown.init(arena, io, paths);
+    while (scan.next(query)) {
         database.readAgentsMd(session, query) catch |err| switch (err) {
             error.SessionNotFound => return null,
             else => return err,
         };
-        for (batch, 0..) |directory, index| if (!query.isCaptured(index)) try unseen.append(arena, directory);
+        try scan.collect(query);
     }
-    return try read(arena, io, unseen.items, limits);
+    return try scan.finish(io, limits);
 }
+
+pub const Unshown = struct {
+    arena: Allocator,
+    remaining: []const []const u8,
+    digests: [][32]u8,
+    captured: []store.Store.AgentsMdCaptured,
+    unseen: std.ArrayList([]const u8) = .empty,
+
+    pub fn init(arena: Allocator, io: std.Io, paths: []const []const u8) !Unshown {
+        const directories = try withFiles(arena, io, try governingDirectories(arena, io, paths));
+        const count = @min(directories.len, query_batch);
+        return .{ .arena = arena, .remaining = directories, .digests = try arena.alloc([32]u8, count), .captured = try arena.alloc(store.Store.AgentsMdCaptured, count) };
+    }
+
+    pub fn next(scan: *Unshown, query: *store.Store.AgentsMdQuery) bool {
+        const n = @min(scan.remaining.len, scan.digests.len);
+        for (scan.remaining[0..n], scan.digests[0..n]) |directory, *digest| digest.* = store.agentsMdDigest(directory);
+        query.* = .{ .directories = scan.digests[0..n], .captured = scan.captured[0..n] };
+        return n != 0;
+    }
+
+    pub fn collect(scan: *Unshown, query: *const store.Store.AgentsMdQuery) !void {
+        const n = query.directories.len;
+        for (scan.remaining[0..n], 0..) |directory, index| if (!query.isCaptured(index)) try scan.unseen.append(scan.arena, directory);
+        scan.remaining = scan.remaining[n..];
+    }
+
+    pub fn finish(scan: *Unshown, io: std.Io, limits: Limits) ![]const store.AgentsMdCandidate {
+        return read(scan.arena, io, scan.unseen.items, limits);
+    }
+};
 
 pub fn candidates(arena: Allocator, io: std.Io, paths: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
     return read(arena, io, try governingDirectories(arena, io, paths), limits);

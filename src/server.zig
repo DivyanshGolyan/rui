@@ -225,6 +225,7 @@ const Intake = struct {
         header: Header = undefined,
         profile_id: u64 = 0,
         queued_ns: u64 = 0,
+        handler_start_ns: u64 = 0,
         number: ?u64 = null,
         ingress: ?*wire_request.Ingress = null,
         request: ?*wire_request.Request = null,
@@ -233,6 +234,21 @@ const Intake = struct {
         cleanup_retry_at: i128 = 0,
         environment: ?SessionEnvironments.Offer = null,
         environment_received: usize = 0,
+        client: ?server_replies.Client = null,
+
+        fn returnLoan(self: *Exchange) void {
+            if (self.state == .parked and self.client.?.ready()) self.apply(.returned);
+        }
+
+        fn releaseClient(self: *Exchange) void {
+            if (self.client) |*client| client.deinit();
+            self.client = null;
+        }
+
+        fn notifyIntake(context: *anyopaque) void {
+            const intake: *Intake = @ptrCast(@alignCast(context));
+            intake.notify();
+        }
 
         fn retireUnhanded(self: *Exchange) void {
             if (self.job == .fill or self.job == .cleanup) return;
@@ -286,6 +302,7 @@ const Intake = struct {
                 facts.allocator.destroy(reply);
                 self.reply = null;
             }
+            self.releaseClient();
             self.releaseRequest();
             self.releaseIngress();
             self.input.deinit(facts.allocator);
@@ -506,14 +523,20 @@ const Intake = struct {
         }
 
         fn prepare(self: *Exchange) !void {
-            defer self.releaseRequest();
             const reply = try self.ensureReply();
-            defer self.releaseEnvironment();
+            if (self.owner.replies.multi_lane and self.client == null) {
+                self.client = .init(self.owner.replies, .{ .context = self.owner, .notify = notifyIntake });
+            }
+            defer if (self.client == null or !self.client.?.pending()) {
+                self.releaseClient();
+                self.releaseEnvironment();
+                self.releaseRequest();
+            };
             var store_time: store_module.QueueMeasurement = .{};
-            const start = if (self.profile_id != 0) nowNs(self.owner.facts.io) else 0;
+            if (self.profile_id != 0 and self.handler_start_ns == 0) self.handler_start_ns = nowNs(self.owner.facts.io);
             if (self.profile_id != 0) store_time.start();
             defer if (self.profile_id != 0) store_time.stop();
-            try self.owner.replies.prepare(reply, .{
+            const prepared: server_replies.Prepared = .{
                 .socket = self.fd,
                 .drop = self.header.drop,
                 .instance = self.header.instance,
@@ -524,10 +547,12 @@ const Intake = struct {
                 .environment = if (self.environment) |*offer| offer else null,
                 .parts = if (self.ingress) |ingress| ingress.parts_loan else null,
                 .retained_scratch = &self.retained_scratch,
-            });
+            };
+            if (self.client) |*client| try client.prepare(self.owner.replies, reply, prepared) else try self.owner.replies.prepare(reply, prepared);
+            if (self.client != null and self.client.?.pending()) return;
             if (self.profile_id != 0) reply.addTiming(self.profile_id, .{
-                .queue_ns = start -| self.queued_ns,
-                .handler_ns = nowNs(self.owner.facts.io) -| start,
+                .queue_ns = self.handler_start_ns -| self.queued_ns,
+                .handler_ns = nowNs(self.owner.facts.io) -| self.handler_start_ns,
                 .store_ns = store_time.ns,
             });
         }
@@ -541,6 +566,7 @@ const Intake = struct {
                 },
                 .prepare => blk: {
                     try self.prepare();
+                    if (self.client != null) break :blk .park;
                     if (self.profile_id != 0 and self.header.profile_request.memory) {
                         if (self.owner.lifecycle.sampleMemory()) |sample| self.reply.?.addMemory(self.profile_id, sample);
                     }
@@ -646,6 +672,7 @@ const Intake = struct {
             if (worker.state != .idle) continue;
             const now = nowNs(self.facts.io);
             const next = for (self.exchanges.items) |exchange| {
+                exchange.returnLoan();
                 const claim: intake_worker.Claim = .{
                     .control = if (exchange.route) |route| route.isControl() else false,
                     .state = exchange.state,
@@ -3237,9 +3264,9 @@ test "shutdown fences every unhanded route while preserving request and reply cu
     const State = @TypeOf(exchange.state);
     for (std.enums.values(Route)) |route| {
         for ([_][2]State{
-            .{ .header, .retired },  .{ .body, .retired }, .{ .ready, .retired },
-            .{ .working, .working }, .{ .reply, .reply },  .{ .retired, .retired },
-            .{ .closed, .closed },
+            .{ .header, .retired },  .{ .body, .retired },  .{ .ready, .retired },
+            .{ .working, .working }, .{ .parked, .parked }, .{ .reply, .reply },
+            .{ .retired, .retired }, .{ .closed, .closed },
         }) |states| {
             exchange.route = route;
             exchange.state = states[0];

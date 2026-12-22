@@ -4,7 +4,7 @@ const host_request = @import("host_request.zig");
 const mutation_answer = @import("mutation_answer.zig");
 
 pub const Exchange = struct {
-    pub const State = enum { header, body, ready, working, reply, retired, closed };
+    pub const State = enum { header, body, ready, working, parked, reply, retired, closed };
     pub const body_inactivity_ns = 60 * 1_000_000_000;
 
     pub const Refusal = struct {
@@ -61,6 +61,8 @@ pub const Exchange = struct {
         stop_unhanded: struct { host_stop_route: bool },
         prepare,
         worked,
+        park,
+        returned,
         refusal_pending,
         refusal_done,
         reply_done,
@@ -85,9 +87,11 @@ pub const Exchange = struct {
             .stop_unhanded => |stop| switch (state) {
                 .header, .body => .retired,
                 .ready => if (stop.host_stop_route) .ready else .retired,
-                .working, .reply, .retired, .closed => state,
+                .working, .parked, .reply, .retired, .closed => state,
             },
             .prepare => if (state == .ready) .reply else null,
+            .park => if (state == .working) .parked else null,
+            .returned => if (state == .parked) .ready else null,
             .worked => if (state == .working) .reply else null,
             .refusal_pending => switch (state) {
                 .header, .body, .working, .reply => .reply,
@@ -225,6 +229,11 @@ test "EXR-110 each intake state table moves only by its listed transitions" {
         .{ .from = .closed, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .closed },
         .{ .from = .closed, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .closed },
         .{ .from = .ready, .event = .prepare, .want = .reply },
+        .{ .from = .working, .event = .park, .want = .parked },
+        .{ .from = .parked, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .parked },
+        .{ .from = .parked, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .parked },
+        .{ .from = .parked, .event = .retire, .want = .retired },
+        .{ .from = .parked, .event = .returned, .want = .ready },
         .{ .from = .working, .event = .worked, .want = .reply },
         .{ .from = .header, .event = .refusal_pending, .want = .reply },
         .{ .from = .body, .event = .refusal_pending, .want = .reply },
@@ -257,6 +266,8 @@ test "EXR-110 each intake state table moves only by its listed transitions" {
         .{ .stop_unhanded = .{ .host_stop_route = true } },
         .prepare,
         .worked,
+        .park,
+        .returned,
         .refusal_pending,
         .refusal_done,
         .reply_done,
