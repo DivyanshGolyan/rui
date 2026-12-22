@@ -143,8 +143,9 @@ pub const Rule = struct {
     dialect: connection.Codec,
     assignment: ?usize = null,
 
-    pub fn group(id: []const u8) []const u8 {
-        return id[0..(std.mem.indexOfAny(u8, id, "-:/") orelse id.len)];
+    pub fn group(id: []const u8) struct { prefix: []const u8, exact: bool } {
+        const separator = std.mem.indexOfAny(u8, id, "-:/") orelse return .{ .prefix = id, .exact = true };
+        return .{ .prefix = id[0 .. separator + 1], .exact = false };
     }
 
     pub fn copy(a: std.mem.Allocator, source: []const Rule) ![]Rule {
@@ -375,8 +376,8 @@ pub const State = struct {
             for (result.rows(), 0..) |*request, i| {
                 if (owners[i] != owner or RequestFormat.of(request.codec) == format) continue;
                 const id = request.model.slice();
-                const prefix = Rule.group(id).len;
-                const pattern = if (!fallback or prefix == id.len or prefix == 0) try a.dupe(u8, id) else try std.fmt.allocPrint(a, "{s}*", .{id[0 .. prefix + 1]});
+                const group = Rule.group(id);
+                const pattern = if (!fallback or group.exact) try a.dupe(u8, id) else try std.fmt.allocPrint(a, "{s}*", .{group.prefix});
                 try rules.append(a, .{ .pattern = pattern, .dialect = self.codec(RequestFormat.of(request.codec)) });
             }
             if (fallback) {
@@ -550,6 +551,8 @@ test "connection discovery corrects only the first route reached by each accepte
     const group: Rule = .{ .pattern = "a-*", .dialect = messages };
     const wide: Rule = .{ .pattern = "*", .dialect = open };
     const exact: Rule = .{ .pattern = "a-one", .dialect = messages };
+    const ids = [_][]const u8{ "a-one", "b-two", "a/other", "a:four", "a", "f-" };
+    const peers = [_][]const u8{ "a-more", "b-next", "a/more", "a:more", "a", "f-last" };
     const Case = struct {
         saved: []const Rule,
         answers: []const ?connection.Codec,
@@ -566,6 +569,11 @@ test "connection discovery corrects only the first route reached by each accepte
         .{ .saved = &.{group}, .answers = &.{ messages, chat }, .base = chat, .want = &.{group} },
         .{ .saved = &.{specific}, .answers = &.{ messages, open }, .want = &.{ specific, group } },
         .{ .saved = &.{}, .answers = &.{ messages, open, open }, .want = &.{group} },
+        .{ .saved = &.{seventh}, .answers = &.{ messages, open, chat, messages, chat, messages }, .want = &.{
+            seventh,                                group,
+            .{ .pattern = "a/*", .dialect = chat }, .{ .pattern = "a:*", .dialect = messages },
+            .{ .pattern = "a", .dialect = chat },   .{ .pattern = "f-*", .dialect = messages },
+        } },
     }) |case| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
@@ -574,7 +582,6 @@ test "connection discovery corrects only the first route reached by each accepte
         state.rules = try Rule.copy(a, case.saved);
         _ = state.updateCheck(if (state.rules.len == 0) .submitted else .finding);
         var result: frame.Result = .{ .listing = .available };
-        const ids = [_][]const u8{ "a-one", "b-two", "c-three", "d-four", "e-five", "f-six" };
         for (case.answers, ids[0..case.answers.len]) |answer, id| result.append(.{
             .model = try .from(id),
             .codec = answer orelse open,
@@ -583,10 +590,17 @@ test "connection discovery corrects only the first route reached by each accepte
         try state.observe(a, result);
         try std.testing.expectEqual(RequestFormat.of(case.base), state.format.?);
         try std.testing.expectEqualDeep(case.want, @as([]const Rule, state.rules));
-        for (result.rows()) |*request| {
+        for (result.rows(), 0..) |*request, index| {
             if (request.answer != .accepted) continue;
-            const i = State.route(state.rules, request.model.slice());
+            const id = request.model.slice();
+            const i = State.route(state.rules, id);
             try std.testing.expectEqual(request.codec, if (i == state.rules.len) state.format.?.dialect() else state.rules[i].dialect);
+            if (State.route(case.saved, id) != case.saved.len or i == state.rules.len) continue;
+            try std.testing.expectEqualStrings(Rule.group(id).prefix, Rule.group(peers[index]).prefix);
+            for (ids ++ peers) |other| {
+                const same = std.mem.eql(u8, Rule.group(id).prefix, Rule.group(other).prefix);
+                try std.testing.expectEqual(same, connection.globMatch(state.rules[i].pattern, other));
+            }
         }
         var remaining: []const Rule = state.rules;
         for (case.saved, 0..) |rule, i| {

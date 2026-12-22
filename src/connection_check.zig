@@ -33,8 +33,9 @@ const Sample = struct {
 
     fn include(self: *Sample, id: []const u8) void {
         if (self.count == self.models.len or !connection.Models.literalId(id)) return;
+        const group = form.Rule.group(id);
         for (self.models[0..self.count]) |*previous| {
-            if (std.mem.eql(u8, form.Rule.group(previous.slice()), form.Rule.group(id))) return;
+            if (std.mem.eql(u8, form.Rule.group(previous.slice()).prefix, group.prefix)) return;
         }
         self.models[self.count].set(id) catch unreachable;
         self.count += 1;
@@ -539,9 +540,9 @@ test "Draft Test lists models, sends one test request, and reports the provider'
 
 test "connection samples keep the first allowed id per group in listing order up to the limit" {
     var sample: Sample = .{};
-    const ids = [_][]const u8{ "a-x", "b:1", "a/other", "b-2", "c", "d/z", "d:2", "e-a", "f", "g" };
+    const ids = [_][]const u8{ "a-x", "a-y", "b:1", "a/other", "b:2", "a:other", "a", "d/z", "d:2", "e-a" };
     for (ids) |id| sample.include(id);
-    const want = [_][]const u8{ "a-x", "b:1", "c", "d/z", "e-a", "f" };
+    const want = [_][]const u8{ "a-x", "b:1", "a/other", "a:other", "a", "d/z" };
     try std.testing.expectEqual(want.len, sample.count);
     for (sample.models[0..sample.count], want) |*model, expected| try std.testing.expectEqualStrings(expected, model.slice());
 }
