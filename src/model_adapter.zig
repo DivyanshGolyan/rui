@@ -20,6 +20,7 @@ const provider = @import("provider.zig");
 const providers = @import("providers.zig");
 const output_decode = @import("output_decode.zig");
 const request_encoding = @import("request_encoding.zig");
+const object_check = @import("codecs/object_check.zig");
 const store = @import("store.zig");
 const stderr = @import("stderr.zig");
 const tools = @import("tools.zig");
@@ -935,7 +936,7 @@ pub const Preparation = struct {
         json: JsonEmission,
         raw: request_encoding.RawCursor,
         base64: request_encoding.Base64Cursor,
-        object: ObjectCheck,
+        object: ObjectRead,
         history_memo,
 
         fn readsContent(self: *const Emission) bool {
@@ -947,11 +948,10 @@ pub const Preparation = struct {
         }
     };
 
-    const ObjectCheck = struct {
+    const ObjectRead = struct {
         content: store.HistoricalContent,
-        scanner: std.json.Scanner,
+        check: object_check.ObjectCheck,
         offset: u64 = 0,
-        opened: bool = false,
         buffer: [request_encoding.window_bytes]u8 = undefined,
     };
 
@@ -1585,7 +1585,7 @@ pub const Preparation = struct {
                         else => unreachable,
                     };
                     try self.page.openContent(content, &self.reader);
-                    self.state.emission = .{ .object = .{ .content = content, .scanner = .initStreaming(std.heap.c_allocator) } };
+                    self.state.emission = .{ .object = .{ .content = content, .check = .init(std.heap.c_allocator) } };
                     return true;
                 },
                 .content => |content| {
@@ -1662,55 +1662,39 @@ pub const Preparation = struct {
             .fixed => |*fixed| {
                 if (!try fixed.cursor.advance(fixed.bytes, &self.writer, bytes_left)) return false;
             },
-            .json => |*json| {
-                if (!try self.advanceJson(json, bytes_left)) return false;
-                if (json.bytes == null) self.reader.close();
-            },
+            .json => |*json| if (!try self.advanceJson(json, bytes_left)) return false,
             .raw => |*cursor| {
                 const source = HistoricalSource{ .reader = &self.reader };
                 if (!try cursor.advance(source, &self.writer, bytes_left)) return false;
-                self.reader.close();
             },
             .base64 => |*cursor| {
                 const source = HistoricalSource{ .reader = &self.reader };
                 if (!try cursor.advance(source, &self.writer, bytes_left)) return false;
-                self.reader.close();
             },
-            .object => |*check| {
-                const object = try self.advanceObjectCheck(check, bytes_left) orelse return false;
-                const content = check.content;
+            .object => |*read| {
+                const replayed = try self.advanceObjectRead(read, bytes_left) orelse return false;
                 self.closeEmission();
-                if (object) {
-                    try self.page.openContent(content, &self.reader);
-                    self.state.emission = .{ .raw = .{} };
-                } else self.state.emission = .{ .fixed = .{ .bytes = "{}" } };
+                try self.startSegment(replayed, .verbatim);
                 return true;
             },
             .history_memo => if (!try self.advanceMemoCopy(bytes_left, items_left)) return false,
         }
-        self.state.emission = .{ .none = {} };
+        self.closeEmission();
         return true;
     }
 
-    fn advanceObjectCheck(self: *Preparation, check: *ObjectCheck, bytes_left: *usize) !?bool {
+    fn advanceObjectRead(self: *Preparation, read: *ObjectRead, bytes_left: *usize) !?Segment {
         const source = HistoricalSource{ .reader = &self.reader };
         while (bytes_left.* != 0) {
-            const wanted: usize = @intCast(@min(source.contentLength() - check.offset, check.buffer.len, bytes_left.*));
-            if (wanted == 0) check.scanner.endInput() else {
-                if (try source.readContent(check.offset, check.buffer[0..wanted]) != wanted) return error.ShortCanonicalRead;
-                check.scanner.feedInput(check.buffer[0..wanted]);
-                check.offset += wanted;
-                bytes_left.* -= wanted;
-            }
-            while (true) {
-                const token = check.scanner.next() catch |err| switch (err) {
-                    error.BufferUnderrun => break,
-                    error.SyntaxError, error.UnexpectedEndOfInput => return false,
-                    error.OutOfMemory => return error.OutOfMemory,
-                };
-                if (!check.opened and token != .object_begin) return false;
-                check.opened = true;
-                if (token == .end_of_document) return true;
+            const length = source.contentLength();
+            const wanted: usize = @intCast(@min(length - read.offset, read.buffer.len, bytes_left.*));
+            if (wanted != 0 and try source.readContent(read.offset, read.buffer[0..wanted]) != wanted) return error.ShortCanonicalRead;
+            read.offset += wanted;
+            bytes_left.* -= wanted;
+            switch (try read.check.feed(read.buffer[0..wanted], read.offset == length)) {
+                .undecided => {},
+                .object => return .{ .source = .{ .content = read.content } },
+                .not_object => return .{ .source = .{ .bytes = "{}" } },
             }
         }
         return null;
@@ -1829,7 +1813,7 @@ pub const Preparation = struct {
 
     fn closeEmission(self: *Preparation) void {
         if (self.state.emission.readsContent()) self.reader.close();
-        if (self.state.emission == .object) self.state.emission.object.scanner.deinit();
+        if (self.state.emission == .object) self.state.emission.object.check.deinit();
         self.state.emission = .{ .none = {} };
     }
 };
