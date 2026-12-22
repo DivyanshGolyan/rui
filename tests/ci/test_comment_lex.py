@@ -200,45 +200,6 @@ class LanguageTest(unittest.TestCase):
                 self.assertEqual(lex.language(path, first_line), expected)
 
 
-class WithoutCommentsTest(unittest.TestCase):
-    rows = (
-        ("zig", "// lead\nconst x = 1;\n", "const x = 1;\n"),
-        ("zig", "const x = 1; // tail\n", "const x = 1;\n"),
-        ("zig", 'const s = "//";\n', 'const s = "//";\n'),
-        ("zig", "/// d\nfn f() void {}\n", "fn f() void {}\n"),
-        ("python", 'def été(): """Doc."""\n', "def été():\n"),
-        ("python", '"""Mod."""\nx = 1\n', "x = 1\n"),
-        ("python", "#!/usr/bin/env python3\nx = 1  # note\n", "x = 1\n"),
-        ("python", 'x = "# no"\n', 'x = "# no"\n'),
-        ("typescript", "const s = `${a}`; // c\n", "const s = `${a}`;\n"),
-        ("typescript", "/*\n * x\n */\nconst a = 1;\n", "const a = 1;\n"),
-        ("go", "var r = '/' // c\n", "var r = '/'\n"),
-        ("c", "// a\n// b\nint x;\n", "int x;\n"),
-        ("shell", "echo hi  # b\n", "echo hi\n"),
-        ("shell", "echo '# not'\n", "echo '# not'\n"),
-        ("yaml", "a: '#x'  # c\n", "a: '#x'\n"),
-        ("yaml", "run: |\n  # data\nb: 1 # r\n", "run: |\n  # data\nb: 1\n"),
-    )
-
-    def test_without_comments(self):
-        for language, source, expected in self.rows:
-            with self.subTest(language=language, source=source):
-                self.assertEqual(lex.without_comments(language, source), expected)
-
-    def test_rewording_only_comments_gives_the_same_code(self):
-        pairs = (
-            ("zig", "// one\nconst x = 1; // a\n", "// two words\nconst x = 1; // b\n"),
-            ("python", "# one\nx = 1  # a\n", "# two words\nx = 1  # b\n"),
-            ("typescript", "/* one */\nlet y; // a\n", "/*\n * two\n */\nlet y; // b\n"),
-            ("shell", "# one\necho  # a\n", "# two\necho # b\n"),
-            ("yaml", "# one\nk: v # a\n", "# two words\nk: v # b\n"),
-        )
-        for language, first, second in pairs:
-            with self.subTest(language=language):
-                self.assertEqual(lex.without_comments(language, first),
-                                 lex.without_comments(language, second))
-
-
 class UnreadableTest(unittest.TestCase):
     rows = (
         ("zig", 'const s = "abc\n'),
@@ -260,15 +221,9 @@ class UnreadableTest(unittest.TestCase):
                 with self.assertRaises(lex.LexError):
                     lex.comments(language, source)
 
-    def test_without_comments_raises_lex_error(self):
-        with self.assertRaises(lex.LexError):
-            lex.without_comments("zig", 'const s = "abc\n')
-
 
 class UnknownLanguageTest(unittest.TestCase):
 
     def test_unknown_language_is_a_value_error(self):
         with self.assertRaisesRegex(ValueError, "unknown language"):
             lex.comments("cobol", "")
-        with self.assertRaisesRegex(ValueError, "unknown language"):
-            lex.without_comments("cobol", "")

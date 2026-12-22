@@ -147,6 +147,7 @@ const cores = .{
     .{ "codecs/json.zig", @import("codecs/json.zig") },
     .{ "codecs/json_document.zig", @import("codecs/json_document.zig") },
     .{ "codecs/messages.zig", @import("codecs/messages.zig") },
+    .{ "codecs/object_check.zig", @import("codecs/object_check.zig") },
     .{ "codecs/responses.zig", @import("codecs/responses.zig") },
     .{ "codecs/responses_clock.zig", @import("codecs/responses_clock.zig") },
     .{ "codecs/rui_document.zig", @import("codecs/rui_document.zig") },

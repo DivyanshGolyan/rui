@@ -107,7 +107,8 @@ STDERR_TAIL_LIMIT = 16 * 1024
 OBSERVATION_STARTUP_CREDIT = 10 * 3 * 512
 PEER_EXCHANGE_LIMIT = 4 * 321 + 50 + 6
 TRANSPORT_EXCHANGE_LIMIT = 100 + 20 * (3 * 100 + 1801 + 801)
-OBSERVATION_LIMITS = {"list": 2 * (102 + 42), "status": 3 * (12 + 40 + 20) + 2 + 2,
+STARTUP_LOOKUP_POLLS = 32
+OBSERVATION_LIMITS = {"list": 2 * (102 + 42), "status": 3 * (12 + 40 + 20) + 2 + 2 + 3 * STARTUP_LOOKUP_POLLS,
                       "stop": 321 + 23 + 5 + 12 + 3 * 2 + 1 + 3 * 2 + 1,
                       "control": 50 * 2 + 4 * 10 + 3 * 2 + 2, "dispatch": 7 * 4 + 1 + 1,
                       "control_peers": 4 * PEER_EXCHANGE_LIMIT + 4 * 10 + 2 + 8,

@@ -19,6 +19,7 @@ pub fn encodeSteps(encoder: anytype, steps: []const Step, out: *std.Io.Writer) !
         for (pieces.slice()) |piece| switch (piece) {
             .literal => |bytes| try out.writeAll(bytes),
             .content => |content| try out.writeAll(one.strings[content.handle]),
+            .object => |handle| try out.writeAll(one.strings[handle]),
             .base64 => |handle| {
                 var buffer: [64]u8 = undefined;
                 try out.writeAll(std.base64.standard.Encoder.encode(&buffer, one.strings[handle]));

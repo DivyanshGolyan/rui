@@ -47,7 +47,7 @@ from caller_errors import inventory_path
 import fixture_user
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
-from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, changed_paths, matches, select, tree_graph
+from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, changed_paths, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import live_engines
@@ -63,6 +63,7 @@ SOURCE_POLICY = (
     ((".claude/skills/verify-rui/scripts/frames.json", ".claude/skills/verify-rui/features/*.md"),
      (("test_verify_rui_map.py", "*"),)),
     (("tests/integration/settings_fixture.py",), (("test_settings_fixture.py", "*"),)),
+    (MIXED_WORKLOAD_IMPORTS, (("test_mixed_workload.py", "*"),)),
     (("tests/ci/historical_upgrade_artifact.py",), (("test_historical_upgrade_artifact.py", "*"),)),
     (("tests/integration/previous_release_upgrade.py", "tests/integration/host_serve_dialect.py"),
      (("test_previous_release_upgrade.py", "*"),)),
@@ -452,6 +453,10 @@ def loadgen_check(go_path):
     return Skipped("go is not on PATH: PR CI runs it")
 
 
+def harness_bench_check():
+    return [sys.executable, "-B", "-m", "unittest", "discover", "-s", "harness-bench/bench", "-t", "harness-bench"]
+
+
 def checks(paths, available, base, mode="default", mysql=False, reach=None):
     paths = sorted(set(paths))
     if not paths:
@@ -508,6 +513,7 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
             yield f"tests/ci: {module}", command
     if development["loadgen"]:
         yield "loadgen", loadgen_check(shutil.which("go"))
+        yield "harness-bench", harness_bench_check()
     python = [path for path in existing if path.endswith(".py")]
     if python:
         yield "undefined Python names", [sys.executable, "-m", "ruff", "check", "--select", "F821", *python]

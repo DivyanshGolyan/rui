@@ -43,6 +43,7 @@ fn encodeForTesting(encoder: *Encoder, carry: ?*Carry, items: []const TestItem, 
                 var allowance: usize = 17;
                 while (!try cursor.advance(encoding.MemorySource{ .bytes = item.handles[handle].? }, &sink, &allowance)) allowance = 17;
             },
+            .object => |handle| try out.writeAll(item.handles[handle].?),
             .content => |content| switch (content.escape) {
                 .verbatim => try out.writeAll(item.handles[content.handle].?),
                 .json_string_v1 => try std.json.Stringify.encodeJsonStringChars(item.handles[content.handle].?, .{}, out),
@@ -447,7 +448,7 @@ test "additive typed image pieces stay bounded over the new value domain" {
                     for (pieces.slice()) |piece| switch (piece) {
                         .literal => |bytes| try std.testing.expect(bytes.len != 0),
                         .content => |content| try std.testing.expect(header.has(content.handle)),
-                        .base64 => |handle| try std.testing.expect(header.has(handle)),
+                        .object, .base64 => |handle| try std.testing.expect(header.has(handle)),
                     };
                 }
             }

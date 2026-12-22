@@ -2693,7 +2693,7 @@ fn takeBashGroupAnswers(run: *Run) bool {
         if (slot.* != .bash) continue;
         const awaited = slot.bash.execution.awaitedGroupCheck() orelse continue;
         if (!std.meta.eql(awaited, answer.check)) continue;
-        made_progress = changeBash(run, slot, bash.Execution.answerGroupCheck, .{answer.alone}) or made_progress;
+        made_progress = changeBash(run, slot, bash.Execution.answerGroupCheck, .{ answer.alone, std.Io.Clock.Timestamp.now(run.shared.io, .awake) }) or made_progress;
     }
     return made_progress;
 }
@@ -2727,9 +2727,10 @@ const BashGroupChecks = struct {
         if (self.len == 0) return false;
         var alone: [bash.group_check_batch]bool = undefined;
         bash.groupsAlone(self.checks[0..self.len], alone[0..self.len]);
+        const answered = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         var made_progress = false;
         for (self.owners[0..self.len], alone[0..self.len]) |owner, is_alone| {
-            made_progress = changeBash(run, owner, bash.Execution.answerGroupCheck, .{is_alone}) or made_progress;
+            made_progress = changeBash(run, owner, bash.Execution.answerGroupCheck, .{ is_alone, answered }) or made_progress;
         }
         return made_progress;
     }
@@ -4777,6 +4778,7 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
         .answer_item_ordinal = validated.answer_item_ordinal,
         .answer_length = validated.answer_length,
         .answer_digest = validated.answer_digest,
+        .ending = validated.ending,
         .response_id = validated.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = answered.request_id,

@@ -105,14 +105,45 @@ def raw_info(sock, store, instance=None, *, kind="host_info", route="host-info",
         return complete_response(stream)
 
 
+def descriptor_snapshot(pid):
+    try:
+        return {entry.name: os.readlink(entry) for entry in os_semantics.descriptor_links(pid)}
+    except FileNotFoundError:
+        return None
+
+
 def wait_for_descriptors(pid, expected=None, timeout=5):
-    def snapshot():
-        try:
-            return {entry.name: os.readlink(entry) for entry in os_semantics.descriptor_links(pid)}
-        except FileNotFoundError:
-            return None
-    return wait_for(snapshot, f"descriptors {expected}", timeout=timeout, interval=.01,
+    return wait_for(lambda: descriptor_snapshot(pid), f"descriptors {expected}", timeout=timeout, interval=.01,
                     ready=lambda observed: observed is not None and (expected is None or observed == expected))
+
+
+def descriptors_after_usage_read(pid, credential):
+    directory = credential.parent.resolve()
+    lock = directory / f".{credential.name}.lock"
+    held = {str(directory), str(lock)}
+    return wait_for(lambda: descriptor_snapshot(pid) if lock.exists() else None,
+                    f"usage read to close {sorted(held)}", timeout=5, interval=.01,
+                    ready=lambda observed: observed is not None and held.isdisjoint(observed.values()))
+
+
+def wait_for_startup_lookups(ask):
+    def snapshot():
+        head, body = ask().split(b"\r\n\r\n", 1)
+        assert head.startswith(b"HTTP/1.1 200"), (head, body)
+        return json.loads(body)
+    timeout = 8
+    wait_for(snapshot, "startup model lookups to end", timeout, interval=timeout / host_process.STARTUP_LOOKUP_POLLS,
+             ready=lambda value: value["catalog_status"] in ("validated", "failed")
+             and all(entry["source"] != "pending" for entry in value["connections"]))
+
+
+def released_startup_lookups(diagnostics, store):
+    def ask():
+        began_ns = time.monotonic_ns()
+        response = raw_info(store_endpoint(store), store, kind="model_list", route="model-list", extra={"mode": "snapshot"})
+        discovery_released(diagnostics, began_ns, route="model_list")
+        return response
+    wait_for_startup_lookups(ask)
 
 
 def held_request(store, route, length=512, *, complete_headers=True):
@@ -145,8 +176,8 @@ def correlated_phase(diagnostics, phase, began_ns, **fields):
     return record
 
 
-def discovery_released(diagnostics, began_ns):
-    started = correlated_phase(diagnostics, "connection_request_host_info", began_ns)
+def discovery_released(diagnostics, began_ns, *, route="host_info"):
+    started = correlated_phase(diagnostics, f"connection_request_{route}", began_ns)
     released = correlated_phase(diagnostics, "connection_resources_released", began_ns,
                                 subject_kind="request_number", subject=started["subject"])
     assert int(released["sequence"]) > int(started["sequence"]), (started, released)
@@ -162,6 +193,7 @@ def protected_saturation(root):
     held = []
     try:
         diagnostics.wait("lifecycle_boundary")
+        released_startup_lookups(diagnostics, store)
         began_ns = time.monotonic_ns()
         initial = status(store)
         identity = initial.split()[1]
@@ -241,6 +273,7 @@ def hostile_discovery(root):
     diagnostics = HostDiagnostics(host)
     try:
         diagnostics.wait("lifecycle_boundary")
+        released_startup_lookups(diagnostics, store)
         began_ns = time.monotonic_ns()
         assert b'"type":"host_info"' in raw_info(store_endpoint(store), store)
         discovery_released(diagnostics, began_ns)
@@ -639,8 +672,10 @@ def main():
             diagnostics = HostDiagnostics(first)
             if os_semantics.PROC_FS:
                 diagnostics.wait("lifecycle_boundary")
+                wait_for_startup_lookups(lambda: exchange("model_list", lambda: raw_info(
+                    stale, store.resolve(), kind="model_list", route="model-list", extra={"mode": "snapshot"}), 5))
                 assert b'"type":"host_info"' in exchange("host_info", lambda: raw_info(stale, store.resolve()), 5)
-                before = wait_for_descriptors(first.pid)
+                before = descriptors_after_usage_read(first.pid, credential)
                 before_fd = len(before)
             first_status = exchange("host_info", lambda: status(store))
             match = re.fullmatch(r"ready ([0-9a-f]{32}) 3 true chatgpt_device ([1-9][0-9]*) 0", first_status)

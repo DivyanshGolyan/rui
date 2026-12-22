@@ -9,12 +9,6 @@ const bashOutput = "Bash succeeded. Exit code: 0.\nstdout:\n"
 
 const modelName = "null"
 
-type requestBody struct {
-	Model  string `json:"model"`
-	Stream bool   `json:"stream"`
-	Input  []any  `json:"input"`
-}
-
 type message struct {
 	Role    string      `json:"role"`
 	Content []inputText `json:"content"`
@@ -31,23 +25,53 @@ type functionOutputItem struct {
 	Output string `json:"output"`
 }
 
-func buildRequest(preamble string, transcript []any, skipResult bool) ([]byte, error) {
-	input := []any{message{Role: "developer", Content: []inputText{{Type: "input_text", Text: preamble}}}}
-	input = append(input, transcript...)
-	if n := len(input); skipResult {
-		if out, ok := input[n-1].(functionOutputItem); ok {
-			out.CallID = "wrong"
-			input[n-1] = out
-		}
-	}
-	return json.Marshal(requestBody{Model: modelName, Stream: true, Input: input})
+const requestHead = `{"model":"` + modelName + `","stream":true,"input":[`
+
+type transcript struct {
+	encoded    []byte
+	lastStart  int
+	lastResult *functionOutputItem
 }
 
-func outputFor(size int) string {
-	if size == 0 {
-		return bashOutput
+func (t *transcript) add(item any) error {
+	encoded, err := json.Marshal(item)
+	if err != nil {
+		return err
 	}
-	return bashOutput + fillerText(size)
+	t.lastResult = nil
+	if out, ok := item.(functionOutputItem); ok {
+		t.lastResult = &out
+	}
+	if len(t.encoded) > 0 {
+		t.encoded = append(t.encoded, ',')
+	}
+	t.lastStart = len(t.encoded)
+	t.encoded = append(t.encoded, encoded...)
+	return nil
+}
+
+func (t *transcript) request(skipResult bool) ([]byte, error) {
+	kept, tail := t.encoded, []byte(nil)
+	if skipResult && t.lastResult != nil {
+		wrong := *t.lastResult
+		wrong.CallID = "wrong"
+		encoded, err := json.Marshal(wrong)
+		if err != nil {
+			return nil, err
+		}
+		kept, tail = t.encoded[:t.lastStart], encoded
+	}
+	body := make([]byte, 0, len(requestHead)+len(kept)+len(tail)+2)
+	body = append(append(append(body, requestHead...), kept...), tail...)
+	return append(body, ']', '}'), nil
+}
+
+func outputFor(token string, size int) string {
+	out := bashOutput
+	if token != "" {
+		out += token + "\n"
+	}
+	return out + strings.Repeat("0", size)
 }
 
 func fillerText(n int) string {

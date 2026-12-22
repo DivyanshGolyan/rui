@@ -3,6 +3,7 @@ package responses
 import (
 	"bytes"
 	"encoding/json"
+	"harnessbench/loadgen/codec"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,9 +36,9 @@ func TestResponsesWireFixtures(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			s := NewStream(Reply{
+			s := NewStream(codec.Reply{
 				ResponseID: g.ResponseID,
-				Text:       Text(g.ReplyLine, g.ReplyBytes),
+				Text:       codec.Text(g.ReplyLine, g.ReplyBytes),
 				ToolName:   g.ToolName,
 				Arguments:  g.Arguments,
 			})
@@ -70,13 +71,13 @@ func TestEventsOrder(t *testing.T) {
 	const line = "abcdefgh"
 	tests := []struct {
 		name      string
-		reply     Reply
+		reply     codec.Reply
 		wantTypes []string
 		wantArgs  int
 	}{
 		{
 			name:  "answer",
-			reply: Reply{ResponseID: "r1", Text: line[:5]},
+			reply: codec.Reply{ResponseID: "r1", Text: line[:5]},
 			wantTypes: []string{
 				"response.output_item.added", "response.output_text.delta", "response.output_text.delta",
 				"response.output_item.done", "response.completed", "[DONE]",
@@ -85,7 +86,7 @@ func TestEventsOrder(t *testing.T) {
 		},
 		{
 			name:  "tool call",
-			reply: Reply{ResponseID: "r2", Text: line[:4], ToolName: "skill", Arguments: "{}"},
+			reply: codec.Reply{ResponseID: "r2", Text: line[:4], ToolName: "skill", Arguments: "{}"},
 			wantTypes: []string{
 				"response.output_item.added", "response.output_text.delta",
 				"response.output_item.done", "response.output_item.added",
@@ -95,7 +96,7 @@ func TestEventsOrder(t *testing.T) {
 		},
 		{
 			name:  "empty text",
-			reply: Reply{ResponseID: "r3", Text: ""},
+			reply: codec.Reply{ResponseID: "r3", Text: ""},
 			wantTypes: []string{
 				"response.output_item.added", "response.output_item.done", "response.completed", "[DONE]",
 			},
@@ -121,9 +122,9 @@ func TestEventsOrder(t *testing.T) {
 }
 
 func TestAppendReusedBufferMatchesNil(t *testing.T) {
-	replies := []Reply{
-		{ResponseID: "r1", Text: Text("Reviewed the module; ", 300)},
-		{ResponseID: "r2", Text: Text("abc\"\\<&\t\n", 37), ToolName: "Bash", Arguments: `{"cmd":"true"}`},
+	replies := []codec.Reply{
+		{ResponseID: "r1", Text: codec.Text("Reviewed the module; ", 300)},
+		{ResponseID: "r2", Text: codec.Text("abc\"\\<&\t\n", 37), ToolName: "Bash", Arguments: `{"cmd":"true"}`},
 		{ResponseID: "r3", Text: ""},
 	}
 	for _, r := range replies {
@@ -176,7 +177,7 @@ func TestDeltaMatchesStructEncoder(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			const id = "r9"
-			s := NewStream(Reply{ResponseID: id, Text: tt.text})
+			s := NewStream(codec.Reply{ResponseID: id, Text: tt.text})
 			for i := 0; i < s.deltas; i++ {
 				from := i * deltaBytes
 				to := min(from+deltaBytes, len(tt.text))
@@ -191,7 +192,7 @@ func TestDeltaMatchesStructEncoder(t *testing.T) {
 }
 
 func BenchmarkAppendDelta(b *testing.B) {
-	s := NewStream(Reply{ResponseID: "r1", Text: Text("Reviewed the module and updated the failing case; ", 4096)})
+	s := NewStream(codec.Reply{ResponseID: "r1", Text: codec.Text("Reviewed the module and updated the failing case; ", 4096)})
 	buf := make([]byte, 0, 256)
 	b.ReportAllocs()
 	b.ResetTimer()

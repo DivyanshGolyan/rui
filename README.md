@@ -1,7 +1,7 @@
 # Rui
 
 Rui is an agent harness.
-Run 1,000 agents from your app in 13 MB.
+Run 4,500 agents from your app in 30 MB.
 
 [What that number measures](docs/memory.md).
 

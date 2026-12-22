@@ -33,6 +33,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import host_process
 import live_engines
 import unit_test_metadata as metadata
+from select_tests import MYSQL_QUICK, mysql_test_names
+from unit_reach import names_file
 
 SHARD_COUNT = int(os.environ.get("RUI_UNIT_SHARD_COUNT", "4"))
 if SHARD_COUNT < 1:
@@ -278,6 +280,24 @@ def split_mysql(environ):
     return sqlite, mysql
 
 
+def name_quick_tests(binary, timeout, mysql, directory):
+    selection = mysql["RUI_UNIT_ONLY"].split()
+    if not any(module.startswith(MYSQL_QUICK) for module in selection):
+        return
+    try:
+        complete = {name: value for name, value in mysql.items()
+                    if name not in ("RUI_UNIT_ONLY", "RUI_UNIT_SHARD", "RUI_UNIT_EXCLUSIVE")}
+        inventory = metadata.query(binary, timeout=min(30, timeout), environ=complete)
+        listed = Path(directory) / "mysql.names"
+        listed.write_bytes(names_file(mysql_test_names(selection, inventory)))
+    except Exception as error:
+        mysql["RUI_UNIT_ONLY"] = " ".join(module.removeprefix(MYSQL_QUICK) for module in selection)
+        print(f"Store root: cannot narrow the MySQL selection, running whole modules: {error}", flush=True)
+    else:
+        del mysql["RUI_UNIT_ONLY"]
+        mysql["RUI_UNIT_NAMES"] = str(listed)
+
+
 def run_scoped_engines(binary, arguments, timeout, sqlite, mysql, output):
     record = mysql.get(live_engines.MYSQL_RECORD)
     if record:
@@ -298,6 +318,7 @@ def run_scoped_engines(binary, arguments, timeout, sqlite, mysql, output):
     with tempfile.TemporaryDirectory(prefix="rui-store-engines-", dir=Path(record).parent if record else None) as directory:
         if record:
             mysql[live_engines.MYSQL_RECORD] = str(Path(directory) / "mysql")
+        name_quick_tests(binary, timeout, mysql, directory)
         with cancellation(stop) as caught, ThreadPoolExecutor(max_workers=2) as pool:
             running = [pool.submit(engine, env) for env in (sqlite, mysql)]
             statuses = [worker.result() for worker in as_completed(running)]
