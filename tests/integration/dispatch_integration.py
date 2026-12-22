@@ -24,7 +24,7 @@ from model_fixture import (
     completed_observation, configure, configure_lost_reply, crash_host,
     encode_sse, finish_command, message, message_lost_reply,
     model_instructions, request_system_prompt, observe, read_action, read_result, retry_message,
-    sse_answer, sse_many, sse_tool_calls, start_command, start_host, stop_host,
+    sse_answer, sse_many, sse_tool_calls, start_command, start_host, stop_host, stop_host_cleanly,
     wait_for, wait_for_result_release, wait_model_cleanup,
 )
 from model_fixture import dispose_dispatch, stop_endpoint
@@ -161,7 +161,7 @@ def failed_response_export_case(state, processes, endpoints):
         message(state, store, f"export-{label}", session, label)
         result = wait_for(lambda: (value := observe(store, f"export-{label}")).get("result") and value, label)
         assert result["result"]["code"] == code, result
-    stop_host(host)
+    stop_host_cleanly(host)
     processes.remove(host)
     records = failed_response_records(store)
     assert len(records) == 2 and [body for _, body in records] == [incomplete, binary], records

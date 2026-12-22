@@ -671,7 +671,7 @@ const Intake = struct {
         if (self.store.isFenced()) self.lines.failAll(.store_failed, line_ms) else if (self.lifecycle.stopping()) self.lines.failAll(.host_stopping, line_ms);
     }
 
-    fn run(self: *Intake, listener: *std.Io.net.Server, listener_open: *bool, endpoint: *host_endpoint.Endpoint) !void {
+    fn run(self: *Intake, listener: *std.Io.net.Server, listener_open: *bool, endpoint: *host_endpoint.Endpoint) !server_host.Stop {
         try setNonblocking(listener.socket.handle);
         var failure: ?anyerror = null;
         var accept_retry_at: i128 = 0;
@@ -695,7 +695,10 @@ const Intake = struct {
                 .exchanges = self.exchanges.items.len,
                 .lines = self.lines.count,
             })) {
-                .finish => return server_host.intakeEnding(failure, self.lifecycle.endsAsAsked()),
+                .finish => {
+                    try server_host.intakeEnding(failure, self.lifecycle.endsAsAsked());
+                    return self.lifecycle.stop.load(.acquire);
+                },
                 .accept => try self.acceptBurst(listener, &accept_retry_at, &failure),
                 .again => {},
             }
@@ -1191,7 +1194,7 @@ fn serveOpened(
     diagnostic_open_error: ?anyerror,
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
-) !void {
+) !server_host.Stop {
     try lease.prepareScratch(hooks.fails(.startup_cleanup));
     const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
@@ -1359,12 +1362,56 @@ fn serveOpened(
     return intake.run(&listener, &listener_open, endpoint);
 }
 
-fn finishServing(storage: *const store_module.Store, failure: *?start_report.Failure, result: anyerror!void) !void {
+fn finishServing(storage: *store_module.Store, failure: *?start_report.Failure, result: anyerror!server_host.Stop) !void {
     if (storage.kind() == .mysql and storage.isFenced()) {
         failure.* = .init(.store_fenced, "the MySQL Store lost ownership or its connection; restart the Host");
         return error.StoreFenced;
     }
-    return result;
+    const stop = try result;
+    if (stop == .normal and !storage.isFenced()) {
+        server_execution.drainCorpus(storage) catch |err| stderr.print("rui: session search indexing at shutdown failed: {s}\n", .{@errorName(err)});
+    }
+}
+
+test "a Host stopping inside the indexing gap leaves no saved message pending" {
+    const testing = store_module.testing;
+    const corpus = @import("corpus_pace.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try testing.configureTestSession(&storage, "index-stop");
+    var pace: corpus.Pace = .{};
+    try std.testing.expectEqual(corpus.Step.index, pace.step(0, storage.commitGeneration()));
+    try std.testing.expectEqual(corpus.Step.current, pace.finished(try storage.catchUpCorpus()));
+    const message = try std.testing.allocator.alloc(u8, 300 * 1024);
+    defer std.testing.allocator.free(message);
+    @memset(message, 'x');
+    try testing.submitTestMessage(&storage, &tmp, "saved", "saved", session.slice(), message);
+    try std.testing.expect(pace.step(1, storage.commitGeneration()) == .wait_ns);
+    const pending = "SELECT count(*) FROM corpus_publication WHERE key > (SELECT corpus_indexed FROM store)";
+    try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+    var failure: ?start_report.Failure = null;
+    try finishServing(&storage, &failure, .forced);
+    try std.testing.expectError(error.EffectAwareShutdown, finishServing(&storage, &failure, error.EffectAwareShutdown));
+    try std.testing.expectEqual(1, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+    try finishServing(&storage, &failure, .normal);
+    try std.testing.expectEqual(0, try testing.sqliteQueryU64(storage.sqliteDatabase(), pending, .{}));
+}
+
+test "a search indexing failure during shutdown leaves a normal stop successful" {
+    const testing = store_module.testing;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
+    var failure: ?start_report.Failure = null;
+    try finishServing(&storage, &failure, .normal);
+    try std.testing.expect(failure == null);
+    try std.testing.expectError(error.CorruptStore, storage.catchUpCorpus());
 }
 
 noinline fn recordCapacity(writer: *HostDiagnostics, active_capacity: usize, descriptor_requirement: usize, descriptor_limit_text: []const u8) !void {
@@ -3424,7 +3471,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
 
         fn run(intake: *Intake, listener: *std.Io.net.Server, endpoint: *host_endpoint.Endpoint) void {
             var open = true;
-            intake.run(listener, &open, endpoint) catch {};
+            _ = intake.run(listener, &open, endpoint) catch .unasked;
             if (open) listener.deinit(std.testing.io);
         }
 
