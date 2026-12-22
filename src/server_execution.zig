@@ -1160,6 +1160,11 @@ const Home = struct {
         try home.finish(native, false);
     }
 
+    fn nextLoan(home: *Home) *SettlementLoan {
+        const unit = &home.link.unit;
+        return &home.loans[if (unit.held()) unit.retained.members().len else 0];
+    }
+
     fn complete(home: *Home, native: *NativeTurn) !bool {
         const node = home.link.ready.first orelse return false;
         const item: *Slots.Completed = @fieldParentPtr("node", node);
@@ -1167,7 +1172,7 @@ const Home = struct {
         const slot = run.slots.at(item.slot);
         std.debug.assert(run.slots.indexOf(slot) == item.slot);
         const unit = &home.link.unit;
-        const loan = &home.loans[if (unit.held()) unit.retained.members().len else 0];
+        const loan = home.nextLoan();
         if (slot.* == .bash) {
             _ = home.link.ready.popFirst();
             return home.settleBash(native, slot, loan);
@@ -1280,7 +1285,7 @@ const Home = struct {
                         return;
                     },
                     .cancel => {
-                        home.loans[0] = .{ .stopping = slot };
+                        home.nextLoan().* = .{ .stopping = slot };
                         return unit.settleAction(.{ .binding = binding.action, .code = .cancelled, .result = .{ .value = .{ .text = "Bash was stopped before launch." } }, .faults = .{} });
                     },
                     .claim => if (!run.slots.claimTerminalDelivery(slot.bash_preparing.attempt.token)) return error.DuplicateTerminalDelivery,
