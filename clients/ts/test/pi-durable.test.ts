@@ -239,62 +239,73 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 		skipped: { unmatchedResult: 1 },
 	},
 	{
-		name: "a head carrying several messages keeps each role and a reset without a head adds no boundary",
+		name: "a head summarizes every role in order and counts non-text parts",
 		entries: [
 			entry(1, PI_ENTRY.reset, { model: [{ role: "user", content: "before" }] }),
-			entry(2, "app.batch", { head: 2, model: [{ role: "system", content: "instructions" }, { role: "user", content: "after" }] }),
+			entry(2, "app.batch", { head: 2, model: [
+				{ role: "system", content: "instructions", sections: { tools: "rules" } },
+				{ role: "user", content: [{ type: "text", text: "see" }, { type: "image", data: "AA==", mimeType: "image/png" }] },
+				{ ...CALL_A, content: [{ type: "thinking", thinking: "plan" }, { type: "text", text: "reading" }, ...CALL_A.content] },
+				{ ...RESULT_A, content: [{ type: "text", text: "done" }, { type: "text", text: "end" }] },
+				{ ...CALL_A, stopReason: "deferred" },
+			] }),
 		],
 		items: [
 			{ kind: "user", parts: [{ kind: "text", text: "before" }] },
-			{ kind: "head", first_kept: 1 },
-			{ kind: "instructions", text: "instructions" },
-			{ kind: "user", parts: [{ kind: "text", text: "after" }] },
+			{ kind: "head", first_kept: 1, summary: "instructions\n\nrules\n\nsee\n\nreading\n\ndone\n\nend" },
 		],
+		skipped: { foreignImage: 1, call: 1, reasoning: 1 },
 	},
 	{
-		name: "a new head skips older markers and a user image is not flattened into summary text",
+		name: "a new head skips older markers and their calls never match results",
 		entries: [
 			userEntry(1, "first"),
-			entry(2, "app.boundary", { head: 2 }),
+			entry(2, "app.boundary", { head: 2, model: [CALL_A] }),
 			userEntry(3, "kept"),
-			entry(4, PI_ENTRY.user, { head: 2, model: [{ role: "user", content: [{ type: "text", text: "see" }, { type: "image", data: "AA==", mimeType: "image/png" }] }] }),
+			entry(4, PI_ENTRY.user, { head: 2, model: [{ role: "user", content: "new" }] }),
+			resultEntry(5, RESULT_A),
 		],
 		items: [
 			{ kind: "user", parts: [{ kind: "text", text: "first" }] },
 			{ kind: "head", first_kept: 1 },
 			{ kind: "user", parts: [{ kind: "text", text: "kept" }] },
-			{ kind: "head", first_kept: 2 },
-			{ kind: "user", parts: [{ kind: "text", text: "see" }, { kind: "image", media_type: "image/png", data: "AA==" }] },
+			{ kind: "head", first_kept: 2, summary: "new" },
 		],
+		skipped: { call: 1, unmatchedResult: 1 },
 	},
 	{
-		name: "a head's messages precede the retained assistant when matching calls",
+		name: "heads before input contribute ordinary messages, even after instructions",
 		entries: [
-			assistantEntry(1, CALL_A),
-			entry(2, "app.boundary", { head: 1, model: [
-				{ role: "toolResult", toolCallId: "a", toolName: "read", content: [], isError: true },
-				{ role: "assistant", api: "api", model: "model", content: [] },
-			] }),
-			resultEntry(3, RESULT_A),
+			systemEntry(1, "prompt"), entry(2, PI_ENTRY.reset, { head: 2 }),
+			entry(3, "app.start", { head: 3, model: [{ role: "user", content: "opening" }, CALL_A] }),
+			entry(4, "app.boundary", { head: 3, model: [{ ...RESULT_A, isError: true }] }),
+			resultEntry(5, RESULT_A),
 		],
 		items: [
+			{ kind: "instructions", text: "prompt" },
+			{ kind: "user", parts: [{ kind: "text", text: "opening" }] },
 			callItem("succeeded"),
-			{ kind: "head", first_kept: 0 },
+			{ kind: "head", first_kept: 1 },
 		],
+		skipped: { emptyItem: 1 },
 	},
 	{
-		name: "a newer head excludes a call made by an older marker inside its range",
+		name: "a later call joins an answer but its tool continuation stays separate",
 		entries: [
-			entry(1, "app.start", { head: 1, model: [CALL_A] }),
-			entry(2, "app.replace", { head: 1 }),
-			resultEntry(3, RESULT_A),
+			userEntry(1, "read"),
+			assistantEntry(2, { ...CALL_A, content: [{ type: "text", text: "starting" }] }),
+			assistantEntry(3, CALL_A), entry(4, "app.head", { head: 3 }), resultEntry(5, RESULT_A),
+			assistantEntry(6, { ...CALL_A, content: [{ type: "text", text: "done" }] }),
 		],
 		items: [
-			{ kind: "head", first_kept: 0 },
-			callItem("lost"),
-			{ kind: "head", first_kept: 2 },
+			{ kind: "user", parts: [{ kind: "text", text: "read" }] },
+			{ kind: "assistant", dialect: "api", model: "model", replies: [
+				{ kind: "text", text: "starting" },
+				{ kind: "call", call_id: "a", name: "read", arguments: "{}", result: { outcome: "succeeded", parts: [] } },
+			] },
+			{ kind: "head", first_kept: 1 },
+			{ kind: "assistant", dialect: "api", model: "model", replies: [{ kind: "text", text: "done" }] },
 		],
-		skipped: { unmatchedResult: 1 },
 	},
 	{
 		name: "keeping a folded result without its call does not bring the call back into context",
@@ -369,6 +380,24 @@ for (const { name, entries, items, skipped } of KINDS) {
 	});
 }
 
+for (const [api, model, keep] of [
+	["azure-openai-responses", "m", true], ["anthropic-messages", "m", false], ["openai-responses", "other", false],
+] as const) {
+	test(`PID-1 consecutive replies keep text and only compatible reasoning from ${api} ${model}`, () => {
+		const thinking = { type: "thinking", thinking: "plan", thinkingSignature: RESPONSES_SIGNATURE } as const;
+		const translated = translate([
+			assistantEntry(1, { role: "assistant", api: "openai-responses", model: "m", content: [thinking, { type: "text", text: "one" }] }),
+			assistantEntry(2, { role: "assistant", api, model, content: [{ type: "text", text: "two" }, thinking, { type: "text", text: "three" }] }),
+		]);
+		const reasoning = { kind: "reasoning", bag: RESPONSES_SIGNATURE };
+		assert.deepEqual(translated.items, [{ kind: "assistant", dialect: "openai_responses", model: "m", replies: [
+			reasoning, { kind: "text", text: "one" }, { kind: "text", text: "two" }, ...(keep ? [reasoning] : []), { kind: "text", text: "three" },
+		] }]);
+		assert.deepEqual(fired(translated.skipped), keep ? {} : { reasoning: 1 });
+		assert.equal(translated.consumed, 2);
+	});
+}
+
 for (const stopReason of ["aborted", "error", "deferred"] as const) {
 	test(`PID-1 ${stopReason} assistants contribute neither partial replies nor a boundary for results`, () => {
 		const partial = {
@@ -392,21 +421,22 @@ for (const stopReason of ["aborted", "error", "deferred"] as const) {
 }
 
 for (const kind of ["app.boundary", PI_ENTRY.user, PI_ENTRY.reset, PI_ENTRY.compaction]) {
-	for (const head of [1, 2]) {
+	for (const head of [2, 3]) {
 		for (const summary of [undefined, "handoff"]) {
 			test(`PID-1 ${kind} with head ${head} and ${summary ?? "no model"} matches only retained calls`, () => {
-				const kept = head === 1;
+				const kept = head === 2;
 				const translated = translate([
-					assistantEntry(1, CALL_A),
-					entry(2, kind, summary === undefined ? { head } : { head, model: [{ role: "user", content: summary }] }),
-					resultEntry(3, RESULT_A),
+					userEntry(1, "start"), assistantEntry(2, CALL_A),
+					entry(3, kind, summary === undefined ? { head } : { head, model: [{ role: "user", content: summary }] }),
+					resultEntry(4, RESULT_A),
 				]);
 				assert.deepEqual(translated.items, [
+					{ kind: "user", parts: [{ kind: "text", text: "start" }] },
 					callItem(kept ? "succeeded" : "lost"),
-					{ kind: "head", first_kept: kept ? 0 : 1, ...(summary === undefined ? {} : { summary }) },
+					{ kind: "head", first_kept: kept ? 1 : 2, ...(summary === undefined ? {} : { summary }) },
 				]);
 				assert.deepEqual(fired(translated.skipped), kept ? {} : { unmatchedResult: 1 });
-				assert.equal(translated.consumed, kept ? 3 : 2);
+				assert.equal(translated.consumed, kept ? 4 : 3);
 			});
 		}
 	}
@@ -483,6 +513,7 @@ test("PID-6 an older translation cannot resume even when the caller pins the Pi 
 				assert.equal(source.system, "pi-durable");
 				assert.equal(source.id, "maps/7");
 				assert.notEqual(source.version, previous, "the Host would resume at an ordinal from the old translation");
+				assert.notEqual(source.version, `${previous}/translation-2`);
 				assert.ok(source.version.includes(previous));
 				throw new RuiRequestError("invocation_error", "source_format_changed");
 			},

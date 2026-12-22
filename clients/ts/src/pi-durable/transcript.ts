@@ -27,13 +27,11 @@ export interface PiSkipped {
 	emptyItem: number;
 	/** Source: an unconsumed entry containing a result with no matching call. */
 	unmatchedResult: number;
-	/** Source: a thinking block with no payload the hub can carry: no signature to replay, or a
-	 * dialect whose reasoning bag this spoke does not build. */
+	/** Thinking omitted from a summary or lacking a replayable payload for this item's dialect and model. */
 	reasoning: number;
-	/** Source: a tool call the hub cannot name, because its id or name is empty. */
+	/** Calls omitted from a summary, unnamed calls and duplicate call ids. */
 	call: number;
-	/** Source: an image part whose `mimeType` is neither `image/png` nor `image/jpeg`, the only
-	 * two the hub carries. */
+	/** Images omitted from a summary or in a format other than PNG or JPEG. */
 	foreignImage: number;
 	/** Source: one `EntryRecord.edits` override, which changes what an earlier entry gave the
 	 * model. The hub has no member for one. */
@@ -87,6 +85,11 @@ interface Mark {
 }
 
 interface Held {
+	entry: number;
+	readonly ordinal: number;
+	readonly dialect: string;
+	readonly model: string;
+	readonly replies: TranscriptReply[];
 	readonly calls: Map<string, Call>;
 	readonly items: TranscriptItem[];
 }
@@ -101,7 +104,7 @@ export class PiTranslator {
 	#next = 0;
 	#consumed = 0;
 	#held: Held | undefined;
-	#lastAssistant: number | undefined;
+	#hasUser = false;
 	readonly #marks: Mark[] = [];
 
 	/** Entries accepted so far, including each result folded into an assistant item. */
@@ -131,46 +134,18 @@ export class PiTranslator {
 		const ready: TranscriptItem[] = [];
 		const messages = model.filter((message) =>
 			message.role !== "assistant" || message.stopReason === undefined || !EXCLUDED_STOP_REASONS.has(message.stopReason));
-		if (head !== undefined) {
-			this.#head(head, messages, ready);
-		} else {
-			const first = this.#next;
-			const skipped = this.#messages(entry.id, messages, ready);
-			if (this.#next !== first) this.#marks.push({ entry: entry.id, ordinal: first });
-			if (skipped !== undefined) {
-				this.skipped[skipped] += 1;
-				return ready;
-			}
+		if (head !== undefined && this.#hasUser) {
+			const held = this.#held;
+			if (held && (held.calls.size === 0 || held.entry < head)) this.#flush(ready);
+			const first_kept = this.#firstKept(head);
+			const summary = summaryOf(messages, this.skipped);
+			(this.#held?.items ?? ready).push({ kind: "head", first_kept, ...(summary ? { summary } : {}) });
+			this.#next += 1;
+			this.#consumed += 1;
+			return ready;
 		}
-		this.#consumed += 1;
-		return ready;
-	}
 
-	/** Release the final assistant and any intervening items, leaving unanswered calls lost. */
-	end(): TranscriptItem[] {
-		return this.#flush([]);
-	}
-
-	#head(head: number, messages: readonly PiMessage[], ready: TranscriptItem[]): void {
-		const precedesAssistant = this.#lastAssistant !== undefined && this.#lastAssistant >= head;
-		if (!precedesAssistant) this.#flush(ready);
-		const output = this.#held?.items ?? ready;
-		const first_kept = this.#firstKept(head);
-		const summary = summaryOf(messages);
-		output.push(summary === undefined ? { kind: "head", first_kept } : { kind: "head", first_kept, summary });
-		this.#next += 1;
-		if (summary !== undefined || messages.length === 0) return;
-
-		const retained = this.#held;
-		this.#held = undefined;
-		this.#messages(undefined, messages, output);
-		if (precedesAssistant) {
-			this.#flush(output);
-			this.#held = retained;
-		}
-	}
-
-	#messages(entry: number | undefined, messages: readonly PiMessage[], ready: TranscriptItem[]): "emptyItem" | "unmatchedResult" | undefined {
+		let first = this.#next;
 		let skipped: "emptyItem" | "unmatchedResult" | undefined = "emptyItem";
 		const take = (item: TranscriptItem) => {
 			skipped = undefined;
@@ -181,7 +156,10 @@ export class PiTranslator {
 			switch (message.role) {
 				case "user": {
 					const parts = this.#parts(typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content);
-					if (parts.length !== 0) take({ kind: "user", parts });
+					if (parts.length === 0) break;
+					if (this.#held?.calls.size === 0) this.#flush(ready);
+					this.#hasUser = true;
+					take({ kind: "user", parts });
 					break;
 				}
 				case "system": {
@@ -190,10 +168,12 @@ export class PiTranslator {
 					break;
 				}
 				case "assistant": {
-					this.#flush(ready);
-					if (entry !== undefined) this.#lastAssistant = entry;
-					const item = this.#assistant(message);
-					if (item !== undefined) take(item);
+					if (this.#held?.calls.size) this.#flush(ready);
+					const ordinal = this.#assistant(entry.id, message);
+					if (ordinal !== undefined) {
+						first = Math.min(first, ordinal);
+						skipped = undefined;
+					}
 					break;
 				}
 				case "toolResult": {
@@ -203,12 +183,22 @@ export class PiTranslator {
 				}
 			}
 		}
-		return skipped;
+		if (this.#next !== first) this.#marks.push({ entry: entry.id, ordinal: first });
+		if (skipped === undefined) this.#consumed += 1;
+		else this.skipped[skipped] += 1;
+		return ready;
+	}
+
+	/** Release the final assistant and any intervening items, leaving unanswered calls lost. */
+	end(): TranscriptItem[] {
+		return this.#flush([]);
 	}
 
 	#flush(ready: TranscriptItem[]): TranscriptItem[] {
 		if (this.#held !== undefined) {
-			for (const item of this.#held.items) ready.push(item);
+			const { dialect, model, replies, items } = this.#held;
+			ready.push({ kind: "assistant", dialect, model, replies });
+			for (const item of items) ready.push(item);
 			this.#held = undefined;
 		}
 		return ready;
@@ -235,15 +225,18 @@ export class PiTranslator {
 		return this.#marks[low]?.ordinal ?? this.#next;
 	}
 
-	#assistant(message: PiAssistantMessage): TranscriptItem | undefined {
+	#assistant(entry: number, message: PiAssistantMessage): number | undefined {
 		const dialect = DIALECTS[message.api] ?? message.api;
-		const replies: TranscriptReply[] = [];
-		const calls = new Map<string, Call>();
+		const held: Held = this.#held ?? {
+			entry, ordinal: this.#next, dialect, model: message.model, replies: [], calls: new Map(), items: [],
+		};
+		const { calls, replies } = held;
+		const before = replies.length;
 		for (const block of message.content) {
 			if (block.type === "text") {
 				if (block.text.length !== 0) replies.push({ kind: "text", text: block.text });
 			} else if (block.type === "thinking") {
-				const bag = bagOf(dialect, block);
+				const bag = held.dialect === dialect && held.model === message.model ? bagOf(dialect, block) : undefined;
 				if (bag === undefined) this.skipped.reasoning += 1;
 				else replies.push({ kind: "reasoning", bag });
 			} else if (block.type === "toolCall") {
@@ -256,8 +249,11 @@ export class PiTranslator {
 				replies.push(call);
 			}
 		}
-		if (calls.size !== 0) this.#held = { calls, items: [] };
-		return replies.length === 0 ? undefined : { kind: "assistant", dialect, model: message.model, replies };
+		if (replies.length === before) return undefined;
+		if (!this.#held) this.#next += 1;
+		held.entry = entry;
+		this.#held = held;
+		return held.ordinal;
 	}
 
 	#parts(content: readonly (PiTextContent | PiImageContent)[]): TranscriptPart[] {
@@ -289,22 +285,26 @@ export function translate(entries: Iterable<PiEntryRecord>): { items: Transcript
 }
 
 function instructionsOf(message: PiSystemMessage): string {
-	const parts = [textOf(message.content)];
+	const parts = typeof message.content === "string" ? [message.content] : message.content.map((block) => block.text);
 	for (const section of Object.values(message.sections ?? {})) if (section !== null) parts.push(section);
 	return parts.filter((part) => part.length !== 0).join("\n\n");
 }
 
-function summaryOf(model: readonly PiMessage[]): string | undefined {
-	const [message] = model;
-	if (model.length !== 1 || message?.role !== "user") return undefined;
-	if (typeof message.content !== "string" && message.content.some((block) => block.type === "image")) return undefined;
-	const text = textOf(message.content);
-	return text.length === 0 ? undefined : text;
-}
-
-function textOf(content: string | readonly { readonly type: string; readonly text?: string }[]): string {
-	if (typeof content === "string") return content;
-	return content.filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n\n");
+function summaryOf(messages: readonly PiMessage[], skipped: PiSkipped): string {
+	const parts: string[] = [];
+	for (const message of messages) {
+		if (message.role === "system") parts.push(instructionsOf(message));
+		else if (typeof message.content === "string") parts.push(message.content);
+		else for (const block of message.content) {
+			switch (block.type) {
+				case "text": parts.push(block.text); break;
+				case "image": skipped.foreignImage += 1; break;
+				case "thinking": skipped.reasoning += 1; break;
+				case "toolCall": skipped.call += 1; break;
+			}
+		}
+	}
+	return parts.filter((part) => part.length !== 0).join("\n\n");
 }
 
 function bagOf(dialect: string, block: PiThinkingContent): string | undefined {

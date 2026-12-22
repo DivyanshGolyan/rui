@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { Rui, Session } from "../src/index.ts";
-import { importAll, sessionKeyOf, type PiImportOptions } from "../src/pi-durable/import.ts";
-import { PI_ENTRY, type PiEntryRecord } from "../src/pi-durable/storage.ts";
-import { SCRIPTED_MODEL, ScriptedProvider } from "../src/testing.ts";
+import { type Rui, Session } from "../src/index.ts";
+import { importAll, importConversation, sessionKeyOf, type PiImportOptions } from "../src/pi-durable/import.ts";
+import { PI_ENTRY, type PiAssistantMessage, type PiEntryRecord } from "../src/pi-durable/storage.ts";
+import { SCRIPTED_MODEL } from "../src/testing.ts";
+import { firstModelCall, rowsOfContext, withHost } from "./conformance.ts";
 import { assistantEntry, fired, FakePiStorage, RESPONSES_SIGNATURE, resultEntry, systemEntry, userEntry } from "./pi-durable-fake.ts";
 
 const binary = process.env.RUI_BINARY;
@@ -62,22 +60,8 @@ const HISTORY: Readonly<Record<number, string[][]>> = {
 
 const SKIPPED_1 = { displayOnly: 1 };
 
-function tempRoot(t: TestContext): string {
-	const root = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-pi-durable-")));
-	t.after(() => rmSync(root, { recursive: true, force: true }));
-	return root;
-}
-
-function options(root: string): PiImportOptions {
-	return {
-		namespace: NAMESPACE,
-		context: { abortSignal: undefined },
-		pageSize: 1,
-		session: {
-			workspace: root, connection: "openai", model: SCRIPTED_MODEL, effort: null, compactAt: 100000,
-			tools: [], permissionMode: "bypass",
-		},
-	};
+function options(session: PiImportOptions["session"]): PiImportOptions {
+	return { namespace: NAMESPACE, context: { abortSignal: undefined }, pageSize: 1, session };
 }
 
 async function historyOf(rui: Rui, session: string, t: TestContext): Promise<string[][]> {
@@ -91,14 +75,10 @@ async function historyOf(rui: Rui, session: string, t: TestContext): Promise<str
 }
 
 test("PID-10 importAll reads a pi-durable storage through its Storage methods and each conversation reads back as a Session's own history", { skip, timeout: 120_000 }, async (t) => {
-	const root = tempRoot(t);
-	const provider = await ScriptedProvider.start();
-	let rui: Rui | undefined;
-	try {
-		rui = await Rui.connect({ store: { sqlite: { dir: join(root, "store") } }, ...provider.settings }, { binary: binary ?? "rui" });
+	await withHost(t, async ({ rui, session }, provider) => {
 		const storage = new FakePiStorage(CONVERSATIONS);
 
-		const run = await importAll(rui, storage, options(root));
+		const run = await importAll(rui, storage, options(session));
 
 		assert.deepEqual(run.failed, []);
 		assert.deepEqual(run.conversations.map(({ conversationId, sealed, sent, landed }) => ({ conversationId, sealed, sent, landed })), [
@@ -114,20 +94,14 @@ test("PID-10 importAll reads a pi-durable storage through its Storage methods an
 			assert.deepEqual(await historyOf(rui, imported.session, t), HISTORY[imported.conversationId]);
 		}
 		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
-	} finally {
-		try { await rui?.close(); } finally { await provider.close(); }
-	}
+	});
 });
 
 test("PID-11 a run the storage stopped mid-conversation resumes in the same Sessions and lands the rest", { skip, timeout: 120_000 }, async (t) => {
-	const root = tempRoot(t);
-	const provider = await ScriptedProvider.start();
-	let rui: Rui | undefined;
-	try {
-		rui = await Rui.connect({ store: { sqlite: { dir: join(root, "store") } }, ...provider.settings }, { binary: binary ?? "rui" });
+	await withHost(t, async ({ rui, session }, provider) => {
 		const storage = new FakePiStorage(CONVERSATIONS, { conversationId: 1, onCall: 5 });
 
-		const stopped = await importAll(rui, storage, options(root));
+		const stopped = await importAll(rui, storage, options(session));
 
 		assert.deepEqual(stopped.failed.map(({ conversationId }) => conversationId), [1]);
 		assert.match(String((stopped.failed[0]!.error as Error).message), /the storage stopped reading conversation 1/);
@@ -135,7 +109,7 @@ test("PID-11 a run the storage stopped mid-conversation resumes in the same Sess
 			{ conversationId: 2, sealed: true, landed: 2 },
 		]);
 
-		const resumed = await importAll(rui, storage, options(root));
+		const resumed = await importAll(rui, storage, options(session));
 
 		assert.deepEqual(resumed.failed, []);
 		assert.deepEqual(resumed.conversations.map((result) => result.scan), [{ scanned: 9, consumed: 8 }, null]);
@@ -145,16 +119,74 @@ test("PID-11 a run the storage stopped mid-conversation resumes in the same Sess
 		]);
 		assert.equal(storage.calls.get(2), 2, "two entries read one at a time, by the first run alone");
 		for (const imported of resumed.conversations) {
-			assert.equal(imported.session, await sessionOf(rui, root, imported.conversationId));
+			assert.equal(imported.session, await sessionOf(rui, session, imported.conversationId));
 			assert.deepEqual(await historyOf(rui, imported.session, t), HISTORY[imported.conversationId]);
 		}
 		assert.equal(provider.requests.length, 0, "an import asks the provider for nothing");
-	} finally {
-		try { await rui?.close(); } finally { await provider.close(); }
-	}
+	});
 });
 
-async function sessionOf(rui: Rui, root: string, conversationId: number): Promise<string> {
-	const session = await rui.sessions.create(options(root).session, { idempotencyKey: sessionKeyOf(NAMESPACE, conversationId) });
+async function sessionOf(rui: Rui, spec: PiImportOptions["session"], conversationId: number): Promise<string> {
+	const session = await rui.sessions.create(spec, { idempotencyKey: sessionKeyOf(NAMESPACE, conversationId) });
 	return session.id;
 }
+
+function reply(text: string): PiAssistantMessage {
+	return { role: "assistant", api: "openai-responses", model: SCRIPTED_MODEL, content: [{ type: "text", text }] };
+}
+
+test("PID-12 only the newest head's text reaches the next request when both keep the same exchange", { skip }, async (t) => {
+	await withHost(t, async (host, provider) => {
+		const storage = new FakePiStorage({ 1: [
+			userEntry(1, "initial"), assistantEntry(2, reply("answer 1")),
+			userEntry(3, "retained"), assistantEntry(4, reply("answer 2")),
+			{ id: 5, conversationId: 1, kind: "app.head", head: 3, model: [reply("old"), { role: "user", content: "summary" }] },
+			{ id: 6, conversationId: 1, kind: "app.head", head: 3, model: [{ role: "user", content: "new" }, reply("summary")] },
+			userEntry(7, "later"), assistantEntry(8, reply("answer 3")),
+		] });
+		const imported = await importConversation(host.rui, storage, 1, options(host.session));
+		assert.ok(imported?.sealed);
+		assert.equal(imported.landed, 8);
+		const request = await firstModelCall(host, provider, imported.session, t);
+		assert.deepEqual(rowsOfContext(request, new Set()), [
+			["user", "initial"], ["user", "retained"], ["assistant", "new\n\nsummary"],
+			["user", "later"], ["assistant", "answer 3"], ["user", "carry on"],
+		]);
+	});
+});
+
+for (const [leadingHead, api, model, keep] of [
+	[true, "openai-responses", SCRIPTED_MODEL, true],
+	[false, "openai-responses", "other", false],
+	[false, "anthropic-messages", SCRIPTED_MODEL, false],
+] as const) {
+	test(`PID-12 replies after ${leadingHead ? "a leading head" : "a user"} merge across pages with ${api} ${model}`, { skip }, async (t) => {
+		await withHost(t, async (host, provider) => {
+			const user = userEntry(1, "opening");
+			const thinking = { type: "thinking", thinking: "plan", thinkingSignature: RESPONSES_SIGNATURE } as const;
+			const storage = new FakePiStorage({ 1: [
+				leadingHead ? { ...user, head: 1 } : user, assistantEntry(2, reply("one")),
+				assistantEntry(3, { role: "assistant", api, model, content: [thinking, { type: "text", text: "two" }] }),
+			] });
+			const imported = await importConversation(host.rui, storage, 1, options(host.session));
+			assert.ok(imported?.sealed);
+			assert.equal(imported.landed, 2);
+			assert.deepEqual(imported.scan, { scanned: 3, consumed: 3 });
+			assert.deepEqual(fired(imported.skipped), keep ? {} : { reasoning: 1 });
+			assert.equal(imported.droppedReasoning, 0);
+			const request = await firstModelCall(host, provider, imported.session, t);
+			assert.deepEqual(rowsOfContext(request, new Set()), [
+				["user", "opening"], ["assistant", "one"], ...(keep ? [["reasoning", ""]] : []), ["assistant", "two"], ["user", "carry on"],
+			]);
+		});
+	});
+}
+
+test("PID-12 a leading assistant without input explains the refusal", { skip }, async (t) => {
+	await withHost(t, async (host) => {
+		const storage = new FakePiStorage({ 1: [{ ...assistantEntry(1, reply("alone")), head: 1 }] });
+		await assert.rejects(importConversation(host.rui, storage, 1, options(host.session)), {
+			code: "nothing_to_answer", message: /assistant.*no (user )?input/i,
+		});
+	});
+});

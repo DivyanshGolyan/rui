@@ -8,7 +8,7 @@ import { PI_DURABLE_SYSTEM, PI_DURABLE_TARGET, type PiCursor, type PiStorage } f
 import { addSkipped, noneSkipped, PiTranslator, type PiScan, type PiSkipped } from "./transcript.ts";
 
 const PAGE = 256;
-const TRANSLATION_VERSION = 2;
+const TRANSLATION_VERSION = 3;
 
 /** What this spoke needs of a Host: a Session by idempotency key, and the import driver over the
  * three doors. `Rui` has both. */
@@ -198,6 +198,9 @@ export async function importConversation(
 		items: read.items,
 		...(signal === undefined ? {} : { signal }),
 	}).catch((error: unknown) => {
+		if (error instanceof RuiRequestError && error.code === "nothing_to_answer") {
+			throw new RuiRequestError(error.type, error.code, `The assistant reply in pi-durable conversation ${conversationId} (${key}) has no user input to answer. [${error.code}]`);
+		}
 		if (error instanceof RuiRequestError && error.code === "source_format_changed") {
 			throw new RuiRequestError(error.type, error.code, `The source format of pi-durable conversation ${conversationId} (${key}) changed. Sealed imports are unchanged. If unfinished, start the import again in a new namespace. [${error.code}]`);
 		}
