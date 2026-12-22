@@ -223,6 +223,7 @@ pub const Encoder = struct {
                     .reasoning_deadline => out.literal("{\"type\":\"reasoning_deadline\""),
                     .current_time_reminder => out.literal("{\"type\":\"current_time_reminder\""),
                     .clock_call => out.literal("{\"type\":\"clock_call\""),
+                    .configuration_update => out.literal("{\"type\":\"configuration_update\""),
                     .clock_call_output => out.literal("{\"type\":\"clock_call_output\""),
                     .message => out.literal(switch (output.phase) {
                         .unphased => "{\"type\":\"message\",\"role\":\"assistant\"",
@@ -757,6 +758,7 @@ const Word = enum {
     current_time_reminder,
     clock_call,
     clock_call_output,
+    configuration_update,
     completed,
     max_output_tokens,
     assistant,
@@ -787,6 +789,7 @@ const Word = enum {
             .current_time_reminder => .current_time_reminder,
             .clock_call => .clock_call,
             .clock_call_output => .clock_call_output,
+            .configuration_update => .configuration_update,
             else => null,
         };
     }
@@ -1019,7 +1022,7 @@ const Judge = struct {
             .reasoning => .{ .plain = &.{ .text, .encrypted_content }, .nested = &.{ .{ .summary, .summary }, .{ .content, .reasoning } } },
             .compaction => .{ .plain = &.{.encrypted_content} },
             .web_search_call => .{ .plain = &.{.encrypted_content} },
-            .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => .{},
+            .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => .{},
             .function_call => .{ .plain = &.{ .name, .call_id, .arguments, .caller, .async, .namespace, .encrypted_function_args } },
             .message => .{ .plain = &.{ .role, .phase }, .nested = &.{.{ .content, .output }} },
         });
@@ -1240,13 +1243,14 @@ const Judge = struct {
             .item => {
                 const item = Rules(item_fields){ .frame = frame };
                 _ = try item.word(.type);
-                try item.identity(.id);
                 const metadata = try item.get(.internal_chat_message_metadata_passthrough);
                 if (metadata.shape != .absent) {
                     if (metadata.shape != .object) return error.UnexpectedJsonDelimiter;
                     if (metadata.failure) |err| return err;
                 }
                 const kind = (try item.get(.type)).itemKind() orelse return error.UnsupportedItemType;
+                const id = try item.get(.id);
+                if (kind != .configuration_update or (id.shape != .absent and id.shape != .null_value)) try item.identity(.id);
                 self.item_kind = kind;
                 switch (kind) {
                     .reasoning => {
@@ -1270,7 +1274,7 @@ const Judge = struct {
                         if (status.shape != .absent and !(try rules.word(.status)).is(.completed) and !status.is(.failed)) return error.UnsupportedItemStatus;
                         try rules.encrypted(false);
                     },
-                    .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => try item.completed(),
+                    .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => try item.completed(),
                     .function_call => {
                         const rules = Rules(kindFields(.function_call)){ .frame = frame };
                         if (self.operation == .compaction) return error.UnsupportedProviderOutput;
@@ -1462,8 +1466,9 @@ const Named = struct {
     }
 };
 
-fn identity(item_type: *const Named, id: *const Named) Failure!struct { kind: codec_abi.OutputKind, id: Range } {
+fn identity(item_type: *const Named, id: *const Named) Failure!struct { kind: codec_abi.OutputKind, id: ?Range } {
     const kind = Word.kind(try (try item_type.required()).compared()) orelse return error.UnsupportedItemType;
+    if (kind == .configuration_update and (try id.get() == null or id.shape == .null_value)) return .{ .kind = kind, .id = null };
     const named = try id.required();
     if (named.shape != .string) return error.ExpectedJsonString;
     if (named.decoded == 0) return error.EmptyProviderIdentity;
@@ -1721,6 +1726,7 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
     const omit_reasoning_text = try judge.verdict();
     const kind = judge.item_kind.?;
     const members = &scratch.item;
+    const id = members.getPtrConst(.id);
     const phase_member = members.getPtrConst(.phase);
     const phase: codec_abi.Phase = if (kind != .message or phase_member.count == 0 or phase_member.shape != .string) .unphased else if (phase_member.word == .commentary) .commentary else if (phase_member.word == .final_answer) .final_answer else .unphased;
     stream.cut_item = stream.cut_item or judge.cut;
@@ -1731,7 +1737,7 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
             .answer_phase = judge.answerPhase(),
             .omit_reasoning_text = omit_reasoning_text,
             .whole = item.range,
-            .id = members.getPtrConst(.id).range,
+            .id = if (id.count == 1 and id.shape == .string) id.range else null,
             .call = if (kind == .function_call) callRanges(members).? else @splat(.{ .start = 0, .length = 0 }),
             .members = .{ .offset = item.range.start, .omit_bag = kind == .reasoning and judge.frames[0].lookup(.encrypted_content).length == 0, .scope = .item, .kind = kind, .phase = phase, .array = .none, .text = .{ .start = 0, .length = 0 } },
         },
@@ -1988,7 +1994,7 @@ fn itemMember(data: []const u8, cursor: *const codec_abi.Cursor, member: *const 
             .name, .call_id, .arguments => .neutral,
             else => .bag,
         },
-        .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => return .bag,
+        .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => return .bag,
     };
     const value: usize = @intCast(member.value);
     if (data[value] != '[' or data[json.skipSpace(data, value + 1)] == ']') return .bag;
@@ -2436,7 +2442,7 @@ fn describeForTesting(events: []const []const u8, scratch: *InterpretScratch, ou
         var walk: ?codec_abi.Cursor = null;
         switch (event.what) {
             .other, .done_marker => try out.print("{t}\n", .{event.what}),
-            .added => |added| try out.print("added {t} {d}+{d}\n", .{ added.kind, added.id.start, added.id.length }),
+            .added => |added| try out.print("added {t} {d}+{d}\n", .{ added.kind, added.id.?.start, added.id.?.length }),
             .item => |item| {
                 try out.print("item {t} {t} {t}{s} {d}+{d} id {d}+{d}", .{ item.kind, item.phase, item.answer_phase, if (item.omit_reasoning_text) " omit" else "", item.whole.start, item.whole.length, item.id.?.start, item.id.?.length });
                 if (item.kind == .function_call) for (item.call) |range| try out.print(" {d}+{d}", .{ range.start, range.length });
@@ -2469,7 +2475,7 @@ fn describeForTesting(events: []const []const u8, scratch: *InterpretScratch, ou
                 .bag => |range| try out.print("  bag {s}\n", .{data[@intCast(range.start)..][0..@intCast(range.length)]}),
                 .part => |part| try out.print("  part {t} {t} {s}\n", .{ part.array, part.kind, data[@intCast(part.text.start)..][0..@intCast(part.text.length)] }),
                 .part_end => try out.print("  part_end\n", .{}),
-                .terminal => |terminal| try out.print("  terminal {t} id {s}\n", .{ terminal.kind, slice(data, terminal.id) }),
+                .terminal => |terminal| try out.print("  terminal {t} id {s}\n", .{ terminal.kind, slice(data, terminal.id.?) }),
                 .terminal_failed => |reason| try out.print("  terminal_failed {t}\n", .{reason}),
             };
         }

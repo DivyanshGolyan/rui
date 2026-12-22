@@ -4290,12 +4290,28 @@ test "a persistent reasoning turn replays every item OpenAI sent, in order" {
     try std.testing.expectEqualStrings("function_call_output", history[sent.len + 2].object.get("type").?.string);
 }
 
-test "a persistent reasoning compaction replays the items after its last anchor, in order" {
-    const sse = @embedFile("codecs/fixtures/persistent-reasoning/compaction.sse") ++ "\n";
+test "compaction replays items after its last anchor in order" {
+    const automatic =
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","id":"c","encrypted_content":"summary"}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"type":"configuration_update","reasoning":{"effort":"high"},"text":{"format":{"type":"json_object"}}}}
+        \\
+        \\data: {"type":"response.completed","response":{"id":"r","status":"completed","output":[]}}
+        \\
+        \\
+    ;
+    const cases = [_]struct { stream: []const u8, count: usize, anchor: usize }{
+        .{ .stream = @embedFile("codecs/fixtures/persistent-reasoning/compaction.sse") ++ "\n", .count = 9, .anchor = 4 },
+        .{ .stream = automatic, .count = 2, .anchor = 0 },
+    };
+    for (cases) |case| try expectCompactionReplay(case.stream, case.count, case.anchor);
+}
+
+fn expectCompactionReplay(sse: []const u8, count: usize, anchor: usize) !void {
     var items: [16][]const u8 = undefined;
     const sent = sentItemsForTesting(sse, &items);
-    try std.testing.expectEqual(@as(usize, 9), sent.len);
-    const kept = sent[4..];
+    try std.testing.expectEqual(count, sent.len);
+    const kept = sent[anchor..];
     var setup: PreparationTestSetup = undefined;
     try setup.init();
     defer setup.close();
@@ -4317,7 +4333,7 @@ test "a persistent reasoning compaction replays the items after its last anchor,
     const history = requestHistory(parsed.value);
     try std.testing.expectEqual(kept.len + 3, history.len);
     try expectReplayedForTesting(request.bytes, history, 1, kept);
-    for (sent[0..4]) |discarded| try std.testing.expect(std.mem.indexOf(u8, request.bytes, discarded) == null);
+    for (sent[0..anchor]) |discarded| try std.testing.expect(std.mem.indexOf(u8, request.bytes, discarded) == null);
 }
 
 test "request preparation replays reasoning continuation without its private reasoning text" {

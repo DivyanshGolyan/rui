@@ -832,8 +832,8 @@ const Decoded = struct {
 
 const unnamed_item_tag_outside_utf8 = "\xffrui.unnamed-output-item.v1";
 
-fn itemIdentity(data: []const u8, item: *const codec_abi.OutputItem, ordinal: u64) [32]u8 {
-    const id = item.id orelse {
+fn itemIdentity(data: []const u8, range: ?codec_abi.Range, ordinal: u64) [32]u8 {
+    const id = range orelse {
         var hash = protocol.contentHasher();
         hash.update(unnamed_item_tag_outside_utf8);
         hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, ordinal)));
@@ -993,7 +993,7 @@ const ItemRecords = struct {
             .function_call => .{ .fields = 0 },
             .message => .text,
             .web_search_call => .action,
-            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => .done,
+            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => .done,
         };
         return record;
     }
@@ -1112,7 +1112,7 @@ const Pending = struct {
         const state = &self.slots[at].state;
         const known = switch (state.*) {
             .added => |added| added,
-            .done => |*done| Identity{ .kind = done.item.kind, .id_digest = itemIdentity(done.data, &done.item, index) },
+            .done => |*done| Identity{ .kind = done.item.kind, .id_digest = itemIdentity(done.data, done.item.id, index) },
         };
         if (!std.meta.eql(known, identity)) return error.ContradictoryProviderOutput;
     }
@@ -1121,7 +1121,7 @@ const Pending = struct {
         if (index < next) return error.ContradictoryProviderOutput;
         if (self.find(index)) |at| {
             const state = self.take(at);
-            if (state != .added or state.added.kind != done.item.kind or !std.mem.eql(u8, &state.added.id_digest, &itemIdentity(done.data, &done.item, index))) return error.ContradictoryProviderOutput;
+            if (state != .added or state.added.kind != done.item.kind or !std.mem.eql(u8, &state.added.id_digest, &itemIdentity(done.data, done.item.id, index))) return error.ContradictoryProviderOutput;
         }
         if (index == next) return true;
         try self.add(index, .{ .done = done.* });
@@ -1181,7 +1181,7 @@ const Grammar = struct {
             .other, .done_marker => return .unreferenced,
             .added => |added| {
                 const index = answer.at.output_index.?;
-                if (index >= self.transcript.count) try self.pending.announce(index, .{ .kind = added.kind, .id_digest = Decoded.of(data, added.id, null, null).digest });
+                if (index >= self.transcript.count) try self.pending.announce(index, .{ .kind = added.kind, .id_digest = itemIdentity(data, added.id, index) });
                 return .unreferenced;
             },
             .item => |*item| {
@@ -1212,7 +1212,7 @@ const Grammar = struct {
         if (kind == .compaction and self.operation == .compaction and self.compacted) try self.supersede();
         const ordinal = self.item_count;
         var records: ItemRecords = .start(self, data, item, ordinal);
-        const id_digest = itemIdentity(data, item, ordinal);
+        const id_digest = itemIdentity(data, item.id, self.transcript.count);
         self.transcript.item(kind, id_digest);
         while (try records.next()) |record| {
             switch (record.tag) {
@@ -1226,7 +1226,7 @@ const Grammar = struct {
             .compaction => self.compacted = true,
             .message => self.answer.accept(&.{ .ordinal = ordinal, .phase = item.answer_phase, .length = records.text_length, .digest = records.text_digest, .non_whitespace = records.non_whitespace }),
             .function_call => self.call_count += 1,
-            .reasoning, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => {},
+            .reasoning, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => {},
         }
         const record: output_format.OutputMetadataRecord = .{
             .tag = .item,
@@ -1262,7 +1262,7 @@ const Grammar = struct {
         var cursor = completed.output;
         while (codecs.nextMember(self.codec, data, &cursor)) |member| switch (member) {
             .terminal => |*terminal| {
-                const id_digest = Decoded.of(data, terminal.id, null, null).digest;
+                const id_digest = itemIdentity(data, terminal.id, transcript.count + dropped);
                 if (self.ending == .length_limit and transcript.count == self.transcript.count) {
                     if (!self.pending.announced(self.transcript.count + dropped, .{ .kind = terminal.kind, .id_digest = id_digest })) return error.ContradictoryProviderOutput;
                     dropped += 1;
@@ -3549,6 +3549,42 @@ test "provider reasoning displays summaries independently of continuation state"
         const result = try validateTestingSse(&tmp, sse, 64 * 1024);
         try std.testing.expectEqual(output_format.PartKind.summary_text, result.first_part.?.part_kind);
         try std.testing.expectEqualSlices(u8, &protocol.contentDigest("plan"), &result.first_part.?.content_digest);
+    }
+}
+
+test "configuration updates after compaction retain their identity and settings" {
+    const anchor = "{\"type\":\"compaction\",\"id\":\"c\",\"encrypted_content\":\"summary\"}";
+    const cases = [_]struct { []const u8, ?anyerror }{
+        .{ "{\"type\":\"configuration_update\",\"id\":\"cfg\",\"reasoning\":{\"effort\":\"high\"}}", null },
+        .{ "{\"type\":\"configuration_update\",\"id\":null,\"text\":{\"format\":{\"type\":\"json_object\"}}}", null },
+        .{ "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"medium\"}}", null },
+        .{ "{\"type\":\"configuration_update\",\"id\":5}", error.ExpectedJsonString },
+        .{ "{\"type\":\"unknown_update\",\"id\":\"cfg\"}", error.UnsupportedItemType },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (cases) |row| {
+        const sse = try std.mem.concat(std.testing.allocator, u8, &.{
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ anchor ++ "}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":",
+            row[0],
+            "}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":",
+            row[0],
+            "}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[" ++ anchor ++ ",",
+            row[0],
+            "]}}\n\n",
+        });
+        defer std.testing.allocator.free(sse);
+        const result = validateTestingOperation(&tmp, sse, 64 * 1024, .compaction);
+        if (row[1]) |err| {
+            try std.testing.expectError(err, result);
+        } else {
+            const accepted = try result;
+            try std.testing.expectEqual(@as(u64, 2), accepted.output.item_count);
+            try std.testing.expect(std.mem.indexOf(u8, accepted.items(), row[0]) != null);
+        }
     }
 }
 
