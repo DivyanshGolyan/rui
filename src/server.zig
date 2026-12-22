@@ -5631,8 +5631,7 @@ const LaneMessageTest = struct {
         try std.testing.expect(!self.replies.store.isFenced() and self.replies.lifecycle.launchAllowed());
     }
 
-    fn run(case: *const store_module.testing.Case) !void {
-        if (case.engine != .mysql or case.rerun) return;
+    fn run() !void {
         const io = std.testing.io;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -5640,8 +5639,8 @@ const LaneMessageTest = struct {
         var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
         var storage: store_module.Store = undefined;
-        try store_module.testing.testingStoreLanes(case, &storage, &tmp, io);
-        defer storage.close() catch unreachable;
+        try store_module.testing.hostSchedule.open(&storage, &tmp);
+        defer store_module.testing.hostSchedule.close(&storage);
         var sessions: [2]?Session = .{ null, null };
         for (0..store_module.testing.homeDraws(store_module.compiled_lanes)) |draw| {
             var buffer: [64]u8 = undefined;
@@ -5702,5 +5701,5 @@ const LaneMessageTest = struct {
 
 test "store.mysql Host Message refusals at both enqueues keep sibling service available" {
     if (store_module.compiled_lanes < 2) return error.SkipZigTest;
-    try store_module.testing.forEachEngine(LaneMessageTest.run);
+    try LaneMessageTest.run();
 }
