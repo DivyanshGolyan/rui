@@ -677,7 +677,8 @@ const Corpus = struct {
         fn visit(self: *Indexer, source: *const store_core.Entry, found: ?Publication.Item) !store_core.CorpusVisit {
             const item = found orelse return .damaged;
             self.field = 0;
-            return source.visitCorpus(item.session.slice(), item.position, item.kind, self);
+            const outcome = try source.visitCorpus(item.session.slice(), item.position, item.kind, self);
+            return if (outcome == .visited and (self.progress.field > self.field or self.progress.offset != 0)) .foreign_progress else outcome;
         }
 
         fn selectField(self: *Indexer) bool {
@@ -733,7 +734,6 @@ const Corpus = struct {
 
         fn chunk(self: *Indexer, field: api.Field, part: ?u32, offset: u64, text: []const u8, linked: bool) !void {
             if (text.len == 0) return;
-            if (!std.unicode.utf8ValidateSlice(text)) return error.CorruptStore;
             if (self.progress.chunk == std.math.maxInt(u24)) return error.InvalidCorpusProgress;
             defer sqlite.resetUnstepped(self.insert);
             try sqlite.bindI64(self.insert, 1, self.base_row + self.progress.chunk);
@@ -891,6 +891,7 @@ const Corpus = struct {
             if (self.expected.field != field or self.expected.part != part) return;
             if (self.expected.byte_offset > length) return error.CorpusWitnessRead;
             var buffer: [api.max_snippet_bytes]u8 = undefined;
+            _ = try reader.readWithAccess(read_context, length -| 1, buffer[0..1]);
             const count = try reader.readWithAccess(read_context, self.expected.byte_offset, buffer[0..self.expected.snippet.len]);
             self.matched = self.expected.snippet.eql(buffer[0..count]);
             return error.CorpusWitnessRead;

@@ -873,7 +873,7 @@ const CorpusDamage = enum {
             .part => "DELETE FROM content_part WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1) AND ordinal=1",
             .payload => "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT part_content_id FROM content_part JOIN admission USING(content_id) WHERE session_ref=?1 AND ordinal=1)",
             .shortened => "UPDATE content SET payload=substr(payload,1,7),byte_length=7 WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
-            .truncated => "UPDATE content SET payload=substr(payload,1,7) WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
+            .truncated => "UPDATE content SET payload=substr(payload,1,length(payload)-1) WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
             .name => "UPDATE content SET form=1 WHERE content_id=(SELECT name_content_id FROM model_output_item WHERE session_ref=?1 AND call_ordinal=0)",
             .session => "DELETE FROM session WHERE session_ref=?1",
             .action => "DELETE FROM action_operation WHERE session_ref=?1",
@@ -986,7 +986,7 @@ test "corpus damage after indexing omits only the stale hit" {
 
 test "corpus damage to a partly indexed publication or its progress leaves a healthy message searchable" {
     const api = @import("../../session_search.zig");
-    const Damage = enum { deleted, replaced, outgrown, offset, encoding };
+    const Damage = enum { deleted, replaced, outgrown, offset, field, encoding };
     for (std.enums.values(Damage)) |damage| for ([_]bool{ false, true }) |reopen| {
         errdefer std.debug.print("publication {t}, reopen={}\n", .{ damage, reopen });
         var tmp = std.testing.tmpDir(.{});
@@ -999,13 +999,15 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
         defer std.testing.allocator.free(text);
         @memset(text, ' ');
         @memcpy(text[0.."amber".len], "amber");
+        @memcpy(text[text.len - "ending".len ..], "ending");
         try submitTestMessage(&storage, &tmp, "long", "long", session.slice(), text);
         if (damage == .deleted or damage == .encoding) try submitTestMessage(&storage, &tmp, "short", "short", session.slice(), "amber short");
         try std.testing.expect(try storage.catchUpCorpus());
         try std.testing.expect(try storage.catchUpCorpus());
         switch (damage) {
             .offset => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_byte_offset=1<<40 WHERE slot=1", .{}),
-            .encoding => try store_testing.sqlite_only.exec(&storage, "UPDATE content SET payload=CAST(substr(payload,1,590000)||x'20616D62657220FF20'||substr(payload,590010) AS BLOB) WHERE byte_length=614400", .{}),
+            .field => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_field=1 WHERE slot=1", .{}),
+            .encoding => try store_testing.sqlite_only.exec(&storage, "UPDATE content SET payload=CAST(substr(payload,1,590000)||x'207461696E74FF6564'||substr(payload,590010) AS BLOB) WHERE byte_length=614400", .{}),
             .deleted, .replaced, .outgrown => try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication WHERE session_ref=?1)", .{session.slice()}),
         }
         if (damage == .outgrown) {
@@ -1021,10 +1023,10 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
         const page = try std.testing.allocator.create(api.Page);
         defer std.testing.allocator.destroy(page);
         try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
-        try std.testing.expectEqual(1, page.count);
-        if (damage == .outgrown) {
-            try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("longer") } }, page);
-            try std.testing.expectEqual(1, page.count);
+        try std.testing.expectEqual(@as(u8, if (damage == .encoding) 2 else 1), page.count);
+        for ([_][]const u8{ "longer", "ending", "taint" }, [_]bool{ damage == .outgrown, damage != .deleted and damage != .replaced, false }) |word, found| {
+            try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from(word) } }, page);
+            try std.testing.expectEqual(@intFromBool(found), page.count);
         }
         try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM corpus_fts WHERE rowid<(SELECT min(key) FROM corpus_publication)*16777216", .{}));
     };
