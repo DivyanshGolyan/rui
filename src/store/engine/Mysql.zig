@@ -44,6 +44,7 @@ pub const State = struct {
     pauses: *const @import("../../connection_pause.zig").Pauses = &@import("../../connection_pause.zig").none,
     epoch: u64 = 0,
     issued: ?*const engine.Marks = null,
+    independent: ?*std.atomic.Value(bool) = null,
     lane: Lane = 0,
     lanes: u8 = 1,
     commit_seq: u64 = 0,
@@ -345,6 +346,7 @@ fn lost(self: *Mysql) Failure {
             break :blk error.FailedAfterCommit;
         },
     };
+    if (s.independent) |fenced| Store.signalFence(fenced);
     self.state.failure = err;
     self.state.rerunnable = decided.rerunnable;
     return err;
@@ -502,7 +504,10 @@ pub fn stepRowGuard(self: *Mysql) Failure!bool {
 fn writeSave(s: *State) !void {
     const w = s.connection.batch();
     try w.print(fence_head ++ "{d}" ++ fence_epoch ++ "{d}" ++ fence_tail, .{ s.commit_seq, s.epoch });
-    if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, value| try w.print("," ++ issued.mark() ++ "=GREATEST(" ++ issued.mark() ++ ",{d})", .{value - 1});
+    if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, *counter| {
+        const value = if (s.independent != null) @atomicLoad(u64, counter, .monotonic) else counter.*;
+        try w.print("," ++ issued.mark() ++ "=GREATEST(" ++ issued.mark() ++ ",{d})", .{value - 1});
+    };
     try w.print(" WHERE lane={d};" ++ fence_guard, .{s.lane});
     try s.connection.writeCommit();
 }
@@ -603,6 +608,8 @@ pub fn startPass(self: *Mysql) Failure!void {
 }
 
 pub fn awaitAnswer(self: *Mysql) Failure!void {
+    const start = if (metrics.enabled) awakeNs(self.state.io) else 0;
+    defer if (metrics.enabled) self.state.counters.synchronous(.answer, awakeNs(self.state.io) -| start);
     while (!try self.answered()) self.state.connection.awaitReadable() catch try self.settleFailure(self.lost());
 }
 
@@ -1059,6 +1066,7 @@ pub fn excusesFailure(self: *const Mysql, failure: anyerror) bool {
 }
 
 fn settleLostTail(self: *Mysql) Failure!void {
+    if (self.state.independent != null) return error.FailedAfterCommit;
     if (!self.reconnectUnsaved()) return self.state.failure orelse error.FailedAfterCommit;
     self.forgetLostTransaction();
     self.state.tail = self.state.tail.on(.proved, self.state.lanes);
@@ -1093,6 +1101,7 @@ pub fn settleCommit(self: *Mysql) Failure!void {
 }
 
 fn settleLostCommit(self: *Mysql) Failure!void {
+    if (self.state.independent != null) return error.CommitOutcomeUnknown;
     const s = self.state;
     const reads: ?[]const u8 = s.connection.copyCommitTail(allocator);
     defer if (reads) |text| allocator.free(text);
@@ -1279,6 +1288,8 @@ pub fn totalChanges(self: *const Mysql) i64 {
 }
 pub fn releaseEntry(_: *Mysql) void {}
 pub fn awaitRaw(self: *Mysql) Failure!void {
+    const start = if (metrics.enabled) awakeNs(self.state.io) else 0;
+    defer if (metrics.enabled) self.state.counters.synchronous(.raw, awakeNs(self.state.io) -| start);
     while (!try self.rawAnswered()) self.state.connection.awaitReadable() catch return self.rawLost(error.StoreConnectionLost);
 }
 
