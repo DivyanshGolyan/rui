@@ -27,10 +27,11 @@ const (
 )
 
 type host struct {
-	cmd    *exec.Cmd
-	exited chan struct{}
-	socket string
-	store  string
+	cmd     *exec.Cmd
+	exited  chan struct{}
+	exitErr error
+	socket  string
+	store   string
 
 	instance string
 	version  string
@@ -96,11 +97,7 @@ func startHost(cfg config, ruiPath string, stderr io.Writer) (*host, error) {
 		defer pipes.Done()
 		h.drain(errs, stderr)
 	}()
-	go func() {
-		pipes.Wait()
-		h.cmd.Wait()
-		close(h.exited)
-	}()
+	go h.wait(&pipes)
 
 	timer := time.NewTimer(startTimeout)
 	defer timer.Stop()
@@ -123,6 +120,12 @@ func startHost(cfg config, ruiPath string, stderr io.Writer) (*host, error) {
 		return nil, h.explain(err)
 	}
 	return h, nil
+}
+
+func (h *host) wait(pipes *sync.WaitGroup) {
+	pipes.Wait()
+	h.exitErr = h.cmd.Wait()
+	close(h.exited)
 }
 
 func (h *host) parseReady(line string) error {
@@ -195,6 +198,9 @@ func (h *host) stop() error {
 	}
 	select {
 	case <-h.exited:
+		if h.exitErr != nil {
+			return h.explain(fmt.Errorf("host shutdown: %w", h.exitErr))
+		}
 		return nil
 	case <-time.After(stopTimeout):
 		h.kill()
