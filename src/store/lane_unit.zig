@@ -369,10 +369,7 @@ pub const Unit = struct {
             .page => |*page| switch (page.unit) {
                 inline else => |*p| p.run.finishUnit(),
             },
-            .model => |*m| {
-                m.run.finishUnit();
-                m.stamp(u.lane);
-            },
+            .model => |*m| m.finish(u.lane),
             .bash => |*b| b.finish(),
             inline else => |*job| job.run.finishUnit(),
         }
@@ -449,7 +446,11 @@ pub const Unit = struct {
             .done => |outcome| u.group.outcome = outcome,
         };
         if (executor.endGroup(u.group) and !lane.host.isFenced()) {
-            if (u.began and u.work == .bash) u.work.bash.stamp();
+            if (u.began) switch (u.work) {
+                .model => |*m| m.stamp(lane, .group),
+                .bash => |*b| b.stamp(),
+                else => {},
+            };
         } else {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
             u.rejected = true;
