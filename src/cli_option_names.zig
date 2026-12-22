@@ -19,6 +19,7 @@ pub const names = [_][]const u8{
     "drain",
     "drain-seconds",
     "edge",
+    "edit",
     "engine",
     "failed-response",
     "fault",

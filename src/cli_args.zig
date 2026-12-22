@@ -155,7 +155,19 @@ pub const Command = enum {
             .host_start => .{ .resource = .host, .name = "start", .description = "Start or connect to a managed Host. An already-running Host keeps its original settings.", .options = serve_grammar.settings_options },
             .host_set => .{ .resource = .host, .name = "set", .description = "Save one Host setting. @FILE reads a JSON value from a file.", .options = serve_grammar.host_destination, .positional = "PATH", .positional_tail = "VALUE", .requires = &.{ &.{""}, &.{"#2"} } },
             .host_unset => .{ .resource = .host, .name = "unset", .description = "Remove one saved Host setting, restoring its default.", .options = serve_grammar.host_destination, .positional = "PATH", .requires = &.{&.{""}} },
-            .host_settings => .{ .resource = .host, .name = "settings", .description = "Show saved Host settings with defaults, list --paths, or --check the effective settings without starting.", .options = serve_grammar.settings_options ++ &[_]Option{ flag("paths"), flag("check"), cli_grammar.hiddenFlag(@import("host_settings_handoff.zig").check_option) }, .conflicts = &.{.{ .code = .host_settings_modes_conflict, .a = "paths", .b = "check" }} },
+            .host_settings => .{
+                .resource = .host,
+                .name = "settings",
+                .description = "Show saved Host settings with defaults, --edit host.json, list --paths, or --check the effective settings without starting.",
+                .options = serve_grammar.settings_options ++ &[_]Option{ flag("paths"), flag("check"), flag("edit"), cli_grammar.hiddenFlag(@import("host_settings_handoff.zig").check_option) },
+                .conflicts = &.{
+                    .{ .code = .host_settings_modes_conflict, .a = "paths", .b = "check" },
+                    .{ .code = .host_settings_modes_conflict, .a = "edit", .b = "paths" },
+                    .{ .code = .host_settings_modes_conflict, .a = "edit", .b = "check" },
+                    .{ .code = .host_settings_modes_conflict, .a = "edit", .b = "settings" },
+                    .{ .code = .host_settings_modes_conflict, .a = "edit", .b = "set" },
+                },
+            },
             .host_pause => .{ .resource = .host, .name = "pause", .description = std.fmt.comptimePrint("Shut down the Host, interrupting all work in this Store. Saved work resumes when a Host starts again, including on the next rui; to end a Session's work for good, use rui session stop. Waits up to {d} seconds for the Host to release the Store and reports retirement confirmed or unconfirmed. Retry lost acknowledgment with the original --instance only. --drain first holds new Turns and lets running work finish, up to --drain-seconds (default {d}, 1..{d}; implies --drain): work waiting on a person or a held Turn never holds it open, and what is still running at the limit is interrupted as pause does. The Host keeps draining if this command is interrupted; a repeat can only make the stop sooner.", .{ product_defaults.host_shutdown_seconds, host_drain.default_seconds, host_drain.max_seconds }), .options = destination ++ &[_]Option{ value("instance", "HEX"), flag("drain"), numeric("drain-seconds", "N", 1, host_drain.max_seconds, .count_malformed) } },
             .host_status => .{ .resource = .host, .name = "status", .description = "Read protected Host readiness and capabilities without starting it.", .options = destination },
             .host_restart => .{ .resource = .host, .name = "restart", .description = "Restart every eligible running Host of this user on the selected installed build, one at a time. Saved work resumes; unsupported Hosts are left running with a reason. Requires --all.", .options = &.{flag("all")}, .requires = &.{&.{"all"}} },
@@ -978,7 +990,14 @@ test "Host settings modes and generic overrides share the start grammar" {
         try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "--store-hex") == null);
     }
     try expectValidation(.host_settings, &.{"--paths"}, false);
-    try expectValidation(.host_settings, &.{ "--check", "--set", "example.path=value" }, false);
+    for ([_][2][]const u8{ .{ "--settings", "other.json" }, .{ "--set", "example.path=value" } }) |source| {
+        try expectValidation(.host_settings, &.{ "--check", source[0], source[1] }, false);
+        const conflict = try expectRefusal(.host_settings, &.{ "--edit", source[0], source[1] }, .host_settings_modes_conflict, "edit");
+        try std.testing.expectEqualStrings(source[0][2..], conflict.other.?);
+    }
+    for ([_][]const u8{ "--paths", "--check" }) |mode| {
+        _ = try expectRefusal(.host_settings, &.{ "--edit", mode }, .host_settings_modes_conflict, "edit");
+    }
     _ = try expectRefusal(.host_settings, &.{ "--paths", "--check" }, .host_settings_modes_conflict, "paths");
 }
 
