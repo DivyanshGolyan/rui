@@ -1,6 +1,7 @@
 const std = @import("std");
 pub const metrics_enabled = !@import("builtin").is_test and @import("build_options").store_metrics_prefix.len != 0;
-const metered = metrics_enabled or @import("builtin").is_test;
+const is_test = @import("builtin").is_test;
+const metered = metrics_enabled or is_test;
 const socket_os = @import("os").socket;
 pub const mysql = @import("mysql.zig");
 pub const tls = @import("tls.zig");
@@ -115,6 +116,7 @@ pub const Connection = struct {
     login_sent: bool,
     login_phase: enum { idle, connecting, handshake, auth },
     next_address: ?*std.c.addrinfo,
+    testing_hold_connect: if (is_test) ?*const bool else void,
     write_error: ?Error,
     queries: u64,
     meter: if (metered) ?Meter else void,
@@ -190,6 +192,7 @@ pub const Connection = struct {
         deadline_ms: u32,
         client: mysql.Client,
         addresses: ?*std.c.addrinfo,
+        testing_hold_connect: if (is_test) ?*const bool else void = if (is_test) null else {},
 
         pub fn resolve(options: Options) OpenError!Login {
             const client = try mysql.Client.init(.{
@@ -266,6 +269,7 @@ pub const Connection = struct {
         try self.checkContext(target.address);
         self.login_phase = .auth;
         self.next_address = target.addresses;
+        if (is_test) self.testing_hold_connect = target.testing_hold_connect;
         self.fd = -1;
         self.deadline_ms = target.deadline_ms;
         self.lost = false;
@@ -721,6 +725,10 @@ pub const Connection = struct {
         return error.ConnectFailed;
     }
 
+    fn connectHeld(self: *const Connection) bool {
+        return is_test and if (self.testing_hold_connect) |hold| hold.* else false;
+    }
+
     fn connectTo(self: *Connection, family: c_uint, address: *const std.c.sockaddr, len: std.c.socklen_t) OpenError!void {
         const fd = std.c.socket(family, std.c.SOCK.STREAM, 0);
         if (fd < 0) return error.SystemResources;
@@ -730,7 +738,7 @@ pub const Connection = struct {
         }
         self.fd = fd;
         if (!socket_os.configure(fd, family != std.c.AF.UNIX)) return error.SystemResources;
-        while (true) switch (std.posix.errno(std.c.connect(fd, address, len))) {
+        while (true) switch (if (self.connectHeld()) .INPROGRESS else std.posix.errno(std.c.connect(fd, address, len))) {
             .SUCCESS => {
                 self.login_phase = .auth;
                 return;
@@ -747,7 +755,7 @@ pub const Connection = struct {
 
     fn checkConnect(self: *Connection) OpenError!Progress {
         var fd = std.c.pollfd{ .fd = self.fd, .events = std.c.POLL.OUT, .revents = 0 };
-        const ready = std.c.poll(@ptrCast(&fd), 1, 0);
+        const ready = if (self.connectHeld()) 0 else std.c.poll(@ptrCast(&fd), 1, 0);
         if (ready == 0 or std.posix.errno(ready) == .INTR) return .writable;
         var result: c_int = 0;
         var result_len: std.c.socklen_t = @sizeOf(c_int);
@@ -1967,13 +1975,18 @@ test "login timeout advances only a pending TCP connect and stops at the last ad
         var address = first.addresses.?.*;
         address.next = if (case == .exhausted) null else second.addresses;
         target.addresses = &address;
+        var hold = case != .greeting;
+        target.testing_hold_connect = &hold;
         try connection.prepare(options);
         defer connection.close();
         try connection.startLogin(&target);
         if (case == .greeting) {
             while (try connection.stepLogin(&refusal.writer) == .writable) try connection.wait(std.c.POLL.OUT);
             try std.testing.expectEqual(Connection.Progress.readable, try connection.stepLogin(&refusal.writer));
-        } else connection.login_phase = .connecting;
+        } else {
+            try std.testing.expectEqual(Connection.Progress.writable, try connection.stepLogin(&refusal.writer));
+            hold = false;
+        }
         switch (case) {
             .fallback => {
                 try connection.loginWaitFailed(error.DeadlineExceeded);
