@@ -315,7 +315,7 @@ def prove_unsupported_retained(root):
     endpoint = fixture.SuccessEndpoint([
         fixture.sse_tool_calls("image", [("read_image", "image-call", json.dumps({"path": image.name}))]),
         fixture.sse_answer("image-answer", "reasoning", "message", "received")[0],
-        fixture.sse_answer("unexpected", "reasoning", "message", "unexpected request")[0],
+        fixture.sse_answer("recalled-answer", "reasoning-2", "message-2", "recalled")[0],
     ])
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     thread.start()
@@ -355,13 +355,19 @@ def prove_unsupported_retained(root):
         )
         assert switched["answer"]["status"] == "accepted", switched
         fixture.message(state, store, "after-switch", session, "Recall the image")
-        result, _, _ = fixture.wait_for_result_release(store, "after-switch", session, time.monotonic() + 20)
-        assert result["state"] == "failed" and result["result"]["code"] == "model_image_input_unsupported", result
-        assert len(endpoint.requests) == 2, endpoint.requests
+        result, answer, _ = fixture.wait_for_result_release(store, "after-switch", session, time.monotonic() + 20)
+        assert result["state"] == "completed" and answer == b"recalled", result
+        assert len(endpoint.requests) == 3, endpoint.requests
+        recalled = json.loads(endpoint.requests[2])
+        outputs = [item for item in recalled["input"] if item.get("type") == "function_call_output"]
+        assert len(outputs) == 1 and outputs[0]["call_id"] == "image-call", outputs
+        note = {"type": "input_text", "text": "[Image omitted: this model does not accept images.]"}
+        assert outputs[0]["output"] == [note if part["type"] == "input_image" else part for part in parts], outputs
+        assert b"input_image" not in endpoint.requests[2]
         fixture.stop_host(processes.pop())
         after = rows(store, query, (session,))
         assert after == before, (before, after)
-        print("retained image on unsupported model: refused before provider HTTP")
+        print("retained image on unsupported model: sent as a text note")
     finally:
         fixture.dispose_dispatch(processes, {endpoint: thread}, [])
 
