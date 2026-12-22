@@ -381,8 +381,8 @@ fn read(
     codecs.begin(stream, codec, kind);
     var sse: SseEvents = .{ .scratch = &storage.scratch, .stream = stream, .grammar = grammar, .event_data = event_data, .events = events };
     consume(&sse, capture, rejection) catch |err| {
-        if (grammar.terminal_differs) {
-            try retryMeaning(&sse, capture, kind, rejection);
+        if (grammar.needs_recheck) {
+            try recheck(&sse, capture, kind, rejection);
         } else {
             if (err != error.InvalidProviderIndex or !codecs.supportsIndexed(codec)) return err;
             try retryIndexed(&sse, capture, kind, rejection);
@@ -406,13 +406,12 @@ fn restart(sse: *SseEvents, kind: codec_abi.Operation, rejection: *Rejection) !v
     codecs.begin(sse.stream, grammar.codec, kind);
 }
 
-noinline fn retryMeaning(first: *SseEvents, capture: []const u8, kind: codec_abi.Operation, rejection: *Rejection) !void {
-    var meaning: json_document.Meaning = undefined;
+noinline fn recheck(first: *SseEvents, capture: []const u8, kind: codec_abi.Operation, rejection: *Rejection) !void {
     const grammar = first.grammar;
+    const finished = grammar.finished.count;
     var sse: SseEvents = .{ .scratch = first.scratch, .stream = first.stream, .grammar = grammar, .event_data = first.event_data, .events = first.events };
     try restart(&sse, kind, rejection);
-    grammar.meaning = &meaning;
-    defer grammar.meaning = null;
+    grammar.recheck = .{ .finished = finished };
     try consume(&sse, capture, rejection);
 }
 
@@ -1093,8 +1092,8 @@ const Grammar = struct {
     transcript: Transcript,
     announced: Transcript,
     finished: Transcript,
-    meaning: ?*json_document.Meaning,
-    terminal_differs: bool,
+    recheck: ?Recheck,
+    needs_recheck: bool,
     call_count: u64,
     compacted: bool,
     answer: AnswerSelection,
@@ -1115,8 +1114,8 @@ const Grammar = struct {
         self.transcript = .{};
         self.announced = .{};
         self.finished = .{};
-        self.meaning = null;
-        self.terminal_differs = false;
+        self.recheck = null;
+        self.needs_recheck = false;
         self.call_count = 0;
         self.compacted = false;
         self.answer = .{ .digest = protocol.contentDigest("") };
@@ -1125,6 +1124,7 @@ const Grammar = struct {
         self.base = 0;
     }
 
+    const Recheck = struct { finished: u64, announced: Transcript = .{} };
     const Reference = enum { referenced, unreferenced };
 
     fn event(self: *Grammar, stream: *codecs.Stream, scratch: *codecs.InterpretScratch, data: []const u8, base: u64, raw_start: u64) !Reference {
@@ -1134,7 +1134,7 @@ const Grammar = struct {
         switch (answer.what) {
             .other, .done_marker => return .unreferenced,
             .added => |added| {
-                self.announced.append(outputKind(added.kind), Decoded.of(data, added.id, null, null).digest, null);
+                self.announce(outputKind(added.kind), Decoded.of(data, added.id, null, null).digest);
                 return .unreferenced;
             },
             .item => |*item| try self.closeItem(data, item),
@@ -1181,14 +1181,19 @@ const Grammar = struct {
         self.item_count += 1;
     }
 
+    fn announce(self: *Grammar, kind: output_format.OutputItemKind, id_digest: [32]u8) void {
+        self.announced.append(kind, id_digest, null);
+        if (self.recheck) |*pass| if (pass.announced.count < pass.finished) pass.announced.append(kind, id_digest, null);
+    }
+
     fn matchAnnouncement(self: *Grammar, kind: output_format.OutputItemKind, id_digest: [32]u8) !void {
-        if (self.announced.count == self.finished.count) self.announced.append(kind, id_digest, null);
+        if (self.announced.count == self.finished.count) self.announce(kind, id_digest);
         self.finished.append(kind, id_digest, null);
         if (self.announced.count == self.finished.count and !self.announced.agrees(&self.finished)) return error.ContradictoryProviderOutput;
     }
 
     fn contentDigest(self: *Grammar, data: []const u8, whole: codec_abi.Range, raw: ?[32]u8) [32]u8 {
-        if (self.meaning) |meaning| return meaning.digest(bytesOf(data, whole));
+        if (self.recheck != null) return json_document.meaningDigest(bytesOf(data, whole));
         return raw orelse digestOf(data, whole);
     }
 
@@ -1220,10 +1225,16 @@ const Grammar = struct {
             .bag, .part, .part_end => unreachable,
         };
         if (transcript.count != 0 and !self.transcript.agrees(&transcript)) {
-            self.terminal_differs = self.meaning == null and self.transcript.count == transcript.count;
+            self.needs_recheck = self.recheck == null and self.transcript.count == transcript.count;
             return error.ContradictoryProviderOutput;
         }
         if (listed.count != self.finished.count and !listed.agrees(&self.announced)) return error.ContradictoryProviderOutput;
+        if (self.recheck) |*pass| {
+            if (!pass.announced.agrees(&self.finished)) return error.ContradictoryProviderOutput;
+        } else if (self.announced.count != self.finished.count) {
+            self.needs_recheck = true;
+            return error.ContradictoryProviderOutput;
+        }
         switch (completed.usage) {
             .absent => {},
             .failed => |reason| return reasonError(reason),
@@ -1954,12 +1965,12 @@ test "terminal output agrees with the complete streamed transcript and keeps the
 
     const reordered_search = "{\"action\":{\"query\":\"q\",\"type\":\"search\"},\"status\":\"completed\",\"id\":\"s\",\"type\":\"web_search_call\"}";
     const changed_search = "{\"type\":\"web_search_call\",\"id\":\"s\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"r\"}}";
-    const respelled_call = "{\"arguments\":\"{\\\"cmd\\\":\\\"t\\u0077o\\\"}\",\"call\\u005fid\":\"second\",\"name\":\"bash\",\"id\":\"g\",\"type\":\"function_call\"}";
+    const respelled_call = "{\"type\": \"function_call\",\"id\":\"g\",\"name\":\"bash\",\"call\\u005fid\":\"second\",\"arguments\":\"{\\\"cmd\\\":\\\"t\\u0077o\\\"}\"}";
     const renamed_tool_call = "{\"type\":\"function_call\",\"id\":\"g\",\"name\":\"edit\",\"call_id\":\"second\",\"arguments\":\"{\\\"cmd\\\":\\\"two\\\"}\"}";
     const rekeyed_call = "{\"type\":\"function_call\",\"id\":\"g\",\"name\":\"bash\",\"call_id\":\"third\",\"arguments\":\"{\\\"cmd\\\":\\\"two\\\"}\"}";
     const extended_call = second_call[0 .. second_call.len - 1] ++ ",\"namespace\":\"\"}";
     const shortened_call = "{\"type\":\"function_call\",\"id\":\"g\",\"name\":\"bash\",\"call_id\":\"second\"}";
-    const respelled_answer = "{\"content\":[{\"text\":\"\\u0061nswer\",\"type\":\"output_text\"}],\"role\":\"assistant\",\"id\":\"m\",\"type\":\"message\"}";
+    const respelled_answer = "{\"type\":\"message\", \"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\\u0061nswer\"}]}";
     const changed_answer = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answers\"}]}";
     const changed_tail = "{\"type\":\"message\",\"id\":\"n\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"after anchors\"}]}";
 
@@ -1990,17 +2001,17 @@ test "terminal output agrees with the complete streamed transcript and keeps the
                 .{ .name = "changed reasoning ID", .items = &.{ renamed_reasoning, search, first_call, second_call, answer } },
                 .{ .name = "different kind at the same ID", .items = &.{ message_with_reasoning_id, search, first_call, second_call, answer } },
                 .{ .name = "reformatted search", .items = &.{ reasoning, "{ " ++ search[1..], first_call, second_call, answer }, .agrees = true },
-                .{ .name = "reordered search members", .items = &.{ reasoning, reordered_search, first_call, second_call, answer }, .agrees = true },
+                .{ .name = "reordered search members", .items = &.{ reasoning, reordered_search, first_call, second_call, answer } },
                 .{ .name = "changed search query", .items = &.{ reasoning, changed_search, first_call, second_call, answer } },
                 .{ .name = "changed call arguments", .items = &.{ reasoning, search, first_call, changed_call, answer } },
                 .{ .name = "reformatted call", .items = &.{ reasoning, search, first_call, "{ " ++ second_call[1..], answer }, .agrees = true },
-                .{ .name = "reordered and escaped call", .items = &.{ reasoning, search, first_call, respelled_call, answer }, .agrees = true },
+                .{ .name = "reformatted and escaped call", .items = &.{ reasoning, search, first_call, respelled_call, answer }, .agrees = true },
                 .{ .name = "changed call name", .items = &.{ reasoning, search, first_call, renamed_tool_call, answer } },
                 .{ .name = "changed call_id", .items = &.{ reasoning, search, first_call, rekeyed_call, answer } },
                 .{ .name = "extra call member", .items = &.{ reasoning, search, first_call, extended_call, answer } },
                 .{ .name = "missing call member", .items = &.{ reasoning, search, first_call, shortened_call, answer } },
                 .{ .name = "reformatted answer", .items = &.{ reasoning, search, first_call, second_call, "{ " ++ answer[1..] }, .agrees = true },
-                .{ .name = "reordered and escaped answer", .items = &.{ reasoning, search, first_call, second_call, respelled_answer }, .agrees = true },
+                .{ .name = "reformatted and escaped answer", .items = &.{ reasoning, search, first_call, second_call, respelled_answer }, .agrees = true },
                 .{ .name = "changed answer text", .items = &.{ reasoning, search, first_call, second_call, changed_answer } },
             },
             .kept = "item reasoning " ++ reasoning ++ "\n" ++
@@ -2100,6 +2111,18 @@ test "Responses items may be announced together and finish in index order" {
         .{ .events = "a0 a1 a2 a3 d0 d1", .listed = "0132", .limited = true, .kept = contradicts },
         .{ .events = "d0 d1", .listed = "012", .limited = true, .kept = contradicts },
         .{ .events = "a0 d0 a1 d1 A2", .listed = "012", .limited = true, .kept = contradicts },
+        .{ .events = "K0 a1 a2 d0 d1", .limited = true, .kept = contradicts },
+        .{ .events = "K0 a1 a2 d0 d1", .listed = "01", .limited = true, .kept = contradicts },
+        .{ .events = "K0 a1 a2 d0 d1", .listed = "012", .limited = true, .kept = contradicts },
+        .{ .events = "A0 a1 a2 d0 d1", .limited = true, .kept = contradicts },
+        .{ .events = "A0 a1 a2 d0 d1", .listed = "01", .limited = true, .kept = contradicts },
+        .{ .events = "A0 a1 a2 d0 d1", .listed = "012", .limited = true, .kept = contradicts },
+        .{ .events = "a0 K1 a2 d0 d1", .limited = true, .kept = contradicts },
+        .{ .events = "a0 K1 a2 d0 d1", .listed = "01", .limited = true, .kept = contradicts },
+        .{ .events = "a0 K1 a2 d0 d1", .listed = "012", .limited = true, .kept = contradicts },
+        .{ .events = "a0 A1 a2 d0 d1", .limited = true, .kept = contradicts },
+        .{ .events = "a0 A1 a2 d0 d1", .listed = "01", .limited = true, .kept = contradicts },
+        .{ .events = "a0 A1 a2 d0 d1", .listed = "012", .limited = true, .kept = contradicts },
         .{ .events = "a1 d0", .kept = contradicts },
         .{ .events = "a0 a2", .kept = contradicts },
         .{ .events = "a0 a0 d0", .kept = contradicts },

@@ -151,110 +151,74 @@ pub fn writeString(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error
     try writer.writeByte('"');
 }
 
-pub const Meaning = struct {
-    path: [json.max_depth + 1][32]u8,
-    position: [json.max_depth + 1]u64,
-    key_digest: [32]u8,
-    number_start: usize,
+pub fn meaningDigest(object: []const u8) [32]u8 {
+    var tokens: Tokens = .{ .bytes = object, .hash = .init(.{}), .number_start = 0 };
+    var reader: json.Reader = undefined;
+    reader.read(object, &tokens) catch unreachable;
+    return tokens.hash.finalResult();
+}
+
+const Tokens = struct {
     bytes: []const u8,
-    sum: u256,
+    hash: Sha256,
+    number_start: usize,
 
-    const Tag = enum(u8) { member, element, object, array, string, number, literal };
+    const Tag = enum(u8) { key, object, array, close, string, number, literal };
 
-    pub fn digest(self: *Meaning, object: []const u8) [32]u8 {
-        self.bytes = object;
-        self.sum = 0;
-        var reader: json.Reader = undefined;
-        reader.read(object, self) catch unreachable;
-        var out: [32]u8 = undefined;
-        std.mem.writeInt(u256, &out, self.sum, .little);
-        return out;
+    pub fn key(self: *Tokens, reader: *json.Reader, _: u8) void {
+        self.decoded(.key, reader);
     }
 
-    pub fn key(self: *Meaning, reader: *json.Reader, _: u8) void {
-        var hash: Sha256 = .init(.{});
-        self.decoded(&hash, reader);
-        self.key_digest = hash.finalResult();
-    }
-
-    pub fn begin(self: *Meaning, reader: *json.Reader, value: json.Kind, depth: u8) void {
-        if (depth == 0) {
-            self.path[0] = @splat(0);
-        } else {
-            var hash: Sha256 = .init(.{});
-            hash.update(&self.path[depth - 1]);
-            if (reader.inArray(depth)) {
-                hash.update(&.{@backingInt(Tag.element)});
-                hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, self.position[depth - 1])));
-                self.position[depth - 1] += 1;
-            } else {
-                hash.update(&.{@backingInt(Tag.member)});
-                hash.update(&self.key_digest);
-            }
-            self.path[depth] = hash.finalResult();
-        }
+    pub fn begin(self: *Tokens, reader: *json.Reader, value: json.Kind, _: u8) void {
         switch (value) {
-            .object, .array => {
-                self.position[depth] = 0;
-                var hash = self.leaf(depth, if (value == .object) .object else .array);
-                self.add(&hash);
-            },
+            .object => self.tag(.object),
+            .array => self.tag(.array),
             .number => self.number_start = @intCast(reader.offset),
             .string, .literal => {},
         }
     }
 
-    pub fn end(self: *Meaning, reader: *json.Reader, value: json.Kind, depth: u8) void {
-        var hash: Sha256 = undefined;
+    pub fn end(self: *Tokens, reader: *json.Reader, value: json.Kind, _: u8) void {
         switch (value) {
-            .object, .array => return,
-            .string => {
-                hash = self.leaf(depth, .string);
-                self.decoded(&hash, reader);
-            },
+            .object, .array => self.tag(.close),
+            .string => self.decoded(.string, reader),
             .number => {
-                hash = self.leaf(depth, .number);
-                hash.update(self.bytes[self.number_start..@intCast(reader.offset)]);
+                self.tag(.number);
+                self.hash.update(self.bytes[self.number_start..@intCast(reader.offset)]);
             },
             .literal => {
-                hash = self.leaf(depth, .literal);
-                hash.update(&.{@backingInt(reader.literalValue())});
+                self.tag(.literal);
+                self.hash.update(&.{@backingInt(reader.literalValue())});
             },
         }
-        self.add(&hash);
     }
 
-    fn leaf(self: *const Meaning, depth: u8, tag: Tag) Sha256 {
-        var hash: Sha256 = .init(.{});
-        hash.update(&self.path[depth]);
-        hash.update(&.{@backingInt(tag)});
-        return hash;
+    fn tag(self: *Tokens, value: Tag) void {
+        self.hash.update(&.{@backingInt(value)});
     }
 
-    fn add(self: *Meaning, hash: *Sha256) void {
-        self.sum +%= std.mem.readInt(u256, &hash.finalResult(), .little);
+    fn decoded(self: *Tokens, kind_tag: Tag, reader: *const json.Reader) void {
+        var text: Text = .{ .hash = .init(.{}) };
+        json.decodeContents(slice(self.bytes, reader.string()), &text);
+        self.tag(kind_tag);
+        self.hash.update(&text.hash.finalResult());
     }
 
-    fn decoded(self: *const Meaning, hash: *Sha256, reader: *const json.Reader) void {
-        var sink: HashSink = .{ .hash = hash };
-        json.decodeContents(slice(self.bytes, reader.string()), &sink);
-    }
+    const Text = struct {
+        hash: Sha256,
 
-    const HashSink = struct {
-        hash: *Sha256,
-
-        pub fn append(self: *HashSink, bytes: []const u8, _: ?u21) void {
+        pub fn append(self: *Text, bytes: []const u8, _: ?u21) void {
             self.hash.update(bytes);
         }
     };
 };
 
-test "a meaning digest ignores spelling, spacing and member order, and nothing else" {
+test "a meaning digest ignores string escapes and spacing, and nothing else" {
     const equal = [_][2][]const u8{
-        .{ "{\"a\":1,\"b\":[2,3]}", " { \"b\" : [ 2 , 3 ] , \"a\" : 1 } " },
-        .{ "{\"a\":{\"b\":{},\"c\":[]}}", "{\"a\":{\"c\":[\n],\"b\":{\t}}}" },
+        .{ "{\"a\":1,\"b\":[2,3]}", " { \"a\" : 1 , \"b\" : [ 2 , 3 ] } " },
+        .{ "{\"a\":{\"b\":{},\"c\":[]}}", "{\"a\":{\"b\":{\t},\"c\":[\n]}}" },
         .{ "{\"key\":\"é/\\n\"}", "{\"k\\u0065y\":\"\\u00e9\\/\\u000a\"}" },
-        .{ "{\"a\":[{\"x\":true,\"y\":null}]}", "{\"a\":[{\"y\":null,\"x\":true}]}" },
+        .{ "{\"a\":[{\"x\":true,\"y\":null}]}", "{\"a\":[{\"x\": true ,\"y\":null}]}" },
     };
     const unequal = [_][2][]const u8{
         .{ "{\"a\":[1,2]}", "{\"a\":[2,1]}" },
@@ -273,12 +237,14 @@ test "a meaning digest ignores spelling, spacing and member order, and nothing e
         .{ "{\"a\":{\"b\":1},\"c\":{}}", "{\"a\":{},\"c\":{\"b\":1}}" },
         .{ "{\"a\":[{\"x\":1},{\"y\":2}]}", "{\"a\":[{\"y\":2},{\"x\":1}]}" },
         .{ "{\"a\":1,\"a\":1}", "{\"a\":1}" },
+        .{ "{\"a\":1,\"a\":2}", "{\"a\":2,\"a\":1}" },
+        .{ "{\"a\":1,\"\\u0061\":2}", "{\"\\u0061\":2,\"a\":1}" },
+        .{ "{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}" },
     };
-    var meaning: Meaning = undefined;
     inline for (.{ .{ &equal, true }, .{ &unequal, false } }) |table| {
         for (table[0]) |pair| {
             errdefer std.debug.print("{s} and {s}\n", .{ pair[0], pair[1] });
-            try std.testing.expectEqual(table[1], std.mem.eql(u8, &meaning.digest(pair[0]), &meaning.digest(pair[1])));
+            try std.testing.expectEqual(table[1], std.mem.eql(u8, &meaningDigest(pair[0]), &meaningDigest(pair[1])));
         }
     }
 }
