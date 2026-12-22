@@ -83,6 +83,12 @@ test "a Store at the migration baseline with its rows takes every migration at o
     try writeObjects(migrated, &migrated_objects.writer);
     try writeObjects(plain, &fresh_objects.writer);
     try std.testing.expectEqualStrings(fresh_objects.written(), migrated_objects.written());
+    for ([_][]const u8{ migrated, fresh, plain }) |path| {
+        const raw = try openRaw(path);
+        defer _ = c.sqlite3_close(raw);
+        try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM sqlite_schema s,pragma_index_info(s.name) part " ++
+            "WHERE s.type='index' AND part.name IN ('created_at','updated_at') AND (SELECT count(*) FROM pragma_index_info(s.name))=1"));
+    }
 }
 
 fn writeObjects(path: []const u8, out: *std.Io.Writer) !void {
@@ -631,8 +637,8 @@ test "a migration that rebuilds a referenced table from the schema's text keeps 
     const store = try storeAtFormat(&tmp, &path_buffer, &root_buffer, 7);
     const rebuild = comptime blk: {
         var statements: []const [:0]const u8 = &.{ "ALTER TABLE session RENAME TO session_old", objectSql("session"), "INSERT INTO session SELECT * FROM session_old", "DROP TABLE session_old" };
-        for (store_schema.indexes) |index| if (std.mem.eql(u8, index.table, "session")) {
-            statements = statements ++ .{objectSql(index.name)};
+        for (store_schema.objects(.sqlite)) |object| if (object.kind == .index and std.mem.indexOf(u8, object.sql, " ON session(") != null) {
+            statements = statements ++ .{objectSql(object.name)};
         };
         break :blk statements;
     };
