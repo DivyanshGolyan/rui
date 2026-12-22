@@ -6,6 +6,7 @@ const Lane = core.Lane;
 const admission = @import("domain/model_admission.zig");
 const history = @import("domain/historical.zig");
 
+const Queue = @import("queue.zig").Queue;
 const Client = core.LaneLoan;
 const Submit = @import("domain/command.zig").SubmitMessage;
 const transition = @import("transition.zig");
@@ -84,11 +85,90 @@ pub const Unit = struct {
     closing: core.GroupCommit = undefined,
     group: core.BatchExecutor.Begun = undefined,
     work: Work = undefined,
+    retained: Group = .{},
+
+    pub const Group = struct {
+        pub const max_responses = 16;
+        pub const capacity = 2 * max_responses;
+
+        pub const Member = union(enum) {
+            model: struct { input: Store.SettleItem, answer: ?Store.BashAdmissions.Answer = null },
+            action: struct { input: Store.ActionSettleItem, answer: ?(anyerror!action.ActionSettlement) = null },
+            message: struct { input: *core.LaneMessage, answer: ?transition.Run(Submit).Answer = null },
+
+            pub fn result(member: *const Member) Result {
+                return switch (member.*) {
+                    .model => |*m| .{ .model = .{ .binding = m.input.binding, .result = m.answer.? } },
+                    .action => |*a| .{ .action = .{ .binding = a.input.binding, .result = a.answer.? } },
+                    .message => .client,
+                };
+            }
+        };
+
+        ticket: ?core.Ticket = null,
+        entries: [capacity]Member = undefined,
+        len: usize = 0,
+
+        pub fn members(g: *const Group) []const Member {
+            return g.entries[0..g.len];
+        }
+
+        pub fn full(g: *const Group) bool {
+            if (g.len == capacity) return true;
+            var responses: usize = 0;
+            for (g.members()) |member| responses += @intFromBool(member == .model);
+            return responses == max_responses;
+        }
+
+        fn answered(g: *Group, work: *const Work) bool {
+            const last = &g.entries[g.len - 1];
+            return switch (work.*) {
+                .message => |*m| {
+                    last.message.answer = m.run.answer;
+                    return false;
+                },
+                .model => |*m| {
+                    last.model.answer = m.run.answer;
+                    _ = m.run.answer catch return false;
+                    return true;
+                },
+                .action => |*a| {
+                    last.action.answer = a.run.answer;
+                    _ = a.run.answer catch return false;
+                    return true;
+                },
+                else => unreachable,
+            };
+        }
+
+        fn resolve(g: *Group, lane: *Lane, rejected: bool) void {
+            for (g.entries[0..g.len]) |*member| {
+                if (rejected) switch (member.*) {
+                    inline else => |*m| m.answer = Queue.lostAnswer(@TypeOf(m.answer.?), m.answer.?),
+                };
+                switch (member.*) {
+                    .message => |*m| m.input.loan.finish(lane.host.io, m.answer.?),
+                    .action => |*a| lane.releaseSession(a.input.binding.session),
+                    .model => |*m| {
+                        if (m.answer.? catch null) |saved| {
+                            m.input.authorize(lane, saved);
+                        } else lane.releaseSession(m.input.binding.session);
+                    },
+                }
+            }
+        }
+
+        pub fn reserve(g: *Group, member: Member) void {
+            assert(!g.full());
+            g.entries[g.len] = member;
+            g.len += 1;
+        }
+    };
 
     const Work = union(enum) {
         survey: Survey,
         preflight: struct { caller: *Client, entry: core.Entry, reader: @import("access.zig").EdgeAccess(.read, error{}) },
-        message: struct { caller: *Client, t: Submit, run: transition.Run(Submit) },
+        message: struct { t: Submit, run: transition.Run(Submit) },
         bash: Bash,
         arguments: Arguments,
         admission: Store.AdmissionUnit,
@@ -111,7 +191,7 @@ pub const Unit = struct {
     };
 
     pub fn submit(u: *Unit, request: Request) !bool {
-        assert(u.idle());
+        assert(u.idle() or (u.held() and (request == .model or request == .action)));
         switch (request) {
             .survey => |input| {
                 const lane = u.lane;
@@ -146,16 +226,15 @@ pub const Unit = struct {
     };
 
     pub fn completion(u: *Unit) Result {
-        assert(u.idle());
+        assert(u.idle() and u.retained.members().len <= 1);
         return switch (u.work) {
             .survey => |*s| .{ .survey = s.result },
-            .preflight, .message => .client,
+            .preflight => .client,
+            .message, .model, .action => u.retained.members()[0].result(),
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
-            .model => |*m| .{ .model = .{ .binding = m.input.binding, .result = m.run.provenAnswer(u.lost()) } },
             .bash => |*b| .{ .bash = if (u.lost()) error.StoreFenced else b.result },
-            .action => |*a| .{ .action = .{ .binding = a.input.binding, .result = a.run.provenAnswer(u.lost()) } },
         };
     }
 
@@ -175,14 +254,16 @@ pub const Unit = struct {
     fn enterPhase(u: *Unit, phase: Lane.Phase) void {
         assert(switch (phase) {
             .idle => !u.idle(),
-            .closing => u.phase == .running,
+            .held => u.phase == .running,
+            .closing => u.phase == .running or u.held(),
             .survey, .preflight, .arguments, .running => u.idle(),
         });
         u.phase = phase;
     }
 
     fn select(u: *Unit, comptime tag: std.meta.Tag(Work)) void {
-        assert(u.idle());
+        assert(u.idle() or u.held());
+        if (u.idle()) u.retained = .{};
         u.rejected = false;
         u.work = @unionInit(Work, @tagName(tag), undefined);
     }
@@ -191,8 +272,21 @@ pub const Unit = struct {
         return u.phase == .idle;
     }
 
+    pub fn held(u: *const Unit) bool {
+        return u.phase == .held;
+    }
+
+    pub fn continuation(u: *const Unit, may_hold: bool) enum { advance, mutation, completion } {
+        if (!u.held() or !may_hold) return .advance;
+        return switch (u.lane.nextLoan()) {
+            .observer => .advance,
+            .mutation => .mutation,
+            .none => .completion,
+        };
+    }
+
     pub fn receive(u: *Unit) bool {
-        assert(u.idle());
+        assert(u.idle() or (u.held() and u.lane.nextLoan() == .mutation));
         const lane = u.lane;
         const db = lane.host;
         const caller = lane.takeLoan() orelse return false;
@@ -200,7 +294,7 @@ pub const Unit = struct {
             .message => {
                 const job: *core.LaneMessage = @fieldParentPtr("loan", caller);
                 u.select(.message);
-                u.work.message.caller = caller;
+                u.retained.reserve(.{ .message = .{ .input = job } });
                 const m = &u.work.message;
                 m.t = .{ .input = job.input };
                 u.beginWrite(m, job.faults);
@@ -312,20 +406,23 @@ pub const Unit = struct {
     }
 
     pub fn settleModel(u: *Unit, item: Store.SettleItem) !void {
-        assert(u.idle() and u.lane.homes(&item.binding.session));
+        assert((u.idle() or u.held()) and u.lane.homes(&item.binding.session));
         u.select(.model);
         try u.work.model.init(u.lane.host, item);
+        u.retained.reserve(.{ .model = .{ .input = item } });
         u.beginWrite(&u.work.model, item.faults);
     }
 
     pub fn settleAction(u: *Unit, item: Store.ActionSettleItem) !void {
-        assert(u.idle() and u.lane.homes(&item.binding.session));
+        assert((u.idle() or u.held()) and u.lane.homes(&item.binding.session));
         u.select(.action);
         try u.work.action.init(u.lane.host, item);
+        u.retained.reserve(.{ .action = .{ .input = item } });
         u.beginWrite(&u.work.action, item.faults);
     }
 
     fn beginWrite(u: *Unit, job: anytype, faults: core.Faults) void {
+        if (u.held()) u.enterPhase(.idle);
         Lane.startBatch(u.lane);
         u.running(job.run.beginUnit(u.lane, &job.t, faults));
     }
@@ -379,7 +476,7 @@ pub const Unit = struct {
         comptime assert(@import("builtin").is_test);
         if (u.ready()) return;
         switch (u.phase) {
-            .idle => unreachable,
+            .idle, .held => unreachable,
             .survey => u.work.survey.reader.awaitAnswer(),
             .preflight => u.work.preflight.reader.awaitAnswer(),
             .arguments => unreachable,
@@ -391,6 +488,7 @@ pub const Unit = struct {
     pub fn ready(u: *Unit) bool {
         return switch (u.phase) {
             .idle => false,
+            .held => true,
             .survey => u.work.survey.reader.answered(),
             .preflight => u.work.preflight.reader.answered(),
             .arguments => u.work.arguments.reader.rawAnswered(),
@@ -400,6 +498,10 @@ pub const Unit = struct {
     }
 
     pub fn advance(u: *Unit) bool {
+        return u.advanceGrouped(false);
+    }
+
+    pub fn advanceGrouped(u: *Unit, may_hold: bool) bool {
         assert(!u.idle());
         const lane = u.lane;
         if (u.phase == .survey) {
@@ -438,6 +540,17 @@ pub const Unit = struct {
                 u.enterPhase(.idle);
                 return true;
             }
+            if (u.retained.ticket == null) u.retained.ticket = lane.groupTicket();
+            const settled = u.retained.len != 0 and u.retained.answered(&u.work);
+            const extend = settled and may_hold and !u.retained.full();
+            u.group = executor.beginGroup(if (extend) lane.groupFacts() else null, .pass_idle, &u.closing);
+            if (u.group.plan.result == .hold) {
+                assert(executor.endGroup(u.group));
+                u.enterPhase(.held);
+                return false;
+            }
+            u.enterPhase(.closing);
+        } else if (u.held()) {
             u.group = executor.beginGroup(null, .pass_idle, &u.closing);
             u.enterPhase(.closing);
         }
@@ -446,22 +559,14 @@ pub const Unit = struct {
             .done => |outcome| u.group.outcome = outcome,
         };
         if (executor.endGroup(u.group) and !lane.host.isFenced()) {
-            if (u.began) switch (u.work) {
-                .model => |*m| m.stamp(lane, .group),
-                .bash => |*b| b.stamp(),
-                else => {},
-            };
+            if (u.began and u.work == .bash) u.work.bash.stamp();
         } else {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
             u.rejected = true;
         }
         u.enterPhase(.idle);
+        u.retained.resolve(lane, u.lost());
         switch (u.work) {
-            .action => |*a| lane.releaseSession(a.input.binding.session),
-            .model => |*m| {
-                if (m.run.provenAnswer(u.lost()) catch null) |saved| lane.authorize(saved.permit.binding) else lane.releaseSession(m.input.binding.session);
-            },
-            .message => |*m| m.caller.finish(lane.host.io, m.run.provenAnswer(u.lost())),
             .admission => |*slot| slot.resolve(lane, u.lost()),
             .bash => |*b| if (b.result catch null) |saved| {
                 if (!u.lost()) lane.authorize(saved.permit.binding);
@@ -471,3 +576,29 @@ pub const Unit = struct {
         return true;
     }
 };
+
+test "lane group counts responses independently of Action and Message loans" {
+    const Group = Unit.Group;
+    for ([_]usize{ 0, 1, 15, 16, 17 }) |count| {
+        var g: Group = .{};
+        g.reserve(.{ .action = .{ .input = undefined } });
+        g.reserve(.{ .message = .{ .input = undefined } });
+        for (0..count) |i| {
+            if (g.full()) {
+                try std.testing.expectEqual(16, i);
+                try std.testing.expectEqual(18, g.members().len);
+                g = .{};
+            }
+            g.reserve(.{ .model = .{ .input = undefined } });
+        }
+        try std.testing.expectEqual(count == 16, g.full());
+        const loans = g.members();
+        const offset: usize = if (count > 16) 0 else 2;
+        if (offset != 0) try std.testing.expect(loans[0] == .action and loans[1] == .message);
+        try std.testing.expectEqual(if (count > 16) count - 16 else count, loans.len - offset);
+        for (loans[offset..]) |loan| try std.testing.expect(loan.model.answer == null);
+    }
+    var actions: Group = .{};
+    for (0..Group.capacity) |_| actions.reserve(.{ .action = .{ .input = undefined } });
+    try std.testing.expect(actions.full());
+}
