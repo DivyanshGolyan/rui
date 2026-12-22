@@ -10018,6 +10018,7 @@ test "one completion call settles each answer once on its own binding with or wi
         defer fixture.deinit();
         defer fixture.work.value.closeLanes(std.testing.io);
         const owners = try driveCompletions(fixture, grouped);
+        try Slots.checkSlotCustodyAgreement(fixture.run.slots.table.entries(), &fixture.execution.custody, null);
         for (owners[0..if (grouped) @as(usize, 17) else 2], 0..) |owner, index| {
             const text = if (index == 1) "second completed" else "first completed";
             try store_module.testing.hostSchedule.expectAnswer(&fixture.storage, owner.binding.operation_id, text);
@@ -10156,7 +10157,6 @@ fn driveCompletions(fixture: *PendingOverflowFixture, grouped: bool) ![17]Attemp
     try std.testing.expect(fixture.run.slots.at(0).* == .free);
     try std.testing.expect(fixture.run.slots.at(1).* == .free);
     try std.testing.expectEqual(@as(usize, 0), fixture.run.slots.status().occupied);
-    try Slots.checkSlotCustodyAgreement(fixture.run.slots.table.entries(), &fixture.execution.custody, null);
     try std.testing.expectEqual(@as(usize, 0), fixture.execution.custody.occupied());
     try std.testing.expect(!fixture.storage.isFenced());
     return owners;
@@ -10190,7 +10190,7 @@ fn stageGroupBash(fixture: *PendingOverflowFixture, home: *Home, binding: store_
     command.stderr_capture = .{ .file = try fixture.tmp.dir.createFile(io, label ++ ".err", .{ .read = true }), .name = .{} };
     try command.stderr_capture.name.set(label ++ ".err");
     const slot = run.slots.at(token.index);
-    run.slots.table.set(slot, .{ .bash = .{ .attempt = attempt, .execution = command, .completed = .{ .slot = token.index } } });
+    run.slots.moveSlot(run.shared.lifecycle, slot, .bash, .{ .attempt = attempt, .execution = command, .completed = .{ .slot = token.index } });
     home.link.ready.append(&slot.bash.completed.?.node);
 }
 
