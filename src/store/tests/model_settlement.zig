@@ -1061,7 +1061,33 @@ fn admitBashBinding(storage: *Store, tmp: *std.testing.TmpDir, name: []const u8)
 
 const bash_call: TestingCall = .{ .item_id = "item-1", .name = "bash", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\"}", .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}" };
 
-test "a set of one model output settles as the single settlement does" {
+fn settleModelUnit(storage: *Store, item: Store.SettleItem) !?action_domain.ActionAttemptAdmission {
+    const lane = storage.bindTo(&item.binding.session);
+    var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
+    var wake = try @import("../../DispatchWake.zig").init();
+    defer wake.deinit();
+    const attached = storage.lanes().len > 1;
+    if (attached) unit.attach(wake.sender());
+    defer if (attached) {
+        unit.stop();
+        unit.detach();
+    };
+    if (item.bash != null) {
+        try std.testing.expect(try lane.beginAdmission(1));
+        lane.selectSession(item.binding.session);
+        lane.endAdmission();
+        lane.authorize(item.binding);
+    }
+    defer if (!attached and item.bash != null) {
+        lane.inbox.protected.deinit(std.heap.page_allocator);
+        lane.inbox.protected = .empty;
+    };
+    try unit.settleModel(item);
+    while (!unit.advance()) unit.awaitForTesting();
+    return unit.completion().model.result;
+}
+
+test "a lane unit settles a model output as the single settlement does" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var single_tmp = std.testing.tmpDir(.{});
@@ -1069,36 +1095,34 @@ test "a set of one model output settles as the single settlement does" {
             var single: Store = undefined;
             try store_testing.testingStore(case, &single, &single_tmp, std.testing.io);
             defer single.close() catch unreachable;
-            var set_tmp = std.testing.tmpDir(.{});
-            defer set_tmp.cleanup();
-            var set: Store = undefined;
-            try store_testing.testingStore(case, &set, &set_tmp, std.testing.io);
-            defer set.close() catch unreachable;
+            var unit_tmp = std.testing.tmpDir(.{});
+            defer unit_tmp.cleanup();
+            var independent: Store = undefined;
+            try store_testing.testingStore(case, &independent, &unit_tmp, std.testing.io);
+            defer independent.close() catch unreachable;
 
-            const single_binding = try admitMessageBinding(&single, &single_tmp, "set-one");
-            var single_output: shared_fixtures.SetOutput = .{};
+            const single_binding = try admitMessageBinding(&single, &single_tmp, "independent-one");
+            var single_output: shared_fixtures.TestOutput = .{};
             try single_output.openMessage(&single_tmp, "single-output", "t0");
             defer single_output.close();
             try single.settleModelSuccess(single_binding, &single_output.output, .{});
 
-            const set_binding = try admitMessageBinding(&set, &set_tmp, "set-one");
-            var set_output: shared_fixtures.SetOutput = .{};
-            try set_output.openMessage(&set_tmp, "set-output", "t0");
-            defer set_output.close();
-            const items = [_]Store.SettleItem{.{ .binding = set_binding, .output = &set_output.output, .faults = .{} }};
-            var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-            Store.Sets.settleModelSuccessSet(&set, &items, &results);
-            try std.testing.expect((try results[0]) == null);
+            const unit_binding = try admitMessageBinding(&independent, &unit_tmp, "independent-one");
+            var unit_output: shared_fixtures.TestOutput = .{};
+            try unit_output.openMessage(&unit_tmp, "independent-output", "t0");
+            defer unit_output.close();
+            const result = settleModelUnit(&independent, .{ .binding = unit_binding, .output = &unit_output.output, .faults = .{} });
+            try std.testing.expect((try result) == null);
 
             const stored = "SELECT count(*) FROM model_output_item";
             const single_count = try store_testing.queryU64(&single, stored, .{});
             try std.testing.expect(single_count >= 1);
-            try std.testing.expectEqual(single_count, try store_testing.queryU64(&set, stored, .{}));
+            try std.testing.expectEqual(single_count, try store_testing.queryU64(&independent, stored, .{}));
         }
     }.run);
 }
 
-test "a set of one Bash output admits its call as the single Bash settlement does" {
+test "a lane unit admits the same Bash call as the single Bash settlement" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -1110,7 +1134,7 @@ test "a set of one Bash output admits its call as the single Bash settlement doe
             try store_testing.testingStore(case, &single, &single_tmp, std.testing.io);
             defer single.close() catch unreachable;
             const single_binding = try admitBashBinding(&single, &single_tmp, "bash-one");
-            var single_output: shared_fixtures.SetOutput = .{};
+            var single_output: shared_fixtures.TestOutput = .{};
             try single_output.openCall(&single_tmp, "single-output", bash_call);
             defer single_output.close();
             _ = try single.dispatchWork(false, capacity);
@@ -1118,38 +1142,36 @@ test "a set of one Bash output admits its call as the single Bash settlement doe
             var single_head: action_domain.ArgumentsHead = .{};
             const single_admission = try single.settleModelSuccessForBash(single_binding, &single_output.output, .{}, capacity, 1234, &single_input, &single_head);
 
-            var set_tmp = std.testing.tmpDir(.{});
-            defer set_tmp.cleanup();
-            var set: Store = undefined;
-            try store_testing.testingStore(case, &set, &set_tmp, std.testing.io);
-            defer set.close() catch unreachable;
-            const set_binding = try admitBashBinding(&set, &set_tmp, "bash-one");
-            var set_output: shared_fixtures.SetOutput = .{};
-            try set_output.openCall(&set_tmp, "set-output", bash_call);
-            defer set_output.close();
-            _ = try set.dispatchWork(false, capacity);
-            var set_input: action_domain.ActionExecutionInput = undefined;
-            var set_head: action_domain.ArgumentsHead = .{};
-            const items = [_]Store.SettleItem{.{ .binding = set_binding, .output = &set_output.output, .faults = .{}, .bash = .{ .capacity = capacity, .timeout_ms = 1234, .out = &set_input, .head = &set_head } }};
-            var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-            Store.Sets.settleModelSuccessSet(&set, &items, &results);
-            const set_admission = try results[0];
+            var unit_tmp = std.testing.tmpDir(.{});
+            defer unit_tmp.cleanup();
+            var independent: Store = undefined;
+            try store_testing.testingStore(case, &independent, &unit_tmp, std.testing.io);
+            defer independent.close() catch unreachable;
+            const unit_binding = try admitBashBinding(&independent, &unit_tmp, "bash-one");
+            var unit_output: shared_fixtures.TestOutput = .{};
+            try unit_output.openCall(&unit_tmp, "independent-output", bash_call);
+            defer unit_output.close();
+            _ = try independent.dispatchWork(false, capacity);
+            var unit_input: action_domain.ActionExecutionInput = undefined;
+            var unit_head: action_domain.ArgumentsHead = .{};
+            const result = settleModelUnit(&independent, .{ .binding = unit_binding, .output = &unit_output.output, .faults = .{}, .bash = .{ .capacity = capacity, .timeout_ms = 1234, .out = &unit_input, .head = &unit_head } });
+            const unit_admission = try result;
 
             try std.testing.expect(single_admission != null);
-            try std.testing.expect(set_admission != null);
-            try std.testing.expectEqual(single_input.timeout_ms, set_input.timeout_ms);
+            try std.testing.expect(unit_admission != null);
+            try std.testing.expectEqual(single_input.timeout_ms, unit_input.timeout_ms);
             const single_watch = single_input.runner.bash.watch orelse return error.TestUnexpectedResult;
-            const set_watch = set_input.runner.bash.watch orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(single_watch.generation, set_watch.generation);
-            try std.testing.expectEqual(single_watch.staged, set_watch.staged);
+            const unit_watch = unit_input.runner.bash.watch orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(single_watch.generation, unit_watch.generation);
+            try std.testing.expectEqual(single_watch.staged, unit_watch.staged);
             const operations = "SELECT count(*) FROM action_operation";
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&single, operations, .{}));
-            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&set, operations, .{}));
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&independent, operations, .{}));
         }
     }.run);
 }
 
-test "a set item with an invalid Bash timeout is refused before anything settles" {
+test "a lane settlement with an invalid Bash timeout is refused before anything settles" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1158,17 +1180,15 @@ test "a set item with an invalid Bash timeout is refused before anything settles
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const binding = try admitBashBinding(&storage, &tmp, "bash-invalid");
-            var output: shared_fixtures.SetOutput = .{};
+            var output: shared_fixtures.TestOutput = .{};
             try output.openCall(&tmp, "invalid-output", bash_call);
             defer output.close();
             const capacity = action_domain.Capacity.fromFree(1, false);
             _ = try storage.dispatchWork(false, capacity);
             var input: action_domain.ActionExecutionInput = undefined;
             var head: action_domain.ArgumentsHead = .{};
-            const items = [_]Store.SettleItem{.{ .binding = binding, .output = &output.output, .faults = .{}, .bash = .{ .capacity = capacity, .timeout_ms = 0, .out = &input, .head = &head } }};
-            var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-            Store.Sets.settleModelSuccessSet(&storage, &items, &results);
-            try std.testing.expectError(error.InvalidActionTimeout, results[0]);
+            const result = settleModelUnit(&storage, .{ .binding = binding, .output = &output.output, .faults = .{}, .bash = .{ .capacity = capacity, .timeout_ms = 0, .out = &input, .head = &head } });
+            try std.testing.expectError(error.InvalidActionTimeout, result);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
         }
@@ -1191,7 +1211,7 @@ fn openTwoLaneStore(storage: *Store, tmp: *std.testing.TmpDir) !TwoLane {
     return .{ .a = found[0] orelse return error.TestUnexpectedResult, .b = found[1] orelse return error.TestUnexpectedResult };
 }
 
-test "store.mysql settle set takes one model output per lane in one queue take" {
+test "store.mysql lane units save each model output once" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try mysql_testing.available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -1199,37 +1219,33 @@ test "store.mysql settle set takes one model output per lane in one queue take" 
     var storage: Store = undefined;
     const admitted = try openTwoLaneStore(&storage, &tmp);
     defer storage.close() catch unreachable;
-    var out_a: shared_fixtures.SetOutput = .{};
+    var out_a: shared_fixtures.TestOutput = .{};
     try out_a.openMessage(&tmp, "lane-a-output", "t0");
     defer out_a.close();
-    var out_b: shared_fixtures.SetOutput = .{};
+    var out_b: shared_fixtures.TestOutput = .{};
     try out_b.openMessage(&tmp, "lane-b-output", "t1");
     defer out_b.close();
 
-    const items = [_]Store.SettleItem{
-        .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} },
-        .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
-    };
-    var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-    Store.Sets.settleModelSuccessSet(&storage, &items, &results);
-    try std.testing.expect((try results[0]) == null);
-    try std.testing.expect((try results[1]) == null);
+    const result = settleModelUnit(&storage, .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} });
+    const other = settleModelUnit(&storage, .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} });
+    try std.testing.expect((try result) == null);
+    try std.testing.expect((try other) == null);
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
     try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql settle set reruns only the lane that lost its connection before COMMIT" {
+test "store.mysql a lost settlement before COMMIT fences the Store after the other lane commits" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try mysql_testing.available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     const admitted = try openTwoLaneStore(&storage, &tmp);
-    defer storage.close() catch unreachable;
-    var out_a: shared_fixtures.SetOutput = .{};
+    defer storage.close() catch {};
+    var out_a: shared_fixtures.TestOutput = .{};
     try out_a.openMessage(&tmp, "lane-a-output", "t0");
     defer out_a.close();
-    var out_b: shared_fixtures.SetOutput = .{};
+    var out_b: shared_fixtures.TestOutput = .{};
     try out_b.openMessage(&tmp, "lane-b-output", "t1");
     defer out_b.close();
 
@@ -1239,21 +1255,17 @@ test "store.mysql settle set reruns only the lane that lost its connection befor
     const before_b = state_b.testing_shape.reconnects;
     state_b.testing_drop = .before_commit;
 
-    const items = [_]Store.SettleItem{
-        .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} },
-        .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
-    };
-    var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-    Store.Sets.settleModelSuccessSet(&storage, &items, &results);
-    try std.testing.expect((try results[0]) == null);
-    try std.testing.expect((try results[1]) == null);
-    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
+    const result = settleModelUnit(&storage, .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} });
+    const other = settleModelUnit(&storage, .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} });
+    try std.testing.expect((try result) == null);
+    try std.testing.expectError(error.StoreFenced, other);
+    try std.testing.expectEqual(before_b, state_b.testing_shape.reconnects);
     try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
-    try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
-    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+    try std.testing.expect(storage.isFenced() and !storage.redoPending());
 }
 
-test "store.mysql settle set answers StoreFenced for a lane that refuses entry and commits the other" {
+test "store.mysql lane settlement answers StoreFenced for a lane that refuses entry and commits the other" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try mysql_testing.available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -1261,28 +1273,26 @@ test "store.mysql settle set answers StoreFenced for a lane that refuses entry a
     var storage: Store = undefined;
     const admitted = try openTwoLaneStore(&storage, &tmp);
     defer storage.close() catch unreachable;
-    var out_a: shared_fixtures.SetOutput = .{};
+    var out_a: shared_fixtures.TestOutput = .{};
     try out_a.openMessage(&tmp, "lane-a-output", "t0");
     defer out_a.close();
-    var out_b: shared_fixtures.SetOutput = .{};
+    var out_b: shared_fixtures.TestOutput = .{};
     try out_b.openMessage(&tmp, "lane-b-output", "t1");
     defer out_b.close();
 
     const lane_b = storage.bindTo(&admitted.b.session);
-    lane_b.loss.rewind_pending = true;
-    const items = [_]Store.SettleItem{
-        .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} },
-        .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
-    };
-    var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-    Store.Sets.settleModelSuccessSet(&storage, &items, &results);
-    lane_b.loss.rewind_pending = false;
-    try std.testing.expect((try results[0]) == null);
-    try std.testing.expectError(error.StoreFenced, results[1]);
+    const deferral = storage.queue().deferOnThisThread();
+    defer deferral.end();
+    lane_b.loss.redo_pending = true;
+    const result = settleModelUnit(&storage, .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} });
+    const other = settleModelUnit(&storage, .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} });
+    lane_b.loss.redo_pending = false;
+    try std.testing.expect((try result) == null);
+    try std.testing.expectError(error.StoreFenced, other);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
 }
 
-test "store.mysql settle set refuses a stale binding on one lane and leaves that lane settleable" {
+test "store.mysql lane settlement refuses a stale binding on one lane and leaves that lane settleable" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try mysql_testing.available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -1290,16 +1300,16 @@ test "store.mysql settle set refuses a stale binding on one lane and leaves that
     var storage: Store = undefined;
     const admitted = try openTwoLaneStore(&storage, &tmp);
     defer storage.close() catch unreachable;
-    var out_a: shared_fixtures.SetOutput = .{};
+    var out_a: shared_fixtures.TestOutput = .{};
     try out_a.openMessage(&tmp, "lane-a-output", "t0");
     defer out_a.close();
-    var out_b: shared_fixtures.SetOutput = .{};
+    var out_b: shared_fixtures.TestOutput = .{};
     try out_b.openMessage(&tmp, "lane-b-output", "t1");
     defer out_b.close();
-    var out_stale: shared_fixtures.SetOutput = .{};
+    var out_stale: shared_fixtures.TestOutput = .{};
     try out_stale.openMessage(&tmp, "lane-stale-output", "t2");
     defer out_stale.close();
-    var out_retry: shared_fixtures.SetOutput = .{};
+    var out_retry: shared_fixtures.TestOutput = .{};
     try out_retry.openMessage(&tmp, "lane-retry-output", "t3");
     defer out_retry.close();
 
@@ -1307,17 +1317,81 @@ test "store.mysql settle set refuses a stale binding on one lane and leaves that
     stale.attempt_ordinal += 1;
     const expected: anyerror = if (storage.settleModelSuccess(stale, &out_stale.output, .{})) |_| error.TestUnexpectedResult else |err| err;
 
-    const items = [_]Store.SettleItem{
-        .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} },
-        .{ .binding = stale, .output = &out_b.output, .faults = .{} },
-    };
-    var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-    Store.Sets.settleModelSuccessSet(&storage, &items, &results);
-    try std.testing.expect((try results[0]) == null);
-    if (results[1]) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(expected, err);
+    const result = settleModelUnit(&storage, .{ .binding = admitted.a, .output = &out_a.output, .faults = .{} });
+    const other = settleModelUnit(&storage, .{ .binding = stale, .output = &out_b.output, .faults = .{} });
+    try std.testing.expect((try result) == null);
+    if (other) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(expected, err);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
 
     try storage.settleModelSuccess(admitted.b, &out_retry.output, .{});
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
     try std.testing.expect(!storage.isFenced());
+}
+
+test "a one-lane model write finishes before a waiting client succeeds or fails" {
+    const Jobs = struct {
+        storage: *Store,
+        settlement: ?AttemptBinding,
+        output: *shared_fixtures.TestOutput,
+        command: *const wire_request.ConfigureCommand,
+        fail_client: bool,
+        host_result: anyerror!void = undefined,
+        client_result: anyerror!void = undefined,
+
+        fn host(jobs: *@This()) void {
+            const deferred = jobs.storage.queue().deferOnThisThread();
+            defer deferred.end();
+            jobs.host_result = jobs.writeModel();
+        }
+
+        fn writeModel(jobs: *@This()) !void {
+            if (jobs.settlement) |binding| return jobs.storage.settleModelSuccess(binding, &jobs.output.output, .{});
+            try std.testing.expect(try jobs.storage.admitModelAttempt(.message, .{}) != null);
+        }
+
+        fn client(jobs: *@This()) void {
+            jobs.client_result = jobs.configure();
+        }
+
+        fn configure(jobs: *@This()) !void {
+            const reply = try jobs.storage.configure(jobs.command, .{ .before_commit = jobs.fail_client, .rollback_failure = jobs.fail_client });
+            try std.testing.expect(if (jobs.fail_client) reply == .infrastructure_failure else reply == .accepted);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |settle| for ([_]bool{ false, true }) |fail_client| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch {};
+                const session = try configureTestSession(&storage, "host-write");
+                try submitTestMessage(&storage, &tmp, "host-message", "host-message", session.slice(), "run");
+                const binding = if (settle) (try storage.admitNextModelAttempt(.{})).?.permit.binding else null;
+                var output: shared_fixtures.TestOutput = .{};
+                try output.openMessage(&tmp, "host-output", "done");
+                defer output.close();
+                var cwd: [protocol.max_workspace_bytes]u8 = undefined;
+                const command = try completeConfiguration("waiting-client", "", try canonicalCwd(std.testing.io, &cwd), "model-a");
+                var jobs: @This() = .{ .storage = &storage, .settlement = binding, .output = &output, .command = &command, .fail_client = fail_client };
+                const generation = storage.commitGeneration();
+                const queue = storage.queue();
+                queue.borrow();
+                const first = try std.Thread.spawn(.{}, host, .{&jobs});
+                @import("../queue.zig").waitQueued(queue, 1);
+                const second = try std.Thread.spawn(.{}, client, .{&jobs});
+                @import("../queue.zig").waitQueued(queue, 2);
+                queue.giveBack();
+                first.join();
+                second.join();
+                try jobs.host_result;
+                try jobs.client_result;
+                try std.testing.expectEqual(fail_client, storage.isFenced());
+                try std.testing.expectEqual(generation + 1 + @as(u64, @intFromBool(!fail_client)), storage.commitGeneration());
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(settle)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+            };
+        }
+    };
+    try store_testing.forEachEngine(Jobs.run);
 }

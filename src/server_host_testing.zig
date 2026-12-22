@@ -40,6 +40,21 @@ pub const Fixture = struct {
     started_at: u64 = 0,
     settings_digest: ?settings_handoff.Digest = null,
     allowance_diagnostic: server_host.AllowanceDiagnostic = .{},
+
+    pub fn intake(io: std.Io, lease: *platform.StoreLease) !Fixture {
+        const Shared = struct {
+            var mutex: std.Io.Mutex = .init;
+            var storage: ?store_module.Store = null;
+        };
+        Shared.mutex.lockUncancelable(std.testing.io);
+        defer Shared.mutex.unlock(std.testing.io);
+        if (Shared.storage == null) {
+            Shared.storage = @as(store_module.Store, undefined);
+            errdefer Shared.storage = null;
+            try Shared.storage.?.initKindForTesting(std.testing.io, .sqlite);
+        }
+        return .{ .io = io, .allocator = std.testing.allocator, .lease = lease, .store = &Shared.storage.? };
+    }
 };
 
 pub const TestParts = struct {
