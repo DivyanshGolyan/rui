@@ -518,9 +518,8 @@ def main(ci):
     assert colliding.wait(timeout=30) == 0, output(colliding)
     names = offered_tool_names(base["store"]["sqlite"]["dir"])
     assert {"bash", "clash__bash", "search"} <= names, sorted(names)
-    for server in (docs, clash):
-        server.shutdown()
-        server.server_close()
+    docs.shutdown()
+    docs.server_close()
     host = launch(frame(dict(base, tools={"mcp": dict([mcp_entry("docs", docs)])})))
     wait_for_host(mcp_root / "rui.sock", base["store"]["sqlite"]["dir"], host)
     host_process.close_stdin(host)

@@ -1563,8 +1563,10 @@ def browsing_case(root, binary, releases, artifacts):
         "peer": [tree.answer("Completion received")],
     })
     replies.update({f"topic {i:02}": [tree.answer(f"Note {i:02}")] for i in range(17)})
-    with model.SuccessEndpoint([], replies) as endpoint, contextlib.ExitStack() as stack:
-        stack.callback(endpoint.start().retire)
+    with contextlib.ExitStack() as stack:
+        endpoint = model.SuccessEndpoint([], replies)
+        stack.callback(endpoint.retire)
+        endpoint.start()
         c = stack.enter_context(case(root, binary, releases, "terminal-browsing"))
         c.old_selection()
         url = f"http://127.0.0.1:{endpoint.server_port}/responses"
