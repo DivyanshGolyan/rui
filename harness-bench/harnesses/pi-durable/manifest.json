@@ -1,0 +1,14 @@
+{"name": "pi-durable",
+ "version_command": ["{adapter}", "--version"],
+ "adapter": ["{adapter}", "--sessions-per-harness", "{sessions_per_harness}"],
+ "build": [["sh", "build.sh", "{adapter}", "{node}"], "."],
+ "defaults": {"node": "node", "sessions_per_harness": "0"},
+ "persistence": "Pi Durable commits conversations to SQLite files on local disk (openNodeSqliteStorage: WAL, synchronous = NORMAL; commits survive a process crash, the newest may be lost on power failure).",
+ "settings": [
+  {"setting": "openNodeSqliteStorage", "why": "The documented backend for Node; the docs say to use SQLite for long-running agents (JSONL keeps the whole history in memory)."},
+  {"setting": "one Harness and one database for all agents (sessions_per_harness 0)", "why": "The docs show one env function serving a directory per conversation and group commit sharing storage round trips across a Session's conversations; they give no rule for thousands of conversations. --set sessions_per_harness=N changes it."},
+  {"setting": "one Node process", "why": "The documented form; one process writes a storage at a time."},
+  {"setting": "CodingTools (read, write, edit, bash) with NodeExecutionEnv per conversation cwd", "why": "The tools and environment the package ships; no sandbox or approval hooks."},
+  {"setting": "retry.enabled false", "why": "The default retries a failed model call 3 times; a lost call must be visible."},
+  {"setting": "model: the gpt-5.5 entry of pi-ai's openai provider under the benchmark's model name and URL", "why": "A real entry from the shipped catalog; the fake model ignores its values."},
+  {"setting": "tls.setDefaultCACertificates with ca_file", "why": "The fake model has its own certificate."}]}

@@ -6,6 +6,7 @@ const session_id = @import("session_id.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const tool_proposal = @import("tool_proposal.zig");
 const utf8_validation = @import("utf8_validation.zig");
+const ObjectCheck = @import("codecs/object_check.zig").ObjectCheck;
 const records = @import("tool_record.zig");
 const tool_line = @import("tool_line.zig");
 const Record = records.Record;
@@ -41,6 +42,7 @@ pub const CallFacts = struct {
     message_agent: ?core_tools.MessageAgentCheck = null,
     removed: bool = false,
     invalid_json_arguments: bool = false,
+    cut_off: bool = false,
     read_image: ?bool = null,
     github_pr_watch: ?bool = null,
     timer: ?bool = null,
@@ -153,32 +155,22 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
     };
 }
 
-fn checkJsonObjectArguments(source: anytype) !bool {
-    const Json = @import("codecs/json.zig");
-    const Ignore = struct {
-        pub fn key(_: @This(), _: *Json.Reader, _: u8) void {}
-        pub fn begin(_: @This(), _: *Json.Reader, _: Json.Kind, _: u8) void {}
-        pub fn end(_: @This(), _: *Json.Reader, _: Json.Kind, _: u8) void {}
-    };
-    const Source = struct {
-        inner: @TypeOf(source),
-        pub fn peek(self: *@This()) !?u8 {
-            return self.inner.peek();
+pub fn checkJsonObjectArguments(source: anytype) !bool {
+    var check: ObjectCheck = .init();
+    while (true) {
+        const byte = nextByte(source) catch |err| return if (isBashDescriptorError(err)) false else err;
+        const bytes: []const u8 = if (byte) |*one| one[0..1] else "";
+        switch (check.feed(bytes, byte == null)) {
+            .undecided => {},
+            .object => return true,
+            .not_object => return false,
         }
-        pub fn take(self: *@This()) !u8 {
-            return self.inner.take();
-        }
-    };
-    var input: Source = .{ .inner = source };
-    var reader: Json.Reader = undefined;
-    reader.readSource(&input, Ignore{}) catch |err| {
-        if (isBashDescriptorError(err)) return false;
-        inline for (@typeInfo(Json.Error).error_set.error_names.?) |each| {
-            if (err == @field(anyerror, each)) return false;
-        }
-        return err;
-    };
-    return true;
+    }
+}
+
+fn nextByte(source: anytype) !?u8 {
+    if (try source.peek() == null) return null;
+    return try source.take();
 }
 
 noinline fn transcriptDescriptionId(source: anytype) !?Bounded(session_id.bytes) {
@@ -256,6 +248,7 @@ pub const removed_tool_result = "This tool was removed.";
 pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, name: anytype, name_length: u64, name_digest: [32]u8, buffer: *[192]u8) ![]const u8 {
     switch (code) {
         .invalid_arguments => {
+            if (facts.cut_off) return std.fmt.bufPrint(buffer, "Your reply reached its length limit, so this call to '{s}' was cut off and did not run. Send the content in several smaller calls.", .{facts.tool.?.name});
             if (facts.timer == false) return @import("timer_arguments.zig").invalid_text;
             if (facts.github_pr_watch == false) return "Invalid arguments for tool 'watch_github': provide a supported GitHub.com URL with optional watch settings, or describe alone.";
             if (facts.read_image == false) return "Invalid arguments for tool 'read_image': expected only a nonempty Host-local path string of at most 4096 UTF-8 bytes.";
@@ -285,6 +278,7 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
 
 pub fn classifyCall(facts: *const CallFacts) ?tool_proposal.Rejection {
     if (facts.tool == null) return .unknown_tool;
+    if (facts.cut_off) return .invalid_arguments;
     if (facts.read_image == false or facts.github_pr_watch == false or facts.timer == false) return .invalid_arguments;
     if (facts.invalid_json_arguments) return .invalid_arguments;
     if (facts.bash) |check| if (check == .rejected) return .invalid_arguments;
@@ -1099,5 +1093,34 @@ test "a settled call is rejected, or an Action authorized unless its runner asks
         try std.testing.expectEqualDeep(case.expected, settled);
         try std.testing.expectEqual(case.expected == .rejected, settled.rejection() != null);
         try std.testing.expectEqual(case.expected == .action, settled.accepted() != null);
+    }
+}
+
+test "a cut call's length text outranks every tool's own refusal and fits the longest tool name" {
+    const long: [max_name_bytes]u8 = @splat('n');
+    var name_source: struct {
+        pub fn next(_: *@This()) !?u8 {
+            return null;
+        }
+    } = .{};
+    const cases = [_]CallFacts{
+        .{ .tool = .{ .name = &long, .owner = .mcp }, .bash = null, .invalid_json_arguments = true },
+        .{ .tool = record(.bash).*, .bash = .{ .rejected = .malformed_json } },
+        .{ .tool = record(.message_agent).*, .bash = null, .message_agent = .{ .rejected = .malformed_json } },
+        .{ .tool = record(.read_image).*, .bash = null, .read_image = false },
+        .{ .tool = record(.watch_github).*, .bash = null, .github_pr_watch = false },
+        .{ .tool = record(.timer).*, .bash = null, .timer = false },
+        .{ .tool = record(.find_tools).*, .bash = null, .find_tools = true },
+    };
+    for (cases) |case| {
+        var facts = case;
+        facts.cut_off = true;
+        var buffer: [192]u8 = undefined;
+        var expected: [256]u8 = undefined;
+        try std.testing.expectEqual(tool_proposal.Rejection.invalid_arguments, classifyCall(&facts).?);
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&expected, "Your reply reached its length limit, so this call to '{s}' was cut off and did not run. Send the content in several smaller calls.", .{facts.tool.?.name}),
+            try rejectionResult(.invalid_arguments, &facts, &name_source, facts.tool.?.name.len, @splat(0), &buffer),
+        );
     }
 }

@@ -159,6 +159,12 @@ fn plainLength(bytes: []const u8) usize {
     } else bytes.len;
 }
 
+pub const Scalar = struct {
+    bytes: [12]u8 = undefined,
+    length: u4 = 0,
+    needed: u4 = 0,
+};
+
 pub const Reader = struct {
     offset: u64,
     state: State,
@@ -213,45 +219,53 @@ pub const Reader = struct {
 
     pub fn readSource(self: *Reader, source: anytype, handler: anytype) !void {
         self.init();
+        var scalar: Scalar = .{};
         while (try source.peek()) |byte| {
             _ = try source.take();
-            if (self.state != .string) {
-                try self.step(byte, handler);
-                self.offset += 1;
-                continue;
-            }
+            try self.push(&scalar, byte, handler);
+        }
+        try self.finish(&scalar);
+    }
+
+    pub fn push(self: *Reader, scalar: *Scalar, byte: u8, handler: anytype) Error!void {
+        if (self.state != .string) {
+            try self.step(byte, handler);
+            self.offset += 1;
+            return;
+        }
+        if (scalar.length == 0) {
             if (byte == '"') {
                 self.state = self.endString(handler);
                 self.offset += 1;
-                continue;
+                return;
             }
-            var scalar: [12]u8 = undefined;
-            scalar[0] = byte;
-            var length: usize = 1;
-            var needed: usize = if (byte == '\\') 2 else if (byte >= 0x80)
+            scalar.needed = if (byte == '\\') 2 else if (byte >= 0x80)
                 std.unicode.utf8ByteSequenceLength(byte) catch return error.InvalidJsonUtf8
             else
                 1;
-            while (length < needed) {
-                scalar[length] = (try source.peek()) orelse {
-                    _ = try decodeString(scalar[0..length], 0, self);
-                    return error.UnexpectedJsonEnd;
-                };
-                _ = try source.take();
-                length += 1;
-                if (length == 2 and byte == '\\' and scalar[1] == 'u') needed = 6;
-                if (length == 6 and needed == 6) {
-                    const value = try hex(scalar[0..length], 2);
-                    if (value >= 0xd800 and value <= 0xdbff) needed = 12;
-                }
-            }
-            _ = try decodeString(scalar[0..length], 0, self);
-            self.offset += length;
+        }
+        scalar.bytes[scalar.length] = byte;
+        scalar.length += 1;
+        if (scalar.length == 2 and scalar.bytes[0] == '\\' and byte == 'u') scalar.needed = 6;
+        if (scalar.length == 6 and scalar.needed == 6) {
+            const value = try hex(scalar.bytes[0..6], 2);
+            if (value >= 0xd800 and value <= 0xdbff) scalar.needed = 12;
+        }
+        if (scalar.length < scalar.needed) return;
+        _ = try decodeString(scalar.bytes[0..scalar.length], 0, self);
+        self.offset += scalar.length;
+        scalar.length = 0;
+    }
+
+    pub fn finish(self: *Reader, scalar: *const Scalar) Error!void {
+        if (scalar.length != 0) {
+            _ = try decodeString(scalar.bytes[0..scalar.length], 0, self);
+            return error.UnexpectedJsonEnd;
         }
         if (self.state != .done) return error.UnexpectedJsonEnd;
     }
 
-    fn init(self: *Reader) void {
+    pub fn init(self: *Reader) void {
         self.* = .{
             .offset = 0,
             .state = .document,

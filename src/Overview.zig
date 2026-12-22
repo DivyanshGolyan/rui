@@ -9095,7 +9095,7 @@ const EmptySessionOwner = struct {
         chat.job = .{
             .env = .{ .status_taken = session },
             .request = .{
-                .read = .{ .activity = .{ .page = page, .open_status = true } },
+                .read = .{ .activity = .{ .scan = .{ .page = page, .open_status = true } } },
             },
             .result = .{
                 .page = page,
@@ -9359,7 +9359,7 @@ test "Overview reader wake settles only the open Session and preserves sidebar f
     _ = current.input.append("Retained draft");
     current.input.editor().setCursor(4);
     current.pace.update(.hold);
-    current.job.request.read = .{ .permission = .{} };
+    current.job.request.read = .{ .permission = .{ .scan = .{ .page = (@import("feed_reads.zig").Policy(@import("feed_window.zig").Key).Cycle{}).page() } } };
     current.job.result.work.work.first_action = 17;
     current.job.result.action = 17;
     try current.files.action.writePositionalAll(std.testing.io, "$ echo safe\n", 0);

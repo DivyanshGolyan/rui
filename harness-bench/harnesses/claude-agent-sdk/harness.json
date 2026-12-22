@@ -1,0 +1,9 @@
+{"version": 1, "name": "claude-agent-sdk", "wire": "anthropic-messages",
+ "transport": {"tls": true, "http2": false, "max_streams": 100},
+ "route": "/v1/messages",
+ "tools": {
+  "shell": {"name": "Bash", "arguments": "{\"command\":${command},\"description\":${description}}"},
+  "read": {"name": "Read", "arguments": "{\"file_path\":${path}}"},
+  "edit": {"name": "Edit", "arguments": "{\"file_path\":${path},\"old_string\":${old},\"new_string\":${new}}", "result_contains": "has been updated successfully"}},
+ "aux": [],
+ "users": "line"}

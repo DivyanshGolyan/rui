@@ -37,7 +37,6 @@ pub const Process = union(enum) {
     },
     grace: struct {
         kill_at: Timestamp,
-        cleanup_deadline: Timestamp,
         observed: ?Exit,
     },
     reaping: struct {
@@ -130,7 +129,7 @@ pub const Event = union(enum) {
     leader: struct { term: Term, at: Timestamp, check_group: bool = false },
     grace: Timestamp,
     group_check_asked,
-    group_checked: struct { alone: bool },
+    group_checked: struct { alone: bool, at: Timestamp },
     signal: SignalResult,
     reap: struct { term: ?Term, at: Timestamp },
     group_absent,
@@ -196,10 +195,9 @@ pub fn view(self: *const Self) View {
 
 pub fn cutoff(self: *const Self, now: Timestamp) ?Cutoff {
     const expired = switch (self.process) {
-        .grace => |value| deadline.reached(now, value.cleanup_deadline),
-        .reaping => |value| deadline.reached(now, value.cleanup_deadline),
+        .reaping => |value| groupCheck(self.process) == .none and deadline.reached(now, value.cleanup_deadline),
         .checking_group => |value| deadline.reached(now, value.cleanup_deadline),
-        .running, .gone => false,
+        .running, .grace, .gone => false,
     };
     if (self.process != .gone and !expired) return null;
     var snapshot: std.enums.EnumSet(Stream) = .empty;
@@ -260,7 +258,7 @@ fn nextProcess(self: *Self, outcome: *Outcome, event: Event) void {
             self.process.grace.observed = .{ .term = leader.term, .check = if (leader.check_group) .owed else .none };
         },
         .grace => |now| {
-            if (self.process == .grace and deadline.reached(now, self.process.grace.kill_at)) outcome.signal = endGrace(&self.process);
+            if (self.process == .grace and deadline.reached(now, self.process.grace.kill_at)) outcome.signal = endGrace(&self.process, now);
         },
         .group_check_asked => {
             const exit = observedExit(&self.process);
@@ -271,7 +269,7 @@ fn nextProcess(self: *Self, outcome: *Outcome, event: Event) void {
             const exit = observedExit(&self.process);
             std.debug.assert(exit.check != .none);
             exit.check = .none;
-            if (checked.alone and self.process == .grace) outcome.signal = endGrace(&self.process);
+            if (checked.alone and self.process == .grace) outcome.signal = endGrace(&self.process, checked.at);
         },
         .reap => |reap| {
             std.debug.assert(self.process == .reaping and groupCheck(self.process) == .none);
@@ -279,7 +277,7 @@ fn nextProcess(self: *Self, outcome: *Outcome, event: Event) void {
             if (reap.term) |term| {
                 self.process = .{ .checking_group = .{
                     .term = if (reaping.observed) |observed| observed.term else term,
-                    .cleanup_deadline = reaping.cleanup_deadline,
+                    .cleanup_deadline = deadline.after(reap.at, cleanup_observation_ms),
                 } };
                 if (reaping.observed) |observed| outcome.status_changed = !std.meta.eql(observed.term, term);
             } else if (deadline.reached(reap.at, reaping.cleanup_deadline)) {
@@ -351,16 +349,15 @@ fn beginGrace(process: *Process, now: Timestamp) ?Signal {
     if (process.* != .running) return null;
     process.* = .{ .grace = .{
         .kill_at = deadline.after(now, termination_grace_ms),
-        .cleanup_deadline = deadline.after(now, cleanup_observation_ms),
         .observed = null,
     } };
     return .terminate_group;
 }
 
-fn endGrace(process: *Process) Signal {
+fn endGrace(process: *Process, now: Timestamp) Signal {
     const grace = process.grace;
     process.* = .{ .reaping = .{
-        .cleanup_deadline = grace.cleanup_deadline,
+        .cleanup_deadline = deadline.after(now, cleanup_observation_ms),
         .observed = grace.observed,
     } };
     return if (grace.observed == null) .kill_group_and_leader else .kill_group;
@@ -462,9 +459,9 @@ test "deadline expiry fixes grace from the service-time observation" {
     try std.testing.expectEqual(Signal.terminate_group, expiry.signal);
     try std.testing.expectEqual(StopReason.timed_out, lifecycle.view().stop_reason);
     try std.testing.expectEqual(at(230).raw.nanoseconds, lifecycle.process.grace.kill_at.raw.nanoseconds);
-    try std.testing.expectEqual(at(5_130).raw.nanoseconds, lifecycle.process.grace.cleanup_deadline.raw.nanoseconds);
     try std.testing.expect(lifecycle.apply(.{ .deadline = at(131) }).expiry == null);
     try std.testing.expectEqual(Signal.kill_group_and_leader, lifecycle.apply(.{ .grace = at(230) }).signal.?);
+    try std.testing.expectEqual(at(5_230).raw.nanoseconds, lifecycle.process.reaping.cleanup_deadline.raw.nanoseconds);
 }
 
 test "the first termination fixes reason and deadlines" {
@@ -477,32 +474,46 @@ test "the first termination fixes reason and deadlines" {
     try std.testing.expect(lifecycle.apply(.{ .deadline = at(200) }).expiry == null);
     try std.testing.expectEqual(StopReason.infrastructure_shutdown, lifecycle.view().stop_reason);
     try std.testing.expectEqual(grace.kill_at.raw.nanoseconds, lifecycle.process.grace.kill_at.raw.nanoseconds);
-    try std.testing.expectEqual(grace.cleanup_deadline.raw.nanoseconds, lifecycle.process.grace.cleanup_deadline.raw.nanoseconds);
     try std.testing.expect(lifecycle.apply(.{ .leader = .{ .term = .{ .signal = 15 }, .at = at(60) } }).signal == null);
     try std.testing.expectEqual(Signal.kill_group, lifecycle.apply(.{ .grace = at(101) }).signal.?);
 }
 
-test "capture cutoff waits for group absence or the cleanup watchdog" {
+test "capture cutoff waits for group absence or the watchdog of the step under way" {
     const Phase = enum { running, grace, reaping, checking_group, gone };
-    for (std.enums.values(Phase)) |phase| for ([_]u64{ 4_999, 5_000, 5_001 }) |now_ms| {
-        var lifecycle = Self.start(at(0), 10_000);
+    const began = std.enums.EnumArray(Phase, u64).init(.{ .running = 0, .grace = 1_000, .reaping = 20_000, .checking_group = 40_000, .gone = 60_000 });
+    for (std.enums.values(Phase)) |phase| for ([_]u64{ 4_999, 5_000, 5_001, 60_000 }) |elapsed_ms| {
+        var lifecycle = Self.start(at(0), 100_000);
         _ = lifecycle.apply(.{ .pipe = .{ .stream = .stderr, .read = .end, .at = at(0) } });
-        if (phase != .running) _ = lifecycle.apply(.{ .stop = .{ .reason = .stopped, .at = at(0) } });
-        if (@backingInt(phase) >= @backingInt(Phase.reaping)) _ = lifecycle.apply(.{ .grace = at(100) });
-        if (@backingInt(phase) >= @backingInt(Phase.checking_group)) _ = lifecycle.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = at(100) } });
+        if (phase != .running) _ = lifecycle.apply(.{ .stop = .{ .reason = .stopped, .at = at(began.get(.grace)) } });
+        if (@backingInt(phase) >= @backingInt(Phase.reaping)) _ = lifecycle.apply(.{ .grace = at(began.get(.reaping)) });
+        if (@backingInt(phase) >= @backingInt(Phase.checking_group)) _ = lifecycle.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = at(began.get(.checking_group)) } });
         if (phase == .gone) _ = lifecycle.apply(.group_absent);
 
-        const watchdog = now_ms >= 5_000 and phase != .running and phase != .gone;
-        const result = lifecycle.cutoff(at(now_ms));
+        const now = at(began.get(phase) + elapsed_ms);
+        const watchdog = elapsed_ms >= 5_000 and (phase == .reaping or phase == .checking_group);
+        if (phase == .reaping) {
+            var reaping = lifecycle;
+            try std.testing.expectEqual(watchdog, reaping.apply(.{ .reap = .{ .term = null, .at = now } }).cleanup_unconfirmed);
+        }
+        const result = lifecycle.cutoff(now);
         if (phase == .gone or watchdog) {
             try std.testing.expectEqual(watchdog, result.?.unconfirmed);
             try std.testing.expect(result.?.snapshot.eql(.initOne(.stdout)));
             _ = lifecycle.apply(.{ .begin_tail = .{ .stream = .stdout, .queued = 2 } });
-            try std.testing.expectEqual(@as(usize, 0), lifecycle.cutoff(at(now_ms)).?.snapshot.count());
+            try std.testing.expectEqual(@as(usize, 0), lifecycle.cutoff(now).?.snapshot.count());
         } else {
             try std.testing.expect(result == null);
         }
     };
+}
+
+test "a group check still unanswered holds the reap watchdog, and its answer lets the reap be judged" {
+    for ([_]Setup{ .owed_reaping, .asked_reaping }) |setup| {
+        var lifecycle = setUp(setup, .reading);
+        try std.testing.expect(lifecycle.cutoff(at(60_000)) == null);
+        _ = lifecycle.apply(.{ .group_checked = .{ .alone = true, .at = at(60_000) } });
+        try std.testing.expect(lifecycle.cutoff(at(60_000)).?.unconfirmed);
+    }
 }
 
 test "an unconfirmed cutoff reports its cleanup only for a timeout or a stop" {
@@ -513,7 +524,8 @@ test "an unconfirmed cutoff reports its cleanup only for a timeout or a stop" {
         } else {
             _ = lifecycle.apply(.{ .stop = .{ .reason = reason, .at = at(0) } });
         }
-        const cutoff_at = at(if (expired) cleanup_observation_ms else 0);
+        _ = lifecycle.apply(.{ .grace = at(termination_grace_ms) });
+        const cutoff_at = at(termination_grace_ms + if (expired) cleanup_observation_ms else 0);
         const result = lifecycle.cutoff(cutoff_at);
         if (!expired) {
             try std.testing.expect(result == null);
@@ -752,11 +764,12 @@ const process_rows = [_]ProcessRow{
     .{ .from = .asked_reaping, .event = .{ .grace = 100 }, .phase = .reaping, .check = .asked },
     .{ .from = .asked_reaping, .event = .{ .group_checked = true }, .phase = .reaping },
     .{ .from = .asked_reaping, .event = .{ .group_checked = false }, .phase = .reaping },
-    .{ .from = .reaping, .event = .{ .reap = .{ .term = null, .at = 4999 } }, .phase = .reaping, .stop_reason = .stopped },
-    .{ .from = .reaping, .event = .{ .reap = .{ .term = null, .at = 5000 } }, .phase = .reaping, .stop_reason = .stopped, .cleanup_unconfirmed = true },
+    .{ .from = .reaping, .event = .{ .reap = .{ .term = null, .at = 5099 } }, .phase = .reaping, .stop_reason = .stopped },
+    .{ .from = .reaping, .event = .{ .reap = .{ .term = null, .at = 5100 } }, .phase = .reaping, .stop_reason = .stopped, .cleanup_unconfirmed = true },
     .{ .from = .reaping, .event = .{ .reap = .{ .term = exited0, .at = 0 } }, .phase = .checking_group, .stop_reason = .stopped, .gone = exited0 },
     .{ .from = .observed_reaping, .event = .{ .reap = .{ .term = exited0, .at = 0 } }, .phase = .checking_group, .gone = exited0 },
     .{ .from = .observed_reaping, .event = .{ .reap = .{ .term = signal9, .at = 0 } }, .phase = .checking_group, .status_changed = true, .gone = exited0 },
+    .{ .from = .observed_reaping, .event = .{ .reap = .{ .term = null, .at = 4999 } }, .phase = .reaping },
     .{ .from = .observed_reaping, .event = .{ .reap = .{ .term = null, .at = 5000 } }, .phase = .reaping, .cleanup_unconfirmed = true },
     .{ .from = .checking_group, .event = .group_absent, .phase = .gone, .gone = exited0 },
 };
@@ -893,7 +906,7 @@ fn toEvent(step: Step) Event {
         .leader => |l| .{ .leader = .{ .term = l.term, .at = at(l.at) } },
         .grace => |ms| .{ .grace = at(ms) },
         .group_check_asked => .group_check_asked,
-        .group_checked => |alone| .{ .group_checked = .{ .alone = alone } },
+        .group_checked => |alone| .{ .group_checked = .{ .alone = alone, .at = at(0) } },
         .signal => |result| .{ .signal = result },
         .reap => |r| .{ .reap = .{ .term = r.term, .at = at(r.at) } },
         .group_absent => .group_absent,
@@ -955,7 +968,7 @@ fn setUp(setup: Setup, pipe: PipeSetup) Self {
 
 fn onlyLeader(lifecycle: *Self) void {
     _ = lifecycle.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = at(0), .check_group = true } });
-    _ = lifecycle.apply(.{ .group_checked = .{ .alone = true } });
+    _ = lifecycle.apply(.{ .group_checked = .{ .alone = true, .at = at(0) } });
 }
 
 fn checkProcess(row: ProcessRow) !void {

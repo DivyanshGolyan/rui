@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -25,21 +26,29 @@ const testSleep = 10 * time.Millisecond
 
 func TestDueAt(t *testing.T) {
 	cases := []struct {
-		name string
-		step core.Step
-		n    int
-		want []int64
+		name      string
+		step      core.Step
+		n         int
+		immediate bool
+		want      []int64
 	}{
-		{"finish", core.Step{FirstNs: 10, FinishNs: 30, HasFinish: true}, 3, []int64{110, 120, 130}},
-		{"single event", core.Step{FirstNs: 10, FinishNs: 30, HasFinish: true}, 1, []int64{130}},
-		{"events per second", core.Step{FirstNs: 10, EventsPerS: 1000}, 3, []int64{110, 1000110, 2000110}},
-		{"first only", core.Step{FirstNs: 10}, 2, []int64{110, 110}},
+		{"finish", core.Step{FirstNs: 10, FinishNs: 30, HasFinish: true}, 3, false, []int64{110, 120, 130}},
+		{"single event", core.Step{FirstNs: 10, FinishNs: 30, HasFinish: true}, 1, false, []int64{130}},
+		{"events per second", core.Step{FirstNs: 10, EventsPerS: 1000}, 3, false, []int64{110, 1000110, 2000110}},
+		{"first only", core.Step{FirstNs: 10}, 2, false, []int64{110, 110}},
+		{"immediate trailer", core.Step{FirstNs: 10, FinishNs: 30, HasFinish: true}, 4, true, []int64{110, 120, 130, 130}},
+		{"immediate cutoff", core.Step{HasFinish: true}, 4, true, []int64{100, 100, 100, 100}},
+		{"immediate without finish", core.Step{FirstNs: 10, EventsPerS: 1000}, 3, true, []int64{110, 1000110, 2000110}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := make([]int64, tc.n)
 			for k := range got {
-				got[k] = dueAt(100, tc.step, tc.n, k)
+				at, of := k, tc.n-1
+				if tc.immediate {
+					at, of = min(k, tc.n-2), tc.n-2
+				}
+				got[k] = dueAt(100, tc.step, k, at, of)
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("dueAt = %v, want %v", got, tc.want)
@@ -111,6 +120,7 @@ func TestRunFailures(t *testing.T) {
 		{"wrong-id", "wrong-id", "tool result missing", testSleep},
 		{"early", "early", "tool result too early", time.Minute},
 		{"reject", "reject", "submit rejected", testSleep},
+		{"empty-result", "empty-result", `tool result failed proof: shell call wanted "Bash succeeded. Exit code: 0." and got 0 bytes ""`, testSleep},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,10 +138,31 @@ func TestRunFailures(t *testing.T) {
 				t.Fatalf("exit %d, want 1; stderr: %s", code, s.stderr.String())
 			}
 			r := readRun(t, out)
-			if r.Status != "failed" || r.Health != nil || r.Failure == nil {
+			if r.Status != "failed" || r.Failure == nil {
 				t.Errorf("run.json = %+v", r)
+			} else if tc.fault == "empty-result" && r.Failure.Reason != tc.reason {
+				t.Errorf("run.json reason = %q, want %q", r.Failure.Reason, tc.reason)
+			}
+			if r.Health == nil || (r.Health.Verdict != "valid" && r.Health.Verdict != "invalid") {
+				t.Errorf("run.json health = %+v", r.Health)
 			}
 		})
+	}
+}
+
+func TestRunFailureBeforeStartHasNoHealth(t *testing.T) {
+	dir := t.TempDir()
+	planDir := writePlan(t, dir, 1, 1, testSleep)
+	out := filepath.Join(dir, "out")
+	s := startSession(t, "--plan", planDir, "--harness", writeProfile(t, dir), "--out", out, "--cpus", "2")
+	s.expect("listening")
+	s.send(map[string]any{"type": "abort"})
+	s.expect("failed")
+	if code := s.end(); code != 1 {
+		t.Fatalf("exit %d, want 1", code)
+	}
+	if r := readRun(t, out); r.Status != "failed" || r.Health != nil {
+		t.Errorf("run.json = %+v", r)
 	}
 }
 
@@ -197,10 +228,10 @@ func writePlan(t *testing.T, dir string, agents, turns int, toolSleep time.Durat
 	return planDir
 }
 
-func writeProfile(t *testing.T, dir string) string {
+func writeProfile(t *testing.T, dir string, set ...map[string]any) string {
 	t.Helper()
 	path := filepath.Join(dir, "harness.json")
-	writeJSON(t, path, map[string]any{
+	profile := map[string]any{
 		"version": 1, "name": "fake", "wire": "openai-responses",
 		"transport": map[string]any{"tls": true, "http2": true, "max_streams": 100},
 		"route":     "/responses",
@@ -210,7 +241,11 @@ func writeProfile(t *testing.T, dir string) string {
 			"result_contains": "Bash succeeded. Exit code: 0.",
 		}},
 		"aux": []any{}, "users": "line",
-	})
+	}
+	for _, s := range set {
+		maps.Copy(profile, s)
+	}
+	writeJSON(t, path, profile)
 	return path
 }
 
@@ -236,13 +271,15 @@ type fakeHost struct {
 
 func startFakeHost(t *testing.T, dir, url, caFile, fault string) *fakeHost {
 	t.Helper()
-	pemBytes, err := os.ReadFile(caFile)
-	if err != nil {
-		t.Fatal(err)
-	}
 	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pemBytes) {
-		t.Fatal("cert.pem holds no certificate")
+	if caFile != "" {
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			t.Fatal("cert.pem holds no certificate")
+		}
 	}
 	h := &fakeHost{
 		sock:  filepath.Join(dir, "users.sock"),
@@ -300,7 +337,12 @@ func (h *fakeHost) serveConn(c net.Conn) {
 				continue
 			}
 			send(map[string]any{"type": "accepted", "agent": m.Agent, "turn": m.Turn})
-			go h.converse(m.Text)
+			go func() {
+				h.converse(m.Text)
+				if h.fault == "settle" {
+					send(map[string]any{"type": "settled", "agent": m.Agent, "turn": m.Turn, "status": "done"})
+				}
+			}()
 		case "close":
 		default:
 			h.fail("unexpected users line " + m.Type)
@@ -312,6 +354,10 @@ func (h *fakeHost) serveConn(c net.Conn) {
 type toolCall struct{ callID, name, arguments string }
 
 func (h *fakeHost) converse(text string) {
+	if strings.HasSuffix(h.url, "/v1/messages") {
+		h.converseMessages(text)
+		return
+	}
 	input := []any{map[string]any{
 		"type": "message", "role": "user",
 		"content": []any{map[string]any{"type": "input_text", "text": text}},
@@ -332,9 +378,13 @@ func (h *fakeHost) converse(text string) {
 		if h.fault == "wrong-id" {
 			id = "bogus"
 		}
+		output := "Bash succeeded. Exit code: 0.\nok"
+		if h.fault == "empty-result" {
+			output = ""
+		}
 		input = append(input,
 			map[string]any{"type": "function_call", "call_id": fc.callID, "name": fc.name, "arguments": fc.arguments},
-			map[string]any{"type": "function_call_output", "call_id": id, "output": "Bash succeeded. Exit code: 0.\nok"})
+			map[string]any{"type": "function_call_output", "call_id": id, "output": output})
 	}
 }
 
@@ -481,18 +531,21 @@ func handshake(t *testing.T, s *session, dir, fault string, agents int) *fakeHos
 }
 
 type callOut struct {
+	HTTP          string  `json:"http"`
 	Agent         int     `json:"agent"`
 	Turn          int     `json:"turn"`
 	Call          int     `json:"call"`
 	ResponseID    string  `json:"response_id"`
 	Kind          *string `json:"kind"`
 	Proof         string  `json:"proof"`
+	History       bool    `json:"history"`
 	ArgsNs        *int64  `json:"args_ns"`
 	DueNs         int64   `json:"due_ns"`
 	SentNs        int64   `json:"sent_ns"`
 	DoneDueNs     int64   `json:"done_due_ns"`
 	DoneFlushedNs int64   `json:"done_flushed_ns"`
 	DoneOutcome   string  `json:"done_outcome"`
+	ReceivedNs    int64   `json:"received_ns"`
 }
 
 type userOut struct {
@@ -502,9 +555,12 @@ type userOut struct {
 	ReadyNs     int64 `json:"ready_ns"`
 	SubmittedNs int64 `json:"submitted_ns"`
 	AcceptedNs  int64 `json:"accepted_ns"`
+	SettledNs   int64 `json:"settled_ns"`
+	History     bool  `json:"history"`
 }
 
 type runOut struct {
+	AuxCalls      int    `json:"aux_calls"`
 	Status        string `json:"status"`
 	PlanDigest    string `json:"plan_digest"`
 	HarnessDigest string `json:"harness_digest"`
@@ -513,7 +569,8 @@ type runOut struct {
 		Verdict string `json:"verdict"`
 	} `json:"health"`
 	Failure *struct {
-		Phase string `json:"phase"`
+		Phase  string `json:"phase"`
+		Reason string `json:"reason"`
 	} `json:"failure"`
 }
 
@@ -547,4 +604,197 @@ func readRun(t *testing.T, out string) runOut {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func TestRunImmediateTrailer(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("version %d", version), func(t *testing.T) {
+			dir := t.TempDir()
+			planDir := writePlan(t, dir, 1, 1, testSleep)
+			if version == 2 {
+				setHeader(t, planDir, map[string]any{"version": 2, "trailer": "immediate", "history_turns_parallel": 1})
+				addProof(t, planDir, "ok")
+			}
+			out := filepath.Join(dir, "out")
+			s := startSession(t, "--plan", planDir, "--harness", writeProfile(t, dir), "--out", out, "--cpus", "2")
+			fault := ""
+			if version == 2 {
+				fault = "settle"
+			}
+			handshake(t, s, dir, fault, 1)
+			s.expect("drained")
+			s.send(map[string]any{"type": "seal"})
+			s.expect("finished")
+			if code := s.end(); code != 0 {
+				t.Fatalf("exit %d; stderr: %s", code, s.stderr.String())
+			}
+			calls := readRows[callOut](t, filepath.Join(out, "calls.ndjson"))
+			if len(calls) != 2 {
+				t.Fatalf("%d call rows, want 2", len(calls))
+			}
+			for _, c := range calls {
+				finish := c.ReceivedNs + 3_000_000
+				if version == 2 && (c.DueNs != finish || c.DoneDueNs != finish) {
+					t.Errorf("due_ns %d, done_due_ns %d, want both %d", c.DueNs, c.DoneDueNs, finish)
+				}
+				if version == 1 && (c.DueNs >= finish || c.DoneDueNs != finish) {
+					t.Errorf("due_ns %d, done_due_ns %d, want due before and done at %d", c.DueNs, c.DoneDueNs, finish)
+				}
+				if c.DoneOutcome != "flushed" || c.SentNs < c.DueNs || c.DoneFlushedNs < c.SentNs {
+					t.Errorf("wrong terminal events %+v", c)
+				}
+			}
+		})
+	}
+}
+
+func TestRunSeedsHistory(t *testing.T) {
+	dir := t.TempDir()
+	planDir := writePlan(t, dir, 2, 1, testSleep)
+	setHeader(t, planDir, map[string]any{"version": 2, "trailer": "immediate", "history_turns_parallel": 1})
+	var rows []byte
+	for agent := range 2 {
+		for turn := range 3 {
+			row := map[string]any{"agent": agent, "turn": turn, "call": 0, "first_ns": 1_000_000,
+				"finish_ns": 3_000_000, "reply_bytes": 20, "action": nil, "prompt": fmt.Sprintf("a%d t%d", agent, turn)}
+			if turn < 2 {
+				row["history"] = true
+			} else {
+				row["offset_ns"] = 0
+			}
+			line, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows = append(append(rows, line...), '\n')
+		}
+	}
+	if err := os.WriteFile(filepath.Join(planDir, "steps.ndjson"), rows, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out")
+	s := startSession(t, "--plan", planDir, "--harness", writeProfile(t, dir), "--out", out, "--cpus", "2")
+	listening := s.expect("listening")
+	host := startFakeHost(t, dir, fmt.Sprint(listening["url"]), fmt.Sprint(listening["ca_file"]), "settle")
+	s.send(map[string]any{"type": "attach", "users": map[string]any{"socket": host.sock}})
+	s.expect("prepared")
+	s.send(map[string]any{"type": "go"})
+	if seeding := s.expect("seeding"); seeding["turns"] != float64(4) {
+		t.Fatalf("seeding = %v, want 4 turns", seeding)
+	}
+	start := int64(s.expect("started")["start_ns"].(float64))
+	s.expect("drained")
+	s.send(map[string]any{"type": "seal"})
+	s.expect("finished")
+	if code := s.end(); code != 0 {
+		t.Fatalf("exit %d; stderr: %s", code, s.stderr.String())
+	}
+	calls := readRows[callOut](t, filepath.Join(out, "calls.ndjson"))
+	users := readRows[userOut](t, filepath.Join(out, "users.ndjson"))
+	if len(calls) != 6 || len(users) != 6 {
+		t.Fatalf("%d call rows and %d user rows, want 6 and 6", len(calls), len(users))
+	}
+	var order []int
+	for _, c := range calls {
+		if c.History != (c.Turn < 2) {
+			t.Errorf("agent %d turn %d: history %v", c.Agent, c.Turn, c.History)
+		}
+		if c.History {
+			order = append(order, c.Agent)
+			if c.SentNs >= start {
+				t.Errorf("history call sent at %d, after start_ns %d", c.SentNs, start)
+			}
+		} else if c.ReceivedNs < start {
+			t.Errorf("timed call received at %d, before start_ns %d", c.ReceivedNs, start)
+		}
+	}
+	settled := map[[2]int]int64{}
+	for _, u := range users {
+		if u.SettledNs < u.AcceptedNs || u.History != (u.Turn < 2) {
+			t.Errorf("user row %+v", u)
+		}
+		if u.Turn == 1 && u.DueNs < settled[[2]int{u.Agent, 0}] {
+			t.Errorf("turn 1 due at %d, before turn 0 settled", u.DueNs)
+		}
+		settled[[2]int{u.Agent, u.Turn}] = u.SettledNs
+	}
+	if !slices.Equal(order, []int{0, 0, 1, 1}) {
+		t.Errorf("history calls by agent %v, want one agent at a time in order", order)
+	}
+}
+
+func setHeader(t *testing.T, planDir string, set map[string]any) {
+	t.Helper()
+	path := filepath.Join(planDir, "plan.json")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := map[string]any{}
+	if err := json.Unmarshal(b, &header); err != nil {
+		t.Fatal(err)
+	}
+	maps.Copy(header, set)
+	writeJSON(t, path, header)
+}
+
+func addProof(t *testing.T, planDir, proof string) {
+	t.Helper()
+	path := filepath.Join(planDir, "steps.ndjson")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = bytes.ReplaceAll(b, []byte(`"kind":"shell"`), []byte(`"kind":"shell","proof":"`+proof+`"`))
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLevelSnapshot(t *testing.T) {
+	kind := "shell"
+	row := func(agent, turn, call int, tool bool, received, sent int64) *callRow {
+		r := &callRow{Agent: agent, Turn: turn, Call: call}
+		if tool {
+			r.Kind = &kind
+		}
+		r.SentNs, r.ReceivedNs = sent, received
+		return r
+	}
+	l := newLevelRun(4)
+	for _, r := range []*callRow{
+		row(0, 0, 0, false, 10, 20),
+		row(1, 0, 0, true, 10, 90),
+		row(1, 0, 1, false, 150, 160),
+		row(2, 0, 0, true, 120, 130),
+		row(3, 0, 0, false, 180, 250),
+		row(3, 1, 0, false, 260, 270),
+	} {
+		l.received(r, r.ReceivedNs)
+	}
+	type got struct {
+		agent, call int
+		sent, next  int64
+		owed        string
+	}
+	look := func(begin, end int64) (out []got) {
+		rows, _ := l.snapshot(begin, end)
+		for _, r := range rows {
+			out = append(out, got{r.Agent, r.Call, r.SentNs, r.NextReceivedNs, r.Owed})
+		}
+		return out
+	}
+	want := []got{
+		{1, 0, 90, 150, ""},
+		{1, 1, 160, 0, ""},
+		{2, 0, 130, 0, "request"},
+		{3, 0, 0, 0, "reply"},
+	}
+	if rows := look(100, 200); !slices.Equal(rows, want) {
+		t.Errorf("first window %+v, want %+v", rows, want)
+	}
+	want = []got{{2, 0, 130, 0, "request"}, {3, 0, 250, 0, ""}, {3, 0, 270, 0, ""}}
+	if rows := look(200, 300); !slices.Equal(rows, want) {
+		t.Errorf("next window %+v, want %+v", rows, want)
+	}
 }

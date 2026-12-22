@@ -252,6 +252,7 @@ const Run = struct {
     bash_ready: ?bash.ReadySet = null,
     bash_groups: ?*bash_group_scan.Scanner = null,
     bash_scan: Reserved(bash_paths.Places) = .empty,
+    bash_pad: bash.LaunchPad = .unopened,
     slots: SlotTable = .{},
     slot_changes: u64 = 0,
     quiet_deadline_ns: u64 = std.math.maxInt(u64),
@@ -1289,6 +1290,8 @@ const ListingWork = struct {
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
     const parts = execution_state.attempts(shared.store, shared.probes, settings.background_after_ms);
     var run: Run = .{ .shared = shared, .settings = settings, .execution = execution_state, .custody = parts.custody, .lane_count = @intCast(shared.store.lanes().len) };
+    run.bash_pad = .init();
+    defer run.bash_pad.deinit();
     const mapped_workspace = pages.Mapped(Workspace).map() catch |err| {
         run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
         return;
@@ -2693,7 +2696,7 @@ fn takeBashGroupAnswers(run: *Run) bool {
         if (slot.* != .bash) continue;
         const awaited = slot.bash.execution.awaitedGroupCheck() orelse continue;
         if (!std.meta.eql(awaited, answer.check)) continue;
-        made_progress = changeBash(run, slot, bash.Execution.answerGroupCheck, .{answer.alone}) or made_progress;
+        made_progress = changeBash(run, slot, bash.Execution.answerGroupCheck, .{ answer.alone, std.Io.Clock.Timestamp.now(run.shared.io, .awake) }) or made_progress;
     }
     return made_progress;
 }
@@ -2727,9 +2730,10 @@ const BashGroupChecks = struct {
         if (self.len == 0) return false;
         var alone: [bash.group_check_batch]bool = undefined;
         bash.groupsAlone(self.checks[0..self.len], alone[0..self.len]);
+        const answered = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
         var made_progress = false;
         for (self.owners[0..self.len], alone[0..self.len]) |owner, is_alone| {
-            made_progress = changeBash(run, owner, bash.Execution.answerGroupCheck, .{is_alone}) or made_progress;
+            made_progress = changeBash(run, owner, bash.Execution.answerGroupCheck, .{ is_alone, answered }) or made_progress;
         }
         return made_progress;
     }
@@ -3412,6 +3416,7 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
         .prepared = prepared,
         .created = &created,
         .scan = &run.bash_scan.usable()[0],
+        .pad = &run.bash_pad,
         .refused = &refused,
     }, startBash)) {
         .started => {},
@@ -3455,7 +3460,7 @@ fn watchBash(command: *bash.Execution, set: bash.ReadySet, token: u32) void {
 fn startBash(context: anytype) !void {
     const bash_execution = context.shared.allocator.create(bash.Execution) catch return error.BashSpawnFailed;
     errdefer context.shared.allocator.destroy(bash_execution);
-    bash_execution.* = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.scan);
+    bash_execution.* = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.scan, context.pad);
     context.created.* = bash_execution;
 }
 
@@ -4777,6 +4782,7 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
         .answer_item_ordinal = validated.answer_item_ordinal,
         .answer_length = validated.answer_length,
         .answer_digest = validated.answer_digest,
+        .ending = validated.ending,
         .response_id = validated.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = answered.request_id,
@@ -6658,7 +6664,7 @@ test "cleanup publication follows complete execution retirement" {
     });
     var refused: bash.ArgumentSizes = .{};
     const bash_execution = try std.testing.allocator.create(bash.Execution);
-    bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places) catch |err| {
+    bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places, &.unopened) catch |err| {
         std.testing.allocator.destroy(bash_execution);
         return err;
     };
@@ -6790,7 +6796,7 @@ test "Bash leaves continuation to normal admission and releases both spills on l
         defer prepared.cleanup() catch unreachable;
         var refused: bash.ArgumentSizes = .{};
         const bash_execution = try std.testing.allocator.create(bash.Execution);
-        bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places) catch |err| {
+        bash_execution.* = prepared.launch(bash.default_facts, null, &refused, &test_places, &.unopened) catch |err| {
             std.testing.allocator.destroy(bash_execution);
             return err;
         };

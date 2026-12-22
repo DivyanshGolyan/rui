@@ -140,6 +140,7 @@ pub const Piece = union(enum) {
     literal: []const u8,
     content: struct { handle: u8, escape: Escape },
     base64: u8,
+    object: u8,
 };
 
 pub const max_pieces = 8;
@@ -159,6 +160,10 @@ pub const Pieces = struct {
 
     pub fn base64(self: *Pieces, handle: u8) void {
         self.push(.{ .base64 = handle });
+    }
+
+    pub fn object(self: *Pieces, handle: u8) void {
+        self.push(.{ .object = handle });
     }
 
     fn push(self: *Pieces, piece: Piece) void {
@@ -284,6 +289,7 @@ pub const Reason = enum(u8) {
     invalid_json_value,
     json_too_deep,
     reasoning_deadline_exceeded,
+    provider_output_limit,
 };
 
 pub fn reasonName(comptime reason: Reason) []const u8 {
@@ -399,7 +405,10 @@ pub const HostedCursor = struct {
     first: bool = true,
 };
 
+pub const Ending = enum { whole, length_limit };
+
 pub const Completed = struct {
+    ending: Ending,
     check: ?Reason,
     response_id: Range,
     served_model: ?Range,
