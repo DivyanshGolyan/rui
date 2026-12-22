@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -193,6 +194,30 @@ func planWith(t *testing.T, objs ...string) *Plan {
 		rows = append(rows, s)
 	}
 	return &Plan{Agents: [][]Step{rows}}
+}
+
+func TestToolDirectories(t *testing.T) {
+	work := filepath.Join(t.TempDir(), `a "quoted" folder`)
+	const shell = `{"kind":"shell","sleep_ns":0,"output_bytes":0}`
+	plan := planWith(t, shell, shell, "")
+	plan.Agents = append(plan.Agents, []Step{{Agent: 1, Action: mustAction(t, shell)}})
+	tool := Tool{Name: "bash", Arguments: `{"cwd":${agent_dir},"file":"${agent_dir|raw}/notes.txt"}`}
+	if err := plan.SetWorkDir(work); err != nil {
+		t.Fatal(err)
+	}
+	for agent, rows := range plan.Agents {
+		want := filepath.Join(work, fmt.Sprintf("agent-%d", agent))
+		for _, row := range rows {
+			if row.Action == nil {
+				continue
+			}
+			args, err := tool.Render(row.Action)
+			var got struct{ Cwd, File string }
+			if err != nil || json.Unmarshal([]byte(args), &got) != nil || got.Cwd != want || got.File != filepath.Join(want, "notes.txt") {
+				t.Errorf("agent %d: arguments %q, %v", agent, args, err)
+			}
+		}
+	}
 }
 
 func TestPlanCheck(t *testing.T) {
