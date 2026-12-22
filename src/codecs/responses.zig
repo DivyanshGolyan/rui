@@ -151,15 +151,40 @@ fn effortAtTop(effort: ?codec_abi.Effort) ?codec_abi.Effort {
 // turns it on and off on both the API and the Codex backend, which refuses a top-level clock tool.
 const persistent_on = "{\"type\":\"configuration_update\",\"reasoning\":{\"experimental\":{\"persistent\":{\"deadline\":\"24h\"}}},\"tools\":{\"add\":[{\"definition\":{\"type\":\"clock\"}}]}}";
 
-fn effortSwitch(in_force: ?codec_abi.Effort, next: codec_abi.Effort) ?[]const u8 {
+fn effortSwitch(in_force: ?codec_abi.Effort, next: codec_abi.Effort) []const u8 {
     return switch (next) {
-        .persistent => if (in_force == .persistent) null else persistent_on,
+        .persistent => persistent_on,
         inline else => |value| if (in_force == .persistent)
             "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"},\"tools\":{\"remove\":[{\"type\":\"clock\"}]}}"
         else
             "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"}}",
     };
 }
+
+const ReplayedSettings = struct {
+    reader: json.Reader = undefined,
+    scalar: json.Scalar = .{},
+    path: [3]?Field = @splat(null),
+    effort: ?codec_abi.Effort = null,
+
+    const Field = enum { reasoning, effort, experimental, persistent };
+
+    pub fn key(self: *ReplayedSettings, reader: *const json.Reader, depth: u8) void {
+        if (depth <= self.path.len) self.path[depth - 1] = std.meta.stringToEnum(Field, reader.text() orelse "");
+    }
+
+    pub fn begin(self: *ReplayedSettings, reader: *const json.Reader, _: json.Kind, depth: u8) void {
+        if (depth <= self.path.len and reader.inArray(depth)) self.path[depth - 1] = null;
+    }
+
+    pub fn end(self: *ReplayedSettings, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
+        if (self.path[0] != .reasoning) return;
+        if (depth == 2 and self.path[1] == .effort and kind == .string)
+            self.effort = std.meta.stringToEnum(codec_abi.Effort, reader.text() orelse "");
+        if (depth == 3 and self.path[1] == .experimental and self.path[2] == .persistent and kind == .object)
+            self.effort = .persistent;
+    }
+};
 
 pub const Encoder = struct {
     offered_clock: bool = false,
@@ -171,6 +196,20 @@ pub const Encoder = struct {
     summarize: bool = false,
 
     input_part_comma: bool = false,
+    replay: ?ReplayedSettings = null,
+
+    pub fn replayContent(self: *Encoder, bytes: []const u8, last: bool) json.Error!void {
+        const settings = &(self.replay orelse return);
+        const reader = &settings.reader;
+        if (reader.offset == 0) try reader.push(&settings.scalar, '{', settings);
+        for (bytes) |byte| try reader.push(&settings.scalar, byte, settings);
+        if (last) {
+            try reader.push(&settings.scalar, '}', settings);
+            try reader.finish(&settings.scalar);
+            if (settings.effort) |effort| self.carry.effort = effort;
+            self.replay = null;
+        }
+    }
 
     pub fn encodeItem(self: *Encoder, header: *const ItemHeader, out: *Pieces) error{Declined}!void {
         out.len = 0;
@@ -223,7 +262,13 @@ pub const Encoder = struct {
                     .reasoning_deadline => out.literal("{\"type\":\"reasoning_deadline\""),
                     .current_time_reminder => out.literal("{\"type\":\"current_time_reminder\""),
                     .clock_call => out.literal("{\"type\":\"clock_call\""),
-                    .configuration_update => out.literal("{\"type\":\"configuration_update\""),
+                    .configuration_update => {
+                        out.literal("{\"type\":\"configuration_update\"");
+                        if (self.carry.version.carriesEffort()) {
+                            self.replay = .{};
+                            self.replay.?.reader.init();
+                        }
+                    },
                     .clock_call_output => out.literal("{\"type\":\"clock_call_output\""),
                     .message => out.literal(switch (output.phase) {
                         .unphased => "{\"type\":\"message\",\"role\":\"assistant\"",
@@ -320,7 +365,7 @@ pub const Encoder = struct {
             },
             .image_message_close, .image_tool_close => out.literal("]}"),
             .operation => |effort| try self.operationEffort(effort, out),
-            .effort_update => |effort| if (self.carry.version.carriesEffort()) try self.changeEffort(effort, out) else try self.operationEffort(effort, out),
+            .effort_update => |effort| try self.operationEffort(effort, out),
             .declare_open => {
                 if (!self.carry.version.declaresTools()) return error.Declined;
                 try self.moveInput(out, .item);
@@ -409,11 +454,7 @@ pub const Encoder = struct {
         }
         if (std.meta.eql(effort, self.carry.effort)) return;
         if (!version.carriesEffort() and self.carry.effort == null and effort != .persistent) return;
-        try self.changeEffort(effort orelse return error.Declined, out);
-    }
-
-    fn changeEffort(self: *Encoder, effort: codec_abi.Effort, out: *Pieces) error{Declined}!void {
-        const item = effortSwitch(self.carry.effort, effort) orelse return;
+        const item = effortSwitch(self.carry.effort, effort orelse return error.Declined);
         try self.moveInput(out, .item);
         out.literal(item);
         self.carry.effort = effort;
@@ -818,8 +859,11 @@ fn valueEnd(reader: *const json.Reader, kind: json.Kind) u64 {
 const max_word_bytes = 256;
 
 const Judge = struct {
-    clock_offered: bool = false,
-    operation: codec_abi.Operation,
+    clock_offered: bool,
+    source: enum { assistant_response, compaction, terminal },
+    base: u64,
+    id: ?Range,
+    call: [3]Range,
     frames: [max_frames]Frame,
     values: [values_count]Value,
     depth: u8,
@@ -1076,8 +1120,14 @@ const Judge = struct {
         };
     }
 
-    fn reset(self: *Judge, operation: codec_abi.Operation) void {
-        self.operation = operation;
+    fn reset(self: *Judge, operation: ?codec_abi.Operation) void {
+        self.source = if (operation) |op| switch (op) {
+            .assistant_response => .assistant_response,
+            .compaction => .compaction,
+        } else .terminal;
+        self.base = 0;
+        self.id = null;
+        self.call = @splat(.{ .start = 0, .length = 0 });
         self.clock_offered = false;
         self.depth = 0;
         self.ignored = 0;
@@ -1086,7 +1136,7 @@ const Judge = struct {
         self.cut = false;
     }
 
-    fn key(self: *Judge, reader: *const json.Reader) void {
+    pub fn key(self: *Judge, reader: *const json.Reader, _: u8) void {
         if (self.ignored != 0) return;
         const frame = &self.frames[self.depth - 1];
         const name = std.meta.stringToEnum(Name, reader.text() orelse "") orelse {
@@ -1096,7 +1146,7 @@ const Judge = struct {
         frame.key = if (@backingInt(name) < frame.fields.len) name else null;
     }
 
-    fn begin(self: *Judge, kind: json.Kind) void {
+    pub fn begin(self: *Judge, _: *const json.Reader, kind: json.Kind, _: u8) void {
         if (kind != .object and kind != .array) return;
         if (self.ignored != 0) {
             self.ignored += 1;
@@ -1119,7 +1169,18 @@ const Judge = struct {
         self.depth += 1;
     }
 
-    fn end(self: *Judge, reader: *const json.Reader, kind: json.Kind) void {
+    pub fn end(self: *Judge, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
+        if (depth == 1 and kind == .string) {
+            var range = reader.string();
+            range.start += self.base;
+            if (self.frames[0].key) |name| switch (name) {
+                .id => self.id = range,
+                .name => self.call[0] = range,
+                .call_id => self.call[1] = range,
+                .arguments => self.call[2] = range,
+                else => {},
+            };
+        }
         switch (kind) {
             .object, .array => {
                 if (self.ignored != 0) {
@@ -1238,19 +1299,24 @@ const Judge = struct {
         };
     }
 
+    fn identity(self: *const Judge) Incompatibility!codec_abi.OutputKind {
+        const item = Rules(item_fields){ .frame = &self.frames[0] };
+        const kind = (try item.word(.type)).itemKind() orelse return error.UnsupportedItemType;
+        const id = try item.get(.id);
+        if (kind != .configuration_update or (id.shape != .absent and id.shape != .null_value)) try item.identity(.id);
+        return kind;
+    }
+
     fn judge(self: *Judge, frame: *const Frame, result: *Value) Incompatibility!void {
         switch (frame.kind) {
             .item => {
                 const item = Rules(item_fields){ .frame = frame };
-                _ = try item.word(.type);
+                const kind = try self.identity();
                 const metadata = try item.get(.internal_chat_message_metadata_passthrough);
                 if (metadata.shape != .absent) {
                     if (metadata.shape != .object) return error.UnexpectedJsonDelimiter;
                     if (metadata.failure) |err| return err;
                 }
-                const kind = (try item.get(.type)).itemKind() orelse return error.UnsupportedItemType;
-                const id = try item.get(.id);
-                if (kind != .configuration_update or (id.shape != .absent and id.shape != .null_value)) try item.identity(.id);
                 self.item_kind = kind;
                 switch (kind) {
                     .reasoning => {
@@ -1263,13 +1329,13 @@ const Judge = struct {
                     },
                     .compaction => {
                         const rules = Rules(kindFields(.compaction)){ .frame = frame };
-                        if (self.operation != .compaction) return error.UnsupportedProviderOutput;
+                        if (self.source != .compaction) return error.UnsupportedProviderOutput;
                         try rules.completed();
                         try rules.encrypted(true);
                     },
                     .web_search_call => {
                         const rules = Rules(kindFields(.web_search_call)){ .frame = frame };
-                        if (self.operation == .compaction) return error.UnsupportedProviderOutput;
+                        if (self.source == .compaction) return error.UnsupportedProviderOutput;
                         const status = try rules.get(.status);
                         if (status.shape != .absent and !(try rules.word(.status)).is(.completed) and !status.is(.failed)) return error.UnsupportedItemStatus;
                         try rules.encrypted(false);
@@ -1277,7 +1343,7 @@ const Judge = struct {
                     .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => try item.completed(),
                     .function_call => {
                         const rules = Rules(kindFields(.function_call)){ .frame = frame };
-                        if (self.operation == .compaction) return error.UnsupportedProviderOutput;
+                        if (self.source == .compaction) return error.UnsupportedProviderOutput;
                         self.cut = try rules.completedOrCut();
                         const caller = try rules.get(.caller);
                         switch (caller.shape) {
@@ -1306,7 +1372,9 @@ const Judge = struct {
                     .message => {
                         const rules = Rules(kindFields(.message)){ .frame = frame };
                         self.cut = try rules.completedOrCut();
-                        if (!(try rules.word(.role)).is(.assistant)) return error.UnsupportedMessageRole;
+                        if (self.source != .terminal or (try rules.get(.role)).shape != .absent) {
+                            if (!(try rules.word(.role)).is(.assistant)) return error.UnsupportedMessageRole;
+                        }
                         const phase = try rules.get(.phase);
                         if (phase.shape != .absent and phase.shape != .null_value) {
                             _ = try rules.word(.phase);
@@ -1368,15 +1436,13 @@ const Judge = struct {
 
 const EventType = enum { added, done, completed, error_event, failed, incomplete, unsupported, other };
 
-const Key = enum { type, output_index, item, response, code, @"error", message, detail, resets_at, status, id, model, output, usage, incomplete_details, reason, input_tokens, output_tokens, input_tokens_details, cached_tokens, cache_write_tokens, phase, name, call_id, arguments, element, other };
+const Key = enum { type, output_index, item, response, code, @"error", message, detail, resets_at, status, id, model, output, usage, incomplete_details, reason, input_tokens, output_tokens, input_tokens_details, cached_tokens, cache_write_tokens, element, other };
 
 const EventKey = enum { type, output_index, item, response, code, @"error", message, detail, resets_at };
 const ReportKey = enum { code, type, message, detail, resets_at };
 const ResponseKey = enum { status, id, model, output, usage, @"error", incomplete_details };
 const UsageKey = enum { input_tokens, output_tokens, input_tokens_details };
 const DetailKey = enum { cached_tokens, cache_write_tokens };
-const ItemKey = enum { type, id, phase, name, call_id, arguments, content };
-const ItemFields = std.enums.EnumArray(ItemKey, Named);
 
 fn subset(comptime T: type, key: Key) ?T {
     const table = comptime table: {
@@ -1444,36 +1510,7 @@ const Named = struct {
         if (member.shape != .number) return null;
         return json.plainCount(member.digits, member.integer);
     }
-
-    fn walked(self: *Named, key: ItemKey, data: []const u8, start: usize, value: json.Value) void {
-        self.count +|= 1;
-        self.shape = switch (data[start]) {
-            '"' => .string,
-            '{' => .object,
-            '[' => .array,
-            't' => .true_value,
-            'f' => .false_value,
-            'n' => .null_value,
-            else => .number,
-        };
-        self.range = value.string orelse .{ .start = start, .length = value.end - start };
-        if (key != .type and key != .id) return;
-        const contents = value.string orelse return;
-        var text: json.Text = .{ .length = 0 };
-        json.decode(slice(data, contents), &text);
-        self.decoded = text.length;
-        self.word = std.meta.stringToEnum(Word, text.slice() orelse "");
-    }
 };
-
-fn identity(item_type: *const Named, id: *const Named) Failure!struct { kind: codec_abi.OutputKind, id: ?Range } {
-    const kind = Word.kind(try (try item_type.required()).compared()) orelse return error.UnsupportedItemType;
-    if (kind == .configuration_update and (try id.get() == null or id.shape == .null_value)) return .{ .kind = kind, .id = null };
-    const named = try id.required();
-    if (named.shape != .string) return error.ExpectedJsonString;
-    if (named.decoded == 0) return error.EmptyProviderIdentity;
-    return .{ .kind = kind, .id = named.range };
-}
 
 pub const Stream = struct {
     clock_offered: bool = false,
@@ -1507,7 +1544,6 @@ pub const InterpretScratch = struct {
     response: std.enums.EnumArray(ResponseKey, Named),
     response_error: std.enums.EnumArray(ReportKey, Named),
     details_reason: Named,
-    item: ItemFields,
     usage: std.enums.EnumArray(UsageKey, Named),
     details: std.enums.EnumArray(DetailKey, Named),
     judge: Judge,
@@ -1517,7 +1553,7 @@ pub const InterpretScratch = struct {
         self.type = null;
         self.path = @splat(.other);
         self.in_item = false;
-        inline for (.{ &self.outer.values, &self.nested.values, &self.response.values, &self.response_error.values, &self.item.values, &self.usage.values, &self.details.values }) |values| {
+        inline for (.{ &self.outer.values, &self.nested.values, &self.response.values, &self.response_error.values, &self.usage.values, &self.details.values }) |values| {
             for (values) |*member| member.count = 0;
         }
         self.details_reason.count = 0;
@@ -1527,7 +1563,7 @@ pub const InterpretScratch = struct {
 
     pub fn key(self: *InterpretScratch, reader: *const json.Reader, depth: u8) void {
         if (depth < self.path.len) self.path[depth] = std.meta.stringToEnum(Key, reader.text() orelse "") orelse .other;
-        if (depth >= 2 and self.in_item) self.judge.key(reader);
+        if (depth >= 2 and self.in_item) self.judge.key(reader, depth - 1);
     }
 
     pub fn begin(self: *InterpretScratch, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
@@ -1536,8 +1572,7 @@ pub const InterpretScratch = struct {
         const path = self.path;
         if (path[1] == .item and depth >= 2) {
             if (!self.in_item) return;
-            self.judge.begin(kind);
-            if (depth == 2) if (subset(ItemKey, path[2])) |name| self.item.getPtr(name).begin(reader);
+            self.judge.begin(reader, kind, depth - 1);
             return;
         }
         switch (depth) {
@@ -1547,7 +1582,7 @@ pub const InterpretScratch = struct {
                 member.begin(reader);
                 if (outer == .item and member.count == 1) {
                     self.in_item = true;
-                    self.judge.begin(kind);
+                    self.judge.begin(reader, kind, 0);
                 }
             },
             2 => if (path[1] == .@"error") {
@@ -1573,8 +1608,7 @@ pub const InterpretScratch = struct {
         const path = self.path;
         if (path[1] == .item and depth >= 2) {
             if (!self.in_item) return;
-            if (depth == 2) if (subset(ItemKey, path[2])) |name| self.item.getPtr(name).end(reader, kind);
-            self.judge.end(reader, kind);
+            self.judge.end(reader, kind, depth - 1);
             return;
         }
         switch (depth) {
@@ -1588,7 +1622,7 @@ pub const InterpretScratch = struct {
                         self.type = eventType(reader);
                     },
                     .item => {
-                        self.judge.end(reader, kind);
+                        self.judge.end(reader, kind, 0);
                         self.in_item = false;
                     },
                     else => {},
@@ -1704,48 +1738,35 @@ fn addedItem(scratch: *const InterpretScratch, at: *codec_abi.At) Failure!Verdic
     at.* = .{ .stage = .event, .output_index = output_index };
     const item = try scratch.outer.getPtrConst(.item).required();
     if (item.shape != .object) return error.UnexpectedJsonDelimiter;
-    const announced = try identity(scratch.item.getPtrConst(.type), scratch.item.getPtrConst(.id));
-    return .{ .added = .{ .kind = announced.kind, .id = announced.id } };
-}
-
-fn callRanges(members: *const ItemFields) ?[3]Range {
-    var call: [3]Range = undefined;
-    for (&call, [_]ItemKey{ .name, .call_id, .arguments }) |*range, name| {
-        const field = members.getPtrConst(name);
-        if (field.count != 1 or field.shape != .string) return null;
-        range.* = field.range;
-    }
-    return call;
+    return .{ .added = .{ .kind = try scratch.judge.identity(), .id = scratch.judge.id } };
 }
 
 fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At) Failure!Verdict {
     const output_index = try outputIndex(scratch);
     at.* = .{ .stage = .item, .output_index = output_index };
     const item = try scratch.outer.getPtrConst(.item).required();
-    const judge = &scratch.judge;
-    const omit_reasoning_text = try judge.verdict();
-    const kind = judge.item_kind.?;
-    const members = &scratch.item;
-    const id = members.getPtrConst(.id);
-    const phase_member = members.getPtrConst(.phase);
-    const phase: codec_abi.Phase = if (kind != .message or phase_member.count == 0 or phase_member.shape != .string) .unphased else if (phase_member.word == .commentary) .commentary else if (phase_member.word == .final_answer) .final_answer else .unphased;
-    stream.cut_item = stream.cut_item or judge.cut;
-    return .{
-        .item = .{
-            .kind = kind,
-            .phase = phase,
-            .answer_phase = judge.answerPhase(),
-            .omit_reasoning_text = omit_reasoning_text,
-            .whole = item.range,
-            .id = if (id.count == 1 and id.shape == .string) id.range else null,
-            .call = if (kind == .function_call) callRanges(members).? else @splat(.{ .start = 0, .length = 0 }),
-            .members = .{ .offset = item.range.start, .omit_bag = kind == .reasoning and judge.frames[0].lookup(.encrypted_content).length == 0, .scope = .item, .kind = kind, .phase = phase, .array = .none, .text = .{ .start = 0, .length = 0 } },
-        },
-    };
+    const decoded = try decodedItem(&scratch.judge, item.range);
+    stream.cut_item = stream.cut_item or decoded.cut;
+    return .{ .item = decoded };
 }
 
-fn outputCursor(offset: u64, array: codec_abi.PartArray) codec_abi.Cursor {
-    return .{ .offset = offset, .scope = .output, .kind = .message, .phase = .unphased, .array = array, .text = .{ .start = 0, .length = 0 } };
+fn decodedItem(judge: *const Judge, whole: Range) Failure!codec_abi.OutputItem {
+    const omit_reasoning_text = try judge.verdict();
+    const kind = judge.item_kind.?;
+    const phase = judge.frames[0].lookup(.phase);
+    const answer_phase = judge.answerPhase();
+    const replay_phase: codec_abi.Phase = if (phase.is(.partial_answer)) .unphased else answer_phase;
+    return .{
+        .kind = kind,
+        .phase = replay_phase,
+        .answer_phase = answer_phase,
+        .cut = judge.cut,
+        .omit_reasoning_text = omit_reasoning_text,
+        .whole = whole,
+        .id = judge.id,
+        .call = judge.call,
+        .members = .{ .offset = whole.start, .omit_bag = kind == .reasoning and judge.frames[0].lookup(.encrypted_content).length == 0, .scope = .item, .kind = kind, .phase = replay_phase, .array = .none, .text = .{ .start = 0, .length = 0 } },
+    };
 }
 
 fn completedResponse(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At, ending: codec_abi.Ending) Failure!Verdict {
@@ -1757,7 +1778,7 @@ fn completedResponse(stream: *Stream, scratch: *const InterpretScratch, at: *cod
         .check = null,
         .response_id = .{ .start = 0, .length = 0 },
         .served_model = null,
-        .output = outputCursor(0, .none),
+        .output = .{ .offset = 0, .scope = .output, .kind = .message, .phase = .unphased, .array = .none, .text = .{ .start = 0, .length = 0 } },
         .usage = .absent,
     };
     responseCheck(scratch, &completed) catch |err| {
@@ -1889,7 +1910,7 @@ fn incompleteReason(scratch: *const InterpretScratch) ?Word {
     return reason.compared() catch null;
 }
 
-pub fn nextMember(data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member {
+pub fn nextMember(version: Version, data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member {
     while (true) switch (cursor.scope) {
         .item => {
             const member = nextKey(data, &cursor.offset) orelse return null;
@@ -1930,12 +1951,8 @@ pub fn nextMember(data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member
         },
         .output => {
             const start = nextElement(data, &cursor.offset) orelse return null;
-            if (cursor.array == .content) {
-                const part = partOf(data, start, .message, .content) orelse return .{ .terminal_failed = .contradictory_provider_output };
-                cursor.offset = part.end;
-                return .{ .part = .{ .array = .content, .kind = part.kind, .text = part.text } };
-            }
-            return terminalOf(data, start, &cursor.offset) catch |err| .{ .terminal_failed = reasonOf(err) };
+            cursor.offset = json.valueEnd(data, @intCast(start));
+            return terminalOf(version, data, .{ .start = start, .length = cursor.offset - start }) catch |err| .{ .terminal_failed = reasonOf(err) };
         },
     };
 }
@@ -2087,7 +2104,7 @@ pub fn nextHostedTarget(data: []const u8, call: *const codec_abi.HostedCall, cur
     };
 }
 
-fn partOf(data: []const u8, start: u64, kind: codec_abi.OutputKind, array: codec_abi.PartArray) ?struct { kind: codec_abi.PartKind, text: Range, member: Range, end: u64 } {
+fn partOf(data: []const u8, start: u64, kind: codec_abi.OutputKind, array: codec_abi.PartArray) ?struct { kind: codec_abi.PartKind, text: Range, member: Range } {
     if (data[@intCast(start)] != '{') return null;
     const Text = struct { contents: ?Range = null, member: Range = .{ .start = 0, .length = 0 } };
     var word: ?Word = null;
@@ -2109,7 +2126,7 @@ fn partOf(data: []const u8, start: u64, kind: codec_abi.OutputKind, array: codec
     }
     const part = partKind(kind, array, word) orelse return null;
     const chosen = if (part == .refusal) refusal else text;
-    return .{ .kind = part, .text = chosen.contents orelse return null, .member = chosen.member, .end = offset };
+    return .{ .kind = part, .text = chosen.contents orelse return null, .member = chosen.member };
 }
 
 fn partKind(kind: codec_abi.OutputKind, array: codec_abi.PartArray, word: ?Word) ?codec_abi.PartKind {
@@ -2125,26 +2142,21 @@ fn partKind(kind: codec_abi.OutputKind, array: codec_abi.PartArray, word: ?Word)
     };
 }
 
-fn terminalOf(data: []const u8, start: u64, offset: *u64) Failure!codec_abi.Member {
-    if (data[@intCast(start)] != '{') {
-        offset.* = json.valueEnd(data, @intCast(start));
-        return error.UnexpectedJsonDelimiter;
-    }
-    var found: ItemFields = .initFill(.{});
-    offset.* = start;
-    while (nextKey(data, offset)) |member| {
-        const value = json.valueAt(data, @intCast(member.value));
-        offset.* = value.end;
-        const name = json.decodedTag(@TypeOf(found).Key, slice(data, member.key)) orelse continue;
-        found.getPtr(name).walked(name, data, @intCast(member.value), value);
-    }
-    const named = try identity(found.getPtrConst(.type), found.getPtrConst(.id));
-    const content = found.getPtrConst(.content);
+noinline fn terminalOf(version: Version, data: []const u8, whole: Range) Failure!codec_abi.Member {
+    var judge: Judge = undefined;
+    judge.reset(null);
+    judge.base = whole.start;
+    judge.clock_offered = version.codec().clientClock();
+    var reader: json.Reader = undefined;
+    try reader.read(slice(data, whole), &judge);
+    const kind = try judge.identity();
     return .{ .terminal = .{
-        .kind = named.kind,
-        .id = named.id,
-        .call = if (named.kind == .function_call) callRanges(&found) else null,
-        .parts = if (named.kind == .message and content.count == 1 and content.shape == .array) outputCursor(content.range.start, .content) else null,
+        .kind = kind,
+        .id = judge.id,
+        .decoded = switch (kind) {
+            .message, .function_call => decodedItem(&judge, whole) catch error.ContradictoryProviderOutput,
+            else => null,
+        },
     } };
 }
 
@@ -2471,7 +2483,7 @@ fn describeForTesting(events: []const []const u8, scratch: *InterpretScratch, ou
         }
         if (walk) |start| {
             var cursor = start;
-            while (nextMember(data, &cursor)) |member| switch (member) {
+            while (nextMember(.two, data, &cursor)) |member| switch (member) {
                 .bag => |range| try out.print("  bag {s}\n", .{data[@intCast(range.start)..][0..@intCast(range.length)]}),
                 .part => |part| try out.print("  part {t} {t} {s}\n", .{ part.array, part.kind, data[@intCast(part.text.start)..][0..@intCast(part.text.length)] }),
                 .part_end => try out.print("  part_end\n", .{}),

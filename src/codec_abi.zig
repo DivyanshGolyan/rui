@@ -382,6 +382,7 @@ pub const OutputItem = struct {
     kind: OutputKind,
     phase: Phase,
     answer_phase: Phase,
+    cut: bool = false,
     omit_reasoning_text: bool,
     whole: Range,
     id: ?Range,
@@ -444,7 +445,7 @@ pub const Member = union(enum) {
     bag: Range,
     part: struct { array: PartArray, kind: PartKind, text: Range },
     part_end,
-    terminal: struct { kind: OutputKind, id: ?Range, call: ?[3]Range, parts: ?Cursor },
+    terminal: struct { kind: OutputKind, id: ?Range, decoded: error{ContradictoryProviderOutput}!?OutputItem },
     terminal_failed: Reason,
 };
 

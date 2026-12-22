@@ -41,7 +41,9 @@ fn Responses(comptime version: responses.Version) type {
         }
         pub const normalize = responses.normalize;
         pub const interpretEvent = responses.interpretEvent;
-        pub const nextMember = responses.nextMember;
+        pub fn nextMember(data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member {
+            return responses.nextMember(version, data, cursor);
+        }
         pub const hostedCall = responses.hostedCall;
         pub const nextHostedTarget = responses.nextHostedTarget;
         pub const finish = responses.finish;
@@ -185,6 +187,14 @@ pub fn encodeItem(encoder: *Encoder, header: *const codec_abi.ItemHeader, out: *
     return switch (encoder.*) {
         inline else => |*state| state.encodeItem(header, out),
     };
+}
+
+pub fn replayContent(encoder: *Encoder, bytes: []const u8, last: bool) error{CodecDeclined}!void {
+    switch (encoder.*) {
+        inline else => |*state| if (@hasDecl(@TypeOf(state.*), "replayContent")) {
+            state.replayContent(bytes, last) catch return error.CodecDeclined;
+        },
+    }
 }
 
 pub fn requestHeaders(codec: Codec, settings: *const codec_abi.Settings, out: *codec_abi.Headers) void {
