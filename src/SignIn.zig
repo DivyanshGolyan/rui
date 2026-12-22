@@ -234,9 +234,8 @@ fn runAttempt(self: *Self) !Published {
         },
         .key, .existing, .recheck => switch (frozen.setup) {
             .account => if (!publish()) return error.LoginInterrupted,
-            .reuse => |expected| {
-                const inspected = try host_start.openAiForm(init_, store);
-                if (!inspected.reusable or !std.meta.eql(expected, inspected.revision)) return error.ConnectionSuperseded;
+            .reuse => {
+                if (!(try host_start.openAiForm(init_, store)).reusable) return error.ConnectionSuperseded;
                 if (!publish()) return error.LoginInterrupted;
             },
             .save => |save| {
@@ -278,7 +277,7 @@ fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published 
             break :save if (preferences.update(home, receipt.defaults(), &readiness)) |_| {} else |err| err;
         },
     };
-    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent), .connection = connection };
+    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent), .connection = connection, .guided_key = frozen.setup != .account };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
     std.debug.assert(self.task.thread == null);
@@ -472,7 +471,7 @@ fn freezeForm(self: *Self) !bool {
     var intent: selection.Intent = .{ .store = if (self.target.slice().len == 0) self.selectors.store else self.target.slice(), .model = model };
     if (key.len == 0) {
         intent.provider = "openai";
-        self.run.frozen = .{ .set_default = false, .intent = intent, .setup = .{ .reuse = form.openai.revision } };
+        self.run.frozen = .{ .set_default = false, .intent = intent, .setup = .reuse };
         return true;
     }
     const change: host_start.ConnectionChange = switch (self.state.destination) {
@@ -1790,7 +1789,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
             @memcpy(launch.startup_bytes[0..marker.len], marker);
             launch.startup_len = marker.len;
         }
-        var page: Self = .{ .init = init_, .state = .{ .page = .{ .saving = .existing } }, .run = .{ .outcome = .{ .published = .{ .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {}, .activation = if (case == .activation_error) error.HostReadinessUnconfirmed else answer, .connection = if (case == .pending) .{ .committed = testingReceipt() } else null } } } };
+        var page: Self = .{ .init = init_, .state = .{ .page = .{ .saving = .existing } }, .run = .{ .outcome = .{ .published = .{ .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {}, .activation = if (case == .activation_error) error.HostReadinessUnconfirmed else answer, .guided_key = case == .pending, .connection = if (case == .pending) .{ .committed = testingReceipt() } else null } } } };
         const form = try page.ensureForm();
         @memset(&form.key_bank, 's');
         try page.task.start(init_.io, &page, Worker.finish);
@@ -2372,7 +2371,7 @@ test "Sign-in pending and uncertain API receipts survive replacement by a ChatGP
         activation.launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } };
         page.attempt = .key;
         page.state = .{ .page = .{ .saving = .key } };
-        page.run.outcome = .{ .published = .{ .defaults = {}, .activation = activation, .connection = if (uncertain) .{ .unconfirmed = .{ .receipt = testingReceipt(), .cause = error.DirectorySyncFailed } } else .{ .committed = testingReceipt() } } };
+        page.run.outcome = .{ .published = .{ .defaults = {}, .activation = activation, .guided_key = true, .connection = if (uncertain) .{ .unconfirmed = .{ .receipt = testingReceipt(), .cause = error.DirectorySyncFailed } } else .{ .committed = testingReceipt() } } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .pending and page.run.saved != null);
         try page.stageReceipt(null);
@@ -2409,7 +2408,7 @@ test "Sign-in API form setup retains inspect and map causes across recovery with
     }
 }
 
-test "Sign-in refuses a stale connection with a blank or pasted key and reloads after join" {
+test "Sign-in reuses the current working OpenAI source but only edits the revision shown" {
     const Hooks = struct {
         var activations: std.atomic.Value(u32) = .init(0);
         fn activate(init_: std.process.Init, _: selection.Intent) !Activation {
@@ -2417,7 +2416,8 @@ test "Sign-in refuses a stale connection with a blank or pasted key and reloads 
             return testingActivation(init_);
         }
     };
-    for ([_]bool{ false, true }) |paste| {
+    const Change = enum { label, source, gateway, unusable };
+    for (std.enums.values(Change)) |change| for ([_]bool{ false, true }) |paste| {
         var rig: BrowserRig = undefined;
         try rig.open();
         defer rig.close();
@@ -2432,23 +2432,37 @@ test "Sign-in refuses a stale connection with a blank or pasted key and reloads 
         try rig.send("\t\r");
         try std.testing.expect(page.state.page == .api and page.form.?.value.openai.reusable);
         if (paste) try rig.send("replacement-key");
-        const other = try host_start.editSavedConnection(page.init.?, store, first.committed.name, .{ .edit = .{ .expected = first.committed.expected.entry, .patch = .{ .label = "Another label" } } }, &failure);
+        const patch: host_start.ConnectionPatch = switch (change) {
+            .label => .{ .label = "Another label" },
+            .source => .{ .credential = .{ .pasted_key = "another-key" } },
+            .gateway => .{ .base_url = "https://gateway.example/v1" },
+            .unusable => .{ .credential = .{ .environment = "MISSING_KEY" } },
+        };
+        const other = try host_start.editSavedConnection(page.init.?, store, first.committed.name, .{ .edit = .{ .expected = first.committed.expected.entry, .patch = patch } }, &failure);
         page.state.focus = .connect;
         try rig.send("\r");
         try rig.wait(testingCompleted);
         try page.advance(&rig.ctx);
+        const saved = try host_start.inspectSavedConnections(page.init.?, store, &failure);
+        try std.testing.expectEqual(other.committed.expected.entry, saved.slice()[0].revision);
+        const reusable = change == .label or change == .source;
+        if (!paste and reusable) {
+            try std.testing.expect(page.state.page == .connected and page.run.saved == null);
+            try std.testing.expectEqual(@as(u32, 1), Hooks.activations.load(.monotonic));
+            continue;
+        }
         try std.testing.expect(page.task.thread == null and page.form == null and page.run.frozen == null and page.run.saved == null);
         try std.testing.expect(page.state.page == .failed and page.state.page.failed.failure == .superseded and page.state.page.failed.retry == .key);
         try std.testing.expectEqual(@as(u32, 0), Hooks.activations.load(.monotonic));
         try rig.send("\r");
         try std.testing.expect(page.state.page == .api and page.form != null);
-        try std.testing.expectEqual(other.committed.expected.entry, page.form.?.value.openai.revision.?);
-        try std.testing.expect(page.form.?.value.openai.reusable);
+        if (change == .gateway) try std.testing.expect(page.form.?.value.openai.revision == null) else try std.testing.expectEqual(other.committed.expected.entry, page.form.?.value.openai.revision.?);
+        try std.testing.expectEqual(reusable, page.form.?.value.openai.reusable);
         var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
         try std.testing.expectError(error.ConnectionSuperseded, page.stopTo(&report.writer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "ConnectionSuperseded"));
         try std.testing.expectEqual(@as(u32, 0), Hooks.activations.load(.monotonic));
-    }
+    };
 }
 
 test "Sign-in matching recheck keeps original uncertainty authority and never activates before confirmed durability" {
@@ -2714,12 +2728,14 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         const Saved = enum { none, standard, gateway, messages, keyless };
         const Choice = enum { openai, custom, reuse };
         var activated: ?Activation = null;
+        var adopted: bool = false;
 
         fn activate(_: std.process.Init, intent: selection.Intent) !Activation {
             var answer: Activation = .{ .binding = .{}, .store = .{} };
             try answer.binding.provider.set(intent.provider.?);
             try answer.binding.model.set(intent.model.?);
             try answer.store.set(intent.store.?);
+            answer.launch = .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = adopted } } };
             activated = answer;
             return answer;
         }
@@ -2780,6 +2796,7 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
             else => "openai",
         };
         Fixture.activated = null;
+        Fixture.adopted = prior == .standard;
         page.activate = Fixture.activate;
         try rig.send(if (custom) "\t\t\t\r" else "\t\r");
         const text = try testingText(try testingDraw(page, alloc, 90, 28), alloc);
@@ -2789,12 +2806,27 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         try rig.send("\tchosen-model\t\r");
         try rig.wait(testingCompleted);
         try page.advance(&rig.ctx);
+        if (Fixture.adopted) {
+            for ([_]bool{ true, false }) |adopted| {
+                try std.testing.expect(page.state.page == .pending);
+                Fixture.adopted = adopted;
+                Fixture.activated = null;
+                try rig.send("\r");
+                try rig.wait(testingCompleted);
+                try page.advance(&rig.ctx);
+                try std.testing.expect(Fixture.activated != null);
+            }
+        }
         try std.testing.expect(page.state.page == .connected);
         const active = Fixture.activated orelse return error.MissingActivation;
         try std.testing.expectEqualStrings(name, active.binding.provider.slice());
         try std.testing.expectEqualStrings("chosen-model", active.binding.model.slice());
         try std.testing.expectEqual(choice != .reuse, page.run.savedReceipt() != null);
         const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(@import("host_settings.zig").max_document_bytes));
+        if (prior == .standard) {
+            var report: std.Io.Writer.Allocating = .init(alloc);
+            try std.testing.expectError(error.ConnectionNotActive, page.stopTo(&report.writer));
+        }
         if (choice == .reuse) {
             try std.testing.expectEqualStrings(before, after);
             continue;

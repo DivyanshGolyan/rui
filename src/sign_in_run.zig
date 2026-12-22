@@ -18,7 +18,7 @@ pub const Frozen = struct {
     intent: selection.Intent,
     setup: union(enum) {
         account: core.Provider,
-        reuse: ?host_start.SavedRevision,
+        reuse,
         save: struct { name: ?Name = null, change: host_start.ConnectionChange },
         recheck,
     },
@@ -61,6 +61,7 @@ pub const Published = struct {
     defaults: ?(anyerror!void),
     activation: anyerror!Activation,
     connection: ?Publication = null,
+    guided_key: bool = false,
 
     pub fn receipt(self: *const Published, previous: ?Saved) Saved {
         return .{ .connection = self.connection.?, .defaults = self.defaults orelse if (previous) |last| last.defaults else null };
@@ -76,7 +77,7 @@ pub const Published = struct {
         const activation = self.activation catch |err| return .{ .failed = err };
         if (activation.launch) |launch| switch (launch.outcome) {
             .failed => |failure| return .{ .failed = failure.cause.err },
-            .ready => |ready| if (self.connection != null and ready.adopted) return .{ .pending = activation },
+            .ready => |ready| if (self.guided_key and ready.adopted) return .{ .pending = activation },
         };
         return .{ .active = activation };
     }
@@ -211,7 +212,8 @@ test "a published sign-in reads its connection, default and Host as the facts it
         .{ .published = .{ .defaults = {}, .activation = serving }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .active, .saved = false } },
         .{ .published = .{ .defaults = {}, .activation = started }, .saved = true, .want = .{ .connection = null, .default_failed = false, .host = .active, .saved = true } },
         .{ .published = .{ .defaults = {}, .activation = pending }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .active, .saved = false } },
-        .{ .published = .{ .defaults = {}, .activation = pending, .connection = .{ .committed = openai_receipt } }, .saved = false, .want = .{ .connection = .saved, .default_failed = false, .host = .pending, .saved = false } },
+        .{ .published = .{ .defaults = null, .activation = pending, .guided_key = true }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .pending, .saved = false } },
+        .{ .published = .{ .defaults = {}, .activation = pending, .guided_key = true, .connection = .{ .committed = openai_receipt } }, .saved = false, .want = .{ .connection = .saved, .default_failed = false, .host = .pending, .saved = false } },
         .{ .published = .{ .defaults = {}, .activation = refused }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .failed, .saved = false }, .cause = error.HostStartupFailed },
         .{ .published = .{ .defaults = error.AccessDenied, .activation = error.HostReadinessUnconfirmed }, .saved = false, .want = .{ .connection = null, .default_failed = true, .host = .failed, .saved = false }, .cause = error.HostReadinessUnconfirmed },
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .committed = openai_receipt } }, .saved = false, .want = .{ .connection = .saved, .default_failed = false, .host = .active, .saved = false } },
@@ -245,7 +247,7 @@ test "a published sign-in hands on the active Host's activation, marked with the
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .committed = openai_receipt } }, .connected = true },
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .unconfirmed = .{ .receipt = openai_receipt, .cause = error.InputOutput } } }, .connected = false },
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .failed = .{ .cause = error.AccessDenied } } }, .connected = false },
-        .{ .published = .{ .defaults = {}, .activation = pending, .connection = .{ .committed = openai_receipt } }, .connected = false },
+        .{ .published = .{ .defaults = {}, .activation = pending, .guided_key = true, .connection = .{ .committed = openai_receipt } }, .connected = false },
         .{ .published = .{ .defaults = {}, .activation = refused }, .connected = false },
         .{ .published = .{ .defaults = {}, .activation = error.HostReadinessUnconfirmed }, .connected = false },
     };
@@ -289,9 +291,9 @@ test "Anthropic sign-in activates only confirmed publications and rechecks witho
     for ([_]?Publication{ committed, pending }) |publication| {
         for ([_]?(anyerror!void){ null, {}, error.AccessDenied }, [_]bool{ true, false, true }) |defaults, retry| {
             for ([_]anyerror!Activation{ error.ConnectionNotActive, waiting, active }) |activation| {
-                const first: Published = .{ .connection = committed, .defaults = defaults, .activation = activation };
+                const first: Published = .{ .guided_key = true, .connection = committed, .defaults = defaults, .activation = activation };
                 run.saved = first.receipt(null);
-                const recheck: Published = .{ .connection = publication, .defaults = null, .activation = activation };
+                const recheck: Published = .{ .guided_key = true, .connection = publication, .defaults = null, .activation = activation };
                 const settled = recheck.settled(true);
                 try std.testing.expect(settled.landing.keep_connection);
                 try std.testing.expectEqual(publication.? == .committed and recheck.host() == .active, settled.connected != null);
