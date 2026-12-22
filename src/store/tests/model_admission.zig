@@ -3985,11 +3985,7 @@ fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admissi
     try std.testing.expect(try unit.admit(.message, preparation, if (current) batch.out.len else 1, null, faults));
     while (!unit.advance()) unit.awaitForTesting();
     const completed = unit.completion().admission;
-    if (unit.lost()) {
-        try std.testing.expect(lane.host.isFenced());
-        if (attached) return error.StoreFenced;
-        return @import("../queue.zig").Queue.lostAnswer(anyerror!usize, completed.result);
-    }
+    if (unit.lost()) try std.testing.expect(lane.host.isFenced() and completed.saved.len == 0);
     for (completed.saved) |saved| batch.add(saved);
     return completed.result;
 }
@@ -4346,11 +4342,22 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         }
         var prep: model_admission_domain.AdmissionPreparation = .{};
         defer prep.deinit();
-        try std.testing.expect(try unit.admit(.message, &prep, 2, null, .{ .attempt_before_commit = case == .failed }));
+        var page: historical_domain.RequestPage = .{ .binding = undefined, .active = false };
+        defer if (page.isActive()) page.close();
+        var settings: HistoricalSettings = undefined;
+        const start: historical_domain.RequestStart = .{ .view = &page, .settings = &settings };
+        const Delay = @import("../transition.zig").Delay;
+        Delay.watch(store_core.GroupCommit);
+        defer _ = Delay.stop();
+        try std.testing.expect(try unit.admit(.message, &prep, 2, start, .{ .attempt_before_commit = case == .failed }));
         const first_id = first.slice()[0..change_ring.id_bytes].*;
         const second_id = second.slice()[0..change_ring.id_bytes].*;
         const both_reserved = lane.inbox.protected.contains(first_id) and lane.inbox.protected.contains(second_id);
-        while (!unit.advance()) unit.awaitForTesting();
+        var provisional_page = false;
+        while (!unit.advance()) {
+            if (unit.phase == .closing and page.isActive()) provisional_page = true;
+            unit.awaitForTesting();
+        }
         try std.testing.expect(both_reserved);
         const completed = unit.completion().admission;
         const lost = case == .failed or case == .lost;
@@ -4364,9 +4371,18 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         };
         try std.testing.expectEqual(expected, lane.inbox.protected.count());
         try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+        if (case == .lost) {
+            try std.testing.expect(provisional_page);
+            try std.testing.expectError(error.StoreFenced, completed.result);
+        }
+        try std.testing.expectEqual(expected, completed.saved.len);
+        try std.testing.expectEqual(!lost and case != .stale, page.isActive());
+        if (page.isActive()) {
+            try std.testing.expect(completed.saved[0].request_started);
+            try std.testing.expectEqualDeep(completed.saved[0].permit.binding, page.binding);
+        }
         if (!lost) {
             try std.testing.expectEqual(expected, try completed.result);
-            try std.testing.expectEqual(expected, completed.saved.len);
             try std.testing.expectEqual(case != .stale, lane.inbox.protected.contains(first_id));
             try std.testing.expectEqual(case != .partial, lane.inbox.protected.contains(second_id));
         }

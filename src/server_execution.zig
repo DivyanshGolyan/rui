@@ -1156,10 +1156,7 @@ const Home = struct {
             .admission => |slot| {
                 const saved = slot.saved;
                 for (saved) |*answer| std.debug.assert(lane.homes(&answer.permit.binding.session));
-                if (lost) for (saved) |answer| {
-                    if (answer.request_started) home.scratch.model_preparation.page.close();
-                };
-                home.tokens.settle(run, if (lost) &.{} else saved, &home.scratch.model_preparation, if (draining) .retire else .prepare);
+                home.tokens.settle(run, saved, &home.scratch.model_preparation, if (draining) .retire else .prepare);
                 _ = try slot.result;
                 if (slot.fallback or home.prep.pending()) return error.UnsupportedMultiLaneAdmission;
             },

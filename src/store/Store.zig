@@ -2135,8 +2135,12 @@ pub const Store = struct {
 
     pub const ModelAdmissions = model_admission_domain.Admissions;
 
+    fn closeStartedRequest(items: []const AttemptAdmission, start: ?historical_domain.RequestStart) void {
+        for (items) |answer| if (answer.request_started) start.?.view.close();
+    }
+
     fn discardAdmissions(batch: *ModelAdmissions, start: ?historical_domain.RequestStart) void {
-        for (batch.items()) |answer| if (answer.request_started) start.?.view.close();
+        closeStartedRequest(batch.items(), start);
         batch.len = 0;
     }
 
@@ -2241,7 +2245,12 @@ pub const Store = struct {
         }
 
         pub fn resolve(slot: *AdmissionUnit, lane: *Lane, lost: bool) void {
-            const proven: []AttemptAdmission = if (lost) slot.admitted[0..0] else slot.items();
+            if (lost) {
+                closeStartedRequest(slot.items(), if (slot.starting) |*starting| starting.start else null);
+                slot.n = 0;
+                slot.result = Queue.lostAnswer(anyerror!usize, slot.result);
+            }
+            const proven = slot.items();
             for (proven) |*answer| answer.* = watchedFrom(lane, answer.*).?;
             for (slot.picks[0..slot.width]) |*pick| {
                 for (proven) |*answer| {
