@@ -4261,6 +4261,150 @@ fn driveClient(unit: *LaneUnit, loan: *store_core.LaneLoan) !void {
     try loan.result;
 }
 
+fn currentWire(unit: *LaneUnit, tmp: *std.testing.TmpDir, session: []const u8) ![]u8 {
+    var path: [protocol.max_store_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(std.testing.io, &path);
+    var used = std.atomic.Value(u64).init(0);
+    var capture: @import("domain/report.zig").SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
+    try capture.create(path[0..length], 73, false);
+    defer capture.deinit();
+    const reply = try std.testing.allocator.create(@import("tests.zig").TestingReportReply);
+    defer std.testing.allocator.destroy(reply);
+    reply.init(&capture, .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 });
+    const page = try @import("../os/pages.zig").Mapped(@import("domain/session_report_read.zig").CurrentPage).map();
+    defer page.unmap();
+    page.value.init(session, reply);
+    defer page.value.deinit();
+    try std.testing.expect(try unit.lane.enqueue(&page.value.loan, session, .fixture));
+    try driveClient(unit, &page.value.loan);
+    var saved = try capture.seal();
+    defer saved.deinit();
+    const bytes = try std.testing.allocator.alloc(u8, @intCast(saved.length));
+    errdefer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(bytes.len, try saved.read(0, bytes));
+    return bytes;
+}
+
+test "store.mysql Current streams compound pressure through the same capture as a direct report" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    const fixtures = @import("tests.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try HostSchedule.open(&storage, &tmp);
+    defer HostSchedule.close(&storage);
+    const session = try testing.configureTestSession(&storage, "report-pressure-config");
+    try testing.submitTestMessage(&storage, &tmp, "first", "first", session.slice(), "first");
+    const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const parts: [65]testing.MessagePart = @splat(.{ .bytes = "report pressure text" });
+    try testing.submitTestMessageParts(&storage, &tmp, "report-pressure-parts", session.slice(), &parts);
+    try fixtures.settleCallsForTestingWithFaults(&storage, &tmp, first, "answer", &.{}, .{}, "{\"input_tokens\":990,\"output_tokens\":0}");
+    const expected = try fixtures.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current);
+    defer std.testing.allocator.free(expected);
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = storage.bindToRef(session.slice()) };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    const actual = try currentWire(&unit, &tmp, session.slice());
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expect(std.mem.indexOf(u8, actual, "\"context_estimate\":\"1315\"") != null);
+}
+
+test "store.mysql competing Stops share one command key until proof and both homes stay usable" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    const commands = @import("domain/command.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try HostSchedule.open(&storage, &tmp);
+    defer HostSchedule.close(&storage);
+    const sessions = [_]protocol.Bounded(protocol.max_session_bytes){
+        try testing.configureTestSessionHomedOn(&storage, 0, store_core.compiled_lanes, "left"),
+        try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "right"),
+    };
+    var wake = try Wake.init();
+    defer wake.deinit();
+    const sibling = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "sibling");
+    const units = try std.testing.allocator.alloc(LaneUnit, 2);
+    defer std.testing.allocator.free(units);
+    var requests: [2]@import("../command_input.zig").SessionStopCommand = @splat(.{});
+    var stops: [2]store_core.Mutation(commands.StopSession) = undefined;
+    var scratch: [2]commands.CancellationBatch = undefined;
+    for (units, &sessions, &requests, &stops, &scratch) |*unit, *session, *request, *stop, *batch| {
+        unit.* = .{ .lane = storage.bindToRef(session.slice()) };
+        unit.attach(wake.sender());
+        try request.key.set("same-key");
+        try request.session.set(session.slice());
+        stop.* = .{ .input = .ofStop(request, batch), .faults = .{} };
+        try std.testing.expect(try unit.lane.enqueue(&stop.loan, session.slice(), .fixture));
+    }
+    defer for (units) |*unit| detachIndependent(unit);
+    try std.testing.expect(units[0].receive());
+    try std.testing.expect(!units[1].receive());
+    var third: @import("../command_input.zig").SessionStopCommand = .{};
+    try third.key.set("unrelated");
+    try third.session.set(sibling.slice());
+    var separate: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&third, &scratch[1]), .faults = .{} };
+    try std.testing.expect(try units[1].lane.enqueue(&separate.loan, sibling.slice(), .fixture));
+    try driveClient(&units[1], &separate.loan);
+    try std.testing.expect(separate.reply == .accepted);
+    while (units[0].phase == .running) try std.testing.expect(!units[0].advance());
+    try std.testing.expect(!units[1].receive());
+    try finishIndependent(&units[0]);
+    try stops[0].loan.result;
+    try std.testing.expect(stops[0].reply == .accepted and !stops[0].reply.accepted.replayed);
+    try driveClient(&units[1], &stops[1].loan);
+    try std.testing.expect(stops[1].reply == .conflict);
+    for (units, &sessions) |*unit, *session| {
+        var read: store_core.LaneRead = .{ .query = .{ .exists = .{ .key = "same-key" } } };
+        try std.testing.expect(try unit.lane.enqueue(&read.loan, session.slice(), .fixture));
+        try driveClient(unit, &read.loan);
+        try std.testing.expectEqualStrings(sessions[0].slice(), read.query.exists.saved.?.target.slice());
+    }
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql a refilled inspection queue leaves a runnable Message an admission turn" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    const reads = @import("domain/reads.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try HostSchedule.open(&storage, &tmp);
+    defer HostSchedule.close(&storage);
+    const session = try testing.configureTestSession(&storage, "inspection-load");
+    try testing.submitTestMessage(&storage, &tmp, "message", "message", session.slice(), "question");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = storage.bindToRef(session.slice()) };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    try surveyIndependent(&unit);
+    var out: reads.SessionObservation = undefined;
+    var inspection: reads.Inspection = .{ .session = session.slice(), .out = &out };
+    var queue: [2]store_core.LaneRead = undefined;
+    for (&queue) |*read| {
+        read.* = .{ .query = .{ .inspect = &inspection } };
+        try std.testing.expect(try unit.lane.enqueue(&read.loan, session.slice(), .fixture));
+    }
+    for (0..4) |i| {
+        const read = &queue[i % 2];
+        try driveClient(&unit, &read.loan);
+        try std.testing.expect(out.found);
+        read.* = .{ .query = .{ .inspect = &inspection } };
+        try std.testing.expect(try unit.lane.enqueue(&read.loan, session.slice(), .fixture));
+    }
+    var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+    defer prep.deinit();
+    try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
+    try finishIndependent(&unit);
+    const binding = unit.completion().admission.saved[0].permit.binding;
+    try std.testing.expectEqualStrings(session.slice(), &binding.session);
+    for (&queue) |*read| try driveClient(&unit, &read.loan);
+}
+
 test "store.mysql client FIFO proves configure, replay, stop and inspection while another home waits" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
     const input = @import("../command_input.zig");
@@ -4383,13 +4527,8 @@ test "store.mysql client FIFO proves configure, replay, stop and inspection whil
     try driveClient(&unit, &interrupt.loan);
     try std.testing.expect(interrupt.reply == .rejected);
 
-    const report = @import("domain/session_report_read.zig");
-    const page = try @import("../os/pages.zig").Mapped(report.CurrentPage).map();
-    defer page.unmap();
-    page.value.init(session.slice());
-    defer page.value.deinit();
-    try std.testing.expect(try unit.lane.enqueue(&page.value.loan, session.slice(), .fixture));
-    try driveClient(&unit, &page.value.loan);
+    const snapshot = try currentWire(&unit, &tmp, session.slice());
+    defer std.testing.allocator.free(snapshot);
     var archive: input.SessionArchiveCommand = .{};
     try archive.session.set(session.slice());
     try archive.key.set("client-archive");
@@ -4397,9 +4536,9 @@ test "store.mysql client FIFO proves configure, replay, stop and inspection whil
     try std.testing.expect(try unit.lane.enqueue(&archiving.loan, session.slice(), .fixture));
     try driveClient(&unit, &archiving.loan);
     try std.testing.expect(archiving.reply == .accepted and archiving.reply.accepted.archived);
-    try std.testing.expect(page.value.values.archive_state == .active);
-    try std.testing.expectEqualStrings(session.slice(), page.value.values.reference);
-    try std.testing.expectEqualStrings("model-a", page.value.values.model);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"archive_state\":\"active\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, session.slice()) != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "model-a") != null);
 
     var retry: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
     var disconnected: store_core.LaneRead = .{ .query = .{ .inspect = &inspection } };

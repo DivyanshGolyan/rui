@@ -32,7 +32,7 @@ pub const Finished = struct {
         switch (reached orelse return .{ .settle = settled }) {
             .ready => settled.job = .prepare,
             .body => settled.deadline = finished.now_ns + Exchange.body_inactivity_ns,
-            .header, .working, .parked, .reply, .retired, .closed => {},
+            .header, .working, .parked, .returned, .reply, .retired, .closed => {},
         }
         return .{ .settle = settled };
     }
@@ -49,6 +49,7 @@ pub const Claim = struct {
         return switch (claim.state) {
             .retired => now_ns >= claim.cleanup_retry_at,
             .ready => !claim.atomic_only,
+            .returned => true,
             .header, .body, .working, .parked, .reply, .closed => false,
         };
     }
@@ -107,6 +108,7 @@ test "a worker claims only its own lane's exchanges: a retired one once its clea
         .{ .state = .body, .want = false },
         .{ .state = .working, .want = false },
         .{ .state = .parked, .want = false },
+        .{ .state = .returned, .want = true },
         .{ .state = .reply, .want = false },
         .{ .state = .closed, .want = false },
     }) |row| {

@@ -32,7 +32,7 @@ pub const Wait = struct {
                 .write => |deadline| .{ .act = .write, .wake_at = deadline },
                 .wait => |until| .{ .act = .idle, .wake_at = until },
             },
-            .working, .parked, .retired, .closed => .{ .act = .idle },
+            .working, .parked, .returned, .retired, .closed => .{ .act = .idle },
         };
     }
 

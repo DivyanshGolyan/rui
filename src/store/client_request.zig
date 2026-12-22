@@ -116,7 +116,6 @@ pub const Read = union(enum) {
     agents: struct { session: []const u8, query: *core.Store.AgentsMdQuery },
     skills: []const u8,
     latest: []const u8,
-    report: []const u8,
 };
 
 pub fn submitRead(self: *Self, input: Read) !void {
@@ -126,7 +125,6 @@ pub fn submitRead(self: *Self, input: Read) !void {
         .agents => |q| try self.readJob("", q.session, .{ .agents = .{ .session = q.session, .query = q.query } }),
         .skills => |session| try self.readSkills(session),
         .latest => |session| try self.readJob("", session, .{ .latest = .{ .session = session, .list = .{ .arena = self.arena() } } }),
-        .report => |session| try self.inspect(session),
     }
 }
 
@@ -149,15 +147,10 @@ fn readSkills(self: *Self, session: []const u8) !void {
     try self.readJob("", session, .{ .skills = .{ .reading = .{ .session = session, .allocator = self.arena() }, .out = out } });
 }
 
-fn inspect(self: *Self, session: []const u8) !void {
+pub fn inspect(self: *Self, session: []const u8, visitor: anytype) !void {
     const page = try self.arena().create(report.CurrentPage);
-    page.init(session);
+    page.init(session, visitor);
     try self.post(.{ .report = page }, "", session);
-}
-
-pub fn deliver(self: *Self, visitor: anytype) !void {
-    var watched: report.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
-    try self.job.report.deliver(&watched);
 }
 
 pub fn write(self: *Self, comptime kind: Operation, command: anytype, input: anytype, faults: core.Faults) !void {

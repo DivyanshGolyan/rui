@@ -1155,12 +1155,34 @@ pub const PartsPressure = struct {
         }
 
         pub fn step(self: *Read, a: anytype) !bool {
-            if (self.ready) return true;
+            const next = try self.queueStep(a);
+            switch (next) {
+                .bound, .page, .rows => try store_access.runAs(a, error.CorruptStore),
+                .raw, .local => {},
+            }
+            self.received(next);
+            return self.ready;
+        }
+
+        pub const Step = enum { bound, page, rows, raw, local };
+
+        pub fn received(self: *Read, next: Step) void {
+            switch (next) {
+                .bound => self.pending_cutoff = self.bound.cutoff,
+                .page => {
+                    self.row = 0;
+                    self.loaded = true;
+                    if (self.rows.len == 0) self.finishPage();
+                },
+                .raw, .rows, .local => {},
+            }
+        }
+
+        pub fn queueStep(self: *Read, a: anytype) !Step {
+            if (self.ready) return .local;
             if (self.pending_cutoff == null) {
                 a.read(pressure_pending_bound, .{ .session = &self.session }, &self.bound);
-                try store_access.runAs(a, error.CorruptStore);
-                self.pending_cutoff = self.bound.cutoff;
-                return false;
+                return .bound;
             }
             if (!self.loaded) {
                 switch (self.stream) {
@@ -1168,16 +1190,12 @@ pub const PartsPressure = struct {
                     .results => a.read(pressure_results, .{ .session = &self.session, .after = self.after, .boundary = self.boundary }, &self.rows),
                     .pending => a.read(pressure_pending, .{ .session = &self.session, .after = self.after, .cutoff = self.pending_cutoff.? }, &self.rows),
                 }
-                try store_access.runAs(a, error.CorruptStore);
-                self.row = 0;
-                self.loaded = true;
-                if (self.rows.len == 0) self.finishPage();
-                return self.ready;
+                return .page;
             }
             const row = &self.rows.items[self.row];
             const found = try row.weighed() orelse {
                 self.finishRow(row.position);
-                return self.ready;
+                return .local;
             };
             if (self.cursor == null) {
                 const value = try found.value();
@@ -1188,8 +1206,9 @@ pub const PartsPressure = struct {
             }
             const cursor = self.cursor.?.value;
             switch (try cursor.step(a)) {
-                .raw, .certified => {},
-                .rows => try store_access.runAs(a, error.CorruptStore),
+                .raw => return .raw,
+                .rows => return .rows,
+                .certified => {},
                 .part, .done => unreachable,
             }
             if (cursor.certified) {
@@ -1204,7 +1223,7 @@ pub const PartsPressure = struct {
                 self.deinit();
                 self.finishRow(row.position);
             }
-            return self.ready;
+            return .local;
         }
 
         fn finishRow(self: *Read, admission: u64) void {

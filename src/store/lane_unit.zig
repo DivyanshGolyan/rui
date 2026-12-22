@@ -712,7 +712,7 @@ pub const Unit = struct {
         switch (u.phase) {
             .idle, .held => unreachable,
             .survey => u.work.survey.reader.awaitAnswer(),
-            .preflight => u.work.preflight.reader.awaitAnswer(),
+            .preflight => u.work.preflight.awaitAnswer(),
             .arguments => unreachable,
             .running => _ = u.poll(.wait),
             .closing => u.closing.awaitAnswer(),
@@ -724,7 +724,7 @@ pub const Unit = struct {
             .idle => false,
             .held => true,
             .survey => u.work.survey.reader.answered(),
-            .preflight => u.work.preflight.reader.answered(),
+            .preflight => u.work.preflight.answered(),
             .arguments => u.work.arguments.reader.rawAnswered(),
             .running => !u.began or u.poll(.ready),
             .closing => !u.group.started or u.closing.answered(),

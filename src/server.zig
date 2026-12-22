@@ -3264,9 +3264,9 @@ test "shutdown fences every unhanded route while preserving request and reply cu
     const State = @TypeOf(exchange.state);
     for (std.enums.values(Route)) |route| {
         for ([_][2]State{
-            .{ .header, .retired },  .{ .body, .retired },  .{ .ready, .retired },
-            .{ .working, .working }, .{ .parked, .parked }, .{ .reply, .reply },
-            .{ .retired, .retired }, .{ .closed, .closed },
+            .{ .header, .retired },  .{ .body, .retired },    .{ .ready, .retired },
+            .{ .working, .working }, .{ .parked, .parked },   .{ .returned, .returned },
+            .{ .reply, .reply },     .{ .retired, .retired }, .{ .closed, .closed },
         }) |states| {
             exchange.route = route;
             exchange.state = states[0];
@@ -5736,4 +5736,73 @@ const LaneMessageTest = struct {
 test "store.mysql Host Message refusals at both enqueues keep sibling service available" {
     if (store_module.compiled_lanes < 2) return error.SkipZigTest;
     try LaneMessageTest.run();
+}
+
+fn awaitIntakeState(intake: *Intake, exchanges: []const *Intake.Exchange, state: Intake.Exchange.State) !void {
+    for (0..5000) |_| {
+        intake.serviceWorkers();
+        for (exchanges) |exchange| {
+            if (exchange.state != state) break;
+        } else return;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.IntakeTimeout;
+}
+
+test "store.mysql intake finishes a committed Configure and a queued refusal once during shutdown" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store_module.Store = undefined;
+    try store_module.testing.hostSchedule.open(&storage, &tmp);
+    defer store_module.testing.hostSchedule.close(&storage);
+    var lease: platform.StoreLease = undefined;
+    lease.paths = .{};
+    var path: [platform.max_scratch_path_bytes]u8 = undefined;
+    const root = path[0..try tmp.dir.realPath(std.testing.io, &path)];
+    try lease.paths.store_identity.set(root);
+    try lease.paths.scratch.set(root);
+    const initial = try store_module.testingCompleteConfiguration("initial", "", root, "model-a");
+    const session = (try storage.configure(&initial, .{})).accepted.session;
+    var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+    var parts: TestParts = undefined;
+    parts.attach(&host, &lease);
+    var state: execution_owner.Execution = undefined;
+    state.init(&.{}, null, &parts.lifecycle, &host.scratch_used, null);
+    const shared = server_replies.testing_parts.sharedOf(&host);
+    const facts = server_replies.testing_parts.factsOf(&host);
+    var replies = Replies.init(shared, facts, &state);
+    var wake = try LaneMessageTest.Wake.init();
+    defer wake.deinit();
+    var unit: store_module.LaneUnit = .{ .lane = storage.bindToRef(session.slice()) };
+    unit.attach(wake.sender());
+    defer unit.detach();
+    var intake: Intake = undefined;
+    try intake.init(shared, facts, null, &replies, try Intake.openIntakeWake());
+    defer intake.deinit(.intake);
+    errdefer unit.stop();
+    for ([_][]const u8{ "committed", "refused" }, 1..) |key, number| {
+        const exchange = try host.allocator.create(Intake.Exchange);
+        exchange.* = .{ .owner = &intake, .fd = -1, .route = .configure, .number = number, .state = .ready, .accepted_at_ns = nowNs(host.io), .deadline = 0, .header = .{ .route = .configure, .content_length = 0 } };
+        try intake.exchanges.append(host.allocator, exchange);
+        var command = try store_module.testingCompleteConfiguration(key, session.slice(), root, "model-b");
+        try command.store.set(root);
+        try adoptRequestForTest(exchange, host.io, host.allocator, .{ .configure = command });
+    }
+    const exchanges = intake.exchanges.items;
+    try awaitIntakeState(&intake, exchanges, .parked);
+    try std.testing.expect(unit.receive());
+    _ = parts.lifecycle.advance(.stopping);
+    unit.stop();
+    while (!unit.advance()) unit.awaitForTesting();
+    for (exchanges) |exchange| exchange.retireUnhanded();
+    try awaitIntakeState(&intake, exchanges, .reply);
+    intake.serviceWorkers();
+    for (exchanges, [_][]const u8{ "\"status\":\"accepted\"", "multi_lane_dispatch_unavailable" }) |exchange, code| {
+        try std.testing.expect(exchange.state == .reply and exchange.client == null and exchange.request == null);
+        const wire = try server_reply.sentWire(host.io, host.allocator, exchange.reply.?);
+        defer host.allocator.free(wire);
+        try std.testing.expectEqual(1, std.mem.count(u8, wire, code));
+    }
+    try std.testing.expect(!unit.receive());
 }

@@ -112,6 +112,7 @@ const Install = struct {
 
 pub const Client = struct {
     request: store_module.ClientRequest,
+    report: ?*SessionReportState = null,
     timing: ControlTiming = undefined,
     install: Install = undefined,
     configuration: *const wire_request.ConfigureCommand = undefined,
@@ -126,6 +127,7 @@ pub const Client = struct {
     }
 
     pub fn deinit(client: *Client) void {
+        if (client.report) |state| state.capture.deinit();
         client.request.deinit();
     }
 
@@ -157,7 +159,6 @@ pub const Client = struct {
         const request = &client.request;
         const result = request.collect() catch |err| {
             if (prepared.request.* == .inspect_session) {
-                if (err == error.PartsPressureRequired) return refuse(reply, 501, .unsupported, "multi_lane_compound_report_unsupported");
                 return Replies.refuseRead(replies, reply, "session inspection", err);
             }
             if (err == error.SessionNotFound and prepared.request.* == .configure) {
@@ -170,8 +171,13 @@ pub const Client = struct {
         if (result == .redirected) return;
         switch (prepared.request.*) {
             .inspect_session => |*inspect| {
-                if (result == .start) return request.submitRead(.{ .report = inspect.session.slice() });
-                return replies.replyInspectSession(reply, inspect, prepared.number, request);
+                if (result == .start) {
+                    const state = try request.arena().create(SessionReportState);
+                    state.begin(replies, prepared.number) catch |err| return replies.reportFailure(reply, err);
+                    client.report = state;
+                    return request.inspect(inspect.session.slice(), &state.reply);
+                }
+                return replies.sendInspection(reply, inspect, client.report.?);
             },
             inline .session_stop, .session_archive, .model_interruption, .permission_decision => |*command, tag| {
                 const kind = comptime @field(command_spec.CommandKind, @tagName(tag));
@@ -408,7 +414,7 @@ pub const Replies = struct {
             .read_action => |*command| try Replies.replyReadAction(self, reply, command),
             .read_action_arguments => |*command| Replies.deliverActionContent(self, reply, command, false),
             .read_action_call_id => |*command| Replies.deliverActionContent(self, reply, command, true),
-            .inspect_session => |*request_value| try Replies.replyInspectSession(self, reply, request_value, number, null),
+            .inspect_session => |*request_value| try Replies.replyInspectSession(self, reply, request_value, number),
             .list_sessions => |*request_value| try Replies.replyListSessions(self, reply, request_value, number),
             .diagnostics => |*command| try Replies.replyDiagnostics(self, reply, command),
             .session_search => |*command| try Replies.replySessionSearch(self, reply, command),
@@ -779,20 +785,23 @@ pub const Replies = struct {
         try replyJson(fd, 200, protocol.action_read_reply.max_bytes, host_reply.renderActionRead, .{value});
     }
 
-    noinline fn replyInspectSession(self: *Replies, fd: *Reply, request_value: *@FieldType(wire_request.Request, "inspect_session"), request_number: u64, client: ?*store_module.ClientRequest) !void {
+    noinline fn replyInspectSession(self: *Replies, fd: *Reply, request_value: *@FieldType(wire_request.Request, "inspect_session"), request_number: u64) !void {
         if (request_value.failed_response != null) return Replies.replyFailedResponse(self, fd, request_value, request_number);
-        const state = createUnfilled(self.allocator, SessionReportState) catch |err| return Replies.refuseRead(self, fd, "session inspection", err);
+        const state = createUnfilled(self.allocator, SessionReportState) catch |err| return self.reportFailure(fd, err);
         defer self.allocator.destroy(state);
-        const report = (ReportScratch{ .replies = self }).capture(&state.capture, request_number, SessionReportExport{
-            .client = client,
-            .replies = self,
-            .request = request_value,
-            .reply = &state.reply,
-        }) catch |err| {
-            if (!self.supportsGeneralRequests() and err == error.PartsPressureRequired) return refuse(fd, 501, .unsupported, "multi_lane_compound_report_unsupported");
-            if (err == error.ReportScratchCleanupFailed) return ReportScratch.cleanupFailed(self, fd, "session report scratch cleanup", err);
-            return Replies.refuseRead(self, fd, "session inspection", err);
-        };
+        state.begin(self, request_number) catch |err| return self.reportFailure(fd, err);
+        defer state.capture.deinit();
+        self.store.readSessionReport(request_value.session.slice(), request_value.profile, &state.reply) catch |err| return self.reportFailure(fd, err);
+        return self.sendInspection(fd, request_value, state);
+    }
+
+    fn reportFailure(self: *Replies, fd: *Reply, err: anyerror) void {
+        if (err == error.ReportScratchCleanupFailed) return ReportScratch.cleanupFailed(self, fd, "session report scratch cleanup", err);
+        return self.refuseRead(fd, "session inspection", err);
+    }
+
+    fn sendInspection(self: *Replies, fd: *Reply, request_value: *const protocol.InspectSession, state: *SessionReportState) !void {
+        const report = state.capture.seal() catch |err| return self.reportFailure(fd, err);
         const gated = try fd.start(.{ .report = .{ .status = 200, .content_type = "application/json", .value = report } }, .{ .hold = self.probes.hooks.inspection_reply });
         self.probes.traceSubject("inspection_captured", "session", request_value.session.slice());
         self.probes.traceSqliteDiagnostic(self.store, request_value.session.slice());
@@ -1026,9 +1035,13 @@ pub const Replies = struct {
 const ReportScratch = struct {
     replies: *Replies,
 
-    fn capture(self: ReportScratch, storage: *store_module.SessionReportCapture, request_number: u64, producer: anytype) !store_module.SessionReport {
+    fn begin(self: ReportScratch, storage: *store_module.SessionReportCapture, request_number: u64) !void {
         storage.* = .{ .io = self.replies.io, .writer = null, .budget = self.replies.retention.sharedBudget() };
         try storage.create(self.replies.lease.paths.scratch.slice(), request_number, self.replies.probes.fails(.report_unlink));
+    }
+
+    fn capture(self: ReportScratch, storage: *store_module.SessionReportCapture, request_number: u64, producer: anytype) !store_module.SessionReport {
+        try self.begin(storage, request_number);
         errdefer storage.deinit();
         try producer.produce(storage);
         return storage.seal();
@@ -1053,18 +1066,10 @@ const FailedResponseExport = struct {
 const SessionReportState = struct {
     capture: store_module.SessionReportCapture,
     reply: session_report_reply.Reply(store_module.SessionReportCapture),
-};
 
-const SessionReportExport = struct {
-    client: ?*store_module.ClientRequest,
-    replies: *Replies,
-    request: *const protocol.InspectSession,
-    reply: *session_report_reply.Reply(store_module.SessionReportCapture),
-
-    fn produce(self: SessionReportExport, storage: *store_module.SessionReportCapture) !void {
-        self.reply.init(storage, self.replies.execution.facts());
-        if (self.client) |client| return client.deliver(self.reply);
-        try self.replies.store.readSessionReport(self.request.session.slice(), self.request.profile, self.reply);
+    fn begin(state: *SessionReportState, replies: *Replies, number: u64) !void {
+        try (ReportScratch{ .replies = replies }).begin(&state.capture, number);
+        state.reply.init(&state.capture, replies.execution.facts());
     }
 };
 
