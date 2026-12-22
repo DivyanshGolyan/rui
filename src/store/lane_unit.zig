@@ -9,12 +9,14 @@ const Step = core.SetItem;
 const Client = core.LaneLoan;
 const Submit = @import("domain/command.zig").SubmitMessage;
 const transition = @import("transition.zig");
+const model = @import("domain/model_settlement.zig");
+const Bounded = @import("../bounded.zig").Bounded;
 const action = @import("domain/action.zig");
 
 const Control = @import("domain/action_control.zig").Control;
 const Standing = struct {
     const rsql = @import("rsql.zig");
-    const model = rsql.Read(.{
+    const model_row = rsql.Read(.{
         .sql = "SELECT turn_id,attempt_ordinal,resolution_code IS NOT NULL AS resolved FROM model_call WHERE operation_id=?1 AND session_ref=?2",
         .Args = struct { operation_id: u64, session: []const u8 },
         .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool },
@@ -35,7 +37,7 @@ const Standing = struct {
     pub const Result = enum { current, retired, stopped, promote };
 
     check: core.Launch,
-    call: model.Result = null,
+    call: model_row.Result = null,
     later: newer.Result = null,
     tool: action.dispatch_facts.Result = null,
     message: action.message_after_launch.Result = null,
@@ -46,7 +48,7 @@ const Standing = struct {
         if (ran == null) {
             if (!live) r.read(newer, .{ .session = &check.watch.session, .cutoff = check.watch.cutoff }, &t.later);
             switch (check.binding) {
-                .model => |*b| r.read(model, .{ .operation_id = b.operation_id, .session = &b.session }, &t.call),
+                .model => |*b| r.read(model_row, .{ .operation_id = b.operation_id, .session = &b.session }, &t.call),
                 .action => |*b| {
                     r.read(action.dispatch_facts, .{ .action_id = b.action_id, .parent_operation_id = b.parent_operation_id, .session = &b.session }, &t.tool);
                     if (check.state == .live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
@@ -157,6 +159,48 @@ const Admission = struct {
     }
 };
 
+const LaunchBinding = @import("../attempt.zig").LaunchBinding;
+
+const Terminal = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    allocator: std.mem.Allocator,
+    input: Unit.Failure,
+    code: Bounded(96) = .{},
+    detail: Bounded(512) = .{},
+
+    fn binding(self: *const Terminal) LaunchBinding {
+        return switch (self.input) {
+            inline else => |item| .of(item.binding),
+        };
+    }
+
+    fn own(self: *Terminal) !void {
+        switch (self.input) {
+            .action => |*a| {
+                try self.detail.set(a.result.value.text);
+                a.result.value.text = self.detail.slice();
+            },
+            .model => |*m| {
+                try self.code.set(m.failure.code());
+                if (m.failure.diagnostic()) |detail| try self.detail.set(detail);
+                switch (m.failure) {
+                    .uncorrelated => |*code| code.* = self.code.slice(),
+                    .rejected => |*r| {
+                        r.code = self.code.slice();
+                        r.diagnostic = self.detail.slice();
+                    },
+                    inline else => |*r| r.code = self.code.slice(),
+                }
+            },
+        }
+    }
+
+    fn destroy(node: *std.DoublyLinkedList.Node) void {
+        const self: *Terminal = @fieldParentPtr("node", node);
+        self.allocator.destroy(self);
+    }
+};
+
 pub const Unit = struct {
     lane: *Lane,
     phase: Lane.Phase = .idle,
@@ -164,6 +208,53 @@ pub const Unit = struct {
     closing: core.GroupCommit = undefined,
     group: core.BatchExecutor.Begun = undefined,
     work: Work = undefined,
+    failures: std.DoublyLinkedList = .{},
+    saving_failure: bool = false,
+
+    pub const Failure = union(enum) {
+        action: Store.ActionSettleItem,
+        model: struct { binding: core.AttemptBinding, failure: model.ModelFailure, disposition: model.ModelFailureClass, faults: core.Faults },
+    };
+
+    pub fn queueFailure(u: *Unit, allocator: std.mem.Allocator, failure: Failure) !void {
+        const node = try allocator.create(Terminal);
+        errdefer allocator.destroy(node);
+        node.* = .{ .allocator = allocator, .input = failure };
+        try node.own();
+        u.failures.append(&node.node);
+    }
+
+    pub fn awaitingFailure(u: *const Unit, binding: LaunchBinding) bool {
+        var cursor = u.failures.last;
+        while (cursor) |node| : (cursor = node.prev) {
+            const terminal: *Terminal = @fieldParentPtr("node", node);
+            if (std.meta.eql(terminal.binding(), binding)) return true;
+        }
+        return false;
+    }
+
+    pub fn startFailure(u: *Unit) !bool {
+        assert(u.idle());
+        const node: *Terminal = @fieldParentPtr("node", u.failures.first orelse return false);
+        switch (node.input) {
+            .action => |a| try u.settleAction(a),
+            .model => |*m| {
+                assert(u.lane.homes(&m.binding.session));
+                u.select(.failure);
+                const f = &u.work.failure;
+                u.beginStep(f.run.setItem(u.lane, &f.t, &.{
+                    .entry = &f.run.entry,
+                    .floor = u.lane.reportScratch(@import("domain/history_floor.zig").FloorSearch),
+                    .io = u.lane.host.io,
+                    .binding = m.binding,
+                    .failure = &m.failure,
+                    .disposition = &m.disposition,
+                }, m.faults));
+            },
+        }
+        u.saving_failure = true;
+        return true;
+    }
 
     const Work = union(enum) {
         survey: Survey,
@@ -177,6 +268,7 @@ pub const Unit = struct {
         page: history.PageUnit,
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
         seal: struct { t: history.RecordSeal, input: history.RecordSeal.Input, run: transition.Run(history.RecordSeal) },
+        failure: struct { t: model.SettleFailure, run: transition.Run(model.SettleFailure) },
         model: Store.OutputUnit,
         action: Store.ActionUnit,
     };
@@ -221,6 +313,7 @@ pub const Unit = struct {
         standing: struct { check: core.Launch, result: anyerror!Standing.Result },
         promote: anyerror!Control.Result,
         client,
+        failure: struct { binding: LaunchBinding, result: anyerror!void },
         arguments: struct { reader: *ContentReader, start: u64, length: usize, result: anyerror!void },
         admission: struct { saved: []admission.AttemptAdmission, result: anyerror!usize, fallback: bool },
         page,
@@ -231,7 +324,18 @@ pub const Unit = struct {
 
     pub fn completion(u: *Unit) Result {
         assert(u.idle());
+        if (u.saving_failure) {
+            u.saving_failure = false;
+            const terminal: *Terminal = @fieldParentPtr("node", u.failures.popFirst().?);
+            defer Terminal.destroy(&terminal.node);
+            return .{ .failure = .{ .binding = terminal.binding(), .result = switch (u.work) {
+                .failure => |*f| f.run.setAnswer(u.step),
+                .action => |*a| if (a.run.setAnswer(u.step)) |_| {} else |err| err,
+                else => unreachable,
+            } } };
+        }
         return switch (u.work) {
+            .failure => unreachable,
             .survey => |*s| .{ .survey = s.result },
             .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer } },
             .promote => |*p| .{ .promote = p.run.setAnswer(u.step) },
@@ -255,6 +359,7 @@ pub const Unit = struct {
 
     pub fn detach(u: *Unit) void {
         assert(u.idle());
+        while (u.failures.popFirst()) |node| Terminal.destroy(node);
         u.lane.detach();
     }
 
@@ -351,6 +456,7 @@ pub const Unit = struct {
         if (!try lane.beginAdmission(1)) return false;
         defer lane.endAdmission();
         if (lane.pendingLaunch(&pick.session) != null) return false;
+        lane.selectSession(pick.session);
         u.select(.bash);
         const b = &u.work.bash;
         b.reservation = reservation;
@@ -371,6 +477,7 @@ pub const Unit = struct {
         const slot = &u.work.admission.slot;
         for (slot.inputs[0..slot.width], 0..) |*input, i| {
             assert(u.lane.homes(&input.session));
+            lane.selectSession(input.session);
             for (slot.inputs[0..i]) |*previous| assert(!std.mem.eql(u8, &input.session, &previous.session));
         }
         return true;
@@ -501,8 +608,8 @@ pub const Unit = struct {
             .pending => return false,
             .done => |outcome| u.group.outcome = outcome,
         };
-        if (executor.endGroup(u.group) and !lane.host.isFenced()) {
-            step.completion = .{ .accepted = .durable };
+        if (executor.endGroup(u.group)) {
+            step.completion = .{ .accepted = if (lane.host.isFenced()) .committed_but_fenced else .durable };
             if (step.began) if (step.after) |after| after(step);
         } else {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
@@ -510,19 +617,28 @@ pub const Unit = struct {
         }
         u.enterPhase(.idle);
         switch (u.work) {
-            .action => |*a| lane.retire(.of(a.input.binding)),
+            .action => |*a| if (!step.completion.lost()) lane.finishAttempt(.of(a.input.binding), null),
+            .failure => |*f| if (!step.completion.lost()) lane.finishAttempt(.of(f.t.input.binding), null),
             .model => |*m| {
-                lane.retire(.of(m.input.binding));
-                if (m.run.setAnswer(step.*) catch null) |saved| lane.authorize(saved);
+                if (m.run.setAnswer(step.*)) |next| {
+                    lane.finishAttempt(.of(m.input.binding), next);
+                } else |err| if (err == error.SupersededByControl) lane.finishAttempt(.of(m.input.binding), null);
             },
             .message => |*m| m.caller.finish(lane.host.io, m.run.setAnswer(step.*)),
             .admission => |*a| {
                 const slot = &a.slot;
-                if (!step.completion.lost()) for (slot.admitted[0..slot.n]) |*saved| lane.authorize(saved);
+                for (slot.inputs[0..slot.width]) |*input| {
+                    for (slot.admitted[0..slot.n]) |*saved| {
+                        if (std.mem.eql(u8, &saved.session, &input.session) and !step.completion.lost()) {
+                            lane.authorize(saved);
+                            break;
+                        }
+                    } else lane.releaseSession(input.session);
+                }
             },
             .bash => |*b| if (b.result catch null) |saved| {
                 if (!step.completion.lost()) lane.authorize(saved);
-            },
+            } else lane.releaseSession(b.input[0].session),
             else => {},
         }
         return true;
