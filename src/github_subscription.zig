@@ -80,15 +80,13 @@ pub fn poll(allocator: Allocator, results: Allocator, journal: *Journal, client:
     if (client.revoked) return error.AuthenticationFailed;
     var terminal: ?Text = null;
     for (plan, 0..) |*source, i| {
-        if (client.revoked) break;
         const budget = source.budget(target.kind());
-        if (client.limits.blockedUntil(budget, now) != null) continue;
+        if (!client.beginSource(budget, now, sink.stepDeadline())) continue;
         if (terminal != null and (source.checkpoint == null or source.schedule.failures != 0)) continue;
         if (source.schedule.next <= now or terminal != null) {
             var storage = std.heap.ArenaAllocator.init(allocator);
             defer storage.deinit();
             const arena = storage.allocator();
-            client.deadline = sink.stepDeadline();
             const jitter: u32 = @truncate(std.hash.Wyhash.hash(seed +% i, std.mem.asBytes(&now)));
             var batch = read(arena, client, target, source, subscription, journal, i) catch |err| {
                 switch (err) {

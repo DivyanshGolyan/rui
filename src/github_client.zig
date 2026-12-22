@@ -53,6 +53,12 @@ pub const Client = struct {
         return @max(self.poll_time, @as(i64, @intCast(std.Io.Clock.real.now(self.io).toSeconds())));
     }
 
+    pub fn beginSource(self: *Client, budget: Budget, now: i64, deadline: transport.Deadline) bool {
+        if (self.revoked or self.limits.blockedUntil(budget, now) != null) return false;
+        self.deadline = deadline;
+        return true;
+    }
+
     pub fn endPoll(self: *Client) void {
         if (self.revoked) self.cache.clear() else self.cache.endPoll();
     }
