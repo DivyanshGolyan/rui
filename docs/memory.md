@@ -1,13 +1,25 @@
 # Memory
 
-The README says 1,000 agents run in 13 MB.
+The README says 4,500 agents run in 30 MB.
 This page says what that measures and what it leaves out.
+
+## How 4,500 was measured
+
+On 22 December 2026 one Host on SQLite ran on 2 cores of a desktop machine (Ryzen 9950X, NVMe disk), at `main` aa8639f9.
+The agents work the whole time.
+Each one runs turn after turn: it streams an answer from a fake model, then runs a Bash command, reads its history or invokes a skill, and calls the model again.
+The run adds agents in steps and holds each step for 40 seconds.
+Rui keeps up with a step when it completes at least 95% of the model calls the agents ask for and adds less than 1 second to 99 of 100 Bash commands.
+
+Rui kept up with 4,500 agents in all five runs, with 4,750 in three of them, and with 5,000 in none.
+At 4,500 agents it added about 20 ms to the median Bash command and at most 200 ms to 99 of 100.
+The Host's memory peaked between 25.8 and 29.2 MB.
+That peak covers the whole run, which went on to 5,750 agents.
 
 ## What every release measures
 
 Each release runs 1,000 agents for 90 seconds on a GitHub-hosted Linux runner and samples the Host's memory once a second.
-The agents work the whole time.
-Each one runs turn after turn: it streams an answer from a fake model, then runs a Bash command, reads its history or invokes a skill, and calls the model again.
+They do the same work as above.
 If the peak is above 13,000,000 bytes, the release is not published.
 Rui 0.177.8 peaked at 11.2 MB.
 
@@ -19,7 +31,7 @@ Memory is `Private_Dirty` from `/proc/PID/smaps_rollup`: the pages only the Host
 [host_memory.py](../tests/ci/host_memory.py) is the gate and [mixed_workload.py](../tests/ci/mixed_workload.py) is the workload.
 Each release's notes carry the **Host memory** table.
 
-## More agents, and MySQL
+## Fewer agents, and MySQL
 
 On 20 December 2026 one desktop machine (Ryzen 9950X) ran the same workload on `main` at a776720.
 
@@ -34,8 +46,7 @@ Every call the workload owed was made and checked against the Store.
 Tool overhead is the time the Host adds to a tool call beyond the tool's own run time.
 On SQLite, 1,000 more agents cost about 4 MB.
 The Host takes less memory with MySQL because the page cache lives in the MySQL server.
-One Host stops gaining throughput near 230 model calls a second on SQLite, between 2,000 and 3,000 of these agents.
-On MySQL over one connection it stops near 150 calls a second, about 1,800 agents.
+On MySQL over one connection, Rui keeps up with about 1,750 agents.
 MySQL 8.4 ran on 4 cores with a 6 GB buffer pool, durable commits and 0.15 ms of added network delay each way.
 
 ## What the number leaves out

@@ -29,15 +29,15 @@ def budget(name):
 
 RUNS = 7
 RAMP_RUNS = 5
-HEADLINE_AGENTS = budget("headline_agents")
+GATE_AGENTS = budget("gate_agents")
 WAITING_BUDGET = budget("waiting")
-HEADLINE_BUDGET = budget("headline")
+MIXED_BUDGET = budget("mixed")
 PER_AGENT_BUDGET = budget("per_agent")
-RAMP_FROM, RAMP_TO = 100, HEADLINE_AGENTS
+RAMP_FROM, RAMP_TO = 100, GATE_AGENTS
 SLOPE_AGENTS = RAMP_TO - RAMP_FROM
 MIN_RAMP_RUNS = 3
 PUBLISH_AGENTS = 100
-MIXED_ROW = f"{HEADLINE_AGENTS:,} agents on the mixed workload, peak"
+MIXED_ROW = f"{GATE_AGENTS:,} agents on the mixed workload, peak"
 STEADY_READS = 3
 FIXTURE_DESCRIPTORS = RAMP_TO + 64
 COMPARABLE = ("Numbers are comparable only release to release on the same runner type; "
@@ -71,7 +71,7 @@ class Readings(NamedTuple):
     history: tuple[host_history.Workload, list] | str | None = None
 
 
-def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAITING_BUDGET, headline_budget=HEADLINE_BUDGET):
+def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAITING_BUDGET, mixed_budget=MIXED_BUDGET):
     if isinstance(ramps, str):
         return Verdict(None, False, f"Host memory gate failed: per-agent cost not measured: {ramps}")
     if len(ramps) < MIN_RAMP_RUNS:
@@ -83,7 +83,7 @@ def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAIT
     total = statistics.median_high([ramp.at_to for ramp in ramps]) * 1024
     cost = (f"an agent waiting on the model costs {per_agent:,} bytes (median of {len(ramps)}), "
             f"{'within' if median * 1024 <= SLOPE_AGENTS * budget else 'past'} the {budget:,}-byte budget, "
-            f"and {HEADLINE_AGENTS:,} waiting agents take {total:,} bytes, "
+            f"and {GATE_AGENTS:,} waiting agents take {total:,} bytes, "
             f"{'within' if total <= waiting_budget else 'past'} the {waiting_budget:,}-byte waiting budget.")
     within = median * 1024 <= SLOPE_AGENTS * budget and total <= waiting_budget
     if isinstance(mixed, str):
@@ -91,10 +91,10 @@ def verdict(ramps, mixed="not run", budget=PER_AGENT_BUDGET, waiting_budget=WAIT
         within = False
     else:
         mixed_total = statistics.median_high(mixed) * 1024
-        cost += (f" At {HEADLINE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
-                 f"{mixed_total:,} bytes, {'within' if mixed_total <= headline_budget else 'past'} "
-                 f"the {headline_budget:,}-byte headline budget.")
-        within = within and mixed_total <= headline_budget
+        cost += (f" At {GATE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
+                 f"{mixed_total:,} bytes, {'within' if mixed_total <= mixed_budget else 'past'} "
+                 f"the {mixed_budget:,}-byte mixed-workload budget.")
+        within = within and mixed_total <= mixed_budget
     return Verdict(per_agent, within, f"Host memory gate {'passed' if within else 'failed'}: {cost}")
 
 
@@ -252,7 +252,7 @@ def mixed(binary, root, index):
     shortfall = fixture_shortfall(raise_descriptor_limit())
     if shortfall:
         raise RuntimeError(shortfall)
-    result = loop_cost.measure(binary, "sqlite", HEADLINE_AGENTS, 1, loop_cost.cpu_halves(), scratch=root,
+    result = loop_cost.measure(binary, "sqlite", GATE_AGENTS, 1, loop_cost.cpu_halves(), scratch=root,
                                profile="mixed", timing_claim=False)
     return [result["host_private_dirty_kib"]["peak"]]
 
