@@ -560,7 +560,7 @@ LIVE_RULES = (
      LIVE_MYSQL_DIALECT_TARGETS),
 )
 RULES += tuple(rule[:4] for rule in LIVE_RULES)
-RULES += ((("src/store.zig", "src/store/*", "!src/store/wire/*", "src/server_execution.zig", "src/execution_turn.zig",
+RULES += ((("src/store.zig", "src/store/*", "!src/store/wire/*", "src/server_execution.zig", "src/server_execution_slots.zig", "src/execution_turn.zig",
             "src/model_adapter.zig", "tests/integration/store_rounds_cases.py"),
            ("settings-integration",), (),
            "The Store's MySQL round trips per model operation and while idle stay within their budget"),)
@@ -618,10 +618,11 @@ RULES += ((("tests/ci/vaxis_test_owners.json", "tests/ci/verify_vaxis_test_owner
 DEEP_MODULES = ("src/*", "build.zig", "build.zig.zon", "build/deep_modules.zig", "tests/ci/deep_modules/*",
                 "tests/ci/deep_modules.allow")
 DEEP_MODULES_TEST = ("build/deep_modules.zig", "tests/ci/deep_modules/*")
-DEEP_MODULES_ALLOWANCE_INPUTS = ("tests/ci/deep_modules.allow", "tests/ci/deep_modules_allowance.py",
+TRUSTED_MAIN = "tests/ci/trusted_main.py"
+DEEP_MODULES_ALLOWANCE_INPUTS = (TRUSTED_MAIN, "tests/ci/deep_modules.allow", "tests/ci/deep_modules_allowance.py",
                                  "tests/ci/test_deep_modules_allowance.py")
-LOOP_DEBT_INPUTS = ("src/*.zig", "tests/ci/loop_debt.py", "tests/ci/test_loop_debt.py")
-COMMENT_LINT_INPUTS = ("tests/ci/comments.py", "tests/ci/comment_rule.py", "tests/ci/comment_lex.py",
+LOOP_DEBT_INPUTS = (TRUSTED_MAIN, "src/*.zig", "tests/ci/loop_debt.py", "tests/ci/test_loop_debt.py")
+COMMENT_LINT_INPUTS = (TRUSTED_MAIN, "tests/ci/comments.py", "tests/ci/comment_rule.py", "tests/ci/comment_lex.py",
                        "tests/ci/comments.allow", "tests/ci/test_comments.py", "tests/ci/test_comment_rule.py",
                        "tests/ci/test_comment_lex.py")
 
@@ -644,7 +645,7 @@ CHECK_COVERS = {
 TYPECHECK_INPUTS = ("*.zig", "*.zon", "*.c", "*.h", "src/*.patch", "src/*.sh", ".github/actions/setup/action.yml")
 
 
-CLIENT_LOCALITY_INPUTS = ("src/*.zig", "clients/ts/src/*", "tests/ci/client_locality.py",
+CLIENT_LOCALITY_INPUTS = (TRUSTED_MAIN, "src/*.zig", "clients/ts/src/*", "tests/ci/client_locality.py",
                           "tests/ci/test_client_locality.py", "tests/ci/caller_errors.py", "tests/ci/host_settings_locality.py",
                           "tests/ci/select_tests.py", "tests/ci/import_architecture.py")
 

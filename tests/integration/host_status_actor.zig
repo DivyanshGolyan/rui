@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     var vtable = timed.vtable.*;
     vtable.now = Frozen.now;
     const io: std.Io = if (untimed) .{ .userdata = timed.userdata, .vtable = &vtable } else timed;
-    const status = client.hostStatus(io, args[args.len - 1]);
+    const status = client.hostStatus(io, .{ .selected = args[args.len - 1] }, null);
     var buffer: [256]u8 = undefined;
     const line = switch (status) {
         .ready => |ready| try std.fmt.bufPrint(&buffer, "ready {s} {d} {s} {s} {d} {d}\n", .{

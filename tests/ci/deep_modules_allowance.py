@@ -4,7 +4,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from caller_errors import git
+import trusted_main
 
 ROOT = Path(__file__).resolve().parents[2]
 ALLOWANCE = "tests/ci/deep_modules.allow"
@@ -125,18 +125,6 @@ def measure_growth(before, after, known=None, rewritten=frozenset()):
     return failures
 
 
-def trusted_text(root, base):
-    if not git(root, "ls-tree", "--name-only", base, "--", ALLOWANCE):
-        return None
-    return git(root, "show", f"{base}:{ALLOWANCE}")
-
-
-def known_lints(root, base):
-    if not git(root, "ls-tree", "--name-only", base, "--", DIAGNOSTIC):
-        return None
-    return lint_names(git(root, "show", f"{base}:{DIAGNOSTIC}"))
-
-
 def code(source):
     return [" ".join(line.split()) for line in source.splitlines() if line.strip() and not line.strip().startswith("//")]
 
@@ -146,7 +134,7 @@ def rewritten_rules(root, base):
     lints = set()
     for name, owned in [*RULE_FILES.items(), *((shared, everything) for shared in SHARED_RULE_FILES)]:
         path = f"{RULES}/{name}"
-        before = git(root, "show", f"{base}:{path}") if git(root, "ls-tree", "--name-only", base, "--", path) else ""
+        before = trusted_main.text(root, base, path) or ""
         after = (root / path).read_text() if (root / path).is_file() else ""
         if code(before) != code(after):
             lints |= set(owned)
@@ -161,19 +149,18 @@ def mixed(rewritten, sources):
             "land the code change on its own so the allowance holds it"]
 
 
-def changed_sources(root, base):
-    listed = git(root, "diff", "--name-only", base, "--", SOURCES)
-    return listed.splitlines() if listed else []
-
-
 def check(root=ROOT, base=None):
     if base is None:
-        base = git(root, "merge-base", "HEAD", "origin/main")
-    trusted = trusted_text(root, base)
+        base = trusted_main.merge_base(root)
+    trusted = trusted_main.text(root, base, ALLOWANCE)
+    if trusted is not None:
+        trusted = trusted.strip()
+    known = lint_names(trusted_main.text(root, base, DIAGNOSTIC) or "")
     current = (root / ALLOWANCE).read_text()
     rewritten = rewritten_rules(root, base)
-    failures = growth(trusted, current, known_lints(root, base), rewritten)
-    return base, trusted, mixed(rewritten, changed_sources(root, base)) + failures
+    failures = growth(trusted, current, known, rewritten)
+    changed = trusted_main.git(root, "diff", "--name-only", base, "--", SOURCES).decode().splitlines()
+    return base, trusted, mixed(rewritten, changed) + failures
 
 
 def main():
