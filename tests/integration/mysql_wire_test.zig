@@ -68,13 +68,17 @@ const Login = struct {
     trust: ?mysql_connection.Trust = null,
 };
 
-fn open(driver: *Driver, server: *const Server, login: Login, refusal: *std.Io.Writer) !void {
+fn loginOptions(server: *const Server, login: Login) mysql_connection.Options {
     const address: mysql_connection.Address = switch (login.transport) {
         .unix_socket => .{ .unix_socket = server.socket },
         .tcp => .{ .tcp = .{ .host = "127.0.0.1", .port = server.port } },
         .tcp_tls => .{ .tcp_tls = .{ .host = "127.0.0.1", .port = server.port, .trust = login.trust orelse .{ .ca_file = server.ca_file } } },
     };
-    try driver.open(.{ .address = address, .user = login.user, .password = login.password, .database = "rui", .deadline_ms = 30_000 }, refusal);
+    return .{ .address = address, .user = login.user, .password = login.password, .database = "rui", .deadline_ms = 30_000 };
+}
+
+fn open(driver: *Driver, server: *const Server, login: Login, refusal: *std.Io.Writer) !void {
+    try driver.open(loginOptions(server, login), refusal);
 }
 
 fn openReady(driver: *Driver, server: *const Server, login: Login) !void {
@@ -246,6 +250,44 @@ test "TCP under TLS verifies the server and carries the full password exchange" 
     try openReady(driver, &server, .{ .transport = .tcp_tls, .password = server.password });
     try expectEncrypted(driver);
     driver.close();
+}
+
+test "CA-verified TLS reconnect sends one query in two chunks and returns ready after OK" {
+    var server: Server = try .init();
+    defer server.deinit();
+    const driver = try std.testing.allocator.create(Driver);
+    defer std.testing.allocator.destroy(driver);
+    const options = loginOptions(&server, .{ .transport = .tcp_tls, .password = server.password });
+    var refusal: std.Io.Writer.Discarding = .init(&.{});
+    try driver.open(options, &refusal.writer);
+    defer driver.close();
+    driver.disconnect();
+    try driver.reopen(options, &refusal.writer);
+    try expectEncrypted(driver);
+
+    const first = mysql_connection.batch_bytes;
+    const second = 71;
+    const writer = try driver.beginQuery(first + second);
+    try writer.writeAll("DO ");
+    try writer.splatByteAll(' ', first - 3);
+    try sendChunk(driver);
+    try writer.splatByteAll(' ', second - 1);
+    try writer.writeByte('1');
+    try sendChunk(driver);
+    try std.testing.expect(!driver.isReady());
+    try std.testing.expect(try driver.next() == .ok);
+    try std.testing.expect(driver.isReady());
+}
+
+fn sendChunk(driver: *Driver) !void {
+    driver.startChunk();
+    while (true) switch (try driver.stepSend()) {
+        .done => return,
+        else => |interest| {
+            var fds = [_]std.c.pollfd{.{ .fd = driver.fd, .events = interest.events(), .revents = 0 }};
+            try std.testing.expectEqual(1, std.c.poll(&fds, 1, @intCast(driver.deadline_ms)));
+        },
+    };
 }
 
 test "encrypted-only requires TLS on login and reconnect and preserves authentication errors" {
