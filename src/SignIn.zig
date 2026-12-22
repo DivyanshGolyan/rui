@@ -240,7 +240,12 @@ fn runAttempt(self: *Self) !Published {
             },
             .save => |save| {
                 const name = save.name orelse free: {
-                    const label = if (save.change == .anthropic) "Anthropic" else save.change.add.label;
+                    const label = switch (save.change) {
+                        .anthropic => "Anthropic",
+                        .standard_openai => "OpenAI",
+                        .add => |add| add.label,
+                        .edit, .remove => unreachable,
+                    };
                     const existing = try host_start.inspectSavedConnections(init_, store, &failure);
                     break :free @import("connection_name.zig").Name.fromLabel(label, &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
                 };
