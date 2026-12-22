@@ -97,7 +97,7 @@ Each memory row represents one active terminal writer batch. `trigger` names a t
 
 Click a conversation’s Session footer line to open the info panel above the input.
 Use `rui session inspect` or TypeScript Session status to read allowed and loaded names; `rui session inspect --profile full` also reports each model operation’s frozen `offered_tools`.
-Use the **Account** row to move a chat to another connection of the same wire format.
+Use `rui session configure --session ID --connection NAME` to move a chat to another connection, even one that uses a different API format. A Session with a client clock for persistent reasoning needs a connection that supports the same clock.
 While an original submission is held unresolved or rejected, the footer’s **details** control opens its separate repair and identity page, not chat info.
 An environment-too-large notice also has clickable **details**.
 
@@ -272,7 +272,7 @@ Click a thumbnail to open the viewer. When the composer shows thumbnails, press 
 
 To remove an attachment, close the viewer and click the ✕ beside the image in the composer. With an attachment selected, press Backspace or Delete to remove it, or Down or Esc to return to the draft. Backspace at the start of the draft removes the last attachment even when only labels appear.
 
-Rui accepts PNG and JPEG images, up to 1,499 images and 384 MB in one message. While you write, Rui keeps pasted images in a private folder in your home directory and deletes them once no draft holds them.
+Rui accepts still PNG, JPEG, GIF and WebP images, up to 1,499 images and 384 MB in one message. GIF and WebP attachments show a label in the terminal, like JPEG. Animated images are refused. While you write, Rui keeps pasted images in a private folder in your home directory and deletes them once no draft holds them.
 
 ## Models
 

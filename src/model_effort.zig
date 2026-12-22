@@ -32,14 +32,14 @@ pub const Selection = union(enum) {
 test "the offered efforts use only the supplied facts and creation protocol" {
     const id = "gpt-6.3-astra";
     const custom = [_]catalog.Entry{.{ .provider = "custom", .id = id, .context_window = null, .efforts = .init(.{ .low = true }) }};
-    const limited = offered(&custom, .{ .configured = .@"open-responses/1" }, id);
+    const limited = offered(&custom, .{ .formats = .{ .fixed = .{ .codec = .@"open-responses/1", .web_search = false } } }, id);
     try std.testing.expect(limited.contains(.low));
     try std.testing.expect(!limited.contains(.high));
     try std.testing.expect(!limited.contains(.persistent));
     const plan = offered(&custom, .ofProvider(.chatgpt), id);
     try std.testing.expect(plan.contains(.persistent));
     try std.testing.expect(!plan.contains(.high));
-    const unknown = offered(&.{}, .{ .configured = .@"open-responses/1" }, id);
+    const unknown = offered(&.{}, .{ .formats = .{ .fixed = .{ .codec = .@"open-responses/1", .web_search = false } } }, id);
     try std.testing.expect(unknown.contains(.high));
     try std.testing.expect(!unknown.contains(.persistent));
 }

@@ -23,7 +23,7 @@ pub fn read(io: std.Io, environment: *const std.process.Environ.Map) !?[]u8 {
     };
 }
 
-const MacResult = std.mem.Allocator.Error!?[]u8;
+const MacResult = (std.mem.Allocator.Error || error{AnimatedImage})!?[]u8;
 extern fn rui_clipboard_macos_read(
     limit: usize,
     context: *MacResult,
@@ -33,16 +33,20 @@ extern fn rui_clipboard_macos_read(
 fn receiveMacImage(result: *MacResult, data: [*]const u8, length: usize) callconv(.c) bool {
     if (length == 0 or length > max_bytes) return false;
     const bytes = data[0..length];
-    if (!validImage(bytes)) return false;
+    const valid = validImage(bytes) catch |err| {
+        result.* = err;
+        return true;
+    };
+    if (!valid) return false;
     result.* = allocator.dupe(u8, bytes) catch |err| err;
     return true;
 }
 
-fn validImage(bytes: []const u8) bool {
-    var scanner = input_media.Scanner.init(bytes.len, null, .{ .max_bytes = max_bytes }) catch return false;
-    var allowance = bytes.len;
-    _ = scanner.advance(bytes, &allowance) catch return false;
-    _ = scanner.finish() catch return false;
+fn validImage(bytes: []const u8) error{AnimatedImage}!bool {
+    _ = input_media.inspect(bytes, null, .{ .max_bytes = max_bytes }) catch |err| switch (err) {
+        error.AnimatedImage => return error.AnimatedImage,
+        else => return false,
+    };
     return true;
 }
 
@@ -73,6 +77,8 @@ const Sources = struct {
 const windows_clipboard_script =
     "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;" ++
     "$o=[Console]::OpenStandardOutput();" ++
+    "$d=[Windows.Forms.Clipboard]::GetDataObject();" ++
+    "foreach($t in @('image/gif','GIF','image/webp','WebP')){if($d -and $d.GetDataPresent($t,$false)){$r=$d.GetData($t,$false);if($r -is [IO.Stream]){$r.CopyTo($o);exit 0}}};" ++
     "$i=[Windows.Forms.Clipboard]::GetImage();" ++
     "if($i){$m=[IO.MemoryStream]::new();$i.Save($m,[Drawing.Imaging.ImageFormat]::Png);$o.Write($m.ToArray(),0,$m.Length);$o.Flush();exit 0};" ++
     "$f=[Windows.Forms.Clipboard]::GetFileDropList();" ++
@@ -100,18 +106,33 @@ fn readLinux(io: std.Io, environment: *const std.process.Environ.Map) !?[]u8 {
 }
 
 fn readLinuxSources(io: std.Io, environment: *const std.process.Environ.Map, sources: Sources) !?[]u8 {
-    const formats: []const input_media.Format = &.{ .png, .jpeg };
-    if (sources.windows) if (try runClipboard(io, environment, &windows_argv)) |bytes| return bytes;
-    if (sources.wayland) for (formats) |format| {
-        if (try runClipboard(io, environment, &.{ "wl-paste", "--no-newline", "--type", format.mime() })) |bytes| return bytes;
-    };
-    if (sources.x11) for (formats) |format| {
-        if (try runClipboard(io, environment, &.{ "xclip", "-selection", "clipboard", "-out", "-target", format.mime() })) |bytes| return bytes;
-    };
+    if (sources.windows) if (try runClipboard(io, environment, &windows_argv, .image)) |bytes| return bytes;
+    if (sources.wayland) {
+        const list = [_][]const u8{ "wl-paste", "--list-types" };
+        if (try readOffered(io, environment, &list, &.{ "wl-paste", "--no-newline", "--type" })) |bytes| return bytes;
+    }
+    const xclip = [_][]const u8{ "xclip", "-selection", "clipboard", "-out", "-target" };
+    if (sources.x11) return readOffered(io, environment, &(xclip ++ .{"TARGETS"}), &xclip);
     return null;
 }
 
-fn runClipboard(io: std.Io, environment: *const std.process.Environ.Map, argv: []const []const u8) !?[]u8 {
+fn readOffered(io: std.Io, environment: *const std.process.Environ.Map, list: []const []const u8, comptime request: []const []const u8) !?[]u8 {
+    const offers = try runClipboard(io, environment, list, .targets) orelse return null;
+    defer allocator.free(offers);
+    var names = std.EnumArray(input_media.Format, ?[]const u8).initFill(null);
+    var lines = std.mem.tokenizeAny(u8, offers, "\r\n");
+    while (lines.next()) |name| {
+        const format = input_media.Format.fromMime(name) orelse continue;
+        names.set(format, name);
+    }
+    for (input_media.Format.original_before_preview) |format| {
+        const target = names.get(format) orelse continue;
+        if (try runClipboard(io, environment, request ++ .{target}, .image)) |bytes| return bytes;
+    }
+    return null;
+}
+
+fn runClipboard(io: std.Io, environment: *const std.process.Environ.Map, argv: []const []const u8, output: enum { targets, image }) !?[]u8 {
     const result = std.process.run(allocator, io, .{
         .argv = argv,
         .environ_map = environment,
@@ -122,7 +143,8 @@ fn runClipboard(io: std.Io, environment: *const std.process.Environ.Map, argv: [
         else => return err,
     };
     defer allocator.free(result.stderr);
-    if (result.term == .exited and result.term.exited == 0 and validImage(result.stdout)) return result.stdout;
+    errdefer allocator.free(result.stdout);
+    if (result.term == .exited and result.term.exited == 0 and (output == .targets or try validImage(result.stdout))) return result.stdout;
     allocator.free(result.stdout);
     return null;
 }
@@ -160,6 +182,9 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
     const x11_png = @embedFile("../codecs/fixtures/image-input/pixel-multi-window.png");
     try fixture.dir.writeFile(io, .{ .sub_path = "image.png", .data = png });
     try fixture.dir.writeFile(io, .{ .sub_path = "image.jpg", .data = jpeg });
+    try fixture.dir.writeFile(io, .{ .sub_path = "image.gif", .data = input_media.gif_fixture });
+    try fixture.dir.writeFile(io, .{ .sub_path = "animated.gif", .data = input_media.animated_gif });
+    try fixture.dir.writeFile(io, .{ .sub_path = "image.webp", .data = input_media.webp_fixture });
     try fixture.dir.writeFile(io, .{ .sub_path = "x11.png", .data = x11_png });
     try fixture.dir.writeFile(io, .{
         .sub_path = "powershell.exe",
@@ -180,8 +205,16 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
         .data =
         \\#!/bin/sh
         \\case "$FIXTURE_WAYLAND:$*" in
+        \\  gif:--list-types) printf 'text/plain\nimage/png\nImage/GIF\n'; exit 0 ;;
+        \\  webp:--list-types) printf 'image/png\nimage/webp\n'; exit 0 ;;
+        \\  animated:--list-types) printf 'image/png\nimage/gif\n'; exit 0 ;;
+        \\  *:--list-types) printf 'text/plain\nimage/%s\n' "$FIXTURE_WAYLAND"; exit 0 ;;
         \\  png:--no-newline\ --type\ image/png) exec /bin/cat "$PATH/image.png" ;;
         \\  jpeg:--no-newline\ --type\ image/jpeg) exec /bin/cat "$PATH/image.jpg" ;;
+        \\  gif:--no-newline\ --type\ Image/GIF) exec /bin/cat "$PATH/image.gif" ;;
+        \\  animated:--no-newline\ --type\ image/gif) exec /bin/cat "$PATH/animated.gif" ;;
+        \\  gif:*image/png|webp:*image/png|animated:*image/png) exec /bin/cat "$PATH/image.png" ;;
+        \\  webp:--no-newline\ --type\ image/webp) exec /bin/cat "$PATH/image.webp" ;;
         \\  text:*) printf 'not an image'; exit 0 ;;
         \\esac
         \\exit 1
@@ -192,19 +225,22 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
         .sub_path = "xclip",
         .data =
         \\#!/bin/sh
-        \\[ "$*" = '-selection clipboard -out -target image/png' ] || exit 1
         \\[ "$FIXTURE_X11" = png ] || exit 1
+        \\[ "$*" = '-selection clipboard -out -target TARGETS' ] && { printf 'text/plain\nIMAGE/Png\n'; exit 0; }
+        \\[ "$*" = '-selection clipboard -out -target IMAGE/Png' ] || exit 1
         \\exec /bin/cat "$PATH/x11.png"
         ,
         .flags = .{ .permissions = .fromMode(0o700) },
     });
 
-    const Holds = enum { png, jpeg, text, empty };
-    const Expected = enum { none, windows, wayland_png, wayland_jpeg, x11 };
+    const Holds = enum { png, jpeg, gif, webp, text, empty };
+    const Expected = enum { none, windows, wayland_png, wayland_jpeg, wayland_gif, wayland_webp, x11 };
     for ([_]struct { wsl: ?[]const u8 = null, wayland: bool = false, x11: bool = false, windows: Holds = .empty, wayland_holds: Holds = .empty, x11_holds: Holds = .empty, expected: Expected }{
         .{ .windows = .jpeg, .wayland_holds = .png, .x11_holds = .png, .expected = .none },
         .{ .wayland = true, .x11 = true, .wayland_holds = .png, .x11_holds = .png, .expected = .wayland_png },
         .{ .wayland = true, .wayland_holds = .jpeg, .expected = .wayland_jpeg },
+        .{ .wayland = true, .wayland_holds = .gif, .expected = .wayland_gif },
+        .{ .wayland = true, .wayland_holds = .webp, .expected = .wayland_webp },
         .{ .wayland = true, .wayland_holds = .text, .expected = .none },
         .{ .wayland = true, .x11 = true, .wayland_holds = .empty, .x11_holds = .png, .expected = .x11 },
         .{ .x11 = true, .wayland_holds = .png, .x11_holds = .png, .expected = .x11 },
@@ -227,6 +263,8 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
             .none => null,
             .windows, .wayland_jpeg => jpeg,
             .wayland_png => png,
+            .wayland_gif => input_media.gif_fixture,
+            .wayland_webp => input_media.webp_fixture,
             .x11 => x11_png,
         };
         const bytes = try read(io, &environment);
@@ -243,6 +281,8 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
         defer allocator.free(bytes);
         try testing.expectEqualSlices(u8, png, bytes);
     }
+    try environment.put("FIXTURE_WAYLAND", "animated");
+    try testing.expectError(error.AnimatedImage, read(io, &environment));
     try fixture.dir.deleteFile(io, "wl-paste");
     try fixture.dir.deleteFile(io, "xclip");
     try environment.put("DISPLAY", ":0");
@@ -252,12 +292,17 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
 test "macOS clipboard image receiver keeps supported bytes and rejects invalid files" {
     const png = @embedFile("../codecs/fixtures/image-input/pixel.png");
     const jpeg = @embedFile("../testing/fixtures/input-baseline.jpg");
-    for ([_][]const u8{ png, jpeg }) |bytes| {
+    for ([_][]const u8{ png, jpeg, input_media.gif_fixture, input_media.webp_fixture }) |bytes| {
         var result: MacResult = null;
         try std.testing.expect(receiveMacImage(&result, bytes.ptr, bytes.len));
         const image = try result orelse return error.TestUnexpectedResult;
         defer allocator.free(image);
         try std.testing.expectEqualSlices(u8, bytes, image);
+    }
+    for ([_][]const u8{ input_media.animated_gif, input_media.animated_webp }) |bytes| {
+        var animated: MacResult = null;
+        try std.testing.expect(receiveMacImage(&animated, bytes.ptr, bytes.len));
+        try std.testing.expectError(error.AnimatedImage, animated);
     }
     var result: MacResult = null;
     for ([_][]const u8{ "not an image", png[0..12], jpeg[0..12] }) |bytes| {

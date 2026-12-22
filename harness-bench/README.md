@@ -26,11 +26,6 @@ Find the breaking point, confirm it with each of the three seeds, and get the sc
 `confirm` starts at 90% of the count `find` last passed and grows by 5% until past the count it failed at.
 The score is the lowest count the three confirm runs passed.
 
-`--vcpus 4` runs `run`, `find`, `confirm` or `climb` on a second size, 4 vCPUs and 8 GiB of memory.
-The default, `--vcpus 2` with 4 GiB, is the main score.
-Memory is 2 GiB per vCPU and cannot be set on its own.
-Give each size its own `--out`; results of another size are refused.
-
 A finished run is read from `--out` and not run again, so the same command resumes after an interruption.
 When a confirm run fails its first level, the same `confirm` command runs that seed again from 25% lower.
 A run that ends invalid is run again, up to three more times.
@@ -66,33 +61,39 @@ Give each setup its own `--out` and use the same setting for `find` and every `c
 
 ## The box
 
+Every harness gets 4 vCPUs (two physical cores) and 8 GiB of memory with no swap.
+
 | `--box` | Limit |
 | --- | --- |
-| `slurm` | The adapter is its own job step with the size's CPUs and memory. |
+| `slurm` | The adapter is its own job step with the server's CPUs and memory. |
 | `systemd` | The adapter is a transient scope with the same limits. Needs root. |
 | `none` | No limit. The result is marked unofficial. |
 
-A run is refused unless the cgroup around the adapter has the size's memory, no swap and both threads of each of its cores, and no cgroup there limits memory further.
-The load generator and the runner stay on the other CPUs, and need two physical cores to keep the generator within its limits at 5,000 agents.
-With `slurm`, the job must hold the adapter's step, those two cores and about 7 GiB for the runner and generator at 5,000 agents:
-
-| `--vcpus` | Adapter | Ask Slurm for |
-| --- | --- | --- |
-| `2` | 1 core (2 CPUs), 4 GiB | `-c 6 --mem=11G` |
-| `4` | 2 cores (4 CPUs), 8 GiB | `-c 8 --mem=15G` |
+For a limited run the benchmark checks the adapter's cgroup for 8 GiB of memory, no swap and both threads of each of two physical cores.
+It refuses a run if any cgroup around the adapter limits memory further.
+The load generator and runner use the remaining CPUs outside the adapter's cgroup.
+At 5,000 agents they need two more physical cores and about 7 GiB, so ask Slurm for `-c 8 --mem=15G` in all.
 
 ## What a run leaves
 
 Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.json` sits beside them.
 `run` writes into `--out` itself.
 
-- `result.json`: `format` (results of another format are refused), `size`, `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
-  against the plan, delay, settle delay, CPU per model call, memory, disk writes and pressure; then the measured limits,
+- `result.json`: `format` and `size` (both must match to score or resume), `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
+  against the plan, delay, settle delay, CPU per model call, memory, disk writes and pressure. It also records the measured limits,
   host and commit.
   [Rule 4](RULES.md#when-a-harness-breaks) says when a level fails on memory.
 - `ledger/`: every model call and turn, and each level's rows, from the load generator.
 - `samples.ndjson`: memory, CPU and pressure once a second.
 - `adapter.log` and `loadgen.log`.
+
+Each level line shows the agent count, average CPU use out of 4 vCPUs and peak harness memory out of 8 GiB.
+`counter_interval_s` is the time between counter samples. It can exceed the model call window (`window_s`) because the generator writes the ledger before the last sample.
+`vcpus_used` and `disk_write_bytes_per_s` divide CPU seconds and bytes written by `counter_interval_s`.
+`cpu_ms_per_call` divides CPU milliseconds per second by `calls_per_s`, the number of completed calls divided by `window_s`.
+With no completed calls, CPU use still appears and CPU time per call is `null`.
+`memory.harness_bytes` includes the adapter and excludes agent commands and the file cache.
+When the cgroup has no `io.stat`, disk writes are `null` and the line omits the rate.
 
 A level that fails ends the run. A generator that was late has the level measured once more.
 After the last level the harness drains and the edited files are checked. Wrong files fail the whole run.

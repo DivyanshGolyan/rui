@@ -931,7 +931,7 @@ const PartWalk = struct {
         }
         if (!wire.type.eql("image")) return error.InvalidPartList;
         const mime = wire.mime orelse return error.InvalidPartList;
-        const format: @import("input_media.zig").Format = if (mime.eql("image/png")) .png else if (mime.eql("image/jpeg")) .jpeg else return error.InvalidPartList;
+        const format = @import("input_media.zig").Format.fromApiMime(mime.slice()) orelse return error.InvalidPartList;
         const width = try decimal(wire.width orelse return error.InvalidPartList, false);
         const height = try decimal(wire.height orelse return error.InvalidPartList, false);
         if (width > std.math.maxInt(u32) or height > std.math.maxInt(u32)) return error.InvalidPartList;
@@ -5458,6 +5458,16 @@ test "WIR-4 a public parts reply reads back as the Host writes it and refuses an
         try std.testing.expect(jpeg.ordinal == 2 and jpeg.kind.image.media.format == .jpeg and jpeg.kind.image.name == null);
         try std.testing.expectEqual(@as(?content_value.Part, null), try iterator.next());
     }
+    for ([_][]const u8{ "image/gif", "image/webp" }) |mime| {
+        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, wire, "image/jpeg", mime);
+        defer std.testing.allocator.free(changed);
+        try file.writePositionalAll(io, changed, 0);
+        const decoded = try PublicPartsReply.decode(io, file, .{ .report = .{ .bytes = changed.len } }, expected);
+        try decoded.list.iterator(iterator);
+        _ = try iterator.next();
+        _ = try iterator.next();
+        try std.testing.expectEqualStrings(mime, (try iterator.next()).?.kind.image.media.format.mime());
+    }
     const refusal = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"parts_unavailable\",\"code\":\"ContentIsText\"}";
     const failure = (try PublicPartsReply.decode(io, file, .{ .command = .{ .status = 409, .body = refusal } }, expected)).failure;
     try std.testing.expectEqualStrings("ContentIsText", failure.diagnostic.code.slice());
@@ -5468,6 +5478,7 @@ test "WIR-4 a public parts reply reads back as the Host writes it and refuses an
         .{ .from = "{\"action\":\"9\"}", .to = "{\"message\":\"9\"}" },
         .{ .from = "{\"action\":\"9\"}", .to = "{\"action\":\"9\",\"message\":\"9\"}" },
         .{ .from = "\"bytes\":\"120\"", .to = "\"bytes\":\"121\"" },
+        .{ .from = "image/jpeg", .to = "Image/JPEG" },
         .{ .from = "\"type\":\"parts\"", .to = "\"type\":\"text\"" },
         .{ .from = "\"type\":\"public_parts\"", .to = "\"type\":\"public_part\"" },
         .{ .from = "\"version\":\"" ++ protocol.wire_version ++ "\"", .to = "\"version\":\"" ++ protocol.wire_version ++ "0\"" },
@@ -5475,7 +5486,7 @@ test "WIR-4 a public parts reply reads back as the Host writes it and refuses an
         .{ .from = "\"ordinal\":\"0\"", .to = "\"ordinal\":\"00\"" },
         .{ .from = "\"type\":\"text\",\"bytes\":\"0\"", .to = "\"type\":\"text\",\"mime\":\"image/png\",\"bytes\":\"0\"" },
         .{ .from = "\"type\":\"text\",\"bytes\":\"0\"", .to = "\"type\":\"audio\",\"bytes\":\"0\"" },
-        .{ .from = "image/png", .to = "image/gif" },
+        .{ .from = "image/png", .to = "image/bmp" },
         .{ .from = "\"width\":\"1\"", .to = "\"width\":\"0\"" },
         .{ .from = "\"height\":\"4294967295\"", .to = "\"height\":\"4294967296\"" },
         .{ .from = ",\"width\":\"3\"", .to = "" },
@@ -5601,8 +5612,8 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     const codex = connection.Name.parse("codex").?;
     const work = connection.Name.parse("work").?;
     var entries: [2]provider_route.Entry = undefined;
-    entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
-    entries[1] = .{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true };
+    entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .formats = .{ .fixed = .{ .codec = .@"openai-responses/2", .web_search = true } } };
+    entries[1] = .{ .name = work, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = true } } };
     const week: protocol.UsageWindow = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 };
     const readings = [_]protocol.UsageFact{ .{ .reading = .{ .observed_at = 1795745356, .primary = week, .secondary = .{ .used_percent = 100, .minutes = 300, .reset_at = null } } }, .{} };
     const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
@@ -5627,8 +5638,8 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
 test "ACC-2 host info carries each connection's account email to the client's facts, and refuses one that is empty, spaced, quoted, escaped, non-ASCII or too long" {
     const host_reply = @import("host_reply.zig");
     var entries: [2]provider_route.Entry = undefined;
-    entries[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
-    entries[1] = .{ .name = connection.Name.parse("home").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .codec = .@"openai-responses/3", .web_search = true };
+    entries[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("ChatGPT (device code)").?, .route = .chatgpt_device, .formats = .{ .fixed = .{ .codec = .@"openai-responses/2", .web_search = true } } };
+    entries[1] = .{ .name = connection.Name.parse("home").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = true } } };
     const longest = &(@as([protocol.max_account_bytes - 12]u8, @splat('a')) ++ "@example.com".*);
     var accounts = [_]protocol.UsageFact{ .{}, .{} };
     try accounts[0].account.set(longest);
@@ -5653,7 +5664,7 @@ test "CM-68 a host info reply whose usage numbers are not in the Host's own form
     const host_reply = @import("host_reply.zig");
     const codex = connection.Name.parse("codex").?;
     var entries: [1]provider_route.Entry = undefined;
-    entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
+    entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .formats = .{ .fixed = .{ .codec = .@"openai-responses/2", .web_search = true } } };
     const readings = [_]protocol.UsageFact{.{ .reading = .{ .observed_at = 1795745356, .primary = .{ .used_percent = 25.5, .minutes = 10080, .reset_at = 1796350153 }, .secondary = null } }};
     const info: host_reply.HostInfo = .{ .store = "/sqlite", .instance = @splat(1), .active_capacity = 2, .intake_capacity = 100, .descriptor_soft_limit = 1024, .started_at = 1, .custody_occupied = 0, .paused = false, .connections = &entries, .facts = &readings, .doublewrite = null, .settings_digest = null };
     var response: protocol.ResponseBuffer = .{};
@@ -5686,7 +5697,7 @@ test "CM-68 every used percent a Host admits is shown in a form its own client r
     const host_reply = @import("host_reply.zig");
     const codex = connection.Name.parse("codex").?;
     var entries: [1]provider_route.Entry = undefined;
-    entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
+    entries[0] = .{ .name = codex, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_device, .formats = .{ .fixed = .{ .codec = .@"openai-responses/2", .web_search = true } } };
     const negative_zero = -@as(f64, 0);
     const cases = [_]struct { used: f64, shown: f64 }{
         .{ .used = 0, .shown = 0 },

@@ -31,38 +31,51 @@ pub const Entry = struct {
     name: connection.Name,
     label: Label,
     route: Route,
-    codec: provider_name.Codec,
-    web_search: bool,
-    policy: ?*const connection.Connection = null,
+    formats: Formats,
     legacy_gateway: bool = false,
 };
 
 const catalog = @import("model_catalog.zig");
 const Codec = provider_name.Codec;
 
-pub const Protocols = struct {
-    configured: ?Codec = null,
-    persistent: ?Codec = null,
+pub const Formats = union(enum) {
+    policy: *const connection.Connection,
+    fixed: struct { codec: Codec, web_search: bool },
+};
 
-    fn authenticated(codec: Codec) Protocols {
-        return .{ .configured = codec, .persistent = switch (codec) {
+pub const Protocols = struct {
+    formats: ?Formats = null,
+    authenticated: bool = false,
+
+    pub fn ofProvider(provider: Provider) Protocols {
+        return .{ .formats = builtIn(provider, .endpoint).formats, .authenticated = true };
+    }
+
+    fn clock(self: Protocols, codec: Codec) ?Codec {
+        if (!self.authenticated) return null;
+        return switch (codec) {
             .@"openai-responses/1", .@"openai-responses/2" => .@"openai-client-clock/1",
             .@"openai-responses/3" => .@"openai-plan-clock/1",
             else => null,
-        } };
-    }
-
-    pub fn ofProvider(provider: Provider) Protocols {
-        return .authenticated(provider.facts().codec);
+        };
     }
 
     pub fn servesSaved(self: Protocols, codec: Codec) bool {
-        return !codec.clientClock() or self.persistent == codec;
+        if (!codec.clientClock()) return true;
+        const regular = switch (self.formats orelse return false) {
+            .policy => |policy| (policy.endpointFor(connection.codecFamily(codec)) orelse return false).dialect,
+            .fixed => |format| format.codec,
+        };
+        return self.clock(regular) == codec;
     }
 
     pub fn creation(self: Protocols, model: []const u8, effort: ?catalog.ReasoningEffort) ?Codec {
-        if (effort == .persistent and catalog.offersPersistentReasoning(model)) return self.persistent orelse self.configured;
-        return self.configured;
+        const codec = switch (self.formats orelse return null) {
+            .policy => |policy| connection.formatFor(policy, model).dialect,
+            .fixed => |format| format.codec,
+        };
+        if (effort == .persistent and catalog.offersPersistentReasoning(model)) return self.clock(codec) orelse codec;
+        return codec;
     }
 };
 
@@ -89,7 +102,10 @@ pub const Served = struct {
     pub fn binding(self: *const Served, name: []const u8) model_binding.Binding {
         const parsed = connection.Name.parse(name) orelse return .{};
         const active = self.of(name);
-        const policy = if (active) |entry| entry.policy else null;
+        const policy = if (active) |entry| switch (entry.formats) {
+            .policy => |policy| policy,
+            .fixed => null,
+        } else null;
         const configured = for (self.configured) |*entry| {
             if (entry.value.name.eql(parsed)) break &entry.value;
         } else policy;
@@ -98,9 +114,10 @@ pub const Served = struct {
             .configured = configured,
             .active = policy,
             .preset = if (active != null and active.?.legacy_gateway) null else preset,
-            .tools = if (active) |entry|
-                (if (entry.web_search) &.{"web_search"} else &.{})
-            else if (preset) |provider| provider.facts().runs_tools else &.{},
+            .tools = if (active) |entry| switch (entry.formats) {
+                .policy => &.{},
+                .fixed => |format| if (format.web_search) &.{"web_search"} else &.{},
+            } else if (preset) |provider| provider.facts().runs_tools else &.{},
         });
     }
 
@@ -113,10 +130,10 @@ pub const Served = struct {
     }
 
     pub fn protocols(self: *const Served, name: []const u8) Protocols {
-        if (self.of(name)) |entry| return switch (entry.route) {
-            .key_file, .chatgpt_device, .chatgpt_plan => .authenticated(entry.codec),
-            .endpoint, .unserved => .{ .configured = entry.codec },
-        };
+        if (self.of(name)) |entry| return .{ .formats = entry.formats, .authenticated = switch (entry.route) {
+            .key_file, .chatgpt_device, .chatgpt_plan => true,
+            .endpoint, .unserved => false,
+        } };
         return .ofProvider(builtInOf(connection.Name.parse(name) orelse return .{}) orelse return .{});
     }
 };
@@ -130,8 +147,7 @@ pub fn builtIn(provider: Provider, route: Route) Entry {
         .name = nameOf(provider),
         .label = Label.parse(provider.facts().shown).?,
         .route = route,
-        .codec = provider.facts().codec,
-        .web_search = provider.runsTool("web_search"),
+        .formats = .{ .fixed = .{ .codec = provider.facts().codec, .web_search = provider.runsTool("web_search") } },
     };
 }
 
@@ -194,8 +210,8 @@ test "built-in entries carry each provider's codec and web_search" {
     try std.testing.expectEqual(@as(usize, 3), served.items().len);
     for (std.enums.values(Provider)) |provider| {
         const entry = served.of(@tagName(provider)).?;
-        try std.testing.expectEqual(provider.facts().codec, entry.codec);
-        try std.testing.expect(entry.web_search);
+        try std.testing.expectEqual(provider.facts().codec, entry.formats.fixed.codec);
+        try std.testing.expect(entry.formats.fixed.web_search);
         try std.testing.expectEqual(Route.endpoint, entry.route);
     }
 }
@@ -221,7 +237,7 @@ test "catalog follows the preset origin across renames and URL edits unless expl
         var route: Served = .{};
         var entry = builtIn(.openai, .endpoint);
         entry.name = policy.name;
-        entry.policy = &policy;
+        entry.formats = .{ .policy = &policy };
         try route.put(entry);
         try std.testing.expectEqualDeep(case.provider, route.binding("renamed").provider);
         try std.testing.expectEqual(case.direct, route.binding("renamed").direct);
@@ -256,7 +272,7 @@ test "configured gateways shadow built-in catalogs even while unserved" {
         .models = .{ .list = .openai, .allow = &.{ "one", "family-*" } },
     };
     var entry = builtIn(.openai, .endpoint);
-    entry.policy = &gateway;
+    entry.formats = .{ .policy = &gateway };
     try served.put(entry);
     try std.testing.expectEqual(null, served.binding("openai").provider);
     try std.testing.expect(served.binding("openai").direct == null);
@@ -282,7 +298,7 @@ test "CM-64 connection display labels preserve precedence and borrowed lifetime"
     var codex_entry = builtIn(.codex, .endpoint);
     codex_entry.label = Label.parse("Device route").?;
     try served.put(codex_entry);
-    try served.put(.{ .name = connection.Name.parse("alpha").?, .label = Label.parse("Alpha Gateway").?, .route = .key_file, .codec = .@"openai-responses/3", .web_search = false });
+    try served.put(.{ .name = connection.Name.parse("alpha").?, .label = Label.parse("Alpha Gateway").?, .route = .key_file, .formats = .{ .fixed = .{ .codec = .@"openai-responses/3", .web_search = false } } });
     const alpha = connection.Name.parse("alpha").?;
     const codex = connection.Name.parse("codex").?;
     const openai = connection.Name.parse("openai").?;
@@ -326,7 +342,7 @@ test "Persistent protocol follows the served route rather than the connection na
     };
     for (cases) |case| {
         var served: Served = .{};
-        try served.put(.{ .name = nameOf(.openai), .label = .{}, .route = case.route, .codec = case.configured, .web_search = false });
+        try served.put(.{ .name = nameOf(.openai), .label = .{}, .route = case.route, .formats = .{ .fixed = .{ .codec = case.configured, .web_search = false } } });
         const protocols = served.protocols("openai");
         try std.testing.expectEqual(case.selected, protocols.creation(model, .persistent).?);
         try std.testing.expectEqual(case.configured, protocols.creation(model, .high).?);

@@ -2135,8 +2135,12 @@ pub const Store = struct {
 
     pub const ModelAdmissions = model_admission_domain.Admissions;
 
+    fn closeStartedRequest(items: []const AttemptAdmission, start: ?historical_domain.RequestStart) void {
+        for (items) |answer| if (answer.request_started) start.?.view.close();
+    }
+
     fn discardAdmissions(batch: *ModelAdmissions, start: ?historical_domain.RequestStart) void {
-        for (batch.items()) |answer| if (answer.request_started) start.?.view.close();
+        closeStartedRequest(batch.items(), start);
         batch.len = 0;
     }
 
@@ -2241,7 +2245,12 @@ pub const Store = struct {
         }
 
         pub fn resolve(slot: *AdmissionUnit, lane: *Lane, lost: bool) void {
-            const proven: []AttemptAdmission = if (lost) slot.admitted[0..0] else slot.items();
+            if (lost) {
+                closeStartedRequest(slot.items(), if (slot.starting) |*starting| starting.start else null);
+                slot.n = 0;
+                slot.result = Queue.lostAnswer(anyerror!usize, slot.result);
+            }
+            const proven = slot.items();
             for (proven) |*answer| answer.* = watchedFrom(lane, answer.*).?;
             for (slot.picks[0..slot.width]) |*pick| {
                 for (proven) |*answer| {
@@ -4161,29 +4170,6 @@ const Inbox = struct {
 };
 
 pub const Lane = struct {
-    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone } {
-        switch (answer.verdict) {
-            .deferred => unreachable,
-            .committed => |launch| result.* = launch.admit(input, out) catch |err| {
-                result.* = err;
-                return err;
-            },
-            .declined => {},
-            .gone => {
-                if (lane.unit != null) lane.ready.distrust();
-                return .gone;
-            },
-            .failed => |err| {
-                switch (err) {
-                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
-                    else => result.* = err,
-                }
-                return err;
-            },
-        }
-        return .current;
-    }
-
     pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing };
     pub fn stopInbox(lane: *Lane) void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
@@ -4223,6 +4209,23 @@ pub const Lane = struct {
         return true;
     }
 
+    pub fn noteContentRead(lane: *Lane, bytes: usize) void {
+        if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(bytes, .monotonic);
+    }
+
+    pub fn pendingTicketForTesting(lane: *Lane) Ticket {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        return Store.ticketOf(lane, lane.syncer.askHeld());
+    }
+
+    pub fn needsRetryRecovery(lane: *Lane) bool {
+        for (lane.ready.set.retrySessions()) |session| {
+            const authority = lane.inbox.protected.get(session) orelse return true;
+            if (authority != .model) return true;
+        }
+        return false;
+    }
+
     pub fn selectSession(lane: *Lane, session: change_ring.Id) void {
         std.debug.assert(!lane.inbox.protected.contains(session));
         lane.inbox.protected.putAssumeCapacity(session, .selecting);
@@ -4256,14 +4259,6 @@ pub const Lane = struct {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         _ = lane.inbox.protected.remove(session);
-    }
-
-    pub fn needsRetryRecovery(lane: *Lane) bool {
-        for (lane.ready.set.retrySessions()) |session| {
-            const authority = lane.inbox.protected.get(session) orelse return true;
-            if (authority != .model) return true;
-        }
-        return false;
     }
 
     pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
@@ -4374,6 +4369,29 @@ pub const Lane = struct {
         _ = lane.host.lockChanges();
         defer lane.host.unlockChanges();
         return lane.ready.current(lane.recorded);
+    }
+
+    pub fn resolveBash(lane: *Lane, input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Store.BashAdmissions.Answer) !enum { current, gone } {
+        switch (answer.verdict) {
+            .deferred => unreachable,
+            .committed => |launch| result.* = launch.admit(input, out) catch |err| {
+                result.* = err;
+                return err;
+            },
+            .declined => {},
+            .gone => {
+                if (lane.unit != null) lane.ready.distrust();
+                return .gone;
+            },
+            .failed => |err| {
+                switch (err) {
+                    error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                    else => result.* = err,
+                }
+                return err;
+            },
+        }
+        return .current;
     }
 
     pub fn canStartBash(lane: *const Lane, capacity: action_domain.Capacity) bool {
@@ -4546,18 +4564,10 @@ pub const Lane = struct {
         return @ptrCast(lane.scratch(.configuration));
     }
 
-    pub fn noteContentRead(lane: *Lane, bytes: usize) void {
-        if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(bytes, .monotonic);
-    }
-
-    pub fn pendingTicket(lane: *Lane) Ticket {
-        return Store.ticketOf(lane, lane.syncer.askHeld());
-    }
-
     pub fn groupTicket(lane: *Lane) ?Ticket {
         if (lane.unit == null) return null;
         return switch (lane.shard.batch) {
-            .open, .saved => lane.pendingTicket(),
+            .open, .saved => Store.ticketOf(lane, lane.syncer.askHeld()),
             else => null,
         };
     }

@@ -2016,7 +2016,7 @@ const HeaderReader = struct {
                 if (content_length != null) return error.DuplicateContentLength;
                 content_length = try std.fmt.parseInt(u64, value, 10);
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
-                content_type_ok = std.ascii.eqlIgnoreCase(value, "application/json");
+                content_type_ok = protocol.isJsonContentType(value);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Wire-Version")) {
                 wire_ok = std.mem.eql(u8, value, protocol.wire_version);
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Environment-Bytes")) {
@@ -5636,11 +5636,8 @@ const LaneMessageTest = struct {
         var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
         var storage: store_module.Store = undefined;
-        store_module.testing.openMysql(&storage, &tmp, io, .{ .lanes = store_module.compiled_lanes }) catch |err| switch (err) {
-            error.MysqlRequired => return error.SkipZigTest,
-            else => return err,
-        };
-        defer storage.close() catch unreachable;
+        try store_module.testing.hostSchedule.open(&storage, &tmp);
+        defer store_module.testing.hostSchedule.close(&storage);
         var sessions: [2]?Session = .{ null, null };
         for (0..store_module.testing.homeDraws(store_module.compiled_lanes)) |draw| {
             var buffer: [64]u8 = undefined;

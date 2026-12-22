@@ -3923,6 +3923,7 @@ fn proveTerminal(kind: TerminalCase) !void {
 }
 
 pub const HostSchedule = struct {
+    pub const admitBash = action_tests.admitTestBash;
     pub const queueBash = action_tests.queueTestBash;
 
     pub fn damageMessage(storage: *Store, text: []const u8) !void {

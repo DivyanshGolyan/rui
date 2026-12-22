@@ -507,14 +507,14 @@ pub const Providers = struct {
     pub fn served(self: *const Providers) protocol.Served {
         var out: protocol.Served = .{ .configured = self.configured };
         for (self.table.names[0..self.table.len], self.table.values[0..self.table.len]) |name, value| {
-            const format = value.formats.only();
             out.put(.{
                 .name = name,
                 .label = provider_route.Label.parse(value.label).?,
                 .route = value.credential.route(),
-                .codec = format.codec,
-                .web_search = format.web_search,
-                .policy = value.policy,
+                .formats = if (value.policy) |policy| .{ .policy = policy } else legacy: {
+                    const format = value.formats.only();
+                    break :legacy .{ .fixed = .{ .codec = format.codec, .web_search = format.web_search } };
+                },
                 .legacy_gateway = value.legacy_gateway,
             }) catch unreachable;
         }
@@ -1081,12 +1081,15 @@ test "a connection keeps its own facts under a built-in name, and a built-in ent
     try connected.add(connection.Name.parse("openai").?, .{ .label = "Alpha", .formats = .one(.{ .url = "https://alpha.example/v1/responses", .codec = .@"openai-responses/3", .web_search = false }) }, .{ .key = "sk-alpha-key" }, false);
     try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .formats = .one(.{ .url = "https://beta.example/v1/responses", .codec = .@"openai-responses/1", .web_search = true }) }, .{ .key = "sk-beta-key" }, false);
     const served = fromSettings(&settings, &connected).served();
-    try std.testing.expectEqual(provider_name.Codec.@"openai-responses/3", served.protocols("openai").configured.?);
-    try std.testing.expect(!served.binding("openai").runsTool("web_search"));
-    try std.testing.expectEqual(provider_name.Codec.@"openai-responses/1", served.protocols("beta").configured.?);
-    try std.testing.expect(served.binding("beta").runsTool("web_search"));
-    try std.testing.expectEqual(Provider.codex.facts().codec, served.protocols("codex").configured.?);
-    try std.testing.expectEqual(Provider.codex.runsTool("web_search"), served.binding("codex").runsTool("web_search"));
+    for ([_]struct { name: []const u8, codec: connection.Codec, search: bool }{
+        .{ .name = "openai", .codec = .@"openai-responses/3", .search = false },
+        .{ .name = "beta", .codec = .@"openai-responses/1", .search = true },
+        .{ .name = "codex", .codec = Provider.codex.facts().codec, .search = Provider.codex.runsTool("web_search") },
+    }) |case| {
+        const codec = served.protocols(case.name).creation("model", null).?;
+        try std.testing.expectEqual(case.codec, codec);
+        try std.testing.expectEqual(case.search, served.binding(case.name).runsTool(codec, "web_search"));
+    }
 }
 
 test "the served set holds the longest connections list beside every built-in, and an openai connection replaces its built-in" {
@@ -1138,7 +1141,7 @@ test "each saved codec sends the connection credential to its family path and re
             .models = .{ .list = .openai, .allow = null },
             .formats = &.{.{ .family = family, .dialect = cases.get(family).codec, .web_search = family == .responses, .path = if (family == .messages) "/custom/messages" else null }},
         };
-        formats.put(try connection.resolveOnly(&policy, buffer));
+        formats.put(try connection.resolveEndpoint(&policy, policy.only().?, buffer));
     }
     var connected: Connected = .{ .allocator = allocator };
     defer connected.wipe();

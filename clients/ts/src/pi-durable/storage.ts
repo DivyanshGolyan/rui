@@ -19,7 +19,7 @@ export const PI_DURABLE_SYSTEM = "pi-durable";
 
 /**
  * The entry kinds pi-durable itself defines (`dist/entries.d.ts`). Every other kind is an
- * application's own `defineEntry` kind, which this spoke counts and skips.
+ * application's own `defineEntry` kind and can also contribute model messages.
  */
 export const PI_ENTRY = {
 	/** `UserEntry`: `model` is `[UserMessage]`. */
@@ -89,6 +89,7 @@ export interface PiUserMessage {
 /** pi-ai `AssistantMessage`. `api` names the provider dialect that wrote the reasoning payloads. */
 export interface PiAssistantMessage {
 	readonly role: "assistant";
+	readonly stopReason?: string;
 	readonly content: readonly (PiTextContent | PiThinkingContent | PiToolCall)[];
 	readonly api: string;
 	readonly model: string;
