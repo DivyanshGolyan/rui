@@ -106,7 +106,8 @@ pub const Unshown = struct {
     discovery: std.heap.ArenaAllocator,
     directories: []const []const u8 = &.{},
     io: std.Io = undefined,
-    limits: Limits = .{},
+    byte_limit: usize = undefined,
+    remaining: ?std.Io.Clock.Duration = null,
     reached: store.ReachedAgentsMd = .{ .selected = &.{} },
 
     pub fn init(allocator: Allocator) Unshown {
@@ -115,7 +116,10 @@ pub const Unshown = struct {
 
     pub fn deinit(self: *Unshown) void {
         self.discovery.deinit();
-        if (self.reached == .selected) freeFiles(self.allocator, self.reached.selected);
+        if (self.reached == .selected) {
+            const files = self.reached.selected;
+            freeFiles(self.allocator, files, files.len);
+        }
     }
 
     pub fn prepare(self: *Unshown, io: std.Io, paths: []const []const u8, limits: Limits) !?*store.ReachedAgentsMd {
@@ -129,7 +133,8 @@ pub const Unshown = struct {
         for (directories, digests) |directory, *digest| digest.* = store.agentsMdDigest(directory);
         self.directories = directories;
         self.io = io;
-        self.limits = limits;
+        self.byte_limit = limits.bytes;
+        self.remaining = if (limits.deadline) |end| std.Io.Clock.Timestamp.now(io, .awake).durationTo(end) else null;
         self.reached = .{ .pending = .{
             .checks = .{ .directories = digests, .shown = try scratch.alloc(store.Store.AgentsMdCaptured, directories.len) },
             .read = load,
@@ -151,7 +156,10 @@ pub const Unshown = struct {
     fn load(reached: *store.ReachedAgentsMd) Allocator.Error![]const store.AgentsMdCandidate {
         const self: *Unshown = @alignCast(@fieldParentPtr("reached", reached));
         defer _ = self.discovery.reset(.free_all);
-        return readSelected(self.allocator, self.io, self.directories, self.reached.pending.checks.shown, self.limits);
+        return readSelected(self.allocator, self.io, self.directories, self.reached.pending.checks.shown, .{
+            .bytes = self.byte_limit,
+            .deadline = if (self.remaining) |left| std.Io.Clock.Timestamp.now(self.io, .awake).addDuration(left) else null,
+        });
     }
 };
 
@@ -198,8 +206,8 @@ fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: L
     return readSelected(arena, io, directories, null, limits);
 }
 
-fn freeFiles(allocator: Allocator, files: []const store.AgentsMdCandidate) void {
-    for (files) |file| {
+fn freeFiles(allocator: Allocator, files: []const store.AgentsMdCandidate, initialized: usize) void {
+    for (files[0..initialized]) |file| {
         allocator.free(file.directory);
         allocator.free(file.text);
     }
@@ -208,13 +216,7 @@ fn freeFiles(allocator: Allocator, files: []const store.AgentsMdCandidate) void 
 
 fn readSelected(allocator: Allocator, io: std.Io, directories: []const []const u8, shown: ?[]const store.Store.AgentsMdCaptured, limits: Limits) ![]const store.AgentsMdCandidate {
     var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
-    errdefer {
-        for (found.items) |file| {
-            allocator.free(file.directory);
-            allocator.free(file.text);
-        }
-        found.deinit(allocator);
-    }
+    errdefer freeFiles(allocator, found.allocatedSlice(), found.items.len);
     var bytes: usize = 0;
     var buffer: []u8 = &.{};
     defer allocator.free(buffer);
@@ -227,9 +229,8 @@ fn readSelected(allocator: Allocator, io: std.Io, directories: []const []const u
         const text = try render(scratch.allocator(), file);
         if (!limits.charge(&bytes, text.len)) break;
         try found.ensureUnusedCapacity(allocator, 1);
-        const owned = try allocator.dupe(u8, directory);
-        errdefer allocator.free(owned);
-        found.appendAssumeCapacity(.{ .directory = owned, .text = try allocator.dupe(u8, text) });
+        found.appendAssumeCapacity(.{ .directory = try allocator.dupe(u8, directory), .text = &.{} });
+        found.items[found.items.len - 1].text = try allocator.dupe(u8, text);
     }
     return found.toOwnedSlice(allocator);
 }
@@ -592,6 +593,25 @@ test "agents md reads take the first unseen file, then stop between files at the
     const past_plain = try read(arena, io, &.{ plain, sub, root }, .{ .deadline = passed });
     try std.testing.expectEqual(@as(usize, 1), past_plain.len);
     try std.testing.expectEqualStrings(sub, past_plain[0].directory);
+}
+
+test "reached instructions release partial candidates on every allocation failure" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFixture(tmp.dir, "AGENTS.md", "root");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "child");
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const root = try skills.fixturePath(memory.allocator(), tmp.dir);
+    const child = try std.fs.path.join(memory.allocator(), &.{ root, "sub" });
+    const Check = struct {
+        fn select(allocator: Allocator, directories: []const []const u8) !void {
+            const files = try read(allocator, std.testing.io, directories, .{});
+            defer freeFiles(allocator, files, files.len);
+            try std.testing.expectEqual(2, files.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.select, .{@as([]const []const u8, &.{ root, child })});
 }
 
 test "reached instructions charge only unseen rendered bytes and freeze the selected files" {
