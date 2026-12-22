@@ -300,6 +300,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             return r.get().writer.lane.settlementBatch();
         }
 
+        pub fn pendingLaunch(r: *Self, session: []const u8) ?@import("../attempt.zig").LaunchBinding {
+            transacts("checks pending launch");
+            return r.get().writer.lane.pendingLaunch(session);
+        }
+
         pub fn canStartBash(r: *Self, capacity: @typeInfo(@TypeOf(Lane.canStartBash)).@"fn".param_types[1].?) bool {
             transacts("offers Bash");
             return r.get().writer.lane.canStartBash(capacity);

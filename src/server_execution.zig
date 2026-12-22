@@ -975,6 +975,7 @@ test {
 }
 
 const SettlementLoan = union(enum) {
+    stopped: *ExecutionSlot,
     model: ?SettleEntry,
     action: struct { slot: usize, result: *tool_result.Result, arena: std.heap.ArenaAllocator },
 
@@ -997,6 +998,13 @@ const SettlementLoan = union(enum) {
                 _ = try outcome;
             },
             .action => |*a| {
+                if (loan.* == .stopped) {
+                    const slot = loan.stopped;
+                    if (!run.slots.claimTerminalDelivery(slot.bash_preparing.attempt.token)) return error.DuplicateTerminalDelivery;
+                    _ = releaseSlot(run, native.workspace, slot, .superseded, null);
+                    _ = try a.result;
+                    return;
+                }
                 const slot = run.slots.at(loan.action.slot);
                 std.debug.assert(std.meta.eql(a.binding, slot.bash.attempt.binding));
                 defer loan.action.arena.deinit();
@@ -1034,6 +1042,7 @@ const Home = struct {
     prefer_message: bool = true,
 
     pub fn start(home: *Home, native: *NativeTurn) !bool {
+        if (home.link.unit.reconcile()) return true;
         {
             var walk = native.run.slots.each(.bash_preparing);
             while (walk.next()) |slot| {
@@ -1219,6 +1228,43 @@ const Home = struct {
         const completed = unit.completion();
         switch (completed) {
             .client => return,
+            .promote => |answer| switch (try answer) {
+                .infrastructure_failure, .conflict => return error.ActionPromotionFailed,
+                else => return,
+            },
+            .standing => |checked| {
+                const result = try checked.result;
+                if (draining) return;
+                const binding = checked.check.binding;
+                lane.checkedLaunch(checked.check);
+                switch (result) {
+                    .current => return,
+                    .promote => return unit.promote(binding.action),
+                    .retired, .stopped => {},
+                }
+                const slot = run.slots.find(.{ .binding = binding }) orelse return error.MissingLaunchAuthority;
+                if (slot.* == .bash) {
+                    if (!slot.bash.stop_accepted) {
+                        slot.bash.stop_accepted = true;
+                        _ = run.slots.changeBash(slot, bash.Execution.requestStop, .{native.now()});
+                    }
+                    return;
+                }
+                if (slot.* == .bash_preparing) {
+                    if (result == .stopped) {
+                        home.loans[0] = .{ .stopped = slot };
+                        return unit.settleAction(.{ .binding = binding.action, .code = .cancelled, .result = .{ .value = .{ .text = "Bash was stopped before launch." } }, .faults = .{} });
+                    }
+                    if (!run.slots.claimTerminalDelivery(slot.bash_preparing.attempt.token)) return error.DuplicateTerminalDelivery;
+                }
+                if (slot.* == .provider and slot.provider.completion != null) home.link.ready.remove(&slot.provider.completed.node);
+                if (home.round) |*round| if (round.slot == slot) {
+                    home.round = null;
+                };
+                lane.retire(binding);
+                _ = releaseSlot(run, native.workspace, slot, .superseded, null);
+                return;
+            },
             .survey => |answer| return answer,
             .arguments => |a| {
                 try a.result;
@@ -1229,7 +1275,7 @@ const Home = struct {
         }
         const lost = unit.lost();
         switch (completed) {
-            .survey, .client, .arguments => unreachable,
+            .survey, .client, .arguments, .standing, .promote => unreachable,
             .admission => |slot| {
                 const saved = slot.saved;
                 for (saved) |*answer| std.debug.assert(lane.homes(&answer.permit.binding.session));
@@ -3211,25 +3257,41 @@ test "a parked launch starts only while launching is allowed and its ticket is d
 fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, ticket: store_module.Ticket) void {
     const action_binding = slot.bash_preparing.attempt.binding;
     run.shared.probes.traceAction("bash_durable", action_binding);
-    var created: ?*bash.Execution = null;
+    var arena = std.heap.ArenaAllocator.init(run.shared.allocator);
+    defer arena.deinit();
+    var plan = prepared.planSpawn(arena.allocator(), run.settings.bash_facts, run.shared.lease.paths.runtimeHint(), &run.bash_scan.usable()[0]) catch {
+        settleActionFailure(slot, .spawn, "Bash process creation failed.");
+        discardBashResources(run, slot, prepared.takeCleanup());
+        return;
+    };
+    defer plan.deinit();
+    const created = run.shared.allocator.create(bash.Execution) catch {
+        settleActionFailure(slot, .spawn, "Bash process creation failed.");
+        discardBashResources(run, slot, prepared.takeCleanup());
+        return;
+    };
     var refused: bash.ArgumentSizes = .{};
     switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, slot.bash_preparing.admitted, .{
-        .shared = run.shared,
-        .bash_facts = run.settings.bash_facts,
-        .prepared = prepared,
-        .created = &created,
-        .scan = &run.bash_scan.usable()[0],
+        .plan = &plan,
+        .created = created,
         .pad = &run.bash_pad,
         .refused = &refused,
     }, startBash)) {
         .started => {},
         .authority => |err| {
+            run.shared.allocator.destroy(created);
             run.shared.lifecycle.fenceDispatch("Bash launch authority", err);
             discardBashResources(run, slot, prepared.takeCleanup());
             return;
         },
         .handoff => |err| {
-            if (created) |bash_execution| run.shared.allocator.destroy(bash_execution);
+            run.shared.allocator.destroy(created);
+            if (err == error.LaunchDeferred) {
+                slot.bash_preparing.awaiting_sync = ticket;
+                slot.bash_preparing.stage = .parked;
+                run.shared.lifecycle.wakeDispatch();
+                return;
+            }
             switch (err) {
                 error.BashSpawnFailed => settleActionFailure(slot, .spawn, "Bash process creation failed."),
                 error.BashArgumentsTooLarge => settleArgumentsTooLarge(slot, refused),
@@ -3243,17 +3305,14 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
             return;
         },
     }
-    run.slots.startBash(run.shared.lifecycle, slot, created.?, run.bash_ready);
+    run.slots.startBash(run.shared.lifecycle, slot, created, run.bash_ready);
     run.shared.probes.traceAction("bash_handoff_committed", action_binding);
     const deadline_ns = slot.bash.execution.deadlineNs();
     run.shared.probes.traceActionDeadline("bash_deadline_established", deadline_ns, false, action_binding);
 }
 
 fn startBash(context: anytype) !void {
-    const bash_execution = context.shared.allocator.create(bash.Execution) catch return error.BashSpawnFailed;
-    errdefer context.shared.allocator.destroy(bash_execution);
-    bash_execution.* = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.scan, context.pad);
-    context.created.* = bash_execution;
+    context.created.* = try context.plan.spawn(context.refused, context.pad);
 }
 
 noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
@@ -3649,6 +3708,7 @@ fn laneReclaimable(state: LaneState) bool {
 }
 
 fn releaseIdleLanes(run: *Run, workspace: *Workspace) void {
+    if (run.homes.len != 0) return;
     for (1..store_module.max_lanes) |lane| {
         const index: u8 = @intCast(lane);
         const state: LaneState = .{
@@ -3861,6 +3921,14 @@ fn advanceCredentialWork(run: *Run, reactor: *provider.Reactor, worker: *AuthWor
             claim.active.requested = true;
         },
         .request_refresh => |claim| {
+            if (claim.active.claim_ticket) |ticket| switch (parkedLaunch(run, ticket, "credential refresh claim", null)) {
+                .wait => return false,
+                .discard => {
+                    run.slots.release(claim.slot, &run.shared);
+                    return true;
+                },
+                .launch => {},
+            };
             if (!worker.admit(.{ .job = .{ .refresh = claim.active.refresh } })) return false;
             claim.active.requested = true;
         },
@@ -3972,7 +4040,12 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
     const name = if (slot.provider.transfer.routedTurn()) |key| key.provider else null;
     slot.provider.transfer.deinit();
     retireAnsweredResponse(response);
+    const ticket = launchTicket(run, &owner.binding.session, "credential refresh claim", false) orelse {
+        run.slots.release(slot, &run.shared);
+        return true;
+    };
     run.slots.moveSlot(run.shared.lifecycle, slot, .model_refreshing, .{
+        .claim_ticket = ticket,
         .owner = .{ .token = owner.token, .binding = owner.binding, .watch = owner.watch },
         .name = name,
         .refresh = refresh,
@@ -4100,13 +4173,6 @@ fn launchPreparedRequest(
     run.shared.probes.noteTransferStarted();
     if (comptime test_pause.enabled) reachModel(run, .model_before_handoff, binding);
     run.shared.probes.holdAt(.{ .model_launch = binding });
-    run.slots.authorizeLaunch(slot, .now(run.shared.io, .awake)) catch |err| {
-        active.transfer.deinit();
-        stderr.print("rui: provider launch failed for operation {d}: {s}\n", .{ binding.operation_id, @errorName(err) });
-        run.shared.lifecycle.fenceDispatch("dispatch handoff", err);
-        run.slots.release(slot, &run.shared);
-        return;
-    };
     const ticket = launchTicket(run, &binding.session, "dispatch handoff", false) orelse {
         active.transfer.deinit();
         run.slots.release(slot, &run.shared);
@@ -4145,25 +4211,39 @@ fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     return moved;
 }
 
+fn submitRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) !void {
+    const lifecycle = run.shared.lifecycle;
+    const independent_home = run.homes.len != 0;
+    if (independent_home) try lifecycle.tryLaunch();
+    defer if (independent_home) lifecycle.endLaunch();
+    const owner = &slot.provider.owner;
+    try run.shared.store.withDispatchHandoff(owner.binding, owner.watch, ticket, .{ .run = run, .reactor = reactor, .slot = slot }, struct {
+        fn handoff(context: anytype) !void {
+            if (context.run.homes.len != 0) return context.reactor.submit(&context.slot.provider.transfer, context, consume);
+            try context.run.shared.lifecycle.withEffectLaunch(context, launch);
+        }
+
+        fn consume(context: anytype) !void {
+            try context.run.slots.authorizeLaunch(context.slot, .now(context.run.shared.io, .awake));
+        }
+
+        fn launch(context: anytype) !void {
+            try consume(context);
+            context.reactor.launch(&context.slot.provider.transfer);
+        }
+    }.handoff);
+}
+
 fn handOffRequest(run: *Run, reactor: *provider.Reactor, slot: *ExecutionSlot, ticket: store_module.Ticket) void {
     const active = &slot.provider;
     const binding = active.owner.binding;
     run.shared.probes.traceOperation("model_durable", binding);
-    run.shared.store.withDispatchHandoff(
-        binding,
-        active.owner.watch,
-        ticket,
-        .{ .shared = run.shared, .reactor = reactor, .transfer = &active.transfer },
-        struct {
-            fn handoff(context: anytype) !void {
-                try context.shared.lifecycle.withEffectLaunch(context, launch);
-            }
-
-            fn launch(context: anytype) !void {
-                context.reactor.launch(context.transfer);
-            }
-        }.handoff,
-    ) catch |err| {
+    submitRequest(run, reactor, slot, ticket) catch |err| {
+        if (err == error.LaunchDeferred) {
+            run.slots.setLaunchTicket(slot, ticket);
+            run.shared.lifecycle.wakeDispatch();
+            return;
+        }
         active.transfer.deinit();
         switch (execution.modelDecision(.{ .handoff_failed = if (err == error.HostDispatchSuppressed)
             .suppressed

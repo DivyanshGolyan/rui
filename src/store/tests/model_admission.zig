@@ -3972,9 +3972,6 @@ fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admissi
     defer if (attached) {
         unit.stop();
         unit.detach();
-    } else {
-        lane.inbox.protected.deinit(std.heap.page_allocator);
-        lane.inbox.protected = .empty;
     };
     const current = lane.current();
     if (!current) {

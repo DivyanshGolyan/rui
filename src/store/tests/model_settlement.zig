@@ -1072,16 +1072,10 @@ fn settleModelUnit(storage: *Store, item: Store.SettleItem) !?action_domain.Acti
         unit.stop();
         unit.detach();
     };
-    if (item.bash != null) {
+    if (attached and item.bash != null) {
         try std.testing.expect(try lane.beginAdmission(1));
-        lane.selectSession(item.binding.session);
         lane.endAdmission();
-        lane.authorize(item.binding);
     }
-    defer if (!attached and item.bash != null) {
-        lane.inbox.protected.deinit(std.heap.page_allocator);
-        lane.inbox.protected = .empty;
-    };
     try unit.settleModel(item);
     while (!unit.advance()) unit.awaitForTesting();
     return unit.completion().model.result;
