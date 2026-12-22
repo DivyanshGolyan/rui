@@ -1585,7 +1585,7 @@ pub const Preparation = struct {
                         else => unreachable,
                     };
                     try self.page.openContent(content, &self.reader);
-                    self.state.emission = .{ .object = .{ .content = content, .check = .init(std.heap.c_allocator) } };
+                    self.state.emission = .{ .object = .{ .content = content, .check = .init() } };
                     return true;
                 },
                 .content => |content| {
@@ -1691,7 +1691,7 @@ pub const Preparation = struct {
             if (wanted != 0 and try source.readContent(read.offset, read.buffer[0..wanted]) != wanted) return error.ShortCanonicalRead;
             read.offset += wanted;
             bytes_left.* -= wanted;
-            switch (try read.check.feed(read.buffer[0..wanted], read.offset == length)) {
+            switch (read.check.feed(read.buffer[0..wanted], read.offset == length)) {
                 .undecided => {},
                 .object => return .{ .source = .{ .content = read.content } },
                 .not_object => return .{ .source = .{ .bytes = "{}" } },
@@ -1813,7 +1813,6 @@ pub const Preparation = struct {
 
     fn closeEmission(self: *Preparation) void {
         if (self.state.emission.readsContent()) self.reader.close();
-        if (self.state.emission == .object) self.state.emission.object.check.deinit();
         self.state.emission = .{ .none = {} };
     }
 };
@@ -3898,15 +3897,19 @@ fn messagesCallForTesting(comptime thinking: bool, comptime call_id: []const u8)
         "data: {\"type\":\"message_stop\"}\n\n";
 }
 
+fn cutMessagesCallForTesting(comptime call_id: []const u8, comptime partial: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_" ++ call_id ++ "\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"" ++ call_id ++ "\",\"name\":\"bash\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" ++ partial ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
 fn cutCallForTesting(codec: protocol.Codec, comptime call_id: []const u8) []const u8 {
     const item = "{\"type\":\"function_call\",\"id\":\"item_" ++ call_id ++ "\",\"status\":\"incomplete\",\"name\":\"bash\",\"call_id\":\"" ++ call_id ++ "\",\"arguments\":\"{\\\"cmd\\\":\\\"ec\"}";
     return switch (codec) {
-        .@"anthropic-messages/1" => "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_" ++ call_id ++ "\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
-            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"" ++ call_id ++ "\",\"name\":\"bash\",\"input\":{}}}\n\n" ++
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ec\"}}\n\n" ++
-            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
-            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
-            "data: {\"type\":\"message_stop\"}\n\n",
+        .@"anthropic-messages/1" => cutMessagesCallForTesting(call_id, "{\\\"cmd\\\":\\\"ec"),
         .@"openai-chat-completions/1" => "data: {\"id\":\"c\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"" ++ call_id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ec\"}}]}}]}\n\n" ++
             "data: {\"id\":\"c\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" ++
             "data: [DONE]\n\n",
@@ -3963,6 +3966,30 @@ test "a call cut at the length limit replays with its length result in a request
             try std.testing.expect(arguments != 0);
             try std.testing.expectEqual(arguments, results);
         }
+    }
+}
+
+test "a call nested past the depth limit in a length-limited reply is judged cut off and replays as an empty input" {
+    const depth = @import("codecs/json.zig").max_depth;
+    const arguments = "{\\\"a\\\":" ++ @as([depth]u8, @splat('[')) ++ "1" ++ @as([depth]u8, @splat(']')) ++ "}";
+    const replay = try replayTextAfterCallForTesting(.@"anthropic-messages/1", .host_default, .{ .stream = cutMessagesCallForTesting("call_1", arguments) }, .{ .stream = messagesCallForTesting(false, "call_2") });
+    defer replay.deinit();
+    for ([_]std.json.Value{ replay.request.value, replay.resumed.value }) |request| {
+        const messages = request.object.get("messages").?.array.items;
+        var checked: usize = 0;
+        for (messages) |message| {
+            for (message.object.get("content").?.array.items) |block| {
+                const kind = block.object.get("type").?.string;
+                if (std.mem.eql(u8, kind, "tool_use") and std.mem.eql(u8, block.object.get("id").?.string, "call_1")) {
+                    try std.testing.expectEqual(@as(usize, 0), block.object.get("input").?.object.count());
+                    checked += 1;
+                } else if (std.mem.eql(u8, kind, "tool_result") and std.mem.eql(u8, block.object.get("tool_use_id").?.string, "call_1")) {
+                    try std.testing.expectEqualStrings(cut_call_text_for_testing, block.object.get("content").?.string);
+                    checked += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), checked);
     }
 }
 

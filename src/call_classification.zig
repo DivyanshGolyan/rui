@@ -6,6 +6,7 @@ const session_id = @import("session_id.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const tool_proposal = @import("tool_proposal.zig");
 const utf8_validation = @import("utf8_validation.zig");
+const ObjectCheck = @import("codecs/object_check.zig").ObjectCheck;
 const records = @import("tool_record.zig");
 const tool_line = @import("tool_line.zig");
 const Record = records.Record;
@@ -155,31 +156,21 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
 }
 
 pub fn checkJsonObjectArguments(source: anytype) !bool {
-    const Json = @import("codecs/json.zig");
-    const Ignore = struct {
-        pub fn key(_: @This(), _: *Json.Reader, _: u8) void {}
-        pub fn begin(_: @This(), _: *Json.Reader, _: Json.Kind, _: u8) void {}
-        pub fn end(_: @This(), _: *Json.Reader, _: Json.Kind, _: u8) void {}
-    };
-    const Source = struct {
-        inner: @TypeOf(source),
-        pub fn peek(self: *@This()) !?u8 {
-            return self.inner.peek();
+    var check: ObjectCheck = .init();
+    while (true) {
+        const byte = nextByte(source) catch |err| return if (isBashDescriptorError(err)) false else err;
+        const bytes: []const u8 = if (byte) |*one| one[0..1] else "";
+        switch (check.feed(bytes, byte == null)) {
+            .undecided => {},
+            .object => return true,
+            .not_object => return false,
         }
-        pub fn take(self: *@This()) !u8 {
-            return self.inner.take();
-        }
-    };
-    var input: Source = .{ .inner = source };
-    var reader: Json.Reader = undefined;
-    reader.readSource(&input, Ignore{}) catch |err| {
-        if (isBashDescriptorError(err)) return false;
-        inline for (@typeInfo(Json.Error).error_set.error_names.?) |each| {
-            if (err == @field(anyerror, each)) return false;
-        }
-        return err;
-    };
-    return true;
+    }
+}
+
+fn nextByte(source: anytype) !?u8 {
+    if (try source.peek() == null) return null;
+    return try source.take();
 }
 
 noinline fn transcriptDescriptionId(source: anytype) !?Bounded(session_id.bytes) {
