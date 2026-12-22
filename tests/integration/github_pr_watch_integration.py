@@ -105,10 +105,9 @@ class GitHub(TestHTTPServer):
         self.closed_observed = False
         self.requests = []
         self.lock = threading.Lock()
-        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
 
     def start(self):
-        self.thread.start()
+        super().start()
         return loopback_url(self)
 
     def complete_rerun(self):
@@ -141,11 +140,7 @@ class GitHub(TestHTTPServer):
             return len(self.requests)
 
     def close(self):
-        if self.thread.is_alive():
-            self.shutdown()
-        self.server_close()
-        self.thread.join(timeout=15)
-        assert not self.thread.is_alive(), "GitHub fixture did not stop"
+        self.retire(timeout=15)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -340,7 +335,6 @@ def prove_watch(state, mode):
         fixture.sse_tool_calls("watch-call", [("watch_github", "watch", arguments)]),
         fixture.sse_answer("continued", "continued-r", "continued-m", "watch started")[0],
     ])
-    thread = threading.Thread(target=provider.serve_forever, daemon=True)
     host = recovered = session = diagnostics = None
     saved = scrubbed_environment(home, gh)
 
@@ -351,7 +345,7 @@ def prove_watch(state, mode):
     try:
         api = github.start()
         provider_url = loopback_url(provider, "/responses")
-        thread.start()
+        provider.start()
         host = fixture.start_host(store, provider_url, "--test-github-api-origin", api, call_ceiling=2)
         diagnostics = HostDiagnostics(host)
         session = fixture.command(
@@ -557,7 +551,7 @@ def prove_watch(state, mode):
         os.environ.update(saved)
         dispose_all(
             lambda: fixture.stop_host(recovered) if recovered is not None else None,
-            lambda: dispose_owner_case(host, provider, thread),
+            lambda: dispose_owner_case(host, provider),
             github.close,
         )
     return {"mode": mode, "action": action}

@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_process, wait_for, wait_for_execution_release
+from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_host_cleanly, stop_process, wait_for, wait_for_execution_release
 from host_process import dispose_all
 from host_process import fixture_workspace
 
@@ -838,28 +838,9 @@ def assert_model_cleanup_census(diagnostics, *observations):
 
 
 def stop_endpoint(endpoint, endpoints):
-    thread = endpoints[endpoint]
-
-    def shutdown():
-        if thread.ident is not None:
-            try:
-                endpoint.shutdown()
-            except BaseException:
-                dispose_all(endpoint.shutdown)
-                raise
-
-    def join():
-        if thread.ident is not None:
-            thread.join(timeout=5)
-            assert not thread.is_alive(), "Dispatch endpoint thread did not retire"
-
-    dispose_all(
-        shutdown,
-        endpoint.server_close,
-        join,
-    )
-    if endpoint.fileno() == -1 and not thread.is_alive():
-        del endpoints[endpoint]
+    endpoint.retire()
+    if endpoint.retired:
+        endpoints.remove(endpoint)
 
 
 def dispose_dispatch(processes, endpoints, releases, *after):

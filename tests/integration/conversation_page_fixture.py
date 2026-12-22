@@ -2,12 +2,11 @@ import http.server
 import json
 import sqlite3
 import tempfile
-import threading
 
 from control_fixture import configure, inspect_execution, message, observe, start_host, successful_sse, raw_request
 import host_process
 from host_fixture import conversation_rows, dispose_endpoint, request, row_kind
-from host_process import canonical_fixture_root, stop_process, TestHTTPServer, wait_for
+from host_process import canonical_fixture_root, stop_host_cleanly, stop_process, TestHTTPServer, wait_for
 
 
 def whole_stream_shape(length):
@@ -40,10 +39,9 @@ def whole_stream_shape(length):
         store = state / "store"
         store.mkdir(mode=0o700)
         endpoint = TestHTTPServer(("127.0.0.1", 0), Handler)
-        worker = threading.Thread(target=endpoint.serve_forever, daemon=True)
         process = None
         try:
-            worker.start()
+            endpoint.start()
             provider = f"http://127.0.0.1:{endpoint.server_port}/responses"
             process, fields = start_host(store, provider)
             session = configure(state, store, "stream-config")
@@ -72,7 +70,7 @@ def whole_stream_shape(length):
                 head, _ = request(fields["socket"], store, "/v1/activity-content", "activity_content", session, **(identity | changes))
                 assert head.startswith(f"HTTP/1.1 {status} ".encode()), head
             wait_for(lambda: inspect_execution(store, session)["custody_occupied"] == "0", "stream producer cleanup")
-            stop_process(process)
+            stop_host_cleanly(process)
             process = None
             with sqlite3.connect(store / "rui.sqlite3") as database:
                 if length:
@@ -99,7 +97,7 @@ def whole_stream_shape(length):
             process = None
             print(f"whole stream {length} bytes: exact escape-heavy framing and digest no-false-success witness passed")
         finally:
-            dispose_endpoint(process, endpoint, worker, 5)
+            dispose_endpoint(process, endpoint, 5)
 
 
 def corrupt_empty_message_digest(database):
