@@ -118,6 +118,7 @@ backend: ?Backend = null,
 shown: settings_page.State = .{},
 mcp: Mcp = .{},
 connection_rows: connections_panel.Rows = .{},
+connection_frames: @import("overview_frames.zig") = .{},
 fetched: connections_cache.Fetched = .{},
 drawn: connections_cache.Drawn = .{},
 connection_notice: ?[]const u8 = null,
@@ -185,6 +186,7 @@ pub fn back(self: *Self) void {
 }
 
 pub fn retireFrame(self: *Self) void {
+    self.connection_frames.dueAt(null);
     self.panel.retireFrame();
     self.reference_list.retireFrame();
     self.mcp.retireFrame();
@@ -672,6 +674,7 @@ pub fn openMcp(self: *Self) void {
 }
 
 pub fn closeReference(self: *Self) void {
+    self.connection_frames.dueAt(null);
     if (self.shown.open == .mcp) self.mcp.close();
     self.shown.update(.closed);
     self.connection_info = null;
@@ -973,6 +976,19 @@ const ConnectionInfo = struct {
     names: [2][@import("duration_text.zig").max_two_bytes]u8 = undefined,
 
     const field_count = 7;
+    const Clocks = [field_count]?connections_panel.Line;
+
+    fn nextClockFrame(info: *const ConnectionInfo, clocks: *const Clocks, width: u16) ?u64 {
+        const room = Panel.valueEnd(width) -| info.panel.props.field_value_column;
+        var earliest: ?u64 = null;
+        for (clocks, 0..) |maybe, index| {
+            const line = maybe orelse continue;
+            const ms = line.next_ms orelse continue;
+            if (line.clock_start >= room or info.panel.fieldRow(index) == null) continue;
+            earliest = @min(earliest orelse ms, ms);
+        }
+        return earliest;
+    }
 };
 
 fn infoActivate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
@@ -1057,16 +1073,22 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
         .{ .label = "", .value = "", .visible = false, .selectable = false },
         .{ .label = "Updated", .value = "", .visible = false, .selectable = false },
     };
+    var clocks: ConnectionInfo.Clocks = @splat(null);
     if (reading) |shown| {
-        const now = if (self.fetched.facts) |snapshot| snapshot.now else self.clock();
+        const now = self.clock();
         var at: usize = 0;
         inline for (.{ shown.primary, shown.secondary }) |maybe| if (maybe) |window| {
             info.fields[2 + 2 * at] = .{ .label = connections_panel.windowName(&info.names[at], window), .value = connections_panel.windowLine(&info.lines[2 * at], window, caps.unicode), .selectable = false };
-            if (connections_panel.resetLine(&info.lines[2 * at + 1], window, now)) |reset| info.fields[3 + 2 * at] = .{ .label = "", .value = reset, .selectable = false };
+            if (connections_panel.resetLine(&info.lines[2 * at + 1], window, now)) |reset| {
+                info.fields[3 + 2 * at] = .{ .label = "", .value = reset.text, .selectable = false };
+                clocks[3 + 2 * at] = reset;
+            }
             at += 1;
         };
         if (at > 0) {
-            info.fields[6].value = connections_panel.updatedLine(&info.lines[4], shown, now);
+            const updated = connections_panel.updatedLine(&info.lines[4], shown, now);
+            info.fields[6].value = updated.text;
+            clocks[6] = updated;
             info.fields[6].visible = true;
         }
     }
@@ -1099,6 +1121,7 @@ fn drawInfo(self: *Self, ctx: vxfw.DrawContext, info: *ConnectionInfo) std.mem.A
         .on_activate = infoActivate,
     });
     var surface = try info.panel.widget().draw(ctx);
+    self.connection_frames.dueAt(info.nextClockFrame(&clocks, surface.size.width));
     surface.widget = self.widget();
     return surface;
 }
@@ -1125,7 +1148,9 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         try self.poll();
         if (was_saving) ctx.redraw = true;
         if (self.shown.connectionsOpen()) {
-            self.refreshStep(.{ .tick = self.clock() });
+            const now = self.clock();
+            if (self.connection_frames.takeDue(now *| std.time.ms_per_s)) ctx.redraw = true;
+            self.refreshStep(.{ .tick = now });
             if (self.readConnections()) ctx.redraw = true;
             if (!std.meta.eql(self.restartView(), self.drawn.restart)) ctx.redraw = true;
             if (self.fetched.facts) |snapshot| {
@@ -1189,6 +1214,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             return surface;
         },
         .keys, .connections => {
+            self.connection_frames.dueAt(null);
             self.panel.retireFrame();
             return self.drawReference(ctx);
         },
@@ -1249,7 +1275,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const live = self.liveButtons();
     self.drawn.live = live;
     const fields = if (list.len != 0 or self.fetched.facts != null or self.fetched.saved != null)
-        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), if (self.fetched.facts) |snapshot| snapshot.now else self.clock(), caps.unicode, ctx)
+        self.connection_rows.build(list, self.readNotes(loaded, &self.drawn.notes), self.clock(), caps.unicode, ctx)
     else
         self.connection_rows.placeholder(&unavailable_rows);
     self.drawn.restart = self.restartView();
@@ -1294,6 +1320,7 @@ fn drawReference(self: *Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
         .pin_last = shown_notice != null,
     }, self.pickable());
     var surface = try self.reference_list.widget().draw(ctx);
+    if (surface.size.height != 0 and surface.size.width != 0) self.connection_frames.dueAt(self.connection_rows.nextClockFrame(&self.reference_list));
     surface.widget = self.widget();
     return surface;
 }
@@ -2283,6 +2310,73 @@ test "Keys reclamps on resize and starts at the top when reopened" {
     try std.testing.expectEqual(@as(usize, 0), page.reference_list.row_offset);
 }
 
+test "Connections draws only when a visible clock changes with the same snapshot" {
+    const start = 1_800_000_000;
+    var snapshot: ConnectionsSnapshot = .{ .facts = .{}, .now = start };
+    snapshot.facts.len = 1;
+    snapshot.facts.items[0] = .{ .name = connection.Name.parse("work").?, .label = provider_route.Label.parse("ChatGPT").?, .route = .chatgpt_plan, .usage = .{
+        .observed_at = start - 58,
+        .primary = .{ .used_percent = 100, .minutes = 300, .reset_at = start + 7_503 },
+        .secondary = .{ .used_percent = 100, .minutes = 10080, .reset_at = start + 3_602 },
+    } };
+    const Case = enum { list, detail, reset, detail_clipped, clipped, narrow, retired, checking };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("{s}\n", .{@tagName(case)});
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+        var fixture: Fixture = .{ .snapshot = snapshot, .clock = start };
+        if (case == .reset) fixture.snapshot.?.facts.items[0].usage.?.observed_at = start;
+        var page: Self = .{ .backend = fixture.backend() };
+        page.select(.connections);
+        try press(&page, &ctx, vaxis.Key.enter);
+        const list = try pageText(&page, a, 80, 20);
+        try std.testing.expect(std.mem.indexOf(u8, list, "back in 2h 5m") != null);
+        switch (case) {
+            .list => {},
+            .detail, .reset, .detail_clipped => {
+                try press(&page, &ctx, vaxis.Key.enter);
+                const detail = try pageText(&page, a, 80, if (case == .detail_clipped) 1 else 20);
+                try std.testing.expectEqual(case != .detail_clipped, std.mem.indexOf(u8, detail, "just now") != null);
+            },
+            .clipped => _ = try pageText(&page, a, 34, 1),
+            .narrow => _ = try pageText(&page, a, 12, 20),
+            .retired => page.retireFrame(),
+            .checking => {
+                Fixture.checkConnection(&fixture, snapshot.facts.items[0].name);
+                fixture.check_shown = .checking;
+                const checking = try pageText(&page, a, 80, 20);
+                try std.testing.expect(std.mem.indexOf(u8, checking, "checking access") != null);
+            },
+        }
+        for (1..5) |delta| {
+            fixture.clock = start + delta;
+            ctx.redraw = false;
+            try page.widget().handleEvent(&ctx, .tick);
+            const due = switch (case) {
+                .list => delta == 4,
+                .detail => delta >= 2,
+                .reset => delta >= 3,
+                else => false,
+            };
+            try std.testing.expectEqual(due, ctx.redraw);
+            if (!due) continue;
+            ctx.redraw = false;
+            try page.widget().handleEvent(&ctx, .tick);
+            try std.testing.expect(!ctx.redraw);
+            const text = try pageText(&page, a, 80, 20);
+            const want = if (case == .list) "back in 2h 4m" else switch (delta) {
+                2 => "1m ago",
+                3 => "resets in 59m 59s",
+                else => if (case == .reset) "resets in 59m 58s" else "1m 2s ago",
+            };
+            try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
+        }
+        try std.testing.expectEqual(@as(usize, 1), fixture.connection_asks);
+    }
+}
+
 test "SUI-193 an open Connections reference asks its owner for a newer reading once its own is five seconds old, and the other screens never do" {
     const start: u64 = 1_800_000_000;
     var snapshot: ConnectionsSnapshot = .{ .facts = .{}, .now = start };
@@ -2501,7 +2595,7 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]?ConnectionsSnapshot{ snapshot, null }) |read| {
-        var fixture: Fixture = .{ .snapshot = read };
+        var fixture: Fixture = .{ .snapshot = read, .clock = now };
         var page: Self = .{ .backend = fixture.backend() };
         try page.refresh();
         page.bind();

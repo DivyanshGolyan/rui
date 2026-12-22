@@ -28,6 +28,7 @@ pub const Rows = struct {
     labels: [projection.max_rows][protocol.max_account_bytes]u8 = undefined,
     rights: [projection.max_rows][max_line]u8 = undefined,
     spans: [projection.max_rows]Panel.Block = undefined,
+    next_ms: [projection.max_rows]?u64 = undefined,
     len: usize = 0,
     span_count: usize = 0,
     add_row: ?usize = null,
@@ -55,23 +56,39 @@ pub const Rows = struct {
             rows.fields[rows.len] = .{ .label = rows.names[index][0..name.len], .value = rows.labels[index][0..label.len] };
             const note = if (index < notes.len) notes[index] else Note{};
             const reading = if (row.loaded) |fact| fact.usage else null;
+            rows.next_ms[index] = null;
+            var clock_width: usize = 0;
             if (checkText(note.check, unicode)) |said| {
                 rows.fields[rows.len].right = said;
             } else if (reading != null and any(reading.?)) {
                 const shown = summary(&rows.rights[index], reading.?, now, unicode);
                 rows.fields[rows.len].right = shown.text;
                 rows.fields[rows.len].right_attention = shown.used_up;
+                rows.next_ms[index] = shown.next_ms;
+                clock_width = shown.text.len - shown.clock_start;
             } else {
                 rows.fields[rows.len].right = statusText(row.status(), row.saved != null);
             }
             rows.len += 1;
             if (column.wrapRight(ctx, &rows.fields[first])) |next| {
+                if (rows.next_ms[index] != null and column.rightOverflow(ctx, next) >= clock_width) rows.next_ms[index] = null;
                 rows.fields[rows.len] = next;
                 rows.len += 1;
             }
             rows.spans[index] = .{ .first = first, .end = rows.len };
         }
         return rows.fields[0..rows.len];
+    }
+
+    pub fn nextClockFrame(rows: *const Rows, list: *const Panel.KeyList) ?u64 {
+        var earliest: ?u64 = null;
+        for (rows.blocks(), rows.next_ms[0..rows.span_count]) |block, next| {
+            const ms = next orelse continue;
+            const row = block.end - 1;
+            if (row < list.row_offset or row - list.row_offset >= list.viewport_height) continue;
+            earliest = @min(earliest orelse ms, ms);
+        }
+        return earliest;
     }
 
     pub fn placeholder(rows: *Rows, fixed: []const Panel.Field) []const Panel.Field {
@@ -158,9 +175,26 @@ fn shownPercent(window: protocol.UsageWindow) u8 {
     return @intFromFloat(@min(@round(std.math.clamp(window.used_percent, 0, 100)), 99));
 }
 
-pub const Summary = struct { text: []const u8, used_up: bool };
+pub const Line = struct {
+    text: []const u8,
+    used_up: bool = false,
+    clock_start: usize = 0,
+    next_ms: ?u64 = null,
+};
 
-pub fn summary(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64, unicode: bool) Summary {
+fn countdown(out: *std.Io.Writer, at: u64, now: u64) Line {
+    const seconds = at -| now;
+    const start = out.buffered().len;
+    var span: [duration_text.max_two_bytes]u8 = undefined;
+    out.writeAll(duration_text.two(&span, seconds)) catch unreachable;
+    var line: Line = .{ .text = out.buffered(), .clock_start = start };
+    if (seconds == 0) return line;
+    const due_ms = std.math.mul(u64, at, std.time.ms_per_s) catch return line;
+    line.next_ms = duration_text.nextCountdownMs(due_ms, seconds, .pair);
+    return line;
+}
+
+pub fn summary(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64, unicode: bool) Line {
     var out: std.Io.Writer = .fixed(buffer);
     const dot = glyphs.of(unicode).dot;
     var back: ?u64 = null;
@@ -173,12 +207,14 @@ pub fn summary(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64, 
         count += 1;
         if (window.used_percent >= 100) {
             used_up = true;
-            if (window.reset_at) |at| back = @max(back orelse 0, at -| now);
+            if (window.reset_at) |at| back = @max(back orelse 0, at);
         }
     };
-    if (back) |seconds| {
-        var span: [duration_text.max_two_bytes]u8 = undefined;
-        out.print(" {s} back in {s}", .{ dot, duration_text.two(&span, seconds) }) catch {};
+    if (back) |at| {
+        out.print(" {s} back in ", .{dot}) catch unreachable;
+        var line = countdown(&out, at, now);
+        line.used_up = true;
+        return line;
     }
     return .{ .text = out.buffered(), .used_up = used_up };
 }
@@ -195,17 +231,24 @@ pub fn windowLine(buffer: *[max_line]u8, window: protocol.UsageWindow, unicode: 
     return out.buffered();
 }
 
-pub fn resetLine(buffer: *[max_line]u8, window: protocol.UsageWindow, now: u64) ?[]const u8 {
+pub fn resetLine(buffer: *[max_line]u8, window: protocol.UsageWindow, now: u64) ?Line {
     const at = window.reset_at orelse return null;
-    var span: [duration_text.max_two_bytes]u8 = undefined;
-    return std.fmt.bufPrint(buffer, "resets in {s}", .{duration_text.two(&span, at -| now)}) catch unreachable;
+    var out: std.Io.Writer = .fixed(buffer);
+    out.writeAll("resets in ") catch unreachable;
+    return countdown(&out, at, now);
 }
 
-pub fn updatedLine(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64) []const u8 {
+pub fn updatedLine(buffer: *[max_line]u8, reading: protocol.UsageReading, now: u64) Line {
     const age = now -| reading.observed_at;
-    if (age < 60) return "just now";
+    if (age < 60) return .{
+        .text = "just now",
+        .next_ms = std.math.mul(u64, reading.observed_at +| 60, std.time.ms_per_s) catch null,
+    };
     var span: [duration_text.max_two_bytes]u8 = undefined;
-    return std.fmt.bufPrint(buffer, "{s} ago", .{duration_text.two(&span, age)}) catch unreachable;
+    return .{
+        .text = std.fmt.bufPrint(buffer, "{s} ago", .{duration_text.two(&span, age)}) catch unreachable,
+        .next_ms = duration_text.nextElapsedMs(reading.observed_at, age, .pair),
+    };
 }
 
 fn served(name: []const u8, label: []const u8, route: protocol.Route, usage: ?protocol.UsageReading) protocol.ConnectionFact {
@@ -289,6 +332,53 @@ test "SUI-183 a saved connection's row names its status at the right when it has
     }
 }
 
+test "Connections clocks report the first change of the displayed text" {
+    const now = 100_000;
+    const Case = struct { line: enum { back, reset, updated }, at: u64, text: []const u8, next_ms: ?u64 };
+    for ([_]Case{
+        .{ .line = .back, .at = now + 7_503, .text = "5h 100% · back in 2h 5m", .next_ms = 100_004_000 },
+        .{ .line = .back, .at = now, .text = "5h 100% · back in 0s", .next_ms = null },
+        .{ .line = .reset, .at = now + 1, .text = "resets in 1s", .next_ms = 100_001_000 },
+        .{ .line = .reset, .at = now - 1, .text = "resets in 0s", .next_ms = null },
+        .{ .line = .reset, .at = std.math.maxInt(u64), .text = "resets in 999d 23h", .next_ms = null },
+        .{ .line = .updated, .at = now + 1, .text = "just now", .next_ms = 100_061_000 },
+        .{ .line = .updated, .at = now - 59, .text = "just now", .next_ms = 100_001_000 },
+        .{ .line = .updated, .at = now - 60, .text = "1m ago", .next_ms = 100_001_000 },
+        .{ .line = .updated, .at = now - 7_503, .text = "2h 5m ago", .next_ms = 100_057_000 },
+    }) |case| {
+        const window: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 300, .reset_at = case.at };
+        const reading: protocol.UsageReading = .{ .observed_at = case.at, .primary = window, .secondary = null };
+        var buffer: [max_line]u8 = undefined;
+        const line = switch (case.line) {
+            .back => summary(&buffer, reading, now, true),
+            .reset => resetLine(&buffer, window, now).?,
+            .updated => updatedLine(&buffer, reading, now),
+        };
+        try std.testing.expectEqualStrings(case.text, line.text);
+        try std.testing.expectEqual(case.next_ms, line.next_ms);
+    }
+}
+
+test "Connections takes the earliest countdown on a visible summary row after wrapping" {
+    const facts = [_]protocol.ConnectionFact{
+        served("work", "ChatGPT", .chatgpt_plan, .{ .observed_at = 0, .primary = .{ .used_percent = 100, .minutes = 300, .reset_at = 7_503 }, .secondary = null }),
+        served("home", "ChatGPT", .chatgpt_plan, .{ .observed_at = 0, .primary = .{ .used_percent = 100, .minutes = 300, .reset_at = 60 }, .secondary = null }),
+    };
+    var entries: [projection.max_rows]projection.Row = undefined;
+    var rows: Rows = .{};
+    _ = rows.build(projection.join(&entries, null, &facts), &.{}, 0, true, testContext(34));
+    const Case = struct { first: usize, height: usize, next_ms: ?u64 };
+    for ([_]Case{
+        .{ .first = 0, .height = 1, .next_ms = null },
+        .{ .first = 0, .height = 3, .next_ms = 4_000 },
+        .{ .first = 1, .height = 3, .next_ms = 1_000 },
+        .{ .first = 3, .height = 1, .next_ms = 1_000 },
+        .{ .first = 4, .height = 2, .next_ms = null },
+    }) |case| {
+        try std.testing.expectEqual(case.next_ms, rows.nextClockFrame(&.{ .row_offset = case.first, .viewport_height = case.height }));
+    }
+}
+
 test "SUI-183 a usage summary and a window line stay inside one line for every window length, reset and percent, and plain text when not unicode" {
     const now: u64 = 1_800_000_000;
     const lengths = [_]u64{ 300, 10080, 90, 999 * 1440 - 1, 999 * 1440, std.math.maxInt(u64) };
@@ -321,14 +411,14 @@ test "SUI-183 a window line's bar names the part used, only a window at its limi
         const window: protocol.UsageWindow = .{ .used_percent = case[0], .minutes = 300, .reset_at = case[1] };
         var buffer: [max_line]u8 = undefined;
         try std.testing.expectEqualStrings(case[2], windowLine(&buffer, window, true));
-        if (case[3]) |reset| try std.testing.expectEqualStrings(reset, resetLine(&buffer, window, now).?) else try std.testing.expectEqual(null, resetLine(&buffer, window, now));
+        if (case[3]) |reset| try std.testing.expectEqualStrings(reset, resetLine(&buffer, window, now).?.text) else try std.testing.expectEqual(null, resetLine(&buffer, window, now));
     }
     var buffer: [max_line]u8 = undefined;
     try std.testing.expectEqualStrings("####----  47% used", windowLine(&buffer, .{ .used_percent = 47.4, .minutes = 10080, .reset_at = null }, false));
     var name: [duration_text.max_two_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("7d", windowName(&name, .{ .used_percent = 0, .minutes = 10080, .reset_at = null }));
-    try std.testing.expectEqualStrings("just now", updatedLine(&buffer, .{ .observed_at = now - 59, .primary = null, .secondary = null }, now));
-    try std.testing.expectEqualStrings("12m ago", updatedLine(&buffer, .{ .observed_at = now - 12 * 60, .primary = null, .secondary = null }, now));
+    try std.testing.expectEqualStrings("just now", updatedLine(&buffer, .{ .observed_at = now - 59, .primary = null, .secondary = null }, now).text);
+    try std.testing.expectEqualStrings("12m ago", updatedLine(&buffer, .{ .observed_at = now - 12 * 60, .primary = null, .secondary = null }, now).text);
 }
 
 test "SUI-209 a Connections name is drawn whole and its kind follows at the names' edge, clipped at the dialog's edge, for every name and label length at the narrowest and a wide dialog" {
