@@ -32,6 +32,7 @@ from conflict_alert import gh, github, pages
 from land_reviewed import missing_parents
 from merge_review import NEXT_STEP, READ_ERRORS, full_id, pull_context, record, reviewer_refusal, unresolved
 from pr_overlap import branch_changes, origin_repo, overlaps, report
+from pr_timeline import REASONS
 from pr_shape import CLOSING, ready_refusal as shape_ready_refusal, screens_required, visible_lines
 
 RED_LEASE = timedelta(minutes=30)
@@ -74,7 +75,7 @@ def review_comment(verdict, reviewer, text):
     head = verdict["head"]
     if verdict["answered"]:
         heading = f"## Author's answers to the {reviewer} review"
-        text = f"These are the author's answers, not a clean review. No answered finding concerns a race.\n\n{text}"
+        text = f"These are the author's answers, not a clean review. No answered finding concerns a race.\n\n{REASONS}\n{text}"
     elif verdict["fixed"]:
         heading, text = f"## {reviewer} review: findings fixed", f"Every finding above is fixed as of {head[:10]}."
     else:

@@ -76,7 +76,8 @@ def summary(sha, findings=False):
 
 def posted(head, when, findings=False, **fields):
     state = {"commit_sha": head, "has_unresolved_findings": findings, **fields}
-    return dict(verdict(findings, when), body=f"<!-- interim-review-state:v1 {json.dumps(state)} -->")
+    reasons = "\n### Reasons\nThe caller handles it.\n\n---\nfooter" if fields.get("answered") else ""
+    return dict(verdict(findings, when), body=f"<!-- interim-review-state:v1 {json.dumps(state)} -->{reasons}")
 
 
 class CoverageTest(unittest.TestCase):
@@ -280,6 +281,8 @@ class CoverageTest(unittest.TestCase):
         self.files = [{"filename": "src/server.zig"}]
         for comments in ([found, dict(answer, author_association="NONE")],
                          [found, posted(HEAD, WHEN, answered=True, base=BASE)],
+                         [found, dict(answer, body=answer["body"].partition("\n")[0])],
+                         [found, dict(answer, body=answer["body"].replace("The caller handles it.", " \n"))],
                          [found, answer, posted(HEAD, AFTER, True, base=BASE)],
                          [found, answer, posted(HEAD, AFTER, base=BASE)],
                          [found, answer, posted(HEAD, AFTER, answered=True, no_race=True, base=BASE)]):

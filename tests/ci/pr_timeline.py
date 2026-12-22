@@ -141,6 +141,13 @@ def marker_state(pattern, row, path, fields):
     return state
 
 
+REASONS = "### Reasons"
+
+
+def answer_reasons(body):
+    return body.partition(REASONS)[2].rpartition("\n---\n")[0].strip()
+
+
 def warning(message):
     print(f"warning: {message}", file=sys.stderr)
 
@@ -168,8 +175,8 @@ def review_outcomes(comments, reviews, number, warn=warning):
                                      + (("status",) if source == "summary" else ()))
                 if source == "interim" and state and state.get("answered"):
                     if (state["answered"] is not True or state.get("no_race") is not True
-                            or state.get("fixed") or state["has_unresolved_findings"] is not False):
-                        raise ValueError("invalid answer or missing --no-race statement")
+                            or state.get("fixed") or state["has_unresolved_findings"] is not False or not answer_reasons(body)):
+                        raise ValueError("an answer needs written reasons and the --no-race statement")
                 when = state and time_of()
             except ValueError as error:
                 warn(f"PR #{number}: ignoring malformed {source} marker in {row.get('html_url') or 'a comment'}: {error}")

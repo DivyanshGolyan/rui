@@ -63,7 +63,7 @@ Distinguish what you ran, read and inferred. Name any remaining work or verifica
 Get the review that [Review evidence](docs/agents/landing.md#review-evidence) describes.
 While CI and review run, start the next unit, stacked when it shares source or API ownership ([Concurrent PRs](docs/agents/landing.md#concurrent-prs)).
 
-Standing grant: merge each small, coherent change once its PR is green and its latest review is clean ([Review evidence](docs/agents/landing.md#review-evidence)), without further approval or lane completion.
+Standing grant: merge each small, coherent change once its PR is green and its latest review is clean, fixed or answered ([Review evidence](docs/agents/landing.md#review-evidence)), without further approval or lane completion.
 The same grant covers promoting `main` to a release when [Promote](docs/agents/landing.md#promote) says to.
 Changes reach `main` only by merging their PR; the admin bypass is allowed only under the conditions in [Landing procedures](docs/agents/landing.md#publish-and-merge).
 For PR publication, stacking, renaming a shared name, the admin bypass, landing or CI-failure ownership, read [Landing procedures](docs/agents/landing.md).
