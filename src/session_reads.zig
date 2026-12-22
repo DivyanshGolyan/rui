@@ -4321,6 +4321,25 @@ test "feed_window a refused tool expansion preserves the selection, anchor and n
     try host.readWith(&job, Domain.run);
 }
 
+test "SUI-167 an answer that draws nothing keeps no row, as an empty one" {
+    const marker = "【0†source】";
+    for ([_]struct { text: []const u8, shown: ?[]const u8 }{
+        .{ .text = "", .shown = null },
+        .{ .text = marker, .shown = null },
+        .{ .text = marker ++ marker, .shown = null },
+        .{ .text = "done" ++ marker, .shown = "done\n" },
+        .{ .text = "done", .shown = "done\n" },
+    }) |case| {
+        const ref: content_value.Reference = .{ .length = case.text.len, .digest = protocol.contentDigest(case.text) };
+        const tail = [_]FakeHost.Tail{.{ .value = .{ .assistant = .{ .content = .{ .value = .{ .text = ref } }, .final = true } } }};
+        var host: FakeHost = .{ .history = 0, .tail = &tail, .end = 1, .content_texts = &.{case.text} };
+        var job: Job = .{ .env = .{}, .request = .{ .read = .{ .activity = .{ .scan = .{ .page = opening_page, .line_read = .{ .revision = 1, .end = 1 } } } } } };
+        try host.read(&job);
+        try std.testing.expectEqual(@as(usize, @intFromBool(case.shown != null)), job.result.row_count);
+        if (case.shown) |shown| try std.testing.expect(std.mem.indexOf(u8, host.shown, shown) != null);
+    }
+}
+
 test "Mermaid captures complete live and historical answer bodies while retaining literal rows" {
     const input = "before\n```mermaid\nflowchart LR\nLoad --> Save\n```";
     const ref: content_value.Reference = .{ .length = input.len, .digest = protocol.contentDigest(input) };

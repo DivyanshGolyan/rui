@@ -1244,6 +1244,7 @@ pub fn Answer(comptime Sink: type) type {
         writer: std.Io.Writer,
         renderer: Renderer,
         failure: ?anyerror = null,
+        drew: bool = false,
         pub fn init(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination) void {
             self.start(sink, .{ .home = home, .colour = colour, .destination = destination }, false, null);
         }
@@ -1275,6 +1276,7 @@ pub fn Answer(comptime Sink: type) type {
         }
         fn forward(self: *@This(), bytes: []const u8) std.Io.Writer.Error!void {
             if (bytes.len == 0) return;
+            self.drew = true;
             const sink = if (@typeInfo(Sink) == .pointer) self.sink else &self.sink;
             Text.writeBody(sink, bytes) catch |err| {
                 self.failure = err;
@@ -2369,7 +2371,7 @@ fn renderAnswer(reads: client.SessionReads, scratch: std.Io.File, item: protocol
             try imageStrip(&display, sink);
             try stream(reads, &display, &answer);
             try answer.finish();
-            if (value.identity().length != 0) try Text.writeBody(sink, "\n");
+            if (answer.drew or value == .parts) try Text.writeBody(sink, "\n");
         },
         .unavailable => try sink.feed(unavailable_body),
     }
