@@ -289,7 +289,33 @@ const Run = struct {
     }
 };
 
-const SlotTable = @import("slot_table.zig").Table(ExecutionSlot, Shelf, shelfOf);
+const execution_slots = @import("server_execution_slots.zig");
+const SlotTable = execution_slots.SlotTable;
+const AttemptOwner = execution_slots.AttemptOwner;
+const ProviderSlot = execution_slots.ProviderSlot;
+const ModelPreparingSlot = execution_slots.ModelPreparingSlot;
+const ModelAuthenticatingSlot = execution_slots.ModelAuthenticatingSlot;
+const ModelRefreshingSlot = execution_slots.ModelRefreshingSlot;
+const PendingFailure = execution_slots.PendingFailure;
+pub const ExecutionSlot = execution_slots.ExecutionSlot;
+const shelfOf = execution_slots.shelfOf;
+const testExecution = execution_slots.testExecution;
+const slotToken = execution_slots.slotToken;
+const slotBinding = execution_slots.slotBinding;
+const attachSlot = execution_slots.attachSlot;
+const moveSlot = execution_slots.moveSlot;
+const slotOfTransfer = execution_slots.slotOfTransfer;
+const lowerQuietDeadline = execution_slots.lowerQuietDeadline;
+const changeBash = execution_slots.changeBash;
+const watchBash = execution_slots.watchBash;
+const setLaunchTicket = execution_slots.setLaunchTicket;
+const Release = execution_slots.Release;
+const slotReleaseFor = execution_slots.slotReleaseFor;
+const finishCustodyNow = execution_slots.finishCustodyNow;
+const checkSlotCustodyAgreement = execution_slots.checkSlotCustodyAgreement;
+const checkSharedPreparation = execution_slots.checkSharedPreparation;
+const testSlots = execution_slots.testSlots;
+const testEntries = execution_slots.testEntries;
 
 comptime {
     const per_call = @sizeOf(execution.CustodyRecord) + @sizeOf(SlotTable.Entry) + @sizeOf(model_adapter.HistoryMemos.Entry) + @sizeOf(turn_states_module.TurnStates.Entry);
@@ -366,16 +392,6 @@ fn reachAction(run: *Run, point: test_pause.Point, binding: store_module.ActionA
 fn reachModel(run: *Run, point: test_pause.Point, binding: store_module.AttemptBinding) void {
     run.shared.probes.reach(point, .{ .operation = binding.operation_id, .attempt = binding.attempt_ordinal });
 }
-
-const AttemptOwner = struct {
-    renewal: ?diagnostics.Fact = null,
-    token: execution.CustodyToken = undefined,
-    binding: store_module.AttemptBinding = undefined,
-    watch: ?store_module.Watch = null,
-    purpose: store_module.ModelOperationKind = undefined,
-    decoded: store_module.ModelOperationKind = .assistant_response,
-    model: model_refusals.Model = .{},
-};
 
 const ModelOutcome = enum { served, refused, unrelated, none };
 
@@ -497,14 +513,6 @@ test "child route refusal admission follows served outcomes and credential epoch
     }
 }
 
-const ProviderSlot = struct {
-    owner: AttemptOwner,
-    rejection: providers.Credential.Rejection = .settle,
-    refusals: []const connection.RefusalRule = &.{},
-    transfer: provider.Transfer = undefined,
-    awaiting_sync: ?store_module.Ticket = null,
-};
-
 fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execution.TransferFailure, buffer: *[96]u8) []const u8 {
     if (execution.rejectsCredential(failure)) switch (rejection) {
         .key_rejected => return failure_class.api_key_rejected,
@@ -512,41 +520,6 @@ fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execu
     };
     return failure.codeText(buffer);
 }
-
-const NamedScratchSlot = struct {
-    token: execution.CustodyToken,
-    owner: named_scratch.Owner,
-};
-
-const BashSlot = struct {
-    attempt: action_attempt.Attempt,
-    session: ?change_ring.Id = null,
-    execution: *bash.Execution,
-    stop_accepted: bool = false,
-    delivery: union(enum) {
-        open,
-        closed: struct {
-            closing: action_attempt.Closing,
-            reclaim_at: std.Io.Clock.Timestamp,
-            reclaim_failed: bool = false,
-        },
-    } = .open,
-};
-
-const BashPreparedCleanupSlot = struct {
-    closing: action_attempt.Closing,
-    cleanup: bash.PreparedCleanup,
-};
-
-const BashPreparingSlot = struct {
-    attempt: action_attempt.Attempt,
-    lane: u8 = 0,
-    stage: BashStage = .queued,
-    awaiting_sync: ?store_module.Ticket = null,
-    admitted: ?store_module.MessageCutoff = null,
-};
-
-const BashStage = bash_lanes.Stage;
 
 const BashLane = struct {
     input: store_module.ActionExecutionInput,
@@ -666,283 +639,6 @@ const bash_labels: action_attempt.Labels = .{
     .failure = "Bash failure settlement",
 };
 
-const ModelPreparingSlot = struct {
-    token: execution.CustodyToken,
-    binding: store_module.AttemptBinding,
-    queued: bool = false,
-    session: change_ring.Id = undefined,
-    watch: ?store_module.Watch = null,
-    purpose: ?store_module.ModelOperationKind = null,
-    decoded: store_module.ModelOperationKind = .assistant_response,
-    model: model_refusals.Model = .{},
-};
-
-const ModelAuthenticatingSlot = struct {
-    owner: ModelPreparingSlot,
-    requested: bool = false,
-    cancelled: bool = false,
-};
-
-const RefreshReport = struct {
-    const Part = struct { text: protocol.Bounded(failure_report.max_part_bytes) = .{}, cut: bool = false };
-    code: Part = .{},
-    message: Part = .{},
-
-    fn init(report: *const failure_report.Report) RefreshReport {
-        var saved: RefreshReport = .{};
-        inline for (.{ "code", "message" }) |field| {
-            const part = &@field(report, field);
-            @field(saved, field).text.set(part.text.slice()) catch unreachable;
-            @field(saved, field).cut = part.cut;
-        }
-        return saved;
-    }
-
-    fn restore(self: *const RefreshReport) failure_report.Report {
-        return failure_report.Report.restore(
-            if (self.code.text.len == 0) null else self.code.text.slice(),
-            self.code.cut,
-            if (self.message.text.len == 0) null else self.message.text.slice(),
-            self.message.cut,
-        ) catch unreachable;
-    }
-};
-
-const ModelRefreshingSlot = struct {
-    owner: struct {
-        token: execution.CustodyToken,
-        binding: store_module.AttemptBinding,
-        watch: ?store_module.Watch = null,
-    },
-    name: ?connection.Name = null,
-    refresh: providers.Credential.Refresh,
-    evidence: diagnostics.Evidence = .{},
-    request_id: protocol.Bounded(256),
-    report: RefreshReport = .{},
-    requested: bool = false,
-    cancelled: bool = false,
-};
-
-const PendingFailure = struct {
-    floor: store_module.HistoryFloorPreparation,
-    code: protocol.Bounded(96),
-    diagnostic: protocol.Bounded(512),
-    report: failure_report.Report,
-    request_id: protocol.Bounded(256),
-    kind: std.meta.Tag(store_module.ModelFailure),
-    evidence: diagnostics.Evidence,
-
-    fn init(self: *PendingFailure, operation: u64, failure: store_module.ModelFailure) void {
-        self.code = .{};
-        self.diagnostic = .{};
-        self.request_id = .{};
-        self.kind = failure;
-        self.evidence = failure.evidence();
-        self.code.set(failure.code()) catch unreachable;
-        self.report = failure.report().*;
-        if (failure.diagnostic()) |detail| self.diagnostic.set(detail) catch unreachable;
-        switch (failure) {
-            .uncorrelated, .unanswered => {},
-            .correlated => |record| self.request_id = record.request_id,
-            .rejected => |record| self.request_id = record.request_id,
-        }
-        self.floor.init(operation);
-    }
-
-    fn value(self: *const PendingFailure) store_module.ModelFailure {
-        return switch (self.kind) {
-            .uncorrelated => .{ .uncorrelated = self.code.slice() },
-            .unanswered => .{ .unanswered = .{ .code = self.code.slice(), .report = self.report, .evidence = self.evidence } },
-            .correlated => .{ .correlated = .{ .code = self.code.slice(), .request_id = self.request_id, .report = self.report, .evidence = self.evidence } },
-            .rejected => .{ .rejected = .{ .code = self.code.slice(), .request_id = self.request_id, .report = self.report, .diagnostic = self.diagnostic.slice(), .evidence = self.evidence } },
-        };
-    }
-};
-
-const ModelFailurePreparingSlot = struct {
-    owner: AttemptOwner,
-    response: provider.SealedResponse,
-
-    fn deinit(self: *ModelFailurePreparingSlot) void {
-        self.response.state(PendingFailure).floor.deinit();
-        self.response.deinit();
-    }
-};
-
-comptime {
-    if (@sizeOf(ModelFailurePreparingSlot) > @sizeOf(ProviderSlot) or @alignOf(ModelFailurePreparingSlot) > @alignOf(ProviderSlot))
-        @compileError("pending overflow failure exceeds an existing provider slot");
-}
-
-pub const ExecutionSlot = union(enum) {
-    free,
-    model_preparing: ModelPreparingSlot,
-    model_authenticating: ModelAuthenticatingSlot,
-    model_refreshing: ModelRefreshingSlot,
-    model_failure_preparing: ModelFailurePreparingSlot,
-    provider: ProviderSlot,
-    bash_preparing: BashPreparingSlot,
-    bash: BashSlot,
-    bash_prepared_cleanup: BashPreparedCleanupSlot,
-    named_scratch: NamedScratchSlot,
-};
-
-const Shelf = enum { free, model_preparing, model_authenticating, model_refreshing, model_failure_preparing, launching, provider, bash_preparing, bash, bash_quiet, bash_prepared_cleanup, named_scratch };
-
-fn shelfOf(slot: *const ExecutionSlot) Shelf {
-    return switch (slot.*) {
-        .free => .free,
-        .model_preparing => .model_preparing,
-        .model_authenticating => .model_authenticating,
-        .model_refreshing => .model_refreshing,
-        .model_failure_preparing => .model_failure_preparing,
-        .provider => |*active| if (active.awaiting_sync != null) .launching else .provider,
-        .bash_preparing => .bash_preparing,
-        .bash => |*active| if (active.execution.awaitsEvents()) .bash_quiet else .bash,
-        .bash_prepared_cleanup => .bash_prepared_cleanup,
-        .named_scratch => .named_scratch,
-    };
-}
-
-fn testExecution(leader: std.process.Child.Id, started: std.Io.Clock.Timestamp, timeout_ms: u64, exit_watch: ?std.posix.fd_t) bash.Execution {
-    comptime std.debug.assert(@import("builtin").is_test);
-    var lifecycle: @import("BashLifecycle.zig") = .start(started, timeout_ms);
-    for ([_]@TypeOf(lifecycle).Stream{ .stdout, .stderr }) |stream| _ = lifecycle.apply(.{ .pipe = .{ .stream = stream, .read = .end, .at = started } });
-    return .{
-        .lifecycle = lifecycle,
-        .leader = leader,
-        .exit_watch = exit_watch,
-        .pgid = leader,
-        .pipes = .initFill(null),
-        .stdout_capture = undefined,
-        .stderr_capture = undefined,
-        .started = started,
-        .timeout_ms = timeout_ms,
-        .faults = .{},
-    };
-}
-
-test "a slot's shelf is its tag, except for a provider call waiting for a sync and a Bash command awaiting events" {
-    const ticket: store_module.Ticket = .{ .lane = 0, .serial = undefined };
-    const started: std.Io.Clock.Timestamp = .{ .raw = .fromNanoseconds(1_000_000_000), .clock = .awake };
-    const set: bash.ReadySet = try .open();
-    defer set.close();
-    const idle: bash.ReadySet = try .open();
-    defer idle.close();
-    var busy = testExecution(1, started, 100, null);
-    var quiet = testExecution(1, started, 100, idle.handle);
-    watchBash(&quiet, set, 0);
-    const cases = [_]struct { slot: ExecutionSlot, shelf: Shelf }{
-        .{ .slot = .free, .shelf = .free },
-        .{ .slot = .{ .model_preparing = undefined }, .shelf = .model_preparing },
-        .{ .slot = .{ .model_authenticating = undefined }, .shelf = .model_authenticating },
-        .{ .slot = .{ .model_refreshing = undefined }, .shelf = .model_refreshing },
-        .{ .slot = .{ .model_failure_preparing = undefined }, .shelf = .model_failure_preparing },
-        .{ .slot = .{ .provider = .{ .owner = .{} } }, .shelf = .provider },
-        .{ .slot = .{ .provider = .{ .owner = .{}, .awaiting_sync = ticket } }, .shelf = .launching },
-        .{ .slot = .{ .bash_preparing = undefined }, .shelf = .bash_preparing },
-        .{ .slot = .{ .bash = .{ .attempt = undefined, .execution = &busy } }, .shelf = .bash },
-        .{ .slot = .{ .bash = .{ .attempt = undefined, .execution = &quiet } }, .shelf = .bash_quiet },
-        .{ .slot = .{ .bash_prepared_cleanup = undefined }, .shelf = .bash_prepared_cleanup },
-        .{ .slot = .{ .named_scratch = undefined }, .shelf = .named_scratch },
-    };
-    comptime std.debug.assert(cases.len == std.meta.fieldNames(ExecutionSlot).len + 2);
-    for (cases) |case| try std.testing.expectEqual(case.shelf, shelfOf(&case.slot));
-}
-
-const SlotCustody = enum { free, attached, detached };
-
-fn slotCustody(slot: *const ExecutionSlot) SlotCustody {
-    return switch (slot.*) {
-        .free => .free,
-        .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing, .provider, .bash_preparing => .attached,
-        .bash => |*active| switch (active.delivery) {
-            .open => .attached,
-            .closed => .detached,
-        },
-        .bash_prepared_cleanup, .named_scratch => .detached,
-    };
-}
-
-fn slotToken(slot: *const ExecutionSlot) ?execution.CustodyToken {
-    return switch (slot.*) {
-        .free => null,
-        .model_preparing => |*active| active.token,
-        .model_authenticating => |*active| active.owner.token,
-        .model_refreshing => |*active| active.owner.token,
-        .model_failure_preparing => |*active| active.owner.token,
-        .provider => |*active| active.owner.token,
-        .bash_preparing => |*active| active.attempt.token,
-        .bash => |*active| active.attempt.token,
-        .bash_prepared_cleanup => |*retained| retained.closing.token,
-        .named_scratch => |*retained| retained.token,
-    };
-}
-
-fn slotBinding(slot: *const ExecutionSlot) ?execution.CustodyBinding {
-    return switch (slot.*) {
-        .free, .bash_prepared_cleanup, .named_scratch => null,
-        .model_preparing => |*active| .{ .model = active.binding },
-        .model_authenticating => |*active| .{ .model = active.owner.binding },
-        .model_refreshing => |*active| .{ .model = active.owner.binding },
-        .model_failure_preparing => |*active| .{ .model = active.owner.binding },
-        .provider => |*active| .{ .model = active.owner.binding },
-        .bash_preparing => |*active| .{ .action = active.attempt.binding },
-        .bash => |*active| .{ .action = active.attempt.binding },
-    };
-}
-
-fn attachSlot(
-    run: *Run,
-    slot: *ExecutionSlot,
-    token: execution.CustodyToken,
-    permit: anytype,
-) !@TypeOf(permit.binding) {
-    std.debug.assert(slot.* == .free and run.slots.indexOf(slot) == token.index);
-    const binding = try run.custody.attach(token, permit);
-    run.slots.set(slot, switch (@TypeOf(binding)) {
-        store_module.AttemptBinding => .{ .model_preparing = .{ .token = token, .binding = binding } },
-        else => @compileError("not a model Attempt binding: " ++ @typeName(@TypeOf(binding))),
-    });
-    run.slot_changes +%= 1;
-    return binding;
-}
-
-fn isActionSlot(slot: *const ExecutionSlot) bool {
-    return switch (slot.*) {
-        .bash_preparing, .bash, .bash_prepared_cleanup => true,
-        else => false,
-    };
-}
-
-fn moveSlot(
-    run: *Run,
-    slot: *ExecutionSlot,
-    comptime arm: std.meta.Tag(ExecutionSlot),
-    payload: @FieldType(ExecutionSlot, @tagName(arm)),
-) void {
-    const token = slotToken(slot);
-    const from = slotCustody(slot);
-    const action = isActionSlot(slot) or comptime switch (arm) {
-        .bash_preparing, .bash, .bash_prepared_cleanup => true,
-        else => false,
-    };
-    run.slots.set(slot, @unionInit(ExecutionSlot, @tagName(arm), payload));
-    run.slot_changes +%= 1;
-    if (slotToken(slot)) |kept| std.debug.assert(token == null or std.meta.eql(kept, token.?));
-    if (action) return;
-    const to = slotCustody(slot);
-    if (from == .attached and to != .attached) {
-        std.debug.assert(!run.custody.holdsUndeliveredAction(token.?) or !run.shared.lifecycle.launchAllowed());
-        run.custody.detach(token.?) catch unreachable;
-    }
-    switch (to) {
-        .attached => std.debug.assert(from == .attached),
-        .detached => {},
-        .free => run.custody.cleanupComplete(token.?) catch unreachable,
-    }
-}
-
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
 pub const testing_parts = if (@import("builtin").is_test) struct {
@@ -990,94 +686,10 @@ fn testBashAttempt(shared: Shared, custody: *execution.CustodyPool, token: execu
 
 var test_places: bash_paths.Places = undefined;
 
-test "execution slots change only through attachSlot and moveSlot" {
-    const source = @embedFile("server_execution.zig");
-    var production: std.ArrayList(u8) = .empty;
-    defer production.deinit(std.testing.allocator);
-    var rest: []const u8 = source;
-    while (std.mem.indexOf(u8, rest, "\ntest \"")) |start| {
-        try production.appendSlice(std.testing.allocator, rest[0..start]);
-        const end = std.mem.indexOfPos(u8, rest, start, "\n}\n") orelse return error.UnterminatedTest;
-        rest = rest[end + 2 ..];
-    }
-    try production.appendSlice(std.testing.allocator, rest);
-    const code = production.items;
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, code, "run.slots" ++ ".set("));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, code, "slot.*" ++ " = "));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, code, "run.slot_changes" ++ " +%= 1;"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, code, "run.slots" ++ ".update("));
-    for ([_][]const u8{ "service(", "requestStop(", "requestInfrastructureShutdown(", "askedGroupCheck(", "answerGroupCheck(" }) |change| {
-        var path: [64]u8 = undefined;
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, code, try std.fmt.bufPrint(&path, "execution.{s}", .{change})));
-    }
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, code, "provider.awaiting_sync" ++ " = "));
-    inline for (comptime std.meta.fieldNames(ExecutionSlot)) |arm| {
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, code, " = ." ++ arm ++ ";"));
-        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, code, " = .{ ." ++ arm ++ " ="));
-    }
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, code, "]" ++ " = ."));
-}
-
 fn expectPendingReport(expected: []const u8, report: *const failure_report.Report) !void {
     comptime std.debug.assert(@import("builtin").is_test);
     var out: [protocol.max_report_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(expected, report.joined(&out));
-}
-
-fn checkSlotCustodyAgreement(slots: []const SlotTable.Entry, custody: *execution.CustodyPool, mcp: ?*const server_mcp.Calls) !void {
-    var represented: usize = 0;
-    for (slots, 0..) |*slot_entry, i| {
-        const slot = &slot_entry.slot;
-        const token = slotToken(slot) orelse continue;
-        switch (slotCustody(slot)) {
-            .free => unreachable,
-            .attached => try custody.checkAttached(token, slotBinding(slot).?),
-            .detached => try custody.checkDetached(token, slotBinding(slot)),
-        }
-        represented += 1;
-        if (mcp) |calls| if (calls.holdsToken(token)) return error.DuplicateExecutionToken;
-        for (slots[i + 1 ..]) |*later| {
-            const other = slotToken(&later.slot) orelse continue;
-            if (other.index == token.index and other.generation == token.generation) return error.DuplicateExecutionToken;
-        }
-    }
-    if (mcp) |calls| represented += try calls.checkCustody(custody);
-    if (represented != custody.occupied()) return error.OrphanedExecutionCustody;
-}
-
-fn checkSharedPreparation(
-    slots: []const SlotTable.Entry,
-    model_preparations: []const ?*model_adapter.Preparation,
-    bash_preparation: ?*const bash.Preparation,
-) !void {
-    std.debug.assert(model_preparations.len <= store_module.max_lanes);
-    var model_slots: [store_module.max_lanes]?store_module.AttemptBinding = @splat(null);
-    var bash_slot: ?store_module.ActionAttemptBinding = null;
-    for (slots) |*entry| switch (entry.slot) {
-        .model_preparing => |*active| if (!active.queued) {
-            if (model_preparations.len == 0) return error.PreparationOwnershipMismatch;
-            const lane = store_slice.home(&active.binding.session, @intCast(model_preparations.len));
-            if (model_slots[lane] != null) return error.PreparationOwnershipMismatch;
-            model_slots[lane] = active.binding;
-        },
-        .bash_preparing => |*active| if (active.stage == .preparing) {
-            if (bash_slot != null) return error.PreparationOwnershipMismatch;
-            bash_slot = active.attempt.binding;
-        },
-        else => {},
-    };
-    for (model_preparations, model_slots[0..model_preparations.len]) |maybe_preparation, model_slot| {
-        if (maybe_preparation) |preparation| {
-            const binding = model_slot orelse return error.PreparationOwnershipMismatch;
-            try preparation.checkIntegrity(binding);
-        } else if (model_slot != null) {
-            return error.PreparationOwnershipMismatch;
-        }
-    }
-    if (bash_slot) |slot_binding| {
-        const preparation = bash_preparation orelse return error.PreparationOwnershipMismatch;
-        if (preparation.action_id != slot_binding.action_id) return error.PreparationOwnershipMismatch;
-    }
 }
 
 const Settling = struct {
@@ -2169,15 +1781,6 @@ fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Work
     return serviced;
 }
 
-fn slotOfTransfer(slots: *SlotTable, transfer: *provider.Transfer) ?*ExecutionSlot {
-    const base = @intFromPtr(slots.entries().ptr);
-    const address = @intFromPtr(transfer);
-    if (address < base or address >= base + slots.entries().len * @sizeOf(SlotTable.Entry)) return null;
-    const slot = slots.at((address - base) / @sizeOf(SlotTable.Entry));
-    if (slot.* != .provider or &slot.provider.transfer != transfer) return null;
-    return slot;
-}
-
 const HeapRelease = struct {
     releases: u32 = 0,
     worked: bool = false,
@@ -2194,21 +1797,6 @@ fn completeTransferNow(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, c
     var pending: SettlePending = .{};
     completeTransfer(run, workspace, slot, completion, &pending);
     flushSettlements(run, workspace, &pending);
-}
-
-fn testSlots(entries: []SlotTable.Entry, initial: []const ExecutionSlot) SlotTable {
-    comptime std.debug.assert(@import("builtin").is_test);
-    for (entries) |*entry| entry.* = .{};
-    var table: SlotTable = .of(entries);
-    for (initial, 0..) |slot, index| table.set(table.at(index), slot);
-    return table;
-}
-
-fn testEntries(comptime n: usize, slots: [n]ExecutionSlot) [n]SlotTable.Entry {
-    comptime std.debug.assert(@import("builtin").is_test);
-    var entries: [n]SlotTable.Entry = undefined;
-    for (&entries, slots) |*entry, slot| entry.* = .{ .slot = slot };
-    return entries;
 }
 
 fn entryOf(slot: *const ExecutionSlot) []const SlotTable.Entry {
@@ -2405,18 +1993,6 @@ test "transport waits at the idle cadence unless Bash runs" {
     try std.testing.expectEqual(@as(u32, 25), transportWaitMs(&slots));
 }
 
-test "a completed Transfer finds its own slot and nothing else" {
-    var entries: [3]SlotTable.Entry = undefined;
-    var slots = testSlots(&entries, &.{ .free, .{ .provider = .{ .owner = .{} } }, .{ .provider = .{ .owner = .{} } } });
-    try std.testing.expectEqual(slots.at(1), slotOfTransfer(&slots, &slots.at(1).provider.transfer).?);
-    try std.testing.expectEqual(slots.at(2), slotOfTransfer(&slots, &slots.at(2).provider.transfer).?);
-    var first_only = testSlots(entries[0..1], &.{});
-    try std.testing.expect(slotOfTransfer(&first_only, &slots.at(1).provider.transfer) == null);
-    const stale = &slots.at(2).provider.transfer;
-    slots.set(slots.at(2), .free);
-    try std.testing.expect(slotOfTransfer(&slots, stale) == null);
-}
-
 const ControlScan = struct {
     run: *Run,
     workspace: *Workspace,
@@ -2522,11 +2098,6 @@ fn stopSupersededBash(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, co
     }
 }
 
-test "an execution slot is sized for a model Attempt, not for Bash" {
-    const model = @max(@sizeOf(ProviderSlot), @sizeOf(ModelAuthenticatingSlot), @sizeOf(ModelRefreshingSlot));
-    try std.testing.expect(@sizeOf(ExecutionSlot) <= model + @alignOf(ExecutionSlot));
-}
-
 test "a waiting model call's records fit half the per-agent memory budget" {
     const records = @sizeOf(execution.CustodyRecord) + @sizeOf(SlotTable.Entry) + @sizeOf(model_adapter.HistoryMemos.Entry) +
         @sizeOf(turn_states_module.TurnStates.Entry);
@@ -2559,21 +2130,12 @@ test "zeroed pages are free slots and empty Turn and history memo entries" {
 
 fn activeOperationContains(context: *const anyopaque, operation_id: u64) bool {
     const active: *const NativeTurn = @ptrCast(@alignCast(context));
-    inline for (.{ .launching, .provider, .model_preparing, .model_authenticating, .model_refreshing, .model_failure_preparing }) |kind| {
-        var walk = active.run.slots.each(kind);
-        while (walk.next()) |slot| if (slotBinding(slot).?.model.operation_id == operation_id) return true;
-    }
-    return false;
+    return execution_slots.findOperation(&active.run.slots, operation_id) != null;
 }
 
 fn activeActionContains(context: *const anyopaque, action_id: u64) bool {
     const active: *const NativeTurn = @ptrCast(@alignCast(context));
-    if (active.hosted.contains(action_id)) return true;
-    inline for (.{ .bash_preparing, .bash, .bash_quiet }) |kind| {
-        var walk = active.run.slots.each(kind);
-        while (walk.next()) |slot| if (slotBinding(slot).?.action.action_id == action_id) return true;
-    }
-    return false;
+    return active.hosted.contains(action_id) or execution_slots.findAction(&active.run.slots, action_id) != null;
 }
 
 fn bashScratch(run: *Run) bash.Scratch {
@@ -2623,25 +2185,6 @@ fn serviceDueBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp,
         } else lowerQuietDeadline(run, slot);
     }
     return made_progress;
-}
-
-fn lowerQuietDeadline(run: *Run, slot: *const ExecutionSlot) void {
-    run.quiet_deadline_ns = @min(run.quiet_deadline_ns, slot.bash.execution.deadlineNs());
-}
-
-fn changeBash(run: *Run, slot: *ExecutionSlot, comptime method: anytype, args: anytype) @typeInfo(@TypeOf(method)).@"fn".return_type.? {
-    const Change = struct {
-        args: @TypeOf(args),
-        result: @typeInfo(@TypeOf(method)).@"fn".return_type.? = undefined,
-
-        fn apply(change: *@This(), changed: *ExecutionSlot) void {
-            change.result = @call(.auto, method, .{changed.bash.execution} ++ change.args);
-        }
-    };
-    var change: Change = .{ .args = args };
-    run.slots.update(slot, &change, Change.apply);
-    if (shelfOf(slot) == .bash_quiet) lowerQuietDeadline(run, slot);
-    return change.result;
 }
 
 fn startBashGroupScan(run: *Run, wake: *std.Io.Event) ?std.Thread {
@@ -3416,10 +2959,6 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
     run.shared.probes.traceAction("bash_handoff_committed", action_binding);
     const deadline_ns = slot.bash.execution.deadlineNs();
     run.shared.probes.traceActionDeadline("bash_deadline_established", deadline_ns, false, action_binding);
-}
-
-fn watchBash(command: *bash.Execution, set: bash.ReadySet, token: u32) void {
-    set.watch(command, token);
 }
 
 fn startBash(context: anytype) !void {
@@ -4332,14 +3871,6 @@ fn launchPreparedRequest(
     }
 }
 
-fn setLaunchTicket(run: *Run, slot: *ExecutionSlot, awaited: ?store_module.Ticket) void {
-    run.slots.update(slot, awaited, struct {
-        fn apply(ticket: ?store_module.Ticket, changed: *ExecutionSlot) void {
-            changed.provider.awaiting_sync = ticket;
-        }
-    }.apply);
-}
-
 fn advanceDurableLaunches(run: *Run, reactor: ?*provider.Reactor) bool {
     var moved = false;
     var walk = run.slots.each(.launching);
@@ -4997,40 +4528,6 @@ fn advanceRetainedCleanup(
     return made_progress;
 }
 
-const Release = enum { shutdown, redo, superseded };
-
-const SlotRelease = enum { keep, cancel_preparation, flag_cancelled, drop_auth_request, finish, drop_failure, drop_transfer, discard_bash, stop_bash };
-
-fn slotRelease(kind: std.meta.Tag(ExecutionSlot), why: Release, awaiting_sync: bool) SlotRelease {
-    return switch (kind) {
-        .free, .bash_prepared_cleanup, .named_scratch => .keep,
-        .model_preparing => .cancel_preparation,
-        .model_authenticating => if (why == .shutdown) .drop_auth_request else .flag_cancelled,
-        .model_refreshing => if (why == .shutdown) .finish else .flag_cancelled,
-        .model_failure_preparing => .drop_failure,
-        .provider => if (why != .redo or awaiting_sync) .drop_transfer else .keep,
-        .bash_preparing => .discard_bash,
-        .bash => if (why == .shutdown) .stop_bash else .keep,
-    };
-}
-
-test "a redo lets go only of work not yet launched, and a shutdown of everything" {
-    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .superseded, false));
-    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .superseded, true));
-    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_authenticating, .superseded, false));
-    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_refreshing, .superseded, false));
-    try std.testing.expectEqual(SlotRelease.keep, slotRelease(.bash, .redo, false));
-    try std.testing.expectEqual(SlotRelease.stop_bash, slotRelease(.bash, .shutdown, false));
-    try std.testing.expectEqual(SlotRelease.keep, slotRelease(.provider, .redo, false));
-    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .redo, true));
-    try std.testing.expectEqual(SlotRelease.drop_transfer, slotRelease(.provider, .shutdown, false));
-    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_authenticating, .redo, false));
-    try std.testing.expectEqual(SlotRelease.drop_auth_request, slotRelease(.model_authenticating, .shutdown, false));
-    try std.testing.expectEqual(SlotRelease.flag_cancelled, slotRelease(.model_refreshing, .redo, false));
-    try std.testing.expectEqual(SlotRelease.finish, slotRelease(.model_refreshing, .shutdown, false));
-    try std.testing.expectEqual(SlotRelease.discard_bash, slotRelease(.bash_preparing, .redo, false));
-}
-
 fn releaseSlots(run: *Run, workspace: *Workspace, why: enum { shutdown, redo }) void {
     workspace.model_admission.deinit();
     const release: Release = switch (why) {
@@ -5071,14 +4568,6 @@ fn reportDroppedStreams(run: *Run, why: Release, dropped: usize) void {
         return;
     };
     stderr.print("rui: dropped {d} live model streams on {s}\n", .{ dropped, @tagName(why) });
-}
-
-fn slotReleaseFor(slot: *const ExecutionSlot, why: Release) SlotRelease {
-    const awaiting_sync = switch (slot.*) {
-        .provider => |*active| active.awaiting_sync != null,
-        else => false,
-    };
-    return slotRelease(std.meta.activeTag(slot.*), why, awaiting_sync);
 }
 
 fn releaseSlot(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, why: Release) void {
@@ -5321,22 +4810,6 @@ fn advancePendingFailure(run: *Run) bool {
         pending.floor.init(owner.binding.operation_id);
     }
     return true;
-}
-
-fn finishCustodyNow(run: *Run, slot: *ExecutionSlot) void {
-    const traced = if (run.shared.probes.hooks.phase_trace) run.custody.binding(slotToken(slot).?) catch unreachable else null;
-    switch (slot.*) {
-        .bash_preparing => |*active| {
-            const closing = active.attempt.close();
-            moveSlot(run, slot, .free, {});
-            closing.finish();
-        },
-        else => moveSlot(run, slot, .free, {}),
-    }
-    if (traced) |binding| switch (binding) {
-        .model => |model| run.shared.probes.traceOperation("cleanup_completed", model),
-        .action => |action| run.shared.probes.traceAction("cleanup_completed", action),
-    };
 }
 
 test "model retry and inactivity defaults match the owning resource contract" {
@@ -6939,96 +6412,6 @@ test "named scratch retry releases custody through the shutdown owner path" {
     try std.testing.expect(!advanceRetainedCleanup(&run, now, &retry_at));
 }
 
-test "execution slots agree with custody across the complete population" {
-    var records: [2]execution.CustodyRecord = @splat(.{});
-    var custody = execution.CustodyPool.initialize(&records);
-
-    var model_permit = store_module.DispatchPermit{ .binding = .{
-        .session = "abcdef".*,
-        .turn_id = 1,
-        .operation_id = 1,
-        .attempt_ordinal = 1,
-    } };
-    const model_token = custody.reserve().?;
-    const model_binding = try custody.attach(model_token, &model_permit);
-    var action_permit = store_module.ActionDispatchPermit{ .binding = .{
-        .session = "abcdef".*,
-        .turn_id = 1,
-        .parent_operation_id = 1,
-        .action_id = 2,
-    } };
-    const action_token = custody.reserve().?;
-    const action_binding = try custody.attach(action_token, &action_permit);
-
-    var slots = testEntries(2, .{
-        .{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } },
-        .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding },
-            .execution = undefined,
-        } },
-    });
-    try checkSlotCustodyAgreement(&slots, &custody, null);
-
-    slots[0].slot = .{ .provider = .{ .owner = .{
-        .token = model_token,
-        .binding = .{ .session = "abcdef".*, .turn_id = 9, .operation_id = 9, .attempt_ordinal = 9 },
-    } } };
-    try std.testing.expectError(error.ForeignLaunchAuthority, checkSlotCustodyAgreement(&slots, &custody, null));
-    slots[0].slot = .{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } };
-    try checkSlotCustodyAgreement(&slots, &custody, null);
-
-    var orphan = testEntries(2, .{
-        .{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } },
-        .free,
-    });
-    try std.testing.expectError(error.OrphanedExecutionCustody, checkSlotCustodyAgreement(&orphan, &custody, null));
-    try custody.detach(action_token);
-    try std.testing.expectError(error.OrphanedExecutionCustody, checkSlotCustodyAgreement(&orphan, &custody, null));
-    var empty = testEntries(2, .{ .free, .free });
-    try std.testing.expectError(error.OrphanedExecutionCustody, checkSlotCustodyAgreement(&empty, &custody, null));
-    try custody.cleanupComplete(action_token);
-    try std.testing.expectError(error.OrphanedExecutionCustody, checkSlotCustodyAgreement(&empty, &custody, null));
-    try custody.detach(model_token);
-    try std.testing.expectError(error.OrphanedExecutionCustody, checkSlotCustodyAgreement(&empty, &custody, null));
-    try custody.cleanupComplete(model_token);
-    try checkSlotCustodyAgreement(&empty, &custody, null);
-
-    const retoken = custody.reserve().?;
-    var repermit = store_module.DispatchPermit{ .binding = .{
-        .session = "abcdef".*,
-        .turn_id = 3,
-        .operation_id = 3,
-        .attempt_ordinal = 1,
-    } };
-    const rebinding = try custody.attach(retoken, &repermit);
-    var shared = testEntries(2, .{
-        .{ .provider = .{ .owner = .{ .token = retoken, .binding = rebinding } } },
-        .{ .provider = .{ .owner = .{ .token = retoken, .binding = rebinding } } },
-    });
-    try std.testing.expectError(error.DuplicateExecutionToken, checkSlotCustodyAgreement(&shared, &custody, null));
-
-    try custody.detach(retoken);
-    try custody.cleanupComplete(retoken);
-    const reused = custody.reserve().?;
-    var reused_permit = store_module.DispatchPermit{ .binding = .{
-        .session = "abcdef".*,
-        .turn_id = 2,
-        .operation_id = 2,
-        .attempt_ordinal = 1,
-    } };
-    const reused_binding = try custody.attach(reused, &reused_permit);
-    var stale = testEntries(1, .{
-        .{ .provider = .{ .owner = .{ .token = retoken, .binding = rebinding } } },
-    });
-    try std.testing.expectError(error.StaleCustody, checkSlotCustodyAgreement(&stale, &custody, null));
-    var current = testEntries(1, .{
-        .{ .provider = .{ .owner = .{ .token = reused, .binding = reused_binding } } },
-    });
-    try checkSlotCustodyAgreement(&current, &custody, null);
-    try custody.detach(reused);
-    try custody.cleanupComplete(reused);
-}
-
 test "compound admission preflight releases transient custody and cancels its readers" {
     const Exit = enum { admit, control, pause, fence, shutdown };
     for (std.enums.values(Exit)) |exit| {
@@ -7927,54 +7310,6 @@ test "closed Bash delivery retains its payload with detached custody" {
     try checkSlotCustodyAgreement(run.slots.entries(), &execution_state.custody, null);
 }
 
-test "closed Bash payloads keep their typed binding identity" {
-    var records: [2]execution.CustodyRecord = @splat(.{});
-    var custody = execution.CustodyPool.initialize(&records);
-    const now = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
-
-    var first_permit = store_module.ActionDispatchPermit{ .binding = .{
-        .session = "abcdef".*,
-        .turn_id = 1,
-        .parent_operation_id = 1,
-        .action_id = 1,
-    } };
-    const first_token = custody.reserve().?;
-    const first_binding = try custody.attach(first_token, &first_permit);
-    var second_permit = store_module.ActionDispatchPermit{ .binding = .{
-        .session = "abcdef".*,
-        .turn_id = 2,
-        .parent_operation_id = 2,
-        .action_id = 2,
-    } };
-    const second_token = custody.reserve().?;
-    const second_binding = try custody.attach(second_token, &second_permit);
-    try custody.detach(first_token);
-    try custody.detach(second_token);
-
-    var slots = testEntries(2, .{
-        .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = first_token, .labels = undefined, .background_after_ms = null, .binding = first_binding },
-            .execution = undefined,
-            .delivery = .{ .closed = .{ .closing = .{ .custody = &custody, .token = first_token }, .reclaim_at = now } },
-        } },
-        .{ .bash = .{
-            .attempt = .{ .parts = undefined, .token = second_token, .labels = undefined, .background_after_ms = null, .binding = second_binding },
-            .execution = undefined,
-            .delivery = .{ .closed = .{ .closing = .{ .custody = &custody, .token = second_token }, .reclaim_at = now } },
-        } },
-    });
-    try checkSlotCustodyAgreement(&slots, &custody, null);
-
-    slots[0].slot.bash.attempt.token = second_token;
-    slots[1].slot.bash.attempt.token = first_token;
-    try std.testing.expectError(error.ForeignLaunchAuthority, checkSlotCustodyAgreement(&slots, &custody, null));
-    slots[0].slot.bash.attempt.token = first_token;
-    slots[1].slot.bash.attempt.token = second_token;
-    try checkSlotCustodyAgreement(&slots, &custody, null);
-    try custody.cleanupComplete(first_token);
-    try custody.cleanupComplete(second_token);
-}
-
 test "Bash lane memory beyond the first lane, and the first lane's arguments head, is mapped when a lane is reserved and unmapped when it is released" {
     const memory = try pages.Mapped(BashLaneMemory).map();
     defer memory.unmap();
@@ -8040,150 +7375,6 @@ test "Bash admission maps lanes only for the ready demand, and a lane that canno
         for (memory.reserved) |held| mapped += @intFromBool(held);
         try std.testing.expectEqual(row.lanes.len, mapped);
     }
-}
-
-test "preparing slots belong to their live preparations" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
-    const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
-    var storage: store_module.Store = undefined;
-    try store_module.opening.open(&storage, std.testing.io, database, root);
-    defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
-    defer directory.close(std.testing.io);
-    const workspace = workspace_buffer[0..try directory.realPath(std.testing.io, &workspace_buffer)];
-    var command: wire_request.ConfigureCommand = .{};
-    try command.key.set("prep-belong-config");
-    command.configuration.workspace.state = .value;
-    try command.configuration.workspace.value.set(workspace);
-    command.configuration.provider.state = .value;
-    try command.configuration.provider.value.set("codex");
-    command.configuration.model.state = .value;
-    try command.configuration.model.value.set("model-a");
-    command.configuration.tools = try .of(&.{ "bash", "web_search" });
-    command.configuration.permission_mode.state = .value;
-    try command.configuration.permission_mode.value.set("bypass");
-    command.configuration.compaction_trigger.state = .value;
-    try command.configuration.compaction_trigger.value.set("115200");
-    command.configuration.reasoning_effort.state = .explicit_null;
-    const configured = try storage.configure(&command, .{});
-    try std.testing.expect(configured == .accepted);
-    const file = try tmp.dir.createFile(std.testing.io, "prep-belong-message", .{ .read = true });
-    try file.writeStreamingAll(std.testing.io, "hello");
-    try file.sync(std.testing.io);
-    var message: wire_request.MessageCommand = .{};
-    try message.key.set("prep-belong-key");
-    message.session = configured.accepted.session;
-    message.text = .{
-        .state = .value,
-        .file = file,
-        .length = 5,
-        .digest = protocol.contentDigest("hello"),
-    };
-    defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-    try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
-    var admitted = (try storage.admitNextModelAttempt(.{})).?;
-    const binding_a = try admitted.permit.consume();
-
-    var used: std.atomic.Value(u64) = .init(0);
-    var retained: ?named_scratch.Owner = null;
-    var preparation: model_adapter.Preparation = undefined;
-    preparation.page.open(binding_a);
-    try preparation.init(std.testing.io, root, .{ .used = &used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
-    var preparation_active = true;
-    defer if (preparation_active) preparation.cancel();
-
-    var records: [1]execution.CustodyRecord = @splat(.{});
-    var custody = execution.CustodyPool.initialize(&records);
-    const token = custody.reserve().?;
-    var permit_b = store_module.DispatchPermit{ .binding = .{
-        .session = binding_a.session,
-        .turn_id = binding_a.turn_id + 100,
-        .operation_id = binding_a.operation_id + 100,
-        .attempt_ordinal = binding_a.attempt_ordinal,
-    } };
-    const binding_b = try custody.attach(token, &permit_b);
-    var mismatched = testEntries(1, .{
-        .{ .model_preparing = .{ .token = token, .binding = binding_b } },
-    });
-    try checkSlotCustodyAgreement(&mismatched, &custody, null);
-    try std.testing.expectError(error.PreparationBindingMismatch, checkSharedPreparation(&mismatched, &.{&preparation}, null));
-
-    var matched = testEntries(1, .{
-        .{ .model_preparing = .{ .token = token, .binding = binding_a } },
-    });
-    try custody.detach(token);
-    try custody.cleanupComplete(token);
-    const retoken = custody.reserve().?;
-    var permit_a = store_module.DispatchPermit{ .binding = binding_a };
-    const attached_a = try custody.attach(retoken, &permit_a);
-    matched[0].slot = .{ .model_preparing = .{ .token = retoken, .binding = attached_a } };
-    try checkSlotCustodyAgreement(&matched, &custody, null);
-    try checkSharedPreparation(&matched, &.{&preparation}, null);
-
-    var empty = testEntries(1, .{.free});
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&empty, &.{&preparation}, null));
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&matched, &.{}, null));
-    try checkSharedPreparation(&empty, &.{}, null);
-    var model_lanes = testEntries(3, .{
-        .{ .model_preparing = .{ .token = retoken, .binding = attached_a, .queued = true } },
-        .{ .model_preparing = .{ .token = retoken, .binding = attached_a } },
-        .{ .model_preparing = .{ .token = retoken, .binding = attached_a, .queued = true } },
-    });
-    try checkSharedPreparation(&model_lanes, &.{&preparation}, null);
-    model_lanes[0].slot.model_preparing.queued = false;
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &.{&preparation}, null));
-    for (&model_lanes) |*lane| lane.slot.model_preparing.queued = true;
-    try checkSharedPreparation(&model_lanes, &.{}, null);
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&model_lanes, &.{&preparation}, null));
-
-    var bash_preparation = bash.Preparation{
-        .scratch = .{ .io = std.testing.io, .path = root, .budget = undefined },
-        .allocator = std.testing.allocator,
-        .session = .{},
-        .store_selector = root,
-        .workspace = .{},
-        .bash_path = default_bash_path,
-        .timeout_ms = 1,
-        .action_id = 7,
-        .faults = .{},
-        .source = undefined,
-    };
-    var bash_matched = testEntries(1, .{
-        .{ .bash_preparing = .{ .attempt = .{ .parts = undefined, .token = retoken, .labels = undefined, .background_after_ms = null, .binding = .{
-            .session = "abcdef".*,
-            .turn_id = 1,
-            .parent_operation_id = 1,
-            .action_id = 7,
-        } }, .stage = .preparing } },
-    });
-    try checkSharedPreparation(&bash_matched, &.{}, &bash_preparation);
-    bash_matched[0].slot.bash_preparing.attempt.binding.action_id = 8;
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&bash_matched, &.{}, &bash_preparation));
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&bash_matched, &.{}, null));
-    var lanes = testEntries(3, .{
-        .{ .bash_preparing = bash_matched[0].slot.bash_preparing },
-        .{ .bash_preparing = bash_matched[0].slot.bash_preparing },
-        .{ .bash_preparing = bash_matched[0].slot.bash_preparing },
-    });
-    for (&lanes) |*lane| lane.slot.bash_preparing.attempt.binding.action_id = 7;
-    lanes[1].slot.bash_preparing.stage = .queued;
-    lanes[2].slot.bash_preparing.stage = .parked;
-    try checkSharedPreparation(&lanes, &.{}, &bash_preparation);
-    lanes[1].slot.bash_preparing.stage = .preparing;
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&lanes, &.{}, &bash_preparation));
-    lanes[1].slot.bash_preparing.stage = .queued;
-    lanes[0].slot.bash_preparing.stage = .parked;
-    try checkSharedPreparation(&lanes, &.{}, null);
-
-    try custody.detach(retoken);
-    try custody.cleanupComplete(retoken);
-    preparation.cancel();
-    preparation_active = false;
 }
 
 test "lane scratch resolves lane 0 inline and maps each extra lane once" {
@@ -8351,57 +7542,6 @@ test "a lane opens a fresh scratch file when it cannot empty the one it kept" {
     try lane.event_data.append(false, "{}");
     lane.endEventData();
     lane.endMetadata();
-}
-
-test "model preparation ownership is checked per Store lane" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
-    const binding_zero: store_module.AttemptBinding = .{ .session = "000001".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 };
-    const binding_one: store_module.AttemptBinding = .{ .session = "aaaaaa".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 };
-
-    var used: std.atomic.Value(u64) = .init(0);
-    var retained_zero: ?named_scratch.Owner = null;
-    var retained_one: ?named_scratch.Owner = null;
-    var preparation_zero: model_adapter.Preparation = undefined;
-    preparation_zero.page.open(binding_zero);
-    try preparation_zero.init(std.testing.io, root, .{ .used = &used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained_zero);
-    var zero_active = true;
-    defer if (zero_active) preparation_zero.cancel();
-    var preparation_one: model_adapter.Preparation = undefined;
-    preparation_one.page.open(binding_one);
-    try preparation_one.init(std.testing.io, root, .{ .used = &used, .limit = 8 * 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained_one);
-    var one_active = true;
-    defer if (one_active) preparation_one.cancel();
-
-    var records: [2]execution.CustodyRecord = @splat(.{});
-    var custody = execution.CustodyPool.initialize(&records);
-    const token_zero = custody.reserve().?;
-    const token_one = custody.reserve().?;
-    var permit_zero = store_module.DispatchPermit{ .binding = binding_zero };
-    var permit_one = store_module.DispatchPermit{ .binding = binding_one };
-    const attached_zero = try custody.attach(token_zero, &permit_zero);
-    const attached_one = try custody.attach(token_one, &permit_one);
-    var custody_slots = testEntries(2, .{
-        .{ .model_preparing = .{ .token = token_zero, .binding = attached_zero } },
-        .{ .model_preparing = .{ .token = token_one, .binding = attached_one } },
-    });
-    try checkSharedPreparation(&custody_slots, &.{ &preparation_zero, &preparation_one }, null);
-    try std.testing.expectError(error.PreparationBindingMismatch, checkSharedPreparation(&custody_slots, &.{ &preparation_one, &preparation_zero }, null));
-    custody_slots[1].slot = .{ .model_preparing = .{ .token = token_one, .binding = attached_zero } };
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&custody_slots, &.{ &preparation_zero, &preparation_one }, null));
-    custody_slots[1].slot = .{ .model_preparing = .{ .token = token_one, .binding = attached_one } };
-    try std.testing.expectError(error.PreparationOwnershipMismatch, checkSharedPreparation(&custody_slots, &.{&preparation_zero}, null));
-
-    try custody.detach(token_zero);
-    try custody.detach(token_one);
-    try custody.cleanupComplete(token_zero);
-    try custody.cleanupComplete(token_one);
-    preparation_zero.cancel();
-    zero_active = false;
-    preparation_one.cancel();
-    one_active = false;
 }
 
 test "model preparation rounds drive each lane's pages through the page source" {
@@ -9924,47 +9064,6 @@ test "recovery separates live Actions from model operations and sees backend rem
     try std.testing.expect(models.contains(2) and !actions.contains(2));
     _ = hosted.mcp.entries.pop();
     try std.testing.expect(!actions.contains(5));
-}
-
-test "aggregate custody reconciles MCP and slots and rejects tokens shared across populations" {
-    var records: [3]execution.CustodyRecord = @splat(.{});
-    var custody = execution.CustodyPool.initialize(&records);
-    const model_token = custody.reserve().?;
-    var model_permit: store_module.DispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 1, .operation_id = 2, .attempt_ordinal = 1 } };
-    const model_binding = try custody.attach(model_token, &model_permit);
-    const slots = testEntries(1, .{.{ .provider = .{ .owner = .{ .token = model_token, .binding = model_binding } } }});
-    const action_token = custody.reserve().?;
-    var action_permit: store_module.ActionDispatchPermit = .{ .binding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 4, .action_id = 5 } };
-    const action_binding = try custody.attach(action_token, &action_permit);
-    var active: server_mcp.Active = .{ .attempt = .{ .parts = undefined, .token = action_token, .labels = undefined, .background_after_ms = null, .binding = action_binding } };
-    var mcp: server_mcp.Calls = .{};
-    defer mcp.entries.deinit(std.testing.allocator);
-    try mcp.entries.append(std.testing.allocator, &active);
-    try checkSlotCustodyAgreement(&slots, &custody, &mcp);
-    try custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null);
-    try std.testing.expectError(error.DispatchPermitConsumed, custody.consumeLaunchAuthority(action_token, .{ .action = action_binding }, std.Io.Clock.Timestamp.now(std.testing.io, .awake), null));
-    try std.testing.expect(custody.claimTerminalDelivery(action_token));
-    try std.testing.expect(!custody.claimTerminalDelivery(action_token));
-    active.attempt.token = model_token;
-    try std.testing.expectError(error.DuplicateExecutionToken, checkSlotCustodyAgreement(&slots, &custody, &mcp));
-    active.attempt.token = action_token;
-    try mcp.entries.append(std.testing.allocator, &active);
-    try std.testing.expectError(error.DuplicateExecutionToken, checkSlotCustodyAgreement(&slots, &custody, &mcp));
-    _ = mcp.entries.pop();
-    active.attempt.binding.action_id += 1;
-    try std.testing.expectError(error.ForeignLaunchAuthority, checkSlotCustodyAgreement(&slots, &custody, &mcp));
-    active.attempt.binding = action_binding;
-    _ = mcp.entries.pop();
-    try std.testing.expectError(error.OrphanedExecutionCustody, checkSlotCustodyAgreement(&slots, &custody, &mcp));
-    try mcp.entries.append(std.testing.allocator, &active);
-    try checkSlotCustodyAgreement(&slots, &custody, &mcp);
-    _ = mcp.entries.pop();
-    try custody.detach(action_token);
-    try custody.cleanupComplete(action_token);
-    try checkSlotCustodyAgreement(&slots, &custody, &mcp);
-    try custody.detach(model_token);
-    try custody.cleanupComplete(model_token);
-    try checkSlotCustodyAgreement(&.{}, &custody, &mcp);
 }
 
 const PendingOverflowFixture = struct {
