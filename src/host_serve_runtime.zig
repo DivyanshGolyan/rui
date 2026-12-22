@@ -21,7 +21,7 @@ pub fn run(init: std.process.Init, request: entry.Request, comptime settle: anyt
     startup.start(lifetime) catch |err| return settle(io, .{ .failure = err });
     defer startup.deinit();
 
-    var connected: providers.Connected = .{};
+    var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
     var preparation_failure: start_report.Failure = undefined;
     const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });

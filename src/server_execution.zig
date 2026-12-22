@@ -3,7 +3,6 @@ const diagnostics = @import("diagnostic.zig");
 const std = @import("std");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
-const connection_names = @import("connection_names.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
 const server_mcp = @import("server_mcp.zig");
@@ -257,7 +256,7 @@ test "MRF-11 a model outcome is recorded from the captured routed turn: a refusa
 test "MRF-12 a routed refusal requests a refresh even if the connection has changed owner" {
     const name = provider_route.nameOf(.codex);
     var served: providers.Providers = .{};
-    try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    try served.table.set(name, .{ .formats = .testingResponses("https://example.test/v1/responses"), .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
     var host: Fixture = .{
         .io = std.testing.io,
         .allocator = std.testing.allocator,
@@ -810,7 +809,7 @@ fn resolveListingUrls(run: *Run, urls: *listing_slot.ListingArray(?[]const u8)) 
     for (listing_slot.ListingSlot.all) |kind| {
         if (usageRead(run.settings.providers, kind)) |found| {
             var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-            const url = usage_fetch.url(&url_buffer, found.served.endpoint).?;
+            const url = usage_fetch.url(&url_buffer, found.served.formats.url(.responses).?).?;
             urls.set(kind, run.shared.allocator.dupe(u8, url) catch continue);
             continue;
         }
@@ -867,9 +866,9 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             if (url != null) break true;
         } else false;
         if (call_capacity == 0 and !any_listing) break :reactor null;
-        var endpoints: connection_names.NameArray([]const u8) = .{};
+        var endpoints: provider.Endpoints = .{};
         for (served_names, run.settings.providers.table.values[0..run.settings.providers.table.len]) |name, served| {
-            endpoints.set(name, served.endpoint) catch unreachable;
+            endpoints.set(name, served.formats) catch unreachable;
         }
         reactor_storage.init(run.shared.allocator, run.shared.io, .{
             .endpoints = endpoints,
@@ -1440,7 +1439,7 @@ fn usageRead(served: *const providers.Providers, kind: listing_slot.ListingSlot)
     const entry = &served.table.values[index];
     if (entry.credential != .chatgpt_device or entry.list != null) return null;
     var buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-    _ = usage_fetch.url(&buffer, entry.endpoint) orelse return null;
+    _ = usage_fetch.url(&buffer, entry.formats.url(.responses) orelse return null) orelse return null;
     return .{ .name = served.table.names[index], .served = entry };
 }
 
@@ -2472,7 +2471,7 @@ test "start_agent preserves the first canonical read fault" {
             .catalog => try testing.failReadsExcept(&storage, "provider_model_fact", "model_id"),
         }
         var served: providers.Providers = .{};
-        try served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "https://example.test/v1/responses", .credential = .none });
+        try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("https://example.test/v1/responses"), .credential = .none });
         var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage, .model_lists = .init(io, std.testing.allocator, &served) };
         defer host.model_lists.deinit();
         var parts: TestParts = undefined;
@@ -3367,8 +3366,12 @@ fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, requests: Requests,
             owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
-            const leased = run.settings.providers.get(request.provider).?.credential.leased();
-            switch (execution.modelDecision(.{ .prepared = .{ .authentication_required = leased } })) {
+            const served = run.settings.providers.get(request.provider).?;
+            _ = served.requestUrl(request.codec) catch |err| {
+                request.deinit(run.shared.io, run.scratch_budget.?);
+                return finishModelPreparationFailure(run, slot, owner, err, model_adapter.preparationEvidence(err, null), null);
+            };
+            switch (execution.modelDecision(.{ .prepared = .{ .authentication_required = served.credential.leased() } })) {
                 .authenticate => {
                     run.shared.probes.traceOperation("model_auth_start", owner.binding);
                     run.slots.moveSlot(run.shared.lifecycle, slot, .model_authenticating, .{ .owner = owner });
@@ -3615,7 +3618,7 @@ fn launchPreparedRequest(
     const served = run.settings.providers.get(request.provider).?;
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    served.requestHeaders(served.endpoint, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
+    served.requestHeaders(request.codec, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
         request.deinit(run.shared.io, run.scratch_budget.?);
         run.shared.lifecycle.fenceDispatch("provider preparation", err);
         run.slots.release(slot, &run.shared);
@@ -4682,7 +4685,7 @@ test "definite signed-out listing and usage authentication drops only that conne
     for ([_]bool{ false, true }) |listing| {
         var served: providers.Providers = .{};
         try served.table.set(names[0], .{
-            .endpoint = "http://127.0.0.1:1/backend-api/codex/responses",
+            .formats = .testingResponses("http://127.0.0.1:1/backend-api/codex/responses"),
             .credential = if (listing) .{ .chatgpt_plan = .{ .path = "/unused" } } else .{ .chatgpt_device = .{ .path = "/unused" } },
             .list = if (listing) .chatgpt_plan else null,
         });
@@ -4704,8 +4707,8 @@ test "definite signed-out listing and usage authentication drops only that conne
         try states.init(&names, &host.usage, 1);
         defer states.deinit();
         try states.grow(1);
-        var endpoints: connection_names.NameArray([]const u8) = .{};
-        try endpoints.set(names[0], served.get(names[0]).?.endpoint);
+        var endpoints: provider.Endpoints = .{};
+        try endpoints.set(names[0], served.get(names[0]).?.formats);
         var reactor: provider.Reactor = undefined;
         try reactor.initForTesting(std.testing.allocator, io, .{
             .endpoints = endpoints,
@@ -4909,8 +4912,8 @@ test "a leased model list waits behind every model slot, and its lease always go
 
     const models_url = "http://127.0.0.1:1/v1/models";
     var served: providers.Providers = .{};
-    served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:1/responses", .credential = .{ .chatgpt_device = .{ .path = path, .refresh = .synthetic } } }) catch unreachable;
-    served.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:1/v1/responses", .credential = .{ .chatgpt_plan = .{ .path = path, .refresh = .{ .fixture_endpoint = "http://127.0.0.1:1/token" } } }, .list = .chatgpt_plan }) catch unreachable;
+    served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .{ .chatgpt_device = .{ .path = path, .refresh = .synthetic } } }) catch unreachable;
+    served.table.set(provider_route.nameOf(.chatgpt), .{ .formats = .testingResponses("http://127.0.0.1:1/v1/responses"), .credential = .{ .chatgpt_plan = .{ .path = path, .refresh = .{ .fixture_endpoint = "http://127.0.0.1:1/token" } } }, .list = .chatgpt_plan }) catch unreachable;
     const plan_source = served.get(provider_route.nameOf(.chatgpt)).?.credential.signIn().?;
     const device_source = served.get(provider_route.nameOf(.codex)).?.credential.signIn().?;
     var records: [1]execution.CustodyRecord = @splat(.{});
@@ -7847,7 +7850,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
         var counted: CountedEndpoint = undefined;
         if (ordered_limit) {
             try counted.init(root, run.scratch_budget.?);
-            served.table.set(provider_route.nameOf(.codex), .{ .endpoint = counted.peer.url(), .credential = .none }) catch unreachable;
+            served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(counted.peer.url()), .credential = .none }) catch unreachable;
         }
         defer if (ordered_limit) counted.deinit();
         if (ordered_limit) {

@@ -156,7 +156,7 @@ test "the bundled key presets hold the owners' endpoint and label, and name thei
     const anthropic = try testOk(allocator, presets[3][1]);
     try std.testing.expectEqual(connection.Key.Placement.@"x-api-key", keyOf(anthropic).placement);
     const anthropic_resolved = try connection.resolve(&anthropic, .{ .id = "claude-sonnet-4.5", .native_family = .messages }, &buffer);
-    try std.testing.expectEqual(connection.Family.messages, anthropic_resolved.family);
+    try std.testing.expectEqual(connection.Family.messages, anthropic_resolved.family());
     try std.testing.expectEqualStrings("https://api.anthropic.com/v1/messages", anthropic_resolved.url);
     try std.testing.expectEqual(provider_name.Codec.@"anthropic-messages/1", anthropic_resolved.codec);
 }

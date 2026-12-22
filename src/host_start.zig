@@ -759,7 +759,7 @@ const NamedCandidate = struct {
     }
 
     fn firstModel(self: NamedCandidate, init: std.process.Init, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
-        var connected: providers.Connected = .{};
+        var connected: providers.Connected = .{ .allocator = init.gpa };
         defer connected.wipe();
         var failure: start_report.Failure = undefined;
         const entry = &self.entry.value;
@@ -845,7 +845,7 @@ fn evaluateDraftConnection(init: std.process.Init, payload: check_worker.Candida
     if (settings.connections.entries.len != 1) return .invalid;
     const entry = &settings.connections.entries[0].value;
     const pasted = (draft_scope.admitCandidate(entry.access(), payload.pasted_key) orelse return .invalid).pasted;
-    var connected: providers.Connected = .{};
+    var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
     resolveConnection(init, settings, entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, pasted) catch return .credential_unavailable;
     const served = connected.served(entry) orelse return .invalid;
@@ -1517,8 +1517,7 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
     const fixture = hs.fixtureEndpoint(settings, resolved.url);
     const presentation: providers.Connected.Presentation = .{
         .label = served.label,
-        .codec = resolved.codec,
-        .web_search = if (served.endpointFor(resolved.family)) |endpoint| endpoint.web_search else false,
+        .formats = .one(resolved),
         .list = switch (served.models.list) {
             .openai => .openai,
             .chatgpt_plan => .chatgpt_plan,
@@ -1530,11 +1529,11 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
         .sign_in => |kind| {
             var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = credential_location.connectionCredentialFile(init.environ_map, name, &path_buffer) catch |err| return connectionFailure(failure, name, field, err);
-            connected.add(served.name, presentation, resolved.url, .{ .sign_in = .{ .kind = kind, .path = path } }, fixture) catch |err| return connectionFailure(failure, name, field, err);
+            connected.add(served.name, presentation, .{ .sign_in = .{ .kind = kind, .path = path } }, fixture) catch |err| return connectionFailure(failure, name, field, err);
             return;
         },
         .none => {
-            connected.add(served.name, presentation, resolved.url, .none, fixture) catch |err| return connectionFailure(failure, name, field, err);
+            connected.add(served.name, presentation, .none, fixture) catch |err| return connectionFailure(failure, name, field, err);
             return;
         },
         .key => {},
@@ -1545,7 +1544,7 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
         .admission => "admission-placeholder",
         .serving => |serving| @import("command_key.zig").load(init, access.key.command, &key_buffer, serving.deadline, serving.cancel) catch |err| return connectionFailure(failure, name, field, err),
     } else loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
-    connected.add(served.name, presentation, resolved.url, .{ .key = bytes }, fixture) catch |err| return connectionFailure(failure, name, field, err);
+    connected.add(served.name, presentation, .{ .key = bytes }, fixture) catch |err| return connectionFailure(failure, name, field, err);
 }
 
 fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []const u8, err: anyerror) anyerror {
@@ -2956,7 +2955,7 @@ test "a document without connections adds none: OpenAI stays with the built-in s
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
     try hs.apply(settings, arena.allocator(), "{}", .file, checks, &failure);
-    var connected: providers.Connected = .{};
+    var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
     try resolveConnections(init, settings, &connected, &failure, .admission);
     try std.testing.expectEqual(@as(usize, 0), connected.len);
@@ -2980,13 +2979,13 @@ test "SH-176 a connection under a non-built-in name is served at its own URL and
         var failure: start_report.Failure = undefined;
         const document = try std.fmt.allocPrint(arena.allocator(), "{{\"providers\":{{\"openai\":{{\"key\":{{\"env\":\"RUI_TEST_UNSET_PROVIDER_KEY\"}}}}}},\"connections\":[" ++ connection_text ++ "]}}", .{name});
         try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
-        var connected: providers.Connected = .{};
+        var connected: providers.Connected = .{ .allocator = init.gpa };
         defer connected.wipe();
         try resolveConnections(init, settings, &connected, &failure, .admission);
         try std.testing.expectEqual(@as(usize, 1), connected.len);
         const entry = &connected.entries[0];
         try std.testing.expectEqualStrings(name, entry.name.slice());
-        try std.testing.expectEqualStrings("https://alpha.example/v1/responses", entry.url[0..entry.url_len]);
+        try std.testing.expectEqualStrings("https://alpha.example/v1/responses", entry.formats.only().url);
         try std.testing.expectEqualStrings("sk-synthetic-connection-key-0001", entry.key.bytes[0..entry.key.len]);
         supersedeProviders(settings);
         try std.testing.expectEqual(std.mem.eql(u8, name, "openai"), settings.providers.entries.openai == null);
