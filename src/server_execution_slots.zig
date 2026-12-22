@@ -52,13 +52,16 @@ pub fn capacity(self: *const Slots) usize {
     return self.pool.capacity();
 }
 
+pub fn running(self: *const Slots) usize {
+    return self.pool.running();
+}
+
 pub fn freeSlots(self: *const Slots) usize {
     return self.pool.freeSlots();
 }
 
 const Status = struct {
     occupied: usize,
-    running: usize,
     revision: u64,
     len: usize,
     preparing: usize,
@@ -73,7 +76,6 @@ pub fn status(self: *const Slots) Status {
     const preparing_bash = self.table.count(.bash_preparing);
     return .{
         .occupied = self.table.occupied,
-        .running = self.pool.running(),
         .revision = self.changes,
         .len = self.table.entries().len,
         .preparing = self.table.count(.model_preparing) + auth,
