@@ -16,6 +16,7 @@ const product_defaults = @import("product_defaults.zig");
 const descriptor_limit = @import("os/descriptor_limit.zig");
 const execution = @import("execution.zig");
 const execution_turn = @import("execution_turn.zig");
+const execution_lanes = @import("execution_lanes.zig");
 const model_adapter = @import("model_adapter.zig");
 const failed_responses = @import("failed_responses.zig");
 const named_scratch = @import("named_scratch.zig");
@@ -1198,10 +1199,10 @@ fn serveOpened(
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
 ) !server_host.Stop {
-    if (storage.lanes().len > 1) {
-        if (served.anySignIn()) return error.UnsupportedMultiLaneProviderSignIn;
-        if (mcp_servers.scratch != null) return error.UnsupportedMultiLaneMcpSignIn;
-    }
+    try execution_lanes.validateStartup(storage.lanes().len, .{
+        .provider = served.anySignIn(),
+        .mcp = mcp_servers.scratch != null,
+    });
     try lease.prepareScratch(hooks.fails(.startup_cleanup));
     const scratch_used = mcp_relist.catalog_storage.budget.used;
     try offerMcpTools(io, allocator, storage, mcp_relist, startup_lifetime.cancellation());
