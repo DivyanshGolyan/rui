@@ -3031,7 +3031,7 @@ fn restoreSettings(self: *Self) anyerror!void {
 }
 
 fn hostFacts(self: *Self) HostRead {
-    const status = client.hostStatus(self.init.io, self.options.store);
+    const status = client.hostStatus(self.init.io, .{ .selected = self.options.store }, null);
     const seen: ?@TypeOf(status.ready) = if (status == .ready) status.ready else null;
     const observation: host_facts.Observation = switch (status) {
         .ready => |host| .{ .ready = .{
@@ -3054,7 +3054,7 @@ const HostLookup = struct {
     overview: *Self,
 
     pub fn pid(self: HostLookup) ?i32 {
-        const process = client.observeHostProcess(self.overview.init.io, self.overview.options.store, null) catch return null;
+        const process = client.observeHostProcess(self.overview.init.io, .{ .selected = self.overview.options.store }, null) catch return null;
         return process.pid;
     }
 };

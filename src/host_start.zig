@@ -3152,14 +3152,14 @@ pub const Ops = struct {
     pause: *const fn (?*anyopaque, std.Io, u64) anyerror!void = nativePause,
 
     fn nativeObserve(_: ?*anyopaque, io: std.Io, paths: *const platform.Paths, until: ?i128) @import("protocol_reply.zig").HostStatus {
-        return @import("client.zig").hostStatusAt(io, paths, until);
+        return @import("client.zig").hostStatus(io, .{ .bound = paths }, until);
     }
     fn nativeLaunch(_: ?*anyopaque, executable: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, argc: usize, settings_read: c_int, startup_read: *c_int, report_read: *c_int, pid: *c_int, started: *c_ulonglong) c_int {
         return rui_launch_detached_reported(executable, argv, argc, settings_read, startup_read, report_read, pid, started);
     }
     fn nativeVerify(_: ?*anyopaque, io: std.Io, paths: *const platform.Paths, pid: c_int, started: u64, executable: []const u8, until: ?i128, facts: *@import("protocol_reply.zig").HostInfoFacts) bool {
         if (pid <= 0 or started == 0) return false;
-        const observed = @import("client.zig").observeHostProcessAt(io, paths, until) catch return false;
+        const observed = @import("client.zig").observeHostProcess(io, .{ .bound = paths }, until) catch return false;
         if (observed.pid != pid) return false;
         const identity = @import("host_identity.zig");
         var snapshot = identity.snapshot(std.heap.c_allocator, observed.pid) catch return false;

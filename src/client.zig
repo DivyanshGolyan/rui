@@ -109,6 +109,11 @@ pub const Attempt = struct {
     }
 };
 
+pub const Route = union(enum) {
+    selected: []const u8,
+    bound: *const platform.Paths,
+};
+
 pub const Requests = struct {
     attempt: ?*Attempt = null,
     io: std.Io,
@@ -150,6 +155,17 @@ pub const Requests = struct {
             origin.* = .host_transport;
         };
         return err;
+    }
+
+    fn routed(self: Requests, route: Route, resolved: *platform.Paths) !*const platform.Paths {
+        switch (route) {
+            .bound => |paths| return paths,
+            .selected => |store| {
+                resolved.* = try resolveClientPaths(self.io, store);
+                try self.check();
+                return resolved;
+            },
+        }
     }
 
     pub fn stopSignal(self: Requests) ?*const std.atomic.Value(bool) {
@@ -218,21 +234,12 @@ pub const Requests = struct {
         return .{ .done = result };
     }
 
-    pub fn observeCommand(self: Requests, store_path: []const u8, key: []const u8, since: ?protocol_reply.SessionToken, reply_buffer: *ObservationBuffer) !protocol_reply.ObservationReply {
-        return self.observeCommandUntil(store_path, key, since, reply_buffer, null);
-    }
-
-    fn observeCommandUntil(self: Requests, store_path: []const u8, key: []const u8, since: ?protocol_reply.SessionToken, reply_buffer: *ObservationBuffer, until: ?i128) !protocol_reply.ObservationReply {
-        try self.check();
-        if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
-        const paths = try resolveClientPaths(self.io, store_path);
-        return self.observeCommandAt(&paths, key, since, reply_buffer, until, null);
-    }
-
-    pub fn observeCommandAt(self: Requests, paths: *const platform.Paths, key: []const u8, since: ?protocol_reply.SessionToken, reply_buffer: *ObservationBuffer, until: ?i128, instance: ?*const protocol.InstanceId) !protocol_reply.ObservationReply {
+    pub fn observeCommand(self: Requests, route: Route, key: []const u8, since: ?protocol_reply.SessionToken, reply_buffer: *ObservationBuffer, until: ?i128, instance: ?*const protocol.InstanceId) !protocol_reply.ObservationReply {
         reply_buffer.len = 0;
         try self.check();
         if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
+        var resolved: platform.Paths = undefined;
+        const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         var token_buffer: [protocol_reply.SessionToken.max_bytes]u8 = undefined;
         try body.appendShape(protocol.observe_command_request.head, .{ paths.store_identity.slice(), key });
@@ -242,15 +249,10 @@ pub const Requests = struct {
         return protocol_reply.ObservationReply.parse(reply, key, since);
     }
 
-    pub fn observeMessage(self: Requests, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
+    pub fn observeMessage(self: Requests, route: Route, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
         try self.check();
-        const paths = try resolveClientPaths(self.io, address.store.slice());
-        return self.observeMessageAt(&paths, address);
-    }
-
-    pub fn observeMessageAt(self: Requests, paths: *const platform.Paths, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
         var buffer: ObservationBuffer = .{};
-        const reply = try self.observeCommandAt(paths, address.key.slice(), null, &buffer, null, null);
+        const reply = try self.observeCommand(route, address.key.slice(), null, &buffer, null, null);
         return switch (reply) {
             .observation => |observation| .{ .observation = .{ .facts = try observation.facts.forMessage(address), .since = observation.since } },
             .not_modified => error.InvalidObservation,
@@ -258,26 +260,28 @@ pub const Requests = struct {
         };
     }
 
-    pub fn readResult(self: Requests, store_path: []const u8, key: []const u8, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReadReply {
-        return readResultWithSink(self, store_path, key, destination, reply_buffer);
+    pub fn readResult(self: Requests, route: Route, key: []const u8, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReadReply {
+        reply_buffer.len = 0;
+        try self.check();
+        if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
+        var resolved: platform.Paths = undefined;
+        const paths = try self.routed(route, &resolved);
+        var body: protocol.RequestBuffer = .{};
+        try body.appendShape(protocol.read_result_request, .{ paths.store_identity.slice(), key });
+        var read = try openRead(self, paths, "/v1/read-result", body.slice(), null);
+        defer read.close(self.io);
+        return switch (try readResultResponseSink(self.measured(&read.attempt), read.fd, sink, reply_buffer)) {
+            .answer => |answer| .{ .answer = .{ .bytes = answer.bytes } },
+            .command => |reply| .{ .failure = try protocol_reply.decodeReadFailure(reply, true) },
+        };
     }
 
-    pub fn readResultStream(self: Requests, store_path: []const u8, key: []const u8, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReadReply {
-        return readResultWithSink(self, store_path, key, sink, reply_buffer);
-    }
-
-    pub fn inspectSession(self: Requests, store_path: []const u8, session: []const u8, profile: protocol.ReportProfile, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
+    pub fn inspectSession(self: Requests, route: Route, session: []const u8, profile: protocol.ReportProfile, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
-        const paths = try resolveClientPaths(self.io, store_path);
-        return self.inspectSessionAt(&paths, session, profile, sink, reply_buffer);
-    }
-
-    pub fn inspectSessionAt(self: Requests, paths: *const platform.Paths, session: []const u8, profile: protocol.ReportProfile, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
-        reply_buffer.len = 0;
-        try self.check();
-        try protocol_reply.validateIdentityInputs("", session);
+        var resolved: platform.Paths = undefined;
+        const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         switch (profile) {
             .current => try body.appendShape(protocol.inspect_session_request.head ++ protocol.inspect_session_request.tail, .{ paths.store_identity.slice(), session }),
@@ -423,24 +427,12 @@ pub const Requests = struct {
         return readReportResponse(self.measured(&read.attempt), read.fd, sink, reply_buffer, null);
     }
 
-    pub fn readActionArguments(self: Requests, store_path: []const u8, session: []const u8, action_id: u64, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReply {
-        const paths = try self.actionContentPaths(store_path, session, action_id);
-        return readActionContent(self, &paths, session, action_id, protocol.read_action_arguments_request, "/v1/read-action-arguments", destination, reply_buffer);
+    pub fn readActionArguments(self: Requests, route: Route, session: []const u8, action_id: u64, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReply {
+        return readActionContent(self, route, session, action_id, protocol.read_action_arguments_request, "/v1/read-action-arguments", destination, reply_buffer);
     }
 
-    pub fn readActionArgumentsAt(self: Requests, paths: *const platform.Paths, session: []const u8, action_id: u64, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReply {
-        return readActionContent(self, paths, session, action_id, protocol.read_action_arguments_request, "/v1/read-action-arguments", destination, reply_buffer);
-    }
-
-    pub fn readActionCallId(self: Requests, store_path: []const u8, session: []const u8, action_id: u64, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReply {
-        const paths = try self.actionContentPaths(store_path, session, action_id);
-        return readActionContent(self, &paths, session, action_id, protocol.read_action_call_id_request, "/v1/read-action-call-id", destination, reply_buffer);
-    }
-
-    fn actionContentPaths(self: Requests, store_path: []const u8, session: []const u8, action_id: u64) !platform.Paths {
-        try self.check();
-        if (!protocol.validSessionId(session) or action_id == 0) return error.InvalidTarget;
-        return resolveClientPaths(self.io, store_path);
+    pub fn readActionCallId(self: Requests, route: Route, session: []const u8, action_id: u64, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReply {
+        return readActionContent(self, route, session, action_id, protocol.read_action_call_id_request, "/v1/read-action-call-id", destination, reply_buffer);
     }
 
     pub fn resolveActivityRoute(self: Requests, store_path: []const u8, session: []const u8, cursor: protocol_reply.ActivityCursor) !platform.Paths {
@@ -450,18 +442,12 @@ pub const Requests = struct {
         return resolveClientPaths(self.io, store_path);
     }
 
-    pub fn activityPage(self: Requests, store_path: []const u8, session: []const u8, cursor: protocol_reply.ActivityCursor) !protocol_reply.ActivityPageReply {
+    pub fn activityPage(self: Requests, route: Route, session: []const u8, cursor: protocol_reply.ActivityCursor) !protocol_reply.ActivityPageReply {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         try cursor.validate();
-        const paths = try resolveClientPaths(self.io, store_path);
-        return self.activityPageAt(&paths, session, cursor);
-    }
-
-    pub fn activityPageAt(self: Requests, paths: *const platform.Paths, session: []const u8, cursor: protocol_reply.ActivityCursor) !protocol_reply.ActivityPageReply {
-        try self.check();
-        try protocol_reply.validateIdentityInputs("", session);
-        try cursor.validate();
+        var resolved: platform.Paths = undefined;
+        const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.activity_page_request.head, .{ paths.store_identity.slice(), session, cursor.end, cursor.position, cursor.ordinal, cursor.direction, cursor.kinds, cursor.limit });
         if (cursor.view != .raw) try body.appendShape(protocol.activity_page_request.view, .{cursor.view});
@@ -489,7 +475,7 @@ pub const Requests = struct {
             error.FileNotFound => return if (platform.mysqlRuntimeDirectory(store_path) == null) error.HostAbsent else err,
             else => return err,
         };
-        if (hostLockStateAt(self.io, &paths) == .free) return error.HostAbsent;
+        if (hostLockState(self.io, .{ .bound = &paths }) == .free) return error.HostAbsent;
         var body: std.Io.Writer.Allocating = .init(gpa);
         defer body.deinit();
         defer std.crypto.secureZero(u8, body.written());
@@ -598,20 +584,13 @@ pub const Requests = struct {
         return protocol_reply.decodeSkillSuggestions(gpa, sink.bytes.items, prefix);
     }
 
-    pub fn readPublicParts(self: Requests, store_path: []const u8, session: []const u8, owner: content_value.Owner, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
+    pub fn readPublicParts(self: Requests, route: Route, session: []const u8, owner: content_value.Owner, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (owner.id() == 0 or owner.id() > std.math.maxInt(i64)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
-        return self.readPublicPartsAt(&paths, session, owner, sink, reply_buffer);
-    }
-
-    pub fn readPublicPartsAt(self: Requests, paths: *const platform.Paths, session: []const u8, owner: content_value.Owner, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
-        reply_buffer.len = 0;
-        try self.check();
-        try protocol_reply.validateIdentityInputs("", session);
-        if (owner.id() == 0 or owner.id() > std.math.maxInt(i64)) return error.InvalidTarget;
+        var resolved: platform.Paths = undefined;
+        const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.public_parts_request, .{ paths.store_identity.slice(), session, protocol.OwnerJson{ .owner = owner } });
         var read = try openRead(self, paths, "/v1/public-parts", body.slice(), null);
@@ -619,59 +598,35 @@ pub const Requests = struct {
         return readReportResponse(self.measured(&read.attempt), read.fd, sink, reply_buffer, null);
     }
 
-    pub fn readPublicPartContent(self: Requests, store_path: []const u8, session: []const u8, owner: content_value.Owner, part: content_value.Part, sink: anytype) !?protocol_reply.ReadFailure {
-        var read = try self.openPublicPart(store_path, session, owner, part);
+    pub fn readPublicPartContent(self: Requests, route: Route, session: []const u8, owner: content_value.Owner, part: content_value.Part, sink: anytype) !?protocol_reply.ReadFailure {
+        var read = try self.openPublicPart(route, session, owner, part);
         defer read.close(self.io);
         return readPublicContentResponse(self.measured(&read.attempt), read.fd, .{ .bytes = part.reference.length, .digest = part.reference.digest }, sink);
     }
 
-    pub fn readPublicPartContentAt(self: Requests, paths: *const platform.Paths, session: []const u8, owner: content_value.Owner, part: content_value.Part, sink: anytype) !?protocol_reply.ReadFailure {
-        var read = try self.openPublicPartAt(paths, session, owner, part);
-        defer read.close(self.io);
-        return readPublicContentResponse(self.measured(&read.attempt), read.fd, .{ .bytes = part.reference.length, .digest = part.reference.digest }, sink);
-    }
-
-    pub fn readPublicPartPrefix(self: Requests, store_path: []const u8, session: []const u8, owner: content_value.Owner, part: content_value.Part, buffer: []u8) !protocol_reply.ActivityPrefixReply {
-        var read = try self.openPublicPart(store_path, session, owner, part);
+    pub fn readPublicPartPrefix(self: Requests, route: Route, session: []const u8, owner: content_value.Owner, part: content_value.Part, buffer: []u8) !protocol_reply.ActivityPrefixReply {
+        var read = try self.openPublicPart(route, session, owner, part);
         defer read.close(self.io);
         return readFirstLine(self.measured(&read.attempt), read.fd, part.reference.length, buffer);
     }
 
-    pub fn readPublicPartPrefixAt(self: Requests, paths: *const platform.Paths, session: []const u8, owner: content_value.Owner, part: content_value.Part, buffer: []u8) !protocol_reply.ActivityPrefixReply {
-        var read = try self.openPublicPartAt(paths, session, owner, part);
-        defer read.close(self.io);
-        return readFirstLine(self.measured(&read.attempt), read.fd, part.reference.length, buffer);
-    }
-
-    fn openPublicPart(self: Requests, store_path: []const u8, session: []const u8, owner: content_value.Owner, part: content_value.Part) !Read {
+    fn openPublicPart(self: Requests, route: Route, session: []const u8, owner: content_value.Owner, part: content_value.Part) !Read {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (owner.id() == 0 or owner.id() > std.math.maxInt(i64) or part.ordinal >= @import("input_parts.zig").max_parts) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
-        return self.openPublicPartAt(&paths, session, owner, part);
-    }
-
-    fn openPublicPartAt(self: Requests, paths: *const platform.Paths, session: []const u8, owner: content_value.Owner, part: content_value.Part) !Read {
-        try self.check();
-        try protocol_reply.validateIdentityInputs("", session);
-        if (owner.id() == 0 or owner.id() > std.math.maxInt(i64) or part.ordinal >= @import("input_parts.zig").max_parts) return error.InvalidTarget;
+        var resolved: platform.Paths = undefined;
+        const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.public_part_content_request.all, .{ paths.store_identity.slice(), session, protocol.OwnerJson{ .owner = owner }, part.ordinal, 0 });
         return openRead(self, paths, "/v1/public-part-content", body.slice(), null);
     }
 
-    pub fn readActivityContent(self: Requests, store_path: []const u8, session: []const u8, position: u64, ordinal: u64, expected: ?protocol_reply.CommandObservation.ContentReference, sink: anytype) !?protocol_reply.ReadFailure {
+    pub fn readActivityContent(self: Requests, route: Route, session: []const u8, position: u64, ordinal: u64, expected: ?protocol_reply.CommandObservation.ContentReference, sink: anytype) !?protocol_reply.ReadFailure {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (position == 0 or position > std.math.maxInt(i64) or ordinal > std.math.maxInt(i64)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
-        return self.readActivityContentAt(&paths, session, position, ordinal, expected, sink);
-    }
-
-    pub fn readActivityContentAt(self: Requests, paths: *const platform.Paths, session: []const u8, position: u64, ordinal: u64, expected: ?protocol_reply.CommandObservation.ContentReference, sink: anytype) !?protocol_reply.ReadFailure {
-        try self.check();
-        try protocol_reply.validateIdentityInputs("", session);
-        if (position == 0 or position > std.math.maxInt(i64) or ordinal > std.math.maxInt(i64)) return error.InvalidTarget;
+        var resolved: platform.Paths = undefined;
+        const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.activity_content_request.head ++ protocol.activity_content_request.tail, .{ paths.store_identity.slice(), session, position, ordinal });
         var read = try openRead(self, paths, "/v1/activity-content", body.slice(), null);
@@ -679,18 +634,12 @@ pub const Requests = struct {
         return readPublicContentResponse(self.measured(&read.attempt), read.fd, expected, sink);
     }
 
-    pub fn readActivityPrefix(self: Requests, store_path: []const u8, session: []const u8, position: u64, buffer: []u8) !protocol_reply.ActivityPrefixReply {
+    pub fn readActivityPrefix(self: Requests, route: Route, session: []const u8, position: u64, buffer: []u8) !protocol_reply.ActivityPrefixReply {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
         if (position == 0 or position > std.math.maxInt(i64)) return error.InvalidTarget;
-        const paths = try resolveClientPaths(self.io, store_path);
-        return self.readActivityPrefixAt(&paths, session, position, buffer);
-    }
-
-    pub fn readActivityPrefixAt(self: Requests, paths: *const platform.Paths, session: []const u8, position: u64, buffer: []u8) !protocol_reply.ActivityPrefixReply {
-        try self.check();
-        try protocol_reply.validateIdentityInputs("", session);
-        if (position == 0 or position > std.math.maxInt(i64)) return error.InvalidTarget;
+        var resolved: platform.Paths = undefined;
+        const paths = try self.routed(route, &resolved);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.activity_content_request.head ++ protocol.activity_content_request.tail, .{ paths.store_identity.slice(), session, position, 0 });
         var read = try openRead(self, paths, "/v1/activity-content", body.slice(), null);
@@ -702,7 +651,7 @@ pub const Requests = struct {
 pub const SessionReads = struct {
     requests: Requests,
     session: []const u8,
-    route: union(enum) { selected: []const u8, bound: *const platform.Paths },
+    route: Route,
 
     pub fn selected(requests: Requests, store: []const u8, session: []const u8) SessionReads {
         return .{ .requests = requests, .session = session, .route = .{ .selected = store } };
@@ -734,52 +683,28 @@ pub const SessionReads = struct {
     }
 
     pub fn activityPage(self: SessionReads, cursor: protocol_reply.ActivityCursor) !protocol_reply.ActivityPageReply {
-        return switch (self.route) {
-            .selected => |store| self.requests.activityPage(store, self.session, cursor),
-            .bound => |paths| self.requests.activityPageAt(paths, self.session, cursor),
-        };
+        return self.requests.activityPage(self.route, self.session, cursor);
     }
     pub fn inspectCurrent(self: SessionReads, sink: anytype, reply: *ReplyBuffer) !protocol_reply.ReportReply {
-        return switch (self.route) {
-            .selected => |store| self.requests.inspectSession(store, self.session, .current, sink, reply),
-            .bound => |paths| self.requests.inspectSessionAt(paths, self.session, .current, sink, reply),
-        };
+        return self.requests.inspectSession(self.route, self.session, .current, sink, reply);
     }
     pub fn readActionArguments(self: SessionReads, action: u64, file: std.Io.File, reply: *ReplyBuffer) !protocol_reply.ResultReply {
-        return switch (self.route) {
-            .selected => |store| self.requests.readActionArguments(store, self.session, action, file, reply),
-            .bound => |paths| self.requests.readActionArgumentsAt(paths, self.session, action, file, reply),
-        };
+        return self.requests.readActionArguments(self.route, self.session, action, file, reply);
     }
     pub fn readActivityContent(self: SessionReads, position: u64, ordinal: u64, expected: ?protocol_reply.CommandObservation.ContentReference, sink: anytype) !?protocol_reply.ReadFailure {
-        return switch (self.route) {
-            .selected => |store| self.requests.readActivityContent(store, self.session, position, ordinal, expected, sink),
-            .bound => |paths| self.requests.readActivityContentAt(paths, self.session, position, ordinal, expected, sink),
-        };
+        return self.requests.readActivityContent(self.route, self.session, position, ordinal, expected, sink);
     }
     pub fn readActivityPrefix(self: SessionReads, position: u64, buffer: []u8) !protocol_reply.ActivityPrefixReply {
-        return switch (self.route) {
-            .selected => |store| self.requests.readActivityPrefix(store, self.session, position, buffer),
-            .bound => |paths| self.requests.readActivityPrefixAt(paths, self.session, position, buffer),
-        };
+        return self.requests.readActivityPrefix(self.route, self.session, position, buffer);
     }
     pub fn readPublicParts(self: SessionReads, owner: content_value.Owner, sink: anytype, reply: *ReplyBuffer) !protocol_reply.ReportReply {
-        return switch (self.route) {
-            .selected => |store| self.requests.readPublicParts(store, self.session, owner, sink, reply),
-            .bound => |paths| self.requests.readPublicPartsAt(paths, self.session, owner, sink, reply),
-        };
+        return self.requests.readPublicParts(self.route, self.session, owner, sink, reply);
     }
     pub fn readPublicPartContent(self: SessionReads, owner: content_value.Owner, part: content_value.Part, sink: anytype) !?protocol_reply.ReadFailure {
-        return switch (self.route) {
-            .selected => |store| self.requests.readPublicPartContent(store, self.session, owner, part, sink),
-            .bound => |paths| self.requests.readPublicPartContentAt(paths, self.session, owner, part, sink),
-        };
+        return self.requests.readPublicPartContent(self.route, self.session, owner, part, sink);
     }
     pub fn readPublicPartPrefix(self: SessionReads, owner: content_value.Owner, part: content_value.Part, buffer: []u8) !protocol_reply.ActivityPrefixReply {
-        return switch (self.route) {
-            .selected => |store| self.requests.readPublicPartPrefix(store, self.session, owner, part, buffer),
-            .bound => |paths| self.requests.readPublicPartPrefixAt(paths, self.session, owner, part, buffer),
-        };
+        return self.requests.readPublicPartPrefix(self.route, self.session, owner, part, buffer);
     }
 };
 
@@ -1003,14 +928,6 @@ test "a draining stop reply carries its deadline, and nothing else parses as one
     }
 }
 
-pub fn hostStatus(io: std.Io, store_path: []const u8) protocol_reply.HostStatus {
-    const paths = platform.resolveClientPaths(io, store_path) catch |err| return switch (err) {
-        error.FileNotFound => .unavailable,
-        else => .access_failure,
-    };
-    return hostStatusAt(io, &paths, null);
-}
-
 pub fn resolveClientPaths(io: std.Io, supplied: []const u8) !platform.Paths {
     var paths = try platform.resolveClientPaths(io, supplied);
     if (paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice())) try resolveMysqlIdentity(io, &paths);
@@ -1035,7 +952,18 @@ fn upgradePathsWithLegacy(io: std.Io, paths: *const platform.Paths, legacy: []co
     return result;
 }
 
-pub fn hostStatusAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
+pub fn hostStatus(io: std.Io, route: Route, deadline: ?i128) protocol_reply.HostStatus {
+    var resolved: platform.Paths = undefined;
+    const paths = switch (route) {
+        .bound => |paths| paths,
+        .selected => |store| selected: {
+            resolved = platform.resolveClientPaths(io, store) catch |err| return switch (err) {
+                error.FileNotFound => .unavailable,
+                else => .access_failure,
+            };
+            break :selected &resolved;
+        },
+    };
     if (paths.kind == .mysql) return readHostInfo(io, paths, deadline);
     return switch (lockState(io, paths)) {
         .free => .unavailable,
@@ -1060,17 +988,16 @@ pub const ObservedHost = struct {
     pid: c_int,
 };
 
-pub fn observeHostProcess(io: std.Io, store_path: []const u8, deadline: ?i128) !ObservedHost {
-    return switch (try readHostControl(io, store_path, deadline, .strict)) {
-        .compatible => |observed| .{ .ready = observed.info, .pid = observed.pid },
-        .incompatible => error.WrongWireVersion,
-    };
-}
-
-pub fn observeHostProcessAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128) !ObservedHost {
-    var identified = paths.*;
-    if (identified.kind == .mysql and !@import("store_id.zig").valid(identified.store_identity.slice())) try resolveMysqlIdentity(io, &identified);
-    return switch (try readHostControlAt(io, &identified, deadline, .strict)) {
+pub fn observeHostProcess(io: std.Io, route: Route, deadline: ?i128) !ObservedHost {
+    var identified: platform.Paths = undefined;
+    switch (route) {
+        .selected => |store| identified = try resolveClientPaths(io, store),
+        .bound => |paths| {
+            identified = paths.*;
+            if (identified.kind == .mysql and !@import("store_id.zig").valid(identified.store_identity.slice())) try resolveMysqlIdentity(io, &identified);
+        },
+    }
+    return switch (try readHostControl(io, &identified, deadline, .strict)) {
         .compatible => |observed| .{ .ready = observed.info, .pid = observed.pid },
         .incompatible => error.WrongWireVersion,
     };
@@ -1114,7 +1041,7 @@ pub fn observeLocalHostControl(io: std.Io, directory: []const u8) !HostControlOb
     const paths = try platform.resolveClientPaths(io, directory);
     if (paths.kind != .sqlite) return error.UnsupportedHostConfiguration;
     const selected = upgradePaths(io, &paths);
-    return switch (try readHostControlAt(io, &selected, null, .strict)) {
+    return switch (try readHostControl(io, &selected, null, .strict)) {
         .compatible => |observed| localHostControl(observed),
         .incompatible => unreachable,
     };
@@ -1125,7 +1052,7 @@ fn localHostControl(observed: CurrentReading) HostControlObservation {
 }
 
 fn observeHostForUpgradeAt(allocator: std.mem.Allocator, io: std.Io, paths: *const platform.Paths, until: i128, foreign: ForeignHostReader) !HostControlObservation {
-    return switch (try readHostControlAt(io, paths, until, .upgrade)) {
+    return switch (try readHostControl(io, paths, until, .upgrade)) {
         .compatible => |observed| localHostControl(observed),
         .incompatible => |peer| foreign_observation: {
             if (paths.host_directory.len == 0) return error.HostDirectoryUnavailable;
@@ -1442,11 +1369,6 @@ fn hostObservationDeadline(io: std.Io, deadline: ?i128) i128 {
     return @min(probe_end, deadline orelse probe_end);
 }
 
-fn readHostControl(io: std.Io, store_path: []const u8, deadline: ?i128, mode: HostObservationMode) !HostControlReading {
-    const paths = try resolveClientPaths(io, store_path);
-    return readHostControlAt(io, &paths, deadline, mode);
-}
-
 const CurrentReading = struct {
     info: protocol_reply.HostInfoFacts,
     pid: c_int,
@@ -1463,7 +1385,7 @@ const HostProbe = struct {
     peer: ?*c_int = null,
 };
 
-fn readHostControlAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128, mode: HostObservationMode) !HostControlReading {
+fn readHostControl(io: std.Io, paths: *const platform.Paths, deadline: ?i128, mode: HostObservationMode) !HostControlReading {
     const until = hostObservationDeadline(io, deadline);
     const requests: Requests = .{ .io = io };
     const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
@@ -1729,11 +1651,11 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                 .activation_body_version,
                 .activation_wrong_store,
                 .activation_oversize,
-                => return switch (try readHostControl(io, root, null, .upgrade)) {
+                => return switch (try readHostControl(io, &(try resolveClientPaths(io, root)), null, .upgrade)) {
                     .compatible => |observed| .{ .current = localHostControl(observed) },
                     .incompatible => |peer| .{ .incompatible = peer.pid },
                 },
-                .strict, .strict_503 => if (observeHostProcess(io, root, null)) |_| return error.TestUnexpectedResult else |err| return err,
+                .strict, .strict_503 => if (observeHostProcess(io, .{ .selected = root }, null)) |_| return error.TestUnexpectedResult else |err| return err,
                 else => return .{ .current = try observeHostForUpgrade(std.testing.allocator, io, root, null) },
             }
         }
@@ -1841,9 +1763,9 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
             active_mode.* = null;
             var legacy_buffer: [platform.max_socket_path_bytes]u8 = undefined;
             const legacy = try platform.legacySocketForCanonical(root, &legacy_buffer);
-            try std.testing.expect(hostStatusAt(io, &paths, null) == .owned_unavailable);
+            try std.testing.expect(hostStatus(io, .{ .bound = &paths }, null) == .owned_unavailable);
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = legacy, .data = "not a socket" });
-            try std.testing.expect(hostStatusAt(io, &paths, null) == .owned_unavailable);
+            try std.testing.expect(hostStatus(io, .{ .bound = &paths }, null) == .owned_unavailable);
             try std.Io.Dir.cwd().deleteFile(io, legacy);
             var legacy_listener = try (try std.Io.net.UnixAddress.init(legacy)).listen(io, .{});
             defer std.Io.Dir.cwd().deleteFile(io, legacy) catch @panic("unable to remove legacy socket");
@@ -1851,10 +1773,10 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
             try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(paths.socket.slice()).?);
             defer std.Io.Dir.cwd().deleteTree(io, std.fs.path.dirname(paths.socket.slice()).?) catch @panic("unable to remove fixture endpoint");
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = paths.socket.slice(), .data = "not a socket" });
-            try std.testing.expect(hostStatusAt(io, &paths, null) == .owned_unavailable);
+            try std.testing.expect(hostStatus(io, .{ .bound = &paths }, null) == .owned_unavailable);
             lease.release();
             lease_held = false;
-            try std.testing.expect(hostStatusAt(io, &paths, null) == .unavailable);
+            try std.testing.expect(hostStatus(io, .{ .bound = &paths }, null) == .unavailable);
             const expired = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - 1;
             phase.* = .expired_current;
             try std.testing.expectError(error.TransferInactive, observeHostForUpgrade(std.testing.allocator, io, root, expired));
@@ -1870,14 +1792,17 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
 
 pub const HostLockState = enum { free, held, failure };
 
-pub fn hostLockState(io: std.Io, store_path: []const u8) HostLockState {
-    const selected = platform.resolveClientSelection(store_path);
-    if (selected == .mysql) return .failure;
-    const paths = selected.paths(io) catch |err| return if (err == error.FileNotFound) .free else .failure;
-    return hostLockStateAt(io, &paths);
-}
-
-pub fn hostLockStateAt(io: std.Io, paths: *const platform.Paths) HostLockState {
+pub fn hostLockState(io: std.Io, route: Route) HostLockState {
+    var resolved: platform.Paths = undefined;
+    const paths = switch (route) {
+        .bound => |paths| paths,
+        .selected => |store| selected: {
+            const selection = platform.resolveClientSelection(store);
+            if (selection == .mysql) return .failure;
+            resolved = selection.paths(io) catch |err| return if (err == error.FileNotFound) .free else .failure;
+            break :selected &resolved;
+        },
+    };
     if (paths.kind == .mysql) return .failure;
     return lockState(io, paths);
 }
@@ -1938,14 +1863,14 @@ test "MySQL Host status bypasses filesystem locks and lock ownership stays unkno
     defer if (leased) lease.release();
     try std.testing.expectEqual(@as(c_int, 0), RuntimeHint.setenv("RUI_RUNTIME_DIR", runtime, 1));
     const store_id = "0123456789abcdef0123456789abcdef";
-    try std.testing.expectEqual(HostLockState.failure, hostLockState(io, store_id));
-    try std.testing.expectEqual(std.meta.Tag(protocol_reply.HostStatus).owned_unavailable, std.meta.activeTag(hostStatus(io, store_id)));
+    try std.testing.expectEqual(HostLockState.failure, hostLockState(io, .{ .selected = store_id }));
+    try std.testing.expectEqual(std.meta.Tag(protocol_reply.HostStatus).owned_unavailable, std.meta.activeTag(hostStatus(io, .{ .selected = store_id }, null)));
     try endpoint.retire();
     claimed = false;
     lease.release();
     leased = false;
     try tmp.dir.deleteTree(io, "runtime");
-    try std.testing.expectEqual(HostLockState.failure, hostLockState(io, store_id));
+    try std.testing.expectEqual(HostLockState.failure, hostLockState(io, .{ .selected = store_id }));
 }
 
 test "SQLite Host lock evidence preserves free held and failed probes" {
@@ -1953,19 +1878,19 @@ test "SQLite Host lock evidence preserves free held and failed probes" {
     var tmp = try @import("socket_fixture.zig").Directory.init();
     defer tmp.cleanup();
     const root = tmp.root[0..tmp.root_len];
-    try std.testing.expectEqual(HostLockState.free, hostLockState(io, root));
-    try std.testing.expect(hostStatus(io, root) == .unavailable);
+    try std.testing.expectEqual(HostLockState.free, hostLockState(io, .{ .selected = root }));
+    try std.testing.expect(hostStatus(io, .{ .selected = root }, null) == .unavailable);
     var lease = try platform.StoreLease.acquire(io, root);
     var leased = true;
     defer if (leased) lease.release();
-    try std.testing.expectEqual(HostLockState.held, hostLockState(io, root));
+    try std.testing.expectEqual(HostLockState.held, hostLockState(io, .{ .selected = root }));
     lease.release();
     leased = false;
-    try std.testing.expectEqual(HostLockState.free, hostLockState(io, root));
+    try std.testing.expectEqual(HostLockState.free, hostLockState(io, .{ .selected = root }));
     try tmp.dir.deleteFile(io, "host.lock");
     try tmp.dir.createDir(io, "host.lock", .fromMode(0o700));
-    try std.testing.expectEqual(HostLockState.failure, hostLockState(io, root));
-    try std.testing.expect(hostStatus(io, root) == .access_failure);
+    try std.testing.expectEqual(HostLockState.failure, hostLockState(io, .{ .selected = root }));
+    try std.testing.expect(hostStatus(io, .{ .selected = root }, null) == .access_failure);
 }
 
 fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) protocol_reply.HostStatus {
@@ -2071,7 +1996,7 @@ test "a host-info reply is ready only on 200 for the Store asked about, or for a
 }
 
 pub fn resolveMysqlIdentity(io: std.Io, paths: *platform.Paths) !void {
-    switch (hostStatusAt(io, paths, null)) {
+    switch (hostStatus(io, .{ .bound = paths }, null)) {
         .ready => |ready| paths.store_identity = ready.store,
         .fenced => |fence| paths.store_identity = fence.store,
         .unavailable, .owned_unavailable => return error.FileNotFound,
@@ -2080,79 +2005,49 @@ pub fn resolveMysqlIdentity(io: std.Io, paths: *platform.Paths) !void {
     }
 }
 
+const CaptureOpening = struct {
+    paths: platform.Paths,
+    path_buffer: [std.Io.Dir.max_path_bytes]u8,
+    key_buffer: [36]u8,
+    location: CaptureTarget.Location,
+
+    fn open(self: *CaptureOpening, io: std.Io, store: []const u8, session: []const u8, target: CaptureTarget) !void {
+        self.paths = try resolveClientPaths(io, store);
+        self.location = try target.resolve(io, &self.path_buffer, &self.key_buffer);
+        try protocol_reply.validateIdentityInputs(self.location.key, session);
+    }
+};
+
 pub fn captureSessionStop(io: std.Io, input: SessionStopInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    return writeSessionStopCapture(io, &paths, input, location);
+    var opening: CaptureOpening = undefined;
+    try opening.open(io, input.store, input.session, target);
+    return writeSessionStopCapture(io, &opening.paths, input, opening.location);
 }
 
 pub fn captureSessionArchive(io: std.Io, input: SessionArchiveInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    return runCapture(io, &paths, &location, input.session, .session_archive, null, Capture.writeRequest, .{ protocol.session_archive_request.all, .{ paths.store_identity.slice(), location.key, input.session, input.archived } });
+    var opening: CaptureOpening = undefined;
+    try opening.open(io, input.store, input.session, target);
+    return runCapture(io, &opening.paths, &opening.location, input.session, .session_archive, null, Capture.writeRequest, .{ protocol.session_archive_request.all, .{ opening.paths.store_identity.slice(), opening.location.key, input.session, input.archived } });
 }
 
 pub fn captureSessionPin(io: std.Io, input: SessionPinInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
-    return runCapture(io, &paths, &location, input.session, .session_pin, null, Capture.writeRequest, .{ protocol.session_pin_request.all, .{ paths.store_identity.slice(), location.key, input.session, input.pinned } });
+    var opening: CaptureOpening = undefined;
+    try opening.open(io, input.store, input.session, target);
+    return runCapture(io, &opening.paths, &opening.location, input.session, .session_pin, null, Capture.writeRequest, .{ protocol.session_pin_request.all, .{ opening.paths.store_identity.slice(), opening.location.key, input.session, input.pinned } });
 }
 
 pub fn captureSessionRetry(io: std.Io, input: SessionRetryInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
+    var opening: CaptureOpening = undefined;
+    try opening.open(io, input.store, input.session, target);
     if (input.retry_offer == 0) return error.InvalidTarget;
-    return runCapture(io, &paths, &location, input.session, .session_retry, null, Capture.writeRequest, .{ protocol.session_retry_request, .{ paths.store_identity.slice(), location.key, input.session, input.retry_offer } });
+    return runCapture(io, &opening.paths, &opening.location, input.session, .session_retry, null, Capture.writeRequest, .{ protocol.session_retry_request, .{ opening.paths.store_identity.slice(), opening.location.key, input.session, input.retry_offer } });
 }
 
 pub fn captureModelInterruption(io: std.Io, input: ModelInterruptionInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
+    var opening: CaptureOpening = undefined;
+    try opening.open(io, input.store, input.session, target);
     if (input.turn_id == 0 or input.operation_id == 0) return error.InvalidTarget;
-    return writeModelInterruptionCapture(io, &paths, input, location);
-}
-
-fn readResultWithSink(
-    requests: Requests,
-    store_path: []const u8,
-    key: []const u8,
-    sink: anytype,
-    reply_buffer: *ReplyBuffer,
-) !protocol_reply.ResultReadReply {
-    try requests.check();
-    if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
-    const paths = try resolveClientPaths(requests.io, store_path);
-    return readResultAt(requests, &paths, key, sink, reply_buffer);
-}
-
-pub fn readResultAt(requests: Requests, paths: *const platform.Paths, key: []const u8, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReadReply {
-    const io = requests.io;
-    reply_buffer.len = 0;
-    try requests.check();
-    if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
-    var body: protocol.RequestBuffer = .{};
-    try body.appendShape(protocol.read_result_request, .{ paths.store_identity.slice(), key });
-    var read = try openRead(requests, paths, "/v1/read-result", body.slice(), null);
-    defer read.close(io);
-    return switch (try readResultResponseSink(requests.measured(&read.attempt), read.fd, sink, reply_buffer)) {
-        .answer => |answer| .{ .answer = .{ .bytes = answer.bytes } },
-        .command => |reply| .{ .failure = try protocol_reply.decodeReadFailure(reply, true) },
-    };
+    return writeModelInterruptionCapture(io, &opening.paths, input, opening.location);
 }
 
 pub fn inspectSession(
@@ -2163,7 +2058,7 @@ pub fn inspectSession(
     destination: std.Io.File,
     reply_buffer: *ReplyBuffer,
 ) !protocol_reply.ReportReply {
-    return (Requests{ .io = io }).inspectSession(store_path, session, profile, destination, reply_buffer);
+    return (Requests{ .io = io }).inspectSession(.{ .selected = store_path }, session, profile, destination, reply_buffer);
 }
 
 pub fn listSessions(
@@ -2212,7 +2107,7 @@ pub fn readActionArguments(
     destination: std.Io.File,
     reply_buffer: *ReplyBuffer,
 ) !protocol_reply.ResultReply {
-    return (Requests{ .io = io }).readActionArguments(store_path, session, action_id, destination, reply_buffer);
+    return (Requests{ .io = io }).readActionArguments(.{ .selected = store_path }, session, action_id, destination, reply_buffer);
 }
 
 pub fn readActionCallId(
@@ -2223,17 +2118,19 @@ pub fn readActionCallId(
     destination: std.Io.File,
     reply_buffer: *ReplyBuffer,
 ) !protocol_reply.ResultReply {
-    return (Requests{ .io = io }).readActionCallId(store_path, session, action_id, destination, reply_buffer);
+    return (Requests{ .io = io }).readActionCallId(.{ .selected = store_path }, session, action_id, destination, reply_buffer);
 }
 
-fn readActionContent(requests: Requests, paths: *const platform.Paths, session: []const u8, action_id: u64, comptime shape: anytype, comptime route: []const u8, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReply {
+fn readActionContent(requests: Requests, route: Route, session: []const u8, action_id: u64, comptime shape: anytype, comptime endpoint: []const u8, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReply {
     const io = requests.io;
     reply_buffer.len = 0;
     try requests.check();
     if (!protocol.validSessionId(session) or action_id == 0) return error.InvalidTarget;
+    var resolved: platform.Paths = undefined;
+    const paths = try requests.routed(route, &resolved);
     var body: protocol.RequestBuffer = .{};
     try body.appendShape(shape, .{ paths.store_identity.slice(), session, action_id });
-    var read = try openRead(requests, paths, route, body.slice(), null);
+    var read = try openRead(requests, paths, endpoint, body.slice(), null);
     defer read.close(io);
     return readResultResponseSink(requests.measured(&read.attempt), read.fd, destination, reply_buffer);
 }
@@ -2889,33 +2786,24 @@ fn writeModelInterruptionCapture(
 }
 
 pub fn capturePermissionDecision(io: std.Io, input: PermissionDecisionInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
+    var opening: CaptureOpening = undefined;
+    try opening.open(io, input.store, input.session, target);
     if (input.action_id == 0) return error.InvalidTarget;
-    return runCapture(io, &paths, &location, input.session, .permission_decision, null, Capture.writePermissionDecision, .{ paths.store_identity.slice(), location.key, input });
+    return runCapture(io, &opening.paths, &opening.location, input.session, .permission_decision, null, Capture.writePermissionDecision, .{ opening.paths.store_identity.slice(), opening.location.key, input });
 }
 
 pub fn captureActionBackground(io: std.Io, input: ActionBackgroundInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
+    var opening: CaptureOpening = undefined;
+    try opening.open(io, input.store, input.session, target);
     if (input.action_id == 0 or input.action_id > std.math.maxInt(i64)) return error.InvalidTarget;
-    return runCapture(io, &paths, &location, input.session, .action_background, null, Capture.writeRequest, .{ protocol.action_background_request, .{ paths.store_identity.slice(), location.key, input.session, input.action_id } });
+    return runCapture(io, &opening.paths, &opening.location, input.session, .action_background, null, Capture.writeRequest, .{ protocol.action_background_request, .{ opening.paths.store_identity.slice(), opening.location.key, input.session, input.action_id } });
 }
 
 pub fn captureActionStop(io: std.Io, input: ActionStopInput, target: CaptureTarget) !CapturedRecord {
-    const paths = try resolveClientPaths(io, input.store);
-    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var key_buffer: [36]u8 = undefined;
-    const location = try target.resolve(io, &path_buffer, &key_buffer);
-    try protocol_reply.validateIdentityInputs(location.key, input.session);
+    var opening: CaptureOpening = undefined;
+    try opening.open(io, input.store, input.session, target);
     if (input.action_id == 0 or input.action_id > std.math.maxInt(i64)) return error.InvalidTarget;
-    return runCapture(io, &paths, &location, input.session, .action_stop, null, Capture.writeRequest, .{ protocol.action_stop_request, .{ paths.store_identity.slice(), location.key, input.session, input.action_id } });
+    return runCapture(io, &opening.paths, &opening.location, input.session, .action_stop, null, Capture.writeRequest, .{ protocol.action_stop_request, .{ opening.paths.store_identity.slice(), opening.location.key, input.session, input.action_id } });
 }
 
 fn finishCapture(io: std.Io, capture: *Capture, location: *const CaptureTarget.Location, routing: CaptureRouting, store: []const u8, session: []const u8, kind: protocol.CommandKind) !CapturedRecord {
@@ -4871,13 +4759,13 @@ test "client read boundaries reject noncanonical Sessions before path or socket 
     var reply: ReplyBuffer = .{};
     for ([_][]const u8{ "", "short", "1234567", "K7m2qx", "k7m2qi", "k7m2ql", "k7m2qo", "k7m2qu", "k7\x00qx", "雪雪", "old/name", "01234567-89ab-4cde-8012-3456789abcde" }) |session| {
         try std.testing.expectError(error.InvalidSession, protocol_reply.MessageAddress.init("/never-open", session, "key\x00雪"));
-        try std.testing.expectError(error.InvalidSession, requests.inspectSession("/never-open", session, .current, file, &reply));
+        try std.testing.expectError(error.InvalidSession, requests.inspectSession(.{ .selected = "/never-open" }, session, .current, file, &reply));
         try std.testing.expectError(error.InvalidSession, requests.exportFailedResponse("/never-open", session, .{ .operation = 1, .attempt = 1, .part = .metadata }, file, &reply));
         try std.testing.expectError(error.InvalidTarget, requests.readAction("/never-open", session, 1, 0, 0, file, &reply));
-        try std.testing.expectError(error.InvalidTarget, requests.readActionArguments("/never-open", session, 1, file, &reply));
-        try std.testing.expectError(error.InvalidTarget, requests.readActionCallId("/never-open", session, 1, file, &reply));
-        try std.testing.expectError(error.InvalidSession, requests.activityPage("/never-open", session, .{}));
-        try std.testing.expectError(error.InvalidSession, requests.readActivityContent("/never-open", session, 1, 0, null, file));
+        try std.testing.expectError(error.InvalidTarget, requests.readActionArguments(.{ .selected = "/never-open" }, session, 1, file, &reply));
+        try std.testing.expectError(error.InvalidTarget, requests.readActionCallId(.{ .selected = "/never-open" }, session, 1, file, &reply));
+        try std.testing.expectError(error.InvalidSession, requests.activityPage(.{ .selected = "/never-open" }, session, .{}));
+        try std.testing.expectError(error.InvalidSession, requests.readActivityContent(.{ .selected = "/never-open" }, session, 1, 0, null, file));
     }
     for ([_]u64{ 0, std.math.maxInt(u64) }) |action_id| {
         try std.testing.expectError(error.InvalidTarget, requests.readAction("/never-open", "k7m2qx", action_id, 0, 0, file, &reply));
@@ -6579,15 +6467,15 @@ test "transport cancellation preserves caller capture and rejects before path ac
     const file = captured.file;
     const address = try protocol_reply.MessageAddress.init("/never-open", "k7m2qx", "k");
     var observation_buffer: ObservationBuffer = .{};
-    try std.testing.expectError(error.Cancelled, requests.observeCommand("/never-open", "k", null, &observation_buffer));
-    try std.testing.expectError(error.Cancelled, requests.observeMessage(&address));
-    try std.testing.expectError(error.Cancelled, requests.readResult("/never-open", "k", file, &buffer));
-    try std.testing.expectError(error.Cancelled, requests.readResultStream("/never-open", "k", file, &buffer));
-    try std.testing.expectError(error.Cancelled, requests.inspectSession("/never-open", "s", .current, file, &buffer));
+    try std.testing.expectError(error.Cancelled, requests.observeCommand(.{ .selected = "/never-open" }, "k", null, &observation_buffer, null, null));
+    try std.testing.expectError(error.Cancelled, requests.observeMessage(.{ .selected = "/never-open" }, &address));
+    try std.testing.expectError(error.Cancelled, requests.readResult(.{ .selected = "/never-open" }, "k", file, &buffer));
+    try std.testing.expectError(error.Cancelled, requests.readResult(.{ .selected = "/never-open" }, "k", file, &buffer));
+    try std.testing.expectError(error.Cancelled, requests.inspectSession(.{ .selected = "/never-open" }, "s", .current, file, &buffer));
     try std.testing.expectError(error.Cancelled, requests.listSessions("/never-open", null, .{}, file, &buffer));
     try std.testing.expectError(error.Cancelled, requests.readAction("/never-open", "s", 1, 0, 0, file, &buffer));
-    try std.testing.expectError(error.Cancelled, requests.readActionArguments("/never-open", "s", 1, file, &buffer));
-    try std.testing.expectError(error.Cancelled, requests.readActionCallId("/never-open", "s", 1, file, &buffer));
+    try std.testing.expectError(error.Cancelled, requests.readActionArguments(.{ .selected = "/never-open" }, "s", 1, file, &buffer));
+    try std.testing.expectError(error.Cancelled, requests.readActionCallId(.{ .selected = "/never-open" }, "s", 1, file, &buffer));
     try std.testing.expectEqual(@as(usize, 0), buffer.len);
     std.debug.print("transport metadata: Requests={d} Cancellation={d}; existing window={d}; no transport heap/worker/queue\n", .{
         @sizeOf(Requests), @sizeOf(Cancellation), protocol.content_window_bytes,
@@ -6743,7 +6631,7 @@ test "transport cancellation retains synchronous sink loans and respects deliver
             switch (self.kind) {
                 .inspect, .list => {
                     const reply = if (self.kind == .inspect)
-                        try self.requests.inspectSession(self.root, "k7m2qx", .current, &self.sink, &buffer)
+                        try self.requests.inspectSession(.{ .selected = self.root }, "k7m2qx", .current, &self.sink, &buffer)
                     else
                         try self.requests.listSessions(self.root, null, .{}, &self.sink, &buffer);
                     self.bytes = switch (reply) {
@@ -6752,7 +6640,7 @@ test "transport cancellation retains synchronous sink loans and respects deliver
                     };
                 },
                 .result => {
-                    const reply = try self.requests.readResultStream(self.root, "k", &self.sink, &buffer);
+                    const reply = try self.requests.readResult(.{ .selected = self.root }, "k", &self.sink, &buffer);
                     self.bytes = switch (reply) {
                         .answer => |answer| answer.bytes,
                         .failure => return error.ExpectedAnswer,
