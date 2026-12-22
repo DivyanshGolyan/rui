@@ -116,6 +116,10 @@ const Run = struct {
         return self.slots.dispatchCapacity();
     }
 
+    fn canPrepareBash(self: *Run, binding: store_module.ActionAttemptBinding) bool {
+        return self.homes.len == 0 or self.shared.store.bindTo(&binding.session).canPrepareBash(binding);
+    }
+
     fn bashPreparationOpen(self: *const Run) bool {
         return self.slots.status().bash_open;
     }
@@ -3125,9 +3129,9 @@ fn startOldestBash(run: *Run, workspace: *Workspace) bool {
         if (use.stage == .preparing) return false;
     };
     var eligible = found.uses;
-    if (run.homes.len != 0) for (eligible[0..found.len], found.slots[0..found.len]) |*use, slot| {
-        use.available = run.shared.store.bindTo(&slot.bash_preparing.attempt.binding.session).available();
-    };
+    for (eligible[0..found.len], found.slots[0..found.len]) |*use, slot| {
+        use.available = run.canPrepareBash(slot.bash_preparing.attempt.binding);
+    }
     const next = BashLanes.nextToPrepare(eligible[0..found.len]) orelse return false;
     prepareBashAttempt(run, workspace, found.slots[next]);
     return true;
@@ -3172,7 +3176,7 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
 
 fn advanceBashLane(run: *Run, workspace: *Workspace, slot: *ExecutionSlot) bool {
     const active = &slot.bash_preparing;
-    if (run.homes.len != 0 and !run.shared.store.bindTo(&active.attempt.binding.session).available()) return false;
+    if (!run.canPrepareBash(active.attempt.binding)) return false;
     const buffer = workspace.bash_lanes.at(active.lane);
     const prepared = &buffer.prepared;
     if (!run.shared.lifecycle.launchAllowed()) {
@@ -9365,7 +9369,7 @@ const PendingOverflowFixture = struct {
 
 const LaunchHost = struct {
     fixture: PendingOverflowFixture,
-    links: [3]LaneLink = undefined,
+    owners: [3]Home = undefined,
     homes: [3]*LaneLink = undefined,
     messages: [2]Message = undefined,
 
@@ -9420,10 +9424,10 @@ const LaunchHost = struct {
                 if (i == 0) try store_module.testing.hostSchedule.queueBash(&fixture.storage, &fixture.tmp, session.slice(), "old-bash");
             } else try store_module.testingSubmitMessage(&fixture.storage, &fixture.tmp, key, key, session.slice(), "first");
         }
-        for (self.links[0..lanes], 0..) |*link, i| {
-            link.* = .{ .unit = .{ .lane = &fixture.storage.lanes()[i] } };
-            link.unit.attach(fixture.run.shared.lifecycle.dispatchSender());
-            self.homes[i] = link;
+        for (self.owners[0..lanes], 0..) |*home, i| {
+            home.* = .{ .link = .{ .unit = .{ .lane = &fixture.storage.lanes()[i] } }, .scratch = &fixture.work.value.lane0 };
+            home.link.unit.attach(fixture.run.shared.lifecycle.dispatchSender());
+            self.homes[i] = &home.link;
         }
         fixture.run.homes = self.homes[0..lanes];
         fixture.run.lane_count = lanes;
@@ -9452,7 +9456,7 @@ const LaunchHost = struct {
     }
 
     fn model(self: *LaunchHost, index: usize) !AttemptOwner {
-        const unit = &self.links[index].unit;
+        const unit = &self.homes[index].unit;
         try survey(unit);
         var prep: store_module.ModelAdmissionPreparation = .{};
         defer prep.deinit();
@@ -9491,19 +9495,19 @@ test "launch arbitration leaves two deferred models linked while a third home la
         const ticket = try fixture.storage.durableTicketFor(&owner.binding.session, false);
         run.slots.setLaunchTicket(run.slots.at(owner.token.index), ticket);
     }
-    for (&host.messages, 0..) |*message, i| try message.enqueue(fixture, &host.links[i].unit, fixture.sessions[i].slice(), if (i == 0) "new-first" else "new-second");
+    for (&host.messages, 0..) |*message, i| try message.enqueue(fixture, &host.homes[i].unit, fixture.sessions[i].slice(), if (i == 0) "new-first" else "new-second");
     try std.testing.expect(advanceDurableLaunches(run, &reactor));
     try std.testing.expectEqual(2, run.slots.table.count(.launching));
     try std.testing.expect(run.slots.at(2).provider.awaiting_sync == null);
     try std.testing.expect(!advanceDurableLaunches(run, &reactor));
     for (&host.messages, 0..) |*message, i| {
         try std.testing.expect(run.slots.at(i).provider.awaiting_sync != null);
-        try message.receive(&host.links[i].unit);
+        try message.receive(&host.homes[i].unit);
     }
 }
 
-test "launch arbitration proves failed model preparation and Bash preparation or spawn before readmission" {
-    const Case = enum { model, prepare, plan, spawn };
+test "launch arbitration checks supersession before retrying parked Bash and proves failures before readmission" {
+    const Case = enum { model, prepare, plan, spawn, superseded };
     for (std.enums.values(Case)) |case| {
         errdefer std.debug.print("failure case {t}\n", .{case});
         const mapped = try pages.Mapped(LaunchHost).map();
@@ -9513,7 +9517,7 @@ test "launch arbitration proves failed model preparation and Bash preparation or
         defer host.deinit();
         const fixture = &host.fixture;
         const run = &fixture.run;
-        const unit = &host.links[0].unit;
+        const unit = &host.homes[0].unit;
         const session = fixture.sessions[0].slice();
         const slot = run.slots.at(0);
         if (case == .model) {
@@ -9535,7 +9539,8 @@ test "launch arbitration proves failed model preparation and Bash preparation or
                 finishBashPreparationFailure(run, slot, &failure);
             } else {
                 run.bash_scan = .fixed((&test_places)[0..1]);
-                var prepared: bash.Prepared = .{
+                const prepared = &fixture.work.value.bash_lanes.at(0).prepared;
+                prepared.* = .{
                     .scratch = bashScratch(run),
                     .allocator = std.testing.allocator,
                     .session = fixture.sessions[0],
@@ -9549,7 +9554,27 @@ test "launch arbitration proves failed model preparation and Bash preparation or
                     .stderr_capture = null,
                 };
                 try prepared.workspace.set(fixture.path());
-                startDurableBash(run, slot, &prepared, try fixture.storage.durableTicketFor(&binding.session, false));
+                const ticket = try fixture.storage.durableTicketFor(&binding.session, false);
+                if (case == .superseded) {
+                    const message = &host.messages[0];
+                    try message.enqueue(fixture, unit, session, "before-retry");
+                    startDurableBash(run, slot, prepared, ticket);
+                    try std.testing.expect(slot.bash_preparing.stage == .parked);
+                    try message.receive(unit);
+                    prepared.faults.spawn = true;
+                    try std.testing.expect(!advanceBashPreparation(run, fixture.work.value));
+                    try std.testing.expect(unit.failures.first == null);
+                    var native = NativeTurn.init(run, fixture.work.value, null, undefined, undefined, attempt.parts);
+                    const home = &host.owners[0];
+                    try std.testing.expect(try home.start(&native));
+                    try LaunchHost.finish(unit);
+                    try home.finish(&native, false);
+                    try fixture.expectReleased();
+                    const next = try host.model(0);
+                    try std.testing.expectEqual(message.reply.accepted.admission_id, next.watch.?.cutoff);
+                    continue;
+                }
+                startDurableBash(run, slot, prepared, ticket);
             }
         }
         try std.testing.expect(slot.* == .saving_failure);

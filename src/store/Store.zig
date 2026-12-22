@@ -4985,6 +4985,16 @@ pub const Lane = struct {
         try lane.engine.sqlite.registerCorpusPublication(session, position, search_kind);
     }
 
+    fn standingCurrent(lane: *Lane, launch: *const Launch) bool {
+        return !launch.recheck and lane.watchHolds(launch.watch, &.{ .control, .message });
+    }
+
+    pub fn canPrepareBash(lane: *Lane, binding: ActionAttemptBinding) bool {
+        if (!lane.available()) return false;
+        const launch = lane.sessionLaunch(binding.session) orelse return false;
+        return !launch.started and std.meta.eql(launch.binding, attempt.LaunchBinding.of(binding)) and lane.standingCurrent(&launch);
+    }
+
     fn lockLaunch(lane: *Lane, binding: anytype, ticket: Ticket) !*Launch {
         const db = lane.host;
         if (!lane.inbox.mutex.tryLock()) return error.LaunchDeferred;
@@ -4996,7 +5006,7 @@ pub const Lane = struct {
         if (launch.started) return error.MissingLaunchAuthority;
         if (ticket.lane != lane.index or ticket.serial < launch.ticket.serial or db.ticketState(ticket) != .durable or db.ticketState(launch.ticket) != .durable) return error.StoreFenced;
         if (lane.pendingMutationHeld(binding.session)) return error.LaunchDeferred;
-        if (launch.recheck or !lane.watchHolds(launch.watch, &.{ .control, .message })) return error.LaunchDeferred;
+        if (!lane.standingCurrent(launch)) return error.LaunchDeferred;
         return launch;
     }
 
@@ -5016,7 +5026,7 @@ pub const Lane = struct {
         var permits = lane.inbox.protected.valueIterator();
         while (permits.next()) |entry| {
             const launch = if (entry.*) |*saved| saved else continue;
-            if (launch.recheck or !lane.watchHolds(launch.watch, &.{ .control, .message })) {
+            if (!lane.standingCurrent(launch)) {
                 var check = launch.*;
                 check.watch.generation = generation;
                 check.watch.staged = lane.staged;
