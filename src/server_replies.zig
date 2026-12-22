@@ -180,6 +180,29 @@ pub const Replies = struct {
         if (prepared.drop == .during_admission and socket_os.shutdown(prepared.socket, std.c.SHUT.RDWR) == .failed) {
             return error.InjectedDisconnectFailed;
         }
+        if (self.multi_lane) switch (request.*) {
+            .inspect_session => |*inspect| {
+                if (inspect.profile != .current or inspect.failed_response != null) return refuse(reply, 501, .unsupported, "multi_lane_report_unsupported");
+                if (self.store.clientAvailability("", inspect.session.slice()) != .ready) return refuse(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
+            },
+            inline .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision => |*command, tag| {
+                const session = command.session.slice();
+                if (tag == .message and session.len != 0 and command.configuration != null) return refuse(reply, 501, .unsupported, "multi_lane_message_update_unsupported");
+                if (session.len == 0) {
+                    const config = switch (tag) {
+                        .configure => &command.configuration,
+                        .message => if (command.configuration) |*value| value else return refuse(reply, 501, .unsupported, "multi_lane_missing_configuration"),
+                        else => return refuse(reply, 501, .unsupported, "multi_lane_missing_session"),
+                    };
+                    if (config.parent.state == .value) return refuse(reply, 501, .unsupported, "multi_lane_child_unsupported");
+                }
+                switch (self.store.clientAvailability(command.key.slice(), session)) {
+                    .ready => {},
+                    .offline => return refuse(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
+                }
+            },
+            else => {},
+        };
         const number = prepared.number;
         switch (request.*) {
             .host_info => try Replies.replyHostInfo(self, reply),
@@ -334,7 +357,10 @@ pub const Replies = struct {
     }
 
     fn mutationAnswer(self: *Replies, allocator: std.mem.Allocator, drop: DropMode, comptime kind: command_spec.CommandKind, subject: host_reply.MutationSubject(kind), result: host_reply.MutationResult(kind)) !?Answer {
-        if (result == .infrastructure_failure) self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
+        if (result == .infrastructure_failure) {
+            if (self.multi_lane and !self.store.isFenced()) return try Answer.json(allocator, 503, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ protocol.ErrorType.host_unavailable, "multi_lane_dispatch_unavailable" });
+            self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
+        }
         if (drop == .after_commit and result != .infrastructure_failure) return null;
         return try Answer.json(allocator, host_reply.httpStatus(result), @max(command_spec.spec(kind).Reply(protocol).max_bytes, protocol.max_control_error_response_bytes), .reserved, host_reply.renderMutationReply(kind), .{ subject, result });
     }
@@ -409,14 +435,6 @@ pub const Replies = struct {
     }
 
     noinline fn replyMessage(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "message"), drop: DropMode, client_environment: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
-        if (self.multi_lane) {
-            if (command.configuration != null or command.session.len != @import("change_ring.zig").id_bytes) return refuse(fd, 501, .unsupported, "multi_lane_requires_preconfigured_message");
-            switch (self.store.messageAvailability(command.session.slice())) {
-                .ready => {},
-                .busy => return refuse(fd, 409, .invocation_error, "multi_lane_session_busy"),
-                .offline => return refuse(fd, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
-            }
-        }
         if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
         const receipt = if (command.configuration != null) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
         defer if (receipt) |value| self.allocator.destroy(value);
@@ -583,6 +601,7 @@ pub const Replies = struct {
             .request = request_value,
             .reply = &state.reply,
         }) catch |err| {
+            if (self.multi_lane and err == error.PartsPressureRequired) return refuse(fd, 501, .unsupported, "multi_lane_compound_report_unsupported");
             if (err == error.ReportScratchCleanupFailed) return ReportScratch.cleanupFailed(self, fd, "session report scratch cleanup", err);
             return Replies.refuseRead(self, fd, "session inspection", err);
         };

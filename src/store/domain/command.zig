@@ -397,6 +397,7 @@ const Supersession = struct {
 };
 
 pub const SubmitMessage = struct {
+    pub const client_operation = .message;
     pub const pass: transition.Pass = .wide;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{
@@ -1848,6 +1849,7 @@ pub const StartAgent = struct {
 };
 
 pub const Configure = struct {
+    pub const client_operation = .configure;
     pub const path: transition.Path = .edge;
     pub const pass: transition.Pass = .wide;
     pub const rounds = transition.rounds(.{
@@ -2384,6 +2386,7 @@ fn stopObservation(row: *const stop_selection.Row) SessionStopObservation {
 }
 
 pub const StopSession = struct {
+    pub const client_operation = .stop;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch}, .cancel = .{.branch}, .page = .{.paged} });
     pub const round_budget = 2;
@@ -2604,6 +2607,7 @@ const archive_request = rsql.Read(.{
 });
 
 pub const ArchiveSession = struct {
+    pub const client_operation = .archive;
     pub const path = StopSession.path;
     pub const rounds = StopSession.rounds;
     pub const round_budget = StopSession.round_budget;
@@ -3005,6 +3009,7 @@ fn interruptionRejection(
 }
 
 pub const InterruptModel = struct {
+    pub const client_operation = .interrupt;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });
     pub const round_budget = 2;
@@ -3098,12 +3103,16 @@ const permission_target_session = rsql.Read(.{
 pub const PermissionTarget = permission_target_session.Result;
 
 pub fn permissionTarget(a: anytype, command: *const command_input.PermissionDecisionCommand) !PermissionTarget {
-    const session = command.session.slice();
-    if (!session_id.valid(session) or !validId(command.action_id)) return null;
     var target: PermissionTarget = null;
-    a.read(permission_target_session, .{ .session = session, .action = command.action_id }, &target);
-    try a.run();
+    if (queuePermissionTarget(a, command, &target)) try a.run();
     return target;
+}
+
+pub fn queuePermissionTarget(a: anytype, command: *const command_input.PermissionDecisionCommand, target: *PermissionTarget) bool {
+    const session = command.session.slice();
+    if (!session_id.valid(session) or !validId(command.action_id)) return false;
+    a.read(permission_target_session, .{ .session = session, .action = command.action_id }, target);
+    return true;
 }
 
 const decision_action = rsql.Read(.{
@@ -3165,6 +3174,7 @@ fn decisionRejection(
 }
 
 pub const DecidePermission = struct {
+    pub const client_operation = .permission;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .payload = .{.paged} });
     pub const round_budget = 2;

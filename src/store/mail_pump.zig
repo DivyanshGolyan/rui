@@ -146,8 +146,8 @@ fn Producer(comptime T: type) type {
             var buffer: [128]u8 = undefined;
             const submission = submissionFor(T, input, &buffer);
             const lane = try destination(db, input, submission);
-            if (T == commands.SubmitMessage and db.lanes().len > 1) {
-                var client: core.LaneMessage = .{ .input = forHost(db, input), .faults = faults };
+            if (T != commands.StartAgent and db.lanes().len > 1 and submission == null) {
+                var client: core.Mutation(T) = .{ .input = forHost(db, input), .faults = faults };
                 if (try lane.post(&client.loan, input.command.session.slice())) return;
             }
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
