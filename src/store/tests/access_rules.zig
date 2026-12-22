@@ -61,6 +61,7 @@ test "Store entry points queue and fence only through canonical access" {
         }
         const inbox = if (std.mem.eql(u8, file.name, "Store.zig")) std.mem.count(u8, source, "inbox.mutex.lock" ++ "Uncancelable(") else 0;
         inbox_locks += inbox;
+        inbox_locks += std.mem.count(u8, source, "inbox.mutex.tryLock" ++ "(");
         locks += std.mem.count(u8, source, "mutex.lock" ++ "Uncancelable(") - inbox;
         fence_stores += std.mem.count(u8, source, "fenced.store" ++ "(true");
         fence_loads += std.mem.count(u8, source, "fenced.load" ++ "(");
@@ -89,7 +90,7 @@ test "Store entry points queue and fence only through canonical access" {
         }
     }
     try std.testing.expectEqual(@as(usize, 5), locks);
-    try std.testing.expectEqual(@as(usize, 12), inbox_locks);
+    try std.testing.expectEqual(@as(usize, 13), inbox_locks);
     try std.testing.expectEqual(@as(usize, 1), fence_stores);
     try std.testing.expectEqual(@as(usize, 1), fence_loads);
     try std.testing.expect(entered > 0);

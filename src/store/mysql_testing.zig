@@ -4405,6 +4405,81 @@ test "store.mysql a refilled inspection queue leaves a runnable Message an admis
     for (&queue) |*read| try driveClient(&unit, &read.loan);
 }
 
+fn rootConfigure(storage: *Store, configure: *const @import("../wire_request.zig").ConfigureCommand, reply: *@import("../command_reply.zig").ConfigureReply) store_core.Mutation(@import("domain/command.zig").Configure) {
+    return .{ .input = .{
+        .io = std.testing.io,
+        .served = storage.servedSet(),
+        .tools = storage.hostTools(),
+        .command = configure,
+        .preset = null,
+        .initial_skills = null,
+        .reload_capture = null,
+        .allocator = std.testing.allocator,
+        .committed = null,
+        .reply = reply,
+        .receipt = null,
+    }, .faults = .{} };
+}
+
+test "store.mysql contested creation orders only its own root lookups and writes" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    const commands = @import("domain/command.zig");
+    const Reply = @import("../command_reply.zig").ConfigureReply;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try HostSchedule.open(&storage, &tmp);
+    defer HostSchedule.close(&storage);
+    const key = "contested-root";
+    var roots: LaneUnit = .{ .lane = storage.bindRoot(key) };
+    var owner: LaneUnit = .{ .lane = &storage.lanes()[if (roots.lane.index == 0) @as(usize, 1) else 0] };
+    const session = try testing.configureTestSessionHomedOn(&storage, owner.lane.index, store_core.compiled_lanes, "owner");
+    var key_buf: [32]u8 = undefined;
+    const other = for (0..256) |n| {
+        const candidate = try std.fmt.bufPrint(&key_buf, "other-root-{d}", .{n});
+        if (storage.bindRoot(candidate) == roots.lane) break candidate;
+    } else return error.TestUnexpectedResult;
+    var path: [protocol.max_workspace_bytes]u8 = undefined;
+    const cwd = try testing.canonicalCwd(std.testing.io, &path);
+    const contested = try testing.completeConfiguration(key, "", cwd, "model-a");
+    const independent = try testing.completeConfiguration(other, "", cwd, "model-a");
+    var first: Reply = undefined;
+    var second: Reply = undefined;
+    var blocked = rootConfigure(&storage, &contested, &first);
+    var create = rootConfigure(&storage, &independent, &second);
+    var same: store_core.LaneRead = .{ .query = .{ .exists = .{ .key = key } } };
+    var fresh: store_core.LaneRead = .{ .query = .{ .exists = .{ .key = other } } };
+    var stop: @import("../command_input.zig").SessionStopCommand = .{ .session = session };
+    try stop.key.set(key);
+    var scratch: commands.CancellationBatch = undefined;
+    var claim: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
+    var wake = try Wake.init();
+    defer wake.deinit();
+    owner.attach(wake.sender());
+    defer detachIndependent(&owner);
+    roots.attach(wake.sender());
+    defer detachIndependent(&roots);
+    try std.testing.expect(try owner.lane.enqueue(&claim.loan, session.slice(), .fixture));
+    try std.testing.expect(owner.receive());
+    defer if (!owner.idle()) finishIndependent(&owner) catch unreachable;
+    for ([_]*store_core.LaneLoan{ &blocked.loan, &same.loan, &fresh.loan }) |loan| {
+        try std.testing.expect(try roots.lane.enqueue(loan, "", .fixture));
+    }
+    try driveClient(&roots, &fresh.loan);
+    try std.testing.expect(fresh.query.exists.saved == null);
+    try std.testing.expect(try roots.lane.enqueue(&create.loan, "", .fixture));
+    try driveClient(&roots, &create.loan);
+    try std.testing.expect(second == .accepted and !second.accepted.replayed);
+    try std.testing.expect(!same.loan.returned() and !blocked.loan.returned() and !claim.loan.returned());
+    try finishIndependent(&owner);
+    try claim.loan.result;
+    try std.testing.expect(claim.reply == .accepted);
+    try driveClient(&roots, &blocked.loan);
+    try std.testing.expect(first == .conflict);
+    try driveClient(&roots, &same.loan);
+    try std.testing.expectEqualStrings(session.slice(), same.query.exists.saved.?.target.slice());
+}
+
 test "store.mysql client FIFO proves configure, replay, stop and inspection while another home waits" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
     const input = @import("../command_input.zig");
@@ -4436,19 +4511,7 @@ test "store.mysql client FIFO proves configure, replay, stop and inspection whil
     var path: [protocol.max_workspace_bytes]u8 = undefined;
     var configure = try testing.completeConfiguration(key, "", try testing.canonicalCwd(std.testing.io, &path), "model-a");
     var reply: @import("../command_reply.zig").ConfigureReply = undefined;
-    var create: store_core.Mutation(commands.Configure) = .{ .input = .{
-        .io = std.testing.io,
-        .served = storage.servedSet(),
-        .tools = storage.hostTools(),
-        .command = &configure,
-        .preset = null,
-        .initial_skills = null,
-        .reload_capture = null,
-        .allocator = std.testing.allocator,
-        .committed = null,
-        .reply = &reply,
-        .receipt = null,
-    }, .faults = .{} };
+    var create = rootConfigure(&storage, &configure, &reply);
     var exists: store_core.LaneRead = .{ .query = .{ .exists = .{ .key = key } } };
     try std.testing.expect(try unit.lane.enqueue(&create.loan, "", .fixture));
     try std.testing.expect(try unit.lane.enqueue(&exists.loan, "", .fixture));

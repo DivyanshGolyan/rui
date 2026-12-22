@@ -3691,7 +3691,7 @@ pub const Store = struct {
         defer entry.release();
         if (watch) |known| {
             try handoffDurable(lane, ticket, .model_handoff);
-            if (lane.watchHolds(known, &.{ .control, .message })) return;
+            if (lane.watchHolds(known, &.{.control})) return;
         }
         _ = try entry.finish(Ordinary.attempt_binding, model_settlement_domain.readAttemptKind(&entry, binding));
         try handoffDurable(lane, ticket, .model_handoff);
@@ -4438,14 +4438,20 @@ pub const LaneLoan = struct {
         return client.kind.mutates() and std.meta.eql(client.session orelse return false, session);
     }
 
+    fn rootKey(client: *const LaneLoan) []const u8 {
+        std.debug.assert(client.session == null);
+        if (client.command_key) |key| return key(client);
+        std.debug.assert(client.kind == .read);
+        const lookup: *const LaneRead = @fieldParentPtr("loan", client);
+        return lookup.query.exists.key;
+    }
+
     fn followsEarlier(client: *const LaneLoan) bool {
         var previous = client.node.prev;
         while (previous) |node| : (previous = node.prev) {
             const other: *const LaneLoan = @fieldParentPtr("node", node);
             if (!std.meta.eql(client.session, other.session)) continue;
-            if (client.session == null and client.command_key != null and other.command_key != null and
-                !std.mem.eql(u8, client.command_key.?(client), other.command_key.?(other))) continue;
-            return true;
+            if (client.session != null or std.mem.eql(u8, client.rootKey(), other.rootKey())) return true;
         }
         return false;
     }
