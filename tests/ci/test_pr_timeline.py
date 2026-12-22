@@ -108,7 +108,7 @@ class TimelineTest(unittest.TestCase):
         state = {"commit_sha": "7ba38bdf89613a8cf19174af1cc3dc840f92bfa9", "has_unresolved_findings": findings}
         return {"user": {"login": "DivyanshGolyan"}, "author_association": association,
                 "created_at": when, "updated_at": edited,
-                "body": "## Opus review\n<!-- opus-review-state:v1 " + json.dumps(state) + " -->"}
+                "body": "<!-- interim-review-state:v1 " + json.dumps(state) + " -->\n## Opus review"}
 
     def test_interim_only_review_gives_every_review_stage(self):
         data = self.snapshot(1418)
@@ -153,8 +153,8 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(sources, ["receipt", "summary", "interim", "interim"])
 
     def test_malformed_marker_is_dropped_with_a_warning_and_the_report_carries_on(self):
-        bad_interim = ('<!-- opus-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":<true|false>} -->',
-                       '<!-- opus-review-state:v1 {"commit_sha":"7ba38bd"} -->')
+        bad_interim = ('<!-- interim-review-state:v1 {"commit_sha":"7ba38bd","has_unresolved_findings":<true|false>} -->',
+                       '<!-- interim-review-state:v1 {"commit_sha":"7ba38bd"} -->')
         bad_summary = ("<!-- codex-review-state:v1 not-json -->",
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed"}} -->',
                        '<!-- codex-review-state:v1 {"code_review":{"commit_sha":"7ba38bd","status":"completed",'
