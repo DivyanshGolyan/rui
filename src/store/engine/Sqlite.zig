@@ -498,7 +498,7 @@ const Corpus = struct {
         std.debug.assert(c.sqlite3_get_autocommit(self.database) == 0);
         std.debug.assert(kind != .label);
         const stmt = try self.cachedStatic("INSERT INTO corpus_publication(key,session_ref,position,kind) " ++
-            "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)+coalesce(corpus_byte_offset,0)+coalesce(corpus_chunk,0)+coalesce(corpus_skipping,0)>0),coalesce((SELECT max(key) FROM corpus_publication),0)),?1,?2,?3 FROM store WHERE slot=1");
+            "SELECT 1+max(coalesce(corpus_indexed,0)+(coalesce(corpus_field,0)!=0 OR coalesce(corpus_byte_offset,0)!=0 OR coalesce(corpus_chunk,0)!=0 OR coalesce(corpus_skipping,0)!=0),coalesce((SELECT max(key) FROM corpus_publication),0)),?1,?2,?3 FROM store WHERE slot=1");
         defer sqlite.resetCached(stmt);
         try sqlite.bindText(stmt, 1, session);
         try sqlite.bindU64(stmt, 2, position);
@@ -719,7 +719,7 @@ const Corpus = struct {
 
         pub fn content(self: *Indexer, field: api.Field, part: ?u32, reader: anytype, read_context: anytype, length: u64) !void {
             if (!self.selectField()) return;
-            if (self.progress.offset != 0 and self.progress.offset >= length) return error.InvalidCorpusProgress;
+            if (if (self.progress.offset == 0) self.progress.skipping else self.progress.offset >= length) return error.InvalidCorpusProgress;
             while (self.progress.offset < length) {
                 const wanted = @min(length - self.progress.offset, self.buffer.len);
                 if (wanted > self.budget) return error.CorpusQuantum;

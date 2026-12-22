@@ -1121,6 +1121,36 @@ test "corpus damage that empties the index queue leaves the next message searcha
     };
 }
 
+test "corpus damage that skips a word before any text was read leaves the next message searchable" {
+    const api = @import("../../session_search.zig");
+    for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |reopen| {
+        errdefer std.debug.print("queued={}, reopen={}\n", .{ queued, reopen });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try configureTestSession(&storage, "skip");
+        try submitTestMessage(&storage, &tmp, "first", "first", session.slice(), "first");
+        while (try storage.catchUpCorpus()) {}
+        if (queued) {
+            try submitTestMessage(&storage, &tmp, "next", "next", session.slice(), "amber");
+        } else try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication", .{});
+        try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_skipping=1 WHERE slot=1", .{});
+        if (reopen) {
+            try storage.close();
+            try testingStore(&storage, &tmp, std.testing.io);
+        }
+        if (!queued) try submitTestMessage(&storage, &tmp, "next", "next", session.slice(), "amber");
+        while (try storage.catchUpCorpus()) {}
+        const page = try std.testing.allocator.create(api.Page);
+        defer std.testing.allocator.destroy(page);
+        try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
+        try std.testing.expectEqual(.ready, page.status);
+        try std.testing.expectEqual(1, page.count);
+    };
+}
+
 test "corpus damage in the index's own bookkeeping stops indexing and search" {
     const sqlite_c = @import("../sqlite.zig").c;
     const api = @import("../../session_search.zig");
