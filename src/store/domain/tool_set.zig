@@ -429,7 +429,11 @@ pub const ToolPrefixes = struct {
 
 fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, digest: *const [32]u8, set_id: u64, detail: ?[]const u8, start: usize, end: usize) void {
     if (start == 0) a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len, .detail = detail });
-    for (tool_set.records[start..end], start..) |*each, ordinal| insertRecordMember(a, set_id, ordinal, each);
+    insertRecordRange(a, tool_set.records[start..end], set_id, start);
+}
+
+fn insertRecordRange(a: anytype, records: []const tool_record.Record, set_id: u64, start: usize) void {
+    for (records, start..) |*each, ordinal| insertRecordMember(a, set_id, ordinal, each);
 }
 
 fn insertRecordMember(a: anytype, set_id: u64, ordinal: u64, each: *const tool_record.Record) void {
@@ -504,7 +508,7 @@ pub fn insertAppToolSet(a: anytype, apps: *AppSet, detail_arena: std.mem.Allocat
     const declared = apps.declaration.?.toolSet();
     if (apps.phase.saving) |proposal| {
         const id = proposal.winner.tool_set_id.get();
-        if (proposal.id == id) for (declared.records, 0..) |*record, index| insertRecordMember(a, id, index, record);
+        if (proposal.id == id) insertRecordRange(a, declared.records, id, 0);
         return id;
     }
     const row = try appRow(a, apps, detail_arena);
@@ -970,7 +974,7 @@ pub const Member = struct {
 };
 
 const keep_set = rsql.Write(.{ .sql = insert_set.text, .Args = insert_set.Args, .expect = .{ .at_most = 1 }, .keep_existing = true });
-const winning_set = rsql.Read(.{ .sql = lookup_set.text, .Args = lookup_set.Args, .Row = lookup_set.Row, .cardinality = .one, .current = true });
+const winning_set = rsql.Read(.{ .sql = lookup_set.text, .Args = lookup_set.Args, .Row = lookup_set.Row, .cardinality = .one });
 
 const Claim = struct {
     row: insert_set.Args,

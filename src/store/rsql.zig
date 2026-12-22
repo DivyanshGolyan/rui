@@ -336,7 +336,6 @@ pub const Expect = union(enum) {
 };
 
 pub const ReadSpec = struct {
-    current: bool = false,
     sql: []const u8,
     Args: type,
     Row: type,
@@ -654,8 +653,7 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
             .each => void,
         };
         pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(spec.sql, Args));
-        const base: Template = if (hit) |found| found.mysql else typedTemplate(spec.sql, parsed.?.roles, Args);
-        pub const mysql = if (spec.current) base.suffix(" FOR UPDATE") else base;
+        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(spec.sql, parsed.?.roles, Args);
         pub const uses_now = facts.uses_now;
         pub const single_row = facts.single_row;
         pub const simple = facts.simple;
@@ -665,7 +663,7 @@ fn ReadFrom(comptime table: type, comptime spec: ReadSpec) type {
     };
     comptime if (facts.simple and spec.loop_debt) @compileError(simple_debt_message ++ spec.sql);
     comptime if (!facts.simple and spec.plan_debt != .none) @compileError(plan_debt_message ++ spec.sql);
-    if (collecting()) collect(.read, spec.sql, signature(.read, spec.Args, spec.Row, spec.compound), Made.sql, Made.base, facts);
+    if (collecting()) collect(.read, spec.sql, signature(.read, spec.Args, spec.Row, spec.compound), Made.sql, Made.mysql, facts);
     return Made;
 }
 
