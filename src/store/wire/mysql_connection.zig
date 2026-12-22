@@ -1499,7 +1499,10 @@ test "a silent deadline loses only the expired lane across dispatch wakes" {
     const second_path = try tmpSocket(&second_tmp, &second_path_buffer);
     var first_peer: Peer = try .unix(first_path, &steps);
     try first_peer.start();
-    var second_peer: Peer = try .unix(second_path, &steps);
+    const write_steps = cached_login ++ [_]Peer.Step{
+        .{ .expect = query }, .{ .expect = "pending" }, .{ .hold = &release }, .close,
+    };
+    var second_peer: Peer = try .unix(second_path, &write_steps);
     try second_peer.start();
     const first = try std.testing.allocator.create(Connection);
     defer std.testing.allocator.destroy(first);
@@ -1511,7 +1514,7 @@ test "a silent deadline loses only the expired lane across dispatch wakes" {
         defer first.close();
         openCached(second, second_path, 10_000) catch |err| break :drive err;
         defer second.close();
-        first.deadline_ms = 20;
+        first.deadline_ms = 5_000;
         second.deadline_ms = 10_000;
         first.query(query[5..]) catch |err| break :drive err;
         second.query(query[5..]) catch |err| break :drive err;
@@ -1532,6 +1535,13 @@ test "a silent deadline loses only the expired lane across dispatch wakes" {
         wake.drain();
         Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.nowNs())) catch |err| break :drive err;
         std.testing.expect(!first.lost and !second.lost) catch |err| break :drive err;
+        second.ciphertext = "pending";
+        std.testing.expectEqual(Connection.Progress.readable, first.receiveInterest()) catch |err| break :drive err;
+        std.testing.expectEqual(Connection.Progress.writable, second.receiveInterest()) catch |err| break :drive err;
+        Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
+        std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        std.testing.expectEqual(Connection.Progress.readable, second.receiveInterest()) catch |err| break :drive err;
+        first.probe.?.deadline_ns = Waker.nowNs();
         std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, first.arrived()) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
