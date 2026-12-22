@@ -397,20 +397,20 @@ fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
     };
 }
 
-fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, context: process.Context) !ActivationOutcome {
+fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, checked: settings_handoff.Digest, context: process.Context) !ActivationOutcome {
     const until = nowNanos(init.io) + @import("HostStartupWait.zig").readiness_ns;
     const argv = try arguments(allocator, executable, plan.sources.request, .status);
     defer allocator.free(argv);
     while (nowNanos(init.io) < until) {
-        if (try verifyPass(init, allocator, plan, argv, version, context, until)) |outcome| return outcome;
+        if (try verifyPass(init, allocator, plan, argv, version, checked, context, until)) |outcome| return outcome;
         _ = try sleepToward(init.io, until);
     }
     return .{ .unconfirmed = .verifying };
 }
 
-fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, argv: []const []const u8, version: candidate.Version, context: process.Context, until: i96) !?ActivationOutcome {
+fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, argv: []const []const u8, version: candidate.Version, checked: settings_handoff.Digest, context: process.Context, until: i96) !?ActivationOutcome {
     const directory = plan.sources.request.dir;
-    var probe: activation.Probe = .{ .stopped = .{
+    var probe: activation.Probe = .{ .checked = checked, .stopped = .{
         .instance = plan.observed.facts.instance,
         .store = plan.observed.facts.store.slice(),
     } };
@@ -450,7 +450,10 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
             .own => probe.own = own: {
                 own = client.hostStatus(init.io, .{ .selected = directory }, null);
                 break :own switch (own) {
-                    .ready => |*ready| .{ .ready = .{ .instance = ready.instance, .store = ready.store.slice() } },
+                    .ready => |*ready| .{ .ready = .{
+                        .identity = .{ .instance = ready.instance, .store = ready.store.slice() },
+                        .settings_digest = ready.settings_digest,
+                    } },
                     .incompatible => .incompatible,
                     .fenced, .unavailable, .owned_unavailable, .access_failure => .unavailable,
                 };
@@ -566,7 +569,7 @@ const ActivationDriver = struct {
             },
             .verify => {
                 Progress.send(self.progress, .verifying);
-                facts.proof = try verify(self.init, self.private, plan, self.executable, self.version, self.context);
+                facts.proof = try verify(self.init, self.private, plan, self.executable, self.version, facts.check.?.ok, self.context);
             },
             .done => unreachable,
         }

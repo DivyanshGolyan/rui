@@ -367,6 +367,7 @@ pub const Identity = struct {
 
 pub const Probe = struct {
     stopped: Identity,
+    checked: settings_handoff.Digest,
     before: ?bool = null,
     status: ?union(enum) {
         unavailable,
@@ -375,7 +376,11 @@ pub const Probe = struct {
     } = null,
     after: ?bool = null,
     version: ?union(enum) { unknown, order: std.math.Order } = null,
-    own: ?union(enum) { unavailable, incompatible, ready: Identity } = null,
+    own: ?union(enum) {
+        unavailable,
+        incompatible,
+        ready: struct { identity: Identity, settings_digest: ?settings_handoff.Digest },
+    } = null,
     final: ?union(enum) { differs, same: c_int } = null,
 };
 
@@ -403,7 +408,11 @@ pub fn verdict(probe: Probe) Verdict {
     switch (own) {
         .unavailable => return .again,
         .incompatible => {},
-        .ready => |identity| if (!identity.eql(answered)) return .again,
+        .ready => |ready| {
+            if (!ready.identity.eql(answered)) return .again;
+            const digest = ready.settings_digest orelse return .{ .done = .replacement_observed };
+            if (!std.mem.eql(u8, &digest, &probe.checked)) return .{ .done = .replacement_observed };
+        },
     }
     const pid = switch (probe.final orelse return .{ .read = .final }) {
         .differs => return .again,
@@ -1054,12 +1063,17 @@ test "SH-80 only complete proof makes a replacement ready" {
     const other_store: Identity = .{ .instance = replacement.instance, .store = "other-store" };
     const statuses = [_]?Status{ null, .unavailable, .unanswered, .{ .answered = replacement }, .{ .answered = old_instance }, .{ .answered = other_store } };
     const versions = [_]?Version{ null, .unknown, .{ .order = .lt }, .{ .order = .eq }, .{ .order = .gt } };
-    const owns = [_]?Own{ null, .unavailable, .incompatible, .{ .ready = replacement }, .{ .ready = old_instance }, .{ .ready = other_store } };
+    const matching: Own = .{ .ready = .{ .identity = replacement, .settings_digest = fixture.digest } };
+    var different = matching;
+    different.ready.settings_digest.?[31] ^= 1;
+    const missing: Own = .{ .ready = .{ .identity = replacement, .settings_digest = null } };
+    const previous: Own = .{ .ready = .{ .identity = old_instance, .settings_digest = fixture.digest } };
+    const owns = [_]?Own{ null, .unavailable, .incompatible, matching, different, missing, previous, .{ .ready = .{ .identity = other_store, .settings_digest = fixture.digest } } };
     const finals = [_]?Final{ null, .differs, .{ .same = 77 } };
     var proven: usize = 0;
     var count: usize = 0;
     for (fixture.flags) |before| for (statuses) |status| for (fixture.flags) |after| for (versions) |version| for (owns) |own| for (finals) |final| {
-        const probe: Probe = .{ .stopped = stopped, .before = before, .status = status, .after = after, .version = version, .own = own, .final = final };
+        const probe: Probe = .{ .stopped = stopped, .checked = fixture.digest, .before = before, .status = status, .after = after, .version = version, .own = own, .final = final };
         const expected: Verdict = expected: {
             if (!(before orelse break :expected .{ .read = .before })) break :expected .again;
             const answered = switch (status orelse break :expected .{ .read = .status }) {
@@ -1076,9 +1090,10 @@ test "SH-80 only complete proof makes a replacement ready" {
             const agrees = switch (o) {
                 .unavailable => false,
                 .incompatible => true,
-                .ready => |identity| identity.instance[0] == 2 and std.mem.eql(u8, identity.store, "database-wire-identity"),
+                .ready => |ready| ready.identity.instance[0] == 2 and std.mem.eql(u8, ready.identity.store, "database-wire-identity"),
             };
             if (!agrees) break :expected .again;
+            if (o == .ready and !std.meta.eql(o, matching)) break :expected .{ .done = .replacement_observed };
             const f = final orelse break :expected .{ .read = .final };
             if (f == .differs) break :expected .again;
             break :expected .{ .done = if (o == .incompatible) .{ .client_incompatible = 77 } else .{ .ready = .{ .instance = replacement.instance, .pid = 77 } } };
@@ -1091,7 +1106,7 @@ test "SH-80 only complete proof makes a replacement ready" {
         const complete = before == true and status != null and status.? == .answered and status.?.answered.instance[0] == 2 and
             std.mem.eql(u8, status.?.answered.store, stopped.store) and after == true and
             version != null and version.? == .order and version.?.order == .eq and own != null and
-            (own.? == .incompatible or (own.? == .ready and own.?.ready.instance[0] == 2 and std.mem.eql(u8, own.?.ready.store, stopped.store))) and
+            (own.? == .incompatible or std.meta.eql(own.?, matching)) and
             final != null and final.? == .same;
         try std.testing.expectEqual(complete, actual == .done and (actual.done == .ready or actual.done == .client_incompatible));
         proven += @intFromBool(complete);
@@ -1100,12 +1115,14 @@ test "SH-80 only complete proof makes a replacement ready" {
     try std.testing.expectEqual(3 * statuses.len * 3 * versions.len * owns.len * finals.len, count);
     try std.testing.expectEqual(2, proven);
 
-    const proof: Probe = .{ .stopped = stopped, .before = true, .status = .{ .answered = replacement }, .after = true, .version = .{ .order = .eq }, .own = .{ .ready = replacement }, .final = .{ .same = 8 } };
+    const proof: Probe = .{ .stopped = stopped, .checked = fixture.digest, .before = true, .status = .{ .answered = replacement }, .after = true, .version = .{ .order = .eq }, .own = matching, .final = .{ .same = 8 } };
     try std.testing.expect(std.meta.eql(Verdict{ .done = .{ .ready = .{ .instance = replacement.instance, .pid = 8 } } }, verdict(proof)));
     for ([_]struct { probe: Probe, expected: Verdict }{
         .{ .probe = with(proof, "own", .incompatible), .expected = .{ .done = .{ .client_incompatible = 8 } } },
         .{ .probe = with(proof, "own", .unavailable), .expected = .again },
-        .{ .probe = with(proof, "own", .{ .ready = old_instance }), .expected = .again },
+        .{ .probe = with(proof, "own", previous), .expected = .again },
+        .{ .probe = with(proof, "own", different), .expected = .{ .done = .replacement_observed } },
+        .{ .probe = with(proof, "own", missing), .expected = .{ .done = .replacement_observed } },
         .{ .probe = with(proof, "status", .{ .answered = old_instance }), .expected = .{ .done = .replacement_observed } },
         .{ .probe = with(proof, "status", .{ .answered = other_store }), .expected = .{ .done = .replacement_observed } },
         .{ .probe = with(proof, "version", .{ .order = .lt }), .expected = .{ .done = .replacement_observed } },
