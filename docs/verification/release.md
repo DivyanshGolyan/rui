@@ -62,7 +62,7 @@ Keep cleanup and resource bounds, and do not retry failed required acceptance to
 Release build records `SHA256SUMS` when it packs the archives and npm tarballs. Publication checks the downloads against that record, so a byte that changed after the tests cannot ship. Only verified publication advances `stable`, which never rewinds.
 To recover an interrupted publication, rerun the promotion's failed jobs: `gh run rerun <promotion run id> --failed`. [Retry infrastructure failures](gates.md#ci-artifacts-and-caches) reruns an all-infrastructure first attempt once.
 
-After a release, Promote starts the ruicode.com update, which builds, tests and publishes in that private repository. A failed start marks the `website` job red and leaves the promotion green. Start it by hand with the command in the job's error, or let the next release catch the site up.
+Once Release has run, Promote starts the ruicode.com update, even when npm publication failed. The update builds, tests and publishes in that private repository, and stops when the site already serves the latest release. A failed start marks the `website` job red and leaves the promotion green. Start it by hand with the command in the job's error, or let the next release catch the site up.
 The `website` environment, limited to `main`, holds `WEBSITE_ACTIONS_TOKEN`: a fine-grained token with Actions write on `DivyanshGolyan/ruicode.com` only. Renew it before it expires.
 
 Drafts and orphan tags reserve a version for their exact SHA, and recovery reuses that identity rather than skipping incomplete publication. A newer main SHA gets a newer version; one release covers a whole promotion batch.
