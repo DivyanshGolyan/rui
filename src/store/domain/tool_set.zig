@@ -997,7 +997,7 @@ pub const Interning = struct {
     digest: [32]u8 = undefined,
     detail: Bounded(tool_record.setDetailBytes(tool_name.max_offered_tools)) = .{},
     saved: lookup_set.Result = null,
-    inserted: bool = false,
+    proposal: ?Proposal = null,
 
     pub fn queue(interning: *Interning, a: anytype, members: []const Member) void {
         var digest: tool_record.SetDigest = .init();
@@ -1006,20 +1006,31 @@ pub const Interning = struct {
         a.read(lookup_set, .{ .digest = interning.digest }, &interning.saved);
     }
 
-    pub fn finish(interning: *Interning, a: anytype, members: []const Member) !u64 {
-        if (interning.saved) |row| return row.tool_set_id.get();
-        const id = try a.identity(.tool_set_id);
-        var named: [tool_name.max_offered_tools]tool_record.DetailMember = undefined;
-        if (members.len > named.len) return error.CorruptStore;
-        for (members, named[0..members.len]) |*member, *each| each.* = .{ .owner = member.owner, .name = member.name.slice() };
-        interning.detail.len = tool_record.setDetail(&interning.detail.bytes, named[0..members.len]).len;
-        a.write(insert_set, .{ .id = id, .digest = interning.digest, .count = members.len, .detail = interning.detail.slice() });
+    pub fn save(interning: *Interning, a: anytype, members: []const Member, concurrent: bool) !?u64 {
+        const id = if (interning.proposal) |proposal| won: {
+            const winner = proposal.winner.tool_set_id.get();
+            if (winner != proposal.id) return winner;
+            break :won winner;
+        } else create: {
+            const proposed = try a.identity(.tool_set_id);
+            var named: [tool_name.max_offered_tools]tool_record.DetailMember = undefined;
+            if (members.len > named.len) return error.CorruptStore;
+            for (members, named[0..members.len]) |*member, *each| each.* = .{ .owner = member.owner, .name = member.name.slice() };
+            const row: insert_set.Args = .{ .id = proposed, .digest = interning.digest, .count = members.len, .detail = tool_record.setDetail(&interning.detail.bytes, named[0..members.len]) };
+            if (concurrent) {
+                var batch: Batch = .{};
+                Proposal.queue(&interning.proposal, &batch, row);
+                Claim.queueAll(a, batch.rows[0..batch.count]);
+                return null;
+            }
+            a.write(insert_set, row);
+            break :create proposed;
+        };
         var ordinal: u64 = 0;
         for (members) |*member| {
             a.writeCount(insert_selected_member, .{ .set = id, .ordinal = ordinal, .source = member.source, .name = member.name.slice(), .app = 0 }, 1);
             ordinal += 1;
         }
-        interning.inserted = true;
         return id;
     }
 };

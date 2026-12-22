@@ -192,8 +192,8 @@ pub const Freeze = struct {
         freeze.interning.queue(a, freeze.members());
     }
 
-    pub fn set(freeze: *Freeze, a: anytype) !u64 {
-        return freeze.interning.finish(a, freeze.members());
+    pub fn save(freeze: *Freeze, a: anytype, concurrent: bool) !?u64 {
+        return freeze.interning.save(a, freeze.members(), concurrent);
     }
 
     fn members(freeze: *const Freeze) []const tool_set.Member {

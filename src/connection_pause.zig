@@ -22,9 +22,28 @@ pub const Pauses = struct {
     len: usize = 0,
     pacing: u64 = 0,
 
+    shared: ?*Shared = null,
+    pub const Shared = struct { io: std.Io, mutex: std.Io.Mutex = .init };
+
+    fn lock(self: *const Pauses) void {
+        if (self.shared) |shared| shared.mutex.lockUncancelable(shared.io);
+    }
+
+    fn unlock(self: *const Pauses) void {
+        if (self.shared) |shared| shared.mutex.unlock(shared.io);
+    }
+
+    pub fn snapshot(self: *const Pauses) Pauses {
+        self.lock();
+        defer self.unlock();
+        return .{ .held = self.held, .len = self.len, .pacing = self.pacing };
+    }
+
     const Held = struct { name: connection.Name, until_ms: i64 };
 
     pub fn pause(self: *Pauses, name: []const u8, until_ms: i64) void {
+        self.lock();
+        defer self.unlock();
         if (self.find(name)) |index| {
             if (until_ms <= self.held[index].until_ms) return;
             self.held[index].until_ms = until_ms;
@@ -38,10 +57,14 @@ pub const Pauses = struct {
     }
 
     pub fn lift(self: *Pauses, name: []const u8) void {
+        self.lock();
+        defer self.unlock();
         self.remove(self.find(name) orelse return);
     }
 
     pub fn release(self: *Pauses, now_ms: i64) void {
+        self.lock();
+        defer self.unlock();
         var index: usize = 0;
         while (index < self.len) {
             if (self.held[index].until_ms <= now_ms) self.remove(index) else index += 1;
@@ -49,10 +72,14 @@ pub const Pauses = struct {
     }
 
     pub fn holds(self: *const Pauses, name: []const u8) bool {
+        self.lock();
+        defer self.unlock();
         return self.find(name) != null;
     }
 
     pub fn nextEnd(self: *const Pauses) ?i64 {
+        self.lock();
+        defer self.unlock();
         var earliest: ?i64 = null;
         for (self.held[0..self.len]) |each| earliest = if (earliest) |at| @min(at, each.until_ms) else each.until_ms;
         return earliest;
@@ -116,4 +143,16 @@ test "a paused connection stays served but is not admitted, and other connection
     try std.testing.expect(!gate.admits("nope"));
     pauses.release(5000);
     try std.testing.expect(gate.admits("codex"));
+}
+
+test "a parked admission keeps its provider cut when a sibling changes pacing" {
+    var shared: Pauses.Shared = .{ .io = std.testing.io };
+    var pauses: Pauses = .{ .shared = &shared };
+    const earlier = pauses.snapshot();
+    pauses.pause("codex", 200);
+    const held = pauses.snapshot();
+    pauses.release(200);
+    try std.testing.expect(!earlier.holds("codex"));
+    try std.testing.expect(held.holds("codex"));
+    try std.testing.expect(!pauses.holds("codex"));
 }

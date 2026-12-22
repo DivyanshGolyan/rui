@@ -263,6 +263,10 @@ pub const RetryCrossings = struct {
     touched: change_ring.Touched = .{},
     corrupt: bool = false,
 
+    pub fn queue(self: *RetryCrossings, a: anytype, from: u64, now: u64) void {
+        a.readEach(retry_crossings, .{ .after = @min(from, now), .through = @max(from, now) }, change_ring.Touched.max + 1, self);
+    }
+
     pub fn visit(self: *RetryCrossings, row: *const retry_crossings.Row) bool {
         const ref = row.session_ref.slice();
         if (ref.len != change_ring.id_bytes) {
@@ -281,7 +285,7 @@ pub const RetryCrossings = struct {
 
 pub fn retryCrossings(a: anytype, from: u64, now: u64, crossings: *RetryCrossings) !?u64 {
     var next: next_retry_crossing.Result = null;
-    a.readEach(retry_crossings, .{ .after = @min(from, now), .through = @max(from, now) }, change_ring.Touched.max + 1, crossings);
+    crossings.queue(a, from, now);
     a.read(next_retry_crossing, .{ .after = now }, &next);
     try store_access.runAs(a, error.SessionReadFailed);
     if (crossings.corrupt) return error.CorruptStore;

@@ -7,7 +7,7 @@ pub const retry_poll_interval_ns: u64 = std.time.ns_per_s;
 pub const Admission = enum { no_work, retry_later, progress, admitted };
 pub const DeadlineRead = struct { generation: u64, next: ?u64 };
 pub const PendingModelAdmission = enum { message, tool_continuation };
-const Kind = enum { bash, retry, message, tool_continuation };
+pub const Kind = enum { bash, retry, message, tool_continuation };
 
 pub const Allowance = struct {
     bytes: usize,
@@ -44,8 +44,146 @@ pub const ScheduledRetry = union(enum) {
     at_unix_ms: u64,
 };
 
+const initial_preference = [4]Kind{ .bash, .retry, .message, .tool_continuation };
+
+fn served(preference: *[4]Kind, index: usize) void {
+    const kind = preference[index];
+    std.mem.copyForwards(Kind, preference[index .. preference.len - 1], preference[index + 1 ..]);
+    preference[preference.len - 1] = kind;
+}
+
+pub const HomeTurns = struct {
+    pub const Class = enum { client, completion, preparation, recovery, survey, message_read, continuation_read, admission };
+    const classes = std.enums.values(Class);
+    first: usize = 0,
+    preference: [4]Kind = initial_preference,
+
+    pub fn start(turns: *HomeTurns, home: anytype, native: anytype, now: ?u64) !bool {
+        for (0..classes.len) |offset| {
+            const index = (turns.first + offset) % classes.len;
+            const class = classes[index];
+            const started = if (class == .admission) try turns.admit(home, native, now) else try home.startClass(native, class);
+            if (started) {
+                turns.first = (index + 1) % classes.len;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn admit(turns: *HomeTurns, home: anytype, native: anytype, now: ?u64) !bool {
+        for (turns.preference, 0..) |kind, index| {
+            if (!try home.startAdmission(native, kind, now)) continue;
+            served(&turns.preference, index);
+            return true;
+        }
+        return false;
+    }
+};
+
+test "home turns service sparse maintenance between continuous Message and Bash admissions" {
+    const Fixture = struct {
+        turns: HomeTurns = .{},
+        picked: ?HomeTurns.Class = null,
+
+        pub fn startClass(self: *@This(), sparse: ?HomeTurns.Class, class: HomeTurns.Class) !bool {
+            if (class != sparse) return false;
+            self.picked = class;
+            return true;
+        }
+
+        pub fn startAdmission(_: *@This(), _: ?HomeTurns.Class, kind: Kind, _: ?u64) !bool {
+            return kind == .bash or kind == .message;
+        }
+    };
+    var home: Fixture = .{};
+    for (HomeTurns.classes) |class| {
+        if (class == .admission) continue;
+        try std.testing.expect(try home.turns.start(&home, @as(?HomeTurns.Class, null), 0));
+        try std.testing.expect(try home.turns.start(&home, @as(?HomeTurns.Class, class), 0));
+        try std.testing.expect(home.picked == class);
+    }
+}
+
+test "home turns keep admission preference across completion and survey with one credit" {
+    const Fixture = struct {
+        turns: HomeTurns = .{},
+        credit: bool = true,
+        stale: bool = false,
+        last: ?Kind = null,
+        pub fn startClass(self: *@This(), _: ?Kind, class: HomeTurns.Class) !bool {
+            if (class == .completion and !self.credit) {
+                self.credit = true;
+                self.stale = true;
+                return true;
+            }
+            if (class != .survey or !self.stale) return false;
+            self.stale = false;
+            return true;
+        }
+        pub fn startAdmission(self: *@This(), sparse: ?Kind, kind: Kind, _: ?u64) !bool {
+            if (!self.credit or self.stale or (kind != .message and kind != sparse)) return false;
+            self.credit = false;
+            self.last = kind;
+            return true;
+        }
+    };
+    for ([_]Kind{ .retry, .tool_continuation, .bash }) |sparse| {
+        var home: Fixture = .{};
+        for (0..8) |cycle| {
+            const eligible: ?Kind = if (cycle % 2 == 1) sparse else null;
+            home.last = null;
+            for (0..3) |_| {
+                try std.testing.expect(try home.turns.start(&home, eligible, 7));
+                if (home.last != null) break;
+            }
+            try std.testing.expectEqual(eligible orelse Kind.message, home.last.?);
+        }
+    }
+}
+
+pub const HomeDeadline = struct {
+    observed: ?u64,
+    due: ?u64 = null,
+
+    pub fn consider(self: *HomeDeadline, unit: anytype) void {
+        const selected_at = self.observed orelse return;
+        if (unit.retryDeadline(selected_at)) |due| self.include(due);
+    }
+
+    pub fn include(self: *HomeDeadline, due: u64) void {
+        self.due = @min(self.due orelse due, due);
+    }
+
+    pub fn wait(self: HomeDeadline, now: ?u64) struct { ms: u64 = std.math.maxInt(u64), outlook: @import("host_drain.zig").RetryOutlook } {
+        if (self.observed == null or now == null) return .{ .outlook = .unknown };
+        const due = self.due orelse return .{ .outlook = .none };
+        const ms = due -| now.?;
+        return .{ .ms = ms, .outlook = .{ .in_ns = ms *| std.time.ns_per_ms } };
+    }
+};
+
+test "home turns keep a retry crossing the sleep boundary visible to drain" {
+    const drain = @import("host_drain.zig");
+    const Sparse = struct {
+        pub fn retryDeadline(_: @This(), selected_at: u64) ?u64 {
+            return if (selected_at < 100) 100 else null;
+        }
+    };
+    var deadline: HomeDeadline = .{ .observed = 99 };
+    deadline.consider(Sparse{});
+    deadline.include(300);
+    for ([_]u64{ 99, 100, 101 }, [_]u64{ 1, 0, 0 }) |now, expected| {
+        const wait = deadline.wait(now);
+        try std.testing.expectEqual(expected, wait.ms);
+        var watch: drain.Watch = .{ .quiet_since_ns = 0 };
+        const decision = watch.observe(.{ .now_ns = drain.settle_ns, .until_ns = 2 * drain.settle_ns, .idle = true, .running = 0, .retry = wait.outlook });
+        try std.testing.expect(decision == .wait_at_most_ns);
+    }
+}
+
 pub const State = struct {
-    preference: [4]Kind = .{ .bash, .retry, .message, .tool_continuation },
+    preference: [4]Kind = initial_preference,
     retry_admission_due: bool = true,
     last_retry_poll: ?std.Io.Clock.Timestamp = null,
     idle_exhausted: ?RetryKey = null,
@@ -245,8 +383,7 @@ noinline fn admitWork(state: *State, context: anytype, now: std.Io.Clock.Timesta
             return true;
         }
         if (admission == .admitted) {
-            std.mem.copyForwards(Kind, state.preference[index .. state.preference.len - 1], state.preference[index + 1 ..]);
-            state.preference[state.preference.len - 1] = kind;
+            served(&state.preference, index);
             state.idle_admission = null;
             return true;
         }

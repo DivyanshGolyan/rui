@@ -368,6 +368,15 @@ pub const Ready = struct {
         ready.* = .{};
     }
 
+    pub fn crossed(ready: *const Ready, from: u64, now: u64) bool {
+        const first = ready.set.nextRetryDue(@min(from, now), null) orelse return false;
+        return first <= @max(from, now);
+    }
+
+    pub fn orderAdmissions(ready: *Ready, order: ?*const ready_set.RecoveryOrder) void {
+        ready.set.orderAdmissions(order);
+    }
+
     pub fn modelsReady(ready: *const Ready) usize {
         return ready.set.modelsReady();
     }
