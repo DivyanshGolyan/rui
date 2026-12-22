@@ -63,11 +63,8 @@ test "every function that enters the Store has a round budget" {
             const fn_at = @max(std.mem.lastIndexOf(u8, before, " fn ") orelse 0, std.mem.lastIndexOf(u8, before, "\nfn ") orelse 0) + " fn ".len;
             var end = fn_at;
             while (std.ascii.isAlphanumeric(source[end]) or source[end] == '_') end += 1;
-            const function = source[fn_at..end];
-            if (std.mem.eql(u8, file.name, runner.name)) {
-                const Runner = enum { apply, applyGroup, beginUnit, enter };
-                if (std.meta.stringToEnum(Runner, function) != null) continue;
-            }
+            if (std.mem.eql(u8, file.name, runner.name) and (std.mem.eql(u8, source[fn_at..end], "apply") or std.mem.eql(u8, source[fn_at..end], "applyGroup") or std.mem.eql(u8, source[fn_at..end], "enter"))) continue;
+            if (std.mem.eql(u8, file.name, runner.name) and std.mem.eql(u8, source[fn_at..end], "beginUnit") and std.mem.endsWith(u8, before, "r.")) continue;
             if (std.mem.eql(u8, file.name, "Store.zig") and std.mem.startsWith(u8, source[fn_at..], "begin(slot: *AdmissionUnit,")) {
                 try std.testing.expect(!found.contains(.admitModelLane));
                 found.insert(.admitModelLane);
@@ -75,7 +72,7 @@ test "every function that enters the Store has a round budget" {
             }
             if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
                 const Phase = enum { begin, submit, receive, readArguments };
-                const phase = std.meta.stringToEnum(Phase, function) orelse return error.EntryPointWithoutBudget;
+                const phase = std.meta.stringToEnum(Phase, source[fn_at..end]) orelse return error.EntryPointWithoutBudget;
                 const point: EntryPoint = switch (phase) {
                     .begin => .admitBash,
                     .submit => .dispatchWork,
