@@ -31,6 +31,7 @@ MAX_REPEATS = workload.MAX_REPEATS
 EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
+LOG_TAIL_LINES = 20
 RESULT_FORMAT = 1
 PR_SET_CHILD_SUBREAPER = 36
 
@@ -150,7 +151,12 @@ class Child:
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
         if watch_exit:
-            threading.Thread(target=lambda: events.put((f'{name}-exit', self.proc.wait())), daemon=True).start()
+            threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        code = self.proc.wait()
+        self.reader.join(SETTLE_EXIT_S)
+        self.events.put((f'{self.name}-exit', code))
 
     def read(self):
         for line in self.proc.stdout:
@@ -219,7 +225,7 @@ class Run:
         self.allowed = os.sched_getaffinity(0)
         self.generator_cpus = self.allowed
         self.stage = 'start'
-        self.playing = self.dead = False
+        self.playing = self.dead = self.exited_before_ready = False
         self.levels = []
         self.current = None
 
@@ -253,9 +259,13 @@ class Run:
             raise Invalid(f'the {self.kind} box did not start the adapter (exit {code})')
         self.dead = True
         reason = f'adapter exited with code {code} before {kind!r}'
-        deadline = time.monotonic() + SETTLE_EXIT_S
         self.loadgen.send(type='abort', reason=reason)
-        while kind != 'ready':
+        if kind == 'ready':
+            self.exited_before_ready = True
+            tail = (self.out / 'adapter.log').read_text(errors='replace').splitlines()[-LOG_TAIL_LINES:]
+            raise Invalid('\n'.join([f'{reason}; adapter.log ends:', *tail]))
+        deadline = time.monotonic() + SETTLE_EXIT_S
+        while True:
             try:
                 source, message = self.events.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
@@ -648,6 +658,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels']),
+        'exited_before_ready': session.exited_before_ready,
         'files_checked': checked, 'drain_error': drain_fault and drain_fault[1], 'stage_reached': session.stage,
         'settle_s': header['settle_ns'] / NS, 'window_s': header['window_ns'] / NS,
         'min_calls': header['min_calls'], 'max_window_s': header['max_window_ns'] / NS,

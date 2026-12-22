@@ -14,6 +14,7 @@ when, pidfile = sys.argv[1], sys.argv[2]
 left = subprocess.Popen(['sleep', '600'], start_new_session=True, stdout=subprocess.DEVNULL)
 open(pidfile, 'w').write(str(left.pid))
 if when == 'before-ready':
+    print('no such luck', file=sys.stderr)
     sys.exit(5)
 server = socket.socket(socket.AF_UNIX)
 server.bind(config['socket'])
@@ -392,6 +393,15 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual(len(report.results(directory)), 1)
         self.assertIn('idle score=None (seed round-1-a has no finished confirm run)', report.summary(directory))
 
+    def test_a_climb_stops_at_once_when_the_adapter_never_starts(self):
+        harness = broken_harness(self.root / 'broken', 'before-ready')
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': []}))
+        directory = self.root / 'climb'
+        score = report.climb_all(harness, 'none', directory, start=2, top=4, bin_dir=self.root / 'bin',
+                                 say=lambda line: None)
+        self.assertIsNone(score['score'])
+        self.assertEqual([one['outcome'] for one in report.results(directory)], ['invalid'])
+
     def test_a_result_of_another_format_is_refused(self):
         for name, result in (('missing', {}), ('different', {'format': run.RESULT_FORMAT + 1})):
             with self.subTest(name):
@@ -426,13 +436,22 @@ class EndToEndTest(unittest.TestCase):
         self.assertFalse((self.root / 'null/state').exists())
         self.assertTrue((self.root / 'null/ledger/calls.ndjson').exists())
 
-    def test_an_adapter_that_dies_fails_the_level_and_leaves_nothing_running(self):
-        for when, stage in (('before-ready', 'start'), ('on-submit', 'level 0')):
-            with self.subTest(when=when):
-                harness = broken_harness(self.root / f'harness-{when}', when)
-                result = self.played(harness, when)
-                self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['stage_reached']),
-                                 ('fail', 0, 'correct', stage))
-                self.assertIn('adapter exited with code', ' '.join(result['reasons']))
+    def test_an_adapter_that_dies_leaves_nothing_running(self):
+        cases = (
+            ('exits before ready', 'before-ready', 0, ('invalid', None, 'start', True)),
+            ('killed for memory before ready', 'before-ready', 1, ('fail', 'memory', 'start', True)),
+            ('exits after ready', 'on-submit', 0, ('fail', 'correct', 'level 0', False)),
+        )
+        for name, when, kills, expected in cases:
+            with self.subTest(name):
+                directory = name.replace(' ', '-')
+                harness = broken_harness(self.root / f'harness-{directory}', when)
+                with mock.patch.object(run.Run, 'oom_kills', lambda session: kills):
+                    result = self.played(harness, directory)
+                self.assertEqual((result['outcome'], result['broke_rule'], result['stage_reached'],
+                                  result['exited_before_ready']), expected)
+                reasons = '\n'.join(result['reasons'])
+                self.assertIn('adapter exited with code', reasons)
+                self.assertEqual('no such luck' in reasons, when == 'before-ready')
                 left = int((Path(harness) / 'left.pid').read_text())
                 self.assertFalse(Path(f'/proc/{left}').exists())

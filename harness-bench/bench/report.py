@@ -45,8 +45,9 @@ def climbed(harness, box_kind, directory, choose, once=False, say=print, **optio
     options['bin_dir'] = options.get('bin_dir') or directory / 'bin'
     name = run.load_manifest(harness)['name']
     while move := choose(held(directory, name, box_kind)):
-        run_levels(harness, *move, box_kind, directory, say, **options)
-        if once:
+        result = run_levels(harness, *move, box_kind, directory, say, **options)
+        never_ready = result['exited_before_ready'] and result['outcome'] == 'invalid'
+        if once or never_ready:
             break
     done = results(directory)
     score = {'harness': name, **climb.score(done), 'official': all(one['official'] for one in done)}
