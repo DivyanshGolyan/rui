@@ -90,10 +90,7 @@ export function report(run: PiImportAll): string[] {
 }
 
 export function json(run: PiImportAll): string {
-	const failed = run.failed.map(({ conversationId, error }) => ({
-		conversationId, error: error instanceof Error ? { ...error, message: error.message } : error,
-	}));
-	return JSON.stringify({ ...run, failed });
+	return JSON.stringify(run, (_key, value: unknown) => value instanceof Error ? { ...value, message: value.message } : value);
 }
 
 function describe(imported: PiConversationImport): string {

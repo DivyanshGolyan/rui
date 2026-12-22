@@ -554,8 +554,15 @@ test("PID-9 the run's report names each conversation, each failure and every rea
 		"2 sealed, 1 still open, 1 failed, skipped entries customKind=2, parts or edits reasoning=1",
 	]);
 	const refused = new RuiRequestError("invocation_error", "source_format_changed", "start again");
-	assert.deepEqual(JSON.parse(json({ ...run, failed: [...run.failed, { conversationId: 5, error: refused }] })).failed, [
-		{ conversationId: 4, error: { message: "the storage stopped" } },
-		{ conversationId: 5, error: { ...JSON.parse(JSON.stringify(refused)), message: refused.message } },
-	]);
+	class Counted extends Error {
+		readonly rows = 7n;
+		toJSON() { return { rows: String(this.rows) }; }
+	}
+	assert.deepEqual(JSON.parse(json({ ...run, failed: [...run.failed, { conversationId: 5, error: refused }, { conversationId: 6, error: new Counted("full") }] })), {
+		...JSON.parse(JSON.stringify(run)), failed: [
+			{ conversationId: 4, error: { message: "the storage stopped" } },
+			{ conversationId: 5, error: { ...JSON.parse(JSON.stringify(refused)), message: refused.message } },
+			{ conversationId: 6, error: { rows: "7" } },
+		],
+	});
 });
