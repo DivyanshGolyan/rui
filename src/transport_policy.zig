@@ -192,7 +192,8 @@ pub fn unansweredWords(finished: TransferOutcome) ?[]const u8 {
 fn answered(finished: Finished) error{InvalidHttpEvidence}!Evidence {
     const status = finished.status orelse return error.InvalidHttpEvidence;
     if (status < 100 or status > 599) return error.InvalidHttpEvidence;
-    const retry = finished.should_retry orelse (status == 408 or status == 429 or status >= 500);
+    const directive = if (status == 401) null else finished.should_retry;
+    const retry = directive orelse (status == 408 or status == 429 or status >= 500);
     return .{
         .disposition = if (status >= 200 and status < 300)
             .success

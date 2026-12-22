@@ -1351,6 +1351,8 @@ test "retry directives override the default for HTTP errors only" {
         .{ .status = 503, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
         .{ .status = 429, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
         .{ .status = 400, .lines = &.{"x-should-retry: true"}, .want = .temporary_http },
+        .{ .status = 401, .lines = &.{"x-should-retry: true"}, .want = .permanent_http },
+        .{ .status = 401, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
         .{ .status = 200, .lines = &.{"x-should-retry: true"}, .want = .success },
         .{ .status = 302, .lines = &.{"x-should-retry: true"}, .want = .permanent_http },
         .{ .status = 503, .lines = &.{"x-should-retry: 0"}, .want = .temporary_http },
