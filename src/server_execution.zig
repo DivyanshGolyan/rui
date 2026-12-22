@@ -748,25 +748,22 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
 }
 
 fn withAuthWorkers(run: *Run, workspace: *Workspace) void {
-    const mcp_sign_ins = run.settings.mcp_servers.scratch != null;
+    const mcp_sign_ins = run.lane_count == 1 and run.settings.mcp_servers.sign_ins != null;
     const provider_sign_ins = run.settings.providers.anySignIn();
-    const auth_worker: ?*AuthWorker = if (provider_sign_ins or mcp_sign_ins) worker: {
-        workspace.auth_worker = .{ .io = run.shared.io };
-        break :worker &workspace.auth_worker;
-    } else null;
-    const auth_thread: ?std.Thread = if (auth_worker) |worker|
-        signal_stack.spawn(.{}, AuthWorker.run, .{worker}) catch |err| {
+    const auth_worker = &workspace.auth_worker;
+    const auth_thread: ?std.Thread = if (provider_sign_ins or mcp_sign_ins) start: {
+        auth_worker.* = .{ .io = run.shared.io };
+        break :start signal_stack.spawn(.{}, AuthWorker.run, .{auth_worker}) catch |err| {
             run.shared.lifecycle.fenceDispatch("authentication worker initialization", err);
             return;
-        }
-    else
-        null;
+        };
+    } else null;
     run.auth_worker = if (provider_sign_ins) auth_worker else null;
     run.sign_in_worker = if (mcp_sign_ins) auth_worker else null;
     defer if (auth_thread) |thread| {
         run.auth_worker = null;
         run.sign_in_worker = null;
-        auth_worker.?.stop(thread);
+        auth_worker.stop(thread);
     };
     withCallRegions(run, workspace);
 }
