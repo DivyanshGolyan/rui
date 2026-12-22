@@ -35,16 +35,20 @@ def used_names(patch, names):
     return {name for name in names if re.search(rf"\b{re.escape(name)}\b", added)}
 
 
+def pr_files(api, repo, number):
+    files = list(pages(api, f"repos/{repo}/pulls/{number}/files?"))
+    if len(files) >= 3000:
+        raise ValueError(f"PR #{number} has at least 3000 files; GitHub's file list may be incomplete")
+    return files, {name for file in files for name in (file["filename"], file.get("previous_filename")) if name}
+
+
 def overlaps(api, repo, branch, paths, removed=frozenset()):
     result = []
     for pr in pages(api, f"repos/{repo}/pulls?state=open"):
         head = pr["head"]
         if head["ref"] == branch and (head["repo"] or {}).get("full_name") == repo:
             continue
-        files = list(pages(api, f"repos/{repo}/pulls/{pr['number']}/files?"))
-        if len(files) >= 3000:
-            raise ValueError(f"PR #{pr['number']} has at least 3000 files; GitHub's file list may be incomplete")
-        their_paths = {name for file in files for name in (file["filename"], file.get("previous_filename")) if name}
+        files, their_paths = pr_files(api, repo, pr["number"])
         shared = sorted(paths & their_paths)
         uses = sorted(set().union(*(used_names(file.get("patch"), removed) for file in files)))
         if shared or uses:

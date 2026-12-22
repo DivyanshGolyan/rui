@@ -4,7 +4,9 @@ import subprocess
 import sys
 
 from conflict_alert import COMMIT, github, pages
+from pr_overlap import pr_files
 from pr_timeline import MAINTAINERS, REPO, instant, review_outcomes
+from strict_paths import STORE_AND_MIGRATIONS, strict
 
 CONTEXT = """
 query($owner:String!, $name:String!) {
@@ -28,7 +30,7 @@ NEXT_STEP = ("Get one GPT-6.3 Astra review in a fresh Rui Session that did not w
              "Use Claude pr-reviewer only if Rui is unreachable. Post with `python3 tests/ci/open_pr.py review` "
              "(docs/agents/landing.md#review-evidence).")
 
-REROLLED = "This head already has findings. Fix them on a new head."
+REROLLED = "This head already has findings. Fix them on a new head or answer eligible findings."
 
 
 def simultaneous(outcomes):
@@ -39,6 +41,10 @@ def verdicts(outcomes):
     return [outcome for outcome in outcomes if outcome["source"] != "receipt"]
 
 
+def unresolved(verdict):
+    return not verdict["clean"] and not verdict.get("answered")
+
+
 def refusal(number, outcomes, ignored=()):
     outcomes = verdicts(outcomes)
     note = "".join(f" Ignored a malformed marker: {message}" for message in ignored)
@@ -47,9 +53,9 @@ def refusal(number, outcomes, ignored=()):
     last = outcomes[-1]
     if simultaneous(outcomes):
         return f"PR #{number} has simultaneous review outcomes. Request a fresh review."
-    if not last["clean"]:
+    if unresolved(last):
         return (f"PR #{number}'s latest review ({last['when']}) has unresolved findings.{note} "
-                "Fix them on a new head. See docs/agents/landing.md#review-evidence.")
+                "Fix them on a new head or answer eligible findings. See docs/agents/landing.md#review-evidence.")
     return None
 
 
@@ -94,25 +100,34 @@ def same_change(api, repo, reviewed, head, base):
 
 
 def rerolled(prior, verdict, head):
-    return verdict["clean"] and any(o["head"] in (verdict["head"], head) and not o["clean"] for o in prior)
+    return verdict["clean"] and any(o["head"] in (verdict["head"], head) and unresolved(o) for o in prior)
 
 
-def reviewer_refusal(api, repo, prior, verdict, head, base):
+def reviewer_refusal(api, repo, number, prior, verdict, head, base):
     if not full_id(verdict["head"]):
         return "Review requires a full commit ID."
     if rerolled(prior, verdict, head):
         return REROLLED
     covered = [verdict]
-    if verdict.get("fixed"):
+    answered = verdict.get("answered")
+    if verdict.get("fixed") or answered:
         last = prior[-1] if prior else None
-        if (not last or simultaneous(prior) or last["source"] != "interim" or last["clean"] or last.get("fixed")
-                or not full_id(last["head"]) or not ancestor(api, repo, last["head"], verdict["head"])):
-            return "--fixed requires a descendant of the immediately preceding posted review with findings."
+        if (not last or simultaneous(prior) or last["source"] != "interim" or not unresolved(last)
+                or last.get("fixed") or not full_id(last["head"])):
+            return "--fixed and --answered must immediately follow a posted review with findings."
+        before, after = last["head"], verdict["head"]
+        covers = answered if before == after else ancestor(api, repo, before, after)
+        if not covers:
+            return "Use a descendant of the reviewed head, or the same head with --answered."
         covered.append(last)
     for each in covered:
         read = each.get("base")
         if not full_id(read) or read != base and fork(api, repo, each["head"], read) != fork(api, repo, each["head"], base):
             return "The reviewed diff differs on the current base. Request a fresh review."
+    if answered:
+        _, paths = pr_files(api, repo, number)
+        if strict(paths, STORE_AND_MIGRATIONS):
+            return "--answered cannot cover Store or migration changes. Fix the findings or get a clean review on a new head."
     return None
 
 
@@ -158,7 +173,7 @@ def checked(number, repo, api, expected_head):
     if rerolled(outcomes[:-1], last, head):
         return f"PR #{number}: {REROLLED}"
     if last["source"] == "interim":
-        if reason := reviewer_refusal(api, repo, outcomes[:-1], last, head, base):
+        if reason := reviewer_refusal(api, repo, number, outcomes[:-1], last, head, base):
             return reason
     elif any(not requested_on_base(comments, instant(e["createdAt"]), instant(last["when"])) for e in pr["timelineItems"]["nodes"]):
         return f"PR #{number}'s base changed. Request a fresh review on the current base."
