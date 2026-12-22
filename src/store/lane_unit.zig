@@ -746,6 +746,12 @@ pub const Unit = struct {
         return may_hold and !u.saving_failure and !u.retained.full();
     }
 
+    fn classifySettlement(finished: bool, fenced: bool, has_cut: bool) Queue.Settlement {
+        if (!finished) return .failed;
+        if (!fenced) return .durable;
+        return if (has_cut) .committed_but_fenced else .failed;
+    }
+
     pub fn advanceGrouped(u: *Unit, may_hold: bool) bool {
         assert(!u.idle());
         const lane = u.lane;
@@ -808,14 +814,10 @@ pub const Unit = struct {
             .done => |outcome| u.group.outcome = outcome,
         };
         const finished = executor.endGroup(u.group);
-        const fenced = lane.host.isFenced();
-        if (finished and (!fenced or u.group.cut != null)) {
-            u.settlement = if (fenced) .committed_but_fenced else .durable;
-            if (u.began and u.work == .bash) u.work.bash.stamp();
-        } else {
+        u.settlement = classifySettlement(finished, lane.host.isFenced(), u.group.cut != null);
+        if (u.settlement == .failed) {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
-            u.settlement = .failed;
-        }
+        } else if (u.began and u.work == .bash) u.work.bash.stamp();
         u.enterPhase(.idle);
         u.retained.resolve(lane, u.lost());
         switch (u.work) {
