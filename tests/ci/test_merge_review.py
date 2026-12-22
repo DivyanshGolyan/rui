@@ -272,11 +272,18 @@ class CoverageTest(unittest.TestCase):
                 self.assertEqual(self.reason() is None, accepted)
 
     def test_a_quoted_verdict_is_not_a_verdict(self):
-        found, clean = posted(REVIEWED, BEFORE, True, base=BASE), posted(HEAD, AFTER, base=BASE)
-        for lead, accepted in (("", True), ("As posted: ", False), ("> ", False), ("```\n", False)):
+        clean = posted(HEAD, AFTER, base=BASE)
+        old, broken = posted(HEAD, BEFORE, True), dict(posted(HEAD, BEFORE), body="<!-- interim-review-state:v1 {} -->")
+        for lead in ("As posted: ", "> ", "```\n"):
             with self.subTest(lead=lead):
-                self.comments = [found, dict(clean, body=lead + clean["body"])]
-                self.assertEqual(self.reason() is None, accepted)
+                self.comments = [posted(REVIEWED, BEFORE, True, base=BASE), dict(clean, body=lead + clean["body"])]
+                self.assertIsNotNone(self.reason())
+                for quoted in (old, broken):
+                    for last in (clean, summary(HEAD)):
+                        self.comments = [dict(quoted, body=lead + quoted["body"]), last]
+                        self.assertIsNone(self.reason())
+        self.comments = [dict(old, body="## Astra review\nP1\n" + old["body"]), clean]
+        self.assertIn("already has findings", self.reason())
 
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
         self.comments = [summary(HEAD)]
