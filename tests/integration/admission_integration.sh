@@ -517,9 +517,10 @@ for name, choice in (("default", None), ("equal", old), ("different", "12345")):
     configure("return-" + name, "--session", session, "--connection", "codex")
     assert saved(session)["compaction_trigger"] == old
     if choice is None:
-        refused = subprocess.run([binary, "session", "configure", "--store", store, "--record", str(pathlib.Path(records) / "wrong-wire.json"), "--key", "wrong-wire", "--session", session, "--connection", "chatgpt"], capture_output=True, text=True)
-        assert refused.returncode != 0 and json.loads(refused.stdout)["answer"]["code"] == "connection_wire_differs", refused.stdout
-        assert saved(session)["compaction_trigger"] == old
+        switched = configure("switch-version", "--session", session, "--connection", "chatgpt")
+        assert switched["answer"]["status"] == "accepted", switched
+        assert saved(session)["connection"] == "chatgpt"
+        assert saved(session)["compaction_trigger"] == str(compaction_trigger("chatgpt", model))
         archived = command("session", "archive", "--store", store, "--record", str(pathlib.Path(records) / "compact-archive.json"), "--key", "compact-archive", "--session", session)
         assert archived["answer"]["status"] == "accepted", archived
         configure("archived-move", "--session", session, "--connection", "openai")
