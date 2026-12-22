@@ -27,7 +27,7 @@ def park(mysql, lane):
             yield
         finally:
             lock.stdin.write('ROLLBACK;\n')
-            lock.stdin.close()
+            host_process.close_stdin(lock)
 
 
 def exercise(mysql, ready, diagnostics, root):
@@ -142,4 +142,5 @@ def main():
 
 
 if __name__ == '__main__':
+    host_process.enter()
     main()
