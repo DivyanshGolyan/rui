@@ -1146,13 +1146,14 @@ pub const Window = struct {
         };
         @memcpy(self.measured.?.space[0..presentation.space.len], presentation.space);
         var used: usize = 0;
+        var pass: Pass = .{};
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.images.count != 0) {
                 self.measured.?.pictured.set(i);
                 self.measured.?.available[i] = Measurement.previews(&entry.images, presentation);
             }
             const start = used;
-            const fold = self.foldFor(i, layout, presentation);
+            const fold = self.foldIn(&pass, i, layout, presentation);
             var offset = entry.offset;
             while (offset < fold.shown_end) {
                 self.line_rows[used] = if (layout.width == 0) 1 else self.lineRows(entry, &fold, layout, offset, presentation);
@@ -1461,7 +1462,7 @@ pub const Window = struct {
     pub fn rowsWith(self: *const Window, visible: Feed.Visible, layout: viewport.Layout, presentation: Presentation) Rows {
         var rows: Rows = .{ .window = self, .layout = layout, .presentation = presentation, .pad = visible.pad, .index = @min(visible.first, self.count), .row = visible.row, .pin = self.pinOf(visible, layout, presentation) };
         if (rows.index == self.count) return rows;
-        rows.fold = self.foldFor(rows.index, layout, presentation);
+        rows.fold = self.foldIn(&rows.pass, rows.index, layout, presentation);
         rows.fold_index = rows.index;
         rows.offset = self.entries[rows.index].offset;
         var line: u32 = 0;
@@ -1482,6 +1483,7 @@ pub const Window = struct {
         used: ?u16 = null,
         fold: Fold = .{ .shown_end = 0 },
         fold_index: ?usize = null,
+        pass: Pass = .{},
         pin: Pin = .{},
         pinned: u2 = 0,
 
@@ -1516,7 +1518,7 @@ pub const Window = struct {
             const window = self.window;
             while (self.index < window.count) {
                 if (self.fold_index != self.index) {
-                    self.fold = window.foldFor(self.index, self.layout, self.presentation);
+                    self.fold = window.foldIn(&self.pass, self.index, self.layout, self.presentation);
                     self.fold_index = self.index;
                 }
                 const entry = window.entries[self.index];
@@ -1562,8 +1564,9 @@ pub const Window = struct {
 
     fn drawRows(self: *const Window, visible: Feed.Visible, window: vaxis.Window, layout: viewport.Layout, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator, projection: ?*viewport.Grid.Projection) !void {
         var row: i32 = @intCast(visible.pad);
+        var pass: Pass = .{};
         for (self.entries[visible.first..self.count], visible.first..) |entry, i| {
-            const fold = self.foldFor(i, layout, presentation);
+            const fold = self.foldIn(&pass, i, layout, presentation);
             var offset = entry.offset;
             var line: u32 = 0;
             while (offset < fold.shown_end) : (line += 1) {
@@ -1713,11 +1716,12 @@ pub const Window = struct {
 
     fn selectionGaps(self: *const Window, range: TextRange, layout: viewport.Layout, presentation: Presentation, storage: *[entry_capacity]TextRange) []const TextRange {
         var count: usize = 0;
+        var pass: Pass = .{};
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.offset >= range.to) break;
             const end = entry.offset + entry.length;
             if (end <= range.from) continue;
-            const fold = self.foldFor(i, layout, presentation);
+            const fold = self.foldIn(&pass, i, layout, presentation);
             const start = fold.sourceEnd(entry);
             if (start >= range.to or start == end) continue;
             if (count != 0 and storage[count - 1].to == start) {
@@ -1878,16 +1882,41 @@ pub const Window = struct {
         }
     };
 
-    fn pieceRole(self: *const Window, index: usize) Role {
-        const head = self.firstOfItem(self.entries[index].key).?;
+    const Pass = struct {
+        runs: tool_fold.Runs = .{},
+        item: ?ItemGroup = null,
+    };
+
+    const ItemGroup = struct { head: usize, group: ?tool_fold.Group };
+
+    fn itemGroup(self: *const Window, pass: *Pass, index: usize) ItemGroup {
+        const key = self.entries[index].key;
+        if (pass.item) |known| if (self.entries[known.head].key.item().order(key.item()) == .eq) return known;
+        const head = self.firstOfItem(key).?;
         const as_item: ItemRows = .{ .window = self, .item = head };
-        if (!self.entries[head].joins_group) return .{ .piece = .{ .in_run = false, .last = true } };
-        const group = tool_fold.groupAround(as_item.rows(), head) orelse return .{ .piece = .{ .in_run = false, .last = true } };
+        const group = if (!self.entries[head].joins_group)
+            null
+        else if (std.meta.eql(as_item.rows().row(head), self.foldRows().row(head)))
+            pass.runs.groupAround(self.foldRows(), head)
+        else
+            tool_fold.groupAround(as_item.rows(), head);
+        pass.item = .{ .head = head, .group = group };
+        return pass.item.?;
+    }
+
+    fn pieceRole(self: *const Window, pass: *Pass, index: usize) Role {
+        const of_item = self.itemGroup(pass, index);
+        const group = of_item.group orelse return .{ .piece = .{ .in_run = false, .last = true } };
         if (!self.groupOpen(self.entries[group.first].key)) return .{ .hidden = group.first };
-        return .{ .piece = .{ .in_run = true, .last = group.last == head } };
+        return .{ .piece = .{ .in_run = true, .last = group.last == of_item.head } };
     }
 
     fn roleOf(self: *const Window, index: usize) Role {
+        var pass: Pass = .{};
+        return self.roleIn(&pass, index);
+    }
+
+    fn roleIn(self: *const Window, pass: *Pass, index: usize) Role {
         const entry = self.entries[index];
         const steps = self.stepsAt(entry.key);
         if (steps == .member or steps == .collapsed) {
@@ -1898,9 +1927,9 @@ pub const Window = struct {
             const base = if (index == 0) range.first_at else self.entries[index - 1].at;
             return .{ .first = .{ .open = steps == .member, .group = .{ .first = index, .last = index, .count = range.count, .seconds = range.last_at -| base } } };
         }
-        if (entry.key.piece != 0) return self.pieceRole(index);
+        if (entry.key.piece != 0) return self.pieceRole(pass, index);
         if (!entry.joins_group) return .plain;
-        const group = tool_fold.groupAround(self.foldRows(), index) orelse return .plain;
+        const group = pass.runs.groupAround(self.foldRows(), index) orelse return .plain;
         const open = self.groupOpen(self.entries[group.first].key);
         if (index == group.first) return .{ .first = .{ .group = group, .open = open } };
         if (!open) return .{ .hidden = group.first };
@@ -1908,8 +1937,13 @@ pub const Window = struct {
     }
 
     fn foldFor(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) Fold {
+        var pass: Pass = .{};
+        return self.foldIn(&pass, index, layout, presentation);
+    }
+
+    fn foldIn(self: *const Window, pass: *Pass, index: usize, layout: viewport.Layout, presentation: Presentation) Fold {
         const entry = self.entries[index];
-        const role = self.roleOf(index);
+        const role = self.roleIn(pass, index);
         const gap = gapFor(self, index, role);
         const end = entry.shownEnd();
         return switch (role) {
@@ -2058,16 +2092,17 @@ pub const Window = struct {
     fn item(self: *const Window, from: ?Key, step: ItemStep) ?Key {
         const start: ?usize = if (step == .newest) null else if (from) |key| self.indexOf(key) else null;
         var index: usize = start orelse self.count;
+        var pass: Pass = .{};
         if (start == null or step == .previous) {
             while (index > 0) {
                 index -= 1;
-                if (self.isItem(index)) return self.entries[index].key;
+                if (self.isItem(&pass, index)) return self.entries[index].key;
             }
             return null;
         }
         while (index + 1 < self.count) {
             index += 1;
-            if (self.isItem(index)) return self.entries[index].key;
+            if (self.isItem(&pass, index)) return self.entries[index].key;
         }
         return null;
     }
@@ -2134,8 +2169,8 @@ pub const Window = struct {
 
     pub const PartLine = struct { offset: usize, index: u32 };
 
-    fn isItem(self: *const Window, index: usize) bool {
-        return switch (self.roleOf(index)) {
+    fn isItem(self: *const Window, pass: *Pass, index: usize) bool {
+        return switch (self.roleIn(pass, index)) {
             .plain, .first, .member => true,
             .hidden, .piece => false,
         };
