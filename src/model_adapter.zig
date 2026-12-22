@@ -6091,6 +6091,8 @@ test "a history memo file that changed on disk is dropped and rebuilt in full" {
         }
         try std.testing.expectEqual(held, try expectMemoRebuildEqual(&setup, binding, &memos, .{}));
     }
+    memos.refresh_s = std.math.maxInt(u32);
+    memos.maintain(std.testing.io, 0);
     try std.testing.expectEqual(@as(u64, heldMemoLength(&memos, session.slice())), memos.bytes);
     memos.deinit(std.testing.io);
     var name_buffer: [64]u8 = undefined;
