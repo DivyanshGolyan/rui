@@ -1350,7 +1350,7 @@ pub const Store = struct {
             return read.answer();
         }
 
-        fn answer(read: *const PreflightRead) MessagePreflight {
+        pub fn answer(read: *const PreflightRead) MessagePreflight {
             if (read.saved != null) return .replay;
             return if (read.found.get()) .fresh else .session_gone;
         }
@@ -1374,7 +1374,7 @@ pub const Store = struct {
         out.* = .{ .workspace = .{ .len = 0 } };
         if (self.lanes().len > 1) {
             var job: LaneRead = .{ .query = .{ .skills = .{ .reading = .{ .session = session, .allocator = allocator }, .out = out } } };
-            defer job.query.skills.reading.deinit();
+            defer job.deinit();
             if (try self.bindToRef(session).post(&job.loan, session)) return out;
         }
         try self.queue().runSettled(readSkillsHeld, self.bindToRef(session), .{ allocator, session, out });
@@ -4416,6 +4416,10 @@ fn mergeReloaded(current: std.EnumArray(Identity, u64), read: std.EnumArray(Iden
 }
 
 pub const LaneRead = struct {
+    pub fn deinit(job: *LaneRead) void {
+        if (job.query == .skills) job.query.skills.reading.deinit();
+    }
+
     pub const AgentsMdQuery = struct {
         workspace: Bounded(workspace_path.max_bytes) = .{ .len = 0 },
         directories: []const [32]u8 = &.{},
@@ -4436,6 +4440,7 @@ pub const LaneRead = struct {
         exists: struct { key: []const u8, saved: command_domain.saved_command.Result = undefined },
         permission: struct { command: *const command_input.PermissionDecisionCommand, target: command_domain.PermissionTarget = null },
         inspect: *reads_domain.Inspection,
+        latest: struct { session: []const u8, list: agents_md_domain.LatestList },
         skills: struct { reading: skills_domain.Reading, out: *SkillsState },
         agents: struct {
             session: []const u8,
@@ -4481,6 +4486,12 @@ pub const LaneRead = struct {
                     },
                     .pending => try read.finish(),
                     else => unreachable,
+                },
+                .latest => |*job| if (ran == null) {
+                    r.readEach(agents_md_domain.latest, .{ .session = job.session }, std.math.maxInt(u64), &job.list);
+                    return .{ .round = .facts };
+                } else {
+                    _ = try job.list.result();
                 },
                 .agents => |*job| {
                     const query = job.query;
@@ -4539,16 +4550,27 @@ pub const LaneLoan = struct {
             };
         }
     };
+    pub const Wake = struct {
+        context: *anyopaque,
+        notify: *const fn (*anyopaque) void,
+    };
     node: std.DoublyLinkedList.Node = .{},
+    wake: ?Wake = null,
     kind: Operation,
     mutation: ?change_ring.Id = null,
     done: std.Io.Event = .unset,
     result: anyerror!void = error.StoreFenced,
 
+    pub fn returned(client: *const LaneLoan) bool {
+        return client.done.isSet();
+    }
+
     fn finish(client: *LaneLoan, io: std.Io, result: anyerror!void) void {
-        std.debug.assert(!client.done.isSet());
+        std.debug.assert(!client.returned());
+        const wake = client.wake;
         client.result = result;
         client.done.set(io);
+        if (wake) |w| w.notify(w.context);
     }
 };
 

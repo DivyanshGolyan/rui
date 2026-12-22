@@ -20,7 +20,11 @@ fn creationReplay(store: *storage.Store, key: []const u8, configuration: *const 
 }
 
 fn creationWorkspace(configuration: *const wire_request.Configuration, inherited: *const protocol.Bounded(protocol.max_workspace_bytes)) []const u8 {
-    return if (configuration.parent.state == .value) inherited.slice() else if (configuration.workspace.state == .value) configuration.workspace.value.slice() else "/";
+    return if (configuration.parent.state == .value) inherited.slice() else rootWorkspace(configuration);
+}
+
+pub fn rootWorkspace(configuration: *const wire_request.Configuration) []const u8 {
+    return if (configuration.workspace.state == .value) configuration.workspace.value.slice() else "/";
 }
 
 pub fn captureInitial(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, workspace: []const u8, home: ?[]const u8) !*const storage.InitialSkills {
@@ -47,9 +51,13 @@ fn initialFromCatalog(allocator: std.mem.Allocator, found: catalog.Catalog) !sto
 
 pub const Capture = storage.CapturedSkill;
 
+pub fn unknownSession() Capture {
+    return .{ .failed = .{ .code = .unknown_session, .bytes = "Rui could not use skills: unknown Session." } };
+}
+
 pub fn capture(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, request: *const protocol.SkillRequest, home: ?[]const u8) !Capture {
     const state = store.readSkills(allocator, session) catch |err| switch (err) {
-        error.SessionNotFound => return .{ .failed = .{ .code = .unknown_session, .bytes = "Rui could not use skills: unknown Session." } },
+        error.SessionNotFound => return unknownSession(),
         else => return err,
     };
     switch (request.operation) {
@@ -66,14 +74,20 @@ pub fn capture(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocato
             return .{ .invocation = bytes };
         },
         .reload => {
-            const found = catalog.discoverWithScratch(allocator, scratch_allocator, io, state.workspace.slice(), home) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .failed = .{ .code = .skills_unavailable, .bytes = try std.fmt.allocPrint(allocator, "Rui could not reload skills: {s}. The previous catalog is unchanged.", .{@errorName(err)}) } },
-            };
-            const agents_md = try agents_md_chain.changed(allocator, scratch_allocator, io, store, session) orelse return .{ .failed = .{ .code = .unknown_session, .bytes = "Rui could not use skills: unknown Session." } };
-            return .{ .reload = .{ .catalog = found, .agents_md = agents_md } };
+            const found = try reloadCatalog(allocator, scratch_allocator, io, state, home);
+            if (found == .failed) return found;
+            const agents_md = try agents_md_chain.changed(allocator, scratch_allocator, io, store, session) orelse return unknownSession();
+            return .{ .reload = .{ .catalog = found.reload.catalog, .agents_md = agents_md } };
         },
     }
+}
+
+pub fn reloadCatalog(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, state: *const storage.Store.SkillsState, home: ?[]const u8) !Capture {
+    const found = catalog.discoverWithScratch(allocator, scratch_allocator, io, state.workspace.slice(), home) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failed = .{ .code = .skills_unavailable, .bytes = try std.fmt.allocPrint(allocator, "Rui could not reload skills: {s}. The previous catalog is unchanged.", .{@errorName(err)}) } },
+    };
+    return .{ .reload = .{ .catalog = found, .agents_md = &.{} } };
 }
 
 fn readFailure(comptime Failure: type, allocator: std.mem.Allocator, name: []const u8, err: anyerror) !Failure {
@@ -137,9 +151,7 @@ pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, s
 
 fn bindAt(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, places: ?[]const []const u8, text: Text) !?storage.MessageCapture {
     const agents_md = try agents_md_chain.unshown(allocator, io, store, session, places, .{}) orelse return null;
-    var any: AnyReference = .{};
-    try eachReference(allocator, io, text, &any);
-    if (!any.found) return with(null, agents_md);
+    if (!try hasReferences(allocator, io, text)) return with(null, agents_md);
     const skills = store.readSkills(allocator, session) catch |err| switch (err) {
         error.SessionNotFound => return null,
         else => return err,
@@ -147,7 +159,7 @@ fn bindAt(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, sessi
     return with(try bind(allocator, io, text, skills.catalog), agents_md);
 }
 
-fn with(skills: ?storage.MessageCapture, agents_md: []const storage.AgentsMdCandidate) ?storage.MessageCapture {
+pub fn with(skills: ?storage.MessageCapture, agents_md: []const storage.AgentsMdCandidate) ?storage.MessageCapture {
     const value = skills orelse return if (agents_md.len == 0) null else .{ .bound = .{ .agents_md = agents_md } };
     return switch (value) {
         .failed => |failed| .{ .failed = .{ .skill = failed.skill, .bound = .{ .agents_md = agents_md } } },
@@ -177,6 +189,12 @@ pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog
 fn bindFailure(allocator: std.mem.Allocator, name: []const u8, err: anyerror) !storage.MessageSkillFailure {
     const failure = try readFailure(storage.MessageSkillFailure, allocator, name, err);
     return .{ .code = failure.code, .bytes = try std.fmt.allocPrint(allocator, "Rui could not read skill {s}: {s}.", .{ name, @errorName(err) }) };
+}
+
+pub fn hasReferences(allocator: std.mem.Allocator, io: std.Io, text: Text) !bool {
+    var any: AnyReference = .{};
+    try eachReference(allocator, io, text, &any);
+    return any.found;
 }
 
 const AnyReference = struct {
