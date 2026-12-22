@@ -81,7 +81,7 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
         else => .{ .failed = provider.listingFailure(err) },
     };
     var result: Result = .{ .listing = listing };
-    if (listing == .failed and (listing.failed == .unauthorized or listing.failed == .refused or listing.failed == .not_found)) return result;
+    if (listing == .failed and listing.failed == .unauthorized) return result;
     if (sample.count == 0) if (namedModel(served.policy)) |named| sample.include(named);
     for (sample.models[0..sample.count]) |*model| {
         var attempts: Attempts = .{ .policy = served.policy, .find = find and served.policy != null };
@@ -441,6 +441,7 @@ test "Draft Test lists models, sends one test request, and reports the provider'
             listing: Listing,
             request: Expected,
             legacy: bool = false,
+            allow: ?[]const []const u8 = null,
             model: []const u8 = "draft-model",
             codec: protocol.Codec = .@"open-responses/1",
         };
@@ -491,6 +492,9 @@ test "Draft Test lists models, sends one test request, and reports the provider'
         .{ .listing_status = 200, .listing_body = "{\"data\":[{\"id\":\"draft-model\"}]}", .request_status = 401, .request_body = "not json", .listing = .available, .request = .{ .rejected = .{ .status = 401, .line = "" } } },
         .{ .listing_status = 200, .listing_body = "{\"data\":[]}", .listing = .empty, .request = .untried },
         .{ .listing_status = 200, .listing_body = "{\"data\":{}}", .listing = .{ .failed = .unreadable }, .request = .untried },
+        .{ .listing_status = 403, .listing_body = "", .listing = .{ .failed = .unauthorized }, .allow = &.{"draft-model"}, .request = .untried },
+        .{ .listing_status = 404, .listing_body = "", .listing = .{ .failed = .not_found }, .allow = &.{ "other-*", "draft-model" }, .request = .accepted },
+        .{ .listing_status = 429, .listing_body = "", .listing = .{ .failed = .refused }, .allow = &.{"draft-model"}, .request = .accepted },
         .{ .listing_status = 403, .listing_body = "private response", .listing = .{ .failed = .unauthorized }, .request = .untried },
         .{ .listing_status = 404, .listing_body = "private response", .listing = .{ .failed = .not_found }, .request = .untried },
         .{ .listing_status = 429, .listing_body = "private response", .listing = .{ .failed = .refused }, .request = .untried },
@@ -509,7 +513,7 @@ test "Draft Test lists models, sends one test request, and reports the provider'
                 .{ .family = .messages, .dialect = .@"anthropic-messages/1", .web_search = false, .path = "/custom" },
             },
             .assign = &.{.{ .models = &.{"alternate-*"}, .family = .messages }},
-            .models = .{ .list = .openai, .allow = null },
+            .models = .{ .list = .openai, .allow = answer.allow },
         };
         var served: providers.Served = .{ .policy = &policy, .formats = .{}, .credential = .none, .list = .openai };
         var urls: [2][2048]u8 = undefined;
