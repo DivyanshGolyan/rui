@@ -6,7 +6,7 @@ Put tests beside the code they exercise and follow the existing style.
 
 - Iterate in Debug with `zig build test-logic-dev -Dtest-filter='<name>'` or `zig build test-native-dev -Dtest-filter='<name>'` for native and Store tests.
 - Verify portable code with `zig build test-logic-only -Dtest-filter='<name>'` in ReleaseSafe, including HTTP and URL suites that Debug skips. Use `zig build test-native` or `zig build test-store` for standard native or Store checks.
-- Run `python3 tests/ci/unit_reach.py touched` for unit and Store tests covering edited functions. Test Python tools with `python3 -m pytest -q tests/ci/<file>`.
+- Leave the unit and Store tests covering edited functions to PR CI. Run `python3 tests/ci/unit_reach.py touched` only to reproduce a failure there: it needs 10 GB. Test Python tools with `python3 -m pytest -q tests/ci/<file>`.
 - Run `python3 tests/ci/prepush.py` on the committed change before finishing. Report relevant skipped checks separately.
 
 Keep worktrees and handoff evidence under a persistent root. See [Preserve worktrees and handoff evidence](docs/agents/durable-worktrees.md).
