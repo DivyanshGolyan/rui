@@ -2086,12 +2086,9 @@ const LineDispatchWait = struct {
 
     fn service(context: *anyopaque) void {
         const self: *LineDispatchWait = @ptrCast(@alignCast(context));
-        defer _ = self.intake.lifecycle.advance(.ending);
-        self.intake.store.settle() catch |err| {
-            self.service_result = err;
-            return;
-        };
+        self.intake.store.settle() catch return;
         self.service_result = passLines(self.intake, 0);
+        _ = self.intake.lifecycle.advance(.ending);
     }
 };
 
