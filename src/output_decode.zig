@@ -580,7 +580,7 @@ const IndexedPlan = struct {
         if (self.planning) return self.retire(self.active);
         for (self.items[self.group..self.opened]) |item| if (item.cursor != item.limit) return error.IncompleteProviderOutput;
         for (self.items[self.group..self.opened]) |item| {
-            _ = try sse.grammar.event(sse.stream, sse.scratch, sse.events[@intCast(item.start)..@intCast(item.end)], sse.events[0..@intCast(item.start)], item.raw);
+            _ = try sse.grammar.event(sse.stream, sse.scratch, sse.events[@intCast(item.start)..@intCast(item.end)], item.start, item.raw);
             sse.whole_start = item.end;
         }
         self.group = self.opened;
@@ -654,7 +654,7 @@ const SseEvents = struct {
                 },
             }
             if (normalized.whole) {
-                _ = try self.grammar.event(self.stream, self.scratch, self.events[@intCast(self.whole_start)..@intCast(self.event_data.length)], self.events[0..@intCast(self.whole_start)], self.raw_start);
+                _ = try self.grammar.event(self.stream, self.scratch, self.events[@intCast(self.whole_start)..@intCast(self.event_data.length)], self.whole_start, self.raw_start);
                 self.whole_start = self.event_data.length;
             }
             if (!normalized.again) break;
@@ -666,7 +666,7 @@ const SseEvents = struct {
         const line = self.first_line;
         if (self.event_data.length + line.len > self.events.len) return error.EventDataScratchExhausted;
         try self.event_data.charge(line.len);
-        switch (try self.grammar.event(self.stream, self.scratch, line, self.events[0..@intCast(self.whole_start)], self.raw_start)) {
+        switch (try self.grammar.event(self.stream, self.scratch, line, self.whole_start, self.raw_start)) {
             .referenced => try self.event_data.writeCharged("", line),
             .unreferenced => self.event_data.uncharge(line.len),
         }
@@ -1113,11 +1113,7 @@ const Pending = struct {
     fn announce(self: *Pending, index: u64, identity: Identity) !void {
         const at = self.find(index) orelse return self.add(index, .{ .added = identity });
         const state = &self.slots[at].state;
-        const known = switch (state.*) {
-            .added => |added| added,
-            .done => |*done| Identity.of(done.data, &done.item, index),
-        };
-        try known.check(identity);
+        if (state.* == .added) try state.added.check(identity);
     }
 
     fn finish(self: *Pending, next: u64, index: u64, done: *const Finish) !bool {
@@ -1177,18 +1173,15 @@ const Grammar = struct {
 
     const Reference = enum { referenced, unreferenced };
 
-    fn event(self: *Grammar, stream: *codecs.Stream, scratch: *codecs.InterpretScratch, data: []const u8, prior: []const u8, raw_start: u64) !Reference {
-        self.base = prior.len;
+    fn event(self: *Grammar, stream: *codecs.Stream, scratch: *codecs.InterpretScratch, data: []const u8, base: u64, raw_start: u64) !Reference {
+        self.base = base;
         const answer = codecs.interpretEvent(stream, scratch, data);
         if (answer.at.stage != .stream) self.rejection.* = .{ .stage = answer.at.stage, .byte_offset = raw_start, .output_index = answer.at.output_index };
         switch (answer.what) {
             .other, .done_marker => return .unreferenced,
             .added => |added| {
                 const index = answer.at.output_index.?;
-                const identity = Pending.Identity.of(data, added, index);
-                if (index < self.transcript.count) {
-                    try identity.check(try finishedIdentity(stream, scratch, prior, index));
-                } else try self.pending.announce(index, identity);
+                if (index >= self.transcript.count) try self.pending.announce(index, .of(data, added, index));
                 return .unreferenced;
             },
             .item => |*item| {
@@ -1206,18 +1199,6 @@ const Grammar = struct {
             .failed => |*failed| return self.fail(data, failed),
         }
         return .referenced;
-    }
-
-    noinline fn finishedIdentity(stream: *const codecs.Stream, scratch: *codecs.InterpretScratch, prior: []const u8, index: u64) !Pending.Identity {
-        var replay = stream.*;
-        var remaining = std.mem.trimStart(u8, prior, " \r\n\t");
-        while (remaining.len != 0) {
-            const data = remaining[0..json.valueEnd(remaining, 0)];
-            const earlier = codecs.interpretEvent(&replay, scratch, data);
-            if (earlier.at.output_index == index and earlier.what == .item) return .of(data, &earlier.what.item, index);
-            remaining = std.mem.trimStart(u8, remaining[data.len..], " \r\n\t");
-        }
-        return error.ContradictoryProviderOutput;
     }
 
     fn supersede(self: *Grammar) !void {
@@ -1257,6 +1238,7 @@ const Grammar = struct {
 
     noinline fn complete(self: *Grammar, data: []const u8, completed: *const codec_abi.Completed) !void {
         for (self.pending.slots[0..self.pending.len]) |slot| if (slot.state == .done) return error.ContradictoryProviderOutput;
+        if (completed.ending == .whole and self.pending.len != 0) return error.UnfinishedProviderOutputItem;
         self.ending = completed.ending;
         if (self.ending == .length_limit and (self.operation == .compaction or self.call_count == 0)) return error.ProviderOutputLimit;
         if (self.item_count == 0) return error.MissingProviderOutputItems;
@@ -1482,7 +1464,7 @@ pub fn recordItemForTesting(metadata: *output_format.OutputMetadataWriter, sourc
         .assistant_response => .assistant_response,
         .compaction => .compaction,
     });
-    _ = try grammar.event(&stream, &testing_interpret.scratch, data, "", 0);
+    _ = try grammar.event(&stream, &testing_interpret.scratch, data, 0, 0);
     if (grammar.item_count != ordinal + 1) return error.TestUnexpectedResult;
     var reader = try output_format.OutputMetadataReader.init(io, file);
     while (try reader.next()) |record| {
@@ -2190,7 +2172,7 @@ test "terminal output agrees with the complete streamed transcript and keeps the
     }
 }
 
-test "pending finishes wait for their index and agree with any announcement" {
+test "pending finishes wait for their index and agree with earlier announcements" {
     const data = testing_item_event ++ "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}";
     var stream: codecs.Stream = undefined;
     codecs.begin(&stream, pinned, .assistant_response);
@@ -2237,10 +2219,10 @@ test "Responses finished items are recorded by output index regardless of arriva
         .{ .events = "a1 a0 d0 d1", .kept = 2 },
         .{ .events = "d1 a1 d0", .kept = 2 },
         .{ .events = "d1 d0 a1", .kept = 2 },
-        .{ .events = "d1 A1 d0", .kept = contradicts },
-        .{ .events = "d1 d0 A1", .kept = contradicts },
-        .{ .events = "d1 K1 d0", .kept = contradicts },
-        .{ .events = "d1 d0 K1", .kept = contradicts },
+        .{ .events = "d1 A1 d0", .kept = 2 },
+        .{ .events = "d1 d0 A1", .kept = 2 },
+        .{ .events = "d1 K1 d0", .kept = 2 },
+        .{ .events = "d1 d0 K1", .kept = 2 },
         .{ .events = "d1 d0", .kept = 2 },
         .{ .events = "a3 d2 d3 a1 d1 d0", .listed = "0123" },
         .{ .events = "d3 d1 d2 d0", .limited = true },
@@ -2284,16 +2266,20 @@ test "Responses finished items are recorded by output index regardless of arriva
         .{ .events = "a0 A1 a2 d0 d1", .limited = true, .kept = contradicts },
         .{ .events = "a0 A1 a2 d0 d1", .listed = "01", .limited = true, .kept = contradicts },
         .{ .events = "a0 A1 a2 d0 d1", .listed = "012", .limited = true, .kept = contradicts },
-        .{ .events = "a1 d0", .kept = 1 },
-        .{ .events = "a0 a2", .kept = error.MissingProviderOutputItems },
+        .{ .events = "d0 a2", .kept = error.UnfinishedProviderOutputItem },
+        .{ .events = "d0 a2", .listed = "0", .kept = error.UnfinishedProviderOutputItem },
+        .{ .events = "a1 d0", .kept = error.UnfinishedProviderOutputItem },
+        .{ .events = "a0 a2", .kept = error.UnfinishedProviderOutputItem },
         .{ .events = "a0 a0 d0", .kept = 1 },
+        .{ .events = "a0 A0 d0", .kept = contradicts },
         .{ .events = "a0 d0 a0", .kept = 1 },
         .{ .events = "a0 a1 d1", .kept = contradicts },
         .{ .events = "A0 d0", .kept = contradicts },
         .{ .events = "a0 A1 d0 d1", .kept = contradicts },
         .{ .events = "a0 K1 d0 d1", .kept = contradicts },
         .{ .events = "a0 A1 a2 d0 d1 d2", .kept = contradicts },
-        .{ .events = "a0 a1 d0", .kept = 1 },
+        .{ .events = "a0 a1 d0", .kept = error.UnfinishedProviderOutputItem },
+        .{ .events = "a0 a1 d0", .listed = "01", .kept = error.UnfinishedProviderOutputItem },
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2335,7 +2321,7 @@ test "Responses finished items are recorded by output index regardless of arriva
     }
 }
 
-test "late announcements still match superseded compaction items" {
+test "late announcements cannot change superseded compaction items" {
     const stream = "data: " ++ testing_item_event ++ "{\"type\":\"compaction\",\"id\":\"a\",\"encrypted_content\":\"first\"}}\n\n" ++
         "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"compaction\",\"id\":\"b\",\"encrypted_content\":\"last\"}}\n\n" ++
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"";
@@ -2343,7 +2329,7 @@ test "late announcements still match superseded compaction items" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     _ = try validateTestingOperation(&tmp, stream ++ "\\u0061" ++ ending, 4096, .compaction);
-    try expectValidationError(error.ContradictoryProviderOutput, validateTestingOperation(&tmp, stream ++ "b" ++ ending, 4096, .compaction));
+    _ = try validateTestingOperation(&tmp, stream ++ "b" ++ ending, 4096, .compaction);
 }
 
 test "a Responses reply may hold 64 items open at once and reuses a finished item's place" {
@@ -2363,14 +2349,15 @@ test "a Responses reply may hold 64 items open at once and reuses a finished ite
         var sse: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer sse.deinit();
         const first = @min(limit, row.count);
-        const steps = [_]struct { event: []const u8, from: usize, to: usize }{
-            .{ .event = "added", .from = 0, .to = first },
+        const steps = [_]struct { event: []const u8, from: usize, to: usize, renamed: ?usize = null }{
+            .{ .event = "added", .from = 0, .to = first, .renamed = row.renamed },
             .{ .event = "done", .from = 0, .to = row.early },
-            .{ .event = "added", .from = first, .to = row.count },
+            .{ .event = "added", .from = first, .to = row.count, .renamed = row.renamed },
             .{ .event = "done", .from = row.early, .to = row.count },
+            .{ .event = "added", .from = 0, .to = row.count, .renamed = row.count - 1 },
         };
         for (steps) |step| for (step.from..step.to) |index| {
-            const name = if (row.renamed == index and step.event[0] == 'a') "other" else "i";
+            const name = if (step.renamed == index) "other" else "i";
             try sse.writer.print("data: {{\"type\":\"response.output_item.{s}\",\"output_index\":{d},\"item\":{{\"type\":\"function_call\",\"id\":\"{s}{d}\",\"name\":\"bash\",\"call_id\":\"c{d}\",\"arguments\":\"{{}}\"}}}}\n\n", .{ step.event, index, name, index, index });
         };
         try sse.writer.writeAll("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n");
@@ -2758,7 +2745,7 @@ test "completion gate saves which requirement failed at the completed event" {
     const done = "data: {\"type\":\"response.output_item.done\",\"output_index\":";
     const completed = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}";
     const cases = [_]struct { anyerror, output_format.ModelOperationKind, []const u8 }{
-        .{ error.MissingAssistantAnswer, .assistant_response, done ++ "0,\"item\":" ++ message ++ "}\n\n" ++
+        .{ error.UnfinishedProviderOutputItem, .assistant_response, done ++ "0,\"item\":" ++ message ++ "}\n\n" ++
             "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":" ++ call ++ "}\n\n" },
         .{ error.MissingProviderOutputItems, .assistant_response, ": keepalive\r\n\r\n" },
         .{ error.MultipleFinalAnswers, .assistant_response, done ++ "0,\"item\":" ++ final ++ "}\r\n\r\n" ++ done ++ "1,\"item\":" ++ final ++ "}\r\n\r\n" },
