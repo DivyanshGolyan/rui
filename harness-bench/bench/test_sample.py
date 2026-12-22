@@ -96,7 +96,7 @@ class SampleTest(unittest.TestCase):
                 'usage_usec': 9, 'user_usec': 5, 'system_usec': 4,
                 'cpu_pressure': {'some_avg10': 1.5, 'some_total_us': 7}, 'io_write_bytes': 15})
 
-    def test_descendants_and_private_memory_of_real_processes(self):
+    def test_descendants_and_own_memory_of_real_processes(self):
         script = 'import subprocess, sys\np = subprocess.Popen(["cat"])\nprint(p.pid, flush=True)\np.wait()\n'
         with subprocess.Popen([sys.executable, '-c', script], stdin=-1, stdout=-1) as proc:
             grandchild = int(proc.stdout.readline())
@@ -105,3 +105,24 @@ class SampleTest(unittest.TestCase):
             self.assertIn(grandchild, found)
             self.assertGreater(sample.rollup(proc.pid)[1], 0)
             proc.stdin.close()
+
+    def test_own_memory_is_the_proportional_anonymous_and_shared_pages(self):
+        text = ('00400000-7ffd0000 ---p 00000000 00:00 0    [rollup]\n'
+                'Rss: 900 kB\nPss: 500 kB\nPss_Anon: 200 kB\nPss_File: 260 kB\nPss_Shmem: 40 kB\n'
+                'Private_Clean: 100 kB\nPrivate_Dirty: 150 kB\n')
+        self.assertEqual(sample.parse_rollup(text), (500 << 10, 240 << 10, 150 << 10))
+
+    def test_memory_shared_after_a_fork_is_counted_once(self):
+        rollup = Path('/proc/self/smaps_rollup')
+        if not rollup.exists() or 'Pss_Anon:' not in rollup.read_text():
+            self.skipTest('smaps_rollup has no Pss_Anon')
+        script = ('import os, sys\nheld = b"x" * (32 << 20)\nchild = os.fork()\n'
+                  'if child:\n    print(child, flush=True)\n'
+                  'sys.stdin.read()\n'
+                  'if child:\n    os.waitpid(child, 0)\n')
+        with subprocess.Popen([sys.executable, '-c', script], stdin=-1, stdout=-1) as proc:
+            child = int(proc.stdout.readline())
+            own = sample.rollup(proc.pid)[1] + sample.rollup(child)[1]
+            proc.stdin.close()
+        self.assertGreaterEqual(own, 32 << 20)
+        self.assertLess(own, 45 << 20)

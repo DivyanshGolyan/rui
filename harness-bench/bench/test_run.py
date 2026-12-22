@@ -66,7 +66,7 @@ class MemoryTest(unittest.TestCase):
     def test_sums_are_peaks_of_one_sample_and_per_agent_excludes_commands_and_cache(self):
         def row(adapter, harness, commands):
             return {'memory_current': 5000, 'memory_peak': 9000,
-                    'private_bytes': {'adapter': adapter, 'harness': harness, 'commands': commands}}
+                    'own_bytes_by_group': {'adapter': adapter, 'harness': harness, 'commands': commands}}
 
         cases = (
             ('no samples', [], (0, 0, 0, 0)),
@@ -280,7 +280,7 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual([level['agents'] for level in result['levels']], [2, 3, 4])
         level = result['levels'][0]
         self.assertGreater(level['memory']['peak_bytes'], 0)
-        self.assertEqual(set(level['memory']['private']), {'adapter', 'harness', 'commands'})
+        self.assertEqual(set(level['memory']['own_bytes_by_group']), {'adapter', 'harness', 'commands'})
         self.assertIn('total', level['cpu_ms_per_call'])
         self.assertFalse((self.root / 'out/state').exists())
 

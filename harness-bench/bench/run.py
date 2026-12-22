@@ -500,12 +500,14 @@ def memory_of(rows, agents, oom_kills, peak_before=0):
     peak = max((row.get('memory_peak', 0) for row in rows), default=0)
     peak = peak if peak > peak_before else sampled
     last = rows[-1] if rows else {}
-    private = {name: {'peak_bytes': max((row['private_bytes'][name] for row in rows), default=0),
-                      'current_bytes': last.get('private_bytes', {}).get(name, 0)} for name in sample.GROUPS}
-    own = max((sum(row['private_bytes'].values()) for row in rows), default=0)
-    harness = max((row['private_bytes']['adapter'] + row['private_bytes']['harness'] for row in rows), default=0)
+    by_group = {name: {'peak_bytes': max((row['own_bytes_by_group'][name] for row in rows), default=0),
+                       'current_bytes': last.get('own_bytes_by_group', {}).get(name, 0)} for name in sample.GROUPS}
+    own = max((sum(row['own_bytes_by_group'].values()) for row in rows), default=0)
+    harness = max((row['own_bytes_by_group']['adapter'] + row['own_bytes_by_group']['harness'] for row in rows),
+                  default=0)
     return {'peak_bytes': peak, 'current_bytes': last.get('memory_current', 0), 'own_bytes': own,
-            'harness_bytes': harness, 'per_agent_bytes': harness // agents, 'private': private, 'oom_kills': oom_kills}
+            'harness_bytes': harness, 'per_agent_bytes': harness // agents, 'own_bytes_by_group': by_group,
+            'oom_kills': oom_kills}
 
 
 def growth(begin, end, key):

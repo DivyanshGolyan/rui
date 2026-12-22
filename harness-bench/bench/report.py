@@ -76,7 +76,7 @@ def level_line(harness, seed, level):
     if delay := level.get('delay_s'):
         words.append('delay_p50/p95/p99=' + '/'.join(f"{delay[q] * 1000:.0f}" for q in ('p50', 'p95', 'p99')) + 'ms')
     if memory := level.get('memory'):
-        sizes = (('harness', memory['harness_bytes']), ('commands', memory['private']['commands']['peak_bytes']),
+        sizes = (('harness', memory['harness_bytes']), ('commands', memory['own_bytes_by_group']['commands']['peak_bytes']),
                  ('total_with_file_cache', memory['peak_bytes']))
         words += [f'{name}={size / (1 << 20):.0f}MiB' for name, size in sizes]
     if cpu := level.get('cpu_ms_per_call'):

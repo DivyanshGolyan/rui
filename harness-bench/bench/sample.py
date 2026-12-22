@@ -124,14 +124,17 @@ def parse_write_bytes(text):
     return sum(int(pair[7:]) for pair in text.split() if pair.startswith('wbytes='))
 
 
+def parse_rollup(text):
+    values = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in text.splitlines()[1:]}
+    own = values.get('Pss_Anon', 0) + values.get('Pss_Shmem', 0)
+    return values.get('Pss', 0), own, values.get('Private_Dirty', 0)
+
+
 def rollup(pid):
     try:
-        text = Path(f'/proc/{pid}/smaps_rollup').read_text()
+        return parse_rollup(Path(f'/proc/{pid}/smaps_rollup').read_text())
     except OSError:
         return 0, 0, 0
-    values = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in text.splitlines()[1:]}
-    dirty = values.get('Private_Dirty', 0)
-    return values.get('Pss', 0), dirty + values.get('Private_Clean', 0), dirty
 
 
 def read_text(path):
@@ -210,7 +213,7 @@ class Sampler:
             memory = {name: [rollup(process.pid) for process in groups[name]] for name in GROUPS}
             usage = row.get('usage_usec')
             row['cpu_s'] = self.cpu.spent(groups, None if usage is None else usage / 1e6)
-            row['private_bytes'] = {name: sum(one[1] for one in memory[name]) for name in GROUPS}
+            row['own_bytes_by_group'] = {name: sum(one[1] for one in memory[name]) for name in GROUPS}
             row['processes'] = {name: len(groups[name]) for name in GROUPS}
             if not self.group:
                 every = [one for name in GROUPS for one in memory[name]]

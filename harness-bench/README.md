@@ -72,7 +72,8 @@ Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.jso
 - `result.json`: `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
   against the plan, delay, settle delay, CPU per model call, memory, disk writes and pressure; then the measured limits,
   host and commit.
-  Going over the memory limit means the kernel killed a process for memory, and published memory is the harness's own,
+  Going over the memory limit means the kernel killed a process for memory, and published memory is the harness's own:
+  what the kernel cannot give back (anonymous and shared memory, a shared page split between its processes),
   without the files Linux caches.
 - `ledger/`: every model call and turn, and each level's rows, from the load generator.
 - `samples.ndjson`: memory, CPU and pressure once a second.
