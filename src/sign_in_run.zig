@@ -19,7 +19,7 @@ pub const Frozen = struct {
     intent: selection.Intent,
     setup: union(enum) {
         account: core.Provider,
-        guided: struct { key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit },
+        openai: struct { key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit },
         anthropic: []const u8,
         recheck: Target,
     },
@@ -27,7 +27,7 @@ pub const Frozen = struct {
     pub fn target(self: Frozen) Target {
         return switch (self.setup) {
             .account => |provider| .{ .provider = provider },
-            .guided => .{ .provider = .openai },
+            .openai => .{ .provider = .openai },
             .anthropic => .anthropic,
             .recheck => |previous| previous,
         };
@@ -35,41 +35,33 @@ pub const Frozen = struct {
 };
 pub const Host = union(landing.Host) { failed: anyerror, pending: Activation, active: Activation };
 pub const Settled = struct { landing: landing.Landing, connected: ?Activation };
-pub const Named = struct {
+pub const Receipt = struct {
     check: host_start.PublicationCheck,
     model: protocol.Bounded(protocol.max_model_bytes),
 
-    pub fn defaults(self: *const Named) @import("preference_document.zig").Edit {
+    pub fn defaults(self: *const Receipt) @import("preference_document.zig").Edit {
         return .{ .provider = .{ .set = self.check.name.slice() }, .model = .{ .set = self.model.slice() } };
     }
 };
 pub const Publication = union(enum) {
-    saved: host_start.Connection,
-    uncertain: @FieldType(host_start.ConnectionSave, "uncertain"),
-    named: Named,
-    unconfirmed: struct { receipt: Named, cause: anyerror },
+    committed: Receipt,
+    unconfirmed: struct { receipt: Receipt, cause: anyerror },
     failed: host_start.ConnectionFailure,
 
-    pub fn guided(result: host_start.ConnectionSave) Publication {
+    pub fn fromHost(result: host_start.ConnectionPublication, model: protocol.Bounded(protocol.max_model_bytes)) !Publication {
         return switch (result) {
-            inline else => |value, tag| @unionInit(Publication, @tagName(tag), value),
-        };
-    }
-
-    pub fn fromNamed(result: host_start.ConnectionPublication, model: protocol.Bounded(protocol.max_model_bytes)) !Publication {
-        return switch (result) {
-            .committed => |check| .{ .named = .{ .check = check, .model = model } },
+            .committed => |check| .{ .committed = .{ .check = check, .model = model } },
             .unconfirmed => |u| .{ .unconfirmed = .{ .receipt = .{ .check = u.check, .model = model }, .cause = u.cause } },
             .failed => |failure| .{ .failed = failure },
             .conflict, .reserved, .unchanged => error.ConnectionSuperseded,
         };
     }
 };
-const Receipt = struct {
+const Saved = struct {
     connection: Publication,
     defaults: ?(anyerror!void) = null,
 
-    fn needsDefaults(self: *const Receipt) bool {
+    fn needsDefaults(self: *const Saved) bool {
         const result = self.defaults orelse return true;
         result catch return true;
         return false;
@@ -80,7 +72,7 @@ pub const Published = struct {
     activation: anyerror!Activation,
     connection: ?Publication = null,
 
-    pub fn receipt(self: *const Published, previous: ?Receipt) Receipt {
+    pub fn receipt(self: *const Published, previous: ?Saved) Saved {
         return .{ .connection = self.connection.?, .defaults = self.defaults orelse if (previous) |last| last.defaults else null };
     }
 
@@ -113,8 +105,8 @@ pub const Published = struct {
     fn landed(self: *const Published, saved: bool) landing.Facts {
         return .{
             .connection = if (self.connection) |connection| switch (connection) {
-                .saved, .named => .saved,
-                .uncertain, .unconfirmed => .uncertain,
+                .committed => .saved,
+                .unconfirmed => .uncertain,
                 .failed => |failure| if (failure.cleanup == null) .failed else .failed_uncleaned,
             } else null,
             .default_failed = self.defaultError() != null,
@@ -136,48 +128,40 @@ pub const Outcome = union(enum) {
 
 pub const Activate = struct {
     intent: selection.Intent,
-    defaults: union(enum) { keep, provider: core.Provider, named: *const Named } = .keep,
+    defaults: union(enum) { keep, provider: core.Provider, named: *const Receipt } = .keep,
     intended: ?*const host_start.Connection = null,
 };
 
 frozen: ?Frozen = null,
-saved: ?Receipt = null,
+saved: ?Saved = null,
 outcome: ?Outcome = null,
 
-pub fn savedConnection(self: *const @This()) ?*const host_start.Connection {
-    if (self.saved) |*saved_| return switch (saved_.connection) {
-        .saved => &saved_.connection.saved,
-        .uncertain => &saved_.connection.uncertain.connection,
-        .named, .unconfirmed, .failed => null,
-    };
-    return null;
-}
-
-pub fn namedReceipt(self: *const @This()) ?*const Named {
-    return switch ((self.saved orelse return null).connection) {
-        .named => &self.saved.?.connection.named,
-        .unconfirmed => &self.saved.?.connection.unconfirmed.receipt,
-        else => null,
+pub fn savedReceipt(self: *const @This()) ?*const Receipt {
+    const publication = if (self.saved) |*last| &last.connection else return null;
+    return switch (publication.*) {
+        .committed => &publication.committed,
+        .unconfirmed => &publication.unconfirmed.receipt,
+        .failed => null,
     };
 }
 
 pub fn activationPlan(self: *const @This(), connection: *const ?Publication, frozen_: Frozen) ?Activate {
+    const committed = if (connection.*) |*publication| switch (publication.*) {
+        .committed => &publication.committed,
+        .unconfirmed, .failed => return null,
+    } else null;
     var plan: Activate = .{ .intent = frozen_.intent };
     switch (frozen_.target()) {
         .anthropic => {
-            const receipt = switch (connection.* orelse return null) {
-                .named => &connection.*.?.named,
-                else => return null,
-            };
+            const receipt = committed orelse return null;
+            if (receipt.check.intended != null) return null;
             plan.intent.provider = receipt.check.name.slice();
             plan.intent.model = receipt.model.slice();
             if (frozen_.set_default and (self.saved == null or self.saved.?.needsDefaults())) plan.defaults = .{ .named = receipt };
         },
         .provider => |provider| {
-            if (connection.*) |*publication| {
-                if (publication.* != .saved) return null;
-                plan.intended = &publication.saved;
-            } else if (provider == .openai) plan.intended = self.savedConnection();
+            const receipt = committed orelse if (provider == .openai) self.savedReceipt() else null;
+            if (receipt) |saved_| plan.intended = if (saved_.check.intended) |*pair| pair else return null;
             if (frozen_.set_default and provider != .openai) plan.defaults = .{ .provider = provider };
         },
     }
@@ -200,18 +184,23 @@ test "a finished attempt is cancelled only when an interrupted sign-in was cance
     }
 }
 
+const openai_receipt: Receipt = .{
+    .check = .{ .name = @import("provider_route.zig").nameOf(.openai), .expected = .{ .entry = @splat(2) }, .intended = .{} },
+    .model = .{},
+};
+
 test "a published sign-in activates its saved connection, an OpenAI sign-in reuses the run's saved one, and only an unsaved connection stops it" {
-    const reused: @This() = .{ .saved = .{ .connection = .{ .uncertain = .{ .connection = .{}, .cause = error.InputOutput } } } };
+    const reused: @This() = .{ .saved = .{ .connection = .{ .unconfirmed = .{ .receipt = openai_receipt, .cause = error.InputOutput } } } };
     const fresh: @This() = .{};
     const Want = enum { inactive, published, reused, none };
     const Run = @This();
     const Row = struct { run: *const Run, connection: ?Publication, provider: core.Provider, want: Want, save_defaults: bool = false };
     const rows = [_]Row{
-        .{ .run = &fresh, .connection = .{ .uncertain = .{ .connection = .{}, .cause = error.InputOutput } }, .provider = .openai, .want = .inactive },
+        .{ .run = &fresh, .connection = .{ .unconfirmed = .{ .receipt = openai_receipt, .cause = error.InputOutput } }, .provider = .openai, .want = .inactive },
         .{ .run = &fresh, .connection = .{ .failed = .{ .cause = error.AccessDenied } }, .provider = .openai, .want = .inactive },
         .{ .run = &reused, .connection = .{ .failed = .{ .cause = error.AccessDenied } }, .provider = .openai, .want = .inactive },
-        .{ .run = &reused, .connection = .{ .saved = .{} }, .provider = .openai, .want = .published },
-        .{ .run = &fresh, .connection = .{ .saved = .{} }, .provider = .chatgpt, .want = .published, .save_defaults = true },
+        .{ .run = &reused, .connection = .{ .committed = openai_receipt }, .provider = .openai, .want = .published },
+        .{ .run = &fresh, .connection = .{ .committed = openai_receipt }, .provider = .chatgpt, .want = .published, .save_defaults = true },
         .{ .run = &reused, .connection = null, .provider = .openai, .want = .reused },
         .{ .run = &fresh, .connection = null, .provider = .openai, .want = .none },
         .{ .run = &reused, .connection = null, .provider = .chatgpt, .want = .none, .save_defaults = true },
@@ -226,18 +215,24 @@ test "a published sign-in activates its saved connection, an OpenAI sign-in reus
         try std.testing.expectEqual(entry == .onboarding and row.save_defaults, plan.?.defaults == .provider);
         switch (row.want) {
             .inactive => unreachable,
-            .published => try std.testing.expectEqual(&row.connection.?.saved, plan.?.intended.?),
-            .reused => try std.testing.expectEqual(row.run.savedConnection().?, plan.?.intended.?),
+            .published => try std.testing.expectEqual(&row.connection.?.committed.check.intended.?, plan.?.intended.?),
+            .reused => try std.testing.expectEqual(&row.run.savedReceipt().?.check.intended.?, plan.?.intended.?),
             .none => try std.testing.expectEqual(null, plan.?.intended),
         }
     };
 }
 
+test "a refused edit or missing or replaced connection asks sign-in to reload" {
+    for ([_]host_start.ConnectionPublication{ .reserved, .unchanged, .{ .conflict = null }, .{ .conflict = @as(host_start.SavedRevision, @splat(1)) } }) |answer| {
+        try std.testing.expectError(error.ConnectionSuperseded, Publication.fromHost(answer, .{}));
+    }
+}
+
 test "a failed save leaves no connection to reuse" {
-    var run: @This() = .{ .saved = .{ .connection = .{ .saved = .{} } } };
-    try std.testing.expect(run.savedConnection() != null);
+    var run: @This() = .{ .saved = .{ .connection = .{ .committed = openai_receipt } } };
+    try std.testing.expect(run.savedReceipt() != null);
     run.saved = .{ .connection = .{ .failed = .{ .cause = error.AccessDenied } } };
-    try std.testing.expect(run.savedConnection() == null);
+    try std.testing.expect(run.savedReceipt() == null);
 }
 
 test "a published sign-in reads its connection, default and Host as the facts its landing judges" {
@@ -252,8 +247,8 @@ test "a published sign-in reads its connection, default and Host as the facts it
         .{ .published = .{ .defaults = {}, .activation = pending }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .pending, .saved = false } },
         .{ .published = .{ .defaults = {}, .activation = refused }, .saved = false, .want = .{ .connection = null, .default_failed = false, .host = .failed, .saved = false }, .cause = error.HostStartupFailed },
         .{ .published = .{ .defaults = error.AccessDenied, .activation = error.HostReadinessUnconfirmed }, .saved = false, .want = .{ .connection = null, .default_failed = true, .host = .failed, .saved = false }, .cause = error.HostReadinessUnconfirmed },
-        .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .saved = .{} } }, .saved = false, .want = .{ .connection = .saved, .default_failed = false, .host = .active, .saved = false } },
-        .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .uncertain = .{ .connection = .{}, .cause = error.InputOutput } } }, .saved = false, .want = .{ .connection = .uncertain, .default_failed = false, .host = .failed, .saved = false }, .cause = error.ConnectionNotActive },
+        .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .committed = openai_receipt } }, .saved = false, .want = .{ .connection = .saved, .default_failed = false, .host = .active, .saved = false } },
+        .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .unconfirmed = .{ .receipt = openai_receipt, .cause = error.InputOutput } } }, .saved = false, .want = .{ .connection = .uncertain, .default_failed = false, .host = .failed, .saved = false }, .cause = error.ConnectionNotActive },
         .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.AccessDenied } } }, .saved = false, .want = .{ .connection = .failed, .default_failed = false, .host = .failed, .saved = false }, .cause = error.ConnectionNotActive },
         .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.AccessDenied, .cleanup = .{ .cause = error.InputOutput, .key_file = .{} } } } }, .saved = false, .want = .{ .connection = .failed_uncleaned, .default_failed = false, .host = .failed, .saved = false }, .cause = error.ConnectionNotActive },
     };
@@ -281,8 +276,8 @@ test "a published sign-in hands on the active Host's activation, marked with the
         .{ .published = .{ .defaults = {}, .activation = serving }, .connected = true },
         .{ .published = .{ .defaults = error.AccessDenied, .activation = serving }, .connected = true, .default_failed = true },
         .{ .published = .{ .defaults = {}, .activation = started }, .connected = true, .launched = true },
-        .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .saved = .{} } }, .connected = true },
-        .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .uncertain = .{ .connection = .{}, .cause = error.InputOutput } } }, .connected = false },
+        .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .committed = openai_receipt } }, .connected = true },
+        .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .unconfirmed = .{ .receipt = openai_receipt, .cause = error.InputOutput } } }, .connected = false },
         .{ .published = .{ .defaults = {}, .activation = serving, .connection = .{ .failed = .{ .cause = error.AccessDenied } } }, .connected = false },
         .{ .published = .{ .defaults = {}, .activation = pending }, .connected = false },
         .{ .published = .{ .defaults = {}, .activation = refused }, .connected = false },
@@ -299,14 +294,14 @@ test "a published sign-in hands on the active Host's activation, marked with the
     }
 }
 
-test "named sign-in activates only confirmed publications and rechecks without rewriting defaults" {
+test "Anthropic sign-in activates only confirmed publications and rechecks without rewriting defaults" {
     const check: host_start.PublicationCheck = .{ .name = @import("connection.zig").Name.parse("anthropic").?, .expected = .{ .entry = @splat(1) } };
     var model: protocol.Bounded(protocol.max_model_bytes) = .{};
     try model.set("claude-local");
     var run: @This() = .{};
-    const failed: ?Publication = try Publication.fromNamed(.{ .failed = .{ .cause = error.AccessDenied } }, model);
-    const pending: ?Publication = try Publication.fromNamed(.{ .unconfirmed = .{ .check = check, .cause = error.InputOutput } }, model);
-    const committed: ?Publication = try Publication.fromNamed(.{ .committed = check }, model);
+    const failed: ?Publication = try Publication.fromHost(.{ .failed = .{ .cause = error.AccessDenied } }, model);
+    const pending: ?Publication = try Publication.fromHost(.{ .unconfirmed = .{ .check = check, .cause = error.InputOutput } }, model);
+    const committed: ?Publication = try Publication.fromHost(.{ .committed = check }, model);
     const named: Frozen = .{ .setup = .{ .anthropic = "synthetic" }, .intent = .{ .store = "local" } };
     const add: Frozen = .{ .setup = .{ .recheck = .anthropic }, .intent = .{}, .set_default = false };
     const plan = run.activationPlan(&committed, named).?;
@@ -320,7 +315,7 @@ test "named sign-in activates only confirmed publications and rechecks without r
     const outcome = Outcome.ended(.{ .connection = pending, .defaults = null, .activation = error.ConnectionNotActive }, true);
     try std.testing.expect(outcome.published.settled(false).landing.keep_connection);
     run.saved = outcome.published.receipt(null);
-    try std.testing.expectEqualStrings("claude-local", run.namedReceipt().?.model.slice());
+    try std.testing.expectEqualStrings("claude-local", run.savedReceipt().?.model.slice());
     try std.testing.expect(run.activationPlan(&committed, named).?.defaults == .named);
     try std.testing.expect(run.activationPlan(&committed, add).?.defaults == .keep);
     const active: Activation = .{ .binding = .{}, .store = .{} };
@@ -333,7 +328,7 @@ test "named sign-in activates only confirmed publications and rechecks without r
                 const recheck: Published = .{ .connection = publication, .defaults = null, .activation = activation };
                 const settled = recheck.settled(true);
                 try std.testing.expect(settled.landing.keep_connection);
-                try std.testing.expectEqual(publication.? == .named and recheck.host() == .active, settled.connected != null);
+                try std.testing.expectEqual(publication.? == .committed and recheck.host() == .active, settled.connected != null);
                 run.saved = recheck.receipt(run.saved);
                 try std.testing.expectEqual(defaults, run.saved.?.defaults);
                 try std.testing.expectEqual(retry, run.activationPlan(&committed, named).?.defaults == .named);
