@@ -600,10 +600,6 @@ pub const Task = struct {
 
 pub const max_task_id_bytes = 256;
 
-pub fn readCall(result: []const u8) Invalid!Reply {
-    return callReply(.whole(result));
-}
-
 fn callReply(object: Object) Invalid!Reply {
     return switch (try resultType(object)) {
         .complete => .{ .complete = try callResult(object) },
@@ -895,28 +891,28 @@ test "a tool lists the same with or without a readOnlyHint" {
 }
 
 test "a tools/call result carries content, structured content and isError" {
-    const done = (try readCall("{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"72F\"}],\"structuredContent\":{\"t\":72},\"isError\":false}")).complete;
+    const done = (try callReply(.whole("{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"72F\"}],\"structuredContent\":{\"t\":72},\"isError\":false}"))).complete;
     try std.testing.expect(!done.is_error);
     try std.testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"72F\"}]", done.content);
     try std.testing.expectEqualStrings("{\"t\":72}", done.structured.?);
-    const failed = (try readCall("{\"content\":[{\"type\":\"text\",\"text\":\"no such city\"}],\"isError\":true}")).complete;
+    const failed = (try callReply(.whole("{\"content\":[{\"type\":\"text\",\"text\":\"no such city\"}],\"isError\":true}"))).complete;
     try std.testing.expect(failed.is_error);
     try std.testing.expectEqual(null, failed.structured);
-    const bare = (try readCall("{\"structuredContent\":[1,2]}")).complete;
+    const bare = (try callReply(.whole("{\"structuredContent\":[1,2]}"))).complete;
     try std.testing.expectEqualStrings("[]", bare.content);
-    try std.testing.expectError(error.UnknownResultType, readCall("{\"resultType\":\"later\"}"));
-    try std.testing.expectError(error.InvalidResult, readCall("{\"content\":\"text\"}"));
-    try std.testing.expectError(error.InvalidResult, readCall("{\"content\":[],\"isError\":1}"));
+    try std.testing.expectError(error.UnknownResultType, callReply(.whole("{\"resultType\":\"later\"}")));
+    try std.testing.expectError(error.InvalidResult, callReply(.whole("{\"content\":\"text\"}")));
+    try std.testing.expectError(error.InvalidResult, callReply(.whole("{\"content\":[],\"isError\":1}")));
 }
 
 test "a tools/call result that asks questions keeps its requests and opaque state" {
-    const both = (try readCall("{\"resultType\":\"input_required\",\"inputRequests\":{\"ok\":{\"method\":\"elicitation/create\",\"params\":{}}},\"requestState\":\"s\\u0031\"}")).input_required;
+    const both = (try callReply(.whole("{\"resultType\":\"input_required\",\"inputRequests\":{\"ok\":{\"method\":\"elicitation/create\",\"params\":{}}},\"requestState\":\"s\\u0031\"}"))).input_required;
     try std.testing.expectEqualStrings("{\"ok\":{\"method\":\"elicitation/create\",\"params\":{}}}", both.requests.?);
     try std.testing.expectEqualStrings("s\\u0031", both.request_state.?);
-    const state_only = (try readCall("{\"resultType\":\"input_required\",\"requestState\":\"retry\"}")).input_required;
+    const state_only = (try callReply(.whole("{\"resultType\":\"input_required\",\"requestState\":\"retry\"}"))).input_required;
     try std.testing.expectEqual(null, state_only.requests);
     try std.testing.expectEqualStrings("retry", state_only.request_state.?);
-    const requests_only = (try readCall("{\"resultType\":\"input_required\",\"inputRequests\":{}}")).input_required;
+    const requests_only = (try callReply(.whole("{\"resultType\":\"input_required\",\"inputRequests\":{}}"))).input_required;
     try std.testing.expectEqualStrings("{}", requests_only.requests.?);
     try std.testing.expectEqual(null, requests_only.request_state);
 
@@ -927,7 +923,7 @@ test "a tools/call result that asks questions keeps its requests and opaque stat
         "{\"resultType\":\"input_required\",\"requestState\":{}}",
         "{\"resultType\":\"input_required\",\"inputRequests\":{},\"requestState\":7}",
     };
-    for (malformed) |bytes| try std.testing.expectError(error.InvalidResult, readCall(bytes));
+    for (malformed) |bytes| try std.testing.expectError(error.InvalidResult, callReply(.whole(bytes)));
 }
 
 test "a tools/call result that starts a server task reads as its handle" {
@@ -938,12 +934,12 @@ test "a tools/call result that starts a server task reads as its handle" {
         .{ "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"failed\",\"ttlMs\":18446744073709551615}", .{ .id = "t", .status = .failed, .ttl_ms = std.math.maxInt(u64), .poll_interval_ms = null } },
         .{ "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"cancelled\",\"ttlMs\":1}", .{ .id = "t", .status = .cancelled, .ttl_ms = 1, .poll_interval_ms = null } },
     };
-    for (cases) |case| try std.testing.expectEqualDeep(case[1], (try readCall(case[0])).task);
+    for (cases) |case| try std.testing.expectEqualDeep(case[1], (try callReply(.whole(case[0]))).task);
 
     const longest = "{\"resultType\":\"task\",\"taskId\":\"" ++ &@as([max_task_id_bytes]u8, @splat('x')) ++ "\",\"status\":\"working\",\"ttlMs\":1}";
-    try std.testing.expectEqual(max_task_id_bytes, (try readCall(longest)).task.id.len);
+    try std.testing.expectEqual(max_task_id_bytes, (try callReply(.whole(longest))).task.id.len);
     const over = "{\"resultType\":\"task\",\"taskId\":\"" ++ &@as([max_task_id_bytes + 1]u8, @splat('x')) ++ "\",\"status\":\"working\",\"ttlMs\":1}";
-    try std.testing.expectError(error.InvalidResult, readCall(over));
+    try std.testing.expectError(error.InvalidResult, callReply(.whole(over)));
 
     const malformed = [_][]const u8{
         "{\"resultType\":\"task\",\"status\":\"working\",\"ttlMs\":1}",
@@ -960,7 +956,7 @@ test "a tools/call result that starts a server task reads as its handle" {
         "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":1,\"pollIntervalMs\":null}",
         "{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":1,\"pollIntervalMs\":1e3}",
     };
-    for (malformed) |bytes| try std.testing.expectError(error.InvalidResult, readCall(bytes));
+    for (malformed) |bytes| try std.testing.expectError(error.InvalidResult, callReply(.whole(bytes)));
 }
 
 test "a tools/call answer with questions ends indeterminate, and a task answer is the server's task" {

@@ -507,7 +507,7 @@ test "MCP missing tools distinguish empty servers from saved copies without gues
     const host_tool_set = try publish(memory.allocator(), memory.allocator(), null, &.{ .{ .server = "notes", .listed = null }, .{ .server = "other", .listed = null } }, &report);
     var buffer: [tools.HostToolSet.max_refusal_message_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try host_tool_set.writeMissingTool("lookup", &writer);
+    try host_tool_set.missingTool("lookup").write(&writer);
     try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool; MCP servers notes, other are unavailable and may provide it", writer.buffered());
 }
 
@@ -525,7 +525,7 @@ test "MCP missing tools eight maximum length names fit the request and start_age
     const tool = @as([@import("../tool_name.zig").max_bytes]u8, @splat('z'));
     var buffer: [tools.HostToolSet.max_refusal_message_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try host_tool_set.writeMissingTool(&tool, &writer);
+    try host_tool_set.missingTool(&tool).write(&writer);
     try writer.writeAll(" (mcp_server_unavailable). Nothing was started.");
     for (names) |name| try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), &name) != null);
 }

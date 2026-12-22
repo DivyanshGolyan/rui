@@ -320,10 +320,24 @@ func (p *proc) wait() int {
 type session struct {
 	run, nul *proc
 	out      string
+	seeding  msg
 	started  msg
 }
 
-func startSession(t *testing.T, planDir, fault string) *session {
+func startSession(t *testing.T, planDir, fault string, nullArgs ...string) *session {
+	t.Helper()
+	s := goSession(t, planDir, fault, nullArgs...)
+	s.started = s.run.next()
+	if s.started.typ() == "seeding" {
+		s.seeding, s.started = s.started, s.run.next()
+	}
+	if s.started.typ() != "started" {
+		s.run.failf("got %v, want a started message", s.started)
+	}
+	return s
+}
+
+func goSession(t *testing.T, planDir, fault string, nullArgs ...string) *session {
 	t.Helper()
 	out := t.TempDir()
 	run := start(t, "run", "--plan", planDir, "--harness", nullHarness(t), "--out", out)
@@ -341,13 +355,13 @@ func startSession(t *testing.T, planDir, fault string) *session {
 	if fault != "" {
 		args = append(args, "--fault", fault)
 	}
-	nul := start(t, "null", args...)
+	nul := start(t, "null", append(args, nullArgs...)...)
 	nul.expect("ready")
 
 	run.send(map[string]any{"type": "attach", "users": map[string]any{"socket": sock}})
 	run.expect("prepared")
 	run.send(map[string]any{"type": "go"})
-	return &session{run: run, nul: nul, out: out, started: run.expect("started")}
+	return &session{run: run, nul: nul, out: out}
 }
 
 func (s *session) finishOK(t *testing.T) msg {
@@ -383,9 +397,15 @@ type runFile struct {
 		Verdict string   `json:"verdict"`
 		Reasons []string `json:"reasons"`
 	} `json:"health"`
+	Levels []map[string]any `json:"levels"`
 }
 
 type callRow struct {
+	History    bool    `json:"history"`
+	ResponseID string  `json:"response_id"`
+	DueNs      int64   `json:"due_ns"`
+	DoneDueNs  int64   `json:"done_due_ns"`
+	Done       string  `json:"done_outcome"`
 	Agent      int     `json:"agent"`
 	Turn       int     `json:"turn"`
 	Call       int     `json:"call"`
@@ -398,9 +418,12 @@ type callRow struct {
 }
 
 type userRow struct {
-	Agent int   `json:"agent"`
-	Turn  int   `json:"turn"`
-	DueNs int64 `json:"due_ns"`
+	Agent      int   `json:"agent"`
+	Turn       int   `json:"turn"`
+	DueNs      int64 `json:"due_ns"`
+	AcceptedNs int64 `json:"accepted_ns"`
+	SettledNs  int64 `json:"settled_ns"`
+	History    bool  `json:"history"`
 }
 
 func readRunFile(t *testing.T, out string) runFile {
@@ -584,18 +607,18 @@ func reduceWithPython(t *testing.T, runPath, callsPath string) {
 	if err != nil {
 		t.Skip("python3 is missing")
 	}
-	ci, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "tests", "ci"))
+	bench, err := filepath.Abs(filepath.Join("..", "..", ".."))
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(py, "-c", reduceScript, runPath, callsPath)
-	cmd.Dir = ci
+	cmd.Dir = bench
 	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("mixed_workload.reduce: %v\n%s", err, stderr.String())
+		t.Fatalf("bench.ledger.reduce: %v\n%s", err, stderr.String())
 	}
 	var res struct {
 		Calls int `json:"calls"`
@@ -609,13 +632,13 @@ func reduceWithPython(t *testing.T, runPath, callsPath string) {
 }
 
 const reduceScript = `import json, sys
-import mixed_workload
+from bench import ledger
 
 with open(sys.argv[1], encoding="utf-8") as f:
     run = json.load(f)
 with open(sys.argv[2], encoding="utf-8") as f:
     calls = [json.loads(line) for line in f if line.strip()]
-print(json.dumps(mixed_workload.reduce(run, calls), sort_keys=True))
+print(json.dumps(ledger.reduce(run, calls), sort_keys=True))
 `
 
 func TestFaultCases(t *testing.T) {

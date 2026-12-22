@@ -17,6 +17,8 @@ var faultNames = map[string]bool{
 	"retry":          true,
 	"stall-reader":   true,
 	"drop-agent":     true,
+	"settle-failed":  true,
+	"no-settle":      true,
 }
 
 func parseFault(s string) (fault, error) {

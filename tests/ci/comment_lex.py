@@ -118,17 +118,6 @@ def directive(language, comment):
     return None
 
 
-def without_comments(language: str, source: str) -> str:
-    kept = []
-    position = 0
-    for start, end in sorted(_cut(source, span.start, span.end) for span in _spans(language, source)):
-        if start > position:
-            kept.append(source[position:start])
-        position = max(position, end)
-    kept.append(source[position:])
-    return "".join(kept)
-
-
 def _spans(language: str, source: str) -> list[_Span]:
     scan = SCANNERS.get(language)
     if scan is None:
@@ -492,18 +481,6 @@ def _joins(language, head, piece):
     return (head.group is not None and head.group == piece.group and not head.trailing and not piece.trailing
             and head.end + 1 == piece.line and "line_one" not in head.facts | piece.facts
             and directive(language, head) is None and directive(language, piece) is None)
-
-
-def _cut(text, start, end):
-    line_start = text.rfind("\n", 0, start) + 1
-    line_end = text.find("\n", end)
-    if line_end < 0:
-        line_end = len(text)
-    if not text[line_start:start].strip() and not text[end:line_end].strip():
-        return line_start, min(line_end + 1, len(text))
-    while start > line_start and text[start - 1] in " \t":
-        start -= 1
-    return start, end
 
 
 def _line_starts(source):

@@ -71,14 +71,14 @@ type hostReply struct {
 	} `json:"answer"`
 }
 
-func (r *rui) Prepare(agents int) error {
-	sessions := make([]string, agents)
+func (r *rui) Open(from, to int) error {
+	sessions := make([]string, to-from)
 	var (
 		mu    sync.Mutex
 		wg    sync.WaitGroup
 		first error
 	)
-	for i := range agents {
+	for i := from; i < to; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -97,7 +97,7 @@ func (r *rui) Prepare(agents int) error {
 				}
 				return
 			}
-			sessions[i] = session
+			sessions[i-from] = session
 		}()
 	}
 	wg.Wait()
@@ -105,7 +105,7 @@ func (r *rui) Prepare(agents int) error {
 		return first
 	}
 	r.mu.Lock()
-	r.sessions = sessions
+	r.sessions = append(r.sessions[:from], sessions...)
 	r.mu.Unlock()
 	return nil
 }

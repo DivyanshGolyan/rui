@@ -47,6 +47,17 @@ func resultItem(callID string) functionOutputItem {
 	return functionOutputItem{Type: "function_call_output", CallID: callID, Output: bashOutput}
 }
 
+func buildRequest(preamble string, items []any, skipResult bool) ([]byte, error) {
+	var tr transcript
+	developer := message{Role: "developer", Content: []inputText{{Type: "input_text", Text: preamble}}}
+	for _, item := range append([]any{developer}, items...) {
+		if err := tr.add(item); err != nil {
+			return nil, err
+		}
+	}
+	return tr.request(skipResult)
+}
+
 func TestBuildRequest(t *testing.T) {
 	const preamble = "preamble"
 	call1 := json.RawMessage(bashCall)
@@ -135,8 +146,8 @@ func TestBuildRequestSizes(t *testing.T) {
 	for i, size := range sizes {
 		callID := fmt.Sprintf("r%d-call", i+1)
 		transcript = append(transcript, json.RawMessage(fmt.Sprintf(`{"type":"function_call","name":"Bash","call_id":%q,"arguments":"{\"cmd\":\"true\"}"}`, callID)))
-		transcript = append(transcript, functionOutputItem{Type: "function_call_output", CallID: callID, Output: outputFor(size)})
-		outputs = append(outputs, outputFor(size))
+		transcript = append(transcript, functionOutputItem{Type: "function_call_output", CallID: callID, Output: outputFor("", size)})
+		outputs = append(outputs, outputFor("", size))
 		body, err := buildRequest("preamble", transcript, false)
 		if err != nil {
 			t.Fatalf("buildRequest with %d calls: error %v", len(outputs), err)

@@ -136,19 +136,24 @@ pub const EventData = struct {
     charged: u64 = 0,
 
     pub fn init(self: *EventData, io: std.Io, scratch_path: []const u8, name: []const u8, budget: ScratchBudget, fail_unlink: bool, retained: *?named_scratch.Owner) !void {
+        const file = try open(io, scratch_path, name, fail_unlink, retained);
+        self.* = .{ .io = io, .file = file, .budget = budget };
+    }
+
+    pub fn open(io: std.Io, scratch_path: []const u8, name: []const u8, fail_unlink: bool, retained: *?named_scratch.Owner) !std.Io.File {
         retained.* = null;
         var scratch = try std.Io.Dir.cwd().openDir(io, scratch_path, .{});
         defer scratch.close(io);
         const file = try scratch.createFile(io, name, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         if (fail_unlink) {
-            retained.* = .init(io, file, null, name, budget, 0, .injected_failure);
+            retained.* = .init(io, file, null, name, null, 0, .injected_failure);
             return error.InjectedEventDataUnlinkFailure;
         }
         scratch.deleteFile(io, name) catch |err| {
-            retained.* = .init(io, file, null, name, budget, 0, .native);
+            retained.* = .init(io, file, null, name, null, 0, .native);
             return err;
         };
-        self.* = .{ .io = io, .file = file, .budget = budget };
+        return file;
     }
 
     pub fn append(self: *EventData, newline: bool, bytes: []const u8) !void {
@@ -205,6 +210,12 @@ pub const EventData = struct {
     pub fn seal(self: *EventData) !void {
         const length = self.file.length(self.io) catch return error.EventDataSealFailed;
         if (length != self.length) return error.EventDataSealFailed;
+    }
+
+    pub fn empty(self: *EventData) !void {
+        defer self.* = undefined;
+        defer self.budget.release(self.charged);
+        self.file.setLength(self.io, 0) catch return error.EventDataWriteFailed;
     }
 
     pub fn deinit(self: *EventData) void {

@@ -104,10 +104,32 @@ pub fn stepSeconds(entries: Rows, index: usize) u64 {
     return entries.row(index).at -| entries.row(before).at;
 }
 
+const Run = struct {
+    first: usize,
+    last: usize,
+    group: ?Group,
+};
+
+pub const Runs = struct {
+    found: ?Run = null,
+
+    pub fn groupAround(self: *Runs, entries: Rows, index: usize) ?Group {
+        if (index >= entries.count) return null;
+        const here = entries.row(index);
+        if (here.length == 0 or !here.joins_group) return null;
+        if (self.found) |run| if (index >= run.first and index <= run.last) return run.group;
+        const run = runThrough(entries, index);
+        self.found = run;
+        return run.group;
+    }
+};
+
 pub fn groupAround(entries: Rows, index: usize) ?Group {
-    if (index >= entries.count) return null;
-    const here = entries.row(index);
-    if (here.length == 0 or !here.joins_group) return null;
+    var runs: Runs = .{};
+    return runs.groupAround(entries, index);
+}
+
+fn runThrough(entries: Rows, index: usize) Run {
     var first = index;
     var back = index;
     while (back > 0) {
@@ -131,9 +153,9 @@ pub fn groupAround(entries: Rows, index: usize) ?Group {
         if (member.length == 0) continue;
         count += 1;
     }
-    if (count < 2) return null;
+    if (count < 2) return .{ .first = first, .last = last, .group = null };
     const base = if (shownBefore(entries, first)) |before| entries.row(before).at else entries.row(first).at;
-    return .{ .first = first, .last = last, .count = count, .seconds = entries.row(last).at -| base };
+    return .{ .first = first, .last = last, .group = .{ .first = first, .last = last, .count = count, .seconds = entries.row(last).at -| base } };
 }
 
 test "tool fold groups finished steps and splits on rows that are not steps" {
@@ -185,4 +207,55 @@ test "tool fold skips placeholder rows inside a run and measures a top-edge grou
     try std.testing.expectEqual(@as(usize, 3), group.last);
     try std.testing.expectEqual(@as(u32, 3), group.count);
     try std.testing.expectEqual(@as(u64, 40), group.seconds);
+}
+
+test "tool fold reusing a run answers every index as a fresh read does" {
+    const Kind = enum { plain, joined, placeholder };
+    var buffer: [7]Row = undefined;
+    for (0..buffer.len + 1) |length| {
+        for (0..std.math.powi(usize, 3, length) catch unreachable) |code| {
+            var rest = code;
+            for (buffer[0..length], 0..) |*row, i| {
+                const kind = std.enums.values(Kind)[rest % 3];
+                rest /= 3;
+                row.* = .{ .length = @intFromBool(kind != .placeholder), .at = i * i, .joins_group = kind != .plain };
+            }
+            const rows = Rows.of(buffer[0..length]);
+            var in_order: Runs = .{};
+            for (0..length + 1) |index| try std.testing.expectEqualDeep(groupAround(rows, index), in_order.groupAround(rows, index));
+            for (0..length + 1) |before| {
+                for (0..length + 1) |index| {
+                    var runs: Runs = .{};
+                    _ = runs.groupAround(rows, before);
+                    try std.testing.expectEqualDeep(groupAround(rows, index), runs.groupAround(rows, index));
+                }
+            }
+        }
+    }
+}
+
+test "tool fold reads a long run once across a pass over it" {
+    const Counted = struct {
+        items: []const Row,
+        reads: *usize,
+
+        fn row(context: *const anyopaque, index: usize) Row {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            self.reads.* += 1;
+            return self.items[index];
+        }
+    };
+    var items: [512]Row = @splat(.{ .joins_group = true });
+    var reads: usize = 0;
+    const counted: Counted = .{ .items = &items, .reads = &reads };
+    const rows: Rows = .{ .context = &counted, .count = items.len, .rowFn = Counted.row };
+    var steps: Runs = .{};
+    for (0..items.len) |index| try std.testing.expectEqual(items.len, steps.groupAround(rows, index).?.count);
+    try std.testing.expect(reads <= 4 * items.len);
+
+    @memset(items[1..], .{ .length = 0, .joins_group = true });
+    reads = 0;
+    var alone: Runs = .{};
+    for (0..items.len) |_| try std.testing.expectEqual(null, alone.groupAround(rows, 0));
+    try std.testing.expect(reads <= 4 * items.len);
 }
