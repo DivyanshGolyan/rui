@@ -493,7 +493,7 @@ fn readTools(io: std.Io, current: *const protocol_reply.Current, scratch: std.Io
 fn readAccepted(requests: client.Requests, paths: *const @import("platform.zig").Paths, session: []const u8, probe: Submission.Probe) !Submission.Verdict {
     if (!paths.store_identity.eql(probe.store.slice())) return .elsewhere;
     const address = protocol_reply.MessageAddress.init(probe.store.slice(), session, &probe.key) catch return .unverified;
-    const reply = requests.observeMessage(.{ .bound = paths }, &address) catch |err| switch (@as(anyerror, err)) {
+    const reply = requests.observeMessage(paths, &address) catch |err| switch (@as(anyerror, err)) {
         error.RequestNotAdmitted, error.RequestBindingMismatch => return .unverified,
         else => return err,
     };

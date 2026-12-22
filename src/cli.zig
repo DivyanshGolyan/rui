@@ -5071,7 +5071,7 @@ test "recover accepts only the hyphenated spelling of each command kind" {
 }
 
 fn showResult(init: std.process.Init, requester: client.Requests, saved: *const protocol_reply.MessageAddress) !void {
-    const observed = try checkedObservation(init.io, requester.observeMessage(.{ .selected = saved.store.slice() }, saved) catch |err| return readTransportFailure(init.io, saved.store.slice(), err), saved.key.slice());
+    const observed = try checkedObservation(init.io, requester.observeMessage(null, saved) catch |err| return readTransportFailure(init.io, saved.store.slice(), err), saved.key.slice());
     const state = observed.state.?;
     var line: [256]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&line, "admitted: {s}\nresult: {s}\n", .{ @tagName(observed.status), @tagName(state) }));

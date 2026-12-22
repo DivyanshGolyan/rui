@@ -249,8 +249,10 @@ pub const Requests = struct {
         return protocol_reply.ObservationReply.parse(reply, key, since);
     }
 
-    pub fn observeMessage(self: Requests, route: Route, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
+    pub fn observeMessage(self: Requests, bound: ?*const platform.Paths, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
         try self.check();
+        if (bound) |paths| if (!paths.store_identity.eql(address.store.slice())) return error.RequestBindingMismatch;
+        const route: Route = if (bound) |paths| .{ .bound = paths } else .{ .selected = address.store.slice() };
         var buffer: ObservationBuffer = .{};
         const reply = try self.observeCommand(route, address.key.slice(), null, &buffer, null, null);
         return switch (reply) {
@@ -6496,6 +6498,20 @@ test "routed reads clear stale replies on cancellation, invalid input and Store 
     };
 }
 
+test "a message observation reaches a bound Host only for the Store its address names" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const paths = try resolveClientPaths(io, path[0..try tmp.dir.realPath(io, &path)]);
+    const requests: Requests = .{ .io = io };
+    inline for (.{ .{ paths.store_identity.slice(), error.FileNotFound }, .{ "/another-store", error.RequestBindingMismatch } }) |case| {
+        const address = try protocol_reply.MessageAddress.init(case[0], "k7m2qx", "k");
+        try std.testing.expectError(case[1], requests.observeMessage(&paths, &address));
+    }
+}
+
 test "transport cancellation preserves caller capture and rejects before path access" {
     var token: Cancellation = .{};
     token.requestStop();
@@ -6507,7 +6523,7 @@ test "transport cancellation preserves caller capture and rejects before path ac
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), captured.file.handle);
     const file = captured.file;
     const address = try protocol_reply.MessageAddress.init("/never-open", "k7m2qx", "k");
-    try std.testing.expectError(error.Cancelled, requests.observeMessage(.{ .selected = "/never-open" }, &address));
+    try std.testing.expectError(error.Cancelled, requests.observeMessage(null, &address));
     try std.testing.expectError(error.Cancelled, requests.inspectSession(.{ .selected = "/never-open" }, "s", .current, file, &buffer));
     try std.testing.expectError(error.Cancelled, requests.listSessions("/never-open", null, .{}, file, &buffer));
     try std.testing.expectError(error.Cancelled, requests.readAction("/never-open", "s", 1, 0, 0, file, &buffer));
