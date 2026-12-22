@@ -5029,7 +5029,7 @@ fn saveFailure(
         failure,
         disposition,
         run.shared.probes.storeFaults(.model_failure),
-        if (floor) |f| f.result() else null,
+        if (floor) |f| f.preparedFloor() else null,
     ) catch |err| {
         if (err != error.SupersededByControl) run.shared.lifecycle.fenceDispatch("model failure save", err);
         return .finished;

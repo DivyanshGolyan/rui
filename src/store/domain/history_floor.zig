@@ -287,7 +287,7 @@ pub const Preparation = struct {
         self.* = .{ .search = .{ .operation = operation } };
     }
 
-    pub fn result(self: *const Preparation) *const Prepared {
+    pub fn preparedFloor(self: *const Preparation) *const Prepared {
         return &self.prepared.?;
     }
 
