@@ -311,8 +311,7 @@ pub const Encoder = struct {
                 if (self.input_part_comma) out.literal(",");
                 self.input_part_comma = true;
                 out.literal(switch (mime) {
-                    .png => "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,",
-                    .jpeg => "{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,",
+                    inline else => |format| comptime "{\"type\":\"input_image\",\"image_url\":\"data:" ++ format.mime() ++ ";base64,",
                 });
                 out.base64(0);
                 out.literal("\",\"detail\":\"auto\"}");

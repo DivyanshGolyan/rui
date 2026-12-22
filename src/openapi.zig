@@ -457,8 +457,7 @@ fn BoundedListOf(comptime item: anytype, comptime capacity: usize, comptime uniq
 const PartMimeSchema = struct {
     pub fn openapi_inline(d: *Document) !Value {
         var names: std.json.Array = .init(d.arena);
-        try names.append(.{ .string = "image/png" });
-        try names.append(.{ .string = "image/jpeg" });
+        for (@import("input_media.zig").Format.all) |format| try names.append(.{ .string = format.mime() });
         return d.object(.{ .type = Value{ .string = "string" }, .@"enum" = Value{ .array = names } });
     }
 };

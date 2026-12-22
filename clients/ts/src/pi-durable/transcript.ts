@@ -13,6 +13,14 @@ import {
 	type PiUserMessage,
 } from "./storage.ts";
 
+type ImageMime = Extract<TranscriptPart, { kind: "image" }>["media_type"];
+
+const imageTypes = { "image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true } satisfies Record<ImageMime, true>;
+
+function imageMime(value: string): value is ImageMime {
+	return Object.hasOwn(imageTypes, value);
+}
+
 /**
  * `customKind`, `displayOnly`, `emptyItem` and `unmatchedResult` each count whole entries.
  * `reasoning`, `call`, `foreignImage` and `contextEdits` count parts or edits, possibly several
@@ -34,8 +42,7 @@ export interface PiSkipped {
 	reasoning: number;
 	/** Source: a tool call the hub cannot name, because its id or name is empty. */
 	call: number;
-	/** Source: an image part whose `mimeType` is neither `image/png` nor `image/jpeg`, the only
-	 * two the hub carries. */
+	/** Source: an image part with an unsupported MIME type. */
 	foreignImage: number;
 	/** Source: one `EntryRecord.edits` override, which changes what an earlier entry gave the
 	 * model. The hub has no member for one. */
@@ -270,7 +277,7 @@ export class PiTranslator {
 				if (block.text.length !== 0) parts.push({ kind: "text", text: block.text });
 				continue;
 			}
-			if (block.mimeType !== "image/png" && block.mimeType !== "image/jpeg") {
+			if (!imageMime(block.mimeType)) {
 				this.skipped.foreignImage += 1;
 				continue;
 			}

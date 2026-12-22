@@ -931,7 +931,7 @@ const PartWalk = struct {
         }
         if (!wire.type.eql("image")) return error.InvalidPartList;
         const mime = wire.mime orelse return error.InvalidPartList;
-        const format: @import("input_media.zig").Format = if (mime.eql("image/png")) .png else if (mime.eql("image/jpeg")) .jpeg else return error.InvalidPartList;
+        const format = @import("input_media.zig").Format.fromMime(mime.slice(), .canonical) orelse return error.InvalidPartList;
         const width = try decimal(wire.width orelse return error.InvalidPartList, false);
         const height = try decimal(wire.height orelse return error.InvalidPartList, false);
         if (width > std.math.maxInt(u32) or height > std.math.maxInt(u32)) return error.InvalidPartList;
@@ -5458,6 +5458,16 @@ test "WIR-4 a public parts reply reads back as the Host writes it and refuses an
         try std.testing.expect(jpeg.ordinal == 2 and jpeg.kind.image.media.format == .jpeg and jpeg.kind.image.name == null);
         try std.testing.expectEqual(@as(?content_value.Part, null), try iterator.next());
     }
+    for ([_][]const u8{ "image/gif", "image/webp" }) |mime| {
+        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, wire, "image/jpeg", mime);
+        defer std.testing.allocator.free(changed);
+        try file.writePositionalAll(io, changed, 0);
+        const decoded = try PublicPartsReply.decode(io, file, .{ .report = .{ .bytes = changed.len } }, expected);
+        try decoded.list.iterator(iterator);
+        _ = try iterator.next();
+        _ = try iterator.next();
+        try std.testing.expectEqualStrings(mime, (try iterator.next()).?.kind.image.media.format.mime());
+    }
     const refusal = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"parts_unavailable\",\"code\":\"ContentIsText\"}";
     const failure = (try PublicPartsReply.decode(io, file, .{ .command = .{ .status = 409, .body = refusal } }, expected)).failure;
     try std.testing.expectEqualStrings("ContentIsText", failure.diagnostic.code.slice());
@@ -5475,7 +5485,7 @@ test "WIR-4 a public parts reply reads back as the Host writes it and refuses an
         .{ .from = "\"ordinal\":\"0\"", .to = "\"ordinal\":\"00\"" },
         .{ .from = "\"type\":\"text\",\"bytes\":\"0\"", .to = "\"type\":\"text\",\"mime\":\"image/png\",\"bytes\":\"0\"" },
         .{ .from = "\"type\":\"text\",\"bytes\":\"0\"", .to = "\"type\":\"audio\",\"bytes\":\"0\"" },
-        .{ .from = "image/png", .to = "image/gif" },
+        .{ .from = "image/png", .to = "image/bmp" },
         .{ .from = "\"width\":\"1\"", .to = "\"width\":\"0\"" },
         .{ .from = "\"height\":\"4294967295\"", .to = "\"height\":\"4294967296\"" },
         .{ .from = ",\"width\":\"3\"", .to = "" },

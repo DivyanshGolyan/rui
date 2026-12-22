@@ -221,7 +221,7 @@ for await (const entry of session.listActivity()) {
     if ("parts" in entry && entry.parts) {
         for (const part of entry.parts) {
             if (part.type === "text") console.log(part.text ?? `(use readPart for ${part.bytes} bytes)`);
-            else await writeFile(`image-${part.ordinal}.${part.mime === "image/png" ? "png" : "jpg"}`, await session.readPart(entry, part.ordinal));
+            else await writeFile(`image-${part.ordinal}.${part.mime.split("/")[1]}`, await session.readPart(entry, part.ordinal));
         }
     } else if ("text" in entry) console.log(entry.text);
 }

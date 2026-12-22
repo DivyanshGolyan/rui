@@ -20,8 +20,8 @@ const KINDS: { name: string; entries: PiEntryRecord[]; items: TranscriptItem[]; 
 	},
 	{
 		name: "a user entry's image part carries its media type, and another type is counted",
-		entries: [entry(1, PI_ENTRY.user, { model: [{ role: "user", content: [{ type: "image", data: "AA==", mimeType: "image/png" }, { type: "image", data: "BB==", mimeType: "image/webp" }] }] })],
-		items: [{ kind: "user", parts: [{ kind: "image", media_type: "image/png", data: "AA==" }] }],
+		entries: [entry(1, PI_ENTRY.user, { model: [{ role: "user", content: [{ type: "image", data: "AA==", mimeType: "image/png" }, { type: "image", data: "BB==", mimeType: "image/webp" }, { type: "image", data: "CC==", mimeType: "image/gif" }, { type: "image", data: "DD==", mimeType: "image/bmp" }] }] })],
+		items: [{ kind: "user", parts: [{ kind: "image", media_type: "image/png", data: "AA==" }, { kind: "image", media_type: "image/webp", data: "BB==" }, { kind: "image", media_type: "image/gif", data: "CC==" }] }],
 		skipped: { foreignImage: 1 },
 	},
 	{

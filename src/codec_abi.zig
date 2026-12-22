@@ -104,7 +104,7 @@ pub const Item = union(ItemKind) {
     required_read,
 };
 
-pub const ImageMime = enum(u8) { png, jpeg };
+pub const ImageMime = @import("input_media.zig").Format;
 
 pub const max_handles = 3;
 pub const max_model_bytes = 256;

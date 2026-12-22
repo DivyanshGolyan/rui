@@ -117,7 +117,7 @@ static bool readPasteboard(NSPasteboard *clipboard, size_t limit, void *context,
         return receiveFile([items.firstObject stringForType:NSPasteboardTypeFileURL], limit, context, receive);
     }
 
-    NSArray<NSPasteboardType> *formats = @[ NSPasteboardTypePNG, @"public.jpeg" ];
+    NSArray<NSPasteboardType> *formats = @[ @"com.compuserve.gif", @"org.webmproject.webp", NSPasteboardTypePNG, @"public.jpeg" ];
     for (NSPasteboardType format in formats) {
         NSData *data = [clipboard dataForType:format];
         if (data.length > 0 && data.length <= limit && receive(context, data.bytes, data.length)) return true;

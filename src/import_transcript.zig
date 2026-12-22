@@ -60,6 +60,7 @@ pub const Refusal = enum {
     empty_list,
     too_long,
     unsupported_image,
+    animated_image,
     image_type_mismatch,
     invalid_image_data,
     arguments_not_object,
@@ -231,33 +232,20 @@ fn lowerParts(arena: std.mem.Allocator, check: *Check, wire: []const Wire.WirePa
 
 fn lowerImage(arena: std.mem.Allocator, check: *Check, wire: Wire.WirePart) error{ OutOfMemory, Refused }!Part.Image {
     try check.members(wire, &.{ "media_type", "data" }, &.{});
-    const format = formatOf(wire.media_type.?) orelse return check.fail(.unsupported_image);
+    const format = input_media.Format.fromMime(wire.media_type.?, .canonical) orelse return check.fail(.unsupported_image);
     const decoder = std.base64.standard.Decoder;
     const encoded = wire.data.?;
     const size = decoder.calcSizeForSlice(encoded) catch return check.fail(.invalid_image_data);
     if (size == 0) return check.fail(.invalid_image_data);
     const bytes = try arena.alloc(u8, size);
     decoder.decode(bytes, encoded) catch return check.fail(.invalid_image_data);
-    scanImage(bytes, format) catch |err| return check.fail(switch (err) {
+    _ = input_media.inspect(bytes, format, .{}) catch |err| return check.fail(switch (err) {
+        error.AnimatedImage => .animated_image,
         error.UnsupportedImage => .unsupported_image,
         error.ImageMimeMismatch => .image_type_mismatch,
         error.MalformedImage, error.TruncatedImage, error.ImageResourceLimit => .invalid_image_data,
     });
     return .{ .format = format, .bytes = bytes };
-}
-
-fn scanImage(bytes: []const u8, format: input_media.Format) input_media.Error!void {
-    var scanner: input_media.Scanner = try .init(bytes.len, format, .{});
-    var allowance = bytes.len;
-    _ = try scanner.advance(bytes, &allowance);
-    _ = try scanner.finish();
-}
-
-fn formatOf(media_type: []const u8) ?input_media.Format {
-    for (std.enums.values(input_media.Format)) |format| {
-        if (std.mem.eql(u8, media_type, format.mime())) return format;
-    }
-    return null;
 }
 
 fn isObject(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!bool {
@@ -287,14 +275,7 @@ fn expectItem(arena: *std.heap.ArenaAllocator, ordinal: u64, line: []const u8) !
 
 const png_base64 = base64(input_media.png_fixture);
 
-fn base64(comptime bytes: []const u8) *const [std.base64.standard.Encoder.calcSize(bytes.len)]u8 {
-    comptime {
-        var text: [std.base64.standard.Encoder.calcSize(bytes.len)]u8 = undefined;
-        _ = std.base64.standard.Encoder.encode(&text, bytes);
-        const final = text;
-        return &final;
-    }
-}
+const base64 = input_media.fixtureBase64;
 
 fn userImage(comptime media_type: []const u8, comptime data: []const u8) []const u8 {
     return "{\"kind\":\"user\",\"parts\":[{\"kind\":\"image\",\"media_type\":\"" ++ media_type ++ "\",\"data\":\"" ++ data ++ "\"}]}";
@@ -369,7 +350,8 @@ test "a line that breaks a hub rule is refused with that rule" {
     try expectRefused(.too_long, 0,
         \\{"kind":"assistant","dialect":"a-dialect-name-that-runs-well-past-the-sixty-four-byte-limit-for-it","model":"m","replies":[{"kind":"text","text":"x"}]}
     );
-    try expectRefused(.unsupported_image, 0, userImage("image/gif", "R0lG"));
+    try expectRefused(.animated_image, 0, userImage("image/gif", base64(input_media.animated_gif)));
+    try expectRefused(.unsupported_image, 0, userImage("image/bmp", "R0lG"));
     try expectRefused(.image_type_mismatch, 0, userImage("image/jpeg", png_base64));
     try expectRefused(.invalid_image_data, 0, userImage("image/png", "not base64!"));
     try expectRefused(.invalid_image_data, 0, userImage("image/png", base64(input_media.png_fixture[0 .. input_media.png_fixture.len - 1])));
@@ -394,4 +376,14 @@ test "a line over the line limit is refused before it is parsed" {
     defer std.testing.allocator.free(line);
     @memset(line, ' ');
     try expectRefused(.too_large, 0, line);
+}
+
+test "still image formats import with their declared MIME" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    inline for (.{ .{ "image/gif", input_media.gif_fixture }, .{ "image/webp", input_media.webp_fixture } }) |row| {
+        const item = try expectItem(&arena, 0, userImage(row[0], base64(row[1])));
+        try std.testing.expectEqualStrings(row[0], item.user[0].image.format.mime());
+        try std.testing.expectEqualSlices(u8, row[1], item.user[0].image.bytes);
+    }
 }
