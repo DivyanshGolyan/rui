@@ -4414,7 +4414,7 @@ fn completeTransfer(
     var answered_response: ?provider.SealedResponse = null;
     defer retireAnsweredResponse(&answered_response);
     const read = readErrorResponse(run, workspace, active, completion.outcome, &answered_response);
-    const decision = execution.transferDecision(completion.outcome, read.error_response);
+    const decision = execution.transferDecision(completion.outcome, read.error_response, active.transfer.rateLimit());
     var code_buffer: [96]u8 = undefined;
     var diagnostic_buffer: [512]u8 = undefined;
     const diagnostic = execution.quotaDetail(decision, &diagnostic_buffer);
@@ -4519,7 +4519,6 @@ fn failTransfer(
     const routed_name = if (routed) |key| key.provider.slice() else null;
     const plan = execution.failurePlan(failure, .{
         .routed = routed_name,
-        .rate_limit = active.transfer.rateLimit(),
         .may_refresh = active.rejection == .refresh_once,
         .words = transport_policy.unansweredWords(outcome),
     });

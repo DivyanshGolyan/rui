@@ -1344,10 +1344,14 @@ test "a Transfer reports a rate limit from its stream's final status after refus
     transfer.timing = null;
     transfer.credential = null;
     for (cases) |case| {
-        transfer.stream = if (case.status) |status| .answeredForTesting(status) else .idle;
+        transfer.stream = .idle;
+        const record = http.test_access.recordOf(&transfer.stream);
+        _ = record.apply(.{ .status = 103 });
         transfer.headers = .{};
         if (case.status) |status| {
+            _ = record.apply(.{ .status = status });
             try std.testing.expectEqual(case.verdict, reactor.observe(&transfer.stream, .{ .head = .{ .kind = .final, .status = status, .fields = case.fields } }));
+            _ = record.apply(.{ .status = 200 });
             _ = reactor.observe(&transfer.stream, .{ .head = .{ .kind = .trailers, .status = 0, .fields = &.{.{ .name = "retry-after", .value = "600" }} } });
         }
         try std.testing.expectEqual(case.limit, transfer.rateLimit());
