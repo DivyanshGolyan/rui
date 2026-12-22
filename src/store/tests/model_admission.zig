@@ -468,7 +468,7 @@ test "production turn preserves skipped continuation preference through actual S
                     return false;
                 }
                 pub fn driveTransport(_: *@This()) error{Fence}!void {}
-                pub fn serviceOneCompletion(_: *@This()) bool {
+                pub fn serviceCompletions(_: *@This(), _: *turn.Group) bool {
                     return false;
                 }
                 pub fn modelPreparationAllowance(_: *@This()) turn.Allowance {

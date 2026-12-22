@@ -931,15 +931,16 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hos
     var drain: host_drain.Watch = .{};
     const index_corpus = run.shared.store.kind() == .sqlite;
     var pace: corpus_pace.Pace = .{};
+    var native = NativeTurn{
+        .run = run,
+        .reactor = reactor,
+        .workspace = workspace,
+        .measurement = &measurement,
+        .hosted = hosted,
+        .attempts = attempts,
+    };
     while (!run.shared.lifecycle.executionEnding()) {
-        var native = NativeTurn{
-            .run = run,
-            .reactor = reactor,
-            .workspace = workspace,
-            .measurement = &measurement,
-            .hosted = hosted,
-            .attempts = attempts,
-        };
+        native.scheduled_retry = .unknown;
         run.shared.lifecycle.resetDispatchWake();
         run.shared.store.passAlone(run.slots.status().occupied <= 1);
         run.shared.store.notePass(reactor);
@@ -959,6 +960,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hos
             .terminate => break,
         }
     }
+    native.settleReadyOnExit();
     traceStop(run, &measurement);
 }
 
@@ -1388,8 +1390,16 @@ const NativeTurn = struct {
         self.run.shared.probes.observeUnprocessedCompletions(self.reactor.?);
     }
 
-    pub noinline fn serviceOneCompletion(self: *NativeTurn) bool {
-        if (callServiceOneCompletion(self.run, self.reactor, self.workspace)) return true;
+    fn settleReadyOnExit(self: *NativeTurn) void {
+        const group = &self.workspace.turn_state.group;
+        while (!self.redoPending() and !self.run.shared.store.isFenced()) {
+            if (!serviceResponses(self.run, self.reactor, self.workspace, group)) break;
+            if (!group.close(self, .ending)) break;
+        }
+    }
+
+    pub noinline fn serviceCompletions(self: *NativeTurn, group: *execution_turn.Group) bool {
+        if (serviceResponses(self.run, self.reactor, self.workspace, group)) return true;
         const reactor = self.reactor orelse return false;
         for (listing_slot.ListingSlot.all) |kind| {
             if (reactor.finishedListing(kind) == null) continue;
@@ -1589,16 +1599,15 @@ fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingS
     work.response = null;
 }
 
-const callServiceOneCompletion = serviceOneCompletion;
 const callAdvanceBashPreparation = advanceBashPreparation;
 const callAdvanceDurableLaunches = advanceDurableLaunches;
 const callAdvanceRetainedCleanup = advanceRetainedCleanup;
 
-fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace) bool {
+fn serviceResponses(run: *Run, reactor: ?*provider.Reactor, workspace: *Workspace, group: *execution_turn.Group) bool {
     const active_reactor = reactor orelse return false;
     var pending: SettlePending = .{};
     var serviced = false;
-    while (true) {
+    while (!group.full()) {
         const completion = active_reactor.nextCompletion(run.shared.probes.fails(.response_seal)) catch |err| {
             run.shared.lifecycle.stopDispatch("transport completion", err);
             break;
@@ -1613,6 +1622,7 @@ fn serviceOneCompletion(run: *Run, reactor: ?*provider.Reactor, workspace: *Work
             slot = run.slots.at(index);
         }
         completeTransfer(run, workspace, slot, completion, &pending);
+        group.settledResponse();
         serviced = true;
     }
     flushSettlements(run, workspace, &pending);
@@ -8741,9 +8751,9 @@ const PendingOverflowFixture = struct {
     root: [protocol.max_store_bytes]u8,
     root_length: usize,
     lease: platform.StoreLease,
-    records: [3]execution.CustodyRecord = @splat(.{}),
-    slot_entries: [3]Slots.Entry = undefined,
-    sessions: [3]protocol.Bounded(protocol.max_session_bytes) = @splat(.{}),
+    records: [17]execution.CustodyRecord = @splat(.{}),
+    slot_entries: [17]Slots.Entry = undefined,
+    sessions: [17]protocol.Bounded(protocol.max_session_bytes) = @splat(.{}),
     host: Fixture,
     run: Run,
     parts: TestParts = undefined,
@@ -9419,6 +9429,92 @@ test "settle conflicts name the same lane and lane zero" {
     try std.testing.expect(settleConflicts(.{ .mask = 1 << lane_zero }, lane_zero));
 }
 
+fn settleBody(comptime text: []const u8, comptime id: []const u8) []const u8 {
+    const item = "{\"type\":\"message\",\"id\":\"" ++ id ++ "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ text ++ "\"}]}";
+    return "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"" ++ id ++ "-response\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}\n\n";
+}
+
+fn launchSettleRequest(fix: *PendingOverflowFixture, transport: *provider.Reactor, index: usize, owner: AttemptOwner, content: []const u8, response_bytes: usize) !void {
+    var name: [32]u8 = undefined;
+    const file = try fix.tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "settle-request-{d}", .{index}), .{ .read = true });
+    try file.writeStreamingAll(std.testing.io, content);
+    try file.sync(std.testing.io);
+    try std.testing.expect(fix.budget().allocate(content.len));
+    const request: provider.PreparedRequest = .{ .file = file, .length = content.len, .charged = content.len, .structured_output = false, .provider = provider_route.nameOf(.codex), .codec = .@"openai-responses/2", .headers = .{ .count = 0 } };
+    var retained: ?named_scratch.Owner = null;
+    var transfer: provider.Transfer = undefined;
+    try transfer.start(transport, &request, owner.binding, .{ .response_workspace_bytes = response_bytes }, &retained);
+    fix.run.slots.moveSlot(fix.run.shared.lifecycle, fix.run.slots.at(index), .provider, .{ .owner = owner, .transfer = transfer });
+    transport.launch(&fix.run.slots.at(index).provider.transfer);
+}
+
+fn waitForAnswers(peer: *http.testing.Peer, reactor: *provider.Reactor, count: usize) !void {
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), .{
+        .peer = peer,
+        .reactor = reactor,
+        .count = count,
+    }, struct {
+        fn finished(context: anytype) !bool {
+            try context.reactor.client.drive(context.reactor);
+            try context.peer.pump();
+            try context.reactor.client.drive(context.reactor);
+            return context.reactor.finishedCount() == context.count;
+        }
+    }.finished);
+}
+
+test "settle batch leaves the seventeenth ready answer for the next group even at shutdown" {
+    for ([_]bool{ false, true }) |shutdown| try checkReadyAnswers(shutdown);
+}
+
+fn checkReadyAnswers(shutdown: bool) !void {
+    const mapped = try pages.Mapped(PendingOverflowFixture).map();
+    defer mapped.unmap();
+    const fixture = mapped.value;
+    fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+    try fixture.init();
+    defer fixture.deinit();
+    const body = comptime settleBody("completed", "answer");
+    const peer = try http.testing.Peer.start(std.testing.allocator, .{
+        .on_request = struct {
+            fn received(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
+                peer.respondHeaders(stream, 200, body, &.{.{ .name = "content-type", .value = "text/event-stream" }});
+            }
+        }.received,
+    });
+    defer peer.stop();
+    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
+    var reactor: provider.Reactor = undefined;
+    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = peer.url(), .openai = null, .chatgpt = null }), .capacity = 17, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    defer reactor.deinit();
+    for (0..17) |index| {
+        var key: [32]u8 = undefined;
+        const owner = try fixture.admit(index, try std.fmt.bufPrint(&key, "burst-{d}", .{index}), false);
+        try launchSettleRequest(fixture, &reactor, index, owner, "{}", body.len);
+    }
+    try waitForAnswers(peer, &reactor, 17);
+    const deferral = fixture.storage.queue().deferOnThisThread();
+    defer deferral.end();
+    var measurement: lifecycle_measurement.Measurement = .{};
+    var hosted: HostedActions = .{};
+    const work = fixture.work.value;
+    var native: NativeTurn = .{ .run = &fixture.run, .reactor = &reactor, .workspace = work, .measurement = &measurement, .hosted = &hosted, .attempts = fixture.execution.attempts(&fixture.storage, fixture.host.probes, null) };
+    work.turn_state = .{};
+    const before = fixture.storage.commitGeneration();
+    try std.testing.expect(execution_turn.run(&work.turn_state, &native) == .continue_immediately);
+    try std.testing.expectEqual(@as(usize, 1), reactor.finishedModelCount());
+    try std.testing.expect(fixture.storage.commitGeneration() > before);
+    if (shutdown) {
+        _ = fixture.host.lifecycle.advance(.ending);
+        serveTurns(&fixture.run, work, &reactor, &hosted, native.attempts);
+    } else {
+        try std.testing.expect(execution_turn.run(&work.turn_state, &native) == .continue_immediately);
+    }
+    try fixture.expectReleased();
+    try std.testing.expectEqual(@as(u64, 17), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE resolution_code='answer'", .{}));
+}
+
 test "settle batch flushes a lane conflict and settles each completion on its own binding" {
     var phase: []const u8 = "admit two attempts on lane zero";
     errdefer std.debug.print("settle batch phase {s}\n", .{phase});
@@ -9426,12 +9522,6 @@ test "settle batch flushes a lane conflict and settles each completion on its ow
         first: []const u8,
         second: []const u8,
     };
-    const settleBody = struct {
-        fn body(comptime text: []const u8, comptime id: []const u8) []const u8 {
-            const item = "{\"type\":\"message\",\"id\":\"" ++ id ++ "\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ text ++ "\"}]}";
-            return "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"" ++ id ++ "-response\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}\n\n";
-        }
-    }.body;
     var bodies: Bodies = .{ .first = settleBody("first completed", "first-answer"), .second = settleBody("second completed", "second-answer") };
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
@@ -9457,39 +9547,15 @@ test "settle batch flushes a lane conflict and settles each completion on its ow
     var reactor: provider.Reactor = undefined;
     try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = peer.url(), .openai = null, .chatgpt = null }), .capacity = 2, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
     defer reactor.deinit();
-    const launch = struct {
-        fn start(fix: *PendingOverflowFixture, transport: *provider.Reactor, index: usize, owner: AttemptOwner, content: []const u8, response_bytes: usize) !void {
-            var name: [32]u8 = undefined;
-            const file = try fix.tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "settle-request-{d}", .{index}), .{ .read = true });
-            try file.writeStreamingAll(std.testing.io, content);
-            try file.sync(std.testing.io);
-            try std.testing.expect(fix.budget().allocate(content.len));
-            const request: provider.PreparedRequest = .{ .file = file, .length = content.len, .charged = content.len, .structured_output = false, .provider = provider_route.nameOf(.codex), .codec = .@"openai-responses/2", .headers = .{ .count = 0 } };
-            var retained: ?named_scratch.Owner = null;
-            var transfer: provider.Transfer = undefined;
-            try transfer.start(transport, &request, owner.binding, .{ .response_workspace_bytes = response_bytes }, &retained);
-            fix.run.slots.moveSlot(fix.run.shared.lifecycle, fix.run.slots.at(index), .provider, .{ .owner = owner, .transfer = transfer });
-            transport.launch(&fix.run.slots.at(index).provider.transfer);
-        }
-    }.start;
     const response_bytes = @max(bodies.first.len, bodies.second.len);
     phase = "launch both transfers";
-    try launch(fixture, &reactor, 0, first, "{\"marker\":\"first\"}", response_bytes);
-    try launch(fixture, &reactor, 1, second, "{\"marker\":\"second\"}", response_bytes);
+    try launchSettleRequest(fixture, &reactor, 0, first, "{\"marker\":\"first\"}", response_bytes);
+    try launchSettleRequest(fixture, &reactor, 1, second, "{\"marker\":\"second\"}", response_bytes);
     phase = "both transfers finished before one completion call";
-    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(5)), .{
-        .peer = peer,
-        .reactor = &reactor,
-    }, struct {
-        fn finished(context: anytype) !bool {
-            try context.reactor.client.drive(context.reactor);
-            try context.peer.pump();
-            try context.reactor.client.drive(context.reactor);
-            return context.reactor.finishedCount() == 2;
-        }
-    }.finished);
+    try waitForAnswers(peer, &reactor, 2);
     phase = "one completion call takes both completions";
-    try std.testing.expect(serviceOneCompletion(&fixture.run, &reactor, fixture.work.value));
+    var group: execution_turn.Group = .{};
+    try std.testing.expect(serviceResponses(&fixture.run, &reactor, fixture.work.value, &group));
     phase = "both slots and custody released";
     try std.testing.expect(fixture.run.slots.at(0).* == .free);
     try std.testing.expect(fixture.run.slots.at(1).* == .free);
