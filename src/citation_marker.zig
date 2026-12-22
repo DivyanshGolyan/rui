@@ -44,7 +44,7 @@ const State = enum {
 pub const Filter = struct {
     drop_printable: bool = false,
     state: State = .idle,
-    last: u8 = '\n',
+    before: enum { indentation, text, space } = .indentation,
     swallow: bool = false,
     buf: [max_held + 1]u8 = undefined,
     anchor: u16 = 0,
@@ -55,7 +55,7 @@ pub const Filter = struct {
         if (self.state != .idle or self.swallow) return bytes[0..0];
         const stops: []const u8 = if (self.drop_printable) &.{ lead[0], boundary, open[0] } else &.{ lead[0], boundary };
         const end = std.mem.indexOfAny(u8, bytes, stops) orelse bytes.len;
-        if (end != 0) self.last = bytes[end - 1];
+        for (bytes[0..end]) |byte| self.follow(byte);
         return bytes[0..end];
     }
 
@@ -90,7 +90,7 @@ pub const Filter = struct {
                     self.anchor = self.head;
                 },
                 .elide => {
-                    self.swallow = self.last == ' ' or self.last == '\n';
+                    self.swallow = self.before == .space;
                     self.head += 1;
                     self.anchor = self.head;
                 },
@@ -119,7 +119,15 @@ pub const Filter = struct {
     fn emit(self: *Filter, byte: u8, out: anytype) !void {
         try out.put(byte);
         self.swallow = false;
-        self.last = byte;
+        self.follow(byte);
+    }
+
+    fn follow(self: *Filter, byte: u8) void {
+        self.before = switch (byte) {
+            '\n' => .indentation,
+            ' ' => if (self.before == .indentation) .indentation else .space,
+            else => .text,
+        };
     }
 
     fn step(self: *Filter, byte: u8) Step {
@@ -319,8 +327,9 @@ test "SUI-167 printable citations are dropped wherever they stand" {
         .{ "a【0†source】 b", "a b" },
         .{ "a 【0†source】  b", "a  b" },
         .{ "a 【0†source】\nb", "a \nb" },
-        .{ "【0†source】 b", "b" },
-        .{ "a\n【0†source】 b", "a\nb" },
+        .{ "【0†source】 b", " b" },
+        .{ "a\n  【0†source】  b", "a\n    b" },
+        .{ "a\n【0†source】 b", "a\n b" },
         .{ "a 【0†source】【1†L2】 b", "a b" },
         .{ "a 【0†source】 【1†L2】 b", "a b" },
         .{ "【" ++ digits ++ "†source】", "" },

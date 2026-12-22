@@ -472,28 +472,32 @@ pub const LastCode = struct {
     line_len: usize = 0,
     offset: u64 = 0,
     line_start: u64 = 0,
+    citations: citation_marker.Filter = .{ .drop_printable = true },
     active: ?struct { body: u64, fence: Fence, closer: Fence.Closer = .{} } = null,
     last: ?Range = null,
 
     pub fn feed(self: *LastCode, bytes: []const u8) void {
         for (bytes) |byte| {
             self.offset += 1;
-            if (byte != '\n') {
-                if (self.active) |*active| {
-                    active.closer.push(active.fence, byte);
-                } else if (self.line_len < prefix_limit) {
-                    self.line[self.line_len] = byte;
-                    self.line_len += 1;
-                }
-                continue;
-            }
+            try self.citations.feed(byte, self);
+        }
+    }
+
+    pub fn put(self: *LastCode, byte: u8) error{}!void {
+        if (byte == '\n') {
             self.endLine(true);
             self.line_start = self.offset;
             self.line_len = 0;
+        } else if (self.active) |*active| {
+            active.closer.push(active.fence, byte);
+        } else if (self.line_len < prefix_limit) {
+            self.line[self.line_len] = byte;
+            self.line_len += 1;
         }
     }
 
     pub fn finish(self: *LastCode) ?Range {
+        try self.citations.finish(self);
         self.endLine(false);
         return self.last;
     }
@@ -1895,6 +1899,24 @@ test "SUI-167 an assistant answer leaves out printable citations wherever they s
         try std.testing.expect(std.mem.indexOf(u8, output.written(), "after it") != null);
         try std.testing.expect(std.mem.indexOf(u8, output.written(), marker) == null);
     }
+}
+
+test "SUI-167 a marked fence opens, closes and copies as it is drawn" {
+    const marker = "【0†source】";
+    const Case = struct { text: []const u8, copied: ?[]const u8 };
+    inline for (.{ "```", "~~~" }) |fence| for ([_]Case{
+        .{ .text = fence ++ "\nold\n" ++ fence ++ "\n" ++ fence ++ "\nnew\n" ++ fence ++ marker, .copied = "new" },
+        .{ .text = fence ++ marker ++ "\nnew\n" ++ marker ++ fence ++ "\n", .copied = "new" },
+        .{ .text = fence ++ "\na" ++ marker ++ "\n" ++ fence, .copied = "a" ++ marker },
+        .{ .text = fence ++ "\nnew\n  " ++ marker ++ "  " ++ fence ++ "\nafter", .copied = null },
+    }) |case| for (0..case.text.len + 1) |split| {
+        var code: LastCode = .{};
+        code.feed(case.text[0..split]);
+        code.feed(case.text[split..]);
+        const range = code.finish();
+        try std.testing.expectEqual(case.copied != null, range != null);
+        if (case.copied) |copied| try std.testing.expectEqualStrings(copied, case.text[range.?.start..][0..range.?.length]);
+    };
 }
 
 fn expectCited(destination: Destination, assistant: bool, input: []const u8, expected: []const u8) !void {
