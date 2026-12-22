@@ -238,15 +238,19 @@ pub const Connection = struct {
         };
         defer target.deinit();
         try self.startLogin(&target);
-        errdefer self.disconnect();
         while (true) switch (try self.stepLogin(refusal)) {
             .done => return,
-            else => |interest| self.wait(interest.events()) catch |err| {
-                if (self.login_phase != .connecting) return err;
-                if (target.addresses == null) return if (err == error.DeadlineExceeded) err else error.ConnectFailed;
-                try self.nextTcp();
-            },
+            else => |interest| self.wait(interest.events()) catch |err| try self.loginWaitFailed(err),
         };
+    }
+
+    pub fn loginWaitFailed(self: *Connection, failure: Error) OpenError!void {
+        errdefer self.disconnect();
+        if (self.login_phase != .connecting) return failure;
+        if (self.client.options.transport == .unix_socket) {
+            return if (failure == error.DeadlineExceeded) failure else error.ConnectFailed;
+        }
+        try self.nextTcp();
     }
 
     pub fn startLogin(self: *Connection, target: *const Login) OpenError!void {
@@ -1910,4 +1914,57 @@ test "live MySQL verified TLS reopens and streams multiple records behind one qu
     }
     try std.testing.expect(try connection.next() == .ok);
     try std.testing.expect(connection.isReady());
+}
+
+test "login timeout advances only a pending TCP connect and stops at the last address" {
+    const allocator = std.testing.allocator;
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    var port: u16 = undefined;
+    const silent = try Peer.tcp(&port, &.{});
+    defer _ = std.c.close(silent.listener);
+    var fallback_port: u16 = undefined;
+    var fallback = try Peer.tcp(&fallback_port, &(cached_login ++ [_]Peer.Step{.{ .expect = &quit }}));
+    try fallback.start();
+    defer fallback.join() catch @panic("fallback peer failed");
+    var options: Options = .{
+        .address = .{ .tcp = .{ .host = "127.0.0.1", .port = port } },
+        .user = "rui",
+        .password = mysql.cached_tcp.password,
+        .database = "rui",
+        .deadline_ms = 10_000,
+    };
+    const first = try Connection.Login.resolve(options);
+    defer first.deinit();
+    options.address.tcp.port = fallback_port;
+    const second = try Connection.Login.resolve(options);
+    defer second.deinit();
+    var refusal: std.Io.Writer.Discarding = .init(&.{});
+    const Case = enum { fallback, exhausted, greeting };
+    for ([_]Case{ .fallback, .exhausted, .greeting }) |case| {
+        var target = first;
+        var address = first.addresses.?.*;
+        address.next = if (case == .exhausted) null else second.addresses;
+        target.addresses = &address;
+        try connection.prepare(options);
+        defer connection.close();
+        try connection.startLogin(&target);
+        if (case == .greeting) {
+            while (try connection.stepLogin(&refusal.writer) == .writable) try connection.wait(std.c.POLL.OUT);
+            try std.testing.expectEqual(Connection.Progress.readable, try connection.stepLogin(&refusal.writer));
+        } else connection.login_phase = .connecting;
+        switch (case) {
+            .fallback => {
+                try connection.loginWaitFailed(error.DeadlineExceeded);
+                while (true) switch (try connection.stepLogin(&refusal.writer)) {
+                    .done => break,
+                    else => |interest| try connection.wait(interest.events()),
+                };
+                try std.testing.expect(connection.isReady());
+            },
+            .exhausted => try std.testing.expectError(error.ConnectFailed, connection.loginWaitFailed(error.DeadlineExceeded)),
+            .greeting => try std.testing.expectError(error.DeadlineExceeded, connection.loginWaitFailed(error.DeadlineExceeded)),
+        }
+        if (case != .fallback) try std.testing.expectEqual(-1, connection.fd);
+    }
 }
