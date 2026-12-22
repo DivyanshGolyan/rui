@@ -507,7 +507,6 @@ pub const Providers = struct {
     pub fn served(self: *const Providers) protocol.Served {
         var out: protocol.Served = .{ .configured = self.configured };
         for (self.table.names[0..self.table.len], self.table.values[0..self.table.len]) |name, value| {
-            const format = value.formats.only();
             out.put(.{
                 .name = name,
                 .label = provider_route.Label.parse(value.label).?,
