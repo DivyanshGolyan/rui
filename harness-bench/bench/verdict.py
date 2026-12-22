@@ -55,8 +55,8 @@ def judge(measured, rows, memory, memory_limit, correct=()):
             found['delay'] = f"delay p99 {delay['p99']:.2f} s, not below {delay_s:g} s"
         if memory['oom_kills']:
             found['memory'] = f"the kernel killed {memory['oom_kills']} process(es) for memory"
-        elif memory['peak_bytes'] > memory_limit:
-            found['memory'] = f"peak memory {memory['peak_bytes']} bytes is over {memory_limit}"
+        elif memory['own_bytes'] > memory_limit:
+            found['memory'] = f"the processes' own memory {memory['own_bytes']} bytes is over {memory_limit}"
         return found
 
     if invalid and memory['oom_kills']:

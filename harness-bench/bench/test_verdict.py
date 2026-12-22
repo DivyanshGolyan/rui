@@ -27,8 +27,8 @@ def calls(delays, sleep=0):
     return [call(110 + i * .01, 110 + i * .01 + sleep + delay, sleep=sleep) for i, delay in enumerate(delays)]
 
 
-def memory(peak=2 ** 30, kills=0):
-    return {'peak_bytes': peak, 'oom_kills': kills}
+def memory(peak=2 ** 30, kills=0, own=2 ** 20):
+    return {'peak_bytes': peak, 'own_bytes': own, 'oom_kills': kills}
 
 
 class JudgeTest(unittest.TestCase):
@@ -40,9 +40,11 @@ class JudgeTest(unittest.TestCase):
             ('below 97 percent', measured(calls=96), good, memory(), (), ['throughput']),
             ('at 97 percent', measured(calls=97), good, memory(), (), []),
             ('slow', measured(), slow, memory(), (), ['delay']),
-            ('over memory', measured(), good, memory(5 << 30), (), ['memory']),
+            ('file cache at the limit without a kill', measured(), good, memory(LIMIT + 8192), (), []),
+            ('own memory at the limit', measured(), good, memory(own=LIMIT), (), []),
+            ('own memory over the limit', measured(), good, memory(own=LIMIT + 1), (), ['memory']),
             ('oom killed', measured(), good, memory(kills=1), (), ['memory']),
-            ('everything', measured(calls=10), slow, memory(5 << 30), ('x',), list(RULES)),
+            ('everything', measured(calls=10), slow, memory(own=5 << 30), ('x',), list(RULES)),
         )
         for name, made, rows, held, correct, failed in cases:
             with self.subTest(name):

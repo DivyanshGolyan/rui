@@ -40,7 +40,7 @@ A level passes when all of these hold:
 1. Every model call, tool call and turn completes correctly.
 2. The harness makes at least 97% of the model calls that the plan allows when a harness adds no delay at all.
 3. At least 99 in 100 tool calls add less than one second of delay. Delay runs from the end of the model's reply to the arrival of the next request, minus the tool's planned pause. A call still waiting at the end counts with the delay it has so far.
-4. The harness stays within its memory limit.
+4. The harness stays within its memory limit: going over means the kernel killed a process for memory, and published memory is the harness's own, without the files Linux caches.
 
 The generator must stay on time too. If more than 1 in 100 of its replies ran over 50 milliseconds late, the level is measured once more, and then the run ends as a generator failure, never as a harness break.
 50 milliseconds is small beside replies that last seconds, and added delay is timed from when a reply was really sent.

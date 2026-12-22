@@ -62,6 +62,25 @@ class PiecesTest(unittest.TestCase):
             self.assertEqual(run.wrong_files(work, expected), ['agent-1/a'])
 
 
+class MemoryTest(unittest.TestCase):
+    def test_sums_are_peaks_of_one_sample_and_per_agent_excludes_commands_and_cache(self):
+        def row(adapter, harness, commands):
+            return {'memory_current': 5000, 'memory_peak': 9000,
+                    'private_bytes': {'adapter': adapter, 'harness': harness, 'commands': commands}}
+
+        cases = (
+            ('no samples', [], (0, 0, 0, 0)),
+            ('commands and cache are not the harness', [row(10, 30, 700)], (9000, 740, 40, 20)),
+            ('peaks of different samples are not added', [row(50, 1, 0), row(1, 60, 0), row(1, 1, 500)],
+             (9000, 502, 61, 30)),
+        )
+        for name, rows, expected in cases:
+            with self.subTest(name):
+                found = run.memory_of(rows, 2, 0)
+                self.assertEqual(tuple(found[key] for key in
+                                       ('peak_bytes', 'own_bytes', 'harness_bytes', 'per_agent_bytes')), expected)
+
+
 class Stub:
     oom_kills = 0
 

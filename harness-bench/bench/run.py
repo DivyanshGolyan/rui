@@ -502,8 +502,10 @@ def memory_of(rows, agents, oom_kills, peak_before=0):
     last = rows[-1] if rows else {}
     private = {name: {'peak_bytes': max((row['private_bytes'][name] for row in rows), default=0),
                       'current_bytes': last.get('private_bytes', {}).get(name, 0)} for name in sample.GROUPS}
-    return {'peak_bytes': peak, 'current_bytes': last.get('memory_current', 0), 'per_agent_bytes': peak // agents,
-            'private': private, 'oom_kills': oom_kills}
+    own = max((sum(row['private_bytes'].values()) for row in rows), default=0)
+    harness = max((row['private_bytes']['adapter'] + row['private_bytes']['harness'] for row in rows), default=0)
+    return {'peak_bytes': peak, 'current_bytes': last.get('memory_current', 0), 'own_bytes': own,
+            'harness_bytes': harness, 'per_agent_bytes': harness // agents, 'private': private, 'oom_kills': oom_kills}
 
 
 def growth(begin, end, key):
