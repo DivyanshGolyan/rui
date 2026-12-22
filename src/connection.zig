@@ -403,9 +403,13 @@ pub const ModelFacts = struct {
 };
 
 pub const Resolved = struct {
-    family: Family,
     codec: Codec,
     url: []const u8,
+    web_search: bool = false,
+
+    pub fn family(self: Resolved) Family {
+        return codecFamily(self.codec);
+    }
 };
 
 pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
@@ -419,8 +423,8 @@ pub fn resolveOnly(c: *const Connection, buffer: []u8) error{ AmbiguousFormat, N
 fn resolveEndpoint(c: *const Connection, selected: ?Endpoint, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
     const endpoint = selected orelse return error.AmbiguousFormat;
     return .{
-        .family = endpoint.family,
         .codec = endpoint.dialect,
+        .web_search = endpoint.web_search,
         .url = try joinUnder(buffer, c.base_url, endpoint.requestPath(), c.cleartext()),
     };
 }
@@ -1269,11 +1273,11 @@ test "resolve takes the first assignment that covers the model" {
     var buffer: [256]u8 = undefined;
 
     const gpt = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
-    try std.testing.expectEqual(Family.messages, gpt.family);
+    try std.testing.expectEqual(Family.messages, gpt.family());
     const claude = try resolve(&connection, .{ .id = "claude-x", .native_family = null }, &buffer);
-    try std.testing.expectEqual(Family.messages, claude.family);
+    try std.testing.expectEqual(Family.messages, claude.family());
     const other = try resolve(&connection, .{ .id = "other", .native_family = .messages }, &buffer);
-    try std.testing.expectEqual(Family.responses, other.family);
+    try std.testing.expectEqual(Family.responses, other.family());
     try std.testing.expectEqual(Codec.@"openai-responses/3", other.codec);
 }
 
@@ -1289,10 +1293,10 @@ test "resolve uses the model's own family when this connection speaks it" {
     var buffer: [256]u8 = undefined;
 
     const claude = try resolve(&connection, .{ .id = "claude-sonnet-4.5", .native_family = .messages }, &buffer);
-    try std.testing.expectEqual(Family.messages, claude.family);
+    try std.testing.expectEqual(Family.messages, claude.family());
     try std.testing.expectEqualStrings("https://gateway.example/v1/messages", claude.url);
     const gpt = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
-    try std.testing.expectEqual(Family.responses, gpt.family);
+    try std.testing.expectEqual(Family.responses, gpt.family());
     try std.testing.expectEqual(Codec.@"openai-responses/2", gpt.codec);
 }
 
@@ -1305,7 +1309,7 @@ test "resolveOnly preserves a custom messages path and refuses model-dependent r
     connection.formats = &.{messages};
     var buffer: [256]u8 = undefined;
     const served = try resolveOnly(&connection, &buffer);
-    try std.testing.expectEqual(Family.messages, served.family);
+    try std.testing.expectEqual(Family.messages, served.family());
     try std.testing.expectEqual(messages.dialect, served.codec);
     try std.testing.expectEqualStrings("https://gateway.example/v1/custom/messages", served.url);
     try std.testing.expectError(error.NoSpaceLeft, resolveOnly(&connection, buffer[0..1]));
@@ -1313,7 +1317,7 @@ test "resolveOnly preserves a custom messages path and refuses model-dependent r
     connection.formats = &.{ messages, responses };
     try std.testing.expectError(error.AmbiguousFormat, resolveOnly(&connection, &buffer));
     const routed = try resolve(&connection, .{ .id = "example", .native_family = .responses }, &buffer);
-    try std.testing.expectEqual(Family.responses, routed.family);
+    try std.testing.expectEqual(Family.responses, routed.family());
 }
 
 test "resolve uses the only family a connection speaks, for any model" {
@@ -1322,7 +1326,7 @@ test "resolve uses the only family a connection speaks, for any model" {
     var connection = try testOk(arena.allocator(), base_document);
     var buffer: [256]u8 = undefined;
     const resolved = try resolve(&connection, .{ .id = "unknown-model", .native_family = null }, &buffer);
-    try std.testing.expectEqual(Family.responses, resolved.family);
+    try std.testing.expectEqual(Family.responses, resolved.family());
     try std.testing.expectEqual(Codec.@"openai-responses/3", resolved.codec);
 }
 

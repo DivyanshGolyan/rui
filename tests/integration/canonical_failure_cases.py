@@ -281,8 +281,7 @@ def interactive_cases(state, binding=False, null_code=False):
         fixture.sse_answer("canonical-answer", "canonical-reason", "canonical-message", "denied tool saved")[0],
         fixture.sse_answer("confirmed-answer", "confirmed-reason", "confirmed-message", "accepted work remains accepted")[0],
         fixture.sse_answer("first-answer", "first-reason", "first-message", "created work remains accepted")[0]])
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever)
-    endpoint_thread.start()
+    endpoint.start()
     host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
     try:
         configured = invoke(home, "session", "configure", "--store", store,
@@ -517,10 +516,7 @@ def interactive_cases(state, binding=False, null_code=False):
                 os.close(ready_write)
     finally:
         fixture.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        endpoint_thread.join(timeout=5)
-        assert not endpoint_thread.is_alive(), "provider fixture did not join"
+        endpoint.retire()
     print(f"{'null' if null_code else 'binding' if binding else 'canonical'} PTY: Configure/Message/Permission/first send fail before outcome interpretation, restore terminal and retain original capture", flush=True)
 
 
@@ -531,8 +527,7 @@ def permission_read_cases(state):
     store = home / "store"
     endpoint = fixture.SuccessEndpoint([fixture.sse_tool_calls("permission-read", [("bash", "permission-call",
         '{"cmd":"true","timeout_ms":null,"description":"Check successful shell exit"}')])])
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = None
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
@@ -667,10 +662,7 @@ def permission_read_cases(state):
     finally:
         if host is not None:
             fixture.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        thread.join(timeout=5)
-        assert not thread.is_alive(), "permission provider fixture did not join"
+        endpoint.retire()
     print("automatic permission read: canonical/ordinary/invalid failures retain classification, restore terminal and never consent or mutate", flush=True)
 
 
@@ -719,8 +711,7 @@ def keyed_observation_cases(state, only="keyed"):
     home.mkdir(mode=0o700)
     store = home / "store"
     endpoint = fixture.SuccessEndpoint([fixture.ResponseSpec(b"permanent failure", {}, 422)])
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever)
-    endpoint_thread.start()
+    endpoint.start()
     host = None
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
@@ -787,10 +778,7 @@ def keyed_observation_cases(state, only="keyed"):
     finally:
         if host is not None:
             fixture.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        endpoint_thread.join(timeout=5)
-        assert not endpoint_thread.is_alive(), "keyed provider fixture did not join"
+        endpoint.retire()
     print(f"{only}: five actual operation observations, accepted request vs failed work; typed keyed/handle inspection, handle read-result and diagnostics passed", flush=True)
 
 

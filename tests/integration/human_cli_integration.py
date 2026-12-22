@@ -503,8 +503,7 @@ def clipboard_paste_case(*, protocol_only=False):
     store = state / "store"
     png = (pathlib.Path(__file__).parents[2] / "src/codecs/fixtures/image-input/pixel-multi-window.png").read_bytes()
     endpoint = fixture.SuccessEndpoint([fixture.sse_answer("clipboard", "response", "message", "Image received.")[0]])
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = None
     completed = False
 
@@ -647,7 +646,7 @@ def clipboard_paste_case(*, protocol_only=False):
         print("clipboard paste: native caption and image reached the provider, and the terminal mode was restored")
     finally:
         dispose_all(lambda: fixture.stop_host(host) if host else None,
-            endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5))
+            endpoint.retire)
         if completed:
             shutil.rmtree(state)
         else:
@@ -667,8 +666,7 @@ def persistent_copy_case():
     large = "```\n" + block + "\n```\nLarge done."
     endpoint = fixture.SuccessEndpoint([fixture.sse_answer("copy-0", "r-0", "m-0", answer)[0],
                                         fixture.sse_answer("copy-1", "r-1", "m-1", large)[0]])
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = None
     completed = False
     try:
@@ -740,7 +738,7 @@ def persistent_copy_case():
         print("persistent copy: /copy and /copy code sent exact OSC 52 bytes; /copy file saved the exact answer", flush=True)
     finally:
         dispose_all(lambda: fixture.stop_host(host) if host is not None else None,
-                    endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5))
+                    endpoint.retire)
         if completed:
             shutil.rmtree(state)
         else:
@@ -988,8 +986,7 @@ def renderer_cases():
     home.mkdir(mode=0o700)
     workspace.mkdir()
     endpoint = fixture.SuccessEndpoint([])
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = proxy = None
     completed = False
 
@@ -1283,7 +1280,7 @@ def renderer_cases():
     finally:
         dispose_all(lambda: proxy.close() if proxy is not None else None,
             lambda: fixture.stop_host(host) if host is not None else None,
-            endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5))
+            endpoint.retire)
         if completed:
             shutil.rmtree(state)
         else:
@@ -1295,8 +1292,7 @@ def provider_line_cases():
     state = screen_fixture_root("rui-provider-screen.")
     store = state / "store"
     endpoint = fixture.SuccessEndpoint([])
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = None
     completed = False
     try:
@@ -1406,7 +1402,7 @@ def provider_line_cases():
         print("provider screen: no-TTY, saved credentials, scoped invalid/masked key and restored terminal passed", flush=True)
     finally:
         dispose_all(lambda: fixture.stop_host(host) if host is not None else None,
-                    endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5))
+                    endpoint.retire)
         if completed:
             shutil.rmtree(state)
         else:
@@ -1500,8 +1496,7 @@ def main(selected="all"):
             ("bash", "running-call", sibling_arguments)]),
         fixture.sse_answer("sibling-answer", "sibling-reason", "sibling-message", "siblings done")[0],
     ] if selected == "all" else [])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     host = None
     failure_release = None
@@ -2710,7 +2705,7 @@ def main(selected="all"):
             lambda: observation_release.set() if observation_release is not None else None,
             race_predecessor_release.set, race_message_release.set,
             lambda: fixture.stop_host(host) if host is not None else None,
-            endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5),
+            endpoint.retire,
         )
         if completed:
             shutil.rmtree(state)
