@@ -763,20 +763,21 @@ const HeaderContext = struct {
     }
 
     fn field(self: *HeaderContext, names: *const codec_abi.ObservedHeaders, turn_state_sink: ?TurnStateSink, name: []const u8, raw: []const u8, now_seconds: i64) error{ InvalidValue, OutOfMemory }!void {
+        if (self.final_status == 0) return;
         const value = std.mem.trim(u8, raw, " \t");
         // RFC 9113 8.2.1: field names are lowercase, and nghttp2 enforces it.
-        if (self.final_status != 0 and std.mem.eql(u8, name, "retry-after")) {
+        if (std.mem.eql(u8, name, "retry-after")) {
             if (transport_policy.parseRetryAfter(value, now_seconds)) |constraint| switch (constraint) {
                 .delay_ms => |delay| self.delay_ms = @max(self.delay_ms orelse 0, delay),
                 .deadline_ms => |deadline| self.deadline_ms = @max(self.deadline_ms orelse 0, deadline),
             };
             return;
         }
-        if (self.final_status != 0 and std.mem.eql(u8, name, "retry-after-ms")) {
+        if (std.mem.eql(u8, name, "retry-after-ms")) {
             if (transport_policy.parseRetryAfterMs(value, now_seconds)) |delay| self.retry_after_ms = @max(self.retry_after_ms orelse 0, delay);
             return;
         }
-        if (self.final_status != 0 and std.mem.eql(u8, name, "x-should-retry")) {
+        if (std.mem.eql(u8, name, "x-should-retry")) {
             if (std.mem.eql(u8, value, "false")) self.should_retry = false;
             if (std.mem.eql(u8, value, "true") and self.should_retry == null) self.should_retry = true;
             return;
@@ -1347,9 +1348,12 @@ fn observeLines(context: *HeaderContext, names: *const codec_abi.ObservedHeaders
 }
 
 test "retry directives override the default for HTTP errors only" {
-    const cases = [_]struct { status: u16, lines: []const []const u8, want: transport_policy.Disposition }{
-        .{ .status = 503, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
-        .{ .status = 429, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
+    const cases = [_]struct { status: u16, lines: []const []const u8, want: transport_policy.Disposition, interrupted: transport_policy.Disposition = .temporary_connection }{
+        .{ .status = 503, .lines = &.{"x-should-retry: false"}, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 429, .lines = &.{"x-should-retry: false"}, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 408, .lines = &.{"x-should-retry: false"}, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 400, .lines = &.{"x-should-retry: false"}, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 400, .lines = &.{}, .want = .permanent_http },
         .{ .status = 400, .lines = &.{"x-should-retry: true"}, .want = .temporary_http },
         .{ .status = 401, .lines = &.{"x-should-retry: true"}, .want = .permanent_http },
         .{ .status = 401, .lines = &.{"x-should-retry: false"}, .want = .permanent_http },
@@ -1357,19 +1361,21 @@ test "retry directives override the default for HTTP errors only" {
         .{ .status = 302, .lines = &.{"x-should-retry: true"}, .want = .permanent_http },
         .{ .status = 503, .lines = &.{"x-should-retry: 0"}, .want = .temporary_http },
         .{ .status = 400, .lines = &.{"x-should-retry: yes"}, .want = .permanent_http },
-        .{ .status = 503, .lines = &.{ "x-should-retry: false", "x-should-retry: true" }, .want = .permanent_http },
-        .{ .status = 429, .lines = &.{ "x-should-retry: true", "x-should-retry: false" }, .want = .permanent_http },
+        .{ .status = 503, .lines = &.{ "x-should-retry: false", "x-should-retry: true" }, .want = .permanent_http, .interrupted = .permanent_transport },
+        .{ .status = 429, .lines = &.{ "x-should-retry: true", "x-should-retry: false" }, .want = .permanent_http, .interrupted = .permanent_transport },
     };
     for (cases) |case| {
         var context: HeaderContext = .{};
-        try observeLines(&context, &.{}, null, &.{ ":status 103", "x-should-retry: false" });
+        const names: codec_abi.ObservedHeaders = .{ .request_id = "correlation" };
+        try observeLines(&context, &names, null, &.{ ":status 103", "x-should-retry: false", "correlation: early" });
         context.block(.final, case.status);
-        try observeLines(&context, &.{}, null, case.lines);
+        try observeLines(&context, &names, null, &.{"correlation: final"});
+        defer context.observed.deinit();
+        try observeLines(&context, &names, null, case.lines);
         const result = try context.outcome(.complete, case.status);
         try std.testing.expectEqual(case.want, result.transport_finished.disposition);
-        const refused = case.want == .permanent_http and case.status >= 429;
         const interrupted = try context.outcome(.reset_by_peer, case.status);
-        try std.testing.expectEqual(if (refused) .permanent_transport else transport_policy.Disposition.temporary_connection, interrupted.transport_finished.disposition);
+        try std.testing.expectEqual(case.interrupted, interrupted.transport_finished.disposition);
     }
 }
 
@@ -1412,6 +1418,7 @@ test "response observations use caller-selected names and reject contradictions"
         .alternate_model = "other-model",
     };
     var context: HeaderContext = .{};
+    context.block(.final, 200);
     defer context.observed.deinit();
     try observeLines(&context, &names, null, &.{ "openai-model: unrelated", "served-model: alpha", "other-model: beta", "correlation: ref-1" });
     try std.testing.expectEqualStrings("alpha", context.observed.get(.model));
@@ -1434,6 +1441,7 @@ test "response observations keep their real length and reject empty, invalid UTF
     try std.testing.expectEqualStrings("", context.observed.get(.alternate_model));
     for ([_][]const u8{ "served-model: ", "served-model: caf\xc3", "served-model: " ++ @as([protocol.max_model_bytes + 1]u8, @splat('m')) }) |line| {
         var rejected: HeaderContext = .{};
+        rejected.block(.final, 200);
         defer rejected.observed.deinit();
         try std.testing.expectError(error.InvalidValue, observeLines(&rejected, &names, null, &.{line}));
         try std.testing.expectEqual(@as(usize, 0), rejected.observed.bytes.len);

@@ -23,6 +23,7 @@ pub const TransferFailure = struct {
     retry_after_ms: ?u64 = null,
     retry_after_deadline_ms: ?i64 = null,
     quota: ?transport_policy.Quota = null,
+    rate_limited: bool = false,
 
     pub fn codeText(self: TransferFailure, buffer: *[96]u8) []const u8 {
         return switch (self.code) {
@@ -98,6 +99,7 @@ pub fn transferDecision(
         .kind = if (temporary) .temporary else .permanent,
         .retry_after_ms = evidence.retry_after_ms,
         .retry_after_deadline_ms = evidence.retry_after_deadline_ms,
+        .rate_limited = evidence.rate_limited,
     } };
 }
 
@@ -137,11 +139,7 @@ pub fn partialEnding(partial_bytes: u64, capture_failed: bool) ?failed_response_
 }
 
 pub fn failurePlan(failure: TransferFailure, facts: FailureFacts) FailurePlan {
-    const rate_limited = switch (failure.code) {
-        .http, .temporary_http => |status| status == 429,
-        .named => false,
-    };
-    const pause = if (rate_limited) facts.routed else null;
+    const pause = if (failure.rate_limited) facts.routed else null;
     if (failure.answered) return .{ .pause = pause, .settle = .{ .answered = .{
         .refresh_first = facts.may_refresh and rejectsCredential(failure),
         .rejected = failure.quota != null,
@@ -158,10 +156,11 @@ test "a failed transfer's plan over its whole domain" {
         .{ .failure = .{ .code = .{ .http = 401 }, .answered = true }, .facts = .{ .routed = "work", .may_refresh = false, .words = null }, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .http = 403 }, .answered = true }, .facts = facts, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .named = "provider_quota" }, .answered = true, .quota = quota }, .facts = facts, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = true } } } },
-        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause = "work", .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary }, .facts = .{ .routed = null, .may_refresh = true, .words = null }, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
-        .{ .failure = .{ .code = .{ .http = 429 }, .answered = true }, .facts = facts, .want = .{ .pause = "work", .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary, .rate_limited = true }, .facts = facts, .want = .{ .pause = "work", .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .temporary_http = 429 }, .answered = true, .kind = .temporary, .rate_limited = true }, .facts = .{ .routed = null, .may_refresh = true, .words = null }, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .http = 429 }, .answered = true, .rate_limited = true }, .facts = facts, .want = .{ .pause = "work", .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
         .{ .failure = .{ .code = .{ .temporary_http = 503 }, .answered = true, .kind = .temporary }, .facts = facts, .want = .{ .pause = null, .settle = .{ .answered = .{ .refresh_first = false, .rejected = false } } } },
+        .{ .failure = .{ .code = .{ .named = "provider_transport_permanent" }, .rate_limited = true }, .facts = facts, .want = .{ .pause = "work", .settle = .{ .unanswered = .{ .words = null } } } },
         .{ .failure = .{ .code = .{ .http = 401 } }, .facts = facts, .want = .{ .pause = null, .settle = .{ .unanswered = .{ .words = null } } } },
         .{ .failure = .{ .code = .{ .named = "provider_transport_failure" }, .kind = .temporary }, .facts = .{ .routed = "work", .may_refresh = false, .words = "connection reset" }, .want = .{ .pause = null, .settle = .{ .unanswered = .{ .words = "connection reset" } } } },
     };

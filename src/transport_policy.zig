@@ -26,6 +26,7 @@ pub const Evidence = struct {
     disposition: Disposition,
     cause: Cause = .complete,
     http_status: u16 = 0,
+    rate_limited: bool = false,
     retry_after_ms: ?u64 = null,
     retry_after_deadline_ms: ?i64 = null,
 };
@@ -159,6 +160,7 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
     return .{ .transport_finished = .{
         .disposition = disposition,
         .cause = finished.cause,
+        .rate_limited = finished.status == 429,
         .retry_after_ms = finished.retry_after_ms,
         .retry_after_deadline_ms = finished.retry_after_deadline_ms,
     } };
@@ -206,6 +208,7 @@ fn answered(finished: Finished) error{InvalidHttpEvidence}!Evidence {
         else
             .permanent_http,
         .http_status = status,
+        .rate_limited = status == 429,
         .retry_after_ms = finished.retry_after_ms,
         .retry_after_deadline_ms = finished.retry_after_deadline_ms,
     };
@@ -460,6 +463,7 @@ test "HTTP status classes and their Retry-After constraints" {
         try std.testing.expectEqual(TransferOutcome{ .transport_finished = .{
             .disposition = expected,
             .http_status = case.status.?,
+            .rate_limited = case.status == 429,
             .retry_after_ms = 12_000,
         } }, try outcome(finished));
     }
