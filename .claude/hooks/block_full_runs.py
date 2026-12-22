@@ -7,11 +7,14 @@ BUILD = re.compile(r"""(?:^|[\s;&|(){}'"`])(?:\S*/)?zig\s+build\b([^;&|()'"`\n]*
 NAMED_RED = re.compile(r"""(?:^|[;&|(){}'"`])\s*(?:env\s+)?(?:\w+=\S*\s+)*RUI_CI_RED=\S+\s+"""
                        r"""(?:(?:\w+=\S*|env|time|timeout\s+\S+)\s+)*$""")
 NAMED_PREFIX = re.compile(r"\s*(?:env\s+)?(?:\w+=\S*\s+)*RUI_CI_RED=\S+\s")
+ON_THE_BOX = re.compile(r"(?:^|[\s;&|('\"])(?:srun|sbatch|(?:ssh\s+)?rui-box)\s")
 MIRROR = re.compile(r"(?:pr-gates|nonroot-check)\.sh\b")
 
 
 def refusal(command):
     command = re.sub(r"\\\n", " ", command)
+    if ON_THE_BOX.search(command):
+        return None
     for match in BUILD.finditer(command):
         start = max(command.rfind(c, 0, match.start() + 1) for c in ";&|\n") + 1
         if NAMED_RED.search(command[start:match.start() + 1] + " "):
@@ -33,8 +36,8 @@ def main():
     command = json.load(sys.stdin).get("tool_input", {}).get("command", "")
     reason = refusal(command)
     if reason:
-        print(f"Refused {reason}: CI runs it on the pushed head. "
-              "Run python3 tests/ci/prepush.py and focused -Dtest-filter tests instead. "
+        print(f"Refused {reason}: this machine is too small for it. "
+              "Queue it on gossypium with srun, or run focused -Dtest-filter tests here. "
               "To diagnose a CI red, prefix the command with RUI_CI_RED=<run URL or issue>.", file=sys.stderr)
         raise SystemExit(2)
 
