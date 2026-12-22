@@ -25,6 +25,7 @@ const execution = @import("execution.zig");
 
 const Request = struct {
     running: Running,
+    sign_in_generation: ?u64,
     custody: *execution.CustodyPool,
     token: execution.CustodyToken,
 
@@ -227,8 +228,15 @@ fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results
         if (entry.want == .poll) settleText(parts, entry, text.server_gone);
         return .drop;
     };
+    var generation: ?u64 = null;
     const target: Running.Target = switch (config.link()) {
-        .http => .{ .http = config.sendable() orelse return unsent(entry, now) },
+        .http => switch (config.httpTarget() orelse return unsent(entry, now)) {
+            .ready => |ready| target: {
+                generation = ready.generation;
+                break :target .{ .http = ready.server };
+            },
+            else => return unsent(entry, now),
+        },
         .connected => |connection| .{ .stdio = connection },
         .probing, .unavailable => return unsent(entry, now),
     };
@@ -236,7 +244,7 @@ fn begin(entry: *Held, parts: action_attempt.Parts, results: tool_result.Results
     const token = parts.custody.reserve() orelse return .wait;
     defer if (entry.request == null) parts.custody.releaseUnused(token) catch unreachable;
     const request = results.allocator.create(Request) catch return unsent(entry, now);
-    request.* = .{ .custody = parts.custody, .token = token, .running = undefined };
+    request.* = .{ .custody = parts.custody, .token = token, .sign_in_generation = generation, .running = undefined };
     request.running.start(results.allocator, .{
         .storage = .{ .io = results.io, .directory = results.retention.scratch_path, .budget = results.retention.sharedBudget(), .action = entry.binding.action_id },
         .target = target,
@@ -281,7 +289,10 @@ fn step(entry: *Held, request: *Request, parts: action_attempt.Parts, results: t
         entry.request = null;
     }
     const ending: ?result_text.Ending = switch (ended) {
-        .answer => |answer| answer.ended,
+        .answer => |answer| ending: {
+            entry.target.?.reportRefusal(request.sign_in_generation, answer.auth_refusal);
+            break :ending answer.ended;
+        },
         .stopped => null,
     };
     switch (task_poll.after(entry.want, ending, entry.ttl_ms)) {

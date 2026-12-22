@@ -27,6 +27,7 @@ pub const Record = struct {
     refresh_token: Bounded(max_token_bytes) = .{},
     expires_at: i64 = 0,
     refreshed: bool = false,
+    required_scope: Bounded(max_scope_bytes) = .{},
 
     pub fn client(self: *const Record) grant.Client {
         return .{ .id = self.client_id.slice(), .secret = if (self.client_secret.len == 0) null else self.client_secret.slice(), .method = self.auth_method };
@@ -78,6 +79,7 @@ pub fn signedIn(registration: Registration, tokens: grant.Tokens, now_seconds: i
 pub const Error = error{ InvalidRecord, UnsupportedVersion, RecordTooLarge, GenerationExhausted, SignedOut, RefreshRequiresSignIn, Superseded };
 
 pub const Event = union(enum) {
+    scope_requested: []const u8,
     refresh_claimed,
     refresh_rolled_back,
     refreshed: grant.Tokens,
@@ -87,6 +89,7 @@ pub const Event = union(enum) {
 
 fn next(state: State, event: std.meta.Tag(Event)) Error!State {
     return switch (event) {
+        .scope_requested => if (state == .signed_out) error.SignedOut else state,
         .refresh_claimed => switch (state) {
             .ready => .refresh_pending,
             .refresh_pending => error.RefreshRequiresSignIn,
@@ -116,21 +119,18 @@ pub fn testing(access_token: []const u8, refresh_token: []const u8, expires_at: 
 pub fn apply(record: *Record, expected_generation: u64, event: Event, now_seconds: i64) Error!void {
     if (record.generation != expected_generation) return error.Superseded;
     const state = try next(record.state, event);
-    const generation = std.math.add(u64, record.generation, 1) catch return error.GenerationExhausted;
+    const generation = if (event == .scope_requested) record.generation else std.math.add(u64, record.generation, 1) catch return error.GenerationExhausted;
     switch (event) {
-        .refreshed, .signed_in => |tokens| try fits(tokens),
-        else => {},
-    }
-    record.state = state;
-    record.generation = generation;
-    switch (event) {
-        .refreshed => |tokens| {
-            take(record, tokens, now_seconds);
-            record.refreshed = true;
+        .scope_requested => |scope| {
+            if (scope.len == 0 or scope.len > max_scope_bytes) return error.InvalidRecord;
+            try requiredScopeText(scope);
+            record.required_scope = try mergeScopes(&.{ record.required_scope.slice(), scope });
         },
-        .signed_in => |tokens| {
+        .refreshed, .signed_in => |tokens| {
+            try fits(tokens);
             take(record, tokens, now_seconds);
-            record.refreshed = false;
+            record.refreshed = event == .refreshed;
+            if (event == .signed_in) record.required_scope.len = 0;
         },
         .signed_out => {
             std.crypto.secureZero(u8, std.mem.asBytes(&record.access_token));
@@ -139,9 +139,12 @@ pub fn apply(record: *Record, expected_generation: u64, event: Event, now_second
             record.refresh_token.len = 0;
             record.expires_at = 0;
             record.refreshed = false;
+            record.required_scope.len = 0;
         },
         .refresh_claimed, .refresh_rolled_back => {},
     }
+    record.state = state;
+    record.generation = generation;
 }
 
 pub fn replacing(current: ?*const Record, fresh: *Record) Error!void {
@@ -149,6 +152,7 @@ pub fn replacing(current: ?*const Record, fresh: *Record) Error!void {
     fresh.generation = std.math.add(u64, after, 1) catch return error.GenerationExhausted;
     fresh.state = .ready;
     fresh.refreshed = false;
+    fresh.required_scope.len = 0;
     try validate(fresh);
 }
 
@@ -174,7 +178,7 @@ fn take(record: *Record, tokens: grant.Tokens, now_seconds: i64) void {
     record.expires_at = if (tokens.expires_in) |seconds| now_seconds +| @as(i64, @intCast(@min(seconds, std.math.maxInt(i32)))) else 0;
 }
 
-const Field = enum { generation, state, resource, issuer, client_id, client_secret, auth_method, token_endpoint, revocation_endpoint, scope, access_token, refresh_token, expires_at, refreshed };
+const Field = enum { generation, state, resource, issuer, client_id, client_secret, auth_method, token_endpoint, revocation_endpoint, scope, access_token, refresh_token, expires_at, refreshed, required_scope };
 
 comptime {
     if (@typeInfo(Record).@"struct".field_names.len != std.enums.values(Field).len) @compileError("every Record field has a line");
@@ -212,6 +216,7 @@ pub fn encode(record: *const Record, destination: []u8) Error![]const u8 {
 fn writeFields(writer: *std.Io.Writer, record: *const Record) std.Io.Writer.Error!void {
     try writer.print("version={d}\n", .{version});
     inline for (comptime std.enums.values(Field)) |field| {
+        if (field == .required_scope and record.required_scope.len == 0) return;
         const name = @tagName(field);
         try writer.writeAll(name ++ "=");
         try writeValue(writer, &@field(record, name));
@@ -226,11 +231,13 @@ pub fn parse(bytes: []const u8, record: *Record) Error!void {
     const head = lines.next() orelse return error.InvalidRecord;
     if (!std.mem.eql(u8, head, std.fmt.comptimePrint("version={d}", .{version}))) return error.UnsupportedVersion;
     inline for (comptime std.enums.values(Field)) |field| {
-        const line = lines.next() orelse return error.InvalidRecord;
-        const name = @tagName(field);
-        const read, const content = splitLine(line) orelse return error.InvalidRecord;
-        if (!std.mem.eql(u8, read, name)) return error.InvalidRecord;
-        try readValue(content, &@field(record, name));
+        if (field != .required_scope or lines.rest().len != 0) {
+            const line = lines.next() orelse return error.InvalidRecord;
+            const name = @tagName(field);
+            const read, const content = splitLine(line) orelse return error.InvalidRecord;
+            if (!std.mem.eql(u8, read, name)) return error.InvalidRecord;
+            try readValue(content, &@field(record, name));
+        }
     }
     if (!std.mem.eql(u8, lines.next() orelse return error.InvalidRecord, "") or lines.next() != null) return error.InvalidRecord;
     try validate(record);
@@ -249,10 +256,11 @@ fn validate(record: *const Record) Error!void {
     try printable(record.token_endpoint.slice(), .required);
     try printable(record.revocation_endpoint.slice(), .optional);
     try scopeText(record.scope.slice());
+    try requiredScopeText(record.required_scope.slice());
     if ((record.auth_method == .none) != (record.client_secret.len == 0)) return error.InvalidRecord;
     if (record.expires_at < 0) return error.InvalidRecord;
     switch (record.state) {
-        .signed_out => if (record.access_token.len != 0 or record.refresh_token.len != 0 or record.expires_at != 0 or record.refreshed) return error.InvalidRecord,
+        .signed_out => if (record.required_scope.len != 0 or record.access_token.len != 0 or record.refresh_token.len != 0 or record.expires_at != 0 or record.refreshed) return error.InvalidRecord,
         .ready, .refresh_pending => {
             try printable(record.access_token.slice(), .required);
             try printable(record.refresh_token.slice(), .optional);
@@ -267,6 +275,27 @@ fn printable(value: []const u8, need: enum { required, optional }) Error!void {
 
 fn scopeText(value: []const u8) Error!void {
     for (value) |byte| if (byte < 0x20 or byte > 0x7e) return error.InvalidRecord;
+}
+
+fn requiredScopeText(value: []const u8) Error!void {
+    try scopeText(value);
+    for (value) |byte| if (byte == '"' or byte == '\\') return error.InvalidRecord;
+}
+
+pub fn mergeScopes(groups: []const []const u8) Error!Bounded(max_scope_bytes) {
+    var merged: Bounded(max_scope_bytes) = .{};
+    var scopes: std.Io.Writer = .fixed(&merged.bytes);
+    for (groups) |group| {
+        var tokens = std.mem.tokenizeScalar(u8, group, ' ');
+        while (tokens.next()) |token| {
+            if (grant.contains(scopes.buffered(), token)) continue;
+            if (scopes.end != 0) scopes.writeByte(' ') catch return error.InvalidRecord;
+            scopes.writeAll(token) catch return error.InvalidRecord;
+        }
+    }
+    try scopeText(scopes.buffered());
+    merged.len = scopes.end;
+    return merged;
 }
 
 fn testRecord() !Record {
@@ -287,6 +316,7 @@ test "a record reads back exactly as written, and nothing else reads" {
     var buffer: [max_file_bytes]u8 = undefined;
     const bytes = try encode(&record, &buffer);
     var back: Record = undefined;
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "refreshed=no\n"));
     try parse(bytes, &back);
     try std.testing.expectEqualStrings(bytes, try encode(&back, buffer[bytes.len..]));
     try std.testing.expectEqualStrings("files:read files:write", back.scope.slice());
@@ -314,6 +344,7 @@ const test_tokens: grant.Tokens = .{ .access_token = "access.two", .refresh_toke
 
 fn testEvent(tag: std.meta.Tag(Event)) Event {
     return switch (tag) {
+        .scope_requested => .{ .scope_requested = "write" },
         .refresh_claimed => .refresh_claimed,
         .refresh_rolled_back => .refresh_rolled_back,
         .refreshed => .{ .refreshed = test_tokens },
@@ -337,10 +368,11 @@ test "a record's state moves only by its table, every move needs the generation 
             record.access_token.len = 0;
             record.refresh_token.len = 0;
             record.expires_at = 0;
-        }
+        } else try record.required_scope.set("list");
         const before = record;
         const event = testEvent(tag);
         const want: Error!State = switch (tag) {
+            .scope_requested => if (state == .signed_out) error.SignedOut else state,
             .refresh_claimed => switch (state) {
                 .ready => .refresh_pending,
                 .refresh_pending => error.RefreshRequiresSignIn,
@@ -355,17 +387,22 @@ test "a record's state moves only by its table, every move needs the generation 
         if (want) |state_after| {
             try apply(&record, 1, event, 1_000);
             try std.testing.expectEqual(state_after, record.state);
-            try std.testing.expectEqual(@as(u64, 2), record.generation);
+            try std.testing.expectEqual(@as(u64, if (tag == .scope_requested) 1 else 2), record.generation);
             try std.testing.expectEqualStrings("https://ruicode.com/oauth/client.json", record.client_id.slice());
+            try std.testing.expectEqualStrings(switch (tag) {
+                .scope_requested => "list write",
+                .signed_in, .signed_out => "",
+                .refresh_claimed, .refresh_rolled_back, .refreshed => "list",
+            }, record.required_scope.slice());
             try std.testing.expectEqual(switch (tag) {
                 .refreshed => true,
                 .signed_in, .signed_out => false,
-                .refresh_claimed, .refresh_rolled_back => before.refreshed,
+                .scope_requested, .refresh_claimed, .refresh_rolled_back => before.refreshed,
             }, record.refreshed);
             switch (tag) {
                 .signed_out => try std.testing.expect(record.access_token.len == 0 and record.refresh_token.len == 0),
                 .refreshed, .signed_in => try std.testing.expectEqualStrings("access.two", record.access_token.slice()),
-                .refresh_claimed, .refresh_rolled_back => try std.testing.expectEqualStrings(before.access_token.slice(), record.access_token.slice()),
+                .scope_requested, .refresh_claimed, .refresh_rolled_back => try std.testing.expectEqualStrings(before.access_token.slice(), record.access_token.slice()),
             }
         } else |err| {
             try std.testing.expectError(err, apply(&record, 1, event, 1_000));
@@ -414,9 +451,11 @@ test "a new sign-in replaces any record one generation past it" {
     current.generation = 7;
     current.state = .refresh_pending;
     fresh.refreshed = true;
+    try fresh.required_scope.set("old");
     try replacing(&current, &fresh);
     try std.testing.expectEqual(@as(u64, 8), fresh.generation);
     try std.testing.expect(!fresh.refreshed);
+    try std.testing.expectEqual(0, fresh.required_scope.len);
     try std.testing.expectEqual(State.ready, fresh.state);
     current.generation = std.math.maxInt(u64);
     try std.testing.expectError(error.GenerationExhausted, replacing(&current, &fresh));

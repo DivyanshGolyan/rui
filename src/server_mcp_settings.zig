@@ -252,6 +252,12 @@ pub const Server = struct {
         };
     }
 
+    pub fn reportRefusal(self: *const Server, generation: ?u64, refusal: ?server_mcp_auth.Refusal) void {
+        const reason = refusal orelse return;
+        const used = generation orelse return;
+        self.transport.http.sign_in.?.refused(used, reason);
+    }
+
     pub fn sendable(self: *const Server) ?Transport.Server {
         const target = self.httpTarget() orelse return null;
         return if (target == .ready) target.ready.server else null;

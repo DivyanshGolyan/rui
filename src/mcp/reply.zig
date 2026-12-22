@@ -54,7 +54,7 @@ pub const CallOutcome = union(enum) {
     waiting,
     result: CallResult,
     server_error: RpcError,
-    refused: struct { status: u16, body: []const u8, required_scope: ?[]const u8 = null },
+    refused: struct { status: u16, body: []const u8 },
     task: Task,
     task_lost: TaskLost,
 };
@@ -420,7 +420,8 @@ fn callAnswer(answer: Answer) CallOutcome {
 pub fn readTaskAnswer(answer: Answer, task_id: []const u8) CallOutcome {
     std.debug.assert(answer.extent == .complete);
     const lost: CallOutcome = .{ .task_lost = .{ .unreadable = .{ .status = answer.status, .body = answer.bytes } } };
-    if (authRefusal(answer.status) or answer.format == null) return lost;
+    if (authRefusal(answer.status)) return callAnswer(answer);
+    if (answer.format == null) return lost;
     var fields: AnswerFields = .{ .bytes = answer.bytes };
     var reader: json.Reader = undefined;
     reader.read(answer.bytes, &fields) catch return lost;
@@ -997,7 +998,6 @@ test "a tasks/get answer reads as the task's final result, its error, the task s
     try std.testing.expectEqual(Code.indeterminate, classify(lost));
     for ([_]Answer{
         .{ .bytes = "session expired", .id = 3, .status = 404, .format = null },
-        .{ .bytes = "forbidden", .id = 3, .status = 403, .format = null },
         .{ .bytes = "gateway", .id = 3, .status = 502, .format = null },
         .{ .bytes = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":", .id = 3 },
         .{ .bytes = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}", .id = 3 },
@@ -1084,12 +1084,14 @@ test "stdio frame ownership waits for a delimited top-level numeric ID" {
     }) |case| try std.testing.expectEqualDeep(case.owner, frameOwner(case.bytes));
 }
 
-test "MCP challenge keeps the HTTP refusal regardless of the tools/call body" {
+test "MCP challenge keeps the HTTP refusal regardless of the call or poll body" {
     const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
     for ([_]u16{ 200, 400 }) |status| try std.testing.expect(readCallAnswer(.{ .bytes = rpc, .id = 1, .status = status }) == .server_error);
     for ([_]u16{ 401, 403 }) |status| {
         for ([_][]const u8{ "", rpc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}" }) |body| {
-            const outcome = readCallAnswer(.{ .id = 1, .status = status, .bytes = body });
+            const answer: Answer = .{ .id = 1, .status = status, .bytes = body, .format = if (body.len == 0) null else .json };
+            const outcome = readCallAnswer(answer);
+            try std.testing.expectEqualDeep(outcome, readTaskAnswer(answer, "t"));
             try std.testing.expect(outcome == .refused);
             try std.testing.expectEqual(status, outcome.refused.status);
             try std.testing.expectEqualStrings(body, outcome.refused.body);

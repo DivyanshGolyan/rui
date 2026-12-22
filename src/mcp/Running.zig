@@ -214,9 +214,9 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     const cause: Cause = if (trigger == .stop) .stop else if (now_ms >= self.deadline_ms) .timeout else .arrival;
     switch (self.channel) {
         .http => |*http| {
-            if (cause == .timeout and self.task == null) {
+            if (cause == .timeout) {
                 const prefix = http.current.interrupted(error.Timeout) catch return self.finishReply(http.answerPrefix(), .oversized);
-                if (prefix) |evidence| return self.finishReply(evidence, .truncated);
+                if (prefix) |evidence| return self.interrupted(evidence, cause);
             }
             if (cause != .arrival) return self.deliveryLoss(cause, http.requestSent(), error.ConnectionLost);
             const may_send = trigger == .write or self.task != null;
@@ -226,10 +226,7 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
             else
                 self.deliveryLoss(.arrival, http.requestSent(), err);
             const evidence = answer orelse return .waiting;
-            if (evidence.interruption) |err| {
-                if (self.task != null) return self.deliveryLoss(.arrival, http.requestSent(), err);
-                return self.finishReply(evidence, .truncated);
-            }
+            if (evidence.interruption != null) return self.interrupted(evidence, cause);
             return self.finishReply(evidence, .complete);
         },
         .stdio => |stream| {
@@ -271,20 +268,19 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
     return if (written == .ended) written.ended.answer else null;
 }
 
+fn interrupted(self: *Running, answer: reply.Answer, cause: Cause) Step {
+    if (self.task != null and !reply.authRefusal(answer.status)) return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption.?);
+    return self.finishReply(answer, .truncated);
+}
+
 fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExtent) Step {
-    var ending: result_text.Ending = switch (extent) {
+    const ending: result_text.Ending = switch (extent) {
         .complete => .{ .outcome = if (self.task) |task| reply.readTaskAnswer(answer, task.task_id) else reply.readCallAnswer(answer) },
         .truncated => .{ .truncated = answer },
         .oversized => .{ .oversized = answer },
     };
-    if (answer.status == 403 and self.channel == .http and ending == .outcome and ending.outcome == .refused) {
-        if (self.channel.http.current.stepUpScope()) |scope| {
-            const kept = self.request[0..scope.len];
-            @memcpy(kept, scope);
-            ending.outcome.refused.required_scope = kept;
-        }
-    }
-    return self.finishAnswer(ending);
+    const refusal = if (self.channel == .http) self.channel.http.current.authRefusal(self.request) else null;
+    return self.finish(.{ .answer = .{ .server_name = self.server_name, .ended = ending, .auth_refusal = refusal } });
 }
 
 fn finishAnswer(self: *Running, ending: result_text.Ending) Step {
@@ -670,12 +666,15 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
     const transport = try testTransport();
     defer freeTransport(transport);
     const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}";
-    for ([_]bool{ true, false }) |deadline| {
-        var script: Script = .{ .reply = if (deadline) "HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n" else "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n" ++ body, .gate_request = if (deadline) 1 else 0 };
+    for ([_]enum { call, poll, short }{ .call, .poll, .short }) |case| {
+        const deadline = case != .short;
+        var script: Script = .{ .reply = if (deadline) "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=insufficient_scope, scope=write\r\nContent-Length: 99\r\n\r\n" else "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n" ++ body, .gate_request = if (deadline) 1 else 0 };
         try script.start();
         defer script.stop();
         var running: Running = undefined;
-        try running.start(std.testing.allocator, testInput(transport, script.port), 0);
+        var input = testInput(transport, script.port);
+        if (case == .poll) input.request = .{ .task = .{ .method = .get, .task_id = "t" } };
+        try running.start(std.testing.allocator, input, 0);
         defer running.deinit();
         if (deadline) {
             try waitForSend(&running, &script);
@@ -685,8 +684,11 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
                 if (running.channel.http.current.received != 0) break;
                 transport.wait(10);
             } else return error.NoHead;
-            const ended = running.poll(running.deadlineMs()).?.ended;
+            const answer = running.poll(running.deadlineMs()).?;
+            try std.testing.expectEqualStrings("write", answer.auth_refusal.?.insufficient_scope.?);
+            const ended = answer.ended;
             try std.testing.expectEqual(result_text.Code.failed, result_text.classify(ended));
+            try std.testing.expect(ended == .truncated);
             try std.testing.expectEqual(403, ended.truncated.status);
             try std.testing.expectEqual(error.Timeout, ended.truncated.interruption.?);
         } else {

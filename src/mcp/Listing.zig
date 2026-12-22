@@ -187,12 +187,8 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
         const result = switch (self.current) {
             .http => |*http| switch (try http.request.advance()) {
                 .waiting => return .waiting,
-                inline .failed, .interrupted => |failure| {
-                    self.auth_refusal = switch (failure.status) {
-                        401 => .unauthorized,
-                        403 => .{ .insufficient_scope = http.request.stepUpScope() },
-                        else => null,
-                    };
+                .failed, .interrupted => {
+                    self.auth_refusal = http.request.authRefusal(self.storage.request);
                     return .unavailable;
                 },
                 .answered => |message| reply.ListPage.result(message),

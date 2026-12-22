@@ -63,7 +63,12 @@ pub const SignIn = struct {
             .insufficient_scope => .{ .insufficient_scope = generation },
         }, now_seconds);
         if (refusal == .insufficient_scope and self.slot.generation == generation and self.slot.reason == .more_scope) {
-            if (refusal.insufficient_scope) |scope| try auth_file.saveScope(self.path.slice(), scratch, generation, scope);
+            const scope = refusal.insufficient_scope orelse return;
+            const saved = auth_file.change(self.path.slice(), scratch, generation, .{ .scope_requested = scope }, now_seconds) catch |err| switch (err) {
+                error.Superseded, error.NotSignedIn => return,
+                else => return err,
+            };
+            if (saved == .unconfirmed) return saved.unconfirmed;
         }
     }
 

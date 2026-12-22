@@ -152,7 +152,7 @@ pub const Calls = struct {
                 .ended => |ended| {
                     const handed: ?action_attempt.Closing = switch (ended) {
                         .answer => |answer| handed: {
-                            reportRefusal(active, answer);
+                            active.target.?.reportRefusal(active.sign_in_generation, answer.auth_refusal);
                             break :handed finishAnswer(self, results, active, answer);
                         },
                         .stopped => |sent| handed: {
@@ -176,19 +176,6 @@ pub const Calls = struct {
         self.tasks.shutdown(results);
     }
 };
-
-fn reportRefusal(active: *const Active, answer: @import("mcp/result_text.zig").Ended) void {
-    const generation = active.sign_in_generation orelse return;
-    const outcome = if (answer.ended == .outcome) answer.ended.outcome else return;
-    const refused = if (outcome == .refused) outcome.refused else return;
-    const server = active.target.?;
-    const signed = if (server.transport == .http) server.transport.http.sign_in orelse return else return;
-    switch (refused.status) {
-        401 => signed.refused(generation, .unauthorized),
-        403 => if (refused.required_scope) |scope| signed.refused(generation, .{ .insufficient_scope = scope }),
-        else => {},
-    }
-}
 
 fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: result_text.Ended) ?action_attempt.Closing {
     const task = runningTask(answer) orelse {
@@ -423,7 +410,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
     }
 }
 
-pub fn runDocsCallForTesting(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn, sent: []u8) ![]const u8 {
+pub fn runDocsCallForTesting(replies: []const []const u8, token: []const u8, sign_in: ?*Server.SignedIn, sent: []u8) ![]const u8 {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
@@ -453,7 +440,7 @@ pub fn runDocsCallForTesting(reply: []const u8, token: []const u8, sign_in: ?*Se
     const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store.settleCallsForTesting(&storage, &tmp, model, "mcp-prefix-calls", &.{.{ .item_id = "item", .name = "docs__fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
     const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
-    var script: Script = .{ .reply = reply };
+    var script: Script = .{ .reply = replies[0], .more = replies[1..] };
     try script.start();
     defer script.stop();
     var url_buffer: [128]u8 = undefined;
@@ -482,14 +469,21 @@ pub fn runDocsCallForTesting(reply: []const u8, token: []const u8, sign_in: ?*Se
         parts: action_attempt.Parts,
         results: tool_result.Results,
         servers: Servers,
+        polled: bool = false,
         fn step(self: *@This()) !bool {
             _ = self.calls.service(self.parts, self.results, self.servers);
-            return !self.calls.any();
+            if (self.calls.any()) return false;
+            if (!self.calls.tasks.any()) return true;
+            if (self.polled) return error.RetriedRefusedPoll;
+            self.calls.tasks.held.items[0].due_ms = 0;
+            self.polled = true;
+            return false;
         }
     };
     var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
-    try std.testing.expect(script.request_received.load(.acquire));
+    try std.testing.expectEqual(replies.len, script.requests.load(.acquire));
+    if (replies.len > 1) try std.testing.expectEqual(1, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code='failed'", .{}));
     const seen = script.seen[0..script.seen_len];
     @memcpy(sent[0..seen.len], seen);
     return sent[0..seen.len];
@@ -498,12 +492,20 @@ pub fn runDocsCallForTesting(reply: []const u8, token: []const u8, sign_in: ?*Se
 test "MCP call of a prefixed tool sends the name its server listed" {
     const Script = @import("mcp/test_server.zig");
     var buffer: [4096]u8 = undefined;
-    const sent = try runDocsCallForTesting(Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"), "t", null, &buffer);
+    const sent = try runDocsCallForTesting(&.{Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}")}, "t", null, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"fetch_page\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "docs__fetch_page") == null);
 }
 
-test "an MCP call carries the sign-in's token, and a 401 to it leaves the next call unsent until a new sign-in" {
+test "MCP calls report authentication refusals regardless of body completion" {
+    try checkRefusals(false);
+}
+
+test "MCP polls without a TTL settle authentication refusals and report them to sign-in" {
+    try checkRefusals(true);
+}
+
+fn checkRefusals(task: bool) !void {
     const auth_file = @import("mcp/auth_file.zig");
     const auth_record = @import("mcp/auth_record.zig");
     const gpa = std.testing.allocator;
@@ -519,18 +521,27 @@ test "an MCP call carries the sign-in's token, and a 401 to it leaves the next c
     var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try signed.state.init(try std.fmt.bufPrint(&directory, "{s}/mcp", .{root[0..root_len]}), "https://mcp.example.test/mcp");
     defer signed.state.deinit();
-    var record: auth_record.Record = .{ .generation = 0 };
-    try record.resource.set("https://mcp.example.test/mcp");
-    try record.issuer.set("https://auth.example.test");
-    try record.client_id.set("rui-test");
-    try record.token_endpoint.set("https://auth.example.test/token");
-    try record.access_token.set("access.one");
-    _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
-
-    var buffer: [4096]u8 = undefined;
-    const sent = try runDocsCallForTesting("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "", &signed, &buffer);
-    try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
-    try std.testing.expectEqual(@import("server_mcp_auth.zig").Bearer{ .refused = .refused }, try signed.state.load(scratch, 0));
+    var record = try auth_record.testing("access.one", "", 0, "https://auth.example.test/token");
+    const held = @import("mcp/test_server.zig").jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"task\",\"taskId\":\"t\",\"status\":\"working\",\"ttlMs\":null}}");
+    const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
+    const oversized = try gpa.alloc(u8, 2 * Running.window_bytes + 1);
+    defer gpa.free(oversized);
+    @memset(oversized, 'x');
+    for ([_]u16{ 401, 403 }) |status| {
+        const challenge = if (status == 403) "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"write\"\r\n" else "";
+        for ([_][]const u8{ "", rpc, "partial", oversized }, [_]usize{ 0, rpc.len, 99, oversized.len }) |body, length| {
+            errdefer std.debug.print("HTTP {d}, body bytes {d}\n", .{ status, body.len });
+            _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
+            const response = try std.fmt.allocPrint(gpa, "HTTP/1.1 {d} Denied\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, challenge, length, body });
+            defer gpa.free(response);
+            var buffer: [4096]u8 = undefined;
+            const sent = try runDocsCallForTesting(if (task) &.{ held, response } else &.{response}, "", &signed, &buffer);
+            try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
+            const expected: @import("server_mcp_auth.zig").Bearer = .{ .refused = if (status == 401) .refused else .more_scope };
+            try std.testing.expectEqual(expected, try signed.state.load(scratch, 0));
+            if (status == 403) try std.testing.expectEqualStrings("write", (try auth_file.read(signed.state.path.slice(), scratch)).?.required_scope.slice());
+        }
+    }
 }
 
 test "MCP ordinary custody covers preparation failure init failure stop shutdown and settlement failure" {

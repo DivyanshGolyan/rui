@@ -34,7 +34,11 @@ fn answerCode(code: reply.Code) Code {
     };
 }
 
-pub const Ended = struct { server_name: []const u8, ended: Ending };
+pub const Ended = struct {
+    server_name: []const u8,
+    ended: Ending,
+    auth_refusal: ?auth_machine.Refusal = null,
+};
 
 const JsonFingerprint = struct {
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
@@ -402,7 +406,7 @@ test "result_text classification covers every ending and certainty boundary" {
         .{ .payload = "\"result\":{\"is\\u0045rror\":true}", .code = .failed },
     };
     for (answers) |case| {
-        for ([_]u16{ 200, 400, 403, 429, 499, 500, 502, 599 }) |status| {
+        for ([_]u16{ 200, 400, 401, 403, 429, 499, 500, 502, 599 }) |status| {
             for ([_]bool{ false, true }) |is_json| {
                 for ([_]bool{ false, true }) |matches| {
                     for ([_]reply.Extent{ .complete, .cut }) |extent| {
@@ -410,7 +414,10 @@ test "result_text classification covers every ending and certainty boundary" {
                         const body = try std.fmt.bufPrint(&bytes, "{{\"jsonrpc\":\"2.0\",\"id\":{d},{s},\"padding\":\"{s}", .{ @as(u64, if (matches) 7 else 8), case.payload, if (extent == .complete) "\"}" else "" });
                         const answer: reply.Answer = .{ .bytes = body, .id = 7, .status = status, .format = if (is_json) .json else null, .extent = extent };
                         const fallback: reply.Code = if (status >= 400 and status < 500) .failed else .indeterminate;
-                        const expected = if (is_json and matches and case.code != .indeterminate) case.code else fallback;
+                        const expected: reply.Code = switch (status) {
+                            401, 403 => .failed,
+                            else => if (is_json and matches and case.code != .indeterminate) case.code else fallback,
+                        };
                         errdefer std.debug.print("reply parity: HTTP {d}, json={}, matching={}, {s}, {s}\n", .{ status, is_json, matches, @tagName(extent), case.payload });
                         try std.testing.expectEqual(expected, reply.judgeCall(answer));
                         if (extent == .complete) {
