@@ -2811,9 +2811,9 @@ test "grouped Activity batch work stays bounded when one publication has many or
                 var storage: Store = undefined;
                 try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                const session = try configureTestSession(&storage, "batch-config");
                 if (engine.rerun) try store_testing.HistoryStats.beforeSeed(&storage);
                 defer if (engine.rerun) store_testing.HistoryStats.restore(&storage);
+                const session = try configureTestSession(&storage, "batch-config");
                 const start = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
                 const content = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) " ++
@@ -2827,7 +2827,10 @@ test "grouped Activity batch work stays bounded when one publication has many or
                     "SELECT 1001,value-1,?2,?3+value,3,1,substr(?5,32*(value-1)+1,32),0,?4,0,value-1,?4,10000+value,?4,zeroblob(120),'unknown_tool',?4,?3+?1+value FROM sequence", .{ calls, session.slice(), start, content, store_testing.Blob{ .bytes = std.mem.sliceAsBytes(digests) } });
                 const end = start + 2 * calls;
                 try store_testing.withoutForeignKeys(&storage, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_position,outcome_at) VALUES(1001,?1,1001,1001,1001,'cancelled',?2,1)", .{ session.slice(), end + 1 });
-                try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + 2, session.slice() });
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,admission_cutoff,action_cutoff,stop_position,stopped_at,parent_caused) " ++
+                    sequence_to_first_argument ++
+                    "SELECT value+1000000,3,?2,zeroblob(32),1,'accepted',0,0,value+1000000,?2,1,0,?3+value,1,0 FROM sequence", .{ calls, session.slice(), end + 1 });
+                try store_testing.exec(&storage, "UPDATE session_state SET next_position=?1 WHERE session_ref=?2", .{ end + calls + 2, session.slice() });
                 try store_testing.reloadIdentities(&storage);
                 if (engine.rerun) try store_testing.HistoryStats.reopenPublications(&storage);
                 var folded: protocol.ActivityPage = .{ .view = .grouped, .limit = 1, .kinds = @import("../../activity_read.zig").conversation, .end = end };
