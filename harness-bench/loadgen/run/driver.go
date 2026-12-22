@@ -402,8 +402,10 @@ func (d *driver) neighbours(parts []core.Part) string {
 			if strings.HasPrefix(part.Text, "[Rui: background Action ") && strings.Contains(part.Text, "reached its final Resolution") {
 				detail = " background final"
 			}
-		} else if id, ok := strings.CutSuffix(part.Result.CallID, "-call"); ok && d.byID[id] != nil {
-			result = d.byID[id]
+		} else if id, ok := strings.CutSuffix(part.Result.CallID, "-call"); ok {
+			if row := d.byID[id]; row != nil && row.Kind != nil {
+				result = row
+			}
 		}
 	}
 	var prompt *core.Step

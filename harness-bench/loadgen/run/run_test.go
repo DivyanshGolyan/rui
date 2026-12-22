@@ -157,6 +157,27 @@ func TestRunFailures(t *testing.T) {
 	}
 }
 
+func TestNeighboursKeepsLatestToolResult(t *testing.T) {
+	plan := &core.Plan{Agents: [][]core.Step{{{Prompt: "go"}}}}
+	shell := "shell"
+	d := driver{plan: plan, mach: core.NewMachine(plan, nil), byID: map[string]*callRow{
+		"r1": {ResponseID: "r1", Kind: &shell},
+		"r2": {ResponseID: "r2", Kind: &shell, Call: 1},
+		"r3": {ResponseID: "r3", Call: 2},
+		"r4": {ResponseID: "r4", Cutoff: true},
+	}}
+	var parts []core.Part
+	for _, id := range []string{"r1", "r2", "r3", "r4", "unknown"} {
+		parts = append(parts, core.Part{Result: &core.Result{CallID: id + "-call"}})
+	}
+	if got := d.neighbours(parts); !strings.Contains(got, "result r2 agent 0 turn 0 call 1") {
+		t.Errorf("lost the latest tool result: %q", got)
+	}
+	if got := d.neighbours(parts[2:]); got != "" {
+		t.Errorf("reported a non-tool result: %q", got)
+	}
+}
+
 func TestUnknownRequestAfterTurn(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out")
