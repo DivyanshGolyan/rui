@@ -1496,9 +1496,10 @@ fn readExact(io: std.Io, file: std.Io.File, buffer: []u8) !void {
 
 pub const Attempt = start_report.Attempt;
 
-pub noinline fn report(io: std.Io, attempt: Attempt, failure: *const start_report.Failure) void {
+pub noinline fn report(io: std.Io, sentence_for: ?Attempt, failure: *const start_report.Failure) void {
     var buffer: [start_report.max_line_bytes]u8 = undefined;
     std.Io.File.stdout().writeStreamingAll(io, start_report.line(failure, &buffer)) catch {};
+    const attempt = sentence_for orelse return;
     var writer = std.Io.Writer.fixed(&buffer);
     @import("host_launch.zig").writeSentence(&writer, attempt, failure) catch unreachable;
     const sentence = writer.buffered();

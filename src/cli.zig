@@ -1297,8 +1297,8 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
     const draft = try host_start.SettingsDraft.open(init, arena, selected);
     var errors: std.Io.File.Writer = .init(.stderr(), io, &.{});
     const notice = &errors.interface;
-    const confirmation: ?[]const u8 = done: {
-        errdefer notice.print("Edit file: {f}\n", .{std.zig.fmtString(draft.path)}) catch |err| stderr.diagnostic("Could not report the edit file ({s}).\n", .{@tagName(caller_error.of(err))});
+    const outcome: SettingsEditOutcome = done: {
+        errdefer reportEditPath(notice, "Edit file: ", draft.path);
         var failure: start_report.Failure = undefined;
         const stdin = std.Io.File.stdin();
         next: switch (@as(command.Document.Effect, .open)) {
@@ -1307,7 +1307,7 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
                 recordExit(.environment);
                 try notice.writeAll("rui: The editor failed. Settings were not saved.\n");
                 const bytes = try host_start.readPrivateDocument(io, draft.path, buffer, &failure);
-                if (draft.document.step(.{ .draft = bytes }) == .unchanged) break :done null;
+                if (draft.document.step(.{ .draft = bytes }) == .unchanged) break :done .editor_failed;
                 return error.Reported;
             },
             .read => {
@@ -1315,7 +1315,7 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
                     continue :next draft.document.step(.{ .invalid = try stdin.isTty(io) });
                 continue :next draft.document.step(.{ .draft = bytes });
             },
-            .unchanged => break :done "Settings unchanged. Nothing saved.\n",
+            .unchanged => break :done .unchanged,
             .validate => |bytes| {
                 const result = draft.save(init, arena, bytes, &failure) catch |err| switch (err) {
                     error.SettingsInvalid => continue :next draft.document.step(.{ .invalid = try stdin.isTty(io) }),
@@ -1327,7 +1327,7 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
                     else => return err,
                 };
                 switch (result) {
-                    .committed => break :done "Settings saved. They take effect the next time the Host starts.\n",
+                    .committed => break :done .committed,
                     .unconfirmed => |cause| {
                         recordExit(.unconfirmed);
                         try notice.print("rui: host.json was replaced but the save could not be confirmed ({s}).\n", .{@tagName(caller_error.of(cause))});
@@ -1342,15 +1342,42 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
                 var input = stdin.readerStreaming(io, &line);
                 continue :next draft.document.step(.{ .answer = try input.interface.takeDelimiter('\n') });
             },
-            .refuse => return writeAttemptRefusal(io, .save, &failure, .invalid),
-            .declined => {
-                recordExit(.invalid);
-                return error.Reported;
-            },
+            .refuse => |sentence_for| return writeAttemptRefusal(io, sentence_for, &failure, .invalid),
         }
     };
-    try std.Io.Dir.cwd().deleteFile(io, draft.path);
-    try output.writeAll(confirmation orelse return error.Reported);
+    try outcome.finish(io, draft.path, output, notice);
+}
+
+fn reportEditPath(notice: *std.Io.Writer, comptime prefix: []const u8, path: []const u8) void {
+    notice.print(prefix ++ "{f}\n", .{std.zig.fmtString(path)}) catch |err| stderr.diagnostic("Could not report the edit file ({s}).\n", .{@tagName(caller_error.of(err))});
+}
+
+const SettingsEditOutcome = enum {
+    committed,
+    unchanged,
+    editor_failed,
+
+    fn finish(self: SettingsEditOutcome, io: std.Io, path: []const u8, output: *std.Io.Writer, notice: *std.Io.Writer) !void {
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch reportEditPath(notice, "rui: Could not remove the edit file ", path);
+        try output.writeAll(switch (self) {
+            .committed => "Settings saved. They take effect the next time the Host starts.\n",
+            .unchanged => "Settings unchanged. Nothing saved.\n",
+            .editor_failed => return error.Reported,
+        });
+    }
+};
+
+test "settings edit cleanup failure preserves the outcome and reports the draft path" {
+    for ([_]SettingsEditOutcome{ .committed, .unchanged }, [_][]const u8{ "Settings saved.", "Settings unchanged." }) |result, prefix| {
+        var out_buffer: [128]u8 = undefined;
+        var error_buffer: [128]u8 = undefined;
+        var output = std.Io.Writer.fixed(&out_buffer);
+        var notice = std.Io.Writer.fixed(&error_buffer);
+        const path = "/store/.edit-test-host.json";
+        try result.finish(std.Io.failing, path, &output, &notice);
+        try std.testing.expect(std.mem.startsWith(u8, output.buffered(), prefix));
+        try std.testing.expectEqualStrings("rui: Could not remove the edit file " ++ path ++ "\n", notice.buffered());
+    }
 }
 
 fn host(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
@@ -2918,9 +2945,9 @@ noinline fn writeRefusal(io: std.Io, failure: *const start_report.Failure, statu
     return writeAttemptRefusal(io, .start, failure, status);
 }
 
-fn writeAttemptRefusal(io: std.Io, attempt: host_start.Attempt, failure: *const start_report.Failure, status: caller_exit.Status) error{Reported} {
+fn writeAttemptRefusal(io: std.Io, sentence_for: ?host_start.Attempt, failure: *const start_report.Failure, status: caller_exit.Status) error{Reported} {
     recordExit(status);
-    host_start.report(io, attempt, failure);
+    host_start.report(io, sentence_for, failure);
     return error.Reported;
 }
 

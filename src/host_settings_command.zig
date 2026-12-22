@@ -83,16 +83,16 @@ pub const Document = struct {
         invalid: bool,
         answer: ?[]const u8,
     };
-    pub const Effect = union(enum) { open, editor_failed, read, unchanged, validate: []const u8, ask, refuse, declined };
+    pub const Effect = union(enum) { open, editor_failed, read, unchanged, validate: []const u8, ask, refuse: ?start_report.Attempt };
 
     pub fn step(self: Document, event: Event) Effect {
         return switch (event) {
             .editor_succeeded => |success| if (success) .read else .editor_failed,
             .draft => |bytes| if (std.mem.eql(u8, self.initial(), bytes)) .unchanged else .{ .validate = bytes },
-            .invalid => |interactive| if (interactive) .ask else .refuse,
+            .invalid => |interactive| if (interactive) .ask else .{ .refuse = .save },
             .answer => |line| {
-                const answer = std.mem.trim(u8, line orelse return .declined, " \t\r");
-                return if (answer.len == 0 or std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes")) .open else .declined;
+                const answer = std.mem.trim(u8, line orelse return .{ .refuse = null }, " \t\r");
+                return if (answer.len == 0 or std.ascii.eqlIgnoreCase(answer, "y") or std.ascii.eqlIgnoreCase(answer, "yes")) .open else .{ .refuse = null };
             },
         };
     }
@@ -120,13 +120,13 @@ test "host settings document edit chooses the editor, retries only on consent an
         .{ .event = .{ .editor_succeeded = true }, .want = .read },
         .{ .event = .{ .draft = "{}" }, .want = .unchanged },
         .{ .event = .{ .draft = "{}\n" }, .want = .{ .validate = "{}\n" } },
-        .{ .event = .{ .invalid = false }, .want = .refuse },
+        .{ .event = .{ .invalid = false }, .want = .{ .refuse = .save } },
         .{ .event = .{ .invalid = true }, .want = .ask },
         .{ .event = .{ .answer = "" }, .want = .open },
         .{ .event = .{ .answer = "Y" }, .want = .open },
         .{ .event = .{ .answer = "yes" }, .want = .open },
-        .{ .event = .{ .answer = "n" }, .want = .declined },
-        .{ .event = .{ .answer = null }, .want = .declined },
+        .{ .event = .{ .answer = "n" }, .want = .{ .refuse = null } },
+        .{ .event = .{ .answer = null }, .want = .{ .refuse = null } },
     }) |row| try std.testing.expectEqualDeep(row.want, doc.step(row.event));
     const revisions = [_]?[]const u8{ null, "{}", "{}\n" };
     for (revisions, 0..) |before, i| {
