@@ -9905,9 +9905,7 @@ test "one completion call settles each answer once on its own binding with or wi
         const owners = try driveCompletions(fixture, grouped);
         for (owners[0..if (grouped) @as(usize, 17) else 2], 0..) |owner, index| {
             const text = if (index == 1) "second completed" else "first completed";
-            const digest = protocol.contentDigest(text);
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='answer' AND output_item_count=1", .{owner.binding.operation_id}));
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(&fixture.storage, "SELECT count(*) FROM model_output_item i JOIN content c ON c.content_id=i.message_content_id WHERE i.operation_id=?1 AND c.digest=?2 AND c.byte_length=?3", .{ owner.binding.operation_id, store_module.testing.Blob{ .bytes = &digest }, text.len }));
+            try store_module.testing.hostSchedule.expectAnswer(&fixture.storage, owner.binding.operation_id, text);
         }
     }
 }
@@ -10420,13 +10418,7 @@ const HostSchedule = struct {
         for (self.sessions, markers) |session, text| {
             try std.testing.expect(session.history and session.launched and session.settled);
             try std.testing.expectEqual(1, session.requests);
-            const digest = protocol.contentDigest(text);
-            try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(
-                storage,
-                "SELECT count(*) FROM model_call m JOIN model_output_item i ON i.operation_id=m.operation_id " ++
-                    "JOIN content c ON c.content_id=i.message_content_id WHERE m.operation_id=?1 AND m.resolution_code='answer' AND m.output_item_count=1 AND c.digest=?2",
-                .{ session.binding.?.operation_id, store_module.testing.Blob{ .bytes = &digest } },
-            ));
+            try mysql.expectAnswer(storage, session.binding.?.operation_id, text);
         }
     }
 
