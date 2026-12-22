@@ -225,6 +225,7 @@ class OpenPrTest(unittest.TestCase):
                     argv.extend(["--reviewer", "Example", "--head", head, "--base", base])
 
                 def api(method, path, fields=()):
+                    self.assertTrue(path.startswith("repos/example/rui/"), path)
                     if method == "POST":
                         return
                     if "pulls?state=open" in path:

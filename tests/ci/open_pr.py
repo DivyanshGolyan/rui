@@ -99,10 +99,10 @@ def ready_draft(repo, pr, run=None):
     if pr["base"]["ref"] == "main":
         if "commits" not in pr:
             pr = dict(pr, commits=github("GET", f"repos/{repo}/pulls/{number}")["commits"])
-        if missing := missing_parents(github, pr):
+        if missing := missing_parents(github, pr, repo):
             parents = ", ".join(f"#{parent}" for parent in missing)
             return (f"PR #{number} is missing the final head of {parents}. Merge each missing head into the branch, "
-                    "push, then run `open_pr.py ready` after a fresh review if the tree changed.")
+                    "push, get a fresh review, then run `open_pr.py ready`.")
     mark_ready(repo, number, run)
     return None
 
