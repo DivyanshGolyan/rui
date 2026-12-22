@@ -258,15 +258,22 @@ fn pullRuns(a: Allocator, client: anytype, target: Target, scope: Scope, head: w
 }
 
 fn commitStatus(a: Allocator, row: Value, sha: Text) !Observation {
-    const identifier = try wire.id(row, "id");
-    var payload: Value = .{ .object = .empty };
-    try payload.object.put(a, "event", .{ .string = "status" });
-    try payload.object.put(a, "id", try wire.field(row, "id"));
-    try payload.object.put(a, "sha", .{ .string = sha });
-    try payload.object.put(a, "state", try wire.text(row, "state", false));
-    try payload.object.put(a, "context", try wire.text(row, "context", false));
-    if (row.object.contains("target_url")) try payload.object.put(a, "target_url", try wire.text(row, "target_url", true));
-    return .{ .identity = try std.fmt.allocPrint(a, "status/{d}", .{identifier}), .payload = payload };
+    const context = try wire.text(row, "context", false);
+    var comparison: std.json.ObjectMap = .{};
+    try comparison.put(a, "state", try wire.text(row, "state", false));
+    for ([_]Text{ "description", "target_url" }) |key| {
+        try comparison.put(a, key, if (row.object.contains(key)) try wire.text(row, key, true) else .null);
+    }
+    var payload = try comparison.clone(a);
+    try payload.put(a, "event", .{ .string = "status" });
+    try payload.put(a, "id", try wire.field(row, "id"));
+    try payload.put(a, "sha", .{ .string = sha });
+    try payload.put(a, "context", context);
+    return .{
+        .identity = try std.fmt.allocPrint(a, "status/{s}/{s}", .{ sha, context.string }),
+        .comparison = .{ .object = comparison },
+        .payload = .{ .object = payload },
+    };
 }
 
 pub fn observeScoped(arena: Allocator, client: anytype, target: Target, event: Text, previous: ?[]const Observation, progress: *Progress) ![]const Observation {
@@ -625,6 +632,48 @@ test "GitHub CI filters same-head runs for other PRs while a commit observes bot
     try std.testing.expectEqualStrings(runs[0].identity, progress.runs.?[0].identity);
     const commit = try parse("https://github.com/a/b/commit/" ++ test_sha);
     try std.testing.expectEqual(2, (try observeScoped(a, &client, commit, "workflow_run", null, &progress)).len);
+}
+
+test "GitHub CI commit status delivers changes per head and context independent of posting id" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const args = try std.json.parseFromSliceLeaky(Value, a,
+        \\{"only":["status"]}
+    , .{});
+    const subscription = (try @import("github_selector.zig").parse(a, args, .commit)).ok;
+    const Posting = struct {
+        id: u64 = 8,
+        context: Text = "ci/lint",
+        state: Text = "failure",
+        description: ?Text = "two errors",
+        target_url: ?Text = "https://ci.example/1",
+
+        fn observe(self: @This(), arena: Allocator, sha: Text) !Observation {
+            const bytes = try std.json.Stringify.valueAlloc(arena, self, .{});
+            return commitStatus(arena, try std.json.parseFromSliceLeaky(Value, arena, bytes, .{}), sha);
+        }
+    };
+    const first = try (Posting{ .id = 7 }).observe(a, test_sha);
+    const checkpoint = try std.json.Stringify.valueAlloc(a, first, .{});
+    const previous = try std.json.parseFromSliceLeaky(Observation, a, checkpoint, .{});
+    const Case = struct { posting: Posting, sha: Text = test_sha, deliveries: usize = 1 };
+    for ([_]Case{
+        .{ .posting = .{}, .deliveries = 0 },
+        .{ .posting = .{ .context = "CI/Lint" } },
+        .{ .posting = .{ .state = "success" } },
+        .{ .posting = .{ .description = "one error" } },
+        .{ .posting = .{ .description = null } },
+        .{ .posting = .{ .target_url = "https://ci.example/2" } },
+        .{ .posting = .{ .target_url = null } },
+        .{ .posting = .{ .context = "ci/test" } },
+        .{ .posting = .{}, .sha = "1123456789abcdef0123456789abcdef01234567" },
+    }) |case| {
+        const current = try case.posting.observe(a, case.sha);
+        const changes = try @import("github_sample.zig").compare(a, subscription, &.{previous}, &.{current});
+        try std.testing.expectEqual(case.deliveries, changes.deliveries.items.len);
+        if (case.deliveries != 0) try std.testing.expectEqual(case.posting.id, try wire.id(changes.deliveries.items[0].payload, "id"));
+    }
 }
 
 test "GitHub CI pins checks and statuses to the requested head" {

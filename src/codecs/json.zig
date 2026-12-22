@@ -163,6 +163,24 @@ pub const Scalar = struct {
     bytes: [12]u8 = undefined,
     length: u4 = 0,
     needed: u4 = 0,
+
+    pub fn push(self: *Scalar, byte: u8, sink: anytype) Error!u4 {
+        if (self.length == 0) self.needed = if (byte == '\\') 2 else if (byte >= 0x80)
+            std.unicode.utf8ByteSequenceLength(byte) catch return error.InvalidJsonUtf8
+        else
+            1;
+        self.bytes[self.length] = byte;
+        self.length += 1;
+        if (self.length == 2 and self.bytes[0] == '\\' and byte == 'u') self.needed = 6;
+        if (self.length == 6 and self.needed == 6) {
+            const value = try hex(self.bytes[0..6], 2);
+            if (value >= 0xd800 and value <= 0xdbff) self.needed = 12;
+        }
+        if (self.length < self.needed) return 0;
+        _ = try decodeString(self.bytes[0..self.length], 0, sink);
+        defer self.length = 0;
+        return self.length;
+    }
 };
 
 pub const Reader = struct {
@@ -233,28 +251,12 @@ pub const Reader = struct {
             self.offset += 1;
             return;
         }
-        if (scalar.length == 0) {
-            if (byte == '"') {
-                self.state = self.endString(handler);
-                self.offset += 1;
-                return;
-            }
-            scalar.needed = if (byte == '\\') 2 else if (byte >= 0x80)
-                std.unicode.utf8ByteSequenceLength(byte) catch return error.InvalidJsonUtf8
-            else
-                1;
+        if (scalar.length == 0 and byte == '"') {
+            self.state = self.endString(handler);
+            self.offset += 1;
+            return;
         }
-        scalar.bytes[scalar.length] = byte;
-        scalar.length += 1;
-        if (scalar.length == 2 and scalar.bytes[0] == '\\' and byte == 'u') scalar.needed = 6;
-        if (scalar.length == 6 and scalar.needed == 6) {
-            const value = try hex(scalar.bytes[0..6], 2);
-            if (value >= 0xd800 and value <= 0xdbff) scalar.needed = 12;
-        }
-        if (scalar.length < scalar.needed) return;
-        _ = try decodeString(scalar.bytes[0..scalar.length], 0, self);
-        self.offset += scalar.length;
-        scalar.length = 0;
+        self.offset += try scalar.push(byte, self);
     }
 
     pub fn finish(self: *Reader, scalar: *const Scalar) Error!void {
