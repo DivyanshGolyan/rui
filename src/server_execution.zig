@@ -1399,6 +1399,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hos
     const index_corpus = run.shared.store.kind() == .sqlite;
     var pace: corpus_pace.Pace = .{};
     while (!run.shared.lifecycle.executionEnding()) {
+        run.history_memos.maintain(run.shared.io, server_host.nowNs(run.shared.io));
         var native = NativeTurn.init(run, workspace, reactor, &measurement, hosted, attempts);
         run.shared.lifecycle.resetDispatchWake();
         run.shared.store.passAlone(run.slots.status().occupied <= 1);
