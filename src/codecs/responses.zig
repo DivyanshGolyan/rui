@@ -1375,7 +1375,8 @@ const ReportKey = enum { code, type, message, detail, resets_at };
 const ResponseKey = enum { status, id, model, output, usage, @"error", incomplete_details };
 const UsageKey = enum { input_tokens, output_tokens, input_tokens_details };
 const DetailKey = enum { cached_tokens, cache_write_tokens };
-const ItemKey = enum { type, id, phase, name, call_id, arguments };
+const ItemKey = enum { type, id, phase, name, call_id, arguments, content };
+const ItemFields = std.enums.EnumArray(ItemKey, Named);
 
 fn subset(comptime T: type, key: Key) ?T {
     const table = comptime table: {
@@ -1444,7 +1445,7 @@ const Named = struct {
         return json.plainCount(member.digits, member.integer);
     }
 
-    fn walked(self: *Named, data: []const u8, start: usize, value: json.Value) void {
+    fn walked(self: *Named, key: ItemKey, data: []const u8, start: usize, value: json.Value) void {
         self.count +|= 1;
         self.shape = switch (data[start]) {
             '"' => .string,
@@ -1455,10 +1456,11 @@ const Named = struct {
             'n' => .null_value,
             else => .number,
         };
+        self.range = value.string orelse .{ .start = start, .length = value.end - start };
+        if (key != .type and key != .id) return;
         const contents = value.string orelse return;
         var text: json.Text = .{ .length = 0 };
         json.decode(slice(data, contents), &text);
-        self.range = contents;
         self.decoded = text.length;
         self.word = std.meta.stringToEnum(Word, text.slice() orelse "");
     }
@@ -1508,7 +1510,7 @@ pub const InterpretScratch = struct {
     response: std.enums.EnumArray(ResponseKey, Named),
     response_error: std.enums.EnumArray(ReportKey, Named),
     details_reason: Named,
-    item: std.enums.EnumArray(ItemKey, Named),
+    item: ItemFields,
     usage: std.enums.EnumArray(UsageKey, Named),
     details: std.enums.EnumArray(DetailKey, Named),
     judge: Judge,
@@ -1711,6 +1713,16 @@ fn addedItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.A
     return .{ .added = .{ .kind = announced.kind, .id = announced.id } };
 }
 
+fn callRanges(members: *const ItemFields) ?[3]Range {
+    var call: [3]Range = undefined;
+    for (&call, [_]ItemKey{ .name, .call_id, .arguments }) |*range, name| {
+        const field = members.getPtrConst(name);
+        if (field.count != 1 or field.shape != .string) return null;
+        range.* = field.range;
+    }
+    return call;
+}
+
 fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At) Failure!Verdict {
     const output_index = try outputIndex(scratch);
     at.* = .{ .stage = .item, .output_index = output_index };
@@ -1720,10 +1732,6 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
     const omit_reasoning_text = try judge.verdict();
     const kind = judge.item_kind.?;
     const members = &scratch.item;
-    var call: [3]Range = @splat(.{ .start = 0, .length = 0 });
-    if (kind == .function_call) for (&call, [_]ItemKey{ .name, .call_id, .arguments }) |*range, name| {
-        range.* = members.getPtrConst(name).range;
-    };
     const phase_member = members.getPtrConst(.phase);
     const phase: codec_abi.Phase = if (kind != .message or phase_member.count == 0 or phase_member.shape != .string) .unphased else if (phase_member.word == .commentary) .commentary else if (phase_member.word == .final_answer) .final_answer else .unphased;
     stream.item_count += 1;
@@ -1737,10 +1745,14 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
             .omit_reasoning_text = omit_reasoning_text,
             .whole = item.range,
             .id = members.getPtrConst(.id).range,
-            .call = call,
+            .call = if (kind == .function_call) callRanges(members).? else @splat(.{ .start = 0, .length = 0 }),
             .members = .{ .offset = item.range.start, .scope = .item, .kind = kind, .phase = phase, .array = .none, .text = .{ .start = 0, .length = 0 } },
         },
     };
+}
+
+fn outputCursor(offset: u64, array: codec_abi.PartArray) codec_abi.Cursor {
+    return .{ .offset = offset, .scope = .output, .kind = .message, .phase = .unphased, .array = array, .text = .{ .start = 0, .length = 0 } };
 }
 
 fn completedResponse(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At, ending: codec_abi.Ending) Failure!Verdict {
@@ -1753,7 +1765,7 @@ fn completedResponse(stream: *Stream, scratch: *const InterpretScratch, at: *cod
         .check = null,
         .response_id = .{ .start = 0, .length = 0 },
         .served_model = null,
-        .output = .{ .offset = 0, .scope = .output, .kind = .message, .phase = .unphased, .array = .none, .text = .{ .start = 0, .length = 0 } },
+        .output = outputCursor(0, .none),
         .usage = .absent,
     };
     responseCheck(scratch, &completed) catch |err| {
@@ -1903,7 +1915,7 @@ pub fn nextMember(data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member
                 cursor.scope = .item;
                 continue;
             };
-            const part = partOf(data, start, cursor.kind, cursor.array);
+            const part = partOf(data, start, cursor.kind, cursor.array).?;
             cursor.scope = .part;
             cursor.offset = start;
             cursor.text = part.member;
@@ -1923,6 +1935,11 @@ pub fn nextMember(data: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member
         },
         .output => {
             const start = nextElement(data, &cursor.offset) orelse return null;
+            if (cursor.array == .content) {
+                const part = partOf(data, start, .message, .content) orelse return .{ .terminal_failed = .contradictory_provider_output };
+                cursor.offset = part.end;
+                return .{ .part = .{ .array = .content, .kind = part.kind, .text = part.text } };
+            }
             return terminalOf(data, start, &cursor.offset) catch |err| .{ .terminal_failed = reasonOf(err) };
         },
     };
@@ -2075,7 +2092,8 @@ pub fn nextHostedTarget(data: []const u8, call: *const codec_abi.HostedCall, cur
     };
 }
 
-fn partOf(data: []const u8, start: u64, kind: codec_abi.OutputKind, array: codec_abi.PartArray) struct { kind: codec_abi.PartKind, text: Range, member: Range } {
+fn partOf(data: []const u8, start: u64, kind: codec_abi.OutputKind, array: codec_abi.PartArray) ?struct { kind: codec_abi.PartKind, text: Range, member: Range, end: u64 } {
+    if (data[@intCast(start)] != '{') return null;
     const Text = struct { contents: ?Range = null, member: Range = .{ .start = 0, .length = 0 } };
     var word: ?Word = null;
     var text: Text = .{};
@@ -2084,16 +2102,19 @@ fn partOf(data: []const u8, start: u64, kind: codec_abi.OutputKind, array: codec
     while (nextKey(data, &offset)) |member| {
         const value = json.valueAt(data, @intCast(member.value));
         offset = value.end;
-        const found: Text = .{ .contents = value.string, .member = .{ .start = member.start, .length = value.end - member.start } };
-        switch (json.decodedTag(enum { type, text, refusal }, slice(data, member.key)) orelse continue) {
-            .type => word = json.decodedTag(Word, slice(data, value.string.?)),
-            .text => text = found,
-            .refusal => refusal = found,
+        const name = json.decodedTag(enum { type, text, refusal }, slice(data, member.key)) orelse continue;
+        if (name == .type) {
+            if (word != null) return null;
+            word = json.decodedTag(Word, slice(data, value.string orelse return null)) orelse return null;
+            continue;
         }
+        const field = if (name == .text) &text else &refusal;
+        field.contents = if (field.member.length == 0) value.string else null;
+        field.member = .{ .start = member.start, .length = value.end - member.start };
     }
-    const part = partKind(kind, array, word).?;
+    const part = partKind(kind, array, word) orelse return null;
     const chosen = if (part == .refusal) refusal else text;
-    return .{ .kind = part, .text = chosen.contents.?, .member = chosen.member };
+    return .{ .kind = part, .text = chosen.contents orelse return null, .member = chosen.member, .end = offset };
 }
 
 fn partKind(kind: codec_abi.OutputKind, array: codec_abi.PartArray, word: ?Word) ?codec_abi.PartKind {
@@ -2114,16 +2135,22 @@ fn terminalOf(data: []const u8, start: u64, offset: *u64) Failure!codec_abi.Memb
         offset.* = json.valueEnd(data, @intCast(start));
         return error.UnexpectedJsonDelimiter;
     }
-    var found: std.enums.EnumArray(enum { type, id }, Named) = .initFill(.{});
+    var found: ItemFields = .initFill(.{});
     offset.* = start;
     while (nextKey(data, offset)) |member| {
         const value = json.valueAt(data, @intCast(member.value));
         offset.* = value.end;
         const name = json.decodedTag(@TypeOf(found).Key, slice(data, member.key)) orelse continue;
-        found.getPtr(name).walked(data, @intCast(member.value), value);
+        found.getPtr(name).walked(name, data, @intCast(member.value), value);
     }
     const named = try identity(found.getPtrConst(.type), found.getPtrConst(.id));
-    return .{ .terminal = .{ .kind = named.kind, .whole = .{ .start = start, .length = offset.* - start }, .id = named.id } };
+    const content = found.getPtrConst(.content);
+    return .{ .terminal = .{
+        .kind = named.kind,
+        .id = named.id,
+        .call = if (named.kind == .function_call) callRanges(&found) else null,
+        .parts = if (named.kind == .message and content.count == 1 and content.shape == .array) outputCursor(content.range.start, .content) else null,
+    } };
 }
 
 test "an encoder resumed from a carry separates its next input item only after an earlier one" {
@@ -2453,7 +2480,7 @@ fn describeForTesting(events: []const []const u8, scratch: *InterpretScratch, ou
                 .bag => |range| try out.print("  bag {s}\n", .{data[@intCast(range.start)..][0..@intCast(range.length)]}),
                 .part => |part| try out.print("  part {t} {t} {s}\n", .{ part.array, part.kind, data[@intCast(part.text.start)..][0..@intCast(part.text.length)] }),
                 .part_end => try out.print("  part_end\n", .{}),
-                .terminal => |terminal| try out.print("  terminal {t} {d}+{d} id {s}\n", .{ terminal.kind, terminal.whole.start, terminal.whole.length, data[@intCast(terminal.id.start)..][0..@intCast(terminal.id.length)] }),
+                .terminal => |terminal| try out.print("  terminal {t} id {s}\n", .{ terminal.kind, slice(data, terminal.id) }),
                 .terminal_failed => |reason| try out.print("  terminal_failed {t}\n", .{reason}),
             };
         }
@@ -2513,7 +2540,7 @@ test "a function call, a reasoning item and the output list walk as acceptance s
         \\  part_end
         \\at response null
         \\completed null id 47+4 model 62+3 usage 155+80 6 4 0 2
-        \\  terminal function_call 98+33 id c
+        \\  terminal function_call id c
         \\  terminal_failed unexpected_json_delimiter
         \\  terminal_failed missing_provider_field
         \\finish null

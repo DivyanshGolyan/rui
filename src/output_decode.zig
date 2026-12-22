@@ -852,19 +852,33 @@ const Transcript = struct {
         break :blk hash;
     };
 
-    fn commitsRaw(kind: output_format.OutputItemKind) bool {
-        return switch (kind) {
-            .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => false,
-            .message, .function_call, .web_search_call => true,
-        };
+    fn item(self: *Transcript, kind: output_format.OutputItemKind, id: [32]u8) void {
+        self.hash.update(&.{ 0, @backingInt(kind) });
+        self.hash.update(&id);
+        self.count += 1;
     }
 
-    fn append(self: *Transcript, kind: output_format.OutputItemKind, id_digest: [32]u8, raw_digest: ?[32]u8) void {
-        std.debug.assert((raw_digest != null) == commitsRaw(kind));
-        self.hash.update(&.{ @backingInt(kind), @intFromBool(raw_digest != null) });
-        self.hash.update(&id_digest);
-        self.hash.update(&(raw_digest orelse @as([32]u8, @splat(0))));
-        self.count += 1;
+    fn part(self: *Transcript, kind: output_format.PartKind, text: [32]u8) void {
+        self.hash.update(&.{@backingInt(kind)});
+        self.hash.update(&text);
+    }
+
+    fn terminal(self: *Transcript, codec: protocol.Codec, data: []const u8, value: *const @FieldType(codec_abi.Member, "terminal"), id: [32]u8) !void {
+        self.item(Grammar.outputKind(value.kind), id);
+        switch (value.kind) {
+            .function_call => for (value.call orelse return error.ContradictoryProviderOutput) |range| {
+                self.hash.update(&Decoded.of(data, range, null, null).digest);
+            },
+            .message => {
+                var cursor = value.parts orelse return error.ContradictoryProviderOutput;
+                while (codecs.nextMember(codec, data, &cursor)) |member| switch (member) {
+                    .part => |field| self.part(@fromBackingInt(@backingInt(field.kind)), Decoded.of(data, field.text, null, null).digest),
+                    .terminal_failed => |reason| return reasonError(reason),
+                    else => unreachable,
+                };
+            },
+            else => {},
+        }
     }
 
     fn agrees(self: *const Transcript, other: *const Transcript) bool {
@@ -1131,11 +1145,19 @@ const Grammar = struct {
         if (kind == .compaction and self.operation == .compaction and self.compacted) try self.supersede();
         const ordinal = self.item_count;
         var records: ItemRecords = .start(self, data, item, ordinal);
-        while (try records.next()) |record| try self.metadata.append(&record);
         const id_digest = itemIdentity(data, item, ordinal);
         if (self.open_count != 0) {
             if (!self.isOpen(0, kind, id_digest)) return error.ContradictoryProviderOutput;
             self.open_count -= 1;
+        }
+        self.transcript.item(kind, id_digest);
+        while (try records.next()) |record| {
+            switch (record.tag) {
+                .name, .call_id, .arguments => self.transcript.hash.update(&record.content_digest),
+                .part => if (kind == .message) self.transcript.part(record.part_kind, record.content_digest),
+                else => {},
+            }
+            try self.metadata.append(&record);
         }
         switch (kind) {
             .compaction => self.compacted = true,
@@ -1155,7 +1177,6 @@ const Grammar = struct {
             .phase = @fromBackingInt(@backingInt(item.phase)),
         };
         try self.metadata.append(&record);
-        self.transcript.append(kind, id_digest, if (Transcript.commitsRaw(kind)) record.content_digest else null);
         self.item_count += 1;
     }
 
@@ -1188,8 +1209,7 @@ const Grammar = struct {
                     dropped += 1;
                     continue;
                 }
-                const raw_digest = if (Transcript.commitsRaw(kind)) digestOf(data, terminal.whole) else null;
-                transcript.append(kind, id_digest, raw_digest);
+                try transcript.terminal(self.codec, data, terminal, id_digest);
             },
             .terminal_failed => |reason| return reasonError(reason),
             .bag, .part, .part_end => unreachable,
@@ -1900,10 +1920,64 @@ test "a later compaction item supersedes everything before it, and a first one n
     }
 }
 
+test "terminal output agrees on decoded fields and ordered parts" {
+    const call =
+        \\{"name":"f","call_id":"c","arguments":"{}"}
+    ;
+    const message =
+        \\{"role":"assistant","content":[{"type":"output_text","text":"a"},{"type":"refusal","refusal":"b"}]}
+    ;
+    const search =
+        \\{"status":"completed","action":{"type":"search","queries":["a","b"]}}
+    ;
+    const cases = [_]struct { codec_abi.OutputKind, []const u8, []const u8, bool }{
+        .{ .function_call, call, "{\"arguments\":\"{}\", \"call_id\":\"c\",\"name\":\"\\u0066\"}", true },
+        .{ .function_call, call, "{\"name\":\"f\",\"call_id\":\"c\",\"arguments\":\"\\u007b}\",\"future\":true}", true },
+        .{ .function_call, call, "{\"name\":\"g\",\"call_id\":\"c\",\"arguments\":\"{}\"}", false },
+        .{ .function_call, call, "{\"name\":\"f\",\"call_id\":\"d\",\"arguments\":\"{}\"}", false },
+        .{ .function_call, call, "{\"name\":\"f\",\"call_id\":\"c\",\"arguments\":\"[]\",\"arguments\":\"{}\"}", false },
+        .{ .function_call, call, "{\"name\":\"f\",\"call_id\":\"c\",\"arguments\":\"{}\",\"async\":true}", true },
+        .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"text\":\"a\",\"type\":\"output_text\"},{\"refusal\":\"b\",\"type\":\"refusal\"}]}", true },
+        .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\"},{\"type\":\"refusal\",\"refusal\":\"b\"}]}", false },
+        .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ab\"}]}", false },
+        .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"refusal\",\"refusal\":\"b\"},{\"type\":\"output_text\",\"text\":\"a\"}]}", false },
+        .{ .message, message, "{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"a\"},{\"type\":\"refusal\",\"refusal\":\"c\"}]}", false },
+        .{ .web_search_call, search, "{\"action\":{\"queries\":[\"a\", \"b\"],\"type\":\"search\"},\"status\":\"completed\"}", true },
+        .{ .web_search_call, search, "{\"status\":\"failed\",\"action\":{\"type\":\"search\",\"queries\":[\"a\",\"b\"]}}", true },
+        .{ .web_search_call, search, "{\"status\":\"completed\",\"action\":{\"type\":\"search\",\"queries\":[\"b\",\"a\"]}}", true },
+    };
+    for (cases) |row| {
+        errdefer std.debug.print("{t} vs {s}\n", .{ row[0], row[2] });
+        var pair: [2]Transcript = .{ .{}, .{} };
+        for (&pair, [2][]const u8{ row[1], row[2] }) |*transcript, fields| {
+            var buffer: [512]u8 = undefined;
+            const data = try std.fmt.bufPrint(&buffer, "[{{\"type\":\"{t}\",\"id\":\"i\",{s}]", .{ row[0], fields[1..] });
+            var cursor: codec_abi.Cursor = .{ .offset = 0, .scope = .output, .kind = .message, .phase = .unphased, .array = .none, .text = .{ .start = 0, .length = 0 } };
+            const entry = codecs.nextMember(pinned, data, &cursor).?.terminal;
+            transcript.terminal(pinned, data, &entry, @splat(0)) catch |err| {
+                try std.testing.expectEqual(error.ContradictoryProviderOutput, err);
+                try std.testing.expect(!row[3]);
+                break;
+            };
+        } else try std.testing.expectEqual(row[3], pair[0].agrees(&pair[1]));
+    }
+}
+
 test "terminal output agrees with the complete streamed transcript and keeps the streamed bytes" {
     const reasoning = "{\"type\":\"reasoning\",\"id\":\"r\",\"status\":\"completed\",\"encrypted_content\":\"opaque\",\"future\":\"one\"}";
     const search = "{\"type\":\"web_search_call\",\"id\":\"s\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"q\"}}";
-    const first_call = "{\"type\":\"function_call\",\"id\":\"f\",\"name\":\"bash\",\"call_id\":\"first\",\"arguments\":\"{}\"}";
+    const first_call =
+        \\{"type":"function_call","id":"f","call_id":"first","name":"bash","status":"completed","arguments":"{}","namespace":null}
+    ;
+    const reordered_call =
+        \\{"arguments":"{}","call_id":"first","name":"bash","type":"function_call","id":"f","namespace":null,"status":"completed"}
+    ;
+    const expanded_answer =
+        \\{"id":"m","type":"message","role":"assistant","content":[{"te\u0078t":"\u0061nswer", "type":"output_text"}],"future":42}
+    ;
+    const reordered_search =
+        \\{"type":"web_search_call","id":"s","status":"completed","action":{ "query":"\u0071","type":"search"}}
+    ;
     const second_call = "{\"type\":\"function_call\",\"id\":\"g\",\"name\":\"bash\",\"call_id\":\"second\",\"arguments\":\"{\\\"cmd\\\":\\\"two\\\"}\"}";
     const changed_call = "{\"type\":\"function_call\",\"id\":\"g\",\"name\":\"bash\",\"call_id\":\"second\",\"arguments\":\"{\\\"cmd\\\":\\\"three\\\"}\"}";
     const answer = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}";
@@ -1941,6 +2015,12 @@ test "terminal output agrees with the complete streamed transcript and keeps the
             .terminals = &.{
                 .{ .name = "empty", .items = &.{}, .agrees = true },
                 .{ .name = "exact", .items = assistant_stream, .agrees = true },
+                .{ .name = "call controls and status", .items = &.{ reasoning, search, "{\"type\":\"function_call\",\"id\":\"f\",\"name\":\"bash\",\"call_id\":\"first\",\"arguments\":\"{}\",\"async\":true}", second_call, answer }, .agrees = true },
+                .{ .name = "search identity", .items = &.{ reasoning, "{\"type\":\"web_search_call\",\"id\":\"s\"}", first_call, second_call, answer }, .agrees = true },
+                .{ .name = "message presentation", .items = &.{ reasoning, search, first_call, second_call, "{\"type\":\"message\",\"id\":\"m\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\",\"annotations\":[]}]}" }, .agrees = true },
+                .{ .name = "reordered call fields", .items = &.{ reasoning, search, reordered_call, second_call, answer }, .agrees = true },
+                .{ .name = "reordered search action", .items = &.{ reasoning, reordered_search, first_call, second_call, answer }, .agrees = true },
+                .{ .name = "escaped answer with an extra field", .items = &.{ reasoning, search, first_call, second_call, expanded_answer }, .agrees = true },
                 .{ .name = "escaped reasoning identity and re-encryption", .items = &.{ reencrypted_reasoning, search, first_call, second_call, answer }, .agrees = true },
                 .{ .name = "escaped reasoning ciphertext", .items = &.{ escaped_reasoning_ciphertext, search, first_call, second_call, answer }, .agrees = true },
                 .{ .name = "changed reasoning open field", .items = &.{ changed_reasoning_field, search, first_call, second_call, answer }, .agrees = true },
@@ -1949,10 +2029,10 @@ test "terminal output agrees with the complete streamed transcript and keeps the
                 .{ .name = "reordered calls", .items = &.{ reasoning, search, second_call, first_call, answer } },
                 .{ .name = "changed reasoning ID", .items = &.{ renamed_reasoning, search, first_call, second_call, answer } },
                 .{ .name = "different kind at the same ID", .items = &.{ message_with_reasoning_id, search, first_call, second_call, answer } },
-                .{ .name = "changed search bytes", .items = &.{ reasoning, "{ " ++ search[1..], first_call, second_call, answer } },
+                .{ .name = "search whitespace", .items = &.{ reasoning, "{ " ++ search[1..], first_call, second_call, answer }, .agrees = true },
                 .{ .name = "changed call arguments", .items = &.{ reasoning, search, first_call, changed_call, answer } },
-                .{ .name = "changed call bytes", .items = &.{ reasoning, search, first_call, "{ " ++ second_call[1..], answer } },
-                .{ .name = "changed answer bytes", .items = &.{ reasoning, search, first_call, second_call, "{ " ++ answer[1..] } },
+                .{ .name = "call whitespace", .items = &.{ reasoning, search, first_call, "{ " ++ second_call[1..], answer }, .agrees = true },
+                .{ .name = "answer whitespace", .items = &.{ reasoning, search, first_call, second_call, "{ " ++ answer[1..] }, .agrees = true },
             },
             .kept = "item reasoning " ++ reasoning ++ "\n" ++
                 "item web_search_call " ++ search ++ "\n" ++
@@ -1975,10 +2055,10 @@ test "terminal output agrees with the complete streamed transcript and keeps the
                 .{ .name = "different discarded kind at the same ID", .items = &.{ reasoning_with_anchor_id, answer, reasoning, last_anchor, tail } },
                 .{ .name = "changed discarded anchor ID", .items = &.{ renamed_first_anchor, answer, reasoning, last_anchor, tail } },
                 .{ .name = "changed discarded reasoning ID", .items = &.{ first_anchor, answer, renamed_reasoning, last_anchor, tail } },
-                .{ .name = "changed discarded message bytes", .items = &.{ first_anchor, "{ " ++ answer[1..], reasoning, last_anchor, tail } },
+                .{ .name = "discarded message whitespace", .items = &.{ first_anchor, "{ " ++ answer[1..], reasoning, last_anchor, tail }, .agrees = true },
                 .{ .name = "only retained items", .items = &.{ last_anchor, tail } },
                 .{ .name = "changed retained anchor ID", .items = &.{ first_anchor, answer, reasoning, renamed_last_anchor, tail } },
-                .{ .name = "changed retained message bytes", .items = &.{ first_anchor, answer, reasoning, last_anchor, "{ " ++ tail[1..] } },
+                .{ .name = "retained message whitespace", .items = &.{ first_anchor, answer, reasoning, last_anchor, "{ " ++ tail[1..] }, .agrees = true },
                 .{ .name = "reordered retained items", .items = &.{ first_anchor, answer, reasoning, tail, last_anchor } },
                 .{ .name = "missing retained message", .items = &.{ first_anchor, answer, reasoning, last_anchor } },
             },

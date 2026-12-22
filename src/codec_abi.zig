@@ -443,7 +443,7 @@ pub const Member = union(enum) {
     bag: Range,
     part: struct { array: PartArray, kind: PartKind, text: Range },
     part_end,
-    terminal: struct { kind: OutputKind, whole: Range, id: Range },
+    terminal: struct { kind: OutputKind, id: Range, call: ?[3]Range, parts: ?Cursor },
     terminal_failed: Reason,
 };
 
