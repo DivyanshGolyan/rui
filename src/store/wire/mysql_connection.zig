@@ -635,8 +635,8 @@ pub const Connection = struct {
     pub fn endQuery(self: *Connection) Error!void {
         if (self.write_error) |err| return err;
         if (self.lost) return error.ConnectionLost;
-        errdefer self.lost = true;
-        try self.flushStream();
+        if (self.writer.end != 0) self.startChunk();
+        try self.finishSend();
         std.debug.assert(self.stream_left == null);
     }
 
@@ -1825,7 +1825,11 @@ test "a paused batch resumes byte for byte while another connection answers" {
     defer allocator.destroy(other);
     try openCached(other, other_path, 10_000);
     defer other.close();
-    try other.query(mysql.cached_tcp.chunks[3][1][prefix_len..]);
+    const text = mysql.cached_tcp.chunks[3][1][prefix_len..];
+    const writer = try other.beginQuery(text.len);
+    try writer.writeAll(text);
+    try writer.flush();
+    try other.endQuery();
     try std.testing.expect(try other.next() == .ok);
     try std.testing.expectEqual(Connection.Progress.writable, try stalled.stepSend());
     release.set(std.testing.io);
