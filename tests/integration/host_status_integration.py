@@ -131,7 +131,8 @@ def wait_for_startup_lookups(ask):
         head, body = ask().split(b"\r\n\r\n", 1)
         assert head.startswith(b"HTTP/1.1 200"), (head, body)
         return json.loads(body)
-    wait_for(snapshot, "startup model lookups to end", interval=.05,
+    timeout = 8
+    wait_for(snapshot, "startup model lookups to end", timeout, interval=timeout / host_process.STARTUP_LOOKUP_POLLS,
              ready=lambda value: value["catalog_status"] in ("validated", "failed")
              and all(entry["source"] != "pending" for entry in value["connections"]))
 
