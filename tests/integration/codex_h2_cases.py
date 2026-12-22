@@ -488,8 +488,8 @@ def named_key_connections_run():
             assert answer == f"answer-{name}".encode(), answer
 
         invalid = h2_fixture.closed_host_request(
-            ready["socket"], store, "configure", key="beta-missing-workspace", session="",
-            configuration={"workspace": str(root / "missing-workspace"), "connection": "beta", "model": "listed-only-model", "tools": [], "permissionMode": "bypass"},
+            ready["socket"], store, "configure", key="beta-invalid-before-policy", session="",
+            configuration={"workspace": str(root / "missing-workspace"), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
         )
         assert invalid["answer"]["status"] == "rejected" and invalid["answer"]["code"] == "invalid_workspace", invalid
         refused = h2_fixture.closed_host_request(
