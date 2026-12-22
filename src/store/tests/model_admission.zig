@@ -3963,7 +3963,7 @@ test "model admission returns exactly the healthy sibling saved by the final run
 
 const LaneState = enum { cold, warm, distrusted, stale };
 
-fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
+pub fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
     var unit: @import("../lane_unit.zig").Unit = .{ .lane = lane };
     var wake = try @import("../../DispatchWake.zig").init();
     defer wake.deinit();
