@@ -225,7 +225,6 @@ syntax_bytes: Inline.Bits = @splat(0),
 inline_state: Inline = .{},
 diagrams: ?Diagrams = null,
 mermaid: bool = false,
-raw_line_len: u8 = 0,
 fence: ?Fence = null,
 fence_literal: bool = false,
 held: [fence_limit]u8 = undefined,
@@ -266,13 +265,6 @@ pub fn citationFilter(destination: Destination, assistant: bool) citation_marker
 pub fn feed(self: *Renderer, bytes: []const u8) !void {
     if (self.commands) |commands| if (!commands.preview) commands.feed(bytes);
     var drawn: Drawn = .{ .renderer = self };
-    if (self.diagrams != null and self.destination == .viewport) {
-        for (bytes) |byte| {
-            try self.citations.feed(byte, &drawn);
-            self.raw_line_len = if (byte == '\n') 0 else self.raw_line_len +| 1;
-        }
-        return;
-    }
     if (bytes.len == 1) return self.citations.feed(bytes[0], &drawn);
     var offset: usize = 0;
     while (offset < bytes.len) {
@@ -465,7 +457,7 @@ fn flushPrefix(self: *Renderer, end: Block.End) !void {
             @memcpy(self.held[0..prefix.len], prefix);
             self.fence_len = @intCast(prefix.len);
             self.fence = fence;
-            if (self.diagrams != null and self.destination == .viewport and prefix.len == self.raw_line_len) {
+            if (self.diagrams != null and self.destination == .viewport and end == .line_end) {
                 var words = std.mem.tokenizeAny(u8, prefix[@as(usize, fence.indent) + fence.run ..], &std.ascii.whitespace);
                 self.mermaid = std.ascii.eqlIgnoreCase(words.next() orelse "", "mermaid");
             }
@@ -1890,7 +1882,7 @@ test "SUI-167 an assistant answer leaves out printable citations wherever they s
         }
     };
     const viewport: Destination = .{ .viewport = .unicode };
-    const diagram = "```mermaid\nA -->" ++ marker ++ " B\n```" ++ marker ++ "\nafter " ++ marker ++ " it";
+    const diagram = "```" ++ marker ++ "mermaid " ++ marker ++ "\nA -->" ++ marker ++ " B\n```" ++ marker ++ "\nafter " ++ marker ++ " it";
     for (0..diagram.len + 1) |split| {
         var captured: Capture = .{};
         var output = std.Io.Writer.Allocating.init(std.testing.allocator);
