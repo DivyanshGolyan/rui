@@ -499,7 +499,7 @@ def compaction_cases(state, processes, endpoints, releases):
         assert request_system_prompt(restarted) == address, restarted
         execution = wait_for(lambda: (value := command("session", "inspect", "--store", store, "--session", session)["execution"])["custody_occupied"] == "0" and value, "compaction custody release")
         assert execution["scratch_used_bytes"] == "0" and not execution["dispatch_fenced"], execution
-        stop_host(host)
+        stop_host_cleanly(host)
         processes.remove(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
             database.execute("DELETE FROM conversation_entry WHERE source_operation_id=(SELECT max(operation_id) FROM model_call) AND source_item_ordinal=0")
@@ -4379,7 +4379,7 @@ def main(mode="all", correlation_case="all"):
         )
         time.sleep(0.2)
         assert len(recovery_endpoint.requests) == 2
-        stop_host(recovery_host)
+        stop_host_cleanly(recovery_host)
         processes.remove(recovery_host)
         database = sqlite3.connect(recovery_store / "rui.sqlite3")
         try:

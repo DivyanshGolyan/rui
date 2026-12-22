@@ -620,7 +620,7 @@ pub fn awaitDispatch(lanes: []const *Mysql, wait: DispatchWake.Wait) void {
         connection.* = &lane.state.connection;
         if (connection.*.arrived() catch return) return;
     }
-    wire.Connection.waitReadable(connections[0..lanes.len], wait) catch {};
+    wire.Connection.awaitAnyReadable(connections[0..lanes.len], wait) catch {};
 }
 
 pub fn sendPass(self: *Mysql) Failure!void {
@@ -1551,7 +1551,20 @@ test "dispatch poll probes buffered TLS beside a lane waiting on a lock" {
     const readU64 = @import("../mysql_testing.zig").readU64;
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
-    const options = try wire.liveTlsOptions(&environ);
+    const port = environ.get("RUI_TEST_MYSQL_PORT") orelse {
+        if ((try @import("../wire/required_engines.zig").fromEnviron(&environ)).contains(.mysql)) return error.MissingMysqlTlsPort;
+        return error.SkipZigTest;
+    };
+    const options: wire.Options = .{
+        .address = .{ .tcp_tls = .{
+            .host = "127.0.0.1",
+            .port = try std.fmt.parseInt(u16, port, 10),
+            .trust = .{ .ca_file = environ.get("RUI_TEST_MYSQL_CA") orelse return error.MissingCa },
+        } },
+        .user = "root",
+        .password = environ.get("RUI_TEST_MYSQL_ROOT_PASSWORD") orelse return error.MissingPassword,
+        .database = "mysql",
+    };
     var refusal: std.Io.Writer.Discarding = .init(&.{});
     var lane: Mysql = .{ .state = try createState(null, std.testing.io) };
     defer destroyState(lane.state);

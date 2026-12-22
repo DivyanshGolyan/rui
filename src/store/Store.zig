@@ -159,7 +159,7 @@ pub const Store = struct {
     pub const Binder = *const fn (std.mem.Allocator, *Store, []const u8, MailBinding) anyerror!?skills_domain.MessageCapture;
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults) anyerror!void,
-        submit_message: *const fn (*Store, command_domain.SubmitMessage.Input, Faults) anyerror!void,
+        submit_message: *const fn (*Store, MessageDispatch, command_domain.SubmitMessage.Input, Faults) anyerror!void,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
         finish_parked: *const fn (*Store) anyerror!void,
@@ -788,7 +788,7 @@ pub const Store = struct {
 
     pub fn peerCommitted(self: *Store) void {
         self.mailState().notice_pending.store(true, .release);
-        self.notifyDispatch();
+        self.notifyDispatch(null);
     }
 
     pub const WaitingLane = Lane;
@@ -799,21 +799,49 @@ pub const Store = struct {
         Mysql.awaitDispatch(pending[0..waiting.len], wait);
     }
 
-    pub fn setCommitWake(self: *Store, target: ?DispatchWake.Sender) void {
-        const slot = self.commitWake();
-        defer slot.unlock(self.io);
-        slot.lock(self.io).* = target;
+    pub const DispatchRegistration = struct {
+        owned: [K]bool = @splat(false),
+        sender: DispatchWake.Sender,
+        next: ?*DispatchRegistration,
+    };
+
+    pub fn attachDispatch(self: *Store, entry: *DispatchRegistration, owned: []const Lane, sender: DispatchWake.Sender) void {
+        const list = self.commitWakes();
+        const head = list.lock(self.io);
+        defer list.unlock(self.io);
+        entry.* = .{ .sender = sender, .next = head.* };
+        for (owned) |*lane| {
+            std.debug.assert(lane.host == self);
+            entry.owned[lane.index] = true;
+        }
+        head.* = entry;
     }
 
-    fn notifyDispatch(self: *Store) void {
-        const slot = self.commitWake();
-        defer slot.unlock(self.io);
-        if (slot.lock(self.io).*) |target| target.signal();
+    pub fn detachDispatch(self: *Store, entry: *DispatchRegistration) void {
+        const list = self.commitWakes();
+        var link = list.lock(self.io);
+        defer list.unlock(self.io);
+        while (link.*) |current| : (link = &current.next) {
+            if (entry == current) {
+                link.* = current.next;
+                return;
+            }
+        }
+        unreachable;
     }
 
-    fn commitWake(self: *Store) *Guarded(?DispatchWake.Sender) {
+    fn notifyDispatch(self: *Store, lane: ?*const Lane) void {
+        const list = self.commitWakes();
+        var cursor = list.lock(self.io).*;
+        defer list.unlock(self.io);
+        while (cursor) |entry| : (cursor = entry.next) {
+            if (lane == null or entry.owned[lane.?.index]) entry.sender.signal();
+        }
+    }
+
+    fn commitWakes(self: *Store) *Guarded(?*DispatchRegistration) {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        return &owned.commit_wake;
+        return &owned.commit_wakes;
     }
 
     pub fn commitSubscriber(self: *Store) *std.atomic.Value(?*const CommitSubscriber) {
@@ -842,7 +870,7 @@ pub const Store = struct {
         advanceRecorded(stamps[0..active.len], lane.index, touched, generation);
         for (active, stamps[0..active.len]) |*candidate, stamp| candidate.recorded = stamp;
         self.unlockChanges();
-        self.notifyDispatch();
+        self.notifyDispatch(null);
         return .{ .generation = generation, .previous = previous };
     }
 
@@ -1119,8 +1147,8 @@ pub const Store = struct {
     }
 
     fn landedWoken(context: *anyopaque) void {
-        const self = Lane.fromContext(context).host;
-        self.notifyDispatch();
+        const lane = Lane.fromContext(context);
+        lane.host.notifyDispatch(if (lane.host.isFenced()) null else lane);
     }
 
     fn landedFailed(context: *anyopaque, err: anyerror) void {
@@ -1216,20 +1244,19 @@ pub const Store = struct {
         return saved != null;
     }
 
-    pub fn messageAvailability(self: *Store, session: []const u8) enum { ready, busy, offline } {
-        const inbox = &self.bindToRef(session).inbox;
-        inbox.mutex.lockUncancelable(self.io);
-        defer inbox.mutex.unlock(self.io);
-        if (inbox.wake == null or inbox.stopping or self.isFenced()) return .offline;
-        return if (inbox.protected.contains(session[0..change_ring.id_bytes].*)) .busy else .ready;
-    }
+    pub const MessageDispatch = enum { direct, host };
+    pub const MessageRefusal = error{ MultiLaneSessionBusy, MultiLaneDispatchUnavailable };
 
     pub const MessagePreflight = enum { replay, session_gone, fresh };
 
     pub fn messagePreflight(self: *Store, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
+        return self.preflightMessage(.direct, key, session, workspace);
+    }
+
+    pub fn preflightMessage(self: *Store, dispatch: MessageDispatch, key: []const u8, session: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !MessagePreflight {
         var settled: PreflightRead = .{ .key = key, .session = session, .row = .{ .workspace = workspace } };
         if (self.lanes().len > 1) {
-            if (try self.bindToRef(session).post(&settled.loan, session)) return settled.answer();
+            if (try self.bindToRef(session).post(&settled.loan, session, dispatch)) return settled.answer();
         }
         return self.queue().runFollowed(messagePreflightHeld, self.bindToRef(session), .{&settled}, &settled);
     }
@@ -1481,7 +1508,7 @@ pub const Store = struct {
     }
 
     pub fn submitMessageCapturedSkillsInto(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured_skill: ?*const skills_domain.MessageCapture, receipt: ?*command_reply.CreationConfiguration, faults: Faults) MessageReply {
-        return self.submitMessageQueued(command, committed, initial_skills, captured_skill, null, receipt, faults);
+        return self.submitMessageQueued(.direct, command, committed, initial_skills, captured_skill, null, receipt, faults) catch .infrastructure_failure;
     }
 
     pub fn submitMessageWithModelInto(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, receipt: *command_reply.CreationConfiguration, faults: Faults) MessageReply {
@@ -1515,7 +1542,7 @@ pub const Store = struct {
         faults: Faults,
     ) !MessageReply {
         var saving = try content_parts.Saving.init(.{ .captured = loan });
-        return self.submitMessageQueued(command, committed, initial_skills, captured_skill, &saving, receipt, faults);
+        return self.submitMessageQueued(.direct, command, committed, initial_skills, captured_skill, &saving, receipt, faults);
     }
 
     pub fn submitMessagePartsCapturedSkillsForTesting(
@@ -1529,8 +1556,23 @@ pub const Store = struct {
         return self.submitMessagePartsCapturedSkills(command, loan, null, initial_skills, captured_skill, .{});
     }
 
+    pub fn submitHostMessage(
+        self: *Store,
+        command: *const content_custody.MessageCommand,
+        loan: ?@import("../InputCapture.zig").Loan,
+        committed: ?MessageCommitted,
+        initial: ?*const skills_domain.Initial,
+        captured: ?*const skills_domain.MessageCapture,
+        receipt: ?*command_reply.CreationConfiguration,
+        faults: Faults,
+    ) MessageRefusal!MessageReply {
+        var saving = if (loan) |parts| content_parts.Saving.init(.{ .captured = parts }) catch return .infrastructure_failure else null;
+        return self.submitMessageQueued(.host, command, committed, initial, captured, if (saving) |*value| value else null, receipt, faults);
+    }
+
     fn submitMessageQueued(
         self: *Store,
+        dispatch: MessageDispatch,
         command: *const content_custody.MessageCommand,
         committed: ?MessageCommitted,
         initial_skills: ?*const skills_domain.Initial,
@@ -1538,12 +1580,12 @@ pub const Store = struct {
         saving: ?*content_parts.Saving,
         receipt: ?*command_reply.CreationConfiguration,
         faults: Faults,
-    ) MessageReply {
+    ) MessageRefusal!MessageReply {
         var reply: MessageReply = undefined;
-        self.mail.submit_message(self, .{
+        const input: command_domain.SubmitMessage.Input = .{
             .io = self.io,
-            .served = undefined,
-            .tools = undefined,
+            .served = self.servedSet(),
+            .tools = self.hostTools(),
             .command = command,
             .committed = committed,
             .initial_skills = initial_skills,
@@ -1551,8 +1593,11 @@ pub const Store = struct {
             .parts_saving = saving,
             .reply = &reply,
             .receipt = receipt,
-        }, faults) catch {
-            reply = .infrastructure_failure;
+        };
+        self.mail.submit_message(self, dispatch, input, faults) catch |err| switch (err) {
+            error.MultiLaneSessionBusy => return error.MultiLaneSessionBusy,
+            error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
+            else => return .infrastructure_failure,
         };
         return reply;
     }
@@ -3463,18 +3508,6 @@ pub const Store = struct {
         return historical_domain.readPage(self, page);
     }
 
-    pub fn readHistoricalMessagePart(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
-        return self.queue().run(readHistoricalMessagePartHeld, self.bindTo(&page.binding.session), .{page});
-    }
-
-    fn readHistoricalMessagePartHeld(lane: *Lane, page: *RequestPage) !RequestPage.MessageProgress {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, historical_domain.messagePartFrom(&access, page));
-    }
-
     pub fn readPublicParts(self: *Store, reader: *@import("domain/public_parts.zig").Reader) !@import("domain/public_parts.zig").Progress {
         return self.queue().run(readPublicPartsHeld, self.bindToRef(reader.session.slice()), .{reader});
     }
@@ -4137,7 +4170,7 @@ pub const Lane = struct {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         lane.inbox.stopping = true;
-        while (lane.popLoan()) |client| client.finish(lane.host.io, error.StoreFenced);
+        while (lane.popLoan()) |client| client.finish(lane.host.io, error.MultiLaneDispatchUnavailable);
     }
 
     pub fn takeLoan(lane: *Lane) ?*LaneLoan {
@@ -4161,6 +4194,23 @@ pub const Lane = struct {
         return true;
     }
 
+    pub fn noteContentRead(lane: *Lane, bytes: usize) void {
+        if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(bytes, .monotonic);
+    }
+
+    pub fn pendingTicketForTesting(lane: *Lane) Ticket {
+        if (!@import("builtin").is_test) @compileError("test-only Store fixture");
+        return Store.ticketOf(lane, lane.syncer.askHeld());
+    }
+
+    pub fn needsRetryRecovery(lane: *Lane) bool {
+        for (lane.ready.set.retrySessions()) |session| {
+            const authority = lane.inbox.protected.get(session) orelse return true;
+            if (authority != .model) return true;
+        }
+        return false;
+    }
+
     pub fn selectSession(lane: *Lane, session: change_ring.Id) void {
         std.debug.assert(!lane.inbox.protected.contains(session));
         lane.inbox.protected.putAssumeCapacity(session, .selecting);
@@ -4180,25 +4230,39 @@ pub const Lane = struct {
         return std.meta.eql(lane.inbox.protected.get(binding.session) orelse return false, Authority.forBinding(binding));
     }
 
+    pub fn finishAttempt(lane: *Lane, binding: anytype, next: ?ActionAttemptBinding) void {
+        lane.inbox.mutex.lockUncancelable(lane.host.io);
+        defer lane.inbox.mutex.unlock(lane.host.io);
+        if (!lane.authorized(binding)) return;
+        if (next) |action| {
+            std.debug.assert(std.mem.eql(u8, &binding.session, &action.session));
+            lane.inbox.protected.getPtr(binding.session).?.* = Authority.forBinding(action);
+        } else std.debug.assert(lane.inbox.protected.remove(binding.session));
+    }
+
     pub fn releaseSession(lane: *Lane, session: change_ring.Id) void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         _ = lane.inbox.protected.remove(session);
     }
-    pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8) !bool {
-        if (!try lane.enqueue(client, session, .client)) return false;
+
+    pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
+        if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
         client.done.waitUncancelable(lane.host.io);
         try client.result;
         return true;
     }
 
-    pub fn enqueue(lane: *Lane, client: *LaneLoan, session: []const u8, origin: enum { client, fixture }) !bool {
+    pub fn enqueue(lane: *Lane, client: *LaneLoan, session: []const u8, origin: union(enum) { client: Store.MessageDispatch, fixture }) !bool {
         const inbox = &lane.inbox;
         const io = lane.host.io;
         inbox.mutex.lockUncancelable(io);
         defer inbox.mutex.unlock(io);
-        const wake = inbox.wake orelse return false;
-        if (inbox.stopping or lane.host.isFenced()) return error.StoreFenced;
+        const wake = inbox.wake orelse {
+            if (origin == .client and origin.client == .host) return error.MultiLaneDispatchUnavailable;
+            return false;
+        };
+        if (inbox.stopping or lane.host.isFenced()) return error.MultiLaneDispatchUnavailable;
         if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
         if (session.len != change_ring.id_bytes) return error.MultiLaneRequiresExistingSession;
         if (inbox.protected.contains(session[0..change_ring.id_bytes].*)) return error.MultiLaneSessionBusy;
@@ -4497,7 +4561,7 @@ pub const Lane = struct {
             break :confirmed lane.recorded;
         };
         lane.syncer.landGroup(.{ .serial = cut.serial, .generation = confirmed }, if (lane.engine == .mysql) lane.engine.mysql.ticketGroup() else null);
-        lane.host.notifyDispatch();
+        lane.host.notifyDispatch(lane);
     }
 
     fn releaseBulkMemory(lane: *Lane, at: enum { saved, batch_finished }) void {
@@ -4581,7 +4645,7 @@ const OutOfLine = struct {
     tools: HostTools,
     control_generation: std.atomic.Value(u64),
     staged_writes: std.atomic.Value(u64) = .init(0),
-    commit_wake: Guarded(?DispatchWake.Sender),
+    commit_wakes: Guarded(?*Store.DispatchRegistration),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     settled_generation: std.atomic.Value(u64),
     loss: HostLoss,
@@ -4668,7 +4732,7 @@ fn createRing(count: u8) error{OutOfMemory}!*Guarded(change_ring.Ring) {
     owned.model_timings = .{};
     owned.control_generation = .init(0);
     owned.staged_writes = .init(0);
-    owned.commit_wake = .init(null);
+    owned.commit_wakes = .init(null);
     owned.commit_subscriber = .init(null);
     owned.settled_generation = .init(0);
     owned.loss = .{};
@@ -5581,6 +5645,53 @@ test "a commit advances only the lanes whose chats it touched" {
 test "L1 L13b a Host opens every compiled lane on MySQL and one on SQLite" {
     try std.testing.expectEqual(K, hostLanes(true));
     try std.testing.expectEqual(@as(u8, 1), hostLanes(false));
+}
+
+test "dispatch wake registrations share commits, own lane completions and detach in either order" {
+    for (0..2) |first| {
+        var storage: Store = .{ .mail = undefined, .io = std.testing.io, .selector = .{}, .changes = try createRing(@min(K, 2)) };
+        defer destroyRing(storage.changes);
+        const active = storage.lanes();
+        for (active, 0..) |*lane, index| {
+            lane.* = .{ .host = &storage, .index = @intCast(index), .engine = .{ .sqlite = undefined }, .syncer = Store.laneSyncer(lane, storage.io) };
+        }
+        var wakes: [2]DispatchWake = .{ .{}, .{} };
+        var registrations: [2]Store.DispatchRegistration = undefined;
+        storage.attachDispatch(&registrations[0], active[0..1], wakes[0].sender());
+        storage.attachDispatch(&registrations[1], active[1..], wakes[1].sender());
+        storage.peerCommitted();
+        for (&wakes) |*wake| {
+            try std.testing.expect(wake.isSet());
+            wake.reset();
+        }
+        _ = Store.recordCommit(&active[0], &change_ring.Touched{ .everything = true }, null);
+        for (&wakes) |*wake| {
+            try std.testing.expect(wake.isSet());
+            wake.reset();
+        }
+        for (active, 0..) |*lane, index| {
+            Store.landedWoken(lane);
+            try std.testing.expect(wakes[index].isSet() and !wakes[1 - index].isSet());
+            wakes[index].reset();
+            _ = lane.syncer.askHeld();
+            lane.landGroupTickets(lane.syncer.capture());
+            try std.testing.expect(wakes[index].isSet() and !wakes[1 - index].isSet());
+            wakes[index].reset();
+        }
+        storage.fenced.store(true, .release);
+        Store.landedWoken(&active[0]);
+        for (&wakes) |*wake| {
+            try std.testing.expect(wake.isSet());
+            wake.reset();
+        }
+        storage.detachDispatch(&registrations[first]);
+        storage.peerCommitted();
+        try std.testing.expect(!wakes[first].isSet() and wakes[1 - first].isSet());
+        wakes[1 - first].reset();
+        storage.detachDispatch(&registrations[1 - first]);
+        storage.peerCommitted();
+        try std.testing.expect(!wakes[0].isSet() and !wakes[1].isSet());
+    }
 }
 
 test "L1 L14 lanes returns the active lanes only" {

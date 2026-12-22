@@ -4347,7 +4347,9 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         var prep: model_admission_domain.AdmissionPreparation = .{};
         defer prep.deinit();
         try std.testing.expect(try unit.admit(.message, &prep, 2, null, .{ .attempt_before_commit = case == .failed }));
-        const both_reserved = storage.messageAvailability(first.slice()) == .busy and storage.messageAvailability(second.slice()) == .busy;
+        const first_id = first.slice()[0..change_ring.id_bytes].*;
+        const second_id = second.slice()[0..change_ring.id_bytes].*;
+        const both_reserved = lane.inbox.protected.contains(first_id) and lane.inbox.protected.contains(second_id);
         while (!unit.advance()) unit.awaitForTesting();
         try std.testing.expect(both_reserved);
         const completed = unit.completion().admission;
@@ -4365,8 +4367,8 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         if (!lost) {
             try std.testing.expectEqual(expected, try completed.result);
             try std.testing.expectEqual(expected, completed.saved.len);
-            try std.testing.expectEqual(case != .stale, storage.messageAvailability(first.slice()) == .busy);
-            try std.testing.expectEqual(case != .partial, storage.messageAvailability(second.slice()) == .busy);
+            try std.testing.expectEqual(case != .stale, lane.inbox.protected.contains(first_id));
+            try std.testing.expectEqual(case != .partial, lane.inbox.protected.contains(second_id));
         }
         for (completed.saved) |answer| try std.testing.expectEqual(!lost, lane.authorized(answer.permit.binding));
     }
