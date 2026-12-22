@@ -975,8 +975,8 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
     var policy: connection.Connection = undefined;
     policy.models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null };
     var served: providers_module.Providers = .{};
-    try served.table.set(work, .{ .policy = &policy, .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
-    try served.table.set(home, .{ .policy = &policy, .endpoint = "https://home.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-home" } } });
+    try served.table.set(work, .{ .policy = &policy, .formats = .testingResponses("https://work.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-work" } } });
+    try served.table.set(home, .{ .policy = &policy, .formats = .testingResponses("https://home.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-home" } } });
     var lists: ModelLists = .init(io, std.testing.allocator, &served);
     defer lists.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1027,7 +1027,7 @@ test "a model-list render neither records nor clears a refusal, however often it
     var policy: connection.Connection = undefined;
     policy.models = .{ .catalog_provider = "openai", .list = .catalog, .allow = null };
     var served: providers_module.Providers = .{};
-    try served.table.set(work, .{ .policy = &policy, .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } } });
+    try served.table.set(work, .{ .policy = &policy, .formats = .testingResponses("https://work.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-work" } } });
     var lists: ModelLists = .init(io, std.testing.allocator, &served);
     defer lists.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1058,7 +1058,7 @@ test "a refresh observation names why a connection's model list could not be rea
     const protocol_reply = @import("protocol_reply.zig");
     const work = connection.Name.parse("work").?;
     var served: providers_module.Providers = .{};
-    try served.table.set(work, .{ .endpoint = "https://work.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-work" } }, .list = .openai });
+    try served.table.set(work, .{ .formats = .testingResponses("https://work.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-work" } }, .list = .openai });
     var lists: ModelLists = .init(io, std.testing.allocator, &served);
     defer lists.deinit();
     var usage: ConnectionUsage = .init(io);

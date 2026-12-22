@@ -20,6 +20,14 @@ ENGINES = {
 VARIABLES = (REQUIRE, *(name for names in ENGINES.values() for name in names))
 
 
+def mysql_tls(port, ca):
+    return {MYSQL_PORT: str(port), MYSQL_CA: ca}
+
+
+def mysql_environment(socket, password, port, ca):
+    return {MYSQL_SOCKET: socket, MYSQL_ROOT_PASSWORD: password, **mysql_tls(port, ca)}
+
+
 def export_lines(engine, values, environ):
     names = MYSQL_START if engine == "mysql" else ENGINES[engine]
     if len(values) != len(names):

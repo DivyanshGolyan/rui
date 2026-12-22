@@ -360,11 +360,11 @@ test "EXR-100 each connection's model list is published and rendered on its own"
     const alpha = connection.Name.parse("alpha").?;
     const beta = connection.Name.parse("beta").?;
     var served: providers_module.Providers = .{};
-    served.table.set(codex, .{ .endpoint = providers_module.endpoint(.codex), .credential = .{ .chatgpt_device = .{ .path = "/c" } } }) catch unreachable;
-    served.table.set(openai, .{ .endpoint = providers_module.endpoint(.openai), .credential = .{ .key_file = .{ .key = "sk-test" } }, .list = .openai }) catch unreachable;
-    served.table.set(chatgpt, .{ .endpoint = providers_module.endpoint(.chatgpt), .credential = .{ .chatgpt_plan = .{ .path = "/p" } }, .list = .chatgpt_plan }) catch unreachable;
-    served.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-alpha" } }, .list = .openai }) catch unreachable;
-    served.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-beta" } } }) catch unreachable;
+    served.table.set(codex, .{ .formats = .testingResponses(providers_module.endpoint(.codex)), .credential = .{ .chatgpt_device = .{ .path = "/c" } } }) catch unreachable;
+    served.table.set(openai, .{ .formats = .testingResponses(providers_module.endpoint(.openai)), .credential = .{ .key_file = .{ .key = "sk-test" } }, .list = .openai }) catch unreachable;
+    served.table.set(chatgpt, .{ .formats = .testingResponses(providers_module.endpoint(.chatgpt)), .credential = .{ .chatgpt_plan = .{ .path = "/p" } }, .list = .chatgpt_plan }) catch unreachable;
+    served.table.set(alpha, .{ .formats = .testingResponses("https://alpha.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-alpha" } }, .list = .openai }) catch unreachable;
+    served.table.set(beta, .{ .formats = .testingResponses("https://beta.example/v1/responses"), .credential = .{ .key_file = .{ .key = "sk-beta" } } }) catch unreachable;
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
     const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .provider = "openai" }};
@@ -426,7 +426,7 @@ test "EXR-100 a request schedules the available lists and one shared validation"
 test "an explicit connection check joins the shared validation without conflating their results" {
     const name = connection.Name.parse("work").?;
     var served: providers_module.Providers = .{};
-    try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    try served.table.set(name, .{ .formats = .testingResponses("https://example.test/v1/responses"), .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
     const intent: Request = .{ .manual = name };
@@ -454,9 +454,9 @@ test "refresh requests coalesce per connection without affecting another" {
     const a = connection.Name.parse("alpha").?;
     const b = connection.Name.parse("beta").?;
     var served: providers_module.Providers = .{};
-    for ([_]connection.Name{ a, b }) |name| try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    for ([_]connection.Name{ a, b }) |name| try served.table.set(name, .{ .formats = .testingResponses("https://example.test/v1/responses"), .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
     const catalog_only = connection.Name.parse("catalog-only").?;
-    try served.table.set(catalog_only, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } } });
+    try served.table.set(catalog_only, .{ .formats = .testingResponses("https://example.test/v1/responses"), .credential = .{ .key_file = .{ .key = "synthetic" } } });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
     try std.testing.expectEqual(@as(?u64, 1), lists.request(.{ .live = catalog_only }).generation);
@@ -514,8 +514,8 @@ test "each connection filters every list source and observed refresh by its own 
     other.name = beta;
     other.models = .{ .list = .openai, .catalog_provider = "openai", .allow = &.{ "shared*", "unknown*" } };
     var served: providers_module.Providers = .{};
-    try served.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = .{ .key_file = .{ .key = "test" } }, .policy = &base });
-    try served.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai, .policy = &other });
+    try served.table.set(alpha, .{ .formats = .testingResponses("https://alpha.example/v1/responses"), .credential = .{ .key_file = .{ .key = "test" } }, .policy = &base });
+    try served.table.set(beta, .{ .formats = .testingResponses("https://beta.example/v1/responses"), .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai, .policy = &other });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
     const facts: []const @import("model_catalog.zig").Entry = &.{
@@ -550,7 +550,7 @@ test "each connection filters every list source and observed refresh by its own 
 test "a failed listing tells the person why, one cause per failure and none after success" {
     const a = connection.Name.parse("alpha").?;
     var served: providers_module.Providers = .{};
-    try served.table.set(a, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    try served.table.set(a, .{ .formats = .testingResponses("https://example.test/v1/responses"), .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
     const Case = struct { err: anyerror, cause: protocol.ModelRefreshCause };
@@ -584,7 +584,7 @@ test "discovery reports model availability per active connection and names inact
     const beta = connection.Name.parse("beta").?;
     const inactive = connection.Name.parse("offline").?;
     var served: providers_module.Providers = .{};
-    const config: providers_module.Served = .{ .endpoint = "https://example.com/v1/responses", .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai };
+    const config: providers_module.Served = .{ .formats = .testingResponses("https://example.com/v1/responses"), .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai };
     try served.table.set(alpha, config);
     try served.table.set(beta, config);
     served.configured = &.{.{ .value = .{ .name = inactive, .label = "", .base_url = "https://offline.example/v1", .credential = .none, .headers = &.{}, .refusals = &.{}, .formats = &.{}, .assign = &.{}, .models = .{ .list = .catalog, .allow = null } }, .document = .empty }};
@@ -662,7 +662,7 @@ test "an unmapped gateway named openai lists literal choices until the first liv
         .models = .{ .list = .openai, .allow = &.{ "one", "one", "bad id", "family-*", "two" } },
     };
     var served: providers_module.Providers = .{};
-    try served.table.set(name, .{ .endpoint = "https://gateway.example/v1/responses", .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai, .policy = &policy });
+    try served.table.set(name, .{ .formats = .testingResponses("https://gateway.example/v1/responses"), .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai, .policy = &policy });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -696,7 +696,7 @@ test "an unmapped gateway named openai lists literal choices until the first liv
 test "a snapshot owns the original live list, reads exact keys once, and excludes pending tickets" {
     const name = provider_route.nameOf(.openai);
     var served: providers_module.Providers = .{};
-    try served.table.set(name, .{ .endpoint = providers_module.endpoint(.openai), .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai });
+    try served.table.set(name, .{ .formats = .testingResponses(providers_module.endpoint(.openai)), .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -733,7 +733,7 @@ test "a snapshot owns the original live list, reads exact keys once, and exclude
 test "a passive exact lookup selects one key and leaves live membership unchanged" {
     const name = provider_route.nameOf(.openai);
     var served: providers_module.Providers = .{};
-    try served.table.set(name, .{ .endpoint = providers_module.endpoint(.openai), .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai });
+    try served.table.set(name, .{ .formats = .testingResponses(providers_module.endpoint(.openai)), .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
     defer lists.deinit();
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

@@ -11,7 +11,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 import host_process
@@ -316,8 +315,7 @@ def signin_dispatch_matrix():
     endpoint = model.SuccessEndpoint([reply] * 8)
     endpoint.RequestHandlerClass = Capture
     endpoint.auth = []
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     try:
         with tempfile.TemporaryDirectory(prefix="rui-signin-dispatch-") as temporary:
             root = pathlib.Path(temporary).resolve()
@@ -362,9 +360,7 @@ def signin_dispatch_matrix():
                         model.stop_host(host)
         print("sign-in dispatch matrix: selected file is read at dispatch")
     finally:
-        endpoint.shutdown()
-        endpoint.server_close()
-        thread.join(timeout=5)
+        endpoint.retire()
 
 
 def token_endpoint_refusals(root):

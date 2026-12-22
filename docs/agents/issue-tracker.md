@@ -1,6 +1,7 @@
 # Issue tracker: GitHub
 
-Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all operations; skill publish and fetch steps map to `gh issue create` and `gh issue view`.
+Issues and specs for this repo live as GitHub issues.
+An issue states the outcome and the test, number or screen that proves it. Leave the method open unless it has been decided. Use the `gh` CLI for all operations; skill publish and fetch steps map to `gh issue create` and `gh issue view`.
 
 ## Pull requests as a triage surface
 
