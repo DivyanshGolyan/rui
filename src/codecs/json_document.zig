@@ -1,6 +1,5 @@
 const std = @import("std");
 const json = @import("json.zig");
-const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const Error = json.Error;
 
@@ -149,104 +148,6 @@ pub fn writeString(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error
     }
     try writer.writeAll(text[start..]);
     try writer.writeByte('"');
-}
-
-pub fn meaningDigest(object: []const u8) [32]u8 {
-    var tokens: Tokens = .{ .bytes = object, .hash = .init(.{}), .number_start = 0 };
-    var reader: json.Reader = undefined;
-    reader.read(object, &tokens) catch unreachable;
-    return tokens.hash.finalResult();
-}
-
-const Tokens = struct {
-    bytes: []const u8,
-    hash: Sha256,
-    number_start: usize,
-
-    const Tag = enum(u8) { key, object, array, close, string, number, literal };
-
-    pub fn key(self: *Tokens, reader: *json.Reader, _: u8) void {
-        self.decoded(.key, reader);
-    }
-
-    pub fn begin(self: *Tokens, reader: *json.Reader, value: json.Kind, _: u8) void {
-        switch (value) {
-            .object => self.tag(.object),
-            .array => self.tag(.array),
-            .number => self.number_start = @intCast(reader.offset),
-            .string, .literal => {},
-        }
-    }
-
-    pub fn end(self: *Tokens, reader: *json.Reader, value: json.Kind, _: u8) void {
-        switch (value) {
-            .object, .array => self.tag(.close),
-            .string => self.decoded(.string, reader),
-            .number => {
-                self.tag(.number);
-                self.hash.update(self.bytes[self.number_start..@intCast(reader.offset)]);
-            },
-            .literal => {
-                self.tag(.literal);
-                self.hash.update(&.{@backingInt(reader.literalValue())});
-            },
-        }
-    }
-
-    fn tag(self: *Tokens, value: Tag) void {
-        self.hash.update(&.{@backingInt(value)});
-    }
-
-    fn decoded(self: *Tokens, kind_tag: Tag, reader: *const json.Reader) void {
-        var text: Text = .{ .hash = .init(.{}) };
-        json.decodeContents(slice(self.bytes, reader.string()), &text);
-        self.tag(kind_tag);
-        self.hash.update(&text.hash.finalResult());
-    }
-
-    const Text = struct {
-        hash: Sha256,
-
-        pub fn append(self: *Text, bytes: []const u8, _: ?u21) void {
-            self.hash.update(bytes);
-        }
-    };
-};
-
-test "a meaning digest ignores string escapes and spacing, and nothing else" {
-    const equal = [_][2][]const u8{
-        .{ "{\"a\":1,\"b\":[2,3]}", " { \"a\" : 1 , \"b\" : [ 2 , 3 ] } " },
-        .{ "{\"a\":{\"b\":{},\"c\":[]}}", "{\"a\":{\"b\":{\t},\"c\":[\n]}}" },
-        .{ "{\"key\":\"é/\\n\"}", "{\"k\\u0065y\":\"\\u00e9\\/\\u000a\"}" },
-        .{ "{\"a\":[{\"x\":true,\"y\":null}]}", "{\"a\":[{\"x\": true ,\"y\":null}]}" },
-    };
-    const unequal = [_][2][]const u8{
-        .{ "{\"a\":[1,2]}", "{\"a\":[2,1]}" },
-        .{ "{\"a\":1}", "{\"b\":1}" },
-        .{ "{\"a\":1}", "{\"a\":1,\"b\":null}" },
-        .{ "{\"a\":\"x\"}", "{\"a\":\"y\"}" },
-        .{ "{\"a\":\"1\"}", "{\"a\":1}" },
-        .{ "{\"a\":\"true\"}", "{\"a\":true}" },
-        .{ "{\"a\":true}", "{\"a\":false}" },
-        .{ "{\"a\":false}", "{\"a\":null}" },
-        .{ "{\"a\":1}", "{\"a\":1.0}" },
-        .{ "{\"a\":10}", "{\"a\":1e1}" },
-        .{ "{\"a\":[]}", "{\"a\":{}}" },
-        .{ "{\"a\":[]}", "{}" },
-        .{ "{\"a\":[[1],2]}", "{\"a\":[[1,2]]}" },
-        .{ "{\"a\":{\"b\":1},\"c\":{}}", "{\"a\":{},\"c\":{\"b\":1}}" },
-        .{ "{\"a\":[{\"x\":1},{\"y\":2}]}", "{\"a\":[{\"y\":2},{\"x\":1}]}" },
-        .{ "{\"a\":1,\"a\":1}", "{\"a\":1}" },
-        .{ "{\"a\":1,\"a\":2}", "{\"a\":2,\"a\":1}" },
-        .{ "{\"a\":1,\"\\u0061\":2}", "{\"\\u0061\":2,\"a\":1}" },
-        .{ "{\"a\":1,\"b\":2}", "{\"b\":2,\"a\":1}" },
-    };
-    inline for (.{ .{ &equal, true }, .{ &unequal, false } }) |table| {
-        for (table[0]) |pair| {
-            errdefer std.debug.print("{s} and {s}\n", .{ pair[0], pair[1] });
-            try std.testing.expectEqual(table[1], std.mem.eql(u8, &meaningDigest(pair[0]), &meaningDigest(pair[1])));
-        }
-    }
 }
 
 test "members and items walk a checked message without copying it" {
