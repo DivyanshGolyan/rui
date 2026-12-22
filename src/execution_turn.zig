@@ -285,24 +285,7 @@ fn keyIs(kept: ?RetryKey, key: RetryKey) bool {
     return if (kept) |previous| std.meta.eql(previous, key) else false;
 }
 
-pub const Group = struct {
-    const limit = 16;
-    used: u8 = 0,
-
-    pub fn remaining(self: Group) u8 {
-        return limit - self.used;
-    }
-
-    pub fn settledResponse(self: *Group) void {
-        std.debug.assert(self.remaining() != 0);
-        self.used += 1;
-    }
-
-    pub fn close(self: *Group, context: anytype, reason: PassEnd) bool {
-        self.* = .{};
-        return context.closePass(reason);
-    }
-};
+pub const Group = @import("pass_end.zig").Group;
 
 pub fn run(state: *State, context: anytype) Outcome {
     if (context.redoPending() and !context.redoLostPass()) return .terminate;
@@ -600,7 +583,7 @@ const Recording = struct {
         return self.ending;
     }
 
-    fn closePass(self: *Recording, _: PassEnd) bool {
+    pub fn closePass(self: *Recording, _: PassEnd) bool {
         self.loseStore(.close);
         self.closes += 1;
         return !self.close_fence;

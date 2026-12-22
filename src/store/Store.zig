@@ -2856,7 +2856,7 @@ pub const Store = struct {
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
             try item.result.value.save(&slot.saving);
             slot.captures = .{ .candidates = item.result.agents_md };
-            slot.t = .{ .input = .{
+            slot.t = .{ .unshown_bytes = 0, .input = .{
                 .binding = item.binding,
                 .code = item.code,
                 .evidence = item.result.evidence,
@@ -3828,6 +3828,17 @@ pub const Store = struct {
         output: *const ValidatedOutput,
         faults: Faults,
         bash: ?action_domain.BashReservation = null,
+
+        pub fn resolve(item: *const SettleItem, lane: *Lane, answer: BashAdmissions.Answer) void {
+            const next = answer catch |err| {
+                if (err == error.SupersededByControl) lane.finishAttempt(item.binding, null);
+                return;
+            };
+            if (next) |saved| {
+                if (lane.engine.batches()) _ = bashWatchedFrom(lane, item.bash.?.out, saved);
+            }
+            lane.finishAttempt(item.binding, if (next) |saved| saved.permit.binding else null);
+        }
     };
 
     pub const OutputUnit = struct {
@@ -3838,15 +3849,11 @@ pub const Store = struct {
 
         pub fn finish(slot: *OutputUnit, lane: *Lane) void {
             slot.run.finishUnit();
-            slot.stamp(lane, .entry);
+            if (!lane.engine.batches()) if (slot.t.input.bash) |reserved| {
+                _ = bashWatchedFrom(lane, reserved.out, slot.run.answer catch return);
+            };
         }
 
-        pub fn stamp(slot: *OutputUnit, lane: *Lane, at: enum { entry, group }) void {
-            if (lane.engine.batches() != (at == .group)) return;
-            const reserved = slot.t.input.bash orelse return;
-            const result = slot.run.answer catch return;
-            _ = bashWatchedFrom(lane, reserved.out, result);
-        }
         pub fn init(slot: *OutputUnit, self: *Store, item: SettleItem) !void {
             if (item.bash) |reserved| try action_domain.validateTimeout(reserved.timeout_ms);
             EntryTrace.fromSettlement(item.faults.settlement_trace).mark(.requested);
@@ -4159,12 +4166,22 @@ const Inbox = struct {
 };
 
 pub const Lane = struct {
-    pub const Phase = enum { idle, survey, preflight, arguments, running, closing };
+    pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing };
     pub fn stopInbox(lane: *Lane) void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         lane.inbox.stopping = true;
         while (lane.popLoan()) |client| client.finish(lane.host.io, error.MultiLaneDispatchUnavailable);
+    }
+
+    pub fn nextLoan(lane: *Lane) enum { none, mutation, observer } {
+        lane.inbox.mutex.lockUncancelable(lane.host.io);
+        defer lane.inbox.mutex.unlock(lane.host.io);
+        const head: *LaneLoan = @fieldParentPtr("node", lane.inbox.jobs.first orelse return .none);
+        return switch (head.kind) {
+            .message => .mutation,
+            .preflight => .observer,
+        };
     }
 
     pub fn takeLoan(lane: *Lane) ?*LaneLoan {
@@ -4543,7 +4560,15 @@ pub const Lane = struct {
         return @ptrCast(lane.scratch(.configuration));
     }
 
-    fn groupFacts(lane: *Lane) write_batch.Group {
+    pub fn groupTicket(lane: *Lane) ?Ticket {
+        if (lane.unit == null) return null;
+        return switch (lane.shard.batch) {
+            .open, .saved => Store.ticketOf(lane, lane.syncer.askHeld()),
+            else => null,
+        };
+    }
+
+    pub fn groupFacts(lane: *Lane) write_batch.Group {
         return .{
             .batches = lane.engine.batches(),
             .observed = lane.unit == null and lane.host.queue().drainObserved(),
@@ -4972,7 +4997,7 @@ pub const Entry = struct {
             if (metrics_enabled and self.lane.engine == .mysql) self.lane.engine.mysql.noteHomes(&self.lane.shard.touched);
             self.lane.survey.kept = if (self.lane.survey.kept == .fresh) .ready else .none;
             if (!self.lane.ready.acceptLocal(&self.lane.shard.touched)) self.lane.ready.hold();
-            if (write_batch.confirmed(self.lane.shard.batch)) self.lane.publish();
+            if (write_batch.confirmed(self.lane.shard.batch) and (self.lane.unit == null or self.lane.shard.batch != .saved)) self.lane.publish();
         }
         self.trace.mark(.complete);
         if (@import("builtin").is_test) self.lane.hand_edits.left(self.lane.engine.totalChanges());
@@ -5237,7 +5262,7 @@ pub const BatchExecutor = struct {
         const lane = executor.lane;
         const plan: write_batch.FinishPlan = write_batch.finish(lane.shard.batch, offer);
         if (plan.result == .commit and lane.engine == .mysql) lane.engine.mysql.noteCommitCause(offer, forced);
-        const cut: ?Syncer.Cut = if (plan.result == .commit and lane.engine.batches()) lane.syncer.capture() else null;
+        const cut: ?Syncer.Cut = if ((plan.result == .commit or (lane.unit != null and plan.before == .saved)) and lane.engine.batches()) lane.syncer.capture() else null;
         write_batch.beginFinish(executor, plan);
         var begun: Begun = .{ .plan = plan, .cut = cut };
         if (plan.result != .commit) return begun;

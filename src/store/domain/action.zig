@@ -1224,6 +1224,7 @@ pub const SettleAttempt = struct {
     pub const Declined = error{};
 
     input: Input,
+    unshown_bytes: ?usize = null,
     final_input: sourced_input.Final = .{},
     facts: held_facts.Result = undefined,
     code: ActionResolutionCode = undefined,
@@ -1266,7 +1267,10 @@ pub const SettleAttempt = struct {
                 if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
             },
             .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
-            .capture => if (!try t.input.captures.save(r, r.faults())) return .{ .round = .capture },
+            .capture => {
+                const budget = if (t.unshown_bytes) |*bytes| bytes else null;
+                if (!try t.input.captures.saveBounded(r, r.faults(), budget)) return .{ .round = .capture };
+            },
         }
         if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
         if (r.faults().before_commit) return error.InjectedCommitFailure;

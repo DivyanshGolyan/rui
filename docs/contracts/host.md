@@ -37,7 +37,7 @@ Row counts are checked as results are read, and the server runs no check of its 
 A failed post-commit survey read fences, and the commit stands. With more than one lane, a connection lost after the COMMIT answer instead reconnects when the lane's commit count proves the save, the rest of that message is dropped, and only that lane re-reads.
 While the execution loop holds more than one Session's work, its Accesses can share a transaction across passes that keep finding work.
 A group has 16 places. Saving a model response or a credential refresh claim uses one place. A pass that saves neither uses one place so other work cannot delay a commit indefinitely.
-Independent MySQL connections commit each settlement before accepting the next one on that connection.
+Each independent MySQL lane retains its own ordered inputs and answers until it proves the save. Action results and client writes can join without spending a response place. An observer waits for preceding writes to commit.
 A lost transaction therefore loses at most 16 model responses. A launch's durability ticket waits for that transaction's COMMIT. No model request, tool launch or client reply happens before the facts it depends on commit.
 A connection lost with writes unsaved, outside a rerun the queue can still make, reconnects instead of fencing when the owner row is unchanged: the unsaved transaction is given up, the loop drops every launch and preparation it built on that lane's transaction, keeping other lanes' work, and dispatch redoes that work from the Store, at least once, so a model call may be sent again; an owner row that moved still fences.
 MySQL DDL, backup and forward migration stay operator-owned.

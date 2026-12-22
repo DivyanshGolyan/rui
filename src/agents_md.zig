@@ -37,7 +37,7 @@ pub const Limits = struct {
     }
 };
 
-const door_bytes = 256 * 1024;
+const door_bytes = store.AgentsMdCandidate.door_bytes;
 
 pub fn bashLimits(io: std.Io) Limits {
     return .{ .bytes = door_bytes, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
