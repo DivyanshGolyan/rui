@@ -11,6 +11,7 @@ const workspace_path = @import("../../workspace_path.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 
 pub const Candidate = struct {
+    pub const door_bytes = 256 * 1024;
     directory: []const u8,
     text: []const u8,
 
@@ -119,6 +120,7 @@ pub const Saving = struct {
     session: ?rsql.SessionHead = null,
     next: u32 = 0,
     found: holds.Result = null,
+    unshown_bytes: ?usize = null,
     body: content.Import = undefined,
 
     pub fn of(session: *const rsql.SessionHead, candidates: []const Candidate) Saving {
@@ -126,7 +128,9 @@ pub const Saving = struct {
     }
 
     pub fn begin(saving: *Saving, session: *const rsql.SessionHead) void {
+        const unshown = saving.unshown_bytes != null;
         saving.* = .of(session, saving.candidates);
+        if (unshown) saving.unshown_bytes = 0;
     }
 
     pub fn lookupNext(saving: *Saving, a: anytype) bool {
@@ -166,10 +170,21 @@ pub const Saving = struct {
     }
 
     pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !bool {
+        if (saving.unshown_bytes) |bytes| {
+            if (saving.found != null) {
+                saving.next += 1;
+                return true;
+            }
+            if (bytes != 0 and saving.body.length > Candidate.door_bytes -| bytes) {
+                saving.next = @intCast(saving.candidates.len);
+                return true;
+            }
+        }
         const capture = switch (try saving.importNext(a, faults)) {
             .more => return false,
             .done => |result| result orelse return true,
         };
+        if (saving.unshown_bytes) |*bytes| bytes.* += @intCast(capture.bytes);
         try insert(a, saving.session.?, capture.name_or_directory, capture.content_id, capture.bytes);
         return true;
     }

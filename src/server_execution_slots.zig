@@ -154,8 +154,17 @@ pub const Completed = struct {
     slot: usize,
 };
 
+pub const Arrival = struct {
+    completion: provider.Completion,
+    error_response: execution.ErrorResponse = .ordinary,
+
+    pub fn decision(self: Arrival) execution.TransferDecision {
+        return execution.transferDecision(self.completion.outcome, self.error_response);
+    }
+};
+
 pub const ProviderSlot = struct {
-    completion: ?provider.Completion = null,
+    completion: ?Arrival = null,
     completed: Completed = undefined,
     owner: AttemptOwner,
     rejection: providers.Credential.Rejection = .settle,

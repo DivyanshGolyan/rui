@@ -2816,7 +2816,7 @@ pub const Store = struct {
         input: Settle.Input,
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
             try item.result.value.save(&slot.saving);
-            slot.captures = .{ .candidates = item.result.agents_md };
+            slot.captures = .{ .candidates = item.result.agents_md, .unshown_bytes = 0 };
             slot.input = .{
                 .binding = item.binding,
                 .code = item.code,

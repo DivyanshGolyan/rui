@@ -81,7 +81,7 @@ pub const Unit = struct {
     lane: *Lane,
     phase: Lane.Phase = .idle,
     began: bool = undefined,
-    rejected: bool = false,
+    settlement: ?Queue.Settlement = null,
     closing: core.GroupCommit = undefined,
     group: core.BatchExecutor.Begun = undefined,
     work: Work = undefined,
@@ -264,7 +264,7 @@ pub const Unit = struct {
     fn select(u: *Unit, comptime tag: std.meta.Tag(Work)) void {
         assert(u.idle() or u.held());
         if (u.idle()) u.retained = .{};
-        u.rejected = false;
+        u.settlement = null;
         u.work = @unionInit(Work, @tagName(tag), undefined);
     }
 
@@ -434,7 +434,7 @@ pub const Unit = struct {
 
     pub fn lost(u: *const Unit) bool {
         assert(u.idle());
-        return u.rejected;
+        return u.settlement == .failed;
     }
 
     const Poll = enum { ready, advance, wait };
@@ -558,11 +558,14 @@ pub const Unit = struct {
             .pending => return false,
             .done => |outcome| u.group.outcome = outcome,
         };
-        if (executor.endGroup(u.group) and !lane.host.isFenced()) {
+        const finished = executor.endGroup(u.group);
+        const fenced = lane.host.isFenced();
+        if (finished and (!fenced or u.group.cut != null)) {
+            u.settlement = if (fenced) .committed_but_fenced else .durable;
             if (u.began and u.work == .bash) u.work.bash.stamp();
         } else {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
-            u.rejected = true;
+            u.settlement = .failed;
         }
         u.enterPhase(.idle);
         u.retained.resolve(lane, u.lost());
