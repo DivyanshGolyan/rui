@@ -1347,7 +1347,7 @@ fn readPageHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPag
     var scratch: PageQuery.Scratch = undefined;
     var query: PageQuery = .{ .view = page, .question = question, .data = &scratch };
     try entry.finishSessionRead(PageQuery.Ordinary, transition.run(&entry, PageQuery, &query, .{}));
-    if (question == .content) content_domain.noteRead(lane, query.answer.?.content);
+    if (question == .content) lane.noteContentRead(query.answer.?.content);
     return query.answer;
 }
 
@@ -2616,9 +2616,7 @@ const ContentRead = struct {
 
     fn finish(read: ContentRead, window: *ContentWindow, start: u64, bytes: []u8) !void {
         if (window.prefetch) |cache| if (read.destination.ptr == cache.ptr) {
-            window.prefetch_source = window.content_id;
-            window.prefetch_start = read.start;
-            window.prefetch_length = read.destination.len;
+            window.recordPrefetch(read.start, read.destination.len);
             const remaining = bytes[@intCast(read.start - start)..];
             @memcpy(remaining, read.destination[0..remaining.len]);
         };
@@ -2666,12 +2664,6 @@ const MessageRead = struct {
         return null;
     }
 };
-
-pub fn messagePartFrom(a: *ReadAccess, view: *RequestPage) !RequestPage.MessageProgress {
-    var read: MessageRead = .{};
-    if (try read.queue(a, view) == .fields) try store_access.runAs(a, error.CorruptStore);
-    return read.progress;
-}
 
 fn appendParts(page: *Page, position: u64, first: u64, count: u64, bytes: []const u8) error{CorruptStore}!void {
     var buffer: [packed_parts.capacity]packed_parts.Part = undefined;

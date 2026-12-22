@@ -10240,8 +10240,7 @@ const HostSchedule = struct {
         defer self.peer.stop();
         var served: providers.Providers = .{};
         try served.table.set(provider_route.nameOf(.codex), .{ .endpoint = self.peer.url(), .credential = .none, .web_search = true });
-        var lease: platform.StoreLease = undefined;
-        lease.paths = .{};
+        var lease: platform.StoreLease = .{ .io = io, .paths = .{}, .store_dir = tmp.dir, .lock_file = null };
         try lease.paths.scratch.set(root);
         try lease.paths.store_identity.set(root);
         var host: Fixture = .{ .io = io, .allocator = allocator, .lease = &lease, .store = &storage, .instance = @splat(1), .providers = &served, .model_lists = .init(io, allocator, &served) };
