@@ -4517,14 +4517,13 @@ fn failTransfer(
     const code = transferFailureCode(active.rejection, failure, code_buffer);
     recordModelOutcome(run.shared, routed, owner.model, modelOutcome(code));
     const routed_name = if (routed) |key| key.provider.slice() else null;
-    const rate_limit = active.transfer.rateLimit();
     const plan = execution.failurePlan(failure, .{
         .routed = routed_name,
-        .rate_limited = rate_limit != null,
+        .rate_limit = active.transfer.rateLimit(),
         .may_refresh = active.rejection == .refresh_once,
         .words = transport_policy.unansweredWords(outcome),
     });
-    if (plan.pause) |name| pauseRateLimited(run, name, rate_limit.?);
+    if (plan.pause) |pause| pauseRateLimited(run, pause.connection, pause.delay);
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
         .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response, observation),

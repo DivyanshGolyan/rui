@@ -736,7 +736,7 @@ pub const SealedResponse = struct {
     }
 };
 
-pub const RetryDelay = struct { ms: ?u64 = null, deadline_ms: ?i64 = null };
+pub const RetryDelay = transport_policy.RetryDelay;
 
 const HeaderContext = struct {
     observed: Observed = .{},

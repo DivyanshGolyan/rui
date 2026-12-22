@@ -1,6 +1,8 @@
 const std = @import("std");
 const codec_abi = @import("codec_abi.zig");
 
+pub const RetryDelay = struct { ms: ?u64 = null, deadline_ms: ?i64 = null };
+
 pub const Disposition = enum {
     success,
     permanent_http,
