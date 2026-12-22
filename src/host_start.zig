@@ -1208,9 +1208,11 @@ fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, saved_
             try put(gpa, credential, "source", try fileKeySource(gpa, key_file, failure));
         } else {
             try put(gpa, entry, "credential", try savedCredentialValue(gpa, .{ .file = key_file }, .bearer, null, failure));
-            const models = entry.object.getPtr("models").?;
-            models.object = try models.object.clone(gpa);
-            try put(gpa, models, "list", .{ .string = "openai" });
+            if (saved_entry.models.list == .chatgpt_plan) {
+                const models = entry.object.getPtr("models").?;
+                models.object = try models.object.clone(gpa);
+                try put(gpa, models, "list", .{ .string = "openai" });
+            }
         }
     } else {
         const endpoint = try edit.resolve(gpa, default_responses_path);
@@ -4575,7 +4577,7 @@ test "guided key setup preserves catalog and access rules and converts ChatGPT p
         try std.testing.expectEqualStrings("key", lookup(replaced, "credential.kind").?.string);
         try std.testing.expectEqualStrings("bearer", lookup(replaced, "credential.placement").?.string);
         try std.testing.expectEqualStrings("/keys/new", lookup(replaced, "credential.source.path").?.string);
-        const expected = if (case.credential == .key) case.list else "openai";
+        const expected = if (case.credential == .plan) "openai" else case.list;
         try std.testing.expectEqualStrings(expected, lookup(replaced, "models.list").?.string);
         try std.testing.expectEqualStrings("wafer.ai", lookup(replaced, "models.catalog_provider").?.string);
         try expectJsonEqual(models.object.get("allow").?, lookup(replaced, "models.allow").?);
