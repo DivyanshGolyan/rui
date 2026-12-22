@@ -55,6 +55,7 @@ const lifecycle_measurement = @import("lifecycle_measurement.zig");
 const UsageAsks = @import("UsageAsks.zig");
 const model_refusals = @import("model_refusals.zig");
 const execution_owner = @import("execution_owner.zig");
+const corpus_pace = @import("corpus_pace.zig");
 const host_drain = @import("host_drain.zig");
 const signal_stack = @import("signal_stack.zig");
 const child_exit_wake = @import("child_exit_wake.zig");
@@ -1496,7 +1497,7 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hos
     var heap_release: HeapRelease = .{};
     var drain: host_drain.Watch = .{};
     const index_corpus = run.shared.store.kind() == .sqlite;
-    var corpus_through: ?u64 = null;
+    var pace: corpus_pace.Pace = .{};
     while (!run.shared.lifecycle.executionEnding()) {
         var native = NativeTurn{
             .run = run,
@@ -1511,11 +1512,10 @@ fn serveTurns(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, hos
         run.shared.store.notePass(reactor);
         const outcome = execution_turn.run(&workspace.turn_state, &native);
         const drain_wait_ms = if (watchDrain(run, &drain, workspace, &native, outcome)) |wait| wait else break;
-        const corpus_pending = index_corpus and outcome != .terminate and
-            catchUpCorpus(run, &corpus_through);
+        const corpus: corpus_pace.Step = if (index_corpus and outcome != .terminate) catchUpCorpus(run, &pace) else .current;
         switch (outcome) {
             .continue_immediately => heap_release.worked = true,
-            .wait => |kind| switch (waitForWork(run, reactor, hosted, kind, drain_wait_ms, corpus_pending, &heap_release, &measurement)) {
+            .wait => |kind| switch (waitForWork(run, reactor, hosted, kind, drain_wait_ms, corpus, &heap_release, &measurement)) {
                 .stop => break,
                 .again => {
                     heap_release.worked = true;
@@ -1537,40 +1537,39 @@ fn traceStop(run: *Run, measurement: *lifecycle_measurement.Measurement) void {
 
 const WaitEnd = enum { waited, again, stop };
 
-fn waitForWork(run: *Run, reactor: ?*provider.Reactor, hosted: *const HostedActions, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus_pending: bool, heap_release: *HeapRelease, measurement: *lifecycle_measurement.Measurement) WaitEnd {
+fn waitForWork(run: *Run, reactor: ?*provider.Reactor, hosted: *const HostedActions, kind: @FieldType(execution_turn.Outcome, "wait"), drain_wait_ms: u64, corpus: corpus_pace.Step, heap_release: *HeapRelease, measurement: *lifecycle_measurement.Measurement) WaitEnd {
     run.shared.store.requestSyncForLines() catch |err| {
         if (run.shared.store.redoPending()) return .again;
         run.shared.lifecycle.fenceDispatch("live line settlement", err);
         return .stop;
     };
     const listing = if (reactor) |active| active.listingPending() else false;
-    if (heap_release.due(&run.slots, listing, corpus_pending)) {
+    if (heap_release.due(&run.slots, listing, corpus != .current)) {
         process.releaseFreeHeap();
         heap_release.releases +|= @intFromBool(@import("os").glibc_malloc);
     }
-    run.shared.lifecycle.publishDispatch(.{ .occupied = @intCast(run.slots.occupied), .listing = listing, .indexing = corpus_pending, .releases = heap_release.releases });
-    if (corpus_pending) return .again;
-    const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
+    run.shared.lifecycle.publishDispatch(.{ .occupied = @intCast(run.slots.occupied), .listing = listing, .indexing = corpus != .current, .releases = heap_release.releases });
     const kind_ms: u32 = switch (kind) {
         .transport => if (hosted.shortPolls(.transport)) 25 else transportWaitMs(&run.slots),
         .bash => 25,
         .idle => 100,
     };
-    awaitDispatchWake(run, @intCast(@min(drain_wait_ms, kind_ms, relistWaitMs(run))));
+    const wait_ms = corpus.waitMs(@min(drain_wait_ms, kind_ms, relistWaitMs(run))) orelse return .again;
+    const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
+    awaitDispatchWake(run, @intCast(wait_ms));
     const wait_finished = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     measurement.waited(wait_started, wait_finished);
     return .waited;
 }
 
-fn catchUpCorpus(run: *Run, through: *?u64) bool {
-    const generation = run.shared.store.commitGeneration();
-    if (through.* == generation) return false;
+fn catchUpCorpus(run: *Run, pace: *corpus_pace.Pace) corpus_pace.Step {
+    const step = pace.step(server_host.nowNs(run.shared.io), run.shared.store.commitGeneration());
+    if (step != .index) return step;
     const pending = run.shared.store.catchUpCorpus() catch |err| {
         run.shared.lifecycle.fenceDispatch("session search indexing", err);
-        return false;
+        return pace.failed();
     };
-    if (!pending) through.* = generation;
-    return pending;
+    return pace.finished(pending);
 }
 
 fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
@@ -7467,8 +7466,8 @@ test "a search indexing failure fences dispatch with its own error as the cause"
     host.lifecycle.attachDiagnostics(&writer);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .custody = undefined };
     try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
-    var through: ?u64 = null;
-    try std.testing.expect(!catchUpCorpus(&dispatch, &through));
+    var pace: corpus_pace.Pace = .{};
+    try std.testing.expectEqual(corpus_pace.Step.current, catchUpCorpus(&dispatch, &pace));
     try std.testing.expect(host.lifecycle.stopping());
     var buffer: [4096]u8 = undefined;
     const line = try tmp.dir.readFile(io, "diagnostics/host-1.jsonl", &buffer);
