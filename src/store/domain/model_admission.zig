@@ -302,6 +302,10 @@ pub const Admissions = struct {
     }
 };
 
+fn messageCutoff(state: @import("../../session_state.zig").State, taken: u64) u64 {
+    return if (state.queue) |queue| @max(queue.last, taken) else taken;
+}
+
 pub const AttemptAdmission = struct {
     permit: DispatchPermit,
     session: change_ring.Id,
@@ -1141,6 +1145,13 @@ pub const PartsPressure = struct {
             self.ready = false;
         }
 
+        pub fn initReport(self: *Read, span: Coverage, boundary: u64, rule: ?ImageCostRule) void {
+            self.deinit();
+            self.init(span.session, span.covered, span.frontier, span.results, std.math.maxInt(i64));
+            self.boundary = boundary;
+            self.rule = rule;
+        }
+
         pub fn deinit(self: *Read) void {
             if (self.cursor) |mapped| mapped.unmap();
             self.cursor = null;
@@ -1151,12 +1162,34 @@ pub const PartsPressure = struct {
         }
 
         pub fn step(self: *Read, a: anytype) !bool {
-            if (self.ready) return true;
+            const next = try self.queueStep(a);
+            switch (next) {
+                .bound, .page, .rows => try store_access.runAs(a, error.CorruptStore),
+                .raw, .local => {},
+            }
+            self.received(next);
+            return self.ready;
+        }
+
+        pub const Step = enum { bound, page, rows, raw, local };
+
+        pub fn received(self: *Read, next: Step) void {
+            switch (next) {
+                .bound => self.pending_cutoff = self.bound.cutoff,
+                .page => {
+                    self.row = 0;
+                    self.loaded = true;
+                    if (self.rows.len == 0) self.finishPage();
+                },
+                .raw, .rows, .local => {},
+            }
+        }
+
+        pub fn queueStep(self: *Read, a: anytype) !Step {
+            if (self.ready) return .local;
             if (self.pending_cutoff == null) {
                 a.read(pressure_pending_bound, .{ .session = &self.session }, &self.bound);
-                try store_access.runAs(a, error.CorruptStore);
-                self.pending_cutoff = self.bound.cutoff;
-                return false;
+                return .bound;
             }
             if (!self.loaded) {
                 switch (self.stream) {
@@ -1164,16 +1197,12 @@ pub const PartsPressure = struct {
                     .results => a.read(pressure_results, .{ .session = &self.session, .after = self.after, .boundary = self.boundary }, &self.rows),
                     .pending => a.read(pressure_pending, .{ .session = &self.session, .after = self.after, .cutoff = self.pending_cutoff.? }, &self.rows),
                 }
-                try store_access.runAs(a, error.CorruptStore);
-                self.row = 0;
-                self.loaded = true;
-                if (self.rows.len == 0) self.finishPage();
-                return self.ready;
+                return .page;
             }
             const row = &self.rows.items[self.row];
             const found = try row.weighed() orelse {
                 self.finishRow(row.position);
-                return self.ready;
+                return .local;
             };
             if (self.cursor == null) {
                 const value = try found.value();
@@ -1184,8 +1213,9 @@ pub const PartsPressure = struct {
             }
             const cursor = self.cursor.?.value;
             switch (try cursor.step(a)) {
-                .raw, .certified => {},
-                .rows => try store_access.runAs(a, error.CorruptStore),
+                .raw => return .raw,
+                .rows => return .rows,
+                .certified => {},
                 .part, .done => unreachable,
             }
             if (cursor.certified) {
@@ -1200,7 +1230,7 @@ pub const PartsPressure = struct {
                 self.deinit();
                 self.finishRow(row.position);
             }
-            return self.ready;
+            return .local;
         }
 
         fn finishRow(self: *Read, admission: u64) void {
@@ -2050,7 +2080,7 @@ pub const AdmitModel = struct {
             };
         }
     };
-    pub const Values = struct { opening: Opening, weighed: ?pressure_oracle.Args.Row };
+    pub const Values = struct { message_cutoff: u64, opening: Opening, weighed: ?pressure_oracle.Args.Row };
 
     pub fn input(lane: *store_core.Lane, kind: ModelAdmissionKind, session: change_ring.Id, id: u64, preparation: ?*const AdmissionPreparation, context: *Context) Input {
         return .{
@@ -2183,7 +2213,7 @@ pub const AdmitModel = struct {
         const offer = try offered.decided(facts.offer_key, facts.offer_set, facts.offer_stale) orelse
             if (member.offer.key == offered.key()) member.offer.set else return .{ .deferred = .{ .offer = offered } };
         const compact = purpose == .compaction;
-        return .{ .proceed = .{ .weighed = weighed, .opening = .{
+        return .{ .proceed = .{ .message_cutoff = messageCutoff(state, selection.cutoff.get()), .weighed = weighed, .opening = .{
             .offer = .{ .stored_key = facts.offer_key, .stored_set = facts.offer_set, .key = offered.key(), .set = offer },
             .session = facts.head,
             .pending = if (compact) .{} else pending,
@@ -2223,7 +2253,7 @@ pub const AdmitModel = struct {
         return .{ .rows = batch.rows, .counts = batch.counts, .effect = {}, .result = .{
             .permit = .{ .binding = batch.opened.binding },
             .session = values.opening.session.ref,
-            .watch = .{ .session = values.opening.session.ref },
+            .watch = .{ .session = values.opening.session.ref, .cutoff = values.message_cutoff },
         } };
     }
 
@@ -2523,12 +2553,12 @@ pub fn surveyDueRetries(a: anytype, active: ActiveOperationFilter, now_ms: u64, 
 pub const AdmitRetry = struct {
     const facts_writer = @import("diagnostic.zig");
     pub const Read = rsql.Read(.{
-        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms,s.created_seq," ++
+        .sql = "SELECT k.id,o.turn_id,o.attempt_ordinal,o.retry_due_at_ms,s.created_seq,o.input_cutoff," ++
             open_retry_sql ++ " AS open," ++ rsql.session_head_columns ++
             " FROM @rows(?1) k JOIN model_call o ON o.operation_id=k.id AND o.session_ref=k.session " ++
             "JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref",
         .Args = rsql.RowList(struct { id: u64, session: change_ring.Id }),
-        .Row = struct { id: u64, turn_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: ?u64, created_seq: rsql.Positive, open: bool, head: rsql.SessionHead },
+        .Row = struct { id: u64, turn_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: ?u64, created_seq: rsql.Positive, input_cutoff: u64, open: bool, head: rsql.SessionHead },
         .cardinality = .each,
     });
     const Started = struct { id: u64, session: change_ring.Id, turn_id: u64, attempt_ordinal: u64, replacement: u64, now_ms: u64 };
@@ -2552,6 +2582,8 @@ pub const AdmitRetry = struct {
 
     pub fn decide(row: *const Read.Row, input: Input, found: ?rsql.HeadsRead.Found) transition.Plan(@This()).Decision {
         const due = row.retry_due_at_ms orelse return .declined;
+        const head = found orelse return .{ .failed = error.CorruptStore };
+        const state = head.state orelse return .{ .failed = error.CorruptStore };
         if (!row.open or due > input.now_ms) return .declined;
         const operation = row.id;
         const ordinal = row.attempt_ordinal.get();
@@ -2568,7 +2600,7 @@ pub const AdmitRetry = struct {
                 .payload = facts_writer.interrupted.encode(),
             } else null,
             .change = store_access.HeadChange.of(&positions) catch |err| return .{ .failed = err },
-            .admission = .{ .session = input.session, .permit = .{ .binding = .{ .session = input.session, .turn_id = turn, .operation_id = operation, .attempt_ordinal = ordinal + 1 } } },
+            .admission = .{ .session = input.session, .watch = .{ .session = input.session, .cutoff = messageCutoff(state, row.input_cutoff) }, .permit = .{ .binding = .{ .session = input.session, .turn_id = turn, .operation_id = operation, .attempt_ordinal = ordinal + 1 } } },
         } };
     }
 

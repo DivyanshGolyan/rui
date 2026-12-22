@@ -439,7 +439,7 @@ test "direct Bash settlement leaves an earlier ready Bash first" {
     }
 }
 
-fn admitOneBashAfter(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecutionInput, message_first: bool) !protocol.Bounded(protocol.max_session_bytes) {
+fn admitOneBashAfter(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionExecutionInput, message_first: bool) !action_domain.ActionAttemptAdmission {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var configuration = try completeConfiguration("launch-facts", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
     configuration.configuration.tools = try .of(&.{"bash"});
@@ -459,8 +459,7 @@ fn admitOneBashAfter(storage: *Store, tmp: *std.testing.TmpDir, input: *ActionEx
         .decoded_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}",
     }});
     if (message_first) try submitTestMessage(storage, tmp, "launch-facts-early-input", "launch-facts-early", session.slice(), "early");
-    _ = (try storage.admitNextBash(.fromFree(1, false), 300_000, .{}, input)).?;
-    return session;
+    return (try storage.admitNextBash(.fromFree(1, false), 300_000, .{}, input)).?;
 }
 
 test "a Bash launch trusts its admission's facts until a stop may have reached its Session or the change ring forgot" {
@@ -477,16 +476,17 @@ fn checkBashHandoff(direct: bool) !void {
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
         var input: ActionExecutionInput = undefined;
-        const allocated = if (direct) blk: {
+        const admission = if (direct) blk: {
             const target = try tests.configureTestSessionWithMode(&storage, "direct", "bypass");
             try submitTestMessage(&storage, &tmp, "direct-input", "direct-message", target.slice(), "run");
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             _ = try storage.dispatchWork(false, .fromFree(1, false));
-            _ = (try tests.settleLaunchCall(&storage, &tmp, binding, .fromFree(1, false), .{}, &input, false)).?;
-            break :blk target;
+            break :blk (try tests.settleLaunchCall(&storage, &tmp, binding, .fromFree(1, false), .{}, &input, false)).?;
         } else try admitOneBashAfter(&storage, &tmp, &input, false);
-        const session = allocated.slice();
-        const admitted = input.runner.bash.watch.?;
+        const session = input.session.slice();
+        const admitted = admission.watch.?;
+        try std.testing.expect(admitted.generation > 0 and admitted.generation <= storage.recordedGeneration());
+        try std.testing.expectEqual(input.binding.session, admitted.session);
         switch (between) {
             .nothing => {},
             .session_stop => {
@@ -549,8 +549,8 @@ test "a Message counts as after a Bash launch only when it came after the launch
             try testingStore(&storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             var input: ActionExecutionInput = undefined;
-            const allocated = try admitOneBashAfter(&storage, &tmp, &input, when == .before_admission);
-            const session = allocated.slice();
+            const admission = try admitOneBashAfter(&storage, &tmp, &input, when == .before_admission);
+            const session = input.session.slice();
             if (when == .during_preparation) try submitTestMessage(&storage, &tmp, "launch-facts-late-input", "launch-facts-late", session, "late");
             if (forgotten) {
                 const changes = storage.lockChanges();
@@ -563,7 +563,7 @@ test "a Message counts as after a Bash launch only when it came after the launch
                 }
             };
             var launched: ?@import("../../attempt.zig").MessageCutoff = null;
-            try storage.withActionLaunchHandoff(input.binding, try storage.durableTicketFor(&input.binding.session, false), input.runner.bash.watch.?, &launched, Launch.run);
+            try storage.withActionLaunchHandoff(input.binding, try storage.durableTicketFor(&input.binding.session, false), admission.watch.?, &launched, Launch.run);
             if (when == .after_launch) try submitTestMessage(&storage, &tmp, "launch-facts-after-input", "launch-facts-after", session, "after");
             try std.testing.expectEqual(when == .after_launch, try storage.messageAfterActionLaunch(input.binding, launched.?.cutoff));
         }

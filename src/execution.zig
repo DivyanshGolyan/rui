@@ -416,18 +416,7 @@ pub const CustodyToken = struct {
 
 const State = enum(u8) { free, reserved, attached, detached };
 
-pub const CustodyBinding = union(enum) {
-    model: attempt.AttemptBinding,
-    action: attempt.ActionAttemptBinding,
-
-    fn of(binding: anytype) CustodyBinding {
-        return switch (@TypeOf(binding)) {
-            attempt.AttemptBinding => .{ .model = binding },
-            attempt.ActionAttemptBinding => .{ .action = binding },
-            else => @compileError("not an Attempt binding: " ++ @typeName(@TypeOf(binding))),
-        };
-    }
-};
+pub const CustodyBinding = attempt.LaunchBinding;
 
 pub const CustodyRecord = struct {
     state: std.atomic.Value(State) = .init(.free),

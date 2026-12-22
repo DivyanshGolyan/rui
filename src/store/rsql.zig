@@ -344,7 +344,7 @@ pub const ReadSpec = struct {
     loop_debt: bool = false,
     plan_debt: PlanDebt = .none,
 };
-pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false, plan_debt: PlanDebt = .none };
+pub const WriteSpec = struct { keep_existing: bool = false, sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false, plan_debt: PlanDebt = .none };
 
 pub const PlanDebt = enum {
     none,
@@ -685,7 +685,13 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
         pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(written_sqlite, Args));
-        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles, Args);
+        const base: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles, Args);
+        pub const mysql = if (spec.keep_existing) blk: {
+            if (facts.shape != .insert_row or schema.ownerOf(target) != .interned or spec.expect != .at_most or spec.expect.at_most != 1)
+                @compileError("keep_existing requires an interned row and an at-most-one insert");
+            const key = schema.tables[schema.tableAt(target)].primary_key[0];
+            break :blk base.suffix(" ON DUPLICATE KEY UPDATE " ++ key ++ "=" ++ key);
+        } else base;
         pub const uses_now = facts.uses_now;
         pub const sqlite_uses_now = marksNow(written_sqlite);
         pub const simple = facts.simple;
@@ -695,7 +701,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const session_fields: []const []const u8 = sessionFields(Args);
         pub const target: []const u8 = targetOf(spec.sql);
     };
-    if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.mysql, facts);
+    if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.base, facts);
     return Made;
 }
 
@@ -3436,6 +3442,11 @@ pub const Slot = union(enum) {
 pub const Template = struct {
     parts: []const []const u8,
     slots: []const Slot,
+
+    fn suffix(comptime template: Template, comptime clause: []const u8) Template {
+        const last = template.parts.len - 1;
+        return .{ .parts = template.parts[0..last] ++ .{template.parts[last] ++ clause}, .slots = template.slots };
+    }
 
     pub fn prepared(comptime template: Template) [:0]const u8 {
         comptime {

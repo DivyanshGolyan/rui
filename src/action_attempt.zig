@@ -143,7 +143,7 @@ fn attachResult(parts: Parts, token: execution.CustodyToken, labels: Labels, adm
         parts.lifecycle.fenceDispatch(labels.custody, err);
         return .{ .declined = .unattached };
     };
-    return .{ .attempt = .{ .parts = parts, .token = token, .labels = labels, .binding = binding, .background_after_ms = parts.background_after_ms } };
+    return .{ .attempt = .{ .parts = parts, .token = token, .labels = labels, .binding = binding, .admission = admission.watch, .background_after_ms = parts.background_after_ms } };
 }
 
 pub const Attempt = struct {
@@ -152,6 +152,7 @@ pub const Attempt = struct {
     labels: Labels,
     binding: store.ActionAttemptBinding,
     background_after_ms: ?u64,
+    admission: ?store.MessageCutoff = null,
     stage: Stage = .admitted,
 
     const Stage = enum { admitted, opened, launched };
@@ -169,21 +170,31 @@ pub const Attempt = struct {
     }
 
     pub fn launch(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, context: anytype, comptime begin: anytype) Launch {
-        return self.launchDurable(start, now, null, null, context, begin);
+        return self.launchDurable(start, now, null, context, begin);
     }
 
-    pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, admitted: ?store.MessageCutoff, context: anytype, comptime begin: anytype) Launch {
-        self.parts.custody.consumeLaunchAuthority(self.token, .{ .action = self.binding }, now, self.background_after_ms) catch |err| return .{ .authority = err };
-        self.parts.store.withActionLaunchHandoff(self.binding, ticket, admitted, .{ .attempt = self, .context = context }, struct {
+    pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, context: anytype, comptime begin: anytype) Launch {
+        const independent_home = self.parts.store.independentHome(&self.binding.session);
+        if (independent_home) self.parts.lifecycle.tryLaunch() catch |err| return .{ .handoff = err };
+        defer if (independent_home) self.parts.lifecycle.endLaunch();
+        self.parts.store.withActionLaunchHandoff(self.binding, ticket, self.admission, .{ .attempt = self, .context = context, .now = now, .held = independent_home }, struct {
             fn handoff(handoff_context: anytype, watch: store.MessageCutoff) !void {
                 const attempt = handoff_context.attempt;
-                switch (start) {
-                    .effect => try attempt.parts.lifecycle.withEffectLaunch(handoff_context.context, begin),
-                    .channel => try begin(handoff_context.context),
-                }
+                if (!handoff_context.held and start == .effect) {
+                    try attempt.parts.lifecycle.withEffectLaunch(handoff_context, startEffect);
+                } else try startEffect(handoff_context);
                 try attempt.parts.custody.watchMessages(attempt.token, watch);
             }
-        }.handoff) catch |err| return .{ .handoff = err };
+
+            fn startEffect(c: anytype) !void {
+                const attempt = c.attempt;
+                try attempt.parts.custody.consumeLaunchAuthority(attempt.token, .{ .action = attempt.binding }, c.now, attempt.background_after_ms);
+                try begin(c.context);
+            }
+        }.handoff) catch |err| return switch (err) {
+            error.DispatchPermitConsumed, error.ForeignLaunchAuthority, error.StaleCustody => .{ .authority = err },
+            else => .{ .handoff = err },
+        };
         self.stage = switch (start) {
             .effect => .launched,
             .channel => .opened,

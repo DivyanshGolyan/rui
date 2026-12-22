@@ -1638,7 +1638,8 @@ test "a Bash cohort member that fails fences the Store and still answers every c
                     } orelse continue;
                     try std.testing.expect(admitted.permit.binding.action_id != actions[corrupt]);
                     try std.testing.expectEqualDeep(admitted.permit.binding, input.binding);
-                    if (input.runner.bash.watch) |watch| try std.testing.expect(watch.generation <= storage.recordedGeneration() and watch.staged != 0);
+                    const watch = admitted.watch.?;
+                    try std.testing.expect(watch.generation <= storage.recordedGeneration() and watch.staged != 0);
                     launched += 1;
                 }
                 try std.testing.expectEqual(@as(usize, 1), refused);
@@ -3776,7 +3777,7 @@ test "direct and deferred Bash admissions preserve the same input and never rela
                 try std.testing.expectEqualStrings(session.slice(), input.session.slice());
                 try std.testing.expectEqual(@as(usize, 32), input.sender_handle.slice().len);
                 try std.testing.expectEqual(@as(u64, 5678), input.timeout_ms);
-                try std.testing.expect(input.runner.bash.watch != null);
+                try std.testing.expectEqual(admission.permit.binding.session, admission.watch.?.session);
                 var cwd: [protocol.max_workspace_bytes]u8 = undefined;
                 try std.testing.expectEqualStrings(try canonicalCwd(std.testing.io, &cwd), input.runner.bash.workspace.slice());
                 try expectContent(&storage, input.arguments, shared_fixtures.launch_arguments);

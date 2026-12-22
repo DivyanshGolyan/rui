@@ -274,8 +274,8 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         .connected => |connection| .{ .stdio = connection },
         .probing, .unavailable => return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, config.name())),
     };
-    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
-    const launch_result = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
+    active.running = @as(Running, undefined);
+    active.running.?.prepare(results.allocator, arena, .{
         .storage = .{ .io = results.io, .directory = results.retention.scratch_path, .budget = results.retention.sharedBudget(), .action = active.attempt.binding.action_id },
         .target = target,
         .client = server_settings.client,
@@ -283,17 +283,19 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         .id = 1,
         .server_name = config.name(),
         .timeout_ms = input.timeout_ms,
-    } }, begin);
-    switch (launch_result) {
+    }, nowMs(results.io)) catch |err| {
+        active.running = null;
+        return err;
+    };
+    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
+    switch (active.attempt.launch(.channel, now, .{ .active = active, .now = nowMs(results.io) }, begin)) {
         .started => {},
         .authority, .handoff => |err| return err,
     }
 }
 
 fn begin(context: anytype) !void {
-    context.active.running = @as(Running, undefined);
-    errdefer context.active.running = null;
-    try context.active.running.?.start(context.results.allocator, context.input, nowMs(context.results.io));
+    context.active.running.?.activate(context.now);
 }
 
 fn readContent(canonical: *store.Store, session: []const u8, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {

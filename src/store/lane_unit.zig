@@ -8,11 +8,92 @@ const history = @import("domain/historical.zig");
 
 const Queue = @import("queue.zig").Queue;
 const Client = core.LaneLoan;
-const Submit = @import("domain/command.zig").SubmitMessage;
+const commands = @import("domain/command.zig");
+
+fn Writing(comptime T: type) type {
+    return struct {
+        const operation: Client.Operation = T.client_operation;
+        job: *core.Mutation(T),
+        t: T,
+        run: transition.Run(T),
+
+        fn finish(w: *@This(), lane: *Lane, lost: bool) void {
+            const answer = w.run.provenAnswer(lost);
+            if (T.Result == void) return lane.finishLoan(&w.job.loan, answer);
+            w.job.reply = Store.noteControl(lane, answer catch .infrastructure_failure);
+            lane.finishLoan(&w.job.loan, {});
+        }
+    };
+}
+
+const Mutation = union(enum) {
+    message: Writing(commands.SubmitMessage),
+    configure: Writing(commands.Configure),
+    stop: Writing(commands.StopSession),
+    archive: Writing(commands.ArchiveSession),
+    interrupt: Writing(commands.InterruptModel),
+    permission: Writing(commands.DecidePermission),
+};
 const transition = @import("transition.zig");
 const model = @import("domain/model_settlement.zig");
 const Bounded = @import("../bounded.zig").Bounded;
 const action = @import("domain/action.zig");
+
+const Control = @import("domain/action_control.zig").Control;
+const Standing = struct {
+    const rsql = @import("rsql.zig");
+    const model_row = @import("domain/model_attempt.zig").dispatch_facts;
+    const newer = rsql.Read(.{
+        .sql = "SELECT m.admission_id FROM admission m @index(admission_session_id) WHERE m.session_ref=?1 AND m.admission_id>?2 AND " ++
+            @import("rules/rule.zig").render(@import("domain/sourced_input.zig").message("m")) ++ " ORDER BY m.admission_id LIMIT 1",
+        .Args = struct { session: []const u8, cutoff: u64 },
+        .Row = struct { admission_id: u64 },
+        .cardinality = .optional,
+    });
+    pub const rounds = transition.rounds(.{ .facts = .{.always} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Ordinary = error{};
+    pub const Result = enum { current, retired, stopped, promote };
+
+    check: core.Launch,
+    call: model_row.Result = null,
+    later: newer.Result = null,
+    tool: action.dispatch_facts.Result = null,
+    message: action.message_after_launch.Result = null,
+
+    pub fn step(t: *Standing, r: *transition.Round(Standing), ran: ?rounds.At) !transition.Next(Standing) {
+        const check = &t.check;
+        const live = check.started;
+        if (ran == null) {
+            if (!live) r.read(newer, .{ .session = &check.watch.session, .cutoff = check.watch.cutoff }, &t.later);
+            switch (check.binding) {
+                .model => |*b| r.read(model_row, .{ .operation_id = b.operation_id, .session = &b.session }, &t.call),
+                .action => |*b| {
+                    r.read(action.dispatch_facts, .{ .action_id = b.action_id, .parent_operation_id = b.parent_operation_id, .session = &b.session }, &t.tool);
+                    if (live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
+                },
+            }
+            return .{ .round = .facts };
+        }
+        switch (check.binding) {
+            .model => |b| {
+                const row = t.call orelse return error.StaleAttemptBinding;
+                if (row.turn_id != b.turn_id or row.attempt_ordinal != b.attempt_ordinal) return error.StaleAttemptBinding;
+                if (row.resolved) return .{ .done = .retired };
+            },
+            .action => |b| {
+                const row = t.tool orelse return .{ .done = .retired };
+                if (row.turn_id.get() != b.turn_id) return error.StaleActionAttemptBinding;
+                if (row.stopped) return .{ .done = .stopped };
+                if (t.message) |m| if (m.present) return .{ .done = .promote };
+            },
+        }
+        if (t.later != null) return error.MissingSupersession;
+        return .{ .done = .current };
+    }
+};
 
 const ContentReader = @import("domain/content.zig").ContentReader;
 const Arguments = struct {
@@ -72,9 +153,11 @@ const Bash = struct {
     }
 
     fn stamp(b: *Bash) void {
-        b.result = Store.bashWatchedFrom(b.entry.lane, b.reservation.out, b.result catch return);
+        b.result = Store.bashWatchedFrom(b.entry.lane, b.result catch return);
     }
 };
+
+const LaunchBinding = @import("../attempt.zig").LaunchBinding;
 
 const Terminal = struct {
     node: std.DoublyLinkedList.Node = .{},
@@ -82,6 +165,12 @@ const Terminal = struct {
     input: Unit.Failure,
     code: Bounded(96) = .{},
     detail: Bounded(512) = .{},
+
+    fn binding(self: *const Terminal) LaunchBinding {
+        return switch (self.input) {
+            inline else => |item| .of(item.binding),
+        };
+    }
 
     fn own(self: *Terminal) !void {
         switch (self.input) {
@@ -135,6 +224,15 @@ pub const Unit = struct {
         u.failures.append(&node.node);
     }
 
+    pub fn awaitingFailure(u: *const Unit, binding: LaunchBinding) bool {
+        var cursor = u.failures.last;
+        while (cursor) |node| : (cursor = node.prev) {
+            const terminal: *Terminal = @fieldParentPtr("node", node);
+            if (std.meta.eql(terminal.binding(), binding)) return true;
+        }
+        return false;
+    }
+
     pub fn startFailure(u: *Unit) !bool {
         assert(u.idle());
         const node: *Terminal = @fieldParentPtr("node", u.failures.first orelse return false);
@@ -166,7 +264,7 @@ pub const Unit = struct {
         pub const Member = union(enum) {
             model: struct { input: Store.SettleItem, answer: ?Store.BashAdmissions.Answer = null },
             action: struct { input: Store.ActionSettleItem, answer: ?(anyerror!action.ActionSettlement) = null },
-            message: struct { input: *core.LaneMessage, answer: ?transition.Run(Submit).Answer = null },
+            message: struct { input: *core.LaneMessage, answer: ?transition.Run(commands.SubmitMessage).Answer = null },
 
             pub fn result(member: *const Member) Result {
                 return switch (member.*) {
@@ -197,14 +295,14 @@ pub const Unit = struct {
             return true;
         }
 
-        fn answered(g: *Group, work: *const Work) bool {
+        fn answered(g: *Group, work: *const Work, lane: *Lane) bool {
             const last = &g.entries[g.len - 1];
             return switch (work.*) {
-                .message => |*m| {
-                    last.message.answer = m.run.answer;
+                .mutation => |*m| {
+                    last.message.answer = m.message.run.answer;
                     return false;
                 },
-                .model => |*m| g.answerModel(m.run.answer),
+                .model => |*m| g.answerModel(m.answer(lane)),
                 .action => |*a| {
                     last.action.answer = a.run.answer;
                     _ = a.run.answer catch return false;
@@ -220,9 +318,11 @@ pub const Unit = struct {
                     inline else => |*m| m.answer = Queue.lostAnswer(@TypeOf(m.answer.?), m.answer.?),
                 };
                 switch (member.*) {
-                    .message => |*m| m.input.loan.finish(lane.host.io, m.answer.?),
-                    .action => |*a| if (!rejected) lane.finishAttempt(a.input.binding, null),
-                    .model => |*m| m.input.resolve(lane, m.answer.?),
+                    .message => |*m| lane.finishLoan(&m.input.loan, m.answer.?),
+                    .action => |*a| if (!rejected) lane.finishAttempt(.of(a.input.binding), null),
+                    .model => |*m| if (!rejected) {
+                        m.answer = m.input.resolve(lane, m.answer.?, g.ticket);
+                    },
                 }
             }
         }
@@ -236,8 +336,11 @@ pub const Unit = struct {
 
     const Work = union(enum) {
         survey: Survey,
-        preflight: struct { caller: *Client, entry: core.Entry, reader: @import("access.zig").EdgeAccess(.read, error{}) },
-        message: struct { t: Submit, run: transition.Run(Submit) },
+        standing: struct { t: Standing, run: transition.Run(Standing) },
+        promote: struct { t: Control, run: transition.Run(Control) },
+        preflight: Client.Read,
+        mutation: Mutation,
+        read: struct { t: core.LaneRead.Query, run: transition.Run(core.LaneRead.Query) },
         bash: Bash,
         arguments: Arguments,
         admission: Store.AdmissionUnit,
@@ -286,8 +389,10 @@ pub const Unit = struct {
 
     pub const Result = union(enum) {
         survey: anyerror!void,
+        standing: struct { check: core.Launch, result: anyerror!Standing.Result },
+        promote: anyerror!Control.Result,
         client,
-        failure: anyerror!void,
+        failure: struct { binding: LaunchBinding, result: anyerror!void },
         arguments: struct { reader: *ContentReader, start: u64, length: usize, result: anyerror!void },
         admission: struct { saved: []admission.AttemptAdmission, result: anyerror!usize, fallback: bool },
         page,
@@ -300,18 +405,21 @@ pub const Unit = struct {
         assert(u.idle() and u.retained.members().len <= 1);
         if (u.saving_failure) {
             u.saving_failure = false;
-            defer Terminal.destroy(u.failures.popFirst().?);
-            return .{ .failure = switch (u.work) {
+            const terminal: *Terminal = @fieldParentPtr("node", u.failures.popFirst().?);
+            defer Terminal.destroy(&terminal.node);
+            return .{ .failure = .{ .binding = terminal.binding(), .result = switch (u.work) {
                 .failure => |*f| f.run.provenAnswer(u.lost()),
                 .action => if (u.retained.members()[0].action.answer.?) |_| {} else |err| err,
                 else => unreachable,
-            } };
+            } } };
         }
         return switch (u.work) {
             .failure => unreachable,
             .survey => |*s| .{ .survey = s.result },
-            .preflight => .client,
-            .message, .model, .action => u.retained.members()[0].result(),
+            .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer } },
+            .promote => |*p| .{ .promote = p.run.provenAnswer(u.lost()) },
+            .preflight, .mutation, .read => .client,
+            .model, .action => u.retained.members()[0].result(),
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .admission => |*a| .{ .admission = .{ .saved = a.items(), .result = a.result, .fallback = a.fallback } },
             .page, .seal, .query => .page,
@@ -362,42 +470,74 @@ pub const Unit = struct {
         if (!u.held() or !may_hold) return .advance;
         return switch (u.lane.nextLoan()) {
             .observer => .advance,
-            .mutation => .mutation,
+            .mutation => |session| {
+                for (u.retained.members()) |*member| {
+                    if (member.* == .model and std.meta.eql(member.model.input.binding.session, session)) return .advance;
+                }
+                return .mutation;
+            },
             .none => .completion,
         };
     }
 
+    pub fn reconcile(u: *Unit) bool {
+        assert(u.idle());
+        const check = u.lane.changedLaunch() orelse return false;
+        u.select(.standing);
+        const s = &u.work.standing;
+        s.t = .{ .check = check };
+        u.running(s.run.beginUnit(u.lane, &s.t, .{}));
+        return true;
+    }
+
+    pub fn promote(u: *Unit, binding: action.ActionAttemptBinding) void {
+        assert(u.idle());
+        u.select(.promote);
+        const p = &u.work.promote;
+        p.t = .{ .input = .{ .source = .{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, .scratch = u.lane.reportScratch(Control.Scratch) } };
+        u.beginWrite(p, .{});
+    }
+
     pub fn receive(u: *Unit) bool {
-        assert(u.idle() or (u.held() and u.lane.nextLoan() == .mutation));
+        assert(u.idle() or u.continuation(true) == .mutation);
         const lane = u.lane;
-        const db = lane.host;
         const caller = lane.takeLoan() orelse return false;
         switch (caller.kind) {
-            .message => {
-                const job: *core.LaneMessage = @fieldParentPtr("loan", caller);
-                u.select(.message);
-                u.retained.reserve(.{ .message = .{ .input = job } });
-                const m = &u.work.message;
-                m.t = .{ .input = job.input };
-                u.beginWrite(m, job.faults);
+            .read => {
+                u.select(.read);
+                const query = &u.work.read;
+                query.t = .{ .job = @fieldParentPtr("loan", caller) };
+                u.running(query.run.beginUnit(lane, &query.t, .{}));
             },
-            .preflight => {
-                const query: *Store.PreflightRead = @fieldParentPtr("loan", caller);
-                assert(db.bindToRef(query.session) == lane);
+            inline else => |kind| u.beginMutation(kind, caller),
+            .permission, .preflight, .report => {
+                if (caller.kind == .permission) {
+                    const decision: *core.Mutation(commands.DecidePermission) = @fieldParentPtr("loan", caller);
+                    if (decision.input.target != null) {
+                        u.beginMutation(.permission, caller);
+                        return true;
+                    }
+                }
                 u.select(.preflight);
-                const pre = &u.work.preflight;
-                pre.caller = caller;
-                pre.entry = core.enter(lane, .none) catch |err| {
-                    caller.finish(db.io, err);
+                u.work.preflight.beginLoanRead(lane, caller) catch |err| {
+                    lane.finishLoan(caller, err);
                     return true;
                 };
-                pre.reader.initResumable(&pre.entry);
-                query.queue(&pre.reader);
-                pre.reader.sendRound();
                 u.enterPhase(.preflight);
             },
         }
         return true;
+    }
+
+    fn beginMutation(u: *Unit, comptime kind: Client.Operation, caller: *Client) void {
+        u.select(.mutation);
+        u.work.mutation = @unionInit(Mutation, @tagName(kind), undefined);
+        const w = &@field(u.work.mutation, @tagName(kind));
+        comptime assert(@TypeOf(w.*).operation == kind);
+        w.job = @fieldParentPtr("loan", caller);
+        if (kind == .message) u.retained.reserve(.{ .message = .{ .input = w.job } });
+        w.t = .{ .input = w.job.input };
+        u.beginWrite(w, w.job.faults);
     }
 
     pub fn readArguments(u: *Unit, source: *ContentReader, start: u64, into: []u8) !void {
@@ -425,6 +565,7 @@ pub const Unit = struct {
         const sender = try action.BashOffer.sender(io);
         if (!try lane.beginAdmission(1)) return false;
         defer lane.endAdmission();
+        if (lane.pendingLaunch(&pick.session) != null) return false;
         lane.selectSession(pick.session);
         u.select(.bash);
         const b = &u.work.bash;
@@ -529,6 +670,9 @@ pub const Unit = struct {
     fn poll(u: *Unit, comptime op: Poll) bool {
         return switch (u.work) {
             .survey, .preflight, .arguments => unreachable,
+            .mutation => |*mutation| switch (mutation.*) {
+                inline else => |*w| pollRun(&w.run, op),
+            },
             .page => |*page| switch (page.unit) {
                 inline else => |*p| pollRun(&p.run, op),
             },
@@ -553,7 +697,10 @@ pub const Unit = struct {
             .page => |*page| switch (page.unit) {
                 inline else => |*p| p.run.finishUnit(),
             },
-            .model => |*m| m.finish(u.lane),
+            .mutation => |*mutation| switch (mutation.*) {
+                inline else => |*w| w.run.finishUnit(),
+            },
+            .model => |*m| m.finish(),
             .bash => |*b| b.finish(),
             inline else => |*job| job.run.finishUnit(),
         }
@@ -565,7 +712,7 @@ pub const Unit = struct {
         switch (u.phase) {
             .idle, .held => unreachable,
             .survey => u.work.survey.reader.awaitAnswer(),
-            .preflight => u.work.preflight.reader.awaitAnswer(),
+            .preflight => u.work.preflight.awaitAnswer(),
             .arguments => unreachable,
             .running => _ = u.poll(.wait),
             .closing => u.closing.awaitAnswer(),
@@ -577,10 +724,17 @@ pub const Unit = struct {
             .idle => false,
             .held => true,
             .survey => u.work.survey.reader.answered(),
-            .preflight => u.work.preflight.reader.answered(),
+            .preflight => u.work.preflight.answered(),
             .arguments => u.work.arguments.reader.rawAnswered(),
             .running => !u.began or u.poll(.ready),
             .closing => !u.group.started or u.closing.answered(),
+        };
+    }
+
+    fn readOnly(u: *const Unit) bool {
+        return switch (u.work) {
+            .page, .query, .standing, .read => true,
+            else => false,
         };
     }
 
@@ -590,6 +744,12 @@ pub const Unit = struct {
 
     fn mayExtend(u: *const Unit, may_hold: bool) bool {
         return may_hold and !u.saving_failure and !u.retained.full();
+    }
+
+    fn classifySettlement(finished: bool, fenced: bool, has_cut: bool) Queue.Settlement {
+        if (!finished) return .failed;
+        if (!fenced) return .durable;
+        return if (has_cut) .committed_but_fenced else .failed;
     }
 
     pub fn advanceGrouped(u: *Unit, may_hold: bool) bool {
@@ -615,24 +775,28 @@ pub const Unit = struct {
         }
         if (u.phase == .preflight) {
             const pre = &u.work.preflight;
-            if (!pre.reader.answered()) return false;
-            const checked = pre.entry.finish(error{}, pre.reader.receiveRound());
-            pre.reader.deinit();
-            pre.entry.release();
+            const result = pre.advance() orelse return false;
             u.enterPhase(.idle);
-            pre.caller.finish(lane.host.io, checked);
+            switch (result) {
+                .permission => {
+                    u.beginMutation(.permission, pre.caller);
+                    return false;
+                },
+                .done => |answer| lane.finishLoan(pre.caller, answer),
+            }
             return true;
         }
         var executor: core.BatchExecutor = .{ .lane = lane };
         if (u.phase == .running) {
             if (u.began and !u.poll(.advance)) return false;
             u.finishRun();
-            if (u.work == .page or u.work == .query) {
+            if (u.readOnly()) {
                 u.enterPhase(.idle);
+                if (u.work == .read) lane.finishLoan(&u.work.read.t.job.loan, u.work.read.run.answer);
                 return true;
             }
             if (u.retained.ticket == null) u.retained.ticket = lane.groupTicket();
-            const settled = u.retained.len != 0 and u.retained.answered(&u.work);
+            const settled = u.retained.len != 0 and u.retained.answered(&u.work, lane);
             const extend = settled and u.mayExtend(may_hold);
             u.group = executor.beginGroup(if (extend) lane.groupFacts() else null, .pass_idle, &u.closing);
             if (u.group.plan.result == .hold) {
@@ -650,21 +814,21 @@ pub const Unit = struct {
             .done => |outcome| u.group.outcome = outcome,
         };
         const finished = executor.endGroup(u.group);
-        const fenced = lane.host.isFenced();
-        if (finished and (!fenced or u.group.cut != null)) {
-            u.settlement = if (fenced) .committed_but_fenced else .durable;
-            if (u.began and u.work == .bash) u.work.bash.stamp();
-        } else {
+        u.settlement = classifySettlement(finished, lane.host.isFenced(), u.group.cut != null);
+        if (u.settlement == .failed) {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
-            u.settlement = .failed;
-        }
+        } else if (u.began and u.work == .bash) u.work.bash.stamp();
         u.enterPhase(.idle);
         u.retained.resolve(lane, u.lost());
         switch (u.work) {
-            .failure => |*f| if (!u.lost()) lane.finishAttempt(f.t.input.binding, null),
+            .mutation => |*mutation| switch (mutation.*) {
+                .message => {},
+                inline else => |*w| w.finish(lane, u.lost()),
+            },
+            .failure => |*f| if (!u.lost()) lane.finishAttempt(.of(f.t.input.binding), null),
             .admission => |*slot| slot.resolve(lane, u.lost()),
             .bash => |*b| if (b.result catch null) |saved| {
-                if (!u.lost()) lane.authorize(saved.permit.binding);
+                if (!u.lost()) lane.authorize(saved);
             } else lane.releaseSession(b.input[0].session),
             else => {},
         }

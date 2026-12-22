@@ -377,6 +377,10 @@ pub const HistoryStats = enum {
         try mysql_testing.analyzeTables(storage);
     }
 
+    pub fn reopenPublications(storage: *Store) !void {
+        if (storage.kind() == .mysql) try mysql_testing.reopenPublications(storage);
+    }
+
     pub fn restore(storage: *Store) void {
         if (storage.kind() == .mysql) mysql_testing.historyStatistics(storage, false) catch @panic("failed to restore table statistics defaults");
     }
@@ -520,6 +524,7 @@ pub const TestingStoreOptions = struct {
 
 pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
+pub const LaneMessage = store_core.LaneMessage;
 
 pub fn openLiveMysqlLanes(storage: *Store, tmp: *std.testing.TmpDir) !void {
     if (store_core.compiled_lanes < 2 or !try mysql_testing.available()) return error.SkipZigTest;

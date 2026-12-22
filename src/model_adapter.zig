@@ -1764,7 +1764,7 @@ pub const Preparation = struct {
                 return error.RequestSealFailed;
             if (self.state.memo_write) |*write| {
                 std.debug.assert(write.written == check.hashed);
-                history_memo.Table.appendChunk(self.writer.io, write, window) catch self.abandonMemoWrite();
+                self.state.memos.?.appendChunk(self.writer.io, write, window) catch self.abandonMemoWrite();
             }
             check.take(window);
             bytes_left.* -= count;
@@ -6120,6 +6120,8 @@ test "a history memo file that changed on disk is dropped and rebuilt in full" {
         }
         try std.testing.expectEqual(held, try expectMemoRebuildEqual(&setup, binding, &memos, .{}));
     }
+    memos.refresh_s = std.math.maxInt(u32);
+    memos.maintain(std.testing.io, 0);
     try std.testing.expectEqual(@as(u64, heldMemoLength(&memos, session.slice())), memos.bytes);
     memos.deinit(std.testing.io);
     var name_buffer: [64]u8 = undefined;
