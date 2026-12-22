@@ -5,7 +5,10 @@ const transport_policy = @import("transport_policy.zig");
 pub const Refused = error{ RateLimited, AuthenticationFailed, AccessDenied, HttpFailure };
 
 pub const Reply = struct {
+    pub const Limit = enum { primary, secondary };
+
     status: u16,
+    body_limit: ?Limit = null,
     retry_after: ?[]const u8 = null,
     rate_reset: ?[]const u8 = null,
     rate_remaining: ?[]const u8 = null,
@@ -15,9 +18,13 @@ pub const Reply = struct {
         return std.mem.eql(u8, remaining, "0");
     }
 
+    pub fn secondary(self: Reply) bool {
+        return self.status == 429 or (self.status == 403 and self.retry_after != null) or self.body_limit == .secondary;
+    }
+
     pub fn admit(self: Reply) Refused!void {
-        if (self.status == 429 or (self.status == 403 and (self.retry_after != null or self.exhausted()))) return error.RateLimited;
         if (self.status == 401) return error.AuthenticationFailed;
+        if (self.secondary() or self.body_limit == .primary or (self.status == 403 and self.exhausted())) return error.RateLimited;
         if (self.status == 403 or self.status == 404) return error.AccessDenied;
         if (self.status != 200) return error.HttpFailure;
     }
@@ -47,11 +54,14 @@ fn allDigits(text: []const u8) bool {
     return true;
 }
 
-test "a reply is admitted only at 200, and a 403 is a rate limit only when it names a retry or an exhausted budget" {
+test "GitHub replies distinguish rate limits from access denial and successful exhaustion" {
     const Row = struct { reply: Reply, want: Refused!void };
     for ([_]Row{
         .{ .reply = .{ .status = 200 }, .want = {} },
         .{ .reply = .{ .status = 200, .rate_remaining = "0", .retry_after = "5" }, .want = {} },
+        .{ .reply = .{ .status = 200, .body_limit = .primary }, .want = error.RateLimited },
+        .{ .reply = .{ .status = 200, .body_limit = .secondary }, .want = error.RateLimited },
+        .{ .reply = .{ .status = 403, .body_limit = .secondary }, .want = error.RateLimited },
         .{ .reply = .{ .status = 429 }, .want = error.RateLimited },
         .{ .reply = .{ .status = 403, .retry_after = "5" }, .want = error.RateLimited },
         .{ .reply = .{ .status = 403, .rate_remaining = "0" }, .want = error.RateLimited },
