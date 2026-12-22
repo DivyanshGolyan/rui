@@ -111,10 +111,13 @@ def lineage(group, root=CGROUP_ROOT):
 
 
 def limit_group(leaf, size, root=CGROUP_ROOT):
-    limited = [group for group in lineage(leaf, root) if read_value(group / 'memory.max') == size.memory_bytes]
-    if not limited:
-        found = {str(group): read_value(group / 'memory.max') for group in lineage(leaf, root)}
-        raise Refused(f'no cgroup around the adapter limits memory to {size.memory_bytes} bytes: {found}')
+    found = {group: read_value(group / 'memory.max') for group in (*lineage(leaf, root), Path(root))}
+    limited = [group for group in lineage(leaf, root) if found[group] == size.memory_bytes]
+    tighter = any(limit is not None and limit < size.memory_bytes for limit in found.values())
+    if tighter or not limited:
+        shown = {str(group): limit for group, limit in found.items()}
+        wrong = 'a cgroup around the adapter limits memory below' if tighter else 'no cgroup around the adapter limits memory to'
+        raise Refused(f'{wrong} {size.memory_bytes} bytes: {shown}')
     return limited[-1]
 
 

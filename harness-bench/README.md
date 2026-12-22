@@ -67,7 +67,7 @@ or `--set codex=/opt/codex --set catalog=/opt/models.json`.
 | `systemd` | The adapter is a transient scope with the same limits. Needs root. |
 | `none` | No limit. The result is marked unofficial. |
 
-A run is refused unless the cgroup around the adapter has the size's memory, no swap and both threads of each of its cores.
+A run is refused unless the cgroup around the adapter has the size's memory, no swap and both threads of each of its cores, and no cgroup there limits memory further.
 The load generator and the runner stay on the other CPUs, and need two physical cores to keep the generator within its limits at 5,000 agents.
 With `slurm`, the job must hold the adapter's step, those two cores and about 7 GiB for the runner and generator at 5,000 agents:
 

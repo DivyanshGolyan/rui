@@ -428,6 +428,34 @@ class LevelsTest(unittest.TestCase):
                 lines = report.summary(self.root / 'out')
                 self.assertTrue(all(f' size={size.label} ' in line for line in lines if not line.startswith('  ')))
 
+    def test_the_processes_own_memory_may_reach_the_size_and_no_more(self):
+        measured = run.memory_of
+        for size, own, expected in (
+                (SMALL, 4 << 30, ('pass', None)), (SMALL, (4 << 30) + 1, ('fail', 'memory')),
+                (LARGE, (4 << 30) + 1, ('pass', None)), (LARGE, 8 << 30, ('pass', None)),
+                (LARGE, (8 << 30) + 1, ('fail', 'memory'))):
+            with self.subTest(size=size, own=own), \
+                    mock.patch.object(run, 'memory_of', lambda *args: {**measured(*args), 'own_bytes': own}):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([OK], size)
+                self.assertEqual((result['outcome'], result['broke_rule']), expected)
+
+    def test_a_result_of_another_size_that_appears_during_a_run_is_not_scored(self):
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK, OK]}))
+        played = run.run
+        for size, other in ((SMALL, LARGE), (LARGE, SMALL)):
+            directory = self.root / f'shared-{size.vcpus}'
+
+            def beside(harness, levels, seed, box_kind, asked, out, **options):
+                played(harness, levels, seed, box_kind, other, directory / 'other', **options)
+                return played(harness, levels, seed, box_kind, asked, out, **options)
+
+            with self.subTest(size=size), mock.patch.object(run, 'run', beside):
+                with self.assertRaisesRegex(run.UsageError, 'holds results'):
+                    report.find(self.harness, 'none', size, directory, start=2, top=3,
+                                bin_dir=self.root / 'bin', say=lambda line: None)
+                self.assertFalse((directory / 'score.json').exists())
+
     def test_the_commands_keep_one_directory_and_resume_from_it(self):
         (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK, [{'calls': 1}]]}))
         options = dict(bin_dir=self.root / 'bin', say=lambda line: None)
@@ -445,7 +473,7 @@ class LevelsTest(unittest.TestCase):
                 self.assertEqual(len(report.results(directory)), 1)
                 self.assertIn(f'idle size={size.label} score=None (seed round-1-a has no finished confirm run)',
                               report.summary(directory))
-        with self.assertRaisesRegex(run.UsageError, 'holds results of sizes'):
+        with self.assertRaisesRegex(run.UsageError, 'holds results of'):
             report.summary(self.root)
 
     def test_a_climb_stops_at_once_when_the_adapter_never_starts(self):

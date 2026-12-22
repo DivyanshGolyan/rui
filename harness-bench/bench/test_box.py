@@ -80,6 +80,29 @@ class BoxTest(unittest.TestCase):
                 with self.assertRaisesRegex(box.Refused, 'limits memory'):
                     box.read_limits(leaf, size, root / 'cg', root / 'cpu')
 
+    def test_no_group_around_the_adapter_may_limit_memory_below_the_size(self):
+        names = ('', 'job', 'job/step', 'job/step/user', 'job/step/user/task')
+        for size in box.SIZES:
+            exact, less, more = size.memory_bytes, size.memory_bytes - 1, 2 * size.memory_bytes
+            for case, limits, outermost in (
+                    ('equal at every level', (None, exact, exact, exact, exact), 'job'),
+                    ('unlimited around', (None, None, None, exact, None), 'job/step/user'),
+                    ('larger above', (more, more, more, exact, exact), 'job/step/user'),
+                    ('larger below', (None, None, exact, more, None), 'job/step'),
+                    ('tighter root', (less, None, None, exact, None), None),
+                    ('tighter parent', (None, less, None, exact, None), None),
+                    ('tighter between matches', (None, exact, less, exact, None), None),
+                    ('tighter task', (None, None, None, exact, less), None)):
+                with self.subTest(case, size=size), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    tree(root, {str(Path(name, 'memory.max')): 'max' if limit is None else str(limit)
+                                for name, limit in zip(names, limits)})
+                    if outermost:
+                        self.assertEqual(box.limit_group(root / names[-1], size, root), root / outermost)
+                    else:
+                        with self.assertRaisesRegex(box.Refused, 'below'):
+                            box.limit_group(root / names[-1], size, root)
+
     def test_any_other_box_is_refused_with_what_is_wrong(self):
         small = box.Limits(4 << 30, 0, (1, 3), ((1, 3),))
         large = box.Limits(8 << 30, 0, (0, 1, 2, 3), ((0, 2), (1, 3)))

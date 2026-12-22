@@ -4,7 +4,7 @@ from pathlib import Path
 from bench import box, climb, run
 
 
-def results(directory):
+def results(directory, expected=None):
     paths = sorted(Path(directory).rglob('result.json'), key=lambda path: path.stat().st_mtime_ns)
     found = []
     for path in paths:
@@ -12,6 +12,9 @@ def results(directory):
         if result.get('format') != run.RESULT_FORMAT:
             raise run.UsageError(f'{path} was written by another version of the benchmark; use a fresh --out')
         found.append(result)
+    held = {(one['harness'], one['box']['kind'], one['size']['vcpus']) for one in found}
+    if len(held | ({expected} - {None})) > 1:
+        raise run.UsageError(f'{directory} holds results of {sorted(held)}')
     return found
 
 
@@ -24,15 +27,6 @@ def free_directory(parent, name):
 
 def size_of(result):
     return box.Size(result['size']['vcpus'])
-
-
-def held(directory, harness, box_kind, size):
-    done = results(directory)
-    mine = (harness, box_kind, size.vcpus)
-    other = {(one['harness'], one['box']['kind'], one['size']['vcpus']) for one in done} - {mine}
-    if other:
-        raise run.UsageError(f'{directory} holds results of {sorted(other)}')
-    return done
 
 
 def run_levels(harness, seed, levels, box_kind, size, directory, say=print, **options):
@@ -49,12 +43,13 @@ def climbed(harness, box_kind, size, directory, choose, once=False, say=print, *
     directory.mkdir(parents=True, exist_ok=True)
     options['bin_dir'] = options.get('bin_dir') or directory / 'bin'
     name = run.load_manifest(harness)['name']
-    while move := choose(held(directory, name, box_kind, size)):
+    mine = (name, box_kind, size.vcpus)
+    while move := choose(results(directory, mine)):
         result = run_levels(harness, *move, box_kind, size, directory, say, **options)
         never_ready = result['exited_before_ready'] and result['outcome'] == 'invalid'
         if once or never_ready:
             break
-    done = results(directory)
+    done = results(directory, mine)
     score = {'harness': name, 'size': size.record(), **climb.score(done), 'official': all(one['official'] for one in done)}
     (directory / 'score.json').write_text(json.dumps(score, indent=1) + '\n')
     return score
@@ -119,8 +114,6 @@ def changes(sensitivity):
 def summary(directory):
     lines = []
     done = results(directory)
-    if len(sizes := {size_of(one) for one in done}) > 1:
-        raise run.UsageError(f'{directory} holds results of sizes {sorted(size.label for size in sizes)}')
     for result in done:
         for level in result['levels']:
             lines.append(level_line(result['harness'], size_of(result), result['seed'], level))
