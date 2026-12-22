@@ -1,11 +1,23 @@
 const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
 const json = @import("json.zig");
+const event_scan = @import("event_scan.zig");
+const rui_document = @import("rui_document.zig");
 const responses = @import("responses.zig");
 const import_transcript = @import("../import_transcript.zig");
 
 const Range = codec_abi.Range;
 const Reason = codec_abi.Reason;
+const Member = event_scan.Member;
+const Buffer = rui_document.Buffer;
+const reasonOf = event_scan.reasonOf;
+const rangeBytes = rui_document.rangeBytes;
+const invalidText = rui_document.invalidText;
+const writeCount = rui_document.writeCount;
+const failure = event_scan.failure;
+const nextKey = rui_document.nextKey;
+const partOf = rui_document.partOf;
+const typeOf = rui_document.typeOf;
 
 pub const dialect: codec_abi.Dialect = .openai_chat_completions;
 
@@ -296,22 +308,6 @@ fn effortField(effort: codec_abi.Effort) []const u8 {
 const max_id_bytes = 128;
 const max_completed_bytes = 1024;
 
-fn Buffer(comptime capacity_bytes: usize) type {
-    return struct {
-        bytes: [capacity_bytes]u8 = undefined,
-        len: u16 = 0,
-
-        fn set(self: *@This(), source: []const u8) void {
-            @memcpy(self.bytes[0..source.len], source);
-            self.len = @intCast(source.len);
-        }
-
-        fn slice(self: *const @This()) []const u8 {
-            return self.bytes[0..self.len];
-        }
-    };
-}
-
 const Building = enum(u8) { none, text, refusal, call };
 
 const Finish = enum(u8) { none, stop, tool_calls, length, content_filter, other };
@@ -557,68 +553,10 @@ fn callPathOf(slot: CallSlot) []const []const u8 {
 }
 
 const max_path = call_entry.len + 2;
-const max_key_bytes = 32;
 const window = 3;
 
-const Member = struct {
-    count: u8 = 0,
-    kind: json.Kind = .literal,
-    literal: ?json.Literal = null,
-    start: u64 = 0,
-    range: Range = .{ .start = 0, .length = 0 },
-    digits: json.Digits = .plain,
-    integer: ?u64 = null,
-    text: [json.max_text_bytes]u8 = undefined,
-    text_len: ?u8 = null,
-
-    fn decoded(self: *const Member) ?[]const u8 {
-        if (self.kind != .string) return null;
-        return self.text[0..(self.text_len orelse return null)];
-    }
-
-    fn plainCount(self: *const Member) ?u64 {
-        if (self.count != 1 or self.kind != .number) return null;
-        return json.plainCount(self.digits, self.integer);
-    }
-
-    fn once(self: *const Member) anyerror!?*const Member {
-        return switch (self.count) {
-            0 => null,
-            1 => self,
-            else => reasonError(.duplicate_json_field),
-        };
-    }
-
-    fn string(self: *const Member) anyerror!Range {
-        const member = (try self.once()) orelse return reasonError(.missing_provider_field);
-        if (member.kind != .string) return reasonError(.expected_json_string);
-        return member.range;
-    }
-
-    fn optionalString(self: *const Member) anyerror!?Range {
-        const member = (try self.once()) orelse return null;
-        if (member.kind == .literal and member.literal == .null_value) return null;
-        if (member.kind != .string) return reasonError(.expected_json_string);
-        return member.range;
-    }
-
-    fn nonEmpty(self: *const Member) anyerror!?Range {
-        const range = (try self.optionalString()) orelse return null;
-        return if (range.length == 0) null else range;
-    }
-
-    fn optionalCount(self: *const Member) anyerror!?u64 {
-        const member = (try self.once()) orelse return null;
-        return member.plainCount();
-    }
-};
-
 const Scan = struct {
-    const unmatched: u8 = 0xff;
-
-    keys: [max_path + 1][max_key_bytes]u8 = undefined,
-    key_len: [max_path + 1]u8 = @splat(unmatched),
-    current: [max_path + 1]?*Member = @splat(null),
+    trail: event_scan.Trail(*Member, max_path) = .{},
     values: std.enums.EnumArray(Slot, Member) = .initFill(.{}),
     calls: [window]std.enums.EnumArray(CallSlot, Member) = @splat(.initFill(.{})),
     first_call: u64 = 0,
@@ -634,66 +572,23 @@ const Scan = struct {
     }
 
     pub fn key(self: *Scan, reader: *const json.Reader, depth: u8) void {
-        if (depth == 0 or depth > max_path) return;
-        const text = reader.text() orelse {
-            self.key_len[depth] = unmatched;
-            return;
-        };
-        if (text.len > max_key_bytes) {
-            self.key_len[depth] = unmatched;
-            return;
-        }
-        @memcpy(self.keys[depth][0..text.len], text);
-        self.key_len[depth] = @intCast(text.len);
+        self.trail.key(reader, depth);
     }
 
     pub fn begin(self: *Scan, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
-        if (depth == 0 or depth > max_path) return;
-        if (reader.inArray(depth)) self.key_len[depth] = unmatched;
-        const member = self.memberAt(reader, depth) orelse {
-            self.current[depth] = null;
-            return;
-        };
-        self.current[depth] = member;
-        member.count +|= 1;
-        member.kind = kind;
-        member.start = reader.offset;
-        member.literal = null;
+        self.trail.begin(reader, kind, depth, self);
     }
 
     pub fn end(self: *Scan, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
-        if (depth == 0 or depth > max_path) return;
-        const member = self.current[depth] orelse return;
-        self.current[depth] = null;
-        member.kind = kind;
-        switch (kind) {
-            .string => {
-                member.range = reader.string();
-                member.text_len = null;
-                if (reader.text()) |text| {
-                    @memcpy(member.text[0..text.len], text);
-                    member.text_len = @intCast(text.len);
-                }
-            },
-            .number => {
-                member.range = .{ .start = member.start, .length = reader.offset - member.start };
-                member.digits = reader.digits;
-                member.integer = reader.integer;
-            },
-            .literal => {
-                member.range = .{ .start = member.start, .length = reader.offset + 1 - member.start };
-                member.literal = reader.literalValue();
-            },
-            .object, .array => member.range = .{ .start = member.start, .length = reader.offset + 1 - member.start },
-        }
+        self.trail.end(reader, kind, depth, self);
     }
 
-    fn memberAt(self: *Scan, reader: *const json.Reader, depth: u8) ?*Member {
-        inline for (@typeInfo(Slot).@"enum".field_names) |name| {
-            const slot: Slot = @field(Slot, name);
-            const path = comptime pathOf(slot);
-            if (path.len == depth and self.matches(reader, path, 1)) return self.values.getPtr(slot);
-        }
+    pub fn member(_: *Scan, found: *Member) *Member {
+        return found;
+    }
+
+    pub fn handleAt(self: *Scan, reader: *const json.Reader, depth: u8) ?*Member {
+        if (event_scan.slotAt(Slot, pathOf, 0, self, reader, depth)) |slot| return self.values.getPtr(slot);
         if (depth < call_entry.len or !self.matches(reader, &call_entry, 1)) return null;
         if (depth == call_entry.len) {
             const ordinal = self.entries;
@@ -702,49 +597,23 @@ const Scan = struct {
             return null;
         }
         const at = self.entry orelse return null;
-        inline for (@typeInfo(CallSlot).@"enum".field_names) |name| {
-            const slot: CallSlot = @field(CallSlot, name);
-            const path = comptime callPathOf(slot);
-            if (call_entry.len + path.len == depth and self.matches(reader, path, call_entry.len + 1)) return self.calls[at].getPtr(slot);
-        }
-        return null;
+        const slot = event_scan.slotAt(CallSlot, callPathOf, call_entry.len, self, reader, depth) orelse return null;
+        return self.calls[at].getPtr(slot);
     }
 
-    fn matches(self: *const Scan, reader: *const json.Reader, path: []const []const u8, from: usize) bool {
+    pub fn matches(self: *const Scan, reader: *const json.Reader, path: []const []const u8, from: usize) bool {
         for (path, from..) |name, depth| {
             if (std.mem.eql(u8, name, element)) {
                 if (!reader.inArray(@intCast(depth))) return false;
                 continue;
             }
-            const length = self.key_len[depth];
-            if (length == unmatched or length != name.len) return false;
-            if (!std.mem.eql(u8, self.keys[depth][0..length], name)) return false;
+            if (!self.trail.is(depth, name)) return false;
         }
         return true;
     }
 };
 
 const reasonError = codec_abi.reasonError;
-
-fn reasonOf(err: anyerror) Reason {
-    @setEvalBranchQuota(100_000);
-    inline for (@typeInfo(Reason).@"enum".field_names) |name| {
-        const reason = @field(Reason, name);
-        if (err == reasonError(reason)) return reason;
-    }
-    return .malformed_provider_output;
-}
-
-fn rangeBytes(data: []const u8, range: Range) []const u8 {
-    return data[@intCast(range.start)..][0..@intCast(range.length)];
-}
-
-fn invalidText(reason: Reason) []const u8 {
-    @setEvalBranchQuota(100_000);
-    return switch (reason) {
-        inline else => |known| std.fmt.comptimePrint("{{\"type\":\"rui.invalid\",\"reason\":\"{s}\"}}", .{@tagName(known)}),
-    };
-}
 
 const Steps = struct {
     content: ?Range,
@@ -754,8 +623,8 @@ const Steps = struct {
 
     fn of(scan: *const Scan) anyerror!Steps {
         return .{
-            .content = try scan.value(.content).nonEmpty(),
-            .refusal = try scan.value(.delta_refusal).nonEmpty(),
+            .content = try nonEmpty(scan.value(.content)),
+            .refusal = try nonEmpty(scan.value(.delta_refusal)),
             .calls = scan.entries,
             .finish = try finishOf(scan.value(.choice_finish)),
         };
@@ -780,10 +649,15 @@ const Steps = struct {
     }
 };
 
+fn nonEmpty(member: *const Member) anyerror!?Range {
+    const range = (try member.optionalString()) orelse return null;
+    return if (range.length == 0) null else range;
+}
+
 fn callAt(scan: *const Scan, ordinal: u64, indices: ?[]const u64) anyerror!ChunkStep {
     const index_member = (try scan.call(ordinal, .index).once()) orelse return reasonError(.missing_provider_field);
     const index = index_member.plainCount() orelse return reasonError(.invalid_provider_index);
-    const arguments = try scan.call(ordinal, .arguments).nonEmpty();
+    const arguments = try nonEmpty(scan.call(ordinal, .arguments));
     if (indices) |selected| {
         const kind = scan.call(ordinal, .type);
         if (try kind.optionalString() != null and !std.mem.eql(u8, kind.decoded() orelse "", "function")) return reasonError(.unsupported_provider_output);
@@ -809,7 +683,7 @@ fn namedAt(scan: *const Scan, ordinal: u64) anyerror!Named {
 }
 
 fn finishOf(member: *const Member) anyerror!?Finish {
-    _ = (try member.nonEmpty()) orelse return null;
+    _ = (try nonEmpty(member)) orelse return null;
     const word = member.decoded() orelse return .other;
     const known = std.meta.stringToEnum(Finish, word) orelse return .other;
     return if (known == .none) .other else known;
@@ -924,10 +798,6 @@ fn writeCompleted(stream: *const Stream, writer: *std.Io.Writer) std.Io.Writer.E
     try writer.writeAll("}}}");
 }
 
-fn writeCount(writer: *std.Io.Writer, count: ?u64) std.Io.Writer.Error!void {
-    if (count) |value| try writer.print("{d}", .{value}) else try writer.writeAll("null");
-}
-
 pub const InterpretScratch = struct {
     reader: json.Reader = undefined,
     scan: Scan = .{},
@@ -1028,10 +898,6 @@ fn completed(scan: *const Scan, at: *codec_abi.At) anyerror!Verdict {
     } };
 }
 
-fn failure(reason: Reason) Verdict {
-    return .{ .failed = .{ .reason = reason, .refusal = null, .report = .{ .code = null, .message = null } } };
-}
-
 fn usageCounts(scan: *const Scan) ?codec_abi.Usage {
     const prompt = scan.value(.prompt_tokens).plainCount() orelse return null;
     const output = scan.value(.completion_tokens).plainCount() orelse return null;
@@ -1049,7 +915,7 @@ pub fn nextMember(document: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Me
         },
         .item, .array => {},
     }
-    const kind = documentType(document) orelse return null;
+    const kind = typeOf(Document, document) orelse return null;
     while (nextKey(document, cursor.offset)) |found| {
         cursor.offset = found.end;
         const name = rangeBytes(document, found.key);
@@ -1062,35 +928,6 @@ pub fn nextMember(document: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Me
         return .{ .bag = .{ .start = found.start, .length = found.end - found.start } };
     }
     return null;
-}
-
-fn partOf(cursor: *codec_abi.Cursor, document: []const u8, found: Found, kind: codec_abi.PartKind) codec_abi.Member {
-    cursor.scope = .part;
-    return .{ .part = .{ .array = .content, .kind = kind, .text = json.stringAt(document, @intCast(found.value)).contents } };
-}
-
-fn documentType(document: []const u8) ?Document {
-    var offset: u64 = 0;
-    while (nextKey(document, offset)) |found| {
-        offset = found.end;
-        if (!std.mem.eql(u8, rangeBytes(document, found.key), "type")) continue;
-        const value = json.stringAt(document, @intCast(found.value)).contents;
-        return std.meta.stringToEnum(Document, rangeBytes(document, value));
-    }
-    return null;
-}
-
-const Found = struct { start: u64, key: Range, value: u64, end: u64 };
-
-fn nextKey(document: []const u8, from: u64) ?Found {
-    var at: usize = @intCast(from);
-    while (at < document.len and document[at] != '"' and document[at] != '}') at += 1;
-    if (at >= document.len or document[at] == '}') return null;
-    const key = json.stringAt(document, at);
-    var value = json.skipSpace(document, key.end);
-    value = json.skipSpace(document, value + 1);
-    const end = json.valueEnd(document, value);
-    return .{ .start = at, .key = key.contents, .value = value, .end = end };
 }
 
 pub fn hostedCall(document: []const u8, item_value: *const codec_abi.OutputItem) codec_abi.HostedCall {
@@ -1138,16 +975,11 @@ fn chunkOpen(writer: *std.Io.Writer, model: []const u8) std.Io.Writer.Error!void
     try writer.writeAll(",\"choices\":[{\"index\":0,\"delta\":");
 }
 
-const Step = struct {
-    header: codec_abi.ItemHeader,
-    strings: [codec_abi.max_handles][]const u8,
-};
-
-const no_strings: [codec_abi.max_handles][]const u8 = .{ "", "", "" };
-
-fn step(value: codec_abi.Item, handles: u8, strings: [codec_abi.max_handles][]const u8) Step {
-    return .{ .header = .{ .item = value, .handles = handles }, .strings = strings };
-}
+const encoding_steps = @import("encoding_steps.zig");
+const Step = encoding_steps.Step;
+const no_strings = encoding_steps.no_strings;
+const step = encoding_steps.step;
+const encodeSteps = encoding_steps.encodeSteps;
 
 fn settingsItem() codec_abi.Item {
     return .{ .settings = .{ .effort = null, .session_affinity = @splat(0), .output_limit = 0, .model_length = 0 } };
@@ -1155,21 +987,6 @@ fn settingsItem() codec_abi.Item {
 
 fn openedOutput(kind: codec_abi.OutputKind) codec_abi.Item {
     return .{ .output_open = .{ .kind = kind, .phase = .unphased, .omit_reasoning_text = false } };
-}
-
-fn encodeSteps(encoder: *Encoder, steps: []const Step, out: *std.Io.Writer) !void {
-    for (steps) |*one| {
-        var pieces: codec_abi.Pieces = .{ .len = 0 };
-        try encoder.encodeItem(&one.header, &pieces);
-        for (pieces.slice()) |piece| switch (piece) {
-            .literal => |bytes| try out.writeAll(bytes),
-            .content => |content| try out.writeAll(one.strings[content.handle]),
-            .base64 => |handle| {
-                var buffer: [64]u8 = undefined;
-                try out.writeAll(std.base64.standard.Encoder.encode(&buffer, one.strings[handle]));
-            },
-        };
-    }
 }
 
 fn expectEncoding(steps: []const Step, expected: []const u8) !void {
