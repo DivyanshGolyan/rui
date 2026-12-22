@@ -3611,9 +3611,9 @@ fn proveIndependent(comptime fast: u8) !void {
         defer _ = transition.Delay.stop();
         try held.settleAction(settleLaneItem(pair.actions[slow], "held"));
         errdefer if (!held.idle()) finishIndependent(&held) catch {};
+        const unanswered: store_core.Ticket = .{ .lane = slow, .serial = held.lane.syncer.askHeld() };
         while (held.phase == .running) try std.testing.expect(!held.advance());
         try std.testing.expect(held.phase == .closing and held.group.started);
-        const unanswered: store_core.Ticket = .{ .lane = slow, .serial = held.lane.syncer.askHeld() };
         try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(unanswered));
         try surveyIndependent(&unit);
         var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
