@@ -414,9 +414,7 @@ class Run:
             return 1
         log = self.out / 'adapter.log'
         if self.kind == 'slurm' and log.exists():
-            said = [line for line in log.read_text(errors='replace').splitlines()
-                    if line.startswith(('slurmstepd:', 'srun:'))]
-            return int(any(re.search(r'oom.?kill|out of memory', line, re.IGNORECASE) for line in said))
+            return int(slurm_oom(log.read_text(errors='replace')))
         return 0
 
     def close(self):
@@ -435,6 +433,12 @@ class Run:
         if self.socket_dir:
             shutil.rmtree(self.socket_dir, ignore_errors=True)
         os.sched_setaffinity(0, self.allowed)
+
+
+def slurm_oom(log):
+    return any(line.startswith(('slurmstepd:', 'srun:')) and re.search(r'oom.?kill|out of memory', line, re.IGNORECASE)
+               or re.match(r'\[[\d:.T-]+\] error: .*\boom_kill event', line)
+               for line in log.splitlines())
 
 
 def broken(outcome, reasons, oom_kills):
@@ -456,10 +460,14 @@ def drain(session):
     return None
 
 
-def after_drain(levels, fault, oom_kills):
-    if all(one['outcome'] == 'pass' for one in levels) and (fault or oom_kills):
-        outcome, reasons = (fault[0], [fault[1]]) if fault else ('fail', [])
-        levels[-1].update(broken(outcome, reasons, oom_kills))
+def after_close(levels, fault, oom_kills):
+    last = levels[-1]
+    if last['outcome'] == 'pass':
+        if fault or oom_kills:
+            outcome, reasons = (fault[0], [fault[1]]) if fault else ('fail', [])
+            last.update(broken(outcome, reasons, oom_kills))
+    elif oom_kills and (last['outcome'] == 'invalid' or last['failed'] == ['correct']):
+        last.update(broken(last['outcome'], last['reasons'], oom_kills))
 
 
 def read_ndjson(path):
@@ -605,7 +613,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     record = json.loads((ledger / 'run.json').read_text()) if (ledger / 'run.json').exists() else {}
     calls, users = read_ndjson(ledger / 'calls.ndjson'), read_ndjson(ledger / 'users.ndjson')
     reached = session.levels
-    after_drain(reached, drain_fault, session.oom_kills())
+    after_close(reached, drain_fault, session.oom_kills())
     for one in reached:
         if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
             one['reasons'].append(f'adapter exited with code {session.adapter_code}')
