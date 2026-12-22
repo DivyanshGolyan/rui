@@ -8316,12 +8316,17 @@ fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, io: std
     return session;
 }
 
-test "MCP list freshness refreshes only when a batch opens a turn" {
+test "MCP list freshness refreshes on turn opening and fences only on Store failure" {
     const Dispatch = struct {
         var ms: u64 = undefined;
 
         fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
             return .fromNanoseconds(ms * std.time.ns_per_ms);
+        }
+
+        fn finished(run: *Run) bool {
+            _ = serviceRelist(run);
+            return !run.execution.relist.?.listing();
         }
 
         fn admit(host: *PendingOverflowFixture, kind: store_module.ModelAdmissionKind) !store_module.AttemptBinding {
@@ -8346,10 +8351,13 @@ test "MCP list freshness refreshes only when a batch opens a turn" {
         \\{"jsonrpc":"2.0","id":1,"result":{"ttlMs":0,"tools":[{"name":"alpha","inputSchema":{"type":"object"}}]}}
     );
     const next = listOf(&.{"beta"});
-    try server.start(&client, first, &.{ next, next, next });
+    const replacement = listOf(&.{"gamma"});
+    try server.start(&client, first, &.{ next, replacement, replacement, listOf(&.{"delta"}) });
     defer server.script.stop();
     var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &server.servers, 1);
     defer owner.deinit();
+    var used: std.atomic.Value(u64) = .init(0);
+    owner.catalog_storage.budget.used = &used;
     const mapped = try pages.Mapped(PendingOverflowFixture).map();
     defer mapped.unmap();
     const host = mapped.value;
@@ -8390,7 +8398,20 @@ test "MCP list freshness refreshes only when a batch opens a turn" {
         const found = try reloadText(storage, session, input.binding.action_id, &text);
         try std.testing.expectEqual(turn == 1, std.mem.indexOf(u8, found, "- beta: ") != null);
 
-        try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, Dispatch.ms));
+        try std.testing.expect(serviceRelist(run));
+        try std.testing.expect(owner.listing());
+        const held = used.load(.acquire);
+        const limit = owner.catalog_storage.budget.limit;
+        if (turn == 1) owner.catalog_storage.budget.limit = 0;
+        try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);
+        owner.catalog_storage.budget.limit = limit;
+        if (turn == 1) {
+            try std.testing.expect(run.shared.lifecycle.launchAllowed());
+            try std.testing.expectEqual(.failed, owner.status(0).last);
+            try std.testing.expectEqual(held, used.load(.acquire));
+            try std.testing.expect(try testing.hasHostTool(storage, "beta"));
+            try std.testing.expect(!try testing.hasHostTool(storage, "gamma"));
+        }
         try std.testing.expectEqual(turn + 2, server.script.requests.load(.acquire));
         Dispatch.ms += std.time.ms_per_min;
         const continuation = try Dispatch.admit(host, .tool_continuation);
@@ -8406,8 +8427,15 @@ test "MCP list freshness refreshes only when a batch opens a turn" {
             try std.testing.expectEqual(1, run.slots.status().preparing);
             try std.testing.expectEqual(null, try owner.settleForTesting(io, storage, Dispatch.ms));
             try std.testing.expectEqual(4, server.script.requests.load(.acquire));
+            try std.testing.expect(try testing.hasHostTool(storage, "gamma"));
         }
     }
+    Dispatch.ms += std.time.ms_per_min;
+    owner.access(Dispatch.ms);
+    testing.failCommits(storage, true);
+    defer testing.failCommits(storage, false);
+    try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);
+    try std.testing.expect(!run.shared.lifecycle.launchAllowed());
 }
 
 test "a model reload settles in the pass that asks, and a find_tools search finds the tool once its list lands" {
