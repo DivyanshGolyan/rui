@@ -37,6 +37,7 @@ pub const Request = struct {
                     .keep, .clear => edit.patch.catalog_provider,
                 },
             } } },
+            .key_login => return error.UnsupportedHostConfiguration,
             .anthropic => |key| .{ .anthropic = try a.dupe(u8, key) },
             .remove => change,
         };

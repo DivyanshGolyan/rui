@@ -3,7 +3,8 @@ import ast
 from pathlib import Path
 import sys
 
-from caller_errors import close_brace, git, lex, production
+import trusted_main
+from caller_errors import close_brace, lex, production
 from host_settings_locality import tokens_for, unquote
 from select_tests import Graph, tree_graph
 
@@ -218,11 +219,11 @@ def allowed_entries(source):
 
 
 def allowance_growth(root=ROOT):
-    base = git(root, "merge-base", "HEAD", "origin/main")
+    source = trusted_main.text(root, trusted_main.merge_base(root), GATE)
     current = allowed_entries((root / GATE).read_text())
-    if not git(root, "ls-tree", "--name-only", base, "--", GATE):
+    if source is None:
         return []
-    trusted = allowed_entries(git(root, "show", f"{base}:{GATE}"))
+    trusted = allowed_entries(source)
     return [f"{file}: {rule}: allowance exceeds the trusted review base: {MESSAGE}"
             for file, rule in sorted(current.keys() - trusted.keys())]
 

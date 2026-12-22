@@ -3984,8 +3984,12 @@ fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admissi
     }
     try std.testing.expect(try unit.admit(.message, preparation, if (current) batch.out.len else 1, null, faults));
     while (!unit.advance()) unit.awaitForTesting();
-    if (unit.lost()) return error.StoreFenced;
     const completed = unit.completion().admission;
+    if (unit.lost()) {
+        try std.testing.expect(lane.host.isFenced());
+        if (attached) return error.StoreFenced;
+        return @import("../queue.zig").Queue.lostAnswer(anyerror!usize, completed.result);
+    }
     for (completed.saved) |saved| batch.add(saved);
     return completed.result;
 }
@@ -3993,6 +3997,19 @@ fn admitUnit(lane: *store_core.Lane, faults: Faults, preparation: *model_admissi
 fn admitOnce(storage: *Store, use_unit: bool, faults: Faults, preparation: *model_admission_domain.AdmissionPreparation, batch: *Store.ModelAdmissions) !usize {
     if (use_unit) return admitUnit(storage.testingLane(), faults, preparation, batch);
     return storage.admitModelBatch(.message, faults, null, preparation, batch);
+}
+
+fn loseWarmAdmission(lane: *store_core.Lane, preparation: *model_admission_domain.AdmissionPreparation, width: usize, attempts: *usize) !void {
+    attempts.* += 1;
+    if (attempts.* > 1) return;
+    const T = model_admission_domain.AdmitModel;
+    var picks: [4]ready_set.Pick = undefined;
+    var contexts: [4]T.Context = undefined;
+    var inputs: [4]T.Input = undefined;
+    var answers: [4]T.Group.Answer = undefined;
+    const cohort = T.Input.cohort(lane, .message, null, preparation, null, picks[0..width], &inputs, &contexts);
+    try std.testing.expectEqual(width, cohort.len);
+    _ = try @import("../transition.zig").applyGroup(lane, T, cohort, &answers, T.Input.options(cohort, .{}));
 }
 
 fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool, comptime state: LaneState, faults: Faults, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
@@ -4029,10 +4046,26 @@ fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool
     if (faults.attempt_before_commit) {
         try std.testing.expectError(error.InjectedAttemptCommitFailure, admitOnce(&storage, use_unit, faults, mapped.value, &batch));
         try std.testing.expectEqual(@as(usize, 0), batch.items().len);
+        try std.testing.expect(storage.isFenced());
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
         return 0;
+    }
+    const replay = case.rerun and state == .warm;
+    const before = if (replay) store_testing.mysqlReconnects(&storage) else 0;
+    if (replay and use_unit) {
+        var attempts: usize = 0;
+        try storage.queue().write(loseWarmAdmission, storage.testingLane(), .{ mapped.value, count, &attempts });
+        try std.testing.expectEqual(@as(usize, 2), attempts);
+        try std.testing.expect(!storage.testingLane().current());
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
     }
     const admitted = try admitOnce(&storage, use_unit, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
     try std.testing.expectEqual(admitted, batch.items().len);
+    if (replay) {
+        try std.testing.expect(store_testing.mysqlReconnects(&storage) > before);
+        try std.testing.expectEqual(@as(usize, 1), admitted);
+    }
+    try std.testing.expectEqual(admitted, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
     for (batch.items()) |admission| {
         try ModelOracle.checkBinding(&storage, admission);
         try std.testing.expect(admission.watch.?.staged != 0);

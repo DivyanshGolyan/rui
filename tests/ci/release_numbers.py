@@ -4,6 +4,8 @@ from pathlib import Path
 import re
 import subprocess
 
+import trusted_main
+
 SCHEMA = "src/store/schema.zig"
 STEPS_OWNER = "src/store/migrations.zig"
 SCHEMA_SOURCES = (SCHEMA, STEPS_OWNER, "src/store/catalog.zig")
@@ -33,7 +35,7 @@ def main_base(root):
     if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "-q", "origin/main"],
                       capture_output=True).returncode:
         return None
-    return git(root, "merge-base", "HEAD", "origin/main").strip()
+    return trusted_main.merge_base(root)
 
 
 def exact_stack_base(root, base, *, recover_history=False):
@@ -69,17 +71,12 @@ def stack_bases(root, *, event_base=""):
     return [] if main is None else [main]
 
 
-def has_file(root, revision, path):
-    return subprocess.run(["git", "-C", str(root), "cat-file", "-e", f"{revision}:{path}"],
-                          capture_output=True).returncode == 0
-
-
 def format_source(root, revision=None):
     for path in (STEPS_OWNER, SCHEMA, "src/store.zig"):
         if revision is None and (root / path).exists():
             return (root / path).read_text()
-        if revision is not None and has_file(root, revision, path):
-            return git(root, "show", f"{revision}:{path}")
+        if revision is not None and (source := trusted_main.text(root, revision, path)) is not None:
+            return source
     raise AssertionError(f"{revision or 'the working tree'} has neither {STEPS_OWNER} nor {SCHEMA}")
 
 
