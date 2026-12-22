@@ -37,24 +37,6 @@ pub const Active = struct {
     sign_in_generation: ?u64 = null,
     target: ?*Server = null,
 
-    fn open(self: *Active, io: std.Io) !bool {
-        const now = std.Io.Clock.Timestamp.now(io, .awake);
-        switch (self.attempt.launch(.channel, now, .{ .active = self, .now = nowMs(io) }, begin)) {
-            .started => return true,
-            .handoff => |err| {
-                if (err != error.LaunchDeferred) return err;
-                self.attempt.wakeDispatch();
-                return false;
-            },
-            .authority => |err| return err,
-        }
-    }
-
-    fn begin(context: anytype) !void {
-        const active = context.active;
-        active.running.?.activate(context.now);
-    }
-
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
         if (self.target) |server| server.release();
         allocator.destroy(self);
@@ -141,17 +123,6 @@ pub const Calls = struct {
         while (index > 0) {
             index -= 1;
             const active = self.entries.items[index];
-            if (active.attempt.stage == .admitted) {
-                const started = active.open(results.io) catch |err| {
-                    preparationFailed(active, err);
-                    active.destroy(results);
-                    _ = self.entries.swapRemove(index);
-                    progress = true;
-                    continue;
-                };
-                if (!started) continue;
-                progress = true;
-            }
             const now = nowMs(results.io);
             const running = &active.running.?;
             var outcome: Running.Step = switch (active.attempt.stopped()) {
@@ -161,13 +132,10 @@ pub const Calls = struct {
             };
             if (outcome == .waiting and running.mayWrite()) {
                 active.attempt.dispatch(.{ .running = running, .now = now, .outcome = &outcome }, struct {
-                    fn send(context: anytype) !bool {
-                        return context.running.dispatch(context.now, context.outcome);
+                    fn send(context: anytype) !void {
+                        context.outcome.* = context.running.step(context.now, .write);
                     }
-                }.send) catch |err| if (err == error.LaunchDeferred) {
-                    active.attempt.wakeDispatch();
-                    continue;
-                } else switch (result_fault.storeFailure(active.store.isFenced(), err)) {
+                }.send) catch |err| switch (result_fault.storeFailure(active.store.isFenced(), err)) {
                     .stopped => outcome = running.step(now, .stop),
                     .fence, .unproven, .unsettled => |failure| {
                         if (failure != .unsettled) _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } });
@@ -319,7 +287,15 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         active.running = null;
         return err;
     };
-    _ = try active.open(results.io);
+    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
+    switch (active.attempt.launch(.channel, now, .{ .active = active, .now = nowMs(results.io) }, begin)) {
+        .started => {},
+        .authority, .handoff => |err| return err,
+    }
+}
+
+fn begin(context: anytype) !void {
+    context.active.running.?.activate(context.now);
 }
 
 fn readContent(canonical: *store.Store, session: []const u8, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {

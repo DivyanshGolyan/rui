@@ -2561,20 +2561,20 @@ pub const Store = struct {
         try action_domain.validateTimeout(timeout_ms);
         if (@import("builtin").is_test) if (admissions.testing) |hook| if (hook.beforePick) |before| try before(hook.context);
         const held = admitBashHeld(lane, capacity, timeout_ms, faults, admissions);
-        for (admissions.answers[0..admissions.outs.len], admissions.outs) |*answer, out| {
+        for (admissions.answers[0..admissions.outs.len]) |*answer| {
             const result = answer.* catch continue;
-            answer.* = bashWatchedFrom(lane, out, result);
+            answer.* = bashWatchedFrom(lane, result);
         }
         return held;
     }
 
-    pub fn bashWatchedFrom(lane: *Lane, out: *ActionExecutionInput, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
-        if (result != null) if (out.runner.bash.watch) |*watch| {
-            const stamp = stampWatch(lane, &watch.session);
-            watch.generation = stamp.generation;
-            watch.staged = stamp.staged;
-        };
-        return result;
+    pub fn bashWatchedFrom(lane: *Lane, result: ?ActionAttemptAdmission) ?ActionAttemptAdmission {
+        var admission = result orelse return null;
+        const watch = &admission.watch.?;
+        const stamp = stampWatch(lane, &watch.session);
+        watch.generation = stamp.generation;
+        watch.staged = stamp.staged;
+        return admission;
     }
 
     fn admitBashHeld(lane: *Lane, capacity: action_domain.Capacity, timeout_ms: u64, faults: Faults, admissions: *BashAdmissions) !void {
@@ -2736,31 +2736,19 @@ pub const Store = struct {
     }
 
     pub fn withActionLaunchHandoff(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, context: anytype, comptime handoff: anytype) !void {
-        return self.withActionStart(binding, ticket, admission, false, context, handoff);
-    }
-
-    pub fn withActionStart(self: *Store, binding: ActionAttemptBinding, ticket: ?Ticket, admission: ?attempt.MessageCutoff, channel: bool, context: anytype, comptime handoff: anytype) !void {
         const lane = self.bindTo(&binding.session);
         if (lane.unit != null) {
             const watch = admission orelse return error.MissingLaunchAuthority;
-            const event: Launch.Event = if (channel) .open else .submit;
-            const launch = try lane.lockLaunch(binding, ticket orelse return error.MissingLaunchAuthority, event);
+            const launch = try lane.lockLaunch(binding, ticket orelse return error.MissingLaunchAuthority);
             defer lane.inbox.mutex.unlock(self.io);
             if (watch.cutoff != launch.watch.cutoff or !std.mem.eql(u8, &watch.session, &binding.session)) return error.MissingLaunchAuthority;
             try handoff(context, watch);
-            lane.handedOff(launch, event);
+            lane.handedOff(launch);
             return;
         }
         const watch = try self.queue().callHeld(withActionDispatchHandoffHeld, lane, .{ binding, ticket, admission });
         defer self.queue().release();
         try handoff(context, watch);
-    }
-
-    pub fn dispatchChannel(self: *Store, binding: ActionAttemptBinding, context: anytype, comptime send: anytype) !void {
-        const lane = self.bindTo(&binding.session);
-        const launch = try lane.lockLaunch(binding, null, .write);
-        defer lane.inbox.mutex.unlock(self.io);
-        if (try send(context)) lane.handedOff(launch, .write);
     }
 
     fn withActionDispatchHandoffHeld(lane: *Lane, binding: ActionAttemptBinding, ticket: ?Ticket, watch: ?attempt.MessageCutoff) !attempt.MessageCutoff {
@@ -3631,12 +3619,12 @@ pub const Store = struct {
     ) !void {
         const lane = self.bindTo(&binding.session);
         if (lane.unit != null) {
-            const launch = try lane.lockLaunch(binding, ticket, .submit);
+            const launch = try lane.lockLaunch(binding, ticket);
             defer lane.inbox.mutex.unlock(self.io);
             const original = watch orelse return error.MissingLaunchAuthority;
             if (original.cutoff != launch.watch.cutoff or !std.mem.eql(u8, &original.session, &binding.session)) return error.MissingLaunchAuthority;
             try handoff(context);
-            lane.handedOff(launch, .submit);
+            lane.handedOff(launch);
             return;
         }
         try self.queue().callHeld(withDispatchHandoffHeld, lane, .{ binding, watch, ticket });
@@ -3850,16 +3838,14 @@ pub const Store = struct {
         faults: Faults,
         bash: ?action_domain.BashReservation = null,
 
-        pub fn resolve(item: *const SettleItem, lane: *Lane, answer: BashAdmissions.Answer, ticket: ?Ticket) void {
-            const next = answer catch |err| {
+        pub fn resolve(item: *const SettleItem, lane: *Lane, answer: BashAdmissions.Answer, ticket: ?Ticket) BashAdmissions.Answer {
+            const admitted = answer catch |err| {
                 if (err == error.SupersededByControl) lane.finishAttempt(.of(item.binding), null);
-                return;
+                return err;
             };
-            if (next) |saved| {
-                if (lane.engine.batches()) _ = bashWatchedFrom(lane, item.bash.?.out, saved);
-            }
-            if (lane.unit == null) return;
-            lane.finishAttempt(.of(item.binding), if (next) |saved| lane.provenLaunch(saved, ticket.?) else null);
+            const next = if (lane.engine.batches()) bashWatchedFrom(lane, admitted) else admitted;
+            if (lane.unit != null) lane.finishAttempt(.of(item.binding), if (next) |saved| Lane.provenLaunch(saved, ticket.?) else null);
+            return next;
         }
     };
 
@@ -3869,11 +3855,13 @@ pub const Store = struct {
         t: Settle,
         scratch: model_settlement_domain.SettlementScratch,
 
-        pub fn finish(slot: *OutputUnit, lane: *Lane) void {
+        pub fn finish(slot: *OutputUnit) void {
             slot.run.finishUnit();
-            if (!lane.engine.batches()) if (slot.t.input.bash) |reserved| {
-                _ = bashWatchedFrom(lane, reserved.out, slot.run.answer catch return);
-            };
+        }
+
+        pub fn answer(slot: *const OutputUnit, lane: *Lane) BashAdmissions.Answer {
+            const saved = try slot.run.answer;
+            return if (lane.engine.batches()) saved else bashWatchedFrom(lane, saved);
         }
 
         pub fn init(slot: *OutputUnit, self: *Store, item: SettleItem) !void {
@@ -3900,7 +3888,7 @@ pub const Store = struct {
         reservation: ?action_domain.BashReservation,
     ) !?ActionAttemptAdmission {
         const result = try settleModelSuccessHeld(lane, binding, output, imported, faults, reservation);
-        return if (reservation) |reserved| bashWatchedFrom(lane, reserved.out, result) else result;
+        return bashWatchedFrom(lane, result);
     }
 
     fn settleModelSuccessHeld(
@@ -4173,22 +4161,8 @@ pub const Launch = struct {
     binding: attempt.LaunchBinding,
     watch: attempt.Watch,
     ticket: Ticket,
-    state: enum { pending, opened, writing, live } = .pending,
+    started: bool = false,
     recheck: bool = false,
-
-    const Event = enum { submit, open, write };
-
-    fn accepts(launch: Launch, event: Event) bool {
-        return switch (launch.state) {
-            .pending => event == .submit or event == .open,
-            .opened, .writing => event == .write,
-            .live => false,
-        };
-    }
-
-    pub fn started(launch: Launch) bool {
-        return launch.state == .live or launch.state == .writing;
-    }
 };
 
 const Authority = union(enum) {
@@ -4271,11 +4245,9 @@ pub const Lane = struct {
         lane.inbox.mutex.unlock(lane.host.io);
     }
 
-    fn provenLaunch(lane: *Lane, saved: anytype, ticket: Ticket) Launch {
+    fn provenLaunch(saved: anytype, ticket: Ticket) Launch {
         const binding = saved.permit.binding;
-        var watch = saved.watch.?;
-        watch.generation = lane.host.recordedGeneration();
-        watch.staged = lane.staged;
+        const watch = saved.watch.?;
         std.debug.assert(std.mem.eql(u8, &watch.session, &binding.session));
         return .{ .binding = .of(binding), .watch = watch, .ticket = ticket };
     }
@@ -4285,7 +4257,7 @@ pub const Lane = struct {
             _ = @errorName(fence(lane.host, error.StoreFenced));
             return;
         };
-        const launch = lane.provenLaunch(saved, ticket);
+        const launch = Lane.provenLaunch(saved, ticket);
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         const entry = lane.inbox.protected.getPtr(.{ .session = launch.binding.session() }).?;
@@ -4294,15 +4266,10 @@ pub const Lane = struct {
         lane.inbox.checked = null;
     }
 
-    fn handedOff(lane: *Lane, launch: *Launch, event: Launch.Event) void {
-        std.debug.assert(launch.accepts(event));
-        const move = launch.binding == .action and !launch.started() and event != .open;
-        launch.state = switch (event) {
-            .submit => .live,
-            .open => .opened,
-            .write => .writing,
-        };
-        if (move) {
+    fn handedOff(lane: *Lane, launch: *Launch) void {
+        std.debug.assert(!launch.started);
+        launch.started = true;
+        if (launch.binding == .action) {
             const saved = launch.*;
             const protected = &lane.inbox.protected;
             const removed = protected.remove(.{ .session = saved.binding.session() });
@@ -4331,7 +4298,7 @@ pub const Lane = struct {
     pub fn pendingLaunch(lane: *Lane, session: []const u8) ?attempt.LaunchBinding {
         if (lane.unit == null or session.len != change_ring.id_bytes) return null;
         const saved = lane.sessionLaunch(session[0..change_ring.id_bytes].*) orelse return null;
-        return if (saved.started()) null else saved.binding;
+        return if (saved.started) null else saved.binding;
     }
 
     pub fn finishAttempt(lane: *Lane, binding: attempt.LaunchBinding, successor: ?Launch) void {
@@ -4727,7 +4694,7 @@ pub const Lane = struct {
         try lane.engine.sqlite.registerCorpusPublication(session, position, search_kind);
     }
 
-    fn lockLaunch(lane: *Lane, binding: anytype, proof: ?Ticket, event: Launch.Event) !*Launch {
+    fn lockLaunch(lane: *Lane, binding: anytype, ticket: Ticket) !*Launch {
         const db = lane.host;
         if (!lane.inbox.mutex.tryLock()) return error.LaunchDeferred;
         errdefer lane.inbox.mutex.unlock(db.io);
@@ -4735,8 +4702,7 @@ pub const Lane = struct {
         if (!allowed(lane) or db.redoPending()) return error.LaunchDeferred;
         const key = lane.authority(.of(binding)) orelse return error.MissingLaunchAuthority;
         const launch = &lane.inbox.protected.getPtr(key).?.*.?;
-        if (!launch.accepts(event)) return error.MissingLaunchAuthority;
-        const ticket = proof orelse launch.ticket;
+        if (launch.started) return error.MissingLaunchAuthority;
         if (ticket.lane != lane.index or ticket.serial < launch.ticket.serial or db.ticketState(ticket) != .durable or db.ticketState(launch.ticket) != .durable) return error.StoreFenced;
         var next = lane.inbox.jobs.first;
         while (next) |node| : (next = node.next) {

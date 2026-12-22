@@ -170,16 +170,14 @@ pub const Attempt = struct {
     }
 
     pub fn launch(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, context: anytype, comptime begin: anytype) Launch {
-        return self.launchDurable(start, now, null, null, context, begin);
+        return self.launchDurable(start, now, null, context, begin);
     }
 
-    pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, admitted: ?store.MessageCutoff, context: anytype, comptime begin: anytype) Launch {
+    pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, context: anytype, comptime begin: anytype) Launch {
         const independent_home = self.parts.store.independentHome(&self.binding.session);
-        if (independent_home and !self.parts.store.bindTo(&self.binding.session).available()) return .{ .handoff = error.LaunchDeferred };
-        const proof = ticket orelse if (independent_home) self.parts.store.durableTicketFor(&self.binding.session, false) catch |err| return .{ .handoff = err } else null;
         if (independent_home) self.parts.lifecycle.tryLaunch() catch |err| return .{ .handoff = err };
         defer if (independent_home) self.parts.lifecycle.endLaunch();
-        self.parts.store.withActionStart(self.binding, proof, if (independent_home) admitted orelse self.admission else admitted, start == .channel, .{ .attempt = self, .context = context, .now = now, .held = independent_home }, struct {
+        self.parts.store.withActionLaunchHandoff(self.binding, ticket, self.admission, .{ .attempt = self, .context = context, .now = now, .held = independent_home }, struct {
             fn handoff(handoff_context: anytype, watch: store.MessageCutoff) !void {
                 const attempt = handoff_context.attempt;
                 if (!handoff_context.held and start == .effect) {
@@ -206,19 +204,9 @@ pub const Attempt = struct {
 
     pub fn dispatch(self: *Attempt, context: anytype, comptime send: anytype) !void {
         std.debug.assert(self.stage == .opened);
-        if (self.parts.store.independentHome(&self.binding.session)) {
-            try self.parts.lifecycle.tryLaunch();
-            defer self.parts.lifecycle.endLaunch();
-            try self.parts.custody.checkAttached(self.token, .{ .action = self.binding });
-            return self.parts.store.dispatchChannel(self.binding, context, send);
-        }
         try self.parts.store.withActionDispatchHandoff(self.binding, .{ .lifecycle = self.parts.lifecycle, .context = context }, struct {
             fn handoff(handoff_context: anytype) !void {
-                try handoff_context.lifecycle.withEffectLaunch(handoff_context.context, struct {
-                    fn write(c: anytype) !void {
-                        _ = try send(c);
-                    }
-                }.write);
+                try handoff_context.lifecycle.withEffectLaunch(handoff_context.context, send);
             }
         }.handoff);
     }
@@ -500,10 +488,9 @@ fn beginStart(starts: *Starts) !void {
 
 const Sender = struct { attempts: usize = 0, sent: bool = false };
 
-fn sendOnThird(sender: *Sender) !bool {
+fn sendOnThird(sender: *Sender) !void {
     sender.attempts += 1;
     if (sender.attempts == 3) sender.sent = true;
-    return sender.sent;
 }
 
 fn expectStarted(launch: Launch) !void {

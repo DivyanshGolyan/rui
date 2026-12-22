@@ -172,7 +172,6 @@ const NamedScratchSlot = struct {
 const BashSlot = struct {
     completed: ?Completed = null,
     attempt: action_attempt.Attempt,
-    session: ?change_ring.Id = null,
     execution: *bash.Execution,
     stop_accepted: bool = false,
     delivery: union(enum) {
@@ -196,7 +195,6 @@ const BashPreparingSlot = struct {
     lane: u8 = 0,
     stage: BashStage = .queued,
     awaiting_sync: ?store_module.Ticket = null,
-    admitted: ?store_module.MessageCutoff = null,
 };
 
 const BashStage = bash_lanes.Stage;
@@ -628,7 +626,6 @@ pub fn startBash(self: *Slots, lifecycle: *server_host.Lifecycle, slot: *Executi
     const preparing = &slot.bash_preparing;
     self.moveSlot(lifecycle, slot, .bash, .{
         .attempt = preparing.attempt,
-        .session = if (preparing.admitted) |known| known.session else null,
         .execution = command,
     });
     if (ready) |set| self.changeBash(slot, watchBash, .{ set, @as(u32, @intCast(self.indexOf(slot))) });

@@ -17,12 +17,7 @@ const action = @import("domain/action.zig");
 const Control = @import("domain/action_control.zig").Control;
 const Standing = struct {
     const rsql = @import("rsql.zig");
-    const model_row = rsql.Read(.{
-        .sql = "SELECT turn_id,attempt_ordinal,resolution_code IS NOT NULL AS resolved FROM model_call WHERE operation_id=?1 AND session_ref=?2",
-        .Args = struct { operation_id: u64, session: []const u8 },
-        .Row = struct { turn_id: u64, attempt_ordinal: u64, resolved: bool },
-        .cardinality = .optional,
-    });
+    const model_row = @import("domain/model_attempt.zig").dispatch_facts;
     const newer = rsql.Read(.{
         .sql = "SELECT m.admission_id FROM admission m @index(admission_session_id) WHERE m.session_ref=?1 AND m.admission_id>?2 AND " ++
             @import("rules/rule.zig").render(@import("domain/sourced_input.zig").message("m")) ++ " ORDER BY m.admission_id LIMIT 1",
@@ -45,14 +40,14 @@ const Standing = struct {
 
     pub fn step(t: *Standing, r: *transition.Round(Standing), ran: ?rounds.At) !transition.Next(Standing) {
         const check = &t.check;
-        const live = check.started();
+        const live = check.started;
         if (ran == null) {
             if (!live) r.read(newer, .{ .session = &check.watch.session, .cutoff = check.watch.cutoff }, &t.later);
             switch (check.binding) {
                 .model => |*b| r.read(model_row, .{ .operation_id = b.operation_id, .session = &b.session }, &t.call),
                 .action => |*b| {
                     r.read(action.dispatch_facts, .{ .action_id = b.action_id, .parent_operation_id = b.parent_operation_id, .session = &b.session }, &t.tool);
-                    if (check.state == .live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
+                    if (live) r.read(action.message_after_launch, .{ .action_id = b.action_id, .session = &b.session, .cutoff = check.watch.cutoff }, &t.message);
                 },
             }
             return .{ .round = .facts };
@@ -133,7 +128,7 @@ const Bash = struct {
     }
 
     fn stamp(b: *Bash) void {
-        b.result = Store.bashWatchedFrom(b.entry.lane, b.reservation.out, b.result catch return);
+        b.result = Store.bashWatchedFrom(b.entry.lane, b.result catch return);
     }
 };
 
@@ -275,14 +270,14 @@ pub const Unit = struct {
             return true;
         }
 
-        fn answered(g: *Group, work: *const Work) bool {
+        fn answered(g: *Group, work: *const Work, lane: *Lane) bool {
             const last = &g.entries[g.len - 1];
             return switch (work.*) {
                 .message => |*m| {
                     last.message.answer = m.run.answer;
                     return false;
                 },
-                .model => |*m| g.answerModel(m.run.answer),
+                .model => |*m| g.answerModel(m.answer(lane)),
                 .action => |*a| {
                     last.action.answer = a.run.answer;
                     _ = a.run.answer catch return false;
@@ -300,7 +295,9 @@ pub const Unit = struct {
                 switch (member.*) {
                     .message => |*m| m.input.loan.finish(lane.host.io, m.answer.?),
                     .action => |*a| if (!rejected) lane.finishAttempt(.of(a.input.binding), null),
-                    .model => |*m| if (!rejected) m.input.resolve(lane, m.answer.?, g.ticket),
+                    .model => |*m| if (!rejected) {
+                        m.answer = m.input.resolve(lane, m.answer.?, g.ticket);
+                    },
                 }
             }
         }
@@ -662,7 +659,7 @@ pub const Unit = struct {
             .page => |*page| switch (page.unit) {
                 inline else => |*p| p.run.finishUnit(),
             },
-            .model => |*m| m.finish(u.lane),
+            .model => |*m| m.finish(),
             .bash => |*b| b.finish(),
             inline else => |*job| job.run.finishUnit(),
         }
@@ -741,7 +738,7 @@ pub const Unit = struct {
                 return true;
             }
             if (u.retained.ticket == null) u.retained.ticket = lane.groupTicket();
-            const settled = u.retained.len != 0 and u.retained.answered(&u.work);
+            const settled = u.retained.len != 0 and u.retained.answered(&u.work, lane);
             const extend = settled and u.mayExtend(may_hold);
             u.group = executor.beginGroup(if (extend) lane.groupFacts() else null, .pass_idle, &u.closing);
             if (u.group.plan.result == .hold) {

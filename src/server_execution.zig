@@ -1336,7 +1336,7 @@ const Home = struct {
                     _ = try bash_answer;
                     return;
                 }
-                if (try action_attempt.attachSettled(native.attempts, held.token, bash_labels, bash_answer)) |attempt| queueBashAttempt(run, native.workspace, held.buffer, attempt);
+                if (try action_attempt.attachSettled(native.attempts, held.token, bash_labels, bash_answer)) |attempt| queueBashAttempt(run, held.buffer, attempt);
             },
         }
         if (lost) return error.StoreFenced;
@@ -2447,8 +2447,7 @@ fn reconcileControlsSince(run: *Run, workspace: *Workspace) void {
                 .model_refreshing => |*active| if (!active.cancelled) scan.addModel(slot, active.owner.binding, active.owner.watch),
                 .model_failure_preparing => |*active| scan.addModel(slot, active.owner.binding, active.owner.watch),
                 .provider => |*active| scan.addModel(slot, active.owner.binding, active.owner.watch),
-                .bash_preparing => |*active| scan.addBash(slot, active.attempt.binding, if (active.admitted) |admitted| admitted.session else null),
-                .bash => |*active| scan.addBash(slot, active.attempt.binding, active.session),
+                inline .bash_preparing, .bash => |*active| scan.addBash(slot, active.attempt.binding, if (active.attempt.admission) |admitted| admitted.session else null),
                 .free, .saving_failure, .bash_prepared_cleanup, .named_scratch => {},
             }
         }
@@ -3099,7 +3098,7 @@ fn admitBashAttempt(
     var answer: execution_turn.Admission = .no_work;
     for (admissions[0..width], lanes[0..width]) |admission, lane| switch (admission) {
         .attempt => |attempt| {
-            queueBashAttempt(run, workspace, lane, attempt);
+            queueBashAttempt(run, lane, attempt);
             answer = .admitted;
         },
         .declined => |declined| if (answer != .admitted) {
@@ -3111,10 +3110,10 @@ fn admitBashAttempt(
     return answer;
 }
 
-fn queueBashAttempt(run: *Run, workspace: *Workspace, lane: u8, attempt: action_attempt.Attempt) void {
+fn queueBashAttempt(run: *Run, lane: u8, attempt: action_attempt.Attempt) void {
     const slot = run.slots.at(attempt.token.index);
     std.debug.assert(slot.* == .free);
-    run.slots.moveSlot(run.shared.lifecycle, slot, .bash_preparing, .{ .attempt = attempt, .lane = lane, .admitted = workspace.bash_lanes.at(lane).input.runner.bash.watch });
+    run.slots.moveSlot(run.shared.lifecycle, slot, .bash_preparing, .{ .attempt = attempt, .lane = lane });
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, attempt.binding);
 }
 
@@ -3342,7 +3341,7 @@ fn startDurableBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared, t
         return;
     };
     var refused: bash.ArgumentSizes = .{};
-    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, slot.bash_preparing.admitted, .{
+    switch (slot.bash_preparing.attempt.launchDurable(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), ticket, .{
         .plan = &plan,
         .created = created,
         .pad = &run.bash_pad,
@@ -4810,7 +4809,7 @@ fn settledOutcome(run: *Run, workspace: *Workspace, entry: *SettleEntry, result:
     const attempt = bashSettled(run, entry, result) catch |err| return settlementFailed(run, entry, err);
     run.shared.probes.traceOperation("model_settlement_committed", entry.owner.binding);
     if (attempt) |queued| {
-        queueBashAttempt(run, workspace, entry.bash_lane, queued);
+        queueBashAttempt(run, entry.bash_lane, queued);
         _ = startOldestBash(run, workspace);
     }
     return .served;
@@ -9526,8 +9525,9 @@ test "launch arbitration proves failed model preparation and Bash preparation or
             var saved = (try unit.completion().bash).?;
             const token = run.slots.take().?;
             const binding = try run.slots.pool.attach(token, &saved.permit);
-            const attempt = testAttempt(run.shared, run.slots.pool, token, binding);
-            run.slots.moveSlot(run.shared.lifecycle, slot, .bash_preparing, .{ .attempt = attempt, .admitted = saved.watch });
+            var attempt = testAttempt(run.shared, run.slots.pool, token, binding);
+            attempt.admission = saved.watch;
+            queueBashAttempt(run, 0, attempt);
             if (case == .prepare) {
                 var failure: bash.PreparationFailure = .{ .cause = error.BashCommandTooLong, .cleanup = .{} };
                 finishBashPreparationFailure(run, slot, &failure);

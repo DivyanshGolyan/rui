@@ -1150,8 +1150,8 @@ test "a lane unit admits the same Bash call as the single Bash settlement" {
             try std.testing.expect(single_admission != null);
             try std.testing.expect(unit_admission != null);
             try std.testing.expectEqual(single_input.timeout_ms, unit_input.timeout_ms);
-            const single_watch = single_input.runner.bash.watch orelse return error.TestUnexpectedResult;
-            const unit_watch = unit_input.runner.bash.watch orelse return error.TestUnexpectedResult;
+            const single_watch = single_admission.?.watch orelse return error.TestUnexpectedResult;
+            const unit_watch = unit_admission.?.watch orelse return error.TestUnexpectedResult;
             try std.testing.expectEqual(single_watch.generation, unit_watch.generation);
             try std.testing.expectEqual(single_watch.staged, unit_watch.staged);
             const operations = "SELECT count(*) FROM action_operation";
