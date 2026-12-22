@@ -3999,6 +3999,19 @@ fn admitOnce(storage: *Store, use_unit: bool, faults: Faults, preparation: *mode
     return storage.admitModelBatch(.message, faults, null, preparation, batch);
 }
 
+fn loseWarmAdmission(lane: *store_core.Lane, preparation: *model_admission_domain.AdmissionPreparation, width: usize, attempts: *usize) !void {
+    attempts.* += 1;
+    if (attempts.* > 1) return;
+    const T = model_admission_domain.AdmitModel;
+    var picks: [4]ready_set.Pick = undefined;
+    var contexts: [4]T.Context = undefined;
+    var inputs: [4]T.Input = undefined;
+    var answers: [4]T.Group.Answer = undefined;
+    const cohort = T.Input.cohort(lane, .message, null, preparation, null, picks[0..width], &inputs, &contexts);
+    try std.testing.expectEqual(width, cohort.len);
+    _ = try @import("../transition.zig").applyGroup(lane, T, cohort, &answers, T.Input.options(cohort, .{}));
+}
+
 fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool, comptime state: LaneState, faults: Faults, ids: []change_ring.Id, out: []model_admission_domain.AttemptAdmission) !usize {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4037,8 +4050,22 @@ fn admitFixture(case: *store_testing.Case, count: usize, comptime use_unit: bool
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
         return 0;
     }
+    const replay = case.rerun and state == .warm;
+    const before = if (replay) store_testing.mysqlReconnects(&storage) else 0;
+    if (replay and use_unit) {
+        var attempts: usize = 0;
+        try storage.queue().write(loseWarmAdmission, storage.testingLane(), .{ mapped.value, count, &attempts });
+        try std.testing.expectEqual(@as(usize, 2), attempts);
+        try std.testing.expect(!storage.testingLane().current());
+        try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
+    }
     const admitted = try admitOnce(&storage, use_unit, .{ .admission_timing = faults.admission_timing }, mapped.value, &batch);
     try std.testing.expectEqual(admitted, batch.items().len);
+    if (replay) {
+        try std.testing.expect(store_testing.mysqlReconnects(&storage) > before);
+        try std.testing.expectEqual(@as(usize, 1), admitted);
+    }
+    try std.testing.expectEqual(admitted, try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
     for (batch.items()) |admission| {
         try ModelOracle.checkBinding(&storage, admission);
         try std.testing.expect(admission.watch.?.staged != 0);
