@@ -1232,7 +1232,7 @@ def has_mysql_leg(source):
         for path in production_imports(source, tests=True))
 
 
-MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.round_budget.", "store.tests.session.")
+MYSQL_ALWAYS = ("store.archive_tests.", "store.engine.Mysql.", "store.mysql_dialect_check.", "store.tests.round_budget.", "store.tests.session.")
 STORE_TESTS = "src/store/tests/"
 MYSQL_HUB_IMPORTERS = 20
 MYSQL_QUICK_SECONDS = 1

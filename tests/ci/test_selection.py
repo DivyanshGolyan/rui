@@ -3211,6 +3211,7 @@ class MysqlTestModulesTest(unittest.TestCase):
         for path in ("src/store/schema.zig", "src/store/domain/action.zig", "src/store/rsql_table.zig"):
             with self.subTest(path=path):
                 self.assertIn("store.archive_tests.", mysql_test_modules([path]))
+                self.assertIn("store.engine.Mysql.", mysql_test_modules([path]))
 
     def test_an_importer_reached_only_through_a_hub_keeps_just_its_quick_and_unrecorded_tests(self):
         from select_tests import MYSQL_HUB_IMPORTERS, STORE_MYSQL_TIMES, mysql_test_modules, mysql_test_names

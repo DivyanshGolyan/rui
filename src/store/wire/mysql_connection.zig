@@ -463,13 +463,15 @@ pub const Connection = struct {
     }
 
     fn pollAnswers(interest: *Waker.Wait, connections: []const *Connection) Error!void {
-        if (interest.poll() catch |err| {
+        const ready = interest.poll() catch |err| {
             for (connections) |connection| connection.lost = true;
             return err;
-        }) return;
+        };
         const now = Waker.nowNs();
         var expired = false;
-        for (connections) |connection| {
+        const sockets = interest.fds[interest.len - connections.len .. interest.len];
+        for (connections, sockets) |connection, fd| {
+            if (ready and fd.revents != 0) continue;
             if (connection.probe.?.deadline_ns > now) continue;
             connection.lost = true;
             expired = true;
@@ -1514,8 +1516,8 @@ test "a silent deadline loses only the expired lane across dispatch wakes" {
         defer first.close();
         openCached(second, second_path, 10_000) catch |err| break :drive err;
         defer second.close();
-        first.deadline_ms = 5_000;
-        second.deadline_ms = 10_000;
+        first.deadline_ms = std.math.maxInt(u32);
+        second.deadline_ms = std.math.maxInt(u32);
         first.query(query[5..]) catch |err| break :drive err;
         second.query(query[5..]) catch |err| break :drive err;
         var lanes = [_]*Connection{ first, second };
@@ -1541,10 +1543,16 @@ test "a silent deadline loses only the expired lane across dispatch wakes" {
         Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000))) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
         std.testing.expectEqual(Connection.Progress.readable, second.receiveInterest()) catch |err| break :drive err;
-        first.probe.?.deadline_ns = Waker.nowNs();
+        first.probe.?.deadline_ns = 0;
         std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(&lanes, wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
         std.testing.expectError(error.ConnectionLost, first.arrived()) catch |err| break :drive err;
         std.testing.expect(!(second.arrived() catch |err| break :drive err)) catch |err| break :drive err;
+        second.probe.?.deadline_ns = 0;
+        wake.wake();
+        std.testing.expectError(error.DeadlineExceeded, Connection.awaitAnyReadable(lanes[1..], wake.waitUntil(Waker.afterMs(10_000)))) catch |err| break :drive err;
+        std.testing.expect(second.lost) catch |err| break :drive err;
+        var still_pending = wake.waitUntil(0);
+        std.testing.expect(still_pending.poll() catch |err| break :drive err) catch |err| break :drive err;
         break :drive {};
     };
     try first_peer.join();
@@ -1898,12 +1906,12 @@ test "login waits for greeting and authentication separately and disconnect canc
     }
 }
 
-test "live MySQL verified TLS reopens and streams multiple records behind one query header" {
-    const allocator = std.testing.allocator;
-    var env = try std.testing.environ.createMap(allocator);
-    defer env.deinit();
-    const port = env.get("RUI_TEST_MYSQL_PORT") orelse return error.SkipZigTest;
-    const options: Options = .{
+pub fn liveTlsOptions(env: *const std.process.Environ.Map) !Options {
+    const port = env.get("RUI_TEST_MYSQL_PORT") orelse {
+        if ((try @import("required_engines.zig").fromEnviron(env)).contains(.mysql)) return error.MissingMysqlTlsPort;
+        return error.SkipZigTest;
+    };
+    return .{
         .address = .{ .tcp_tls = .{
             .host = "127.0.0.1",
             .port = try std.fmt.parseInt(u16, port, 10),
@@ -1913,6 +1921,13 @@ test "live MySQL verified TLS reopens and streams multiple records behind one qu
         .password = env.get("RUI_TEST_MYSQL_ROOT_PASSWORD") orelse return error.MissingPassword,
         .database = "mysql",
     };
+}
+
+test "live MySQL verified TLS reopens and streams multiple records behind one query header" {
+    const allocator = std.testing.allocator;
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+    const options = try liveTlsOptions(&env);
     const connection = try allocator.create(Connection);
     defer allocator.destroy(connection);
     var refusal: std.Io.Writer.Discarding = .init(&.{});

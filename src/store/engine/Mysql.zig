@@ -1580,35 +1580,49 @@ test "mysql reconnect login owns its credentials even with ssl-ca trust" {
     try std.testing.expect(options.address.tcp_tls.trust == .system);
 }
 
-test "dispatch poll probes a TLS answer already buffered off the socket" {
+test "dispatch poll probes buffered TLS beside a lane waiting on a lock" {
+    const readU64 = @import("../mysql_testing.zig").readU64;
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
-    const text = environ.get("RUI_TEST_MYSQL_TLS_URL") orelse return error.SkipZigTest;
-    const url = try @import("../../mysql_url.zig").create(std.testing.allocator, text);
-    defer url.destroy();
-    const state = try createState(null, std.testing.io);
-    defer destroyState(state);
-    var lane: Mysql = .{ .state = state };
-    var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer refusal.deinit();
-    const connection = &state.connection;
-    try connection.open(url.options(), &refusal.writer);
+    const options = try wire.liveTlsOptions(&environ);
+    var refusal: std.Io.Writer.Discarding = .init(&.{});
+    var lane: Mysql = .{ .state = try createState(null, std.testing.io) };
+    defer destroyState(lane.state);
+    const connection = &lane.state.connection;
+    try connection.open(options, &refusal.writer);
     defer connection.close();
-    try std.testing.expect(connection.tls_active);
+    var sibling: Mysql = .{ .state = try createState(null, std.testing.io) };
+    defer destroyState(sibling.state);
+    const pending = &sibling.state.connection;
+    try pending.open(options, &refusal.writer);
+    defer pending.close();
+    try connection.query("SELECT CONNECTION_ID()");
+    const id = try readU64(connection);
+    var buffer: [128]u8 = undefined;
+    const lock = try std.fmt.bufPrint(&buffer, "SELECT GET_LOCK('dispatch-{d}', 60)", .{id});
+    try connection.query(lock);
+    try std.testing.expectEqual(@as(u64, 1), try readU64(connection));
+    try pending.query(lock);
+    try std.testing.expect(!try pending.arrived());
     var wake = try DispatchWake.init();
     defer wake.deinit();
     try connection.query("SELECT 7");
     var socket_wait: DispatchWake.Wait = .{};
     socket_wait.add(connection.fd, std.c.POLL.IN, DispatchWake.afterMs(10_000));
     try std.testing.expect(try socket_wait.poll());
-    const bytes = std.c.recv(connection.fd, connection.cipher_in[connection.cipher_len..].ptr, connection.cipher_in.len - connection.cipher_len, 0);
+    const into = connection.cipher_in[connection.cipher_len..];
+    const bytes = std.c.recv(connection.fd, into.ptr, into.len, 0);
     try std.testing.expect(bytes > 0);
     connection.cipher_len += @intCast(bytes);
     const deadline = DispatchWake.afterMs(10_000);
     while (true) {
-        awaitDispatch(&.{&lane}, wake.waitUntil(deadline));
+        awaitDispatch(&.{ &sibling, &lane }, wake.waitUntil(deadline));
         try std.testing.expect(DispatchWake.nowNs() < deadline);
         if (try connection.arrived()) break;
     }
-    try std.testing.expectEqual(@as(u64, 7), try @import("../mysql_testing.zig").readU64(connection));
+    try std.testing.expect(!try pending.arrived());
+    try std.testing.expectEqual(@as(u64, 7), try readU64(connection));
+    try connection.query("SELECT RELEASE_ALL_LOCKS()");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(connection));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(pending));
 }
