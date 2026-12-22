@@ -26,7 +26,7 @@ Make reversible choices inside the accepted contract yourself.
 For unresolved behavior, architecture, scope or access, finish independent authorized work, then present bounded options with a recommendation and consequences.
 
 A request to create or update a PR authorizes scoped pushes and follow-up fixes for review or CI, including across agent handoffs.
-Routine steps need no approval: creating a branch, committing, pushing to your PR's branch, opening a draft PR, commenting `@codex review`, resolving review threads your fixes answered, marking a draft ready once Codex is clean, a diagnostic CI rerun, filing or labelling a CI issue, closing an issue whose work has landed, merging under the [standing grant](#landing), and dispatching a promotion ([Promote](docs/agents/landing.md#promote)).
+Routine steps need no approval: creating a branch, committing, pushing to your PR's branch, opening a draft PR, posting the review verdict or correction, resolving review threads your fixes answered, marking a draft ready after a clean review, a diagnostic CI rerun, filing or labelling a CI issue, closing an issue whose work has landed, merging under the [standing grant](#landing), and dispatching a promotion ([Promote](docs/agents/landing.md#promote)).
 Ask before publishing elsewhere, widening scope, force-pushing, or deploying anywhere other than through promotion.
 Honor narrower user limits and one-way-door approvals.
 
@@ -55,7 +55,8 @@ Distinguish what you ran, read and inferred. Name any remaining work or verifica
 
 ## Landing
 
-CI and Codex can take 40 minutes: start the next unit meanwhile, stacked when it shares source or API ownership ([Concurrent PRs](docs/agents/landing.md#concurrent-prs)).
+Get one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. Use Claude `pr-reviewer` only if Rui is unreachable.
+While CI and review run, start the next unit, stacked when it shares source or API ownership ([Concurrent PRs](docs/agents/landing.md#concurrent-prs)).
 
 Standing grant: merge each small, coherent change once its PR is green and its latest review is clean ([Review evidence](docs/agents/landing.md#review-evidence)), without further approval or lane completion.
 The same grant covers promoting `main` to a release when [Promote](docs/agents/landing.md#promote) says to.
