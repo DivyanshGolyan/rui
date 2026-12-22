@@ -4517,12 +4517,14 @@ fn failTransfer(
     const code = transferFailureCode(active.rejection, failure, code_buffer);
     recordModelOutcome(run.shared, routed, owner.model, modelOutcome(code));
     const routed_name = if (routed) |key| key.provider.slice() else null;
+    const rate_limit = active.transfer.rateLimit();
     const plan = execution.failurePlan(failure, .{
         .routed = routed_name,
+        .rate_limited = rate_limit != null,
         .may_refresh = active.rejection == .refresh_once,
         .words = transport_policy.unansweredWords(outcome),
     });
-    if (plan.pause) |name| pauseRateLimited(run, name, failure);
+    if (plan.pause) |name| pauseRateLimited(run, name, rate_limit.?);
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
         .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response, observation),
@@ -4589,12 +4591,12 @@ test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
-fn pauseRateLimited(run: *Run, name: []const u8, failure: execution.TransferFailure) void {
+fn pauseRateLimited(run: *Run, name: []const u8, delay: provider.RetryDelay) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
     run.shared.store.connectionPauses().pause(name, retry_policy.restUntil(.{
         .waits_ms = run.settings.limits.retry_waits_ms,
-        .retry_after_ms = failure.retry_after_ms,
-        .retry_after_deadline_ms = failure.retry_after_deadline_ms,
+        .retry_after_ms = delay.ms,
+        .retry_after_deadline_ms = delay.deadline_ms,
     }, now_ms));
 }
 

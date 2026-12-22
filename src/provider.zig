@@ -736,6 +736,8 @@ pub const SealedResponse = struct {
     }
 };
 
+pub const RetryDelay = struct { ms: ?u64 = null, deadline_ms: ?i64 = null };
+
 const HeaderContext = struct {
     observed: Observed = .{},
     turn_state: ?TurnStateKey = null,
@@ -753,9 +755,18 @@ const HeaderContext = struct {
             .status = status,
             .headers_local_failure = self.local_failure,
             .should_retry = self.should_retry,
-            .retry_after_ms = self.retry_after_ms orelse self.delay_ms,
-            .retry_after_deadline_ms = if (self.retry_after_ms == null) self.deadline_ms else null,
+            .retry_after_ms = self.retryDelay().ms,
+            .retry_after_deadline_ms = self.retryDelay().deadline_ms,
         });
+    }
+
+    fn retryDelay(self: *const HeaderContext) RetryDelay {
+        if (self.retry_after_ms) |ms| return .{ .ms = ms };
+        return .{ .ms = self.delay_ms, .deadline_ms = self.deadline_ms };
+    }
+
+    fn rateLimit(self: *const HeaderContext) ?RetryDelay {
+        return if (self.final_status == 429) self.retryDelay() else null;
     }
 
     fn block(self: *HeaderContext, kind: @FieldType(http.Head, "kind"), status: u16) void {
@@ -959,6 +970,10 @@ pub const Transfer = struct {
         self.request_open = false;
         self.request.file.close(self.reactor.io);
         self.reactor.budget.release(self.request.charged);
+    }
+
+    pub fn rateLimit(self: *const Transfer) ?RetryDelay {
+        return self.headers.rateLimit();
     }
 
     fn outcome(self: *const Transfer) error{InvalidHttpEvidence}!transport_policy.TransferOutcome {
@@ -1408,6 +1423,13 @@ test "Retry-After-Ms takes precedence over Retry-After seconds and dates in eith
         const evidence = (try context.outcome(.complete, 429)).transport_finished;
         try std.testing.expectEqual(case.delay, evidence.retry_after_ms);
         try std.testing.expectEqual(case.deadline, evidence.retry_after_deadline_ms);
+        const pause: RetryDelay = .{ .ms = case.delay, .deadline_ms = case.deadline };
+        for (std.enums.values(transport_policy.Cause)) |cause| {
+            _ = try context.outcome(cause, 429);
+            try std.testing.expectEqual(pause, context.rateLimit().?);
+        }
+        context.block(.final, 503);
+        try std.testing.expectEqual(null, context.rateLimit());
     }
 }
 
