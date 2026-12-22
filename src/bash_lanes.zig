@@ -21,27 +21,23 @@ pub fn Lanes(comptime count: usize) type {
         }
 
         pub fn nextToPrepare(uses: []const Use) ?usize {
-            var oldest: ?usize = null;
-            for (uses, 0..) |use, at| switch (use.stage) {
-                .preparing => return null,
-                .parked => {},
-                .queued => if (use.available and oldest == null) {
-                    oldest = at;
-                },
-            };
-            return oldest;
+            for (uses, 0..) |use, at| {
+                if (use.stage == .queued and use.available) return at;
+            }
+            return null;
         }
     };
 }
 
-test "the one preparation engine takes the oldest queued lane, never while a lane prepares, and parked lanes wait aside" {
+test "Bash takes the oldest available queued lane while siblings prepare or park" {
     const L = Lanes(4);
     const cases = .{
         .{ .uses = &[_]Use{}, .next = null },
         .{ .uses = &[_]Use{.{ .lane = 2, .stage = .queued }}, .next = 0 },
         .{ .uses = &[_]Use{ .{ .lane = 0, .stage = .parked }, .{ .lane = 1, .stage = .queued }, .{ .lane = 2, .stage = .queued } }, .next = 1 },
         .{ .uses = &[_]Use{ .{ .lane = 3, .stage = .queued }, .{ .lane = 0, .stage = .queued } }, .next = 0 },
-        .{ .uses = &[_]Use{ .{ .lane = 0, .stage = .queued }, .{ .lane = 1, .stage = .preparing } }, .next = null },
+        .{ .uses = &[_]Use{ .{ .lane = 0, .stage = .queued }, .{ .lane = 1, .stage = .preparing } }, .next = 0 },
+        .{ .uses = &[_]Use{ .{ .lane = 1, .stage = .preparing }, .{ .lane = 0, .stage = .queued } }, .next = 1 },
         .{ .uses = &[_]Use{ .{ .lane = 0, .stage = .parked }, .{ .lane = 1, .stage = .parked } }, .next = null },
     };
     inline for (cases) |case| try std.testing.expectEqual(@as(?usize, case.next), L.nextToPrepare(case.uses));
@@ -74,5 +70,5 @@ test "a busy Bash home cannot block a queued sibling or lend out its input" {
     uses[0].available = true;
     try std.testing.expectEqual(@as(?usize, 0), L.nextToPrepare(&uses));
     uses[1].stage = .preparing;
-    try std.testing.expectEqual(@as(?usize, null), L.nextToPrepare(&uses));
+    try std.testing.expectEqual(@as(?usize, 0), L.nextToPrepare(&uses));
 }

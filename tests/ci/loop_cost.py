@@ -545,6 +545,7 @@ def measure(rui, engine, agents, turns, cpus, mysql=None, scratch=None, profile=
             subprocess.run([rui, "host", "set", "--store", store, "store.mysql.url", "env:RUI_LOOP_COST_MYSQL_URL"],
                            capture_output=True, check=True, timeout=30)
         args = [rui, "host", "serve", "--store", store, "--set", "providers={}",
+                "--set", f"execution.backgroundAfterMs={header['turn_timeout_ns'] // 1_000_000}",
                 "--set", f"providers.codex.endpoint={listening['url']}",
                 "--set", "providers.codex.unauthenticated=true", "--set", f"network.caFile={listening['ca_file']}"]
         if mysql is not None:

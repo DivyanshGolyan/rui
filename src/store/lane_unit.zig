@@ -10,6 +10,8 @@ const Queue = @import("queue.zig").Queue;
 const Client = core.LaneLoan;
 const Submit = @import("domain/command.zig").SubmitMessage;
 const transition = @import("transition.zig");
+const model = @import("domain/model_settlement.zig");
+const Bounded = @import("../bounded.zig").Bounded;
 const action = @import("domain/action.zig");
 
 const ContentReader = @import("domain/content.zig").ContentReader;
@@ -77,6 +79,40 @@ const Bash = struct {
     }
 };
 
+const Terminal = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    allocator: std.mem.Allocator,
+    input: Unit.Failure,
+    code: Bounded(96) = .{},
+    detail: Bounded(512) = .{},
+
+    fn own(self: *Terminal) !void {
+        switch (self.input) {
+            .action => |*a| {
+                try self.detail.set(a.result.value.text);
+                a.result.value.text = self.detail.slice();
+            },
+            .model => |*m| {
+                try self.code.set(m.failure.code());
+                if (m.failure.diagnostic()) |detail| try self.detail.set(detail);
+                switch (m.failure) {
+                    .uncorrelated => |*code| code.* = self.code.slice(),
+                    .rejected => |*r| {
+                        r.code = self.code.slice();
+                        r.diagnostic = self.detail.slice();
+                    },
+                    inline else => |*r| r.code = self.code.slice(),
+                }
+            },
+        }
+    }
+
+    fn destroy(node: *std.DoublyLinkedList.Node) void {
+        const self: *Terminal = @fieldParentPtr("node", node);
+        self.allocator.destroy(self);
+    }
+};
+
 pub const Unit = struct {
     lane: *Lane,
     phase: Lane.Phase = .idle,
@@ -85,7 +121,46 @@ pub const Unit = struct {
     closing: core.GroupCommit = undefined,
     group: core.BatchExecutor.Begun = undefined,
     work: Work = undefined,
+    failures: std.DoublyLinkedList = .{},
+    saving_failure: bool = false,
     retained: Group = .{},
+
+    pub const Failure = union(enum) {
+        action: Store.ActionSettleItem,
+        model: struct { binding: core.AttemptBinding, failure: model.ModelFailure, disposition: model.ModelFailureClass, faults: core.Faults },
+    };
+
+    pub fn queueFailure(u: *Unit, allocator: std.mem.Allocator, failure: Failure) !void {
+        const node = try allocator.create(Terminal);
+        errdefer allocator.destroy(node);
+        node.* = .{ .allocator = allocator, .input = failure };
+        try node.own();
+        u.failures.append(&node.node);
+    }
+
+    pub fn startFailure(u: *Unit) !bool {
+        assert(u.idle());
+        const node: *Terminal = @fieldParentPtr("node", u.failures.first orelse return false);
+        switch (node.input) {
+            .action => |a| try u.settleAction(a),
+            .model => |*m| {
+                assert(u.lane.homes(&m.binding.session));
+                u.select(.failure);
+                const f = &u.work.failure;
+                f.t = .{ .input = .{
+                    .entry = &f.run.entry,
+                    .floor = u.lane.reportScratch(@import("domain/history_floor.zig").FloorSearch),
+                    .io = u.lane.host.io,
+                    .binding = m.binding,
+                    .failure = &m.failure,
+                    .disposition = &m.disposition,
+                } };
+                u.beginWrite(f, m.faults);
+            },
+        }
+        u.saving_failure = true;
+        return true;
+    }
 
     pub const Group = struct {
         pub const max_responses = 16;
@@ -148,12 +223,8 @@ pub const Unit = struct {
                 };
                 switch (member.*) {
                     .message => |*m| m.input.loan.finish(lane.host.io, m.answer.?),
-                    .action => |*a| lane.releaseSession(a.input.binding.session),
-                    .model => |*m| {
-                        if (m.answer.? catch null) |saved| {
-                            m.input.authorize(lane, saved);
-                        } else lane.releaseSession(m.input.binding.session);
-                    },
+                    .action => |*a| if (!rejected) lane.finishAttempt(a.input.binding, null),
+                    .model => |*m| m.input.resolve(lane, m.answer.?),
                 }
             }
         }
@@ -175,6 +246,7 @@ pub const Unit = struct {
         page: history.PageUnit,
         query: struct { t: history.PageQuery, scratch: history.PageQuery.Scratch, run: transition.Run(history.PageQuery) },
         seal: struct { t: history.RecordSeal, run: transition.Run(history.RecordSeal) },
+        failure: struct { t: model.SettleFailure, run: transition.Run(model.SettleFailure) },
         model: Store.OutputUnit,
         action: Store.ActionUnit,
     };
@@ -217,6 +289,7 @@ pub const Unit = struct {
     pub const Result = union(enum) {
         survey: anyerror!void,
         client,
+        failure: anyerror!void,
         arguments: struct { reader: *ContentReader, start: u64, length: usize, result: anyerror!void },
         admission: struct { saved: []admission.AttemptAdmission, result: anyerror!usize, fallback: bool },
         page,
@@ -227,7 +300,17 @@ pub const Unit = struct {
 
     pub fn completion(u: *Unit) Result {
         assert(u.idle() and u.retained.members().len <= 1);
+        if (u.saving_failure) {
+            u.saving_failure = false;
+            defer Terminal.destroy(u.failures.popFirst().?);
+            return .{ .failure = switch (u.work) {
+                .failure => |*f| f.run.provenAnswer(u.lost()),
+                .action => if (u.retained.members()[0].action.answer.?) |_| {} else |err| err,
+                else => unreachable,
+            } };
+        }
         return switch (u.work) {
+            .failure => unreachable,
             .survey => |*s| .{ .survey = s.result },
             .preflight => .client,
             .message, .model, .action => u.retained.members()[0].result(),
@@ -248,6 +331,7 @@ pub const Unit = struct {
 
     pub fn detach(u: *Unit) void {
         assert(u.idle());
+        while (u.failures.popFirst()) |node| Terminal.destroy(node);
         u.lane.detach();
     }
 
@@ -500,6 +584,10 @@ pub const Unit = struct {
         return u.advanceGrouped(false);
     }
 
+    fn mayExtend(u: *const Unit, may_hold: bool) bool {
+        return may_hold and !u.saving_failure and !u.retained.full();
+    }
+
     pub fn advanceGrouped(u: *Unit, may_hold: bool) bool {
         assert(!u.idle());
         const lane = u.lane;
@@ -541,7 +629,7 @@ pub const Unit = struct {
             }
             if (u.retained.ticket == null) u.retained.ticket = lane.groupTicket();
             const settled = u.retained.len != 0 and u.retained.answered(&u.work);
-            const extend = settled and may_hold and !u.retained.full();
+            const extend = settled and u.mayExtend(may_hold);
             u.group = executor.beginGroup(if (extend) lane.groupFacts() else null, .pass_idle, &u.closing);
             if (u.group.plan.result == .hold) {
                 assert(executor.endGroup(u.group));
@@ -569,6 +657,7 @@ pub const Unit = struct {
         u.enterPhase(.idle);
         u.retained.resolve(lane, u.lost());
         switch (u.work) {
+            .failure => |*f| if (!u.lost()) lane.finishAttempt(f.t.input.binding, null),
             .admission => |*slot| slot.resolve(lane, u.lost()),
             .bash => |*b| if (b.result catch null) |saved| {
                 if (!u.lost()) lane.authorize(saved.permit.binding);

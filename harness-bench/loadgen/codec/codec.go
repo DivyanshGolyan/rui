@@ -116,9 +116,17 @@ func (c *countingReader) Read(p []byte) (int, error) {
 
 func ReadObject(body io.Reader, field func(key string, dec *json.Decoder) error) (int, error) {
 	counted := &countingReader{r: body}
-	err := object(json.NewDecoder(counted), field)
+	dec := json.NewDecoder(counted)
+	dec.UseNumber()
+	err := object(dec, field)
 	if _, derr := io.Copy(io.Discard, counted); derr != nil && err == nil {
 		err = fmt.Errorf("read request body: %w", derr)
+	}
+	if err != nil {
+		var syntax *json.SyntaxError
+		if errors.As(err, &syntax) {
+			err = fmt.Errorf("request body is not a JSON object: invalid syntax at byte %d", syntax.Offset)
+		}
 	}
 	return int(counted.n), err
 }
@@ -152,7 +160,7 @@ func Delim(dec *json.Decoder, want json.Delim) error {
 		return err
 	}
 	if tok != want {
-		return fmt.Errorf("expected %q, found %v", want, tok)
+		return fmt.Errorf("expected %q, found %T", want, tok)
 	}
 	return nil
 }

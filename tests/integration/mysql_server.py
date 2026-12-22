@@ -143,16 +143,20 @@ def wait_ready(name):
 def main(argv, root_password, github_env=None):
     if argv[:1] == ["start"] and len(argv) == 4:
         name, socket_dir, status_file = argv[1:]
+        status = "1"
         try:
             port, ca = start_tls(name, socket_dir, root_password, *UNIT_SERVER, "--env", "MYSQL_ROOT_HOST=%",
                                  command=UNIT_SERVER_COMMAND)
             status = json.dumps({live_engines.MYSQL_PORT: port, live_engines.MYSQL_CA: ca})
+            return 0
         except subprocess.CalledProcessError as error:
             print(error.stderr, file=sys.stderr)
-            status = str(error.returncode)
-        with open(status_file, "w") as file:
-            file.write(status)
-        return int(status) if status.isdecimal() else 0
+            status = str(abs(error.returncode))
+            return error.returncode
+        finally:
+            pending = Path(status_file + ".tmp")
+            pending.write_text(status)
+            pending.replace(status_file)
     if argv[:1] == ["wait"] and len(argv) == 3:
         name, status_file = argv[1:]
         status = host_process.wait_for(lambda: Path(status_file).read_text() if os.path.exists(status_file) else "",
