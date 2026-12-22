@@ -41,6 +41,7 @@ pub const CallFacts = struct {
     message_agent: ?core_tools.MessageAgentCheck = null,
     removed: bool = false,
     invalid_json_arguments: bool = false,
+    cut_off: bool = false,
     read_image: ?bool = null,
     github_pr_watch: ?bool = null,
     timer: ?bool = null,
@@ -153,7 +154,7 @@ pub fn inspectCall(name_source: anytype, name_length: u64, arguments: anytype, o
     };
 }
 
-fn checkJsonObjectArguments(source: anytype) !bool {
+pub fn checkJsonObjectArguments(source: anytype) !bool {
     const Json = @import("codecs/json.zig");
     const Ignore = struct {
         pub fn key(_: @This(), _: *Json.Reader, _: u8) void {}
@@ -256,6 +257,7 @@ pub const removed_tool_result = "This tool was removed.";
 pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, name: anytype, name_length: u64, name_digest: [32]u8, buffer: *[192]u8) ![]const u8 {
     switch (code) {
         .invalid_arguments => {
+            if (facts.cut_off) return std.fmt.bufPrint(buffer, "Your reply reached its length limit, so this call to '{s}' was cut off and did not run. Send the content in several smaller calls.", .{facts.tool.?.name});
             if (facts.timer == false) return @import("timer_arguments.zig").invalid_text;
             if (facts.github_pr_watch == false) return "Invalid arguments for tool 'watch_github': provide a supported GitHub.com URL with optional watch settings, or describe alone.";
             if (facts.read_image == false) return "Invalid arguments for tool 'read_image': expected only a nonempty Host-local path string of at most 4096 UTF-8 bytes.";
@@ -285,6 +287,7 @@ pub fn rejectionResult(code: tool_proposal.Rejection, facts: *const CallFacts, n
 
 pub fn classifyCall(facts: *const CallFacts) ?tool_proposal.Rejection {
     if (facts.tool == null) return .unknown_tool;
+    if (facts.cut_off) return .invalid_arguments;
     if (facts.read_image == false or facts.github_pr_watch == false or facts.timer == false) return .invalid_arguments;
     if (facts.invalid_json_arguments) return .invalid_arguments;
     if (facts.bash) |check| if (check == .rejected) return .invalid_arguments;
@@ -1099,5 +1102,34 @@ test "a settled call is rejected, or an Action authorized unless its runner asks
         try std.testing.expectEqualDeep(case.expected, settled);
         try std.testing.expectEqual(case.expected == .rejected, settled.rejection() != null);
         try std.testing.expectEqual(case.expected == .action, settled.accepted() != null);
+    }
+}
+
+test "a cut call's length text outranks every tool's own refusal and fits the longest tool name" {
+    const long: [max_name_bytes]u8 = @splat('n');
+    var name_source: struct {
+        pub fn next(_: *@This()) !?u8 {
+            return null;
+        }
+    } = .{};
+    const cases = [_]CallFacts{
+        .{ .tool = .{ .name = &long, .owner = .mcp }, .bash = null, .invalid_json_arguments = true },
+        .{ .tool = record(.bash).*, .bash = .{ .rejected = .malformed_json } },
+        .{ .tool = record(.message_agent).*, .bash = null, .message_agent = .{ .rejected = .malformed_json } },
+        .{ .tool = record(.read_image).*, .bash = null, .read_image = false },
+        .{ .tool = record(.watch_github).*, .bash = null, .github_pr_watch = false },
+        .{ .tool = record(.timer).*, .bash = null, .timer = false },
+        .{ .tool = record(.find_tools).*, .bash = null, .find_tools = true },
+    };
+    for (cases) |case| {
+        var facts = case;
+        facts.cut_off = true;
+        var buffer: [192]u8 = undefined;
+        var expected: [256]u8 = undefined;
+        try std.testing.expectEqual(tool_proposal.Rejection.invalid_arguments, classifyCall(&facts).?);
+        try std.testing.expectEqualStrings(
+            try std.fmt.bufPrint(&expected, "Your reply reached its length limit, so this call to '{s}' was cut off and did not run. Send the content in several smaller calls.", .{facts.tool.?.name}),
+            try rejectionResult(.invalid_arguments, &facts, &name_source, facts.tool.?.name.len, @splat(0), &buffer),
+        );
     }
 }

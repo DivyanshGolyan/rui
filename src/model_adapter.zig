@@ -500,7 +500,7 @@ test "provider interpretation retries clean close but not incomplete framing or 
     try expectStreamFailure(": keepalive\n\n", .temporary, "provider_transport_failure");
     try expectStreamFailure("data: {\"type\":\"response.created\"}\n\n", .temporary, "provider_transport_failure");
     try expectStreamFailure("data: {\"type\":\"response.created\"}\n", .permanent, "malformed_provider_output");
-    try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n", .permanent, "malformed_provider_output");
+    try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n", .permanent, "provider_output_limit");
     try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}\n\n", .permanent, "provider_reasoning_deadline_exceeded");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":123}\n\n", .permanent, "malformed_provider_output");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":\"slow_down\",\"code\":\"future\"}\n\n", .permanent, "malformed_provider_output");
@@ -935,15 +935,24 @@ pub const Preparation = struct {
         json: JsonEmission,
         raw: request_encoding.RawCursor,
         base64: request_encoding.Base64Cursor,
+        object: ObjectCheck,
         history_memo,
 
         fn readsContent(self: *const Emission) bool {
             return switch (self.*) {
                 .none, .fixed, .history_memo => false,
                 .json => |*json| json.bytes == null,
-                .raw, .base64 => true,
+                .raw, .base64, .object => true,
             };
         }
+    };
+
+    const ObjectCheck = struct {
+        content: store.HistoricalContent,
+        scanner: std.json.Scanner,
+        offset: u64 = 0,
+        opened: bool = false,
+        buffer: [request_encoding.window_bytes]u8 = undefined,
     };
 
     pub fn init(
@@ -1569,6 +1578,16 @@ pub const Preparation = struct {
                     self.state.emission = .{ .base64 = .{ .offset = 0, .carry_length = 0, .encoded_length = 0, .encoded_offset = 0 } };
                     return true;
                 },
+                .object => |handle| {
+                    std.debug.assert(self.item.has(handle));
+                    const content = switch (self.handles[handle]) {
+                        .content => |content| content,
+                        else => unreachable,
+                    };
+                    try self.page.openContent(content, &self.reader);
+                    self.state.emission = .{ .object = .{ .content = content, .scanner = .initStreaming(std.heap.c_allocator) } };
+                    return true;
+                },
                 .content => |content| {
                     std.debug.assert(self.item.has(content.handle));
                     self.state.content = .{ .handle = content.handle, .escape = content.escape };
@@ -1657,10 +1676,44 @@ pub const Preparation = struct {
                 if (!try cursor.advance(source, &self.writer, bytes_left)) return false;
                 self.reader.close();
             },
+            .object => |*check| {
+                const object = try self.advanceObjectCheck(check, bytes_left) orelse return false;
+                const content = check.content;
+                self.closeEmission();
+                if (object) {
+                    try self.page.openContent(content, &self.reader);
+                    self.state.emission = .{ .raw = .{} };
+                } else self.state.emission = .{ .fixed = .{ .bytes = "{}" } };
+                return true;
+            },
             .history_memo => if (!try self.advanceMemoCopy(bytes_left, items_left)) return false,
         }
         self.state.emission = .{ .none = {} };
         return true;
+    }
+
+    fn advanceObjectCheck(self: *Preparation, check: *ObjectCheck, bytes_left: *usize) !?bool {
+        const source = HistoricalSource{ .reader = &self.reader };
+        while (bytes_left.* != 0) {
+            const wanted: usize = @intCast(@min(source.contentLength() - check.offset, check.buffer.len, bytes_left.*));
+            if (wanted == 0) check.scanner.endInput() else {
+                if (try source.readContent(check.offset, check.buffer[0..wanted]) != wanted) return error.ShortCanonicalRead;
+                check.scanner.feedInput(check.buffer[0..wanted]);
+                check.offset += wanted;
+                bytes_left.* -= wanted;
+            }
+            while (true) {
+                const token = check.scanner.next() catch |err| switch (err) {
+                    error.BufferUnderrun => break,
+                    error.SyntaxError, error.UnexpectedEndOfInput => return false,
+                    error.OutOfMemory => return error.OutOfMemory,
+                };
+                if (!check.opened and token != .object_begin) return false;
+                check.opened = true;
+                if (token == .end_of_document) return true;
+            }
+        }
+        return null;
     }
 
     fn advanceJson(self: *Preparation, json: *JsonEmission, bytes_left: *usize) !bool {
@@ -1776,6 +1829,7 @@ pub const Preparation = struct {
 
     fn closeEmission(self: *Preparation) void {
         if (self.state.emission.readsContent()) self.reader.close();
+        if (self.state.emission == .object) self.state.emission.object.scanner.deinit();
         self.state.emission = .{ .none = {} };
     }
 };
@@ -2397,6 +2451,7 @@ fn settleComposedForTesting(
         .call_count = calls.len,
         .answer_length = 0,
         .answer_digest = protocol.contentDigest(""),
+        .ending = .whole,
         .response_id = .{},
         .model_evidence = .{ .len = 7, .bytes = .{1} ++ @as([774]u8, @splat(0)) },
         .request_id = .{},
@@ -3729,6 +3784,7 @@ fn settleItemsForTesting(setup: *PreparationTestSetup, binding: store.AttemptBin
         .call_count = calls,
         .answer_length = 0,
         .answer_digest = protocol.contentDigest(""),
+        .ending = .whole,
         .response_id = .{},
         .model_evidence = .{ .len = 7, .bytes = .{1} ++ @as([774]u8, @splat(0)) },
         .request_id = .{},
@@ -3856,6 +3912,170 @@ fn messagesCallForTesting(comptime thinking: bool, comptime call_id: []const u8)
         "data: {\"type\":\"content_block_stop\",\"index\":" ++ call_index ++ "}\n\n" ++
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
         "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn cutCallForTesting(codec: protocol.Codec, comptime call_id: []const u8) []const u8 {
+    const item = "{\"type\":\"function_call\",\"id\":\"item_" ++ call_id ++ "\",\"status\":\"incomplete\",\"name\":\"bash\",\"call_id\":\"" ++ call_id ++ "\",\"arguments\":\"{\\\"cmd\\\":\\\"ec\"}";
+    return switch (codec) {
+        .@"anthropic-messages/1" => "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_" ++ call_id ++ "\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"" ++ call_id ++ "\",\"name\":\"bash\",\"input\":{}}}\n\n" ++
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ec\"}}\n\n" ++
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
+            "data: {\"type\":\"message_stop\"}\n\n",
+        .@"openai-chat-completions/1" => "data: {\"id\":\"c\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"" ++ call_id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ec\"}}]}}]}\n\n" ++
+            "data: {\"id\":\"c\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" ++
+            "data: [DONE]\n\n",
+        else => "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\n" ++
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_" ++ call_id ++ "\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[" ++ item ++ "]}}\n\n",
+    };
+}
+
+const cut_call_text_for_testing = "Your reply reached its length limit, so this call to 'bash' was cut off and did not run. Send the content in several smaller calls.";
+
+test "a call cut at the length limit replays with its length result in a request each codec accepts" {
+    inline for (.{ .@"openai-responses/2", .@"anthropic-messages/1", .@"openai-chat-completions/1" }) |tag| {
+        const codec: protocol.Codec = tag;
+        const replay = try replayTextAfterCallForTesting(codec, .host_default, .{ .stream = cutCallForTesting(tag, "call_1") }, .{ .stream = cutCallForTesting(tag, "call_2") });
+        defer replay.deinit();
+        for ([_]std.json.Value{ replay.request.value, replay.resumed.value }) |request| {
+            var arguments: usize = 0;
+            var results: usize = 0;
+            switch (codec) {
+                .@"anthropic-messages/1" => for (request.object.get("messages").?.array.items) |message| {
+                    for (message.object.get("content").?.array.items) |block| {
+                        const kind = block.object.get("type").?.string;
+                        if (std.mem.eql(u8, kind, "tool_use")) {
+                            try std.testing.expectEqual(@as(usize, 0), block.object.get("input").?.object.count());
+                            arguments += 1;
+                        } else if (std.mem.eql(u8, kind, "tool_result")) {
+                            try std.testing.expectEqualStrings(cut_call_text_for_testing, block.object.get("content").?.string);
+                            results += 1;
+                        }
+                    }
+                },
+                .@"openai-chat-completions/1" => for (request.object.get("messages").?.array.items) |message| {
+                    if (message.object.get("tool_calls")) |calls| for (calls.array.items) |call| {
+                        try std.testing.expectEqualStrings("{\"cmd\":\"ec", call.object.get("function").?.object.get("arguments").?.string);
+                        arguments += 1;
+                    };
+                    if (std.mem.eql(u8, message.object.get("role").?.string, "tool")) {
+                        try std.testing.expectEqualStrings(cut_call_text_for_testing, message.object.get("content").?.string);
+                        results += 1;
+                    }
+                },
+                else => for (request.object.get("input").?.array.items) |item| {
+                    const kind = (item.object.get("type") orelse continue).string;
+                    if (std.mem.eql(u8, kind, "function_call")) {
+                        try std.testing.expectEqualStrings("{\"cmd\":\"ec", item.object.get("arguments").?.string);
+                        try std.testing.expectEqualStrings("incomplete", item.object.get("status").?.string);
+                        arguments += 1;
+                    } else if (std.mem.eql(u8, kind, "function_call_output")) {
+                        try std.testing.expectEqualStrings(cut_call_text_for_testing, item.object.get("output").?.string);
+                        results += 1;
+                    }
+                },
+            }
+            try std.testing.expect(arguments != 0);
+            try std.testing.expectEqual(arguments, results);
+        }
+    }
+}
+
+test "a Messages request writes arguments that are not a JSON object as an empty input" {
+    const long = "{\"text\":\"" ++ @as([1500]u8, @splat('x')) ++ "\"}";
+    const cases = [_]struct { arguments: []const u8, kept: bool }{
+        .{ .arguments = long, .kept = true },
+        .{ .arguments = " {\"a\":[{}]} ", .kept = true },
+        .{ .arguments = long[0 .. long.len - 1], .kept = false },
+        .{ .arguments = "{} x", .kept = false },
+        .{ .arguments = "[1]", .kept = false },
+        .{ .arguments = "7", .kept = false },
+        .{ .arguments = "", .kept = false },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    try stream.appendSlice(arena.allocator(), "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cases\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (cases, 0..) |case, index| {
+        const partial = try std.json.Stringify.valueAlloc(arena.allocator(), case.arguments, .{});
+        try stream.print(arena.allocator(), "data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"case_{d}\",\"name\":\"unknown\",\"input\":{{}}}}}}\n\n", .{ index, index });
+        try stream.print(arena.allocator(), "data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n", .{ index, partial });
+        try stream.print(arena.allocator(), "data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try stream.appendSlice(arena.allocator(), "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
+    const replay = try replayTextAfterCallForTesting(.@"anthropic-messages/1", .host_default, .{ .stream = stream.items }, .{ .stream = messagesCallForTesting(false, "call_2") });
+    defer replay.deinit();
+    for ([_]std.json.Value{ replay.request.value, replay.resumed.value }) |request| {
+        var index: usize = 0;
+        for (request.object.get("messages").?.array.items) |message| {
+            for (message.object.get("content").?.array.items) |block| {
+                if (!std.mem.eql(u8, block.object.get("type").?.string, "tool_use") or index == cases.len) continue;
+                const expected = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), if (cases[index].kept) cases[index].arguments else "{}", .{});
+                try std.testing.expect(jsonEqualForTesting(expected, block.object.get("input").?));
+                index += 1;
+            }
+        }
+        try std.testing.expectEqual(cases.len, index);
+    }
+}
+
+test "a Host summary cut at the length limit is never accepted, with or without a call" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("cut-summary-config");
+    var update: wire_request.ConfigureCommand = .{};
+    try update.key.set("cut-summary-instructions");
+    try update.session.set(session.slice());
+    update.configuration.compaction_instructions = try store.testingBytesContent(&setup.tmp, "cut-summary-instructions-text", "Summarize.");
+    defer update.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(try setup.storage.configure(&update, .{}) == .accepted);
+    try setup.submit("cut-summary-input", "cut-summary-input", session.slice(), "write it");
+    const call = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try setup.storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+    const host = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(store.ModelOperationKind.compaction, try setup.storage.modelOperationKind(host));
+    const message = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"status\":\"incomplete\",\"content\":[{\"type\":\"output_text\",\"text\":\"half a summ\"}]}";
+    const tool_call = "{\"type\":\"function_call\",\"id\":\"fc\",\"status\":\"incomplete\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{\"}";
+    const head = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":";
+    const middle = "}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[";
+    try std.testing.expectError(error.ProviderOutputLimit, settleStreamForTesting(&setup, host, "cut-summary-text", head ++ message ++ middle ++ message ++ "]}}\n\n", .@"openai-responses/1", .assistant_response));
+    try std.testing.expectError(error.SummaryCalledTool, settleStreamForTesting(&setup, host, "cut-summary-call", head ++ tool_call ++ middle ++ tool_call ++ "]}}\n\n", .@"openai-responses/1", .assistant_response));
+}
+
+test "a length-limited reply runs its finished call, rejects the cut one and continues the Turn" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("length-limit-config");
+    try setup.submit("length-limit-input", "length-limit-input", session.slice(), "write it");
+    const source = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const finished = "{\"type\":\"function_call\",\"id\":\"fc_done\",\"status\":\"completed\",\"name\":\"bash\",\"call_id\":\"done\",\"arguments\":\"{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run\\\",\\\"timeout_ms\\\":null}\"}";
+    const cut = "{\"type\":\"function_call\",\"id\":\"fc_cut\",\"status\":\"incomplete\",\"name\":\"bash\",\"call_id\":\"cut\",\"arguments\":\"{\\\"cmd\\\":\\\"cat <<\"}";
+    const sse = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ finished ++ "}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ cut ++ "}\n\n" ++
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[" ++ finished ++ "," ++ cut ++ "]}}\n\n";
+    try settleStreamForTesting(&setup, source, "length-limit-sse", sse, .@"openai-responses/1", .assistant_response);
+    try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1", .{source.operation_id}));
+    const effect = (try setup.storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+    _ = try setup.storage.settleActionAttempt(effect, .succeeded, "ran", .{});
+    const next = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const request = try prepareMemoForTesting(&setup, next, null, .{});
+    defer std.testing.allocator.free(request.bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+    defer parsed.deinit();
+    var seen: usize = 0;
+    for (requestHistory(parsed.value)) |item| {
+        const kind = (item.object.get("type") orelse continue).string;
+        if (!std.mem.eql(u8, kind, "function_call_output")) continue;
+        const output = item.object.get("output").?.string;
+        if (std.mem.eql(u8, item.object.get("call_id").?.string, "done")) {
+            try std.testing.expect(std.mem.indexOf(u8, output, "ran") != null);
+        } else try std.testing.expectEqualStrings(cut_call_text_for_testing, output);
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
 }
 
 test "a Messages Session replays an empty thinking block before its call and asks for drop_block" {
@@ -3996,6 +4216,7 @@ fn settleStreamForTesting(setup: *PreparationTestSetup, binding: store.AttemptBi
         .answer_item_ordinal = result.answer_item_ordinal,
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
+        .ending = result.ending,
         .response_id = result.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
@@ -4232,6 +4453,7 @@ test "compaction preparation appends request only trigger and replays asymmetric
         .answer_item_ordinal = result.answer_item_ordinal,
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
+        .ending = result.ending,
         .response_id = result.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
@@ -6268,6 +6490,7 @@ test "historical accepted assistant output a database team deleted or moved read
                 .answer_item_ordinal = validated.answer_item_ordinal,
                 .answer_length = validated.answer_length,
                 .answer_digest = validated.answer_digest,
+                .ending = validated.ending,
                 .response_id = validated.evidence.response_id,
                 .model_evidence = testing_absent_model_evidence,
                 .request_id = .{},

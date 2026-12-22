@@ -202,7 +202,7 @@ pub fn encodeRequest(codec: protocol.Codec, model: []const u8, out: *std.Io.Writ
         for (pieces.slice()) |piece| switch (piece) {
             .literal => |bytes| try out.writeAll(bytes),
             .content => |content| try writeContent(each.handles[content.handle], content.escape, out),
-            .base64 => return error.Declined,
+            .base64, .object => return error.Declined,
         };
     }
 }
