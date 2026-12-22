@@ -156,10 +156,10 @@ const wantRuiMessage = "POST /v1/message HTTP/1.1\r\n" +
 	"Content-Length: 127\r\n\r\n" +
 	`{"version":"7","kind":"message","store":"store-1","key":"m0-4","session":"session-c0","text":{"state":"value","value":"hello"}}`
 
-func TestRuiPrepareConfiguresEveryAgent(t *testing.T) {
+func TestRuiOpenConfiguresEveryAgent(t *testing.T) {
 	host := newRuiHost(t, accepted)
 	c := NewRui(ruiTestConfig(host.socket))
-	if err := c.Prepare(3); err != nil {
+	if err := c.Open(0, 3); err != nil {
 		t.Fatal(err)
 	}
 
@@ -208,7 +208,7 @@ func TestRuiPrepareConfiguresEveryAgent(t *testing.T) {
 func TestRuiRequestBytesArePinned(t *testing.T) {
 	host := newRuiHost(t, accepted)
 	c := NewRui(ruiTestConfig(host.socket))
-	if err := c.Prepare(1); err != nil {
+	if err := c.Open(0, 1); err != nil {
 		t.Fatal(err)
 	}
 	ch := make(chan Outcome, 1)
@@ -233,7 +233,7 @@ func TestRuiRequestBytesArePinned(t *testing.T) {
 func TestRuiSubmitUsesTheAgentSessionAndTimes(t *testing.T) {
 	host := newRuiHost(t, accepted)
 	c := NewRui(ruiTestConfig(host.socket))
-	if err := c.Prepare(3); err != nil {
+	if err := c.Open(0, 3); err != nil {
 		t.Fatal(err)
 	}
 	ch := make(chan Outcome, 1)
@@ -255,7 +255,7 @@ func TestRuiSubmitUsesTheAgentSessionAndTimes(t *testing.T) {
 func TestRuiReadyIsTakenBeforeTheSlotWait(t *testing.T) {
 	host := newRuiHost(t, accepted)
 	c := NewRui(ruiTestConfig(host.socket))
-	if err := c.Prepare(1); err != nil {
+	if err := c.Open(0, 1); err != nil {
 		t.Fatal(err)
 	}
 	slots := c.(*rui).slots
@@ -302,9 +302,9 @@ func TestRuiRefusedRequestsFail(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Run("prepare", func(t *testing.T) {
 				host := newRuiHost(t, func(ruiRequest) ruiReply { return tc.reply })
-				err := NewRui(ruiTestConfig(host.socket)).Prepare(1)
+				err := NewRui(ruiTestConfig(host.socket)).Open(0, 1)
 				if err == nil || !contains(err.Error(), tc.want) {
-					t.Fatalf("Prepare error = %v, want one containing %q", err, tc.want)
+					t.Fatalf("Open error = %v, want one containing %q", err, tc.want)
 				}
 			})
 			t.Run("submit", func(t *testing.T) {
@@ -315,7 +315,7 @@ func TestRuiRefusedRequestsFail(t *testing.T) {
 					return tc.reply
 				})
 				c := NewRui(ruiTestConfig(host.socket))
-				if err := c.Prepare(2); err != nil {
+				if err := c.Open(0, 2); err != nil {
 					t.Fatal(err)
 				}
 				ch := make(chan Outcome, 1)
@@ -335,7 +335,7 @@ func TestRuiHoldsAtMost32Requests(t *testing.T) {
 		return accepted(req)
 	})
 	c := NewRui(ruiTestConfig(host.socket))
-	if err := c.Prepare(1); err != nil {
+	if err := c.Open(0, 1); err != nil {
 		t.Fatal(err)
 	}
 

@@ -3,11 +3,10 @@ package null
 import (
 	"bytes"
 	"errors"
+	"harnessbench/loadgen/codec"
 	"io"
 	"strings"
 	"testing"
-
-	"harnessbench/loadgen/codec/responses"
 )
 
 type eofReader struct {
@@ -140,7 +139,7 @@ func TestReadReplyReadError(t *testing.T) {
 }
 
 func TestReadReplyFromCodec(t *testing.T) {
-	calls := replyEvents(responses.Reply{ResponseID: "r7", ToolName: "Bash", Arguments: `{"cmd":"true"}`})
+	calls := replyEvents(codec.Reply{ResponseID: "r7", ToolName: "Bash", Arguments: `{"cmd":"true"}`})
 	got, err := readReply(bytes.NewReader(bytes.Join(calls, nil)))
 	if err != nil {
 		t.Fatalf("tool call: error %v", err)
@@ -150,7 +149,7 @@ func TestReadReplyFromCodec(t *testing.T) {
 		t.Fatalf("tool call %+v, want %+v", got.tool, want)
 	}
 
-	answer := replyEvents(responses.Reply{ResponseID: "r8", Text: "done"})
+	answer := replyEvents(codec.Reply{ResponseID: "r8", Text: "done"})
 	got, err = readReply(bytes.NewReader(bytes.Join(answer, nil)))
 	if err != nil {
 		t.Fatalf("final answer: error %v", err)

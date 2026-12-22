@@ -1870,24 +1870,7 @@ fi
                     self.assertNotIn('uses: ./.github/actions/setup', policy)
                     self.assertIn('uses: ./.github/actions/policy', policy)
                     composite = Path('.github/actions/policy/action.yml').read_text()
-                    bootstrap_steps = re.findall(
-                        r'(?m)^    - uses: \./\.github/actions/setup\n(?:      .*\n)*', composite)
-                    self.assertEqual(len(bootstrap_steps), 1)
-                    self.assertEqual(composite.count('uses: ./.github/actions/setup'), 1)
-                    bootstrap = bootstrap_steps[0]
-                    self.assertEqual([line.strip() for line in bootstrap.splitlines()
-                                      if line.strip() and not line.lstrip().startswith('#')], [
-                        '- uses: ./.github/actions/setup',
-                        "if: ${{ steps.caller-bootstrap.outputs.needed == 'true' }}",
-                        'with:',
-                        "targets: '[]'",
-                        "compiled: 'true'",
-                        "cold: 'true'",
-                        "publish-caches: 'false'",
-                    ])
-                    self.assertIn('id: caller-bootstrap', composite)
-                    self.assertIn('python3 -B tests/ci/caller_errors.py --bootstrap-needed', composite)
-                    workflow = workflow.replace(bootstrap, '', 1)
+                    self.assertNotIn('uses: ./.github/actions/setup', composite)
                     producer = re.search(r'(?ms)^  linux_build:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     diagnostic_gate = ("publish-caches: ${{ github.ref == 'refs/heads/main' && "
                                        "!(github.event_name == 'workflow_dispatch' && inputs.cache_profile) }}")
@@ -2861,7 +2844,7 @@ class HostMemoryGateInputsSelectionTest(unittest.TestCase):
         for path in ("src/codecs/fixtures/image-input/pixel.png",
                      "tests/ci/host_memory.py", "tests/ci/busy_host.py", "tests/ci/host_history.py",
                      "tests/integration/h2_fixture.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
-                     "tests/ci/bash_timing.py"):
+                     "tests/ci/bash_timing.py", "harness-bench/bench/plan.py", "harness-bench/bench/ledger.py"):
             with self.subTest(path=path):
                 self.assertTrue(select([path], "review", AVAILABLE)["linux_memory_checks"])
 
@@ -2887,8 +2870,18 @@ class LoadgenSelectionTest(unittest.TestCase):
             with self.subTest(phase=phase):
                 self.assertTrue(select(["harness-bench/loadgen/core/machine.go"], phase, AVAILABLE)["loadgen"])
 
+    def test_harness_bench_source_selects_the_loadgen_check_not_the_full_check(self):
+        for path in ("harness-bench/bench/verdict.py", "harness-bench/harnesses/x/adapter.ts"):
+            with self.subTest(path=path):
+                result = select([path], "review", AVAILABLE)
+                self.assertTrue(result["loadgen"])
+                self.assertFalse(result["linux_memory_checks"])
+                self.assertNotIn("check", result["targets"])
+                self.assertNotIn("Unclassified path: full PR set and the full check", result["reasons"])
+
     def test_unrelated_change_does_not_select_the_loadgen_check(self):
-        for path in ("src/client.zig", "tests/ci/test_selection.py", "harness-bench/loadgen_notes.md"):
+        for path in ("src/client.zig", "tests/ci/test_selection.py", "harness-bench/RULES.md",
+                     "harness-bench/loadgen/contract.md"):
             with self.subTest(path=path):
                 self.assertFalse(select([path], "review", AVAILABLE)["loadgen"])
 
@@ -2906,6 +2899,14 @@ class LoadgenSelectionTest(unittest.TestCase):
         found = [command for name, command in prepush.checks(["harness-bench/loadgen/core/machine.go"], AVAILABLE, "HEAD")
                  if name == "loadgen"]
         self.assertEqual(found, [prepush.loadgen_check(shutil.which("go"))])
+
+    def test_prepush_runs_the_harness_bench_tests_with_the_loadgen_check(self):
+        import prepush
+        planned = dict(prepush.checks(["harness-bench/bench/plan.py"], AVAILABLE, "HEAD"))
+        self.assertEqual(planned["harness-bench"][-5:],
+                         ["discover", "-s", "harness-bench/bench", "-t", "harness-bench"])
+        self.assertIn("loadgen", planned)
+        self.assertIn("tests/ci: test_mixed_workload.py", planned)
 
     def test_prepush_has_no_loadgen_check_for_unrelated_change(self):
         import prepush
@@ -3027,7 +3028,7 @@ class LinkedDependencySelectionTest(unittest.TestCase):
                 if select([path], "review", AVAILABLE, graph=graph)["fast_targets"]:
                     failures.append((path, "declared small class selects a PR target"))
                 continue
-            explicit = (ci_policy(path) or path.startswith(("tests/qualification/", "harness-bench/loadgen/"))
+            explicit = (ci_policy(path) or path.startswith(("tests/qualification/", "harness-bench/"))
                         or path in DIAGNOSTIC_INTEGRATIONS or graph.targets(path)
                         or any(matches(path, patterns) for patterns in rules)
                         or matches(path, BOOTSTRAP_INPUTS) or path in BUILD_MODULE_PATHS

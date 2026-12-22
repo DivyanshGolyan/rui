@@ -1,10 +1,9 @@
 package responses
 
 import (
-	"bytes"
-	"encoding/json"
 	"strconv"
-	"unicode/utf8"
+
+	"harnessbench/loadgen/codec"
 )
 
 const (
@@ -14,22 +13,15 @@ const (
 	callFrameEvents = 2
 )
 
-type Reply struct {
-	ResponseID string
-	Text       string
-	ToolName   string
-	Arguments  string
-}
-
 type Stream struct {
-	reply   Reply
+	reply   codec.Reply
 	msgID   string
 	deltas  int
 	argsIdx int
 	length  int
 }
 
-func NewStream(r Reply) Stream {
+func NewStream(r codec.Reply) Stream {
 	s := Stream{
 		reply:   r,
 		msgID:   r.ResponseID + "-m",
@@ -47,6 +39,10 @@ func NewStream(r Reply) Stream {
 func (s Stream) Len() int { return s.length }
 
 func (s Stream) ArgsIndex() int { return s.argsIdx }
+
+func (s Stream) End() int { return s.length - 2 }
+
+func (s Stream) Pace(k int) (at, of int) { return min(k, s.deltas+2), s.deltas + 2 }
 
 func (s Stream) Append(dst []byte, k int) []byte {
 	last := s.length - 1
@@ -158,61 +154,14 @@ func appendDelta(dst []byte, msgID string, seq int, text string) []byte {
 	dst = append(dst, `data: {"type":"response.output_text.delta","sequence_number":`...)
 	dst = strconv.AppendInt(dst, int64(seq), 10)
 	dst = append(dst, `,"output_index":0,"item_id":`...)
-	dst = appendString(dst, msgID)
+	dst = codec.AppendString(dst, msgID)
 	dst = append(dst, `,"content_index":0,"delta":`...)
-	dst = appendString(dst, text)
+	dst = codec.AppendString(dst, text)
 	return append(dst, ",\"logprobs\":[]}\n\n"...)
-}
-
-func appendString(dst []byte, s string) []byte {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= utf8.RuneSelf {
-			return append(dst, encodeJSON(s)...)
-		}
-	}
-	dst = append(dst, '"')
-	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 0x20 && c != '"' && c != '\\' {
-			continue
-		}
-		dst = append(dst, s[start:i]...)
-		start = i + 1
-		switch c {
-		case '"', '\\':
-			dst = append(dst, '\\', c)
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			const hex = "0123456789abcdef"
-			dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0xF])
-		}
-	}
-	dst = append(dst, s[start:]...)
-	return append(dst, '"')
 }
 
 func appendPayload(dst []byte, payload any) []byte {
 	dst = append(dst, "data: "...)
-	dst = append(dst, encodeJSON(payload)...)
+	dst = append(dst, codec.JSON(payload)...)
 	return append(dst, "\n\n"...)
-}
-
-func encodeJSON(v any) []byte {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		panic(err)
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }

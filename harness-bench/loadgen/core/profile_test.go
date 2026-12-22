@@ -137,19 +137,23 @@ func TestParseProfileRejects(t *testing.T) {
 		{"version", `"version":1`, `"version":2`, "version 2 is not 1"},
 		{"name missing", `"name":"rui",`, ``, `missing key "name"`},
 		{"name empty", `"name":"rui"`, `"name":""`, "name is empty"},
-		{"wire", `"wire":"openai-responses"`, `"wire":"chat"`, `wire "chat" is not openai-responses`},
+		{"wire", `"wire":"openai-responses"`, `"wire":"chat"`, `wire "chat" is not openai-responses or anthropic-messages`},
 		{"route empty", `"route":"/responses"`, `"route":""`, "route is empty"},
 		{"aux missing", `"aux":[],`, ``, `missing key "aux"`},
-		{"aux calls", `"aux":[]`, `"aux":[{}]`, "aux calls are not supported in version 1"},
+		{"aux without a name", `"aux":[]`, `"aux":[{}]`, `aux 0: missing key "name"`},
+		{"aux on the whole route", `"aux":[]`, `"aux":[{"name":"t","match":{"path":"/responses"},"max_per_agent":1}]`, "a match on the route needs"},
+		{"aux unlimited", `"aux":[]`, `"aux":[{"name":"t","match":{"path":"/x"},"max_per_agent":0}]`, "max_per_agent must be at least 1"},
 		{"users", `"users":"rui"`, `"users":"web"`, `users "web" is not rui or line`},
 		{"tools null", `"tools":{` + shellTool + `}`, `"tools":null`, "tools is not an object"},
 		{"transport http2 missing", `"http2":true,`, ``, `transport: missing key "http2"`},
+		{"http2 without tls", `"tls":true`, `"tls":false`, "transport http2 needs tls"},
 		{"max_streams zero", `"max_streams":100`, `"max_streams":0`, "transport max_streams must be at least 1"},
 		{"tool name missing", `"name":"bash",`, ``, `tools shell: missing key "name"`},
 		{"tool name empty", `"name":"bash"`, `"name":""`, "tools shell: name is empty"},
 		{"unclosed placeholder", `${command}}`, `${command`, "tools shell: unclosed ${ in arguments"},
 		{"placeholder with space", `${command}`, `${a b}`, "tools shell: ${a b} is not a key name"},
 		{"empty placeholder", `${command}`, `${}`, "tools shell: ${} is not a key name"},
+		{"unknown modifier", `${command}`, `${command|sh}`, "tools shell: ${command|sh} is not a key name"},
 		{"result_contains empty", `"result_contains":"Exit code: 0."`, `"result_contains":""`, "tools shell: result_contains is empty"},
 		{"unknown top-level key", `"users":"rui"`, `"users":"rui","extra":1`, `unknown field "extra"`},
 		{"unknown tool key", `"name":"bash",`, `"name":"bash","extra":1,`, `unknown field "extra"`},
@@ -221,5 +225,48 @@ func TestPlanCheck(t *testing.T) {
 				t.Fatalf("Check error = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestRenderRaw(t *testing.T) {
+	tool := Tool{Name: "n", Arguments: `{"cmd":"cat ${path|raw}"}`}
+	got, err := tool.Render(mustAction(t, `{"kind":"n","path":"a \"b\" <c>\n\\","sleep_ns":0,"output_bytes":0}`))
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if want := `{"cmd":"cat a \"b\" <c>\n\\"}`; got != want {
+		t.Errorf("Render = %s, want %s", got, want)
+	}
+	number := mustAction(t, `{"kind":"n","path":1,"sleep_ns":0,"output_bytes":0}`)
+	if _, err := tool.Render(number); err == nil || !strings.Contains(err.Error(), "needs a string") {
+		t.Errorf("Render error = %v, want needs a string", err)
+	}
+	if err := tool.check(number); err == nil {
+		t.Error("check accepted a number for a raw placeholder")
+	}
+}
+
+func TestHarnessProfilesRender(t *testing.T) {
+	paths, err := filepath.Glob("../../harnesses/*/harness.json")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no harness profiles: %v", err)
+	}
+	actions := map[string]*Action{
+		"shell": mustAction(t, `{"kind":"shell","command":"printf '%s\\n' \"a b\"","description":"d","sleep_ns":0,"output_bytes":0}`),
+		"read":  mustAction(t, `{"kind":"read","path":"files/f0.txt","sleep_ns":0,"output_bytes":0}`),
+		"edit":  mustAction(t, `{"kind":"edit","path":"files/f0.txt","old":"p-0-f0-aaaaaa","new":"p-0-1-0-bbbbbb","sleep_ns":0,"output_bytes":0}`),
+	}
+	for _, path := range paths {
+		p, err := LoadProfile(path)
+		if err != nil {
+			t.Errorf("LoadProfile: %v", err)
+			continue
+		}
+		for kind, action := range actions {
+			got, err := p.Tools[kind].Render(action)
+			if err != nil || !json.Valid([]byte(got)) {
+				t.Errorf("%s %s: rendered %q, %v", path, kind, got, err)
+			}
+		}
 	}
 }
