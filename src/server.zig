@@ -1201,7 +1201,7 @@ fn serveOpened(
 ) !server_host.Stop {
     try execution_lanes.validateStartup(storage.lanes().len, .{
         .provider = served.anySignIn(),
-        .mcp = mcp_servers.scratch != null,
+        .mcp = mcp_servers.anySignIn(),
     });
     try lease.prepareScratch(hooks.fails(.startup_cleanup));
     const scratch_used = mcp_relist.catalog_storage.budget.used;
