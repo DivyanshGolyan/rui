@@ -147,7 +147,7 @@ def main(argv, root_password, github_env=None):
         try:
             port, ca = start_tls(name, socket_dir, root_password, *UNIT_SERVER, "--env", "MYSQL_ROOT_HOST=%",
                                  command=UNIT_SERVER_COMMAND)
-            status = json.dumps({live_engines.MYSQL_PORT: port, live_engines.MYSQL_CA: ca})
+            status = json.dumps(live_engines.mysql_tls(port, ca))
             return 0
         except subprocess.CalledProcessError as error:
             print(error.stderr, file=sys.stderr)
@@ -167,8 +167,8 @@ def main(argv, root_password, github_env=None):
         tls = json.loads(status)
         if github_env:
             with open(github_env, "a", encoding="utf-8") as out:
-                for key in (live_engines.MYSQL_PORT, live_engines.MYSQL_CA):
-                    print(f"{key}={tls[key]}", file=out)
+                for key, value in tls.items():
+                    print(f"{key}={value}", file=out)
         return 0
     raise SystemExit(__doc__)
 

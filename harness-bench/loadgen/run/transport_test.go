@@ -66,7 +66,7 @@ func TestThousandsOfHTTP1Connections(t *testing.T) {
 	dir := t.TempDir()
 	planDir := writePlan(t, dir, 1, 1, testSleep)
 	prof := writeProfile(t, dir)
-	d, err := newDriver(planDir, prof, filepath.Join(dir, "out"), 2, io.Discard, io.Discard)
+	d, err := newDriver(planDir, prof, filepath.Join(dir, "out"), "", 2, io.Discard, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

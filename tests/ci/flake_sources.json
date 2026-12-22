@@ -79,7 +79,7 @@
     "test_double": 10
   },
   "tests/ci/test_catalog_diagnostics.py": {
-    "test_double": 14
+    "test_double": 13
   },
   "tests/ci/test_ci_plan.py": {
     "test_double": 1
@@ -166,7 +166,7 @@
     "test_double": 17
   },
   "tests/ci/test_tool_profile_fixture.py": {
-    "test_double": 21
+    "test_double": 20
   },
   "tests/ci/test_unit_test_names.py": {
     "test_double": 5
@@ -248,7 +248,7 @@
     "unfenced_keys": 3
   },
   "tests/integration/host_process_test.py": {
-    "test_double": 55
+    "test_double": 54
   },
   "tests/integration/host_status_integration.py": {
     "fixed_sleep": {
@@ -330,7 +330,7 @@
     }
   },
   "tests/integration/transport_h2_integration_test.py": {
-    "test_double": 45
+    "test_double": 44
   },
   "tests/integration/upgrade_integration.py": {
     "unfenced_keys": 1

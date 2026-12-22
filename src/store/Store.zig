@@ -5724,7 +5724,7 @@ test "dispatch wake registrations share commits, own lane completions and detach
             try std.testing.expect(wakes[index].isSet() and !wakes[1 - index].isSet());
             wakes[index].reset();
         }
-        storage.loss().fence(&storage.fenced);
+        try std.testing.expectEqual(error.StoreFenced, fence(&storage, error.StoreFenced));
         Store.landedWoken(&active[0]);
         for (&wakes) |*wake| {
             try std.testing.expect(wake.isSet());

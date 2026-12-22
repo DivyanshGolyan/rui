@@ -48,7 +48,7 @@ class Invalid(Exception):
     pass
 
 
-def load_manifest(name):
+def load_manifest(name, settings=None):
     directory = Path(name).resolve() if os.sep in name else ROOT / 'harnesses' / name
     path = directory / 'manifest.json'
     if not path.is_file():
@@ -56,7 +56,31 @@ def load_manifest(name):
         raise UsageError(f'unknown harness {name!r}; known: {", ".join(known)}')
     manifest = json.loads(path.read_text())
     manifest['directory'] = directory
+    shared = (settings or {}).get('shared_project', '0')
+    if shared not in ('0', '1'):
+        raise UsageError('shared_project must be 0 or 1')
+    if shared == '1':
+        if 'shared_project' not in manifest:
+            raise UsageError(f'{name} does not support shared_project')
+        manifest['name'] += '-shared'
+        manifest['adapter'].append('--shared-project')
+        manifest['settings'].append({'setting': 'shared_project=1', 'why': 'All sessions use one project directory.'})
+    else:
+        manifest.pop('shared_project', None)
     return manifest
+
+
+def profile_args(manifest, out, work):
+    path = (manifest['directory'] / manifest.get('profile', 'harness.json')).resolve()
+    if 'shared_project' not in manifest:
+        return ['--harness', str(path)]
+    profile = json.loads(path.read_text())
+    profile['name'] = manifest['name']
+    for kind, arguments in manifest['shared_project'].items():
+        profile['tools'][kind]['arguments'] = arguments
+    path = out / 'harness.json'
+    path.write_text(json.dumps(profile, indent=1) + '\n')
+    return ['--harness', str(path), '--work-dir', str(work)]
 
 
 def fill(argv, values):
@@ -296,9 +320,8 @@ class Run:
         count = len(self.allowed) if self.kind == 'none' else len(self.allowed) - self.size.vcpus
         if count < 1:
             raise Invalid(f'the {self.kind} box leaves no CPU for the load generator')
-        profile = self.values['profile']
         self.loadgen = Child('loadgen', [
-            self.values['loadgen'], 'run', '--plan', str(self.out / 'plan'), '--harness', profile,
+            self.values['loadgen'], 'run', '--plan', str(self.out / 'plan'), *self.values['profile_args'],
             '--out', str(self.out / 'ledger'), '--cpus', str(count)], self.events, self.out / 'loadgen.log', self.root)
         return self.expect('listening', LISTEN_S)
 
@@ -588,7 +611,7 @@ def run(harness, levels, seed, box_kind, size, out, settings=None, state_root=No
         header, rows = workload.plan(levels, seed, **(timing or {}))
     except ValueError as error:
         raise UsageError(str(error))
-    manifest = load_manifest(harness)
+    manifest = load_manifest(harness, settings)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     bin_dir = Path(bin_dir).resolve() if bin_dir else out / 'bin'
@@ -607,11 +630,11 @@ def run(harness, levels, seed, box_kind, size, out, settings=None, state_root=No
             raise UsageError(f"--state-root is on {host['state_filesystem']}; use a real disk")
         unofficial.append(f"state on {host['state_filesystem']}")
     values = programs(manifest, bin_dir, settings or {})
-    values['profile'] = str((manifest['directory'] / manifest.get('profile', 'harness.json')).resolve())
 
     root = Path(tempfile.mkdtemp(prefix='run-', dir=state_root))
     for name in ('work', 'state', 'home'):
         (root / name).mkdir()
+    values['profile_args'] = profile_args(manifest, out, root / 'work')
     env = environment(root / 'home')
     version = version_of(manifest, values, env)
     (out / 'plan').mkdir()

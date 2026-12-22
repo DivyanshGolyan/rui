@@ -9,7 +9,6 @@ import os_semantics
 import subprocess
 import sys
 import tempfile
-import threading
 
 import bash_fixture
 import model_fixture as fixture
@@ -77,9 +76,8 @@ def endpoint_for(name, command, stdin=None, timeout_ms=None):
     responses = []
     bash_fixture.add_exchange(responses, name, command, stdin=stdin, timeout_ms=timeout_ms)
     endpoint = fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
-    return endpoint, thread, f"http://127.0.0.1:{endpoint.server_port}/responses"
+    endpoint.start()
+    return endpoint, f"http://127.0.0.1:{endpoint.server_port}/responses"
 
 
 def admit(state, store, endpoint_url, name, fault=None, gated=False):
@@ -208,7 +206,7 @@ else:
     command = "; ".join((bash_fixture.publish_pid(leader_path),
                          bash_fixture.start_detached_shell(writer_command, writer_ready),
                          "exec sleep 30"))
-    endpoint, thread, endpoint_url = endpoint_for(
+    endpoint, endpoint_url = endpoint_for(
         name, command, timeout_ms=2000 if reason == "timed_out" else None,
     )
     host = None
@@ -266,9 +264,7 @@ else:
             fixture.stop_host(host)
         if detached_pid is not None and bash_fixture.process_exists(detached_pid):
             os.kill(detached_pid, signal.SIGKILL)
-        endpoint.shutdown()
-        endpoint.server_close()
-        thread.join(timeout=5)
+        endpoint.retire()
 
 
 def natural_exit_signaling(root, inherited_ignore=False):
@@ -276,7 +272,7 @@ def natural_exit_signaling(root, inherited_ignore=False):
     state = root / name
     state.mkdir(mode=0o700)
     store = state / "store"
-    endpoint, thread, endpoint_url = endpoint_for(name, "printf finished")
+    endpoint, endpoint_url = endpoint_for(name, "printf finished")
     host = None
     try:
         args = fixture.host_arguments(store, endpoint_url)
@@ -302,9 +298,7 @@ def natural_exit_signaling(root, inherited_ignore=False):
     finally:
         if host is not None:
             fixture.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        thread.join(timeout=5)
+        endpoint.retire()
 
 
 def main():
@@ -322,7 +316,7 @@ def main():
         state.mkdir(mode=0o700)
         store = state / "store"
         bash_pid_path = state / "bash-pid"
-        endpoint, thread, endpoint_url = endpoint_for(
+        endpoint, endpoint_url = endpoint_for(
             name,
             f"{bash_fixture.publish_pid(bash_pid_path)} && trap '' TERM && sleep 30",
             stdin="x" * 122880,
@@ -359,9 +353,7 @@ def main():
         finally:
             if host is not None:
                 fixture.stop_host(host)
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
+            endpoint.retire()
 
         name = "lifecycle-store-lease-drain"
         state = root / name
@@ -369,7 +361,7 @@ def main():
         store = state / "store"
         bash_pid_path = state / "bash-pid"
         command_release = state / "command-release"
-        endpoint, thread, endpoint_url = endpoint_for(
+        endpoint, endpoint_url = endpoint_for(
             name,
             f"{bash_fixture.publish_pid(bash_pid_path)} && "
             f"while [ ! -e {command_release} ]; do sleep 0.01; done",
@@ -440,9 +432,7 @@ def main():
                 draining.close()
             if host is not None:
                 fixture.stop_host(host)
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
+            endpoint.retire()
 
         for fault in (
             "reap",
@@ -455,7 +445,7 @@ def main():
             state.mkdir(mode=0o700)
             store = state / "store"
             launch_counter = state / "launch-counter"
-            endpoint, thread, endpoint_url = endpoint_for(name, f"printf x >> {launch_counter}")
+            endpoint, endpoint_url = endpoint_for(name, f"printf x >> {launch_counter}")
             host = None
             try:
                 host, session = admit(state, store, endpoint_url, name, f"bash-{fault}", gated=True)
@@ -495,9 +485,7 @@ def main():
             finally:
                 if host is not None:
                     fixture.stop_host(host)
-                endpoint.shutdown()
-                endpoint.server_close()
-                thread.join(timeout=5)
+                endpoint.retire()
 
         prove_faulted_cleanup_cuts_off_pipe(root, "cleanup-watchdog", "timed_out")
         prove_faulted_cleanup_cuts_off_pipe(root, "reap-watchdog", "stopped")
@@ -506,7 +494,7 @@ def main():
         state = root / name
         state.mkdir(mode=0o700)
         store = state / "store"
-        endpoint, thread, endpoint_url = endpoint_for(name, "true")
+        endpoint, endpoint_url = endpoint_for(name, "true")
         host = None
         try:
             host, session = admit(state, store, endpoint_url, name, "bash-reap")
@@ -533,16 +521,14 @@ def main():
         finally:
             if host is not None:
                 fixture.stop_host(host)
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
+            endpoint.retire()
 
         name = "lifecycle-idle-detached-writer"
         state = root / name
         state.mkdir(mode=0o700)
         store = state / "store"
         detached_pid_path = state / "detached-pid"
-        endpoint, thread, endpoint_url = endpoint_for(
+        endpoint, endpoint_url = endpoint_for(
             name,
             bash_fixture.start_detached_shell(
                 f"{bash_fixture.publish_pid(detached_pid_path)}; sleep 30", detached_pid_path
@@ -574,16 +560,14 @@ def main():
                 fixture.stop_host(host)
             if detached_pid is not None and bash_fixture.process_exists(detached_pid):
                 os.kill(detached_pid, signal.SIGKILL)
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
+            endpoint.retire()
 
         name = "lifecycle-tail-snapshot"
         state = root / name
         state.mkdir(mode=0o700)
         store = state / "store"
         detached_ready = state / "detached-ready"
-        endpoint, thread, endpoint_url = endpoint_for(
+        endpoint, endpoint_url = endpoint_for(
             name,
             bash_fixture.start_detached_shell(
                 f"echo $$ > {detached_ready}; sleep 2", detached_ready
@@ -604,15 +588,13 @@ def main():
         finally:
             if host is not None:
                 fixture.stop_host(host)
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
+            endpoint.retire()
 
         name = "lifecycle-signal"
         state = root / name
         state.mkdir(mode=0o700)
         store = state / "store"
-        endpoint, thread, endpoint_url = endpoint_for(name, "true")
+        endpoint, endpoint_url = endpoint_for(name, "true")
         host = None
         try:
             host, session = admit(state, store, endpoint_url, name, "bash-signal")
@@ -630,9 +612,7 @@ def main():
         finally:
             if host is not None:
                 fixture.stop_host(host)
-            endpoint.shutdown()
-            endpoint.server_close()
-            thread.join(timeout=5)
+            endpoint.retire()
 
         print(json.dumps({"bash_lifecycle_faults": "passed"}, sort_keys=True))
         completed = True

@@ -116,8 +116,7 @@ def mixed_effect_drain(provider_first):
         provider_release = threading.Event()
         endpoint = fixture.SuccessEndpoint([], responses_by_input={
             "bash": proposal, "provider": (fixture.ResponseSpec(large, {}), provider_release)})
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        thread.start()
+        endpoint.start()
         host = None
         diagnostics = None
         signalled = PauseGate("host.shutdown_signalled", occurrence=1)
@@ -185,13 +184,11 @@ def mixed_effect_drain(provider_first):
                     "provider_released": provider_release.is_set()})
             errors = []
             for dispose in (signalled.close, lambda: stop_process(host) if host is not None else None,
-                            provider_release.set, endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                            provider_release.set, endpoint.retire):
                 try:
                     dispose()
                 except BaseException as error:
                     errors.append(error)
-            if thread.is_alive():
-                errors.append(AssertionError("Host-stop endpoint thread did not retire"))
             if errors:
                 if incoming_error is None:
                     raise errors[0]
@@ -239,8 +236,7 @@ def drain_stop():
             "hang": (fixture.ResponseSpec(fixture.sse_answer("hang", "r", "answer", "never")[0], {}), held),
             "yield": (fixture.ResponseSpec(fixture.sse_answer("yield", "r", "answer", "never")[0], {}), held),
             "bash": proposal})
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        thread.start()
+        endpoint.start()
         hosts = []
         pauses = []
         try:
@@ -299,7 +295,7 @@ def drain_stop():
                 released.set, held.set,
                 *(lambda pause=pause: pause.kill() if pause.poll() is None else None for pause in pauses),
                 *(lambda host=host: stop_process(host) for host in hosts),
-                endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5),
+                endpoint.retire,
             )
 
 
@@ -313,8 +309,7 @@ def main():
         responses = []
         bash_fixture.add_exchange(responses, "host-stop", "printf stopped")
         endpoint = fixture.SuccessEndpoint(responses)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        thread.start()
+        endpoint.start()
         host = None
         replacement = None
         diagnostics = None
@@ -475,7 +470,7 @@ def main():
                 lambda: stop_process(inspector) if inspector is not None else None,
                 lambda: stop_process(host) if host is not None else None,
                 lambda: stop_process(replacement) if replacement is not None else None,
-                endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5),
+                endpoint.retire,
             )
 
 

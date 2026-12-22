@@ -296,8 +296,7 @@ def _run(parser, args):
                 flags=args.flag) as s:
         env = dict(os.environ, RUI_MYSQL_URL=s.url, RUI_MYSQL_SOCKET=s.socket,
                    RUI_MYSQL_CLIENT=shlex.join(s.client))
-        env.update({live_engines.MYSQL_SOCKET: s.socket, live_engines.MYSQL_ROOT_PASSWORD: password,
-                    live_engines.MYSQL_PORT: str(s.port), live_engines.MYSQL_CA: s.ca})
+        env.update(live_engines.mysql_environment(s.socket, password, s.port, s.ca))
         child = subprocess.Popen(command, env=env)
         try:
             code = child.wait()

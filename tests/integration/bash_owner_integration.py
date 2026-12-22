@@ -4,7 +4,6 @@ import pathlib
 import shutil
 import sqlite3
 import tempfile
-import threading
 
 import bash_fixture
 import model_fixture as fixture
@@ -29,13 +28,12 @@ def continuation_endpoint(names):
         for name in names
     ]
     endpoint = fixture.SuccessEndpoint(specs)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     try:
-        thread.start()
+        endpoint.start()
     except BaseException:
-        dispose_owner_case(None, endpoint, thread)
+        dispose_owner_case(None, endpoint)
         raise
-    return endpoint, thread, specs
+    return endpoint, specs
 
 
 def resolution_after_stop(store, session):
@@ -61,10 +59,9 @@ def prove_timeout_feedback(state):
         command = 'printf "%s" "$PWD"' if effective is None else f"printf before; printf x >> '{marker}'; sleep 30"
         bash_fixture.add_exchange(responses, name, command, timeout_ms=override)
     endpoint = fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     host = None
     try:
-        thread.start()
+        endpoint.start()
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses", "--set", 'tools.bash.timeoutMs=500')
         for index, (name, _, effective) in enumerate(cases):
             session = bash_fixture.configure(state, store, f"{name}-config", workspace=workspace)
@@ -96,7 +93,7 @@ def prove_timeout_feedback(state):
         print("Bash timeout feedback: default 500 ms, override 800 ms, saved/model result identity and success control passed")
         print("Workspace framing: quoted path round-trip, one instruction section and exact native Bash cwd passed")
     finally:
-        dispose_owner_case(host, endpoint, thread)
+        dispose_owner_case(host, endpoint)
 
 
 def main():
@@ -105,7 +102,7 @@ def main():
     state.mkdir(mode=0o700)
     store = root / "store"
     host = None
-    endpoint = endpoint_thread = None
+    endpoint = None
     completed = False
     try:
         prove_timeout_feedback(state)
@@ -113,7 +110,7 @@ def main():
             state, store, "preparation-failure", ":" + " " * (120 * 1024)
         )
         reuse_session, reuse_action = stage_action(state, store, "slot-reuse", "true")
-        endpoint, endpoint_thread, continuations = continuation_endpoint(
+        endpoint, continuations = continuation_endpoint(
             ("preparation-failure", "slot-reuse")
         )
         host = fixture.start_host(
@@ -148,8 +145,8 @@ def main():
             fixture.wait_for(lambda session=session: bash_fixture.execution_custody_idle(store, session), f"{name} cleanup")
         fixture.stop_host(host)
         host = None
-        dispose_owner_case(None, endpoint, endpoint_thread)
-        endpoint = endpoint_thread = None
+        dispose_owner_case(None, endpoint)
+        endpoint = None
         assert resolution_after_stop(store, preparation_session) == "spawn_failed"
         assert resolution_after_stop(store, reuse_session) == "succeeded"
 
@@ -160,7 +157,7 @@ def main():
         ):
             isolated_store = root / f"{name}-store"
             session, action = stage_action(state, isolated_store, name, command, stdin=stdin)
-            endpoint, endpoint_thread, continuations = continuation_endpoint((name,))
+            endpoint, continuations = continuation_endpoint((name,))
             host = fixture.start_host(
                 isolated_store,
                 f"http://127.0.0.1:{endpoint.server_port}/responses",
@@ -181,8 +178,8 @@ def main():
             fixture.wait_for(lambda: bash_fixture.execution_custody_idle(isolated_store, session), f"{name} cleanup")
             fixture.stop_host(host)
             host = None
-            dispose_owner_case(None, endpoint, endpoint_thread)
-            endpoint = endpoint_thread = None
+            dispose_owner_case(None, endpoint)
+            endpoint = None
             assert resolution_after_stop(isolated_store, session) == expected
             assert not (root / "forbidden-input-budget").exists(), "uncharged stdin launched"
 
@@ -195,7 +192,7 @@ def main():
             state, retention_store, "retention-second",
             "head -c 20001 /dev/zero | tr '\\0' c; printf current",
         )
-        endpoint, endpoint_thread, continuations = continuation_endpoint(
+        endpoint, continuations = continuation_endpoint(
             ("retention-first", "retention-second")
         )
         host, fields = start_ready_process(
@@ -279,12 +276,12 @@ def main():
         assert all(path.exists() for path in retained_paths)
         fixture.stop_host(host)
         host = None
-        dispose_owner_case(None, endpoint, endpoint_thread)
-        endpoint = endpoint_thread = None
+        dispose_owner_case(None, endpoint)
+        endpoint = None
         completed = True
     finally:
         dispose_all(
-            lambda: dispose_owner_case(host, endpoint, endpoint_thread),
+            lambda: dispose_owner_case(host, endpoint),
             lambda: shutil.rmtree(root) if completed else retain_failure_state("Bash owner failure state", root),
         )
 
