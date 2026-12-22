@@ -126,8 +126,9 @@ def parse_write_bytes(text):
 
 def parse_rollup(text):
     values = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in text.splitlines()[1:]}
-    own = values.get('Pss_Anon', 0) + values.get('Pss_Shmem', 0)
-    return values.get('Pss', 0), own, values.get('Private_Dirty', 0)
+    if not values:
+        return 0, 0, 0
+    return values['Pss'], values['Pss_Anon'] + values['Pss_Shmem'], values['Private_Dirty']
 
 
 def rollup(pid):
