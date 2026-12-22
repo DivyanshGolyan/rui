@@ -1758,7 +1758,7 @@ pub const Preparation = struct {
                 return error.RequestSealFailed;
             if (self.state.memo_write) |*write| {
                 std.debug.assert(write.written == check.hashed);
-                history_memo.Table.appendChunk(self.writer.io, write, window) catch self.abandonMemoWrite();
+                self.state.memos.?.appendChunk(self.writer.io, write, window) catch self.abandonMemoWrite();
             }
             check.take(window);
             bytes_left.* -= count;

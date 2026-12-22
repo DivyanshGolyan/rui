@@ -787,6 +787,10 @@ fn configureHostLaunch(b: *std.Build, compile: *std.Build.Step.Compile) void {
         .file = b.path("src/host_launch.c"),
         .flags = native_c_flags,
     });
+    compile.root_module.addCSourceFile(.{
+        .file = b.path("src/os/scratch_space.c"),
+        .flags = native_c_flags,
+    });
     addHostIdentity(b, compile.root_module);
 }
 
