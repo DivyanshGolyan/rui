@@ -2519,7 +2519,7 @@ const CapturedParts = struct {
                 image_bytes = std.math.add(u64, image_bytes, image.bytes) catch return error.ValueTooLong;
                 if (image_bytes > (@import("input_media.zig").Limits{}).max_bytes) return error.ValueTooLong;
                 const mime = fields.mime orelse return error.UnexpectedToken;
-                if (!mime.eql(image.media.format.mime())) return error.UnexpectedToken;
+                if (@import("input_media.zig").Format.fromApiMime(mime.slice()) != image.media.format) return error.UnexpectedToken;
                 break :blk .{ .length = image.bytes, .digest = image.digest, .kind = .{ .image = .{ .media = image.media } } };
             } else return error.UnexpectedToken;
             var encoded: [parts.Manifest.max_entry_bytes]u8 = undefined;
@@ -3807,7 +3807,7 @@ fn parseResponseFields(bytes: []const u8) !ResponseFields {
             upgrade.?.set(value) catch {};
         } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
             if (kind != null) return error.InvalidResponse;
-            kind = if (std.ascii.eqlIgnoreCase(value, "application/json"))
+            kind = if (protocol.isJsonContentType(value))
                 .command_json
             else if (std.ascii.eqlIgnoreCase(value, "text/plain; charset=utf-8"))
                 .result_text
@@ -8084,13 +8084,20 @@ test "ADM-25 image capture survives source replacement and reopen" {
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     var image_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const image_path = try std.fmt.bufPrint(&image_buffer, "{s}/image.png", .{root});
-    const operands = [_]MessageOperand{ .{ .text = "before" }, .{ .image = image_path }, .{ .text = "after" } };
+    const media = @import("input_media.zig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "second", .data = media.webp_fixture });
+    var second_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const second = try std.fmt.bufPrint(&second_buffer, "{s}/second", .{root});
+    const operands = [_]MessageOperand{ .{ .text = "before" }, .{ .image = image_path }, .{ .image = second }, .{ .image_bytes = media.gif_fixture }, .{ .text = "after" } };
     var captured = try captureMessage(io, .{ .store = root, .session = "k7m2qx", .text_path = "", .operands = &operands, .operand_stdin = .{ .file = empty_stdin } }, .{ .generated = root }).get();
     const saved = captured.identity().*;
     const target = captured.target;
     var before: [8192]u8 = undefined;
     const count = try captured.file.readPositionalAll(io, &before, 0);
     try std.testing.expect(count != 0 and count < before.len);
+    for ([_][]const u8{ "image/webp", "image/gif", media.fixtureBase64(media.webp_fixture), media.fixtureBase64(media.gif_fixture) }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, before[0..count], needle) != null);
+    }
     try tmp.dir.writeFile(io, .{ .sub_path = "image.png", .data = "changed" });
     try tmp.dir.deleteFile(io, "image.png");
     var again: [8192]u8 = undefined;

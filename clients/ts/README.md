@@ -221,7 +221,7 @@ for await (const entry of session.listActivity()) {
     if ("parts" in entry && entry.parts) {
         for (const part of entry.parts) {
             if (part.type === "text") console.log(part.text ?? `(use readPart for ${part.bytes} bytes)`);
-            else await writeFile(`image-${part.ordinal}.${part.mime === "image/png" ? "png" : "jpg"}`, await session.readPart(entry, part.ordinal));
+            else await writeFile(`image-${part.ordinal}.${part.mime.split("/")[1]}`, await session.readPart(entry, part.ordinal));
         }
     } else if ("text" in entry) console.log(entry.text);
 }
@@ -240,7 +240,7 @@ Pass an AbortSignal as `signal` to end the iterator immediately, even while it w
 
 `ruicode/pi-durable` reads the chats of a [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) app through that library's own `Storage` methods and lands each one in a Rui Session of its own, so a storage backend of your own works unchanged. It runs no pi-durable code: pass your already-open `Storage` and the `Context` your pi-durable gives it.
 
-One conversation is one Session, found by the same key on every run, so a run that stopped resumes where it left off and a run over conversations already imported sends nothing.
+Within a namespace, each conversation has its own Session. With the same pi-durable release and translation version, an unfinished import resumes where it stopped. Import a conversation once nothing adds to it: a reply or tool result added between two runs can join an item that already landed, and is then left out. A sealed import sends nothing. Two things outlive a later pi-durable reset, as they do in any Session: instructions, until new ones replace them, and the first user message, which is the summary when one opens the conversation.
 
 ```ts
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -255,10 +255,12 @@ const run = await importAll(rui, storage, {
 	session: { workspace: "/srv/app", connection: "openai", model: "gpt-5.1", effort: null, compactAt: 100000, tools: ["bash"], permissionMode: "ask" },
 });
 run.conversations; // each conversation's Session, what landed, and what it left behind
-run.failed; // conversations a later run retries
+run.failed; // conversations that failed and their errors
 ```
 
-Pass the same `session` spec on every run of a namespace: a Session is found by its idempotency key, and the Host refuses a repeat of a key whose content changed.
+Pass the same `session` spec on every run of a namespace. The Host refuses to reuse a Session key with a different spec.
+
+If either version changes, the Host reports `source_format_changed` before the importer sends any items. A sealed import from an older translation stays sealed and unchanged. To restart an unfinished import, pass its conversation ID and a new `namespace` to `importConversation` from `ruicode/pi-durable`. This creates a new Session for that conversation. Running `importAll` with the new namespace would also copy the completed conversations.
 
 For each completed scan the importer checks this balance before requesting a seal. A mismatch fails the conversation.
 
@@ -267,7 +269,7 @@ scan.scanned === scan.consumed + skipped.customKind + skipped.displayOnly
     + skipped.emptyItem + skipped.unmatchedResult
 ```
 
-Compare `scan.scanned` with an independent count of entries visible to that conversation in the same source snapshot. A fork includes its inherited prefix. A resume scans the whole view again. An already sealed import returns `scan: null`, while a completed empty scan reports two zeros. `readConversation` reports `null` until its items are exhausted.
+Compare `scan.scanned` with an independent count of entries visible to that conversation in the same source snapshot. A fork includes its inherited prefix. A resume scans the whole view again. A sealed import with the same versions returns `scan: null`, while a completed empty scan reports two zeros. `readConversation` reports `null` until its items are exhausted.
 
 Each folded tool result counts as a consumed entry. `sent` counts items sent this run and `landed` counts items across runs. Check `skipped.reasoning`, `call`, `foreignImage` and `contextEdits` separately for missing parts or edits. `droppedReasoning` covers only the Host's drops from this run's sends.
 

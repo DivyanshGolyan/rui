@@ -95,7 +95,7 @@ export async function writeScript(kit: PiKit, script: Script): Promise<PiWritten
 					break;
 				}
 				case "custom":
-					firstOf.set(index, await append(custom, { model: [said("a ticket note", at)] }));
+					firstOf.set(index, await append(custom, {}));
 					break;
 			}
 		}

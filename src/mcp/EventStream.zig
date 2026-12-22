@@ -38,6 +38,15 @@ const Move = struct {
     dispatched: bool = false,
 };
 
+pub fn nextMessage(self: *EventStream, rest: *[]const u8, data: *std.Io.Writer) Error!bool {
+    while (rest.*.len != 0) {
+        const step = try self.next(rest.*, data);
+        rest.* = rest.*[step.used..];
+        if (step.dispatched and data.end != 0) return true;
+    }
+    return false;
+}
+
 pub fn next(self: *EventStream, input: []const u8, data: *std.Io.Writer) Error!Step {
     var at: usize = 0;
     while (at < input.len) {
@@ -141,10 +150,7 @@ fn collect(body: []const u8, split: usize, out: *std.Io.Writer) !void {
     var data: std.Io.Writer = .fixed(&data_buffer);
     for ([_][]const u8{ body[0..split], body[split..] }) |read| {
         var rest = read;
-        while (true) {
-            const step = try stream.next(rest, &data);
-            rest = rest[step.used..];
-            if (!step.dispatched) break;
+        while (try stream.nextMessage(&rest, &data)) {
             try out.print("{s}|", .{data.buffered()});
             data = .fixed(&data_buffer);
         }
@@ -169,11 +175,22 @@ test "events are dispatched by blank lines, data lines joined by LF" {
 
 test "comments, unknown fields and empty events carry nothing" {
     try expectEvents(": keep-alive\n\n:\r\n\r\nretry: 10\n\nfoo: data: no\n\ndata: yes\n\n", "yes|");
-    try expectEvents("data\n\n", "|");
     try expectEvents("datum: x\ndata2: y\ndata: z\n\n", "z|");
     try expectEvents("\xefdata: x\n\ndata: y\n\n", "y|");
     try expectEvents("\xef\xbbdata: x\n\n\xef\xbb\xbfdata: y\n\n", "");
     try expectEvents("\xef\xbb\n\ndata: z\n\n", "z|");
+}
+
+test "MCP SSE messages skip only zero-byte payloads across every read split" {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "data\n\n", "" },
+        .{ "id: 42\r\ndata: \r\n\r\ndata: {}\r\n\r\n", "{}|" },
+        .{ "data: a\n\ndata:\n\ndata\n\ndata: b\n\n", "a|b|" },
+        .{ "data:  \n\n", " |" },
+        .{ "data:\ndata:\n\n", "\n|" },
+        .{ "data\ndata: x\ndata:\n\n", "\nx\n|" },
+    };
+    for (cases) |case| try expectEvents(case[0], case[1]);
 }
 
 test "an event the body ends inside is dropped" {
@@ -230,6 +247,7 @@ const rows = [_]Row{
     .{ .prefix = "data:v", .event = .letter, .dispatched = false, .data = "va" },
     .{ .prefix = "data:v", .event = .space, .dispatched = false, .data = "v " },
     .{ .prefix = "data:v", .event = .line_end, .dispatched = false, .data = "v" },
+    .{ .prefix = "data\n", .event = .line_end, .dispatched = true, .data = "" },
     .{ .prefix = "data:v\n", .event = .line_end, .dispatched = true, .data = "v" },
     .{ .prefix = ":", .event = .colon, .dispatched = false, .data = "" },
     .{ .prefix = ":", .event = .letter, .dispatched = false, .data = "" },

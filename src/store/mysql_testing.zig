@@ -19,7 +19,7 @@ const os = @import("os");
 const dialect = @import("mysql_dialect_check.zig");
 const action_domain = @import("domain/action.zig");
 const ActionSettlement = action_domain.ActionSettlement;
-const action_set = @import("tests/action.zig");
+const action_tests = @import("tests/action.zig");
 pub var mutex: std.Io.Mutex = .init;
 var root: wire.Connection = undefined;
 var opened = false;
@@ -344,7 +344,15 @@ pub fn historyStatistics(storage: *Store, comptime freeze: bool) !void {
     defer mutex.unlock(std.testing.io);
     try use(storage);
     const options = if (freeze) " STATS_PERSISTENT=1, STATS_AUTO_RECALC=0" else " STATS_PERSISTENT=DEFAULT, STATS_AUTO_RECALC=DEFAULT";
-    inline for (.{ "model_call", "model_output_item", "admission", "turn", "conversation_entry" }) |table| try run("ALTER TABLE " ++ table ++ options);
+    inline for (.{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command" }) |table| try run("ALTER TABLE " ++ table ++ options);
+}
+
+pub fn reopenPublications(storage: *Store) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    try run("FLUSH TABLES conversation_entry, model_output_item, command");
+    try run("SELECT 1 FROM conversation_entry, model_output_item, command LIMIT 0");
 }
 
 pub fn analyzeTables(storage: *Store) !void {
@@ -1233,128 +1241,40 @@ test "L1 L15 a MySQL Store opens every compiled lane and closes them" {
     try reopened.close();
 }
 
-const session_head = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ " FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
-    .Args = struct { session_ref: []const u8 },
-    .Row = struct { head: rsql.SessionHead },
-    .cardinality = .one,
-});
-
-const session_date = rsql.Write(.{
-    .sql = "UPDATE session SET label=label WHERE session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead },
-    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SessionDateGuard } },
-});
-
-const SessionDate = struct {
-    pub const rounds = transition.rounds(.{ .head = .{ .always, error.SessionDateRead } });
-    pub const round_budget = 2;
-    pub const commit: transition.Commit = .transaction;
-    pub const begin: ?rounds.At = null;
-    pub const Input = struct { session: []const u8 };
-    pub const Result = void;
-    pub const Ordinary = error{SessionDateGuard};
-    pub const Guards = error{SessionDateGuard};
-    pub const Declined = error{};
-
-    input: Input,
-    loaded: session_head.Result = undefined,
-
-    pub fn owner(t: *const SessionDate) transition.Owner {
-        return transition.ownerOf(t.input.session[0..change_ring.id_bytes]);
-    }
-
-    pub fn step(t: *SessionDate, r: *transition.Round(SessionDate), ran: ?rounds.At) !transition.Next(SessionDate) {
-        if (ran == null) {
-            r.read(session_head, .{ .session_ref = t.input.session }, &t.loaded);
-            return .{ .round = .head };
+test "store.mysql offline close proves every held group while pass end closes only its lane" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const End = enum { settle, explicit, interrupted };
+    for (std.enums.values(End)) |end| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch {};
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        const lanes = storage.lanes();
+        for (lanes, 0..) |*lane, i| {
+            const id = 9100 + @as(u64, i);
+            if (end == .interrupted and i == 1) {
+                try testing.interruptMysqlGroupOn(&storage, lane, id);
+            } else try storage.queue().write(insertHeld, lane, .{id});
+            try std.testing.expect(engineOf(lane).mysql.inTransaction());
         }
-        r.write(session_date, .{ .session = t.loaded.head });
-        return .commit;
+        if (end == .settle) {
+            try storage.closePass(.idle);
+            for (lanes, 0..) |*lane, i| try std.testing.expectEqual(i != 0, engineOf(lane).mysql.inTransaction());
+            try storage.settle();
+        } else if (end == .interrupted) {
+            try std.testing.expectError(error.StoreFenced, storage.closeGroup());
+        } else try storage.closeGroup();
+        try std.testing.expectEqual(end == .interrupted, storage.redoPending());
+        try std.testing.expect(!storage.isFenced());
+        for (lanes, 0..) |*lane, i| {
+            const saved = end != .interrupted or i != 1;
+            if (saved) try std.testing.expect(!engineOf(lane).mysql.inTransaction());
+            try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{9100 + @as(u64, i)}));
+        }
     }
-
-    pub fn committed(_: *const SessionDate) Result {}
-};
-
-test "store.mysql applySet commits one per-Session write per lane and reruns only the lane that lost its connection" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const first = try testing.configureTestSessionHomedOn(&storage, 0, store_core.compiled_lanes, "set-lane-a");
-    const second = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "set-lane-b");
-    const lane_a = storage.bindToRef(first.slice()[0..change_ring.id_bytes]);
-    const lane_b = storage.bindToRef(second.slice()[0..change_ring.id_bytes]);
-    try std.testing.expect(lane_a.index != lane_b.index);
-
-    const inputs = [_]SessionDate.Input{ .{ .session = first.slice() }, .{ .session = second.slice() } };
-    var dates: [2]SessionDate = undefined;
-    var runs: [2]transition.Run(SessionDate) = undefined;
-    var answers: [2]transition.Run(SessionDate).Answer = undefined;
-    storage.applySet(SessionDate, &.{ lane_a, lane_b }, &inputs, &dates, &runs, .{}, &answers);
-    try answers[0];
-    try answers[1];
-    try std.testing.expect(!storage.isFenced());
-
-    const state_a = engineOf(lane_a).mysql.state;
-    const state_b = engineOf(lane_b).mysql.state;
-    const before_a = state_a.testing_shape.reconnects;
-    const before_b = state_b.testing_shape.reconnects;
-    state_b.testing_drop = .before_commit;
-    storage.applySet(SessionDate, &.{ lane_a, lane_b }, &inputs, &dates, &runs, .{}, &answers);
-    try answers[0];
-    try answers[1];
-    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
-    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
-    try std.testing.expect(!storage.isFenced());
-}
-
-fn insertHeldOn(storage: *Store, lane: *store_core.Lane, id: u64) !void {
-    try storage.queue().write(insertHeld, lane, .{id});
-    try std.testing.expect(engineOf(lane).mysql.inTransaction());
-}
-
-test "store.mysql close group commits every open lane's group as one set" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const deferral = storage.queue().deferOnThisThread();
-    defer deferral.end();
-    const lanes = storage.lanes();
-    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), lanes.len);
-    for (lanes, 0..) |*lane, i| try insertHeldOn(&storage, lane, 9100 + @as(u64, i));
-    @import("engine.zig").testing_widest = 0;
-    try storage.closeGroup();
-    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
-    for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
-    for (0..lanes.len) |i| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{9100 + @as(u64, i)}));
-    try std.testing.expect(!storage.isFenced());
-}
-
-test "store.mysql close group loses only the lane whose connection drops with its group open" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch {};
-    const deferral = storage.queue().deferOnThisThread();
-    defer deferral.end();
-    const lanes = storage.lanes();
-    try insertHeldOn(&storage, &lanes[0], 9200);
-    try testing.interruptMysqlGroupOn(&storage, &lanes[1], 9201);
-    try std.testing.expectError(error.StoreFenced, storage.closeGroup());
-    try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9200)}));
-    try std.testing.expectEqual(@as(u64, 0), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{@as(u64, 9201)}));
-    try std.testing.expect(storage.redoPending());
 }
 
 const SettleLanes = struct {
@@ -1365,8 +1285,8 @@ const SettleLanes = struct {
 fn admitSettleLanes(storage: *Store, tmp: *std.testing.TmpDir, comptime label: []const u8) !SettleLanes {
     const first = try testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, label ++ "-lane-a");
     const second = try testing.configureTestSessionHomedOn(storage, 1, store_core.compiled_lanes, label ++ "-lane-b");
-    const a = try action_set.admitSetBash(storage, tmp, first.slice(), label ++ "-a");
-    const b = try action_set.admitSetBash(storage, tmp, second.slice(), label ++ "-b");
+    const a = try action_tests.admitTestBash(storage, tmp, first.slice(), label ++ "-a");
+    const b = try action_tests.admitTestBash(storage, tmp, second.slice(), label ++ "-b");
     return .{ .sessions = .{ first, second }, .actions = .{ a, b } };
 }
 
@@ -1374,249 +1294,158 @@ fn settleLaneItem(binding: action_domain.ActionAttemptBinding, text: []const u8)
     return .{ .binding = binding, .code = .succeeded, .result = .{ .value = .{ .text = text } }, .faults = .{} };
 }
 
-test "store.mysql settle set commits both lanes and answers each Session's result" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-commit");
-    try std.testing.expect(storage.bindTo(&lanes.actions[0].session).index != storage.bindTo(&lanes.actions[1].session).index);
-
-    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
-    var results: [2]anyerror!ActionSettlement = undefined;
-    storage.settleActionAttemptSet(&items, &results);
-    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
-    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
-    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
-    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
-    try std.testing.expect(!storage.isFenced());
-}
-
-test "store.mysql settle set reruns only the lane that lost its connection and stores its result and capture once" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-drop");
-    const state_a = engineOf(storage.bindTo(&lanes.actions[0].session)).mysql.state;
-    const state_b = engineOf(storage.bindTo(&lanes.actions[1].session)).mysql.state;
-    const before_a = state_a.testing_shape.reconnects;
-    const before_b = state_b.testing_shape.reconnects;
-    state_b.testing_drop = .before_commit;
-
-    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
-    items[0].result.agents_md = &action_set.set_agents_md;
-    items[1].result.agents_md = &action_set.set_agents_md;
-    var results: [2]anyerror!ActionSettlement = undefined;
-    storage.settleActionAttemptSet(&items, &results);
-    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
-    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
-    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
-    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
-    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
-    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
-    try std.testing.expectEqual(@as(u64, 1), try action_set.sessionCaptures(&storage, lanes.sessions[0].slice()));
-    try std.testing.expectEqual(@as(u64, 1), try action_set.sessionCaptures(&storage, lanes.sessions[1].slice()));
-    try std.testing.expect(!storage.isFenced());
-}
-
-test "store.mysql settle set answers a stopped lane with its stop text when that lane also loses its connection" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-stop");
-    try action_set.stopSessionForTesting(&storage, "settle-set-stop-stop", lanes.sessions[1].slice());
-    const state_a = engineOf(storage.bindTo(&lanes.actions[0].session)).mysql.state;
-    const state_b = engineOf(storage.bindTo(&lanes.actions[1].session)).mysql.state;
-    const before_a = state_a.testing_shape.reconnects;
-    const before_b = state_b.testing_shape.reconnects;
-    state_b.testing_drop = .before_commit;
-
-    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
-    var results: [2]anyerror!ActionSettlement = undefined;
-    storage.settleActionAttemptSet(&items, &results);
-    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
-    try std.testing.expectEqual(ActionSettlement.Outcome.session_stop, (try results[1]).outcome);
-    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
-    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
-    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
-    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "cancelled", "Cancelled by Session stop.");
-    try std.testing.expect(!storage.isFenced());
-}
-
-test "store.mysql settle set answers StoreFenced for a lane that cannot rewind, and keeps the other lane's result" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-refuse");
-    storage.bindTo(&lanes.actions[1].session).loss.rewind_pending = true;
-
-    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
-    var results: [2]anyerror!ActionSettlement = undefined;
-    storage.settleActionAttemptSet(&items, &results);
-    try std.testing.expectError(error.StoreFenced, results[1]);
-    try std.testing.expect(storage.isFenced());
-    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
-    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
-    try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{lanes.actions[1].action_id}));
-}
-
-test "store.mysql settle set answers a lane's effect from the saved tail when its commit is durable but its answer is lost" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const lanes = try admitSettleLanes(&storage, &tmp, "settle-set-lost");
-    const state_b = engineOf(storage.bindTo(&lanes.actions[1].session)).mysql.state;
-    const before_b = state_b.testing_shape.reconnects;
-    state_b.testing_drop = .after_commit_answer;
-
-    var items = [_]Store.ActionSettleItem{ settleLaneItem(lanes.actions[0], "Lane A result."), settleLaneItem(lanes.actions[1], "Lane B result.") };
-    var results: [2]anyerror!ActionSettlement = undefined;
-    storage.settleActionAttemptSet(&items, &results);
-    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[0]).outcome);
-    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
-    try std.testing.expect((try results[1]).kept);
-    try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
-    try action_set.expectResolution(&storage, lanes.actions[0].action_id, "succeeded", "Lane A result.");
-    try action_set.expectResolution(&storage, lanes.actions[1].action_id, "succeeded", "Lane B result.");
-    try std.testing.expect(!storage.isFenced());
-}
-
-const SetInsert = struct {
-    fn begin(item: *store_core.SetItem) bool {
-        const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
-        const id: *const u64 = @ptrCast(@alignCast(item.input.?));
-        insertHeld(lane, id.*) catch return false;
-        return true;
-    }
-
-    fn end(_: *store_core.SetItem) void {
-        @import("engine.zig").testing_widest = 0;
-    }
-
-    fn rerun(item: *store_core.SetItem) void {
-        const lane: *store_core.Lane = @ptrCast(@alignCast(item.context));
-        const id: *const u64 = @ptrCast(@alignCast(item.input.?));
-        insertHeld(lane, id.*) catch return;
-    }
-
-    fn drive(_: []store_core.SetItem) void {}
-
-    fn advance(_: *anyopaque) bool {
-        return true;
-    }
-
-    fn answered(_: *anyopaque) bool {
-        return true;
-    }
-
-    fn awaitAnswer(_: *anyopaque) void {}
-
-    fn items(lanes: []store_core.Lane, ids: []const u64, set: []store_core.SetItem) void {
-        for (lanes, ids, set) |*lane, *id, *item| item.* = .{
-            .context = lane,
-            .run = lane,
-            .input = id,
-            .begin = begin,
-            .end = end,
-            .rerun = rerun,
-            .advance = advance,
-            .answered = answered,
-            .awaitAnswer = awaitAnswer,
+test "store.mysql independent actions preserve saved results and fence registered loss without replay" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const Case = enum { success, stopped, before_commit, stopped_before_commit, after_commit_answer, refused };
+    for (std.enums.values(Case)) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch {};
+        const pair = try admitSettleLanes(&storage, &tmp, "independent-action");
+        const stopped = case == .stopped or case == .stopped_before_commit;
+        if (stopped) try action_tests.stopSessionForTesting(&storage, "stop-action", pair.sessions[1].slice());
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var a: LaneUnit = .{ .lane = storage.bindTo(&pair.actions[0].session) };
+        var b: LaneUnit = .{ .lane = storage.bindTo(&pair.actions[1].session) };
+        try std.testing.expect(a.lane.index != b.lane.index);
+        a.attach(wake.sender());
+        defer detachIndependent(&a);
+        b.attach(wake.sender());
+        defer detachIndependent(&b);
+        const state_a = engineOf(a.lane).mysql.state;
+        const state_b = engineOf(b.lane).mysql.state;
+        const before_a = state_a.testing_shape.reconnects;
+        const before_b = state_b.testing_shape.reconnects;
+        if (case == .after_commit_answer) try surveyIndependent(&b);
+        state_b.testing_drop = switch (case) {
+            .before_commit, .stopped_before_commit => .before_commit,
+            .after_commit_answer => .after_commit_answer,
+            else => .none,
         };
+        var first = settleLaneItem(pair.actions[0], "Lane A result.");
+        var second = settleLaneItem(pair.actions[1], "Lane B result.");
+        first.result.agents_md = &action_tests.test_agents_md;
+        if (!stopped) second.result.agents_md = &action_tests.test_agents_md;
+        try a.settleAction(first);
+        const ticket: store_core.Ticket = .{ .lane = a.lane.index, .serial = a.lane.syncer.askHeld() };
+        if (case != .refused) try b.settleAction(second);
+        try finishIndependent(&a);
+        try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try a.completion().action.result).outcome);
+        try std.testing.expect(!storage.isFenced());
+        if (case == .refused) {
+            storage.queue().hold();
+            defer storage.queue().release();
+            b.lane.loss.rewind_pending = true;
+            try b.settleAction(second);
+        }
+        while (!b.advance()) b.awaitForTesting();
+        const result = b.completion().action.result;
+        const failed = case != .success and case != .stopped;
+        if (failed) {
+            try std.testing.expectError(error.StoreFenced, result);
+            try std.testing.expect(b.lost());
+        } else {
+            try std.testing.expectEqual(if (stopped) ActionSettlement.Outcome.session_stop else ActionSettlement.Outcome.effect, (try result).outcome);
+            try std.testing.expectEqual(!stopped, (try result).kept);
+        }
+        try std.testing.expectEqual(failed, storage.isFenced());
+        try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
+        try std.testing.expect(!storage.redoPending());
+        try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
+        try std.testing.expectEqual(before_b, state_b.testing_shape.reconnects);
+        try std.testing.expectEqual(.none, state_b.testing_drop);
+        try action_tests.expectResolution(&storage, pair.actions[0].action_id, "succeeded", "Lane A result.");
+        try std.testing.expectEqual(@as(u64, 1), try action_tests.sessionCaptures(&storage, pair.sessions[0].slice()));
+        const saved = !failed or case == .after_commit_answer;
+        if (!saved) {
+            try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{pair.actions[1].action_id}));
+        } else if (stopped) {
+            try action_tests.expectResolution(&storage, pair.actions[1].action_id, "cancelled", "Cancelled by Session stop.");
+        } else {
+            try action_tests.expectResolution(&storage, pair.actions[1].action_id, "succeeded", "Lane B result.");
+        }
+        try std.testing.expectEqual(@as(u64, @intFromBool(saved and !stopped)), try action_tests.sessionCaptures(&storage, pair.sessions[1].slice()));
     }
-};
-
-test "store.mysql write set closes every lane's commit group as one set" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    const lanes = storage.lanes();
-    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), lanes.len);
-    {
-        const deferral = storage.queue().deferOnThisThread();
-        defer deferral.end();
-        for (lanes, 0..) |*lane, i| try insertHeldOn(&storage, lane, 9450 + @as(u64, i));
-    }
-    var ids: [store_core.compiled_lanes]u64 = undefined;
-    for (&ids, 0..) |*id, i| id.* = 9400 + @as(u64, i);
-    var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
-    SetInsert.items(lanes, &ids, &set);
-    storage.queue().writeSet(&set, SetInsert.drive);
-    for (set) |item| try std.testing.expect(item.began);
-    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
-    for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
-    for (0..lanes.len) |i| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{9450 + @as(u64, i)}));
-    for (ids) |id| try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
-    try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql write set loses only the lane that dropped its connection before COMMIT" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch {};
-    const lanes = storage.lanes();
-    {
-        const deferral = storage.queue().deferOnThisThread();
-        defer deferral.end();
-        for (lanes, 0..) |*lane, i| try insertHeldOn(&storage, lane, 9460 + @as(u64, i));
+test "store.mysql independent lanes close held writes once and fence a dropped group" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const Fault = enum { none, interrupted, before_commit };
+    for (std.enums.values(Fault)) |fault| {
+        const drop = fault != .none;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch {};
+        const lanes = storage.lanes();
+        var actions: [store_core.compiled_lanes]action_domain.ActionAttemptBinding = undefined;
+        inline for (&actions, 0..) |*binding, i| {
+            const label = std.fmt.comptimePrint("held-{d}", .{i});
+            const session = try testing.configureTestSessionHomedOn(&storage, i, store_core.compiled_lanes, label);
+            binding.* = try action_tests.admitTestBash(&storage, &tmp, session.slice(), label);
+        }
+        {
+            const deferral = storage.queue().deferOnThisThread();
+            defer deferral.end();
+            for (lanes, 0..) |*lane, i| {
+                try storage.queue().write(insertHeld, lane, .{@as(u64, 9400) + i});
+                if (i == 1 and fault == .interrupted) {
+                    try testing.interruptMysqlGroupOn(&storage, lane, 9451);
+                } else {
+                    try storage.queue().write(insertHeld, lane, .{@as(u64, 9450) + i});
+                }
+                try std.testing.expect(engineOf(lane).mysql.inTransaction());
+            }
+        }
+        var wake = try Wake.init();
+        defer wake.deinit();
+        const units = try std.testing.allocator.alloc(LaneUnit, lanes.len);
+        defer std.testing.allocator.free(units);
+        for (units, lanes) |*unit, *lane| {
+            unit.* = .{ .lane = lane };
+            unit.attach(wake.sender());
+        }
+        defer for (units) |*unit| detachIndependent(unit);
+        for (units, actions) |*unit, binding| try unit.settleAction(settleLaneItem(binding, "saved together"));
+        for (units, 0..) |*unit, i| {
+            if (i == 1) continue;
+            try finishIndependent(unit);
+            try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try unit.completion().action.result).outcome);
+        }
+        const last = &units[1];
+        try std.testing.expect(!last.idle());
+        const state = engineOf(last.lane).mysql.state;
+        const before = state.testing_shape.reconnects;
+        if (fault == .before_commit) state.testing_drop = .before_commit;
+        while (!last.advance()) last.awaitForTesting();
+        try std.testing.expectEqual(before, state.testing_shape.reconnects);
+        try std.testing.expectEqual(.none, state.testing_drop);
+        try std.testing.expectEqual(drop, last.lost());
+        try std.testing.expectEqual(drop, storage.isFenced());
+        try std.testing.expect(!storage.redoPending());
+        for (lanes, 0..) |*lane, i| {
+            const saved = i != 1 or !drop;
+            if (saved) {
+                try std.testing.expect(!engineOf(lane).mysql.inTransaction());
+                try action_tests.expectResolution(&storage, actions[i].action_id, "succeeded", "saved together");
+            } else {
+                try std.testing.expectEqual(@as(u64, 0), try queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{actions[i].action_id}));
+            }
+            for ([_]u64{ 9400, 9450 }) |base| try std.testing.expectEqual(@as(u64, @intFromBool(saved)), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{base + i}));
+        }
     }
-    const state_a = engineOf(&lanes[0]).mysql.state;
-    const state_b = engineOf(&lanes[1]).mysql.state;
-    const before_a = state_a.testing_shape.reconnects;
-    const before_b = state_b.testing_shape.reconnects;
-    state_b.testing_drop = .before_commit;
-    var ids: [store_core.compiled_lanes]u64 = undefined;
-    for (&ids, 0..) |*id, i| id.* = 9410 + @as(u64, i);
-    var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
-    SetInsert.items(lanes, &ids, &set);
-    storage.queue().writeSet(&set, SetInsert.drive);
-    for (set) |item| try std.testing.expect(item.began);
-    try std.testing.expect(state_b.testing_shape.reconnects > before_b);
-    try std.testing.expectEqual(before_a, state_a.testing_shape.reconnects);
-    try std.testing.expectEqual(@as(usize, store_core.compiled_lanes), @import("engine.zig").testing_widest);
-    for (lanes) |*lane| try std.testing.expect(!engineOf(lane).mysql.inTransaction());
-    for (ids, 0..) |id, i| {
-        const saved: u64 = if (i == 1) 0 else 1;
-        try std.testing.expectEqual(saved, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{9460 + @as(u64, i)}));
-        try std.testing.expectEqual(saved, try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=?1", .{id}));
-    }
-    try std.testing.expect(storage.redoPending());
-    try std.testing.expect(!storage.isFenced());
 }
 
 fn openTwoLaneRequests(storage: *Store, tmp: *std.testing.TmpDir) ![2]store_core.AttemptBinding {
     try testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    const first = try testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, "page-set-lane-a");
-    const second = try testing.configureTestSessionHomedOn(storage, 1, store_core.compiled_lanes, "page-set-lane-b");
-    try testing.submitTestMessage(storage, tmp, "page-set-message-a", "page-set-message-a", first.slice(), "question");
-    try testing.submitTestMessage(storage, tmp, "page-set-message-b", "page-set-message-b", second.slice(), "question");
+    const first = try testing.configureTestSessionHomedOn(storage, 0, store_core.compiled_lanes, "page-lane-a");
+    const second = try testing.configureTestSessionHomedOn(storage, 1, store_core.compiled_lanes, "page-lane-b");
+    try testing.submitTestMessage(storage, tmp, "page-message-a", "page-message-a", first.slice(), "question");
+    try testing.submitTestMessage(storage, tmp, "page-message-b", "page-message-b", second.slice(), "question");
     var found: [2]?store_core.AttemptBinding = .{ null, null };
     for (0..2) |_| {
         const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1625,7 +1454,7 @@ fn openTwoLaneRequests(storage: *Store, tmp: *std.testing.TmpDir) ![2]store_core
     return .{ found[0] orelse return error.TestUnexpectedResult, found[1] orelse return error.TestUnexpectedResult };
 }
 
-test "store.mysql page read set answers a settings page on one lane and an entry page on the other" {
+test "store.mysql independent reads answer a settings page on one lane and an entry page on the other" {
     if (store_core.compiled_lanes < 2) return error.SkipZigTest;
     if (!try available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -1646,11 +1475,19 @@ test "store.mysql page read set answers a settings page on one lane and an entry
     var items: usize = 1024;
     try std.testing.expectError(error.PageRead, entry_page.page.nextEntryStep(0, &bytes, &items));
     try std.testing.expectError(error.PageRead, settings_page.page.settings(&settings));
-    var results = [_]anyerror!void{ undefined, undefined };
-    var pages = [_]*historical_domain.RequestPage{ &settings_page.page, &entry_page.page };
-    storage.readRequestPageSet(&pages, &results);
-    try results[0];
-    try results[1];
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var a: LaneUnit = .{ .lane = storage.bindTo(&admitted[0].session) };
+    var b: LaneUnit = .{ .lane = storage.bindTo(&admitted[1].session) };
+    a.attach(wake.sender());
+    defer detachIndependent(&a);
+    b.attach(wake.sender());
+    defer detachIndependent(&b);
+    try a.read(&settings_page.page);
+    try answerIndependentPage(&b, &entry_page.page);
+    try std.testing.expect(!a.idle());
+    try finishIndependent(&a);
+    try a.finishPage(&settings_page.page);
     try settings_page.page.settings(&settings);
     bytes = 64 * 1024;
     items = 1024;
@@ -1658,61 +1495,51 @@ test "store.mysql page read set answers a settings page on one lane and an entry
     try std.testing.expect(!storage.isFenced());
 }
 
-test "store.mysql page read set answers StoreConnectionLost for a lane whose connection drops and answers the other" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    const admitted = try openTwoLaneRequests(&storage, &tmp);
-    defer storage.close() catch unreachable;
-    var lane_a: testing.TestingPage = undefined;
-    lane_a.open(&storage, admitted[0]);
-    defer lane_a.close();
-    var lane_b: testing.TestingPage = undefined;
-    lane_b.open(&storage, admitted[1]);
-    defer lane_b.close();
-    var settings: historical_domain.HistoricalSettings = undefined;
-    try std.testing.expectError(error.PageRead, lane_a.page.settings(&settings));
-    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
-    engineOf(storage.bindTo(&admitted[1].session)).mysql.state.testing_drop = .next_pass;
-    var results = [_]anyerror!void{ undefined, undefined };
-    var pages = [_]*historical_domain.RequestPage{ &lane_a.page, &lane_b.page };
-    storage.readRequestPageSet(&pages, &results);
-    try results[0];
-    try std.testing.expectError(error.StoreConnectionLost, results[1]);
-    try std.testing.expect(!storage.isFenced());
-    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
-    try lane_b.settings(&settings);
-}
-
-test "store.mysql page read set answers StoreFenced for a lane that refuses entry and answers the other" {
-    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
-    if (!try available()) return error.SkipZigTest;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    const admitted = try openTwoLaneRequests(&storage, &tmp);
-    defer storage.close() catch unreachable;
-    var lane_a: testing.TestingPage = undefined;
-    lane_a.open(&storage, admitted[0]);
-    defer lane_a.close();
-    var lane_b: testing.TestingPage = undefined;
-    lane_b.open(&storage, admitted[1]);
-    defer lane_b.close();
-    var settings: historical_domain.HistoricalSettings = undefined;
-    try std.testing.expectError(error.PageRead, lane_a.page.settings(&settings));
-    try std.testing.expectError(error.PageRead, lane_b.page.settings(&settings));
-    const lane_b_lane = storage.bindTo(&admitted[1].session);
-    lane_b_lane.loss.rewind_pending = true;
-    var results = [_]anyerror!void{ undefined, undefined };
-    var pages = [_]*historical_domain.RequestPage{ &lane_a.page, &lane_b.page };
-    storage.readRequestPageSet(&pages, &results);
-    lane_b_lane.loss.rewind_pending = false;
-    try results[0];
-    try std.testing.expectError(error.StoreFenced, results[1]);
-    try std.testing.expect(lane_b.page.read != null);
-    try std.testing.expect(lane_b.page.read.?.answer == null);
+test "store.mysql independent page loss fences the Store and refused entry leaves the question unanswered" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |drop| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        const admitted = try openTwoLaneRequests(&storage, &tmp);
+        defer storage.close() catch {};
+        var lane_a: testing.TestingPage = undefined;
+        lane_a.open(&storage, admitted[0]);
+        defer lane_a.close();
+        var lane_b: testing.TestingPage = undefined;
+        lane_b.open(&storage, admitted[1]);
+        defer lane_b.close();
+        var first: historical_domain.HistoricalSettings = undefined;
+        var second: historical_domain.HistoricalSettings = undefined;
+        try std.testing.expectError(error.PageRead, lane_a.page.settings(&first));
+        try std.testing.expectError(error.PageRead, lane_b.page.settings(&second));
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var a: LaneUnit = .{ .lane = storage.bindTo(&admitted[0].session) };
+        var b: LaneUnit = .{ .lane = storage.bindTo(&admitted[1].session) };
+        a.attach(wake.sender());
+        defer detachIndependent(&a);
+        b.attach(wake.sender());
+        defer detachIndependent(&b);
+        try a.read(&lane_a.page);
+        if (drop) {
+            engineOf(b.lane).mysql.state.testing_drop = .next_pass;
+        } else {
+            b.lane.loss.rewind_pending = true;
+        }
+        defer b.lane.loss.rewind_pending = false;
+        try b.read(&lane_b.page);
+        try finishIndependent(&a);
+        try a.finishPage(&lane_a.page);
+        try lane_a.page.settings(&first);
+        try finishIndependent(&b);
+        try std.testing.expectError(if (drop) error.StoreConnectionLost else error.StoreFenced, b.finishPage(&lane_b.page));
+        try std.testing.expectEqual(drop, storage.isFenced());
+        try std.testing.expect(!storage.redoPending());
+        try std.testing.expect(lane_b.page.read != null);
+        try std.testing.expect(lane_b.page.read.?.answer == null);
+        try std.testing.expectError(error.PageRead, lane_b.page.settings(&second));
+    }
 }
 
 fn rootU64(comptime fmt: []const u8, args: anytype) !u64 {
@@ -3555,3 +3382,1355 @@ test "store.mysql creation settles a lost publication commit exactly once" {
         try std.testing.expectEqual(1, try queryU64(&storage, "SELECT count(*) FROM session WHERE birth_id=1 AND created_seq=1 AND workspace_key=1", .{}));
     }
 }
+
+const Wake = @import("../DispatchWake.zig");
+
+fn detachIndependent(unit: *LaneUnit) void {
+    unit.stop();
+    unit.detach();
+}
+
+const LaneUnit = @import("lane_unit.zig").Unit;
+
+fn finishIndependent(unit: *LaneUnit) !void {
+    while (!unit.advance()) unit.awaitForTesting();
+    try std.testing.expect(!unit.lost());
+}
+
+fn answerIndependentPage(unit: *LaneUnit, page: *historical_domain.RequestPage) !void {
+    try unit.read(page);
+    try finishIndependent(unit);
+    try std.testing.expect(unit.completion() == .page);
+    try unit.finishPage(page);
+}
+
+fn surveyIndependent(unit: *LaneUnit) !void {
+    _ = try unit.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(2, true) } });
+    while (!unit.advance()) unit.awaitForTesting();
+    try unit.completion().survey;
+}
+
+fn proveIndependent(comptime fast: u8) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const pair = try admitSettleLanes(&storage, &tmp, "independent");
+    const queued = try testing.configureTestSessionHomedOn(&storage, fast, store_core.compiled_lanes, "queued");
+    try action_tests.queueTestBash(&storage, &tmp, queued.slice(), "queued-bash");
+    var expected: [4]change_ring.Id = undefined;
+    for (&expected, [_][]const u8{ "first", "second", "third", "fourth" }) |*ref, name| {
+        const session = try testing.configureTestSessionHomedOn(&storage, fast, store_core.compiled_lanes, name);
+        try testing.submitTestMessage(&storage, &tmp, name, name, session.slice(), "question");
+        ref.* = session.slice()[0..ref.len].*;
+    }
+    const slow = 1 - fast;
+    var held: LaneUnit = .{ .lane = &storage.lanes()[slow] };
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[fast] };
+    var wake = try Wake.init();
+    defer wake.deinit();
+    {
+        held.attach(wake.sender());
+        defer detachIndependent(&held);
+        unit.attach(wake.sender());
+        defer detachIndependent(&unit);
+        transition.Delay.watch(store_core.GroupCommit);
+        defer _ = transition.Delay.stop();
+        try held.settleAction(settleLaneItem(pair.actions[slow], "held"));
+        errdefer if (!held.idle()) finishIndependent(&held) catch {};
+        const unanswered: store_core.Ticket = .{ .lane = slow, .serial = held.lane.syncer.askHeld() };
+        while (held.phase == .running) try std.testing.expect(!held.advance());
+        try std.testing.expect(held.phase == .closing and held.group.started);
+        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(unanswered));
+        try surveyIndependent(&unit);
+        var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+        defer prep.deinit();
+        var input: action_domain.ActionExecutionInput = undefined;
+        try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
+        try std.testing.expect(!unit.advance());
+        try finishIndependent(&unit);
+        const action = (try unit.completion().bash).?.permit.binding;
+        try std.testing.expectEqualSlices(u8, queued.slice(), &action.session);
+        try std.testing.expect(unit.lane.authorized(action));
+        var wrong = action;
+        wrong.action_id += 1;
+        try std.testing.expect(!unit.lane.authorized(wrong));
+        if (!unit.lane.current()) try surveyIndependent(&unit);
+        try std.testing.expect(unit.lane.current());
+        try std.testing.expect(try unit.admit(.message, &prep, 4, null, .{}));
+        try finishIndependent(&unit);
+        const cohort = unit.completion().admission;
+        try std.testing.expectEqual(4, cohort.saved.len);
+        try std.testing.expect(!cohort.fallback);
+        try std.testing.expectEqual(4, try cohort.result);
+        const admitted = cohort.saved[0..4].*;
+        for (expected) |ref| {
+            for (admitted) |answer| {
+                if (std.mem.eql(u8, &answer.session, &ref)) {
+                    try std.testing.expectEqual(ref, answer.permit.binding.session);
+                    break;
+                }
+            } else return error.MissingSession;
+        }
+        const Handoff = struct {
+            fn launch(calls: *usize) !void {
+                calls.* += 1;
+            }
+        };
+        var calls: usize = 0;
+        const proof = try storage.durableTicketFor(&admitted[0].session, false);
+        try std.testing.expectError(error.StoreFenced, storage.withDispatchHandoff(admitted[0].permit.binding, admitted[0].watch, unanswered, &calls, Handoff.launch));
+        for (admitted) |answer| try storage.withDispatchHandoff(answer.permit.binding, answer.watch, proof, &calls, Handoff.launch);
+        try std.testing.expectEqual(4, calls);
+        for (admitted[0..2]) |answer| {
+            var page: testing.TestingPage = undefined;
+            page.open(&storage, answer.permit.binding);
+            defer page.close();
+            var settings: historical_domain.HistoricalSettings = undefined;
+            try std.testing.expectError(error.PageRead, page.page.settings(&settings));
+            try answerIndependentPage(&unit, &page.page);
+            try page.page.settings(&settings);
+            try std.testing.expectError(error.PageRead, page.page.turnStart());
+            try answerIndependentPage(&unit, &page.page);
+            _ = try page.page.turnStart();
+            while (true) {
+                const complete = page.page.validateOutputsStep() catch |err| switch (err) {
+                    error.PageRead => {
+                        try answerIndependentPage(&unit, &page.page);
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (complete) break;
+            }
+            var bytes: usize = 64 * 1024;
+            var items: usize = 1024;
+            try std.testing.expectError(error.PageRead, page.page.nextEntryStep(0, &bytes, &items));
+            try answerIndependentPage(&unit, &page.page);
+            _ = try page.page.nextEntryStep(0, &bytes, &items);
+            try std.testing.expectEqual(answer.session, page.page.binding.session);
+        }
+        try unit.settleAction(settleLaneItem(pair.actions[fast], "saved first"));
+        const ticket: store_core.Ticket = .{ .lane = fast, .serial = unit.lane.syncer.askHeld() };
+        while (unit.phase == .running) try std.testing.expect(!unit.advance());
+        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
+        try finishIndependent(&unit);
+        const fast_result = unit.completion().action;
+        try std.testing.expectEqualDeep(pair.actions[fast], fast_result.binding);
+        try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try fast_result.result).outcome);
+        try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
+        try std.testing.expect(!held.lane.available());
+        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(unanswered));
+        try finishIndependent(&held);
+        try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(unanswered));
+        const slow_result = held.completion().action;
+        try std.testing.expectEqualDeep(pair.actions[slow], slow_result.binding);
+        try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try slow_result.result).outcome);
+    }
+    try action_tests.expectResolution(&storage, pair.actions[fast].action_id, "succeeded", "saved first");
+    try action_tests.expectResolution(&storage, pair.actions[slow].action_id, "succeeded", "held");
+}
+
+test "store.mysql independent lane resurveys a gone Bash pick and admits the next Session" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const stale = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "stale");
+    const live = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "live");
+    const earlier = try action_tests.admitTestBash(&storage, &tmp, stale.slice(), "earlier");
+    try action_tests.queueTestBash(&storage, &tmp, live.slice(), "later");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    try surveyIndependent(&unit);
+    const ready_set = @import("../ready_set.zig");
+    const capacity = action_domain.Capacity.fromFree(2, true);
+    var picks: [2]ready_set.ActionPick = undefined;
+    const current = unit.lane.ready.oldestBash(capacity, &picks);
+    try std.testing.expectEqual(1, current.len);
+    const later = current[0];
+    const kept = &unit.lane.ready.set;
+    kept.clear();
+    var row: ready_set.Readiness = .{ .provider = null };
+    row.actions.set(.bash, .{ .key = earlier.action_id, .gone = false });
+    try kept.apply(std.testing.allocator, earlier.session, row);
+    row.actions.set(.bash, .{ .key = later.key, .gone = false });
+    try kept.apply(std.testing.allocator, later.session, row);
+    const queued = unit.lane.ready.oldestBash(capacity, &picks);
+    try std.testing.expectEqual(2, queued.len);
+    try std.testing.expectEqualSlices(u8, stale.slice(), &queued[0].session);
+    try std.testing.expect(unit.lane.current());
+    var input: action_domain.ActionExecutionInput = undefined;
+    const offer: action_domain.BashReservation = .{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 };
+    try std.testing.expect(try unit.pickBash(offer, .{}));
+    try finishIndependent(&unit);
+    try std.testing.expect((try unit.completion().bash) == null);
+    try std.testing.expect(!unit.lane.current());
+    try surveyIndependent(&unit);
+    try std.testing.expect(try unit.pickBash(offer, .{}));
+    try finishIndependent(&unit);
+    const saved = (try unit.completion().bash).?;
+    try std.testing.expectEqualSlices(u8, live.slice(), &saved.permit.binding.session);
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql independent lane admits four Sessions, reads two pages and proves COMMIT before its sibling" {
+    if (store_core.compiled_lanes < 2 or transition.cohort_max < 4 or !try available()) return error.SkipZigTest;
+    try proveIndependent(1);
+    try proveIndependent(0);
+}
+
+test "store.mysql independent lane replies to preflight and waits for Message proof" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    try proveMessageOrder(null);
+    try proveMessageOrder(true);
+    try proveMessageOrder(false);
+}
+
+fn proveMessageOrder(loss_first: ?bool) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch std.debug.assert(loss_first != null);
+    const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "mailbox");
+    const other = try testing.configureTestSessionHomedOn(&storage, 0, store_core.compiled_lanes, "other");
+    const sibling_binding = try action_tests.admitTestBash(&storage, &tmp, other.slice(), "sibling");
+    const runner = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "near-mailbox");
+    const binding = try action_tests.admitTestBash(&storage, &tmp, runner.slice(), "client-bash");
+    const file = try tmp.dir.createFile(std.testing.io, "question", .{ .read = true });
+    try file.writeStreamingAll(std.testing.io, "hello");
+    try file.sync(std.testing.io);
+    var command = try testing.completeMessage("mailbox-send", session.slice(), file, "hello");
+    defer command.removeTemporaryContent(std.testing.io) catch unreachable;
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    var workspace: Bounded(@import("../workspace_path.zig").max_bytes) = undefined;
+    var read: Store.PreflightRead = .{ .key = "mailbox-send", .session = session.slice(), .row = .{ .workspace = &workspace } };
+    try std.testing.expect(try unit.lane.enqueue(&read.loan, session.slice(), .fixture));
+    try std.testing.expect(wake.isSet());
+    wake.reset();
+    try std.testing.expect(unit.receive());
+    while (!unit.advance()) unit.awaitForTesting();
+    try read.loan.result;
+    try std.testing.expect(read.loan.done.isSet() and read.saved == null and read.found.get());
+    var reply: @import("domain/command.zig").MessageReply = undefined;
+    var submission: store_core.LaneMessage = .{ .input = .{
+        .io = std.testing.io,
+        .served = storage.servedSet(),
+        .tools = storage.hostTools(),
+        .command = &command,
+        .committed = null,
+        .initial_skills = null,
+        .captured = null,
+        .reply = &reply,
+        .receipt = null,
+    }, .faults = .{} };
+    transition.Delay.watch(store_core.GroupCommit);
+    defer _ = transition.Delay.stop();
+    try unit.settleAction(settleLaneItem(binding, "ahead of inbox"));
+    errdefer if (!unit.idle()) finishIndependent(&unit) catch {};
+    try holdMember(&unit);
+    const ticket = unit.retained.ticket.?;
+    try std.testing.expect(try unit.lane.enqueue(&submission.loan, session.slice(), .fixture));
+    try std.testing.expect(wake.isSet());
+    try std.testing.expect(unit.continuation(true) == .mutation);
+    try std.testing.expect(unit.receive());
+    while (unit.phase == .running) try std.testing.expect(!unit.advance());
+    try std.testing.expect(!submission.loan.done.isSet());
+    try std.testing.expectEqual(2, unit.retained.members().len);
+    try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
+    if (loss_first) |first| {
+        var sibling: LaneUnit = .{ .lane = &storage.lanes()[0] };
+        sibling.attach(wake.sender());
+        defer detachIndependent(&sibling);
+        engineOf(sibling.lane).mysql.state.testing_drop = .before_commit;
+        try sibling.settleAction(settleLaneItem(sibling_binding, "lost"));
+        if (!first) try finishIndependent(&unit);
+        while (!sibling.advance()) sibling.awaitForTesting();
+        try std.testing.expect(sibling.lost() and storage.isFenced());
+        if (first) {
+            try std.testing.expect(!submission.loan.done.isSet());
+            try finishIndependent(&unit);
+        }
+        try std.testing.expect(if (first) unit.settlement == .committed_but_fenced else unit.settlement == .durable);
+    } else try finishIndependent(&unit);
+    try submission.loan.result;
+    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
+    if (loss_first == null) try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "ahead of inbox");
+    try std.testing.expect(submission.loan.done.isSet() and reply == .accepted);
+}
+
+test "store.mysql independent lane fences on either side of COMMIT without publishing its ticket" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for ([_]Drop{ .before_commit, .after_commit }) |drop| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch {};
+        const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "fence");
+        const binding = try action_tests.admitTestBash(&storage, &tmp, session.slice(), "fence");
+        const other = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "second");
+        const tail = try action_tests.admitTestBash(&storage, &tmp, other.slice(), "second");
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+        unit.attach(wake.sender());
+        defer detachIndependent(&unit);
+        try unit.settleAction(settleLaneItem(tail, "first answer"));
+        errdefer if (!unit.idle()) finishIndependent(&unit) catch {};
+        try holdMember(&unit);
+        try std.testing.expect(unit.held());
+        const ticket = unit.retained.ticket.?;
+        engineOf(unit.lane).mysql.state.testing_drop = drop;
+        try unit.settleAction(settleLaneItem(binding, "uncertain"));
+        while (!unit.advance()) unit.awaitForTesting();
+        try std.testing.expect(storage.isFenced() and !storage.redoPending());
+        try std.testing.expect(unit.lost());
+        try std.testing.expectEqual(2, unit.retained.members().len);
+        for (unit.retained.members(), [_]action_domain.ActionAttemptBinding{ tail, binding }) |*member, expected| {
+            const rejected = member.result().action;
+            try std.testing.expectEqualDeep(expected, rejected.binding);
+            try std.testing.expectError(error.StoreFenced, rejected.result);
+        }
+        try std.testing.expect(storage.ticketState(ticket) != .durable);
+    }
+}
+
+fn holdMember(unit: *LaneUnit) !void {
+    while (unit.phase == .running) {
+        try std.testing.expect(!unit.advanceGrouped(true));
+        unit.awaitForTesting();
+    }
+}
+
+test "store.mysql lane group proves sixteen model responses and an Action before response seventeen" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch {};
+    const bash = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "mixed");
+    const action = try action_tests.admitTestBash(&storage, &tmp, bash.slice(), "mixed");
+    var bindings: [17]store_core.AttemptBinding = undefined;
+    for (&bindings, 0..) |*binding, i| {
+        var name: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&name, "response-{d}", .{i});
+        const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, key);
+        try testing.submitTestMessage(&storage, &tmp, key, key, session.slice(), "question");
+        binding.* = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    }
+    var output: @import("tests.zig").TestOutput = .{};
+    try output.openMessage(&tmp, "shared-output", "hello");
+    defer output.close();
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    errdefer if (!unit.idle()) finishIndependent(&unit) catch {};
+    transition.Delay.watch(store_core.GroupCommit);
+    defer _ = transition.Delay.stop();
+    const before = storage.commitGeneration();
+    for (bindings[0..16], 0..) |binding, i| {
+        if (i == 1) {
+            try unit.settleAction(settleLaneItem(action, "also saved"));
+            try holdMember(&unit);
+            try std.testing.expect(unit.held());
+        }
+        try unit.settleModel(.{ .binding = binding, .output = &output.output, .faults = .{} });
+        try holdMember(&unit);
+        try std.testing.expectEqual(i < 15, unit.held());
+        try std.testing.expect(!unit.lane.available());
+        try std.testing.expectEqual(before, storage.commitGeneration());
+        try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(unit.retained.ticket.?));
+    }
+    try std.testing.expect(unit.phase == .closing and unit.group.started);
+    const first = unit.retained.ticket.?;
+    try std.testing.expectEqual(first.serial, unit.group.cut.?.serial);
+    try finishIndependent(&unit);
+    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(first));
+    try std.testing.expectEqual(before + 1, storage.commitGeneration());
+    try std.testing.expectEqual(17, unit.retained.members().len);
+    for (unit.retained.members(), 0..) |*member, i| {
+        if (i == 1) {
+            try std.testing.expect((try member.action.answer.?).kept);
+        } else {
+            try std.testing.expectEqual(bindings[if (i == 0) 0 else i - 1], member.model.input.binding);
+            try std.testing.expect(try member.model.answer.? == null);
+        }
+    }
+    try unit.settleModel(.{ .binding = bindings[16], .output = &output.output, .faults = .{} });
+    try holdMember(&unit);
+    try std.testing.expect(unit.held());
+    try std.testing.expectEqual(1, unit.retained.members().len);
+    const second = unit.retained.ticket.?;
+    try std.testing.expect(second.serial > first.serial);
+    var workspace: Bounded(@import("../workspace_path.zig").max_bytes) = undefined;
+    var read: Store.PreflightRead = .{ .key = "response-16", .session = &bindings[16].session, .row = .{ .workspace = &workspace } };
+    try std.testing.expect(try unit.lane.enqueue(&read.loan, read.session, .fixture));
+    try std.testing.expect(unit.continuation(true) == .advance);
+    try std.testing.expect(!unit.advanceGrouped(true));
+    try std.testing.expect(!read.loan.done.isSet());
+    try finishIndependent(&unit);
+    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(second));
+    try std.testing.expectEqual(before + 2, storage.commitGeneration());
+    try std.testing.expect(unit.receive());
+    try finishIndependent(&unit);
+    try read.loan.result;
+    try std.testing.expect(read.loan.done.isSet() and read.saved != null);
+    try action_tests.expectResolution(&storage, action.action_id, "succeeded", "also saved");
+}
+
+test "store.mysql lane group publishes the inline save and its proof once" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "inline");
+    const binding = try action_tests.admitTestBash(&storage, &tmp, session.slice(), "inline");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    storage.passAlone(true);
+    engineOf(unit.lane).mysql.state.armed = true;
+    const before = storage.commitGeneration();
+    try unit.settleAction(settleLaneItem(binding, "inline answer"));
+    try finishIndependent(&unit);
+    try std.testing.expect(unit.group.plan.before == .saved);
+    try std.testing.expectEqual(before + 1, storage.commitGeneration());
+    try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(unit.retained.ticket.?));
+    try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "inline answer");
+}
+
+test "store.mysql concurrent configurations wait for tool set claims through commit and rollback" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |rollback| try raceToolSetClaims(rollback);
+}
+
+fn awaitToolSetWait(waiter: *store_core.Lane) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    const observer = try connection();
+    var buffer: [768]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&buffer, "SELECT COUNT(*) AS value FROM performance_schema.data_lock_waits w " ++
+        "JOIN performance_schema.threads t ON t.THREAD_ID=w.REQUESTING_THREAD_ID " ++
+        "JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID " ++
+        "WHERE t.PROCESSLIST_ID={d} AND l.OBJECT_NAME='tool_set'", .{engineOf(waiter).mysql.state.connection_id});
+    const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    while (true) {
+        try observer.query(sql);
+        if (try readU64(observer) != 0) return;
+        if (std.Io.Clock.awake.now(std.testing.io).nanoseconds - start > 5 * std.time.ns_per_s) return error.ToolSetLockWaitMissing;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake);
+    }
+}
+
+fn checkToolSet(storage: *Store, comptime column: []const u8, expected: []const []const u8) !void {
+    const id = try testing.queryU64(storage, "SELECT " ++ column ++ " FROM session_revision LIMIT 1", .{});
+    try std.testing.expectEqual(0, try testing.queryU64(storage, "SELECT count(*) FROM session_revision WHERE " ++ column ++ " IS NULL OR " ++ column ++ "<>?1", .{id}));
+    try std.testing.expectEqual(expected.len, try testing.queryU64(storage, "SELECT member_count FROM tool_set WHERE tool_set_id=?1", .{id}));
+    try std.testing.expectEqual(expected.len, try testing.queryU64(storage, "SELECT count(*) FROM tool_set_member WHERE tool_set_id=?1", .{id}));
+    for (expected, 0..) |name, ordinal| {
+        try std.testing.expectEqual(1, try testing.queryU64(storage, "SELECT count(*) FROM tool_set_member m JOIN tool_record r ON r.tool_record_id=m.tool_record_id WHERE m.tool_set_id=?1 AND m.ordinal=?2 AND r.name=?3", .{ id, ordinal, name }));
+    }
+}
+
+fn raceToolSetClaims(rollback: bool) !void {
+    const commands = @import("domain/command.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var path: [protocol.max_workspace_bytes]u8 = undefined;
+    const cwd = try testing.canonicalCwd(std.testing.io, &path);
+    var keys = [2][]const u8{ "claim-a", undefined };
+    var key_buf: [32]u8 = undefined;
+    for (0..256) |n| {
+        keys[1] = try std.fmt.bufPrint(&key_buf, "claim-{d}", .{n});
+        if (storage.bindRoot(keys[1]) != storage.bindRoot(keys[0])) break;
+    } else return error.TestUnexpectedResult;
+    var requests: [2]@import("../wire_request.zig").ConfigureCommand = undefined;
+    var replies: [2]@import("../command_reply.zig").ConfigureReply = undefined;
+    var configurations: [2]commands.Configure = undefined;
+    var drivers: [2]transition.Run(commands.Configure) = undefined;
+    var units: [2]LaneUnit = undefined;
+    transition.Delay.watch(commands.Configure);
+    defer _ = transition.Delay.stop();
+    for (&units, &requests, &replies, keys, 0..) |*unit, *configure, *reply, key, index| {
+        unit.* = .{ .lane = storage.bindRoot(key) };
+        unit.attach(wake.sender());
+        configure.* = try testing.completeConfiguration(key, "", cwd, "model-a");
+        const apps = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"lookup\",\"description\":\"Find.\",\"input_schema\":{\"type\":\"object\"}}]";
+        configure.configuration.app_tools = .{ .state = .value, .borrowed = apps.ptr, .length = apps.len, .digest = protocol.contentDigest(apps) };
+        configure.configuration.tools = try .of(&.{ "ask", "bash", "find_tools", "lookup" });
+        configure.configuration.loaded_tools = try .of(&.{ "ask", "find_tools" });
+        configurations[index] = .{ .input = .{
+            .io = std.testing.io,
+            .served = storage.servedSet(),
+            .tools = storage.hostTools(),
+            .command = configure,
+            .preset = null,
+            .initial_skills = null,
+            .reload_capture = null,
+            .allocator = std.testing.allocator,
+            .committed = null,
+            .reply = reply,
+            .receipt = null,
+        } };
+        const driver = &drivers[index];
+        store_core.Lane.startBatch(unit.lane);
+        try driver.enter(unit.lane, &configurations[index], .{ .before_commit = rollback and index == 0 });
+        while (true) {
+            try std.testing.expect(!driver.settled());
+            if (driver.waiting == .round and driver.waiting.round == .tool_claims) break;
+            if (!driver.answered()) driver.awaitAnswer();
+        }
+        if (index == 0 and !driver.answered()) driver.awaitAnswer();
+    }
+    const observed = awaitToolSetWait(units[1].lane);
+    for (&units, &drivers, &replies, 0..) |*unit, *driver, *reply, index| {
+        while (!driver.settled()) if (!driver.answered()) driver.awaitAnswer();
+        if (rollback and index == 0) {
+            driver.deinit();
+            driver.answer = driver.entry.finishTransaction(error{InjectedCommitFailure}, .{}, driver.outcome);
+            configurations[index].deinit();
+            driver.entry.release();
+        } else driver.finishUnit();
+        var executor: store_core.BatchExecutor = .{ .lane = unit.lane };
+        var closing: store_core.GroupCommit = undefined;
+        var group = executor.beginGroup(null, .pass_idle, &closing);
+        if (group.started) group.outcome = transition.drive(anyerror!void, &closing);
+        try std.testing.expect(executor.endGroup(group));
+        detachIndependent(unit);
+        if (rollback and index == 0) {
+            try std.testing.expectError(error.InjectedCommitFailure, driver.answer);
+        } else {
+            try driver.answer;
+            try std.testing.expect(reply.* == .accepted and !reply.accepted.replayed);
+        }
+    }
+    try observed;
+    try std.testing.expectEqual(@as(u64, if (rollback) 1 else 2), try testing.queryU64(&storage, "SELECT count(*) FROM session_revision", .{}));
+    try checkToolSet(&storage, "app_tool_set_id", &.{ "ask", "lookup" });
+    try checkToolSet(&storage, "tool_set_id", &.{ "ask", "bash", "find_tools", "lookup" });
+    try checkToolSet(&storage, "loaded_tool_set_id", &.{ "ask", "find_tools" });
+}
+
+test "store.mysql lane group keeps a direct Bash permit behind the whole group proof" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    try proveDirectBash(false);
+    try proveDirectBash(true);
+}
+
+fn proveDirectBash(new_message: bool) !void {
+    const fixtures = @import("tests.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const session = try fixtures.configureTestSessionWithMode(&storage, "direct", "bypass");
+    const lane = storage.bindToRef(session.slice());
+    const runner = try testing.configureTestSessionHomedOn(&storage, lane.index, store_core.compiled_lanes, "sibling");
+    const action = try action_tests.admitTestBash(&storage, &tmp, runner.slice(), "sibling");
+    try testing.submitTestMessage(&storage, &tmp, "ask", "ask", session.slice(), "run");
+    const admitted = (try storage.admitNextModelAttempt(.{})).?;
+    const binding = admitted.permit.binding;
+    var output: fixtures.TestOutput = .{};
+    try output.openCall(&tmp, "direct-call", .{ .item_id = "launch-item", .name = "bash", .encoded_call_id = "launch-call", .decoded_call_id = "launch-call", .encoded_arguments = "{\\\"description\\\":\\\"Run\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":5678}", .decoded_arguments = fixtures.launch_arguments });
+    defer output.close();
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = lane };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    errdefer if (!unit.idle()) finishIndependent(&unit) catch {};
+    try surveyIndependent(&unit);
+    try std.testing.expect(try lane.beginAdmission(1));
+    lane.selectSession(binding.session);
+    lane.endAdmission();
+    lane.authorize(admitted);
+    const older = try storage.durableTicketFor(&binding.session, false);
+    var input: action_domain.ActionExecutionInput = undefined;
+    try unit.settleModel(.{ .binding = binding, .output = &output.output, .faults = .{}, .bash = .{ .capacity = .fromFree(2, true), .timeout_ms = 30_000, .out = &input } });
+    try holdMember(&unit);
+    try std.testing.expect(unit.held());
+    const provisional = (try unit.retained.members()[0].model.answer.?).?;
+    const permit = provisional.permit.binding;
+    const ticket = unit.retained.ticket.?;
+    const launch = struct {
+        fn start(count: *usize, _: anytype) !void {
+            count.* += 1;
+        }
+    }.start;
+    var calls: usize = 0;
+    try std.testing.expect(!lane.authorized(permit));
+    try std.testing.expectError(error.LaunchDeferred, storage.withActionLaunchHandoff(permit, ticket, provisional.watch, &calls, launch));
+    try unit.settleAction(settleLaneItem(action, "sibling result"));
+    if (new_message) {
+        try holdMember(&unit);
+        var race: LaunchRace = .{ .permit = .{ .action = provisional }, .ticket = ticket };
+        try LaunchRace.submit(&unit, &tmp, session.slice(), "fresh", "newer", &race);
+        try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+        try std.testing.expect(unit.reconcile());
+        try finishIndependent(&unit);
+        try std.testing.expectEqual(.retired, try unit.completion().standing.result);
+        try std.testing.expectEqual(0, race.starts);
+        return;
+    }
+    try finishIndependent(&unit);
+    try std.testing.expectEqual(0, calls);
+    try std.testing.expect(lane.authorized(permit));
+    const watch = (try unit.retained.members()[0].model.answer.?).?.watch.?;
+    try std.testing.expectEqual(provisional.watch.?.cutoff, watch.cutoff);
+    try std.testing.expectEqual(storage.recordedGeneration(), watch.generation);
+    try std.testing.expect(older.serial < ticket.serial and storage.durable(older));
+    try std.testing.expectError(error.StoreFenced, storage.withActionLaunchHandoff(permit, older, watch, &calls, launch));
+    try std.testing.expectError(error.StoreFenced, storage.withActionLaunchHandoff(permit, .{ .lane = ticket.lane ^ 1, .serial = ticket.serial }, watch, &calls, launch));
+    try storage.withActionLaunchHandoff(permit, ticket, watch, &calls, launch);
+    try std.testing.expectEqual(1, calls);
+}
+
+const LaunchRace = struct {
+    const Work = enum { model, retry, bash, direct };
+    const Winner = enum { person, peer, launch, stop, shutdown };
+    const fixtures = @import("tests.zig");
+
+    fn postPeer(storage: *Store, tmp: *std.testing.TmpDir, target_session: []const u8) !void {
+        var buffer: [protocol.max_workspace_bytes]u8 = undefined;
+        var create = try testing.completeConfiguration("sender", "", try testing.canonicalCwd(std.testing.io, &buffer), "model-a");
+        create.configuration.tools = try .of(&.{"message_agent"});
+        const sender = (try storage.configure(&create, .{})).accepted.session;
+        try testing.submitTestMessage(storage, tmp, "ask", "ask", sender.slice(), "send");
+        const call = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const tool = try fixtures.messageCall(arena.allocator(), "send", .{ .id = target_session, .text = "newer" });
+        try fixtures.settleCallsForTesting(storage, tmp, call, "peer-call", &.{tool});
+        const action = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
+        try std.testing.expect(try storage.sendAgentMessage(action.binding, target_session, .{}) == .queued);
+    }
+
+    fn recheck(race: *LaunchRace, unit: *LaneUnit) !void {
+        try std.testing.expectError(error.LaunchDeferred, race.start(unit.lane.host));
+        try std.testing.expect(unit.reconcile());
+        try finishIndependent(unit);
+        const checked = unit.completion().standing;
+        try std.testing.expectEqual(.current, try checked.result);
+        unit.lane.checkedLaunch(checked.check);
+    }
+
+    fn submit(unit: *LaneUnit, tmp: *std.testing.TmpDir, session: []const u8, key: []const u8, text: []const u8, race: *LaunchRace) !void {
+        const storage = unit.lane.host;
+        const file = try tmp.dir.createFile(std.testing.io, "input", .{ .read = true });
+        try file.writeStreamingAll(std.testing.io, text);
+        try file.sync(std.testing.io);
+        var command = try testing.completeMessage(key, session, file, text);
+        defer command.removeTemporaryContent(std.testing.io) catch unreachable;
+        var reply: @import("domain/command.zig").MessageReply = undefined;
+        var submission: store_core.LaneMessage = .{ .input = .{
+            .io = std.testing.io,
+            .served = storage.servedSet(),
+            .tools = storage.hostTools(),
+            .command = &command,
+            .committed = null,
+            .initial_skills = null,
+            .captured = null,
+            .reply = &reply,
+            .receipt = null,
+        }, .faults = .{} };
+        try std.testing.expect(try unit.lane.enqueue(&submission.loan, session, .fixture));
+        if (race.starts == 0) try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        if (unit.held()) {
+            try std.testing.expect(unit.continuation(true) == .advance);
+            try finishIndependent(unit);
+            try std.testing.expect(unit.lane.authorized(race.permit.action.permit.binding));
+            try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        } else if (!unit.idle()) {
+            try finishIndependent(unit);
+            const valid = unit.completion().standing;
+            try std.testing.expectEqual(.current, try valid.result);
+            unit.lane.checkedLaunch(valid.check);
+            try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        }
+        try std.testing.expect(unit.receive());
+        if (race.starts == 0) try std.testing.expectError(error.LaunchDeferred, race.start(storage));
+        try finishIndependent(unit);
+        try submission.loan.result;
+        if (std.mem.eql(u8, text, "conflict")) {
+            try std.testing.expect(reply == .conflict);
+        } else try std.testing.expectEqual(std.mem.eql(u8, key, "old-message"), reply.accepted.replayed);
+    }
+
+    permit: union(enum) { model: @import("domain/model_admission.zig").AttemptAdmission, action: action_domain.ActionAttemptAdmission },
+    ticket: store_core.Ticket,
+    starts: usize = 0,
+
+    fn start(race: *LaunchRace, storage: *Store) !void {
+        switch (race.permit) {
+            .model => |m| try storage.withDispatchHandoff(m.permit.binding, m.watch, race.ticket, race, count),
+            .action => |b| try storage.withActionLaunchHandoff(b.permit.binding, race.ticket, b.watch, race, countAction),
+        }
+    }
+
+    fn count(race: *LaunchRace) !void {
+        race.starts += 1;
+    }
+    fn countAction(race: *LaunchRace, watch: @import("../attempt.zig").MessageCutoff) !void {
+        try std.testing.expectEqual(race.permit.action.watch.?.cutoff, watch.cutoff);
+        try race.count();
+    }
+
+    fn run(work: Work, winner: Winner) !void {
+        errdefer std.debug.print("launch {t} vs {t}\n", .{ work, winner });
+        const options: testing.TestingStoreOptions = .{ .lanes = 2 };
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, options);
+        var is_open = true;
+        defer if (is_open) storage.close() catch unreachable;
+        const target_session = try testing.configureTestSessionHomedOn(&storage, 1, 2, "receiver");
+        const session = target_session.slice();
+        if (winner == .peer) try postPeer(&storage, &tmp, session);
+        var race: LaunchRace = .{ .permit = undefined, .ticket = undefined };
+        var input: action_domain.ActionExecutionInput = undefined;
+        const capacity = action_domain.Capacity.fromFree(2, true);
+        if (work == .bash) try action_tests.queueTestBash(&storage, &tmp, session, "old") else try testing.submitTestMessage(&storage, &tmp, "original", "old-message", session, "run");
+        if (work != .model and work != .bash) {
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            switch (work) {
+                .retry => {
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+                    try testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+                    storage.lanes()[1].ready.distrust();
+                    race.permit = .{ .model = (try storage.tryAdmitNextModelRetry(action_domain.ActiveOperationFilter.empty(), .{}, null)).? };
+                },
+                .direct => {
+                    _ = try storage.dispatchWork(false, capacity);
+                    race.permit = .{ .action = (try fixtures.settleLaunchCall(&storage, &tmp, binding, capacity, .{}, &input, false)).? };
+                },
+                else => unreachable,
+            }
+        }
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+        {
+            unit.attach(wake.sender());
+            defer detachIndependent(&unit);
+            try surveyIndependent(&unit);
+            var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+            defer prep.deinit();
+            switch (work) {
+                .model => {
+                    try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
+                    try finishIndependent(&unit);
+                    try std.testing.expectEqual(1, try unit.work.admission.result);
+                    race.permit = .{ .model = unit.work.admission.items()[0] };
+                },
+                .bash => {
+                    try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
+                    try finishIndependent(&unit);
+                    race.permit = .{ .action = (try unit.work.bash.result).? };
+                    try std.testing.expectEqual(storage.recordedGeneration(), race.permit.action.watch.?.generation);
+                },
+                else => {
+                    try std.testing.expect(try unit.lane.beginAdmission(1));
+                    unit.lane.selectSession(session[0..change_ring.id_bytes].*);
+                    unit.lane.endAdmission();
+                    switch (race.permit) {
+                        inline else => |saved| unit.lane.authorize(saved),
+                    }
+                },
+            }
+            race.ticket = try storage.durableTicketFor(session[0..change_ring.id_bytes], false);
+            try submit(&unit, &tmp, session, "old-message", "run", &race);
+            try race.recheck(&unit);
+            _ = try testing.configureTestSessionHomedOn(&storage, 0, 2, "unrelated");
+            const ring = storage.lockChanges();
+            ring.forget(ring.newest);
+            storage.unlockChanges();
+            try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+            try std.testing.expect(unit.reconcile());
+            try submit(&unit, &tmp, session, "old-message", "conflict", &race);
+            try race.recheck(&unit);
+            if (winner == .shutdown) {
+                unit.stop();
+                try std.testing.expectError(error.StoreFenced, race.start(&storage));
+                try std.testing.expectEqual(0, race.starts);
+                return;
+            }
+            if (winner == .launch) {
+                try race.start(&storage);
+                try std.testing.expectError(error.MissingLaunchAuthority, race.start(&storage));
+            }
+            switch (winner) {
+                .shutdown => unreachable,
+                .launch, .person => try submit(&unit, &tmp, session, "fresh", "newer", &race),
+                .peer => try testing.drainPeerMail(&storage),
+                .stop => {
+                    const commands = @import("domain/command.zig");
+                    var stop = try fixtures.completeSessionStop("stop", session);
+                    var scratch: commands.CancellationBatch = undefined;
+                    var stopping: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
+                    try std.testing.expect(try unit.lane.enqueue(&stopping.loan, session, .fixture));
+                    try driveClient(&unit, &stopping.loan);
+                    try std.testing.expect(stopping.reply == .accepted);
+                },
+            }
+            if (winner == .person or winner == .stop) {
+                try submit(&unit, &tmp, session, "later", "later input", &race);
+                try std.testing.expect(!storage.isFenced());
+            }
+            if (winner != .launch) try std.testing.expectError(error.LaunchDeferred, race.start(&storage));
+            try std.testing.expect(unit.reconcile());
+            try finishIndependent(&unit);
+            const result = try unit.completion().standing.result;
+            try std.testing.expectEqual(@as(@TypeOf(result), switch (winner) {
+                .shutdown => unreachable,
+                .person, .peer => .retired,
+                .launch => if (work == .bash or work == .direct) .promote else .current,
+                .stop => if (work == .bash or work == .direct) .stopped else .retired,
+            }), result);
+            try std.testing.expectEqual(@as(usize, @intFromBool(winner == .launch)), race.starts);
+            if (result == .stopped) {
+                try unit.settleAction(settleLaneItem(race.permit.action.permit.binding, "stopped"));
+                try finishIndependent(&unit);
+                try std.testing.expectEqual(.session_stop, (try unit.completion().action.result).outcome);
+            }
+        }
+        if (winner == .launch) return;
+        try storage.close();
+        is_open = false;
+        try testing.openMysql(&storage, &tmp, std.testing.io, options);
+        is_open = true;
+        if (winner == .person or winner == .stop) try std.testing.expect(try storage.commandExistsFor("later", session));
+        if (winner == .stop) switch (race.permit) {
+            .model => |m| try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='interrupted' AND interrupted_by_command_key='stop'", .{m.permit.binding.operation_id})),
+            .action => |b| try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='cancelled'", .{b.permit.binding.action_id})),
+        } else switch (race.permit) {
+            .model => |m| try std.testing.expectEqual(1, try testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE operation_id=?1 AND resolution_code='superseded' AND interrupted_by_command_key IS NULL AND retry_due_at_ms IS NULL", .{m.permit.binding.operation_id})),
+            .action => |b| try action_tests.expectResolution(&storage, b.permit.binding.action_id, "cancelled", "Superseded by a newer Message before launch."),
+        }
+        const history = try fixtures.testingSessionReportWithProfile(&storage, &tmp, session, 1024 * 1024, .full);
+        defer std.testing.allocator.free(history);
+        const superseded = std.mem.find(u8, history, if (race.permit == .model) "superseded" else "Superseded by a newer Message");
+        try std.testing.expectEqual(winner != .stop, superseded != null);
+        const next = (try storage.admitModelAttempt(.message, .{})).?.permit.binding;
+        try std.testing.expectEqualSlices(u8, session, &next.session);
+        const expected: u64 = switch (winner) {
+            .person => 3,
+            .peer => 2,
+            .stop => 1,
+            else => unreachable,
+        };
+        try std.testing.expectEqual(expected, try testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id=?2", .{ session, next.turn_id }));
+    }
+};
+
+test "store.mysql independent lane launch arbitration saves the winner across restart" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for (std.enums.values(LaunchRace.Work)) |work| {
+        for (std.enums.values(LaunchRace.Winner)) |winner| {
+            try LaunchRace.run(work, winner);
+        }
+    }
+}
+
+fn driveClient(unit: *LaneUnit, loan: *store_core.LaneLoan) !void {
+    try std.testing.expect(!loan.done.isSet());
+    try std.testing.expect(unit.receive());
+    while (!unit.advance()) {
+        try std.testing.expect(!loan.done.isSet());
+        unit.awaitForTesting();
+    }
+    try std.testing.expect(unit.completion() == .client and loan.done.isSet());
+    try loan.result;
+}
+
+fn currentWire(unit: *LaneUnit, tmp: *std.testing.TmpDir, session: []const u8) ![]u8 {
+    var path: [protocol.max_store_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(std.testing.io, &path);
+    var used = std.atomic.Value(u64).init(0);
+    var capture: @import("domain/report.zig").SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 1024 * 1024 } };
+    try capture.create(path[0..length], 73, false);
+    defer capture.deinit();
+    const reply = try std.testing.allocator.create(@import("tests.zig").TestingReportReply);
+    defer std.testing.allocator.destroy(reply);
+    reply.init(&capture, .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 });
+    const page = try @import("../os/pages.zig").Mapped(@import("domain/session_report_read.zig").CurrentPage).map();
+    defer page.unmap();
+    page.value.init(session, reply);
+    defer page.value.deinit();
+    try std.testing.expect(try unit.lane.enqueue(&page.value.loan, session, .fixture));
+    try driveClient(unit, &page.value.loan);
+    var saved = try capture.seal();
+    defer saved.deinit();
+    const bytes = try std.testing.allocator.alloc(u8, @intCast(saved.length));
+    errdefer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(bytes.len, try saved.read(0, bytes));
+    return bytes;
+}
+
+test "store.mysql Current streams compound pressure through the same capture as a direct report" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    const fixtures = @import("tests.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try HostSchedule.open(&storage, &tmp);
+    defer HostSchedule.close(&storage);
+    const session = try testing.configureTestSession(&storage, "report-pressure-config");
+    try testing.submitTestMessage(&storage, &tmp, "first", "first", session.slice(), "first");
+    const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const parts: [65]testing.MessagePart = @splat(.{ .bytes = "report pressure text" });
+    try testing.submitTestMessageParts(&storage, &tmp, "report-pressure-parts", session.slice(), &parts);
+    try fixtures.settleCallsForTestingWithFaults(&storage, &tmp, first, "answer", &.{}, .{}, "{\"input_tokens\":990,\"output_tokens\":0}");
+    const expected = try fixtures.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .current);
+    defer std.testing.allocator.free(expected);
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = storage.bindToRef(session.slice()) };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    const actual = try currentWire(&unit, &tmp, session.slice());
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expect(std.mem.indexOf(u8, actual, "\"context_estimate\":\"1315\"") != null);
+}
+
+test "store.mysql competing Stops share one command key until proof and both homes stay usable" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    const commands = @import("domain/command.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try HostSchedule.open(&storage, &tmp);
+    defer HostSchedule.close(&storage);
+    const sessions = [_]protocol.Bounded(protocol.max_session_bytes){
+        try testing.configureTestSessionHomedOn(&storage, 0, store_core.compiled_lanes, "left"),
+        try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "right"),
+    };
+    var wake = try Wake.init();
+    defer wake.deinit();
+    const sibling = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "sibling");
+    const units = try std.testing.allocator.alloc(LaneUnit, 2);
+    defer std.testing.allocator.free(units);
+    var requests: [2]@import("../command_input.zig").SessionStopCommand = @splat(.{});
+    var stops: [2]store_core.Mutation(commands.StopSession) = undefined;
+    var scratch: [2]commands.CancellationBatch = undefined;
+    for (units, &sessions, &requests, &stops, &scratch) |*unit, *session, *request, *stop, *batch| {
+        unit.* = .{ .lane = storage.bindToRef(session.slice()) };
+        unit.attach(wake.sender());
+        try request.key.set("same-key");
+        try request.session.set(session.slice());
+        stop.* = .{ .input = .ofStop(request, batch), .faults = .{} };
+        try std.testing.expect(try unit.lane.enqueue(&stop.loan, session.slice(), .fixture));
+    }
+    defer for (units) |*unit| detachIndependent(unit);
+    try std.testing.expect(units[0].receive());
+    try std.testing.expect(!units[1].receive());
+    var third: @import("../command_input.zig").SessionStopCommand = .{};
+    try third.key.set("unrelated");
+    try third.session.set(sibling.slice());
+    var separate: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&third, &scratch[1]), .faults = .{} };
+    try std.testing.expect(try units[1].lane.enqueue(&separate.loan, sibling.slice(), .fixture));
+    try driveClient(&units[1], &separate.loan);
+    try std.testing.expect(separate.reply == .accepted);
+    while (units[0].phase == .running) try std.testing.expect(!units[0].advance());
+    try std.testing.expect(!units[1].receive());
+    try finishIndependent(&units[0]);
+    try stops[0].loan.result;
+    try std.testing.expect(stops[0].reply == .accepted and !stops[0].reply.accepted.replayed);
+    try driveClient(&units[1], &stops[1].loan);
+    try std.testing.expect(stops[1].reply == .conflict);
+    for (units, &sessions) |*unit, *session| {
+        var read: store_core.LaneRead = .{ .query = .{ .exists = .{ .key = "same-key" } } };
+        try std.testing.expect(try unit.lane.enqueue(&read.loan, session.slice(), .fixture));
+        try driveClient(unit, &read.loan);
+        try std.testing.expectEqualStrings(sessions[0].slice(), read.query.exists.saved.?.target.slice());
+    }
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "store.mysql a refilled inspection queue leaves a runnable Message an admission turn" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    const reads = @import("domain/reads.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try HostSchedule.open(&storage, &tmp);
+    defer HostSchedule.close(&storage);
+    const session = try testing.configureTestSession(&storage, "inspection-load");
+    try testing.submitTestMessage(&storage, &tmp, "message", "message", session.slice(), "question");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = storage.bindToRef(session.slice()) };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    try surveyIndependent(&unit);
+    var out: reads.SessionObservation = undefined;
+    var inspection: reads.Inspection = .{ .session = session.slice(), .out = &out };
+    var queue: [2]store_core.LaneRead = undefined;
+    for (&queue) |*read| {
+        read.* = .{ .query = .{ .inspect = &inspection } };
+        try std.testing.expect(try unit.lane.enqueue(&read.loan, session.slice(), .fixture));
+    }
+    for (0..4) |i| {
+        const read = &queue[i % 2];
+        try driveClient(&unit, &read.loan);
+        try std.testing.expect(out.found);
+        read.* = .{ .query = .{ .inspect = &inspection } };
+        try std.testing.expect(try unit.lane.enqueue(&read.loan, session.slice(), .fixture));
+    }
+    var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+    defer prep.deinit();
+    try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
+    try finishIndependent(&unit);
+    const binding = unit.completion().admission.saved[0].permit.binding;
+    try std.testing.expectEqualStrings(session.slice(), &binding.session);
+    for (&queue) |*read| try driveClient(&unit, &read.loan);
+}
+
+fn rootConfigure(storage: *Store, configure: *const @import("../wire_request.zig").ConfigureCommand, reply: *@import("../command_reply.zig").ConfigureReply) store_core.Mutation(@import("domain/command.zig").Configure) {
+    return .{ .input = .{
+        .io = std.testing.io,
+        .served = storage.servedSet(),
+        .tools = storage.hostTools(),
+        .command = configure,
+        .preset = null,
+        .initial_skills = null,
+        .reload_capture = null,
+        .allocator = std.testing.allocator,
+        .committed = null,
+        .reply = reply,
+        .receipt = null,
+    }, .faults = .{} };
+}
+
+test "store.mysql contested creation orders only its own root lookups and writes" {
+    if (store_core.compiled_lanes < 2) return error.SkipZigTest;
+    const commands = @import("domain/command.zig");
+    const Reply = @import("../command_reply.zig").ConfigureReply;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try HostSchedule.open(&storage, &tmp);
+    defer HostSchedule.close(&storage);
+    const key = "contested-root";
+    var roots: LaneUnit = .{ .lane = storage.bindRoot(key) };
+    var owner: LaneUnit = .{ .lane = &storage.lanes()[if (roots.lane.index == 0) @as(usize, 1) else 0] };
+    const session = try testing.configureTestSessionHomedOn(&storage, owner.lane.index, store_core.compiled_lanes, "owner");
+    var key_buf: [32]u8 = undefined;
+    const other = for (0..256) |n| {
+        const candidate = try std.fmt.bufPrint(&key_buf, "other-root-{d}", .{n});
+        if (storage.bindRoot(candidate) == roots.lane) break candidate;
+    } else return error.TestUnexpectedResult;
+    var path: [protocol.max_workspace_bytes]u8 = undefined;
+    const cwd = try testing.canonicalCwd(std.testing.io, &path);
+    const contested = try testing.completeConfiguration(key, "", cwd, "model-a");
+    const independent = try testing.completeConfiguration(other, "", cwd, "model-a");
+    var first: Reply = undefined;
+    var second: Reply = undefined;
+    var blocked = rootConfigure(&storage, &contested, &first);
+    var create = rootConfigure(&storage, &independent, &second);
+    var same: store_core.LaneRead = .{ .query = .{ .exists = .{ .key = key } } };
+    var fresh: store_core.LaneRead = .{ .query = .{ .exists = .{ .key = other } } };
+    var stop: @import("../command_input.zig").SessionStopCommand = .{ .session = session };
+    try stop.key.set(key);
+    var scratch: commands.CancellationBatch = undefined;
+    var claim: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
+    var wake = try Wake.init();
+    defer wake.deinit();
+    owner.attach(wake.sender());
+    defer detachIndependent(&owner);
+    roots.attach(wake.sender());
+    defer detachIndependent(&roots);
+    try std.testing.expect(try owner.lane.enqueue(&claim.loan, session.slice(), .fixture));
+    try std.testing.expect(owner.receive());
+    defer if (!owner.idle()) finishIndependent(&owner) catch unreachable;
+    for ([_]*store_core.LaneLoan{ &blocked.loan, &same.loan, &fresh.loan }) |loan| {
+        try std.testing.expect(try roots.lane.enqueue(loan, "", .fixture));
+    }
+    var skills: Store.SkillsState = .{};
+    var missing: store_core.LaneRead = .{ .query = .{ .skills = .{
+        .reading = .{ .session = "", .allocator = std.testing.allocator },
+        .out = &skills,
+    } } };
+    defer missing.deinit();
+    try std.testing.expectError(error.SessionNotFound, roots.lane.enqueue(&missing.loan, "", .fixture));
+    try driveClient(&roots, &fresh.loan);
+    try std.testing.expect(fresh.query.exists.saved == null);
+    try std.testing.expect(try roots.lane.enqueue(&create.loan, "", .fixture));
+    try driveClient(&roots, &create.loan);
+    try std.testing.expect(second == .accepted and !second.accepted.replayed);
+    try std.testing.expect(!same.loan.returned() and !blocked.loan.returned() and !claim.loan.returned());
+    try finishIndependent(&owner);
+    try claim.loan.result;
+    try std.testing.expect(claim.reply == .accepted);
+    try driveClient(&roots, &blocked.loan);
+    try std.testing.expect(first == .conflict);
+    try driveClient(&roots, &same.loan);
+    try std.testing.expectEqualStrings(session.slice(), same.query.exists.saved.?.target.slice());
+}
+
+test "store.mysql client FIFO proves configure, replay, stop and inspection while another home waits" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const input = @import("../command_input.zig");
+    const commands = @import("domain/command.zig");
+    const reads = @import("domain/reads.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const key = "client-root";
+    var unit: LaneUnit = .{ .lane = storage.bindRoot(key) };
+    var held: LaneUnit = .{ .lane = &storage.lanes()[if (unit.lane.index == 0) @as(usize, 1) else 0] };
+    const other = try testing.configureTestSessionHomedOn(&storage, held.lane.index, store_core.compiled_lanes, "slow");
+    const binding = try action_tests.admitTestBash(&storage, &tmp, other.slice(), "slow");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    held.attach(wake.sender());
+    defer detachIndependent(&held);
+    unit.attach(wake.sender());
+    var attached = true;
+    defer if (attached) detachIndependent(&unit);
+    transition.Delay.watch(store_core.GroupCommit);
+    defer _ = transition.Delay.stop();
+    try held.settleAction(settleLaneItem(binding, "held"));
+    defer if (!held.idle()) finishIndependent(&held) catch unreachable;
+    try std.testing.expect(!held.advance() and held.phase == .running);
+
+    var path: [protocol.max_workspace_bytes]u8 = undefined;
+    var configure = try testing.completeConfiguration(key, "", try testing.canonicalCwd(std.testing.io, &path), "model-a");
+    var reply: @import("../command_reply.zig").ConfigureReply = undefined;
+    var create = rootConfigure(&storage, &configure, &reply);
+    var exists: store_core.LaneRead = .{ .query = .{ .exists = .{ .key = key } } };
+    try std.testing.expect(try unit.lane.enqueue(&create.loan, "", .fixture));
+    try std.testing.expect(try unit.lane.enqueue(&exists.loan, "", .fixture));
+    try std.testing.expect(unit.receive());
+    while (unit.phase == .running) try std.testing.expect(!unit.advance());
+    try std.testing.expect(unit.phase == .closing and unit.group.started);
+    try std.testing.expect(!create.loan.done.isSet() and !exists.loan.done.isSet());
+    try finishIndependent(&unit);
+    try create.loan.result;
+    try std.testing.expect(create.loan.done.isSet() and reply == .accepted and !reply.accepted.replayed);
+    const session = reply.accepted.session;
+    try std.testing.expect(storage.bindToRef(session.slice()) == unit.lane);
+    try driveClient(&unit, &exists.loan);
+    try std.testing.expect(exists.query.exists.saved != null);
+    var replay: store_core.Mutation(commands.Configure) = .{ .input = create.input, .faults = .{} };
+    try std.testing.expect(try unit.lane.enqueue(&replay.loan, "", .fixture));
+    try driveClient(&unit, &replay.loan);
+    try std.testing.expect(reply == .accepted and reply.accepted.replayed);
+    try std.testing.expectEqualStrings(session.slice(), reply.accepted.session.slice());
+
+    var stop: input.SessionStopCommand = .{};
+    try stop.key.set("client-stop");
+    try stop.session.set(session.slice());
+    var scratch: commands.CancellationBatch = undefined;
+    var stopping: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
+    var out: reads.SessionObservation = undefined;
+    var inspection: reads.Inspection = .{ .session = session.slice(), .out = &out };
+    var marker: store_core.LaneRead = .{ .query = .{ .inspect = &inspection } };
+    try std.testing.expect(try unit.lane.enqueue(&stopping.loan, session.slice(), .fixture));
+    try std.testing.expect(try unit.lane.enqueue(&marker.loan, session.slice(), .fixture));
+    const id = session.slice()[0..change_ring.id_bytes].*;
+    try std.testing.expect(unit.lane.pendingMutationHeld(id));
+    try std.testing.expect(unit.receive());
+    while (unit.phase == .running) try std.testing.expect(!unit.advance());
+    try std.testing.expect(unit.lane.pendingMutationHeld(id));
+    try std.testing.expect(!marker.loan.done.isSet() and !stopping.loan.done.isSet());
+    try finishIndependent(&unit);
+    try stopping.loan.result;
+    try std.testing.expect(!unit.lane.pendingMutationHeld(id));
+    try std.testing.expect(stopping.reply == .accepted and !stopping.reply.accepted.replayed);
+    try driveClient(&unit, &marker.loan);
+    try std.testing.expect(out.found and out.pending_messages == 0);
+    try std.testing.expectEqualStrings(session.slice(), out.session.slice());
+    try std.testing.expect(held.phase == .running and !unit.receive());
+
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    var skills: Store.SkillsState = .{};
+    var lookup: store_core.LaneRead = .{ .query = .{ .skills = .{ .reading = .{ .session = session.slice(), .allocator = memory.allocator() }, .out = &skills } } };
+    defer lookup.query.skills.reading.deinit();
+    try std.testing.expect(try unit.lane.enqueue(&lookup.loan, session.slice(), .fixture));
+    try driveClient(&unit, &lookup.loan);
+    try std.testing.expectEqualStrings(out.workspace.slice(), skills.workspace.slice());
+    const directories: [17][32]u8 = @splat(@splat(0));
+    var captured: [directories.len]Store.AgentsMdCaptured = undefined;
+    var query: Store.AgentsMdQuery = .{ .directories = &directories, .captured = &captured };
+    var agents: store_core.LaneRead = .{ .query = .{ .agents = .{ .session = session.slice(), .query = &query } } };
+    try std.testing.expect(try unit.lane.enqueue(&agents.loan, session.slice(), .fixture));
+    try driveClient(&unit, &agents.loan);
+    try std.testing.expectEqualStrings(out.workspace.slice(), query.workspace.slice());
+    for (captured) |value| try std.testing.expect(value == null);
+
+    var permission: input.PermissionDecisionCommand = .{ .action_id = std.math.maxInt(i32) };
+    try permission.session.set(session.slice());
+    try permission.key.set("no-such-action");
+    var decide: store_core.Mutation(commands.DecidePermission) = .{ .input = .{ .command = &permission, .target = null, .denial_reason = null }, .faults = .{} };
+    try std.testing.expect(try unit.lane.enqueue(&decide.loan, session.slice(), .fixture));
+    try driveClient(&unit, &decide.loan);
+    try std.testing.expect(decide.reply == .rejected);
+
+    var interruption: input.ModelInterruptionCommand = .{ .turn_id = 1, .operation_id = 1 };
+    try interruption.session.set(session.slice());
+    try interruption.key.set("no-such-model");
+    var interrupt: store_core.Mutation(commands.InterruptModel) = .{ .input = .{ .command = &interruption }, .faults = .{} };
+    try std.testing.expect(try unit.lane.enqueue(&interrupt.loan, session.slice(), .fixture));
+    try driveClient(&unit, &interrupt.loan);
+    try std.testing.expect(interrupt.reply == .rejected);
+
+    const snapshot = try currentWire(&unit, &tmp, session.slice());
+    defer std.testing.allocator.free(snapshot);
+    var archive: input.SessionArchiveCommand = .{};
+    try archive.session.set(session.slice());
+    try archive.key.set("client-archive");
+    var archiving: store_core.Mutation(commands.ArchiveSession) = .{ .input = .{ .command = &archive, .scratch = &scratch }, .faults = .{} };
+    try std.testing.expect(try unit.lane.enqueue(&archiving.loan, session.slice(), .fixture));
+    try driveClient(&unit, &archiving.loan);
+    try std.testing.expect(archiving.reply == .accepted and archiving.reply.accepted.archived);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "\"archive_state\":\"active\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, session.slice()) != null);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, "model-a") != null);
+
+    var retry: store_core.Mutation(commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
+    var disconnected: store_core.LaneRead = .{ .query = .{ .inspect = &inspection } };
+    try std.testing.expect(try unit.lane.enqueue(&retry.loan, session.slice(), .fixture));
+    try std.testing.expect(try unit.lane.enqueue(&disconnected.loan, session.slice(), .fixture));
+    try std.testing.expect(unit.receive());
+    unit.stop();
+    try std.testing.expect(disconnected.loan.done.isSet() and !retry.loan.done.isSet());
+    try std.testing.expectError(error.MultiLaneDispatchUnavailable, disconnected.loan.result);
+    try finishIndependent(&unit);
+    try retry.loan.result;
+    try std.testing.expect(retry.loan.done.isSet() and retry.reply.accepted.replayed);
+    try std.testing.expectEqualDeep(stopping.reply.accepted.selection, retry.reply.accepted.selection);
+    try std.testing.expect(!unit.receive());
+    unit.detach();
+    attached = false;
+    try std.testing.expectError(error.StoreFenced, storage.inspectSession(session.slice(), &out));
+}
+
+const TerminalCase = enum { prepare, spawn, cancel, model };
+
+test "store.mysql independent lane retires failures only at proof and accepts the next Message" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    for (std.enums.values(TerminalCase)) |kind| try proveTerminal(kind);
+}
+
+fn proveTerminal(kind: TerminalCase) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const ref = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "terminal");
+    if (kind == .model) {
+        try testing.submitTestMessage(&storage, &tmp, "before", "before", ref.slice(), "question");
+    } else try action_tests.queueTestBash(&storage, &tmp, ref.slice(), "before");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    try surveyIndependent(&unit);
+    var prep: @import("domain/model_admission.zig").AdmissionPreparation = .{};
+    defer prep.deinit();
+    var input: action_domain.ActionExecutionInput = undefined;
+    if (kind == .model) {
+        try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
+        try finishIndependent(&unit);
+        const binding = unit.completion().admission.saved[0].permit.binding;
+        try unit.queueFailure(std.testing.allocator, .{ .model = .{ .binding = binding, .failure = .{ .uncorrelated = "provider_prepare" }, .disposition = .ordinary, .faults = .{} } });
+    } else {
+        try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
+        try finishIndependent(&unit);
+        const binding = (try unit.completion().bash).?.permit.binding;
+        var item = settleLaneItem(binding, @tagName(kind));
+        item.code = if (kind == .cancel) .cancelled else .spawn_failed;
+        try unit.queueFailure(std.testing.allocator, .{ .action = item });
+    }
+    const file = try tmp.dir.createFile(std.testing.io, "after", .{ .read = true });
+    try file.writeStreamingAll(std.testing.io, "next");
+    try file.sync(std.testing.io);
+    var command = try testing.completeMessage("after", ref.slice(), file, "next");
+    defer command.removeTemporaryContent(std.testing.io) catch unreachable;
+    var reply: @import("domain/command.zig").MessageReply = undefined;
+    var job: store_core.LaneMessage = .{ .input = .{ .io = std.testing.io, .served = storage.servedSet(), .tools = storage.hostTools(), .command = &command, .committed = null, .initial_skills = null, .captured = null, .reply = &reply, .receipt = null }, .faults = .{} };
+    transition.Delay.watch(store_core.GroupCommit);
+    defer _ = transition.Delay.stop();
+    try std.testing.expect(try unit.startFailure());
+    while (unit.phase == .running) try std.testing.expect(!unit.advance());
+    try std.testing.expect(unit.lane.pendingLaunch(ref.slice()) != null);
+    try std.testing.expect(try unit.lane.enqueue(&job.loan, ref.slice(), .fixture));
+    try finishIndependent(&unit);
+    try unit.completion().failure.result;
+    try std.testing.expect(!try unit.startFailure());
+    try std.testing.expect(unit.lane.pendingLaunch(ref.slice()) == null);
+    try std.testing.expect(unit.receive());
+    try finishIndependent(&unit);
+    try job.loan.result;
+    try std.testing.expect(reply == .accepted and !storage.isFenced());
+}
+
+pub const HostSchedule = struct {
+    pub const admitBash = action_tests.admitTestBash;
+    pub const queueBash = action_tests.queueTestBash;
+
+    pub fn damageMessage(storage: *Store, text: []const u8) !void {
+        try exec(storage, "UPDATE content SET private=1 WHERE digest=?1", .{testing.Blob{ .bytes = &protocol.contentDigest(text) }});
+    }
+
+    pub fn expectResolution(storage: *Store, session: []const u8, code: []const u8) !void {
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(
+            storage,
+            "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code=?2 AND resolved_at IS NOT NULL",
+            .{ session, code },
+        ));
+    }
+
+    pub fn expectAnswer(storage: *Store, operation: u64, text: []const u8) !void {
+        const digest = protocol.contentDigest(text);
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(
+            storage,
+            "SELECT count(*) FROM model_call m JOIN model_output_item i ON i.operation_id=m.operation_id " ++
+                "JOIN content c ON c.content_id=i.message_content_id WHERE m.operation_id=?1 AND m.resolution_code='answer' AND m.output_item_count=1 AND c.digest=?2 AND c.byte_length=?3",
+            .{ operation, testing.Blob{ .bytes = &digest }, text.len },
+        ));
+    }
+
+    pub fn open(storage: *Store, tmp: *std.testing.TmpDir) !void {
+        if (!try available()) return error.SkipZigTest;
+        try testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        transition.Delay.watch(store_core.GroupCommit);
+    }
+
+    pub fn close(storage: *Store) void {
+        _ = transition.Delay.stop();
+        storage.close() catch unreachable;
+    }
+};

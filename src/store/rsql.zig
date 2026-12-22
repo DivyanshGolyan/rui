@@ -344,7 +344,7 @@ pub const ReadSpec = struct {
     loop_debt: bool = false,
     plan_debt: PlanDebt = .none,
 };
-pub const WriteSpec = struct { sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false, plan_debt: PlanDebt = .none };
+pub const WriteSpec = struct { keep_existing: bool = false, sql: []const u8, Args: type, expect: Expect, loop_debt: bool = false, plan_debt: PlanDebt = .none };
 
 pub const PlanDebt = enum {
     none,
@@ -685,7 +685,13 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const guarded = facts.shape != .insert_row;
         pub const bound_columns = facts.bound;
         pub const sql = statementText(if (hit) |found| found.sqlite else renderStatement(written_sqlite, Args));
-        pub const mysql: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles, Args);
+        const base: Template = if (hit) |found| found.mysql else typedTemplate(written, parsed.?.roles, Args);
+        pub const mysql = if (spec.keep_existing) blk: {
+            if (facts.shape != .insert_row or schema.ownerOf(target) != .interned or spec.expect != .at_most or spec.expect.at_most != 1)
+                @compileError("keep_existing requires an interned row and an at-most-one insert");
+            const key = schema.tables[schema.tableAt(target)].primary_key[0];
+            break :blk base.suffix(" ON DUPLICATE KEY UPDATE " ++ key ++ "=" ++ key);
+        } else base;
         pub const uses_now = facts.uses_now;
         pub const sqlite_uses_now = marksNow(written_sqlite);
         pub const simple = facts.simple;
@@ -695,7 +701,7 @@ fn WriteFrom(comptime table: type, comptime spec: WriteSpec) type {
         pub const session_fields: []const []const u8 = sessionFields(Args);
         pub const target: []const u8 = targetOf(spec.sql);
     };
-    if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.mysql, facts);
+    if (collecting()) collect(.write, spec.sql, signature(.write, spec.Args, void, false), Made.sql, Made.base, facts);
     return Made;
 }
 
@@ -3437,6 +3443,11 @@ pub const Template = struct {
     parts: []const []const u8,
     slots: []const Slot,
 
+    fn suffix(comptime template: Template, comptime clause: []const u8) Template {
+        const last = template.parts.len - 1;
+        return .{ .parts = template.parts[0..last] ++ .{template.parts[last] ++ clause}, .slots = template.slots };
+    }
+
     pub fn prepared(comptime template: Template) [:0]const u8 {
         comptime {
             var pieces: [2 * template.parts.len][]const u8 = undefined;
@@ -3839,7 +3850,7 @@ fn characterSet(comptime literal: []const u8, comptime text: []const u8) []const
     if (literal.len < 3 or literal[0] != '\'' or literal[literal.len - 1] != '\'') @compileError("rsql: a character set is one quoted literal: " ++ text);
     const set = literal[1 .. literal.len - 1];
     for (set) |byte| {
-        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') @compileError("rsql: a character set holds letters, digits, '_' and ranges: " ++ text);
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_' and byte != '.') @compileError("rsql: a character set holds letters, digits, '_', '.' and ranges: " ++ text);
     }
     return set;
 }
@@ -4219,7 +4230,7 @@ fn pageError(comptime text: []const u8, comptime walk: Walk) ?[]const u8 {
 
 test "each marker renders its SQLite spelling" {
     try std.testing.expectEqualStrings("length(CAST(workspace AS BLOB))<=4096", comptime render(.sqlite, "@octets(workspace)<=4096"));
-    try std.testing.expectEqualStrings("(provider NOT GLOB '*[^a-z0-9_-]*' AND length(provider)=length(CAST(provider AS BLOB)))", comptime render(.sqlite, "@charset(provider,'a-z0-9_-')"));
+    try std.testing.expectEqualStrings("(provider NOT GLOB '*[^a-z0-9_.-]*' AND length(provider)=length(CAST(provider AS BLOB)))", comptime render(.sqlite, "@charset(provider,'a-z0-9_.-')"));
     try std.testing.expectEqualStrings("provider GLOB '[a-z]*'", comptime render(.sqlite, "@initial(provider,'a-z')"));
     try std.testing.expectEqualStrings("(action_kind IS 1)", comptime render(.sqlite, "@same(action_kind,1)"));
     try std.testing.expectEqualStrings("(resolution_code IS NOT 'denied')", comptime render(.sqlite, "@distinct(resolution_code,'denied')"));
@@ -4326,7 +4337,7 @@ test "SH-90 a statement renders the same SQLite and MySQL text whatever its piec
 
 test "each marker renders its MySQL spelling" {
     try std.testing.expectEqualStrings("OCTET_LENGTH(workspace)<=4096", comptime render(.mysql, "@octets(workspace)<=4096"));
-    try std.testing.expectEqualStrings("(NOT REGEXP_LIKE(CONVERT(provider USING utf8mb4),'[^a-z0-9_-]','c'))", comptime render(.mysql, "@charset(provider,'a-z0-9_-')"));
+    try std.testing.expectEqualStrings("(NOT REGEXP_LIKE(CONVERT(provider USING utf8mb4),'[^a-z0-9_.-]','c'))", comptime render(.mysql, "@charset(provider,'a-z0-9_.-')"));
     try std.testing.expectEqualStrings("REGEXP_LIKE(CONVERT(provider USING utf8mb4),'^[a-z]','c')", comptime render(.mysql, "@initial(provider,'a-z')"));
     try std.testing.expectEqualStrings("(action_kind <=> 1)", comptime render(.mysql, "@same(action_kind,1)"));
     try std.testing.expectEqualStrings("(NOT (resolution_code <=> 'denied'))", comptime render(.mysql, "@distinct(resolution_code,'denied')"));

@@ -14,6 +14,7 @@ pub const Resolution = enum {
     compacted,
     tool_proposals,
     interrupted,
+    superseded,
     context_overflow,
 
     pub fn of(output: OutputFact) Resolution {
@@ -30,7 +31,7 @@ pub const Resolution = enum {
 };
 
 pub const accepted = [_]Resolution{ .answer, .compacted, .tool_proposals };
-pub const continues_with_input = [_]Resolution{ .answer, .compacted, .interrupted, .context_overflow };
+pub const continues_with_input = [_]Resolution{ .answer, .compacted, .interrupted, .superseded, .context_overflow };
 pub const continues_without_input = [_]Resolution{ .answer, .compacted, .context_overflow };
 comptime {
     for (continues_without_input) |resolution| {
@@ -189,6 +190,13 @@ test "output facts do not encode the Turn continuation decision" {
     try std.testing.expect(!recoversOverflow(.assistant_response, false, true));
     try std.testing.expect(!recoversOverflow(.compaction, true, true));
     try std.testing.expect(!recoversOverflow(.compaction, false, true));
+}
+
+test "launch arbitration keeps superseded calls out of context and waits for new input" {
+    const resolution = Resolution.parse("superseded").?;
+    try std.testing.expect(!contains(&accepted, resolution));
+    try std.testing.expect(contains(&continues_with_input, resolution));
+    try std.testing.expect(!contains(&continues_without_input, resolution));
 }
 
 test "every provider output is accepted context history" {

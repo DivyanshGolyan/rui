@@ -90,6 +90,8 @@ pub fn classify(store: Store, err: anyerror) ?Failure {
 
 fn mysqlRefusal(err: anyerror) ?Failure {
     return switch (err) {
+        error.UnsupportedMultiLaneProviderSignIn => .init(.settings_invalid, "provider sign-in requires a single-lane MySQL Host"),
+        error.UnsupportedMultiLaneMcpSignIn => .init(.settings_invalid, "MCP sign-in requires a single-lane MySQL Host"),
         error.StoreLocked => .init(.store_locked, "another Host owns this Store"),
         error.StoreSchemaMissing => .init(.store_schema_missing, "apply this build's MySQL schema before starting the Host"),
         error.StoreSchemaBehind => .init(.store_schema_behind, "the MySQL Store format is older than this build; apply its forward migrations"),
@@ -239,6 +241,8 @@ test "start report classifier preserves every refusal code and message byte" {
         .{ error.StoreAlreadyOwned, StartError.store_locked, "another Host owns this Store", false },
         .{ error.RuntimeDirectoryInUse, StartError.runtime_dir_unusable, "another Host owns this runtimeDir", false },
         .{ error.RuntimeDirectoryUnusable, StartError.runtime_dir_unusable, "runtimeDir must be a private (mode 0700) directory this Host can lock", false },
+        .{ error.UnsupportedMultiLaneProviderSignIn, StartError.settings_invalid, "provider sign-in requires a single-lane MySQL Host", true },
+        .{ error.UnsupportedMultiLaneMcpSignIn, StartError.settings_invalid, "MCP sign-in requires a single-lane MySQL Host", true },
         .{ error.StoreLocked, StartError.store_locked, "another Host owns this Store", true },
         .{ error.StoreSchemaMissing, StartError.store_schema_missing, "apply this build's MySQL schema before starting the Host", true },
         .{ error.StoreSchemaBehind, StartError.store_schema_behind, "the MySQL Store format is older than this build; apply its forward migrations", true },

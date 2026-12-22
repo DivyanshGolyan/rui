@@ -18,7 +18,7 @@ const Binder = Store.Binder;
 
 pub const driver: @FieldType(Store, "mail") = .{
     .configure = Producer(commands.Configure).submit,
-    .submit_message = Producer(commands.SubmitMessage).submit,
+    .submit_message = submitMessage,
     .start_agent = Producer(commands.StartAgent).submit,
     .poll = poll,
     .finish_parked = mail_round.finishParked,
@@ -100,6 +100,10 @@ fn configureHeld(lane: *Lane, input: commands.Configure.Input, faults: core.Faul
     return transition.apply(lane, commands.Configure, forHost(lane.host, input), faults);
 }
 
+fn submitMessage(db: *Store, dispatch: Store.MessageDispatch, input: commands.SubmitMessage.Input, faults: core.Faults) !void {
+    return Producer(commands.SubmitMessage).submitDispatched(db, input, faults, dispatch);
+}
+
 fn submitMessageWithModelHeld(lane: *Lane, input: commands.SubmitMessage.Input, faults: core.Faults) !commands.SubmitMessage.Result {
     return transition.apply(lane, commands.SubmitMessage, forHost(lane.host, input), faults);
 }
@@ -143,9 +147,17 @@ fn Producer(comptime T: type) type {
         }
 
         fn submit(db: *Store, input: T.Input, faults: core.Faults) !T.Result {
+            return submitDispatched(db, input, faults, .direct);
+        }
+
+        fn submitDispatched(db: *Store, input: T.Input, faults: core.Faults, dispatch: Store.MessageDispatch) !T.Result {
             var buffer: [128]u8 = undefined;
             const submission = submissionFor(T, input, &buffer);
             const lane = try destination(db, input, submission);
+            if (T != commands.StartAgent and db.lanes().len > 1 and submission == null) {
+                var client: core.Mutation(T) = .{ .input = forHost(db, input), .faults = faults };
+                if (try lane.post(&client.loan, input.command.session.slice(), dispatch)) return;
+            }
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             const seat = &db.mailState().seat;
             const observed = !db.queue().defers();

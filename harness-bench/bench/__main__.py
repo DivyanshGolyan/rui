@@ -41,8 +41,6 @@ def parser():
         command.add_argument('--harness', required=True)
         command.add_argument('--box', required=True, choices=box.KINDS)
         command.add_argument('--out', required=True, type=Path)
-        command.add_argument('--vcpus', type=int, choices=[size.vcpus for size in box.SIZES],
-                             default=box.SIZES[0].vcpus, help='server size; memory is 2 GiB per vCPU')
         command.add_argument('--set', action='append', type=setting, default=[], metavar='key=value')
         command.add_argument('--state-root', type=Path)
         command.add_argument('--bin-dir', type=Path)
@@ -68,23 +66,22 @@ def main(argv=None):
         times = {name: getattr(args, name) for name in TIMES if getattr(args, name) is not None}
         options = dict(settings=dict(args.set), state_root=args.state_root, bin_dir=args.bin_dir, keep=args.keep,
                        timing=times)
-        size = box.Size(args.vcpus)
         if args.command == 'run':
             name = run.load_manifest(args.harness, options['settings'])['name']
-            result = run.run(args.harness, args.levels, args.seed, args.box, size, args.out,
-                             say=lambda level: print(report.level_line(name, size, args.seed, level), flush=True),
+            result = run.run(args.harness, args.levels, args.seed, args.box, args.out,
+                             say=lambda level: print(report.level_line(name, args.seed, level), flush=True),
                              **options)
             print(report.run_line(result))
             return {'pass': 0, 'fail': 1, 'invalid': 3}[result['outcome']]
         say = lambda line: print(line, flush=True)
         if args.command == 'find':
-            report.find(args.harness, args.box, size, args.out, args.start, args.max, say=say, **options)
+            report.find(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
             seeds = [climb.FIND_SEED]
         elif args.command == 'confirm':
-            report.confirm(args.harness, args.box, size, args.out, args.seed, say=say, **options)
+            report.confirm(args.harness, args.box, args.out, args.seed, say=say, **options)
             seeds = [args.seed]
         else:
-            report.climb_all(args.harness, args.box, size, args.out, args.start, args.max, say=say, **options)
+            report.climb_all(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
             seeds = [climb.FIND_SEED, *climb.SEEDS]
         done = report.results(args.out)
         print(report.summary(args.out)[-1])

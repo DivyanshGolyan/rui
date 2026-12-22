@@ -8,6 +8,11 @@ import { PI_DURABLE_SYSTEM, PI_DURABLE_TARGET, type PiCursor, type PiStorage } f
 import { addSkipped, noneSkipped, PiTranslator, type PiScan, type PiSkipped } from "./transcript.ts";
 
 const PAGE = 256;
+const TRANSLATION_VERSION = 4;
+
+export const RESUME_GUIDANCE = `Resuming requires the same pi-durable release and translation version, and a
+conversation that nothing has added to since. If any of them changes, restart only unfinished imports. Call importConversation with each
+conversation ID and a new namespace. The CLI would also copy sealed conversations.`;
 
 /** What this spoke needs of a Host: a Session by idempotency key, and the import driver over the
  * three doors. `Rui` has both. */
@@ -41,9 +46,9 @@ export interface PiImportOptions {
 	 */
 	readonly session: SessionCreate;
 	/**
-	 * The source format version each import records. Default: the installed pi-durable release
-	 * (`piDurableVersion`). Pin it to resume an import begun before an upgrade, which the Host
-	 * otherwise refuses with `source_format_changed`.
+	 * The pi-durable release to record, defaulting to `piDurableVersion()`. The source format
+	 * also includes the translation version. Pinning the release cannot resume an import
+	 * whose item ordinals came from another translation.
 	 */
 	readonly version?: string;
 	/** Entries per `scanEntries` call, and conversations per `scanConversations` call. */
@@ -119,7 +124,7 @@ function readInstalledVersion(): string {
 }
 
 function sourceOf(namespace: string, conversationId: number, version: string): ImportSource {
-	return { system: PI_DURABLE_SYSTEM, version, id: `${namespace}/${conversationId}` };
+	return { system: PI_DURABLE_SYSTEM, version: `${version}/translation-${TRANSLATION_VERSION}`, id: `${namespace}/${conversationId}` };
 }
 
 /**
@@ -158,7 +163,7 @@ export function readConversation(storage: PiStorage, conversationId: number, opt
 			options.signal?.throwIfAborted();
 			const page = await storage.scanEntries({ conversationId, order: "ascending" }, limit, cursor, options.context);
 			scanned += page.items.length;
-			for (const entry of page.items) yield* translator.push(entry);
+			yield* page.items.flatMap((entry) => translator.push(entry));
 			if (page.next === undefined) break;
 			cursor = page.next;
 		}
@@ -172,8 +177,8 @@ export function readConversation(storage: PiStorage, conversationId: number, opt
  * Imports one conversation into its Session and seals it. Undefined when `storage` holds no such
  * conversation, which is the answer a lazy open gives for an unknown id.
  *
- * It is idempotent: a sealed import sends nothing, and an open one resumes at the ordinal begin
- * answers, so a crashed run costs the history nothing.
+ * With the same source format, a sealed import sends nothing and an open one resumes at the
+ * ordinal begin answers. A format change leaves the previous import untouched.
  */
 export async function importConversation(
 	host: PiImportHost,
@@ -196,6 +201,14 @@ export async function importConversation(
 		source: sourceOf(namespace, conversationId, options.version ?? piDurableVersion()),
 		items: read.items,
 		...(signal === undefined ? {} : { signal }),
+	}).catch((error: unknown) => {
+		if (error instanceof RuiRequestError && error.code === "nothing_to_answer") {
+			throw new RuiRequestError(error.type, error.code, `The assistant reply in pi-durable conversation ${conversationId} (${key}) has no user input left to answer. Rui cannot join replies across a change of instructions. [${error.code}]`);
+		}
+		if (error instanceof RuiRequestError && error.code === "source_format_changed") {
+			throw new RuiRequestError(error.type, error.code, `The source format of pi-durable conversation ${conversationId} (${key}) changed. Sealed imports are unchanged. ${RESUME_GUIDANCE} [${error.code}]`);
+		}
+		throw error;
 	});
 	return {
 		conversationId, namespace, session: session.id, importId: imported.importId, sealed: imported.sealed,

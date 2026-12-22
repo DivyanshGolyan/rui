@@ -7898,7 +7898,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                             .installation = if (outcome == .unchanged) .{ .unchanged = receipt } else .{ .installed = receipt },
                             .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = try a.dupe(@import("host_restart_report.zig").Entry, &.{.{ .socket = try a.dupe(u8, ""), .store = try a.dupe(u8, "/store"), .state = .{ .outcome = switch (outcome) {
                                 .unchanged => .not_needed,
-                                .compatible => .{ .ready = .{ .instance = @splat(1), .pid = 42 } },
+                                .compatible => .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } },
                                 .incompatible => .{ .client_incompatible = 42 },
                             } } }}) },
                             .store = try a.dupe(u8, "/store"),

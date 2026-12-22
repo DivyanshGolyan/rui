@@ -425,7 +425,7 @@ else:
                     child = subprocess.Popen(command, stdin=slave, stdout=subprocess.PIPE, stderr=stream, env=env)
                     try:
                         host_process.wait_for(lambda: b"Edit again? [Y/n]" in errors.read_bytes(), "settings retry prompt")
-                        write_all(master, answer + b"\n")
+                        write_all(master, answer)
                         stdout, _ = child.communicate(timeout=15)
                     finally:
                         if child.poll() is None:
@@ -448,25 +448,34 @@ else:
             else:
                 assert draft.read_bytes() == (b"{   }" if action == "race" else b"{}")
             draft.unlink()
-        return reply.stdout + reply.stderr
+        return reply
 
-    assert b"unchanged" in run("unchanged") and not saved.exists()
-    assert b"Settings saved." in run("valid")
+    assert b"unchanged" in run("unchanged").stdout and not saved.exists()
+    assert b"Settings saved." in run("valid").stdout
     assert saved.read_bytes() == b'{ "execution": { "backgroundAfterMs": 8000 } }\r\n'
     assert saved.stat().st_mode & 0o777 == 0o600
     before = saved.stat()
-    assert b"unchanged" in run("unchanged")
-    for answer in (b"n", None):
-        assert b"providers.openai.key" in run("secret", answer, success=False)
+    assert b"unchanged" in run("unchanged").stdout
+    receipts = []
+    for answer in (b"n\n", b"\x04", None):
+        reply = run("secret", answer, success=False)
+        assert reply.returncode == 2, reply
+        assert reply.stderr.count(b"rui: the setting was not saved") == 1, reply
+        assert reply.stdout.count(b"\n") == 1 and reply.stdout.endswith(b"\n"), reply
+        failure = json.loads(reply.stdout)["rui_start_error"]
+        assert failure["code"] == "settings_invalid" and "providers.openai.key" in failure["message"], reply
+        receipts.append(reply.stdout)
+    assert len(set(receipts)) == 1, receipts
     assert saved.stat() == before
-    refusal = run("fix", b"")
-    assert b"execution" in refusal and b"line 2" in refusal, refusal
+    retry = run("fix", b"\n")
+    assert b"execution" in retry.stderr and b"line 2" in retry.stderr, retry
+    assert b"Settings saved." in retry.stdout and b"rui_start_error" not in retry.stdout, retry
     assert saved.read_bytes() == b"{ }\n"
-    assert b"changed while editing" in run("race", success=False)
+    assert b"changed while editing" in run("race", success=False).stderr
     concurrent = saved.read_bytes()
     assert json.loads(concurrent)["execution"]["backgroundAfterMs"] == 9000
     for action in ("fail", "killed", "missing"):
-        assert b"not saved" in run(action, success=False)
+        assert b"not saved" in run(action, success=False).stderr
         assert saved.read_bytes() == concurrent
 
 

@@ -12,7 +12,6 @@ pub const width_buckets = 18;
 pub const transition_slots = 64;
 pub const name_bytes = 56;
 pub const hold_buckets = 32;
-pub const set_buckets = 17;
 
 pub const Transition = extern struct {
     name: [name_bytes]u8 = @splat(0),
@@ -49,30 +48,6 @@ pub const Homes = extern struct {
     }
 };
 
-pub const Sets = extern struct {
-    widths: [set_buckets]u64 = @splat(0),
-    wall_ns: [set_buckets]u64 = @splat(0),
-    shared_waits: u64 = 0,
-    shared_wait_ns: u64 = 0,
-    shared_lane_ns: u64 = 0,
-    page_joined: u64 = 0,
-    page_fallbacks: u64 = 0,
-    admit_joined: u64 = 0,
-    admit_fallbacks: u64 = 0,
-
-    pub fn drove(self: *Sets, width: usize, wall_ns: u64) void {
-        const at = @min(width, set_buckets - 1);
-        self.widths[at] += 1;
-        self.wall_ns[at] += wall_ns;
-    }
-
-    pub fn waitedTogether(self: *Sets, lanes: usize, wall_ns: u64) void {
-        self.shared_waits += 1;
-        self.shared_wait_ns += wall_ns;
-        self.shared_lane_ns += wall_ns * @as(u64, lanes);
-    }
-};
-
 pub fn homeSpread(touched: *const change_ring.Touched) Homes {
     var spread: Homes = .{ .changed = 1 };
     if (touched.everything) {
@@ -100,7 +75,7 @@ pub fn homeSpread(touched: *const change_ring.Touched) Homes {
 }
 
 pub const Counters = extern struct {
-    version: u64 = 9,
+    version: u64 = 7,
     round_trips: u64 = 0,
     sql_bytes: u64 = 0,
     commits: u64 = 0,
@@ -119,7 +94,14 @@ pub const Counters = extern struct {
     lanes: u64 = 1,
     wait_ns: u64 = 0,
     holds: [hold_buckets]u64 = @splat(0),
-    sets: Sets = .{},
+
+    pub fn synchronous(self: *Counters, site: enum { answer, raw }, elapsed: u64) void {
+        const name = switch (site) {
+            .answer => "blocking SQL answer",
+            .raw => "blocking content window",
+        };
+        self.ran(name, 1, elapsed);
+    }
 
     pub fn ran(self: *Counters, name: []const u8, trips: u64, wait_ns: u64) void {
         const slot = self.slotOf(name);
@@ -451,32 +433,9 @@ test "MySQL metrics add the wait a transition spends on the wire to its slot and
     try std.testing.expectEqual(7, sampled.wait_ns);
 }
 
-test "MySQL metrics lay out version 9 as the counted words of its fields" {
+test "MySQL metrics lay out version 7 as the counted words of its fields" {
     const transition_words = name_bytes / 8 + 3 + 2 * width_buckets + 1;
-    const words = 7 + 66 + std.enums.values(Cause).len + 3 + std.enums.values(Width).len * width_buckets + transition_slots * transition_words + 7 + 3 + hold_buckets + 2 * set_buckets + 7;
+    const words = 7 + 66 + std.enums.values(Cause).len + 3 + std.enums.values(Width).len * width_buckets + transition_slots * transition_words + 7 + 3 + hold_buckets;
     try std.testing.expectEqual(transition_words * 8, @sizeOf(Transition));
     try std.testing.expectEqual(words * 8, @sizeOf(Counters));
-}
-
-test "MySQL metrics bucket a set by its width and sum shared waits over the lanes they cover" {
-    const drives = [_]struct { width: usize, wall_ns: u64, bucket: usize }{
-        .{ .width = 0, .wall_ns = 5, .bucket = 0 },
-        .{ .width = 2, .wall_ns = 7, .bucket = 2 },
-        .{ .width = 16, .wall_ns = 11, .bucket = 16 },
-        .{ .width = 40, .wall_ns = 13, .bucket = 16 },
-    };
-    for (drives) |drive| {
-        var sets: Sets = .{};
-        sets.drove(drive.width, drive.wall_ns);
-        for (0..set_buckets) |at| {
-            try std.testing.expectEqual(@as(u64, if (at == drive.bucket) 1 else 0), sets.widths[at]);
-            try std.testing.expectEqual(@as(u64, if (at == drive.bucket) drive.wall_ns else 0), sets.wall_ns[at]);
-        }
-    }
-    var sets: Sets = .{};
-    sets.waitedTogether(2, 100);
-    sets.waitedTogether(5, 30);
-    try std.testing.expectEqual(2, sets.shared_waits);
-    try std.testing.expectEqual(130, sets.shared_wait_ns);
-    try std.testing.expectEqual(350, sets.shared_lane_ns);
 }

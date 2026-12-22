@@ -11,6 +11,7 @@ const workspace_path = @import("../../workspace_path.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 
 pub const Candidate = struct {
+    pub const door_bytes = 256 * 1024;
     directory: []const u8,
     text: []const u8,
 
@@ -37,6 +38,44 @@ pub const captured = rsql.Read(.{
     .Row = struct { captured: bool },
     .cardinality = .optional,
 });
+
+pub const Reached = union(enum) {
+    pending: struct {
+        checks: Checks,
+        read: *const fn (*Reached) std.mem.Allocator.Error![]const Candidate,
+    },
+    selected: []const Candidate,
+
+    pub const Checks = struct {
+        directories: []const [32]u8,
+        shown: []captured.Result,
+
+        pub fn batch(checks: Checks, start: usize, limit: usize) ?Checks {
+            if (start == checks.directories.len) return null;
+            const end = @min(start + limit, checks.directories.len);
+            return .{ .directories = checks.directories[start..end], .shown = checks.shown[start..end] };
+        }
+    };
+
+    pub fn lookup(reached: *Reached, r: anytype, session: []const u8, offset: *usize) bool {
+        if (reached.* == .selected) return false;
+        const checks = reached.pending.checks.batch(offset.*, @import("../pass_plan.zig").capacity(.write)) orelse return false;
+        for (checks.directories, checks.shown) |digest, *shown| r.read(captured, .{ .session = session, .directory_digest = digest }, shown);
+        offset.* += checks.directories.len;
+        return true;
+    }
+
+    pub fn files(reached: *Reached) std.mem.Allocator.Error![]const Candidate {
+        if (reached.* == .pending) {
+            const selected = reached.pending.read(reached) catch |err| {
+                reached.* = .{ .selected = &.{} };
+                return err;
+            };
+            reached.* = .{ .selected = selected };
+        }
+        return reached.selected;
+    }
+};
 
 const holds = rsql.Read(.{
     .loop_debt = true,
@@ -125,8 +164,8 @@ pub const Saving = struct {
         return .{ .candidates = candidates, .session = session.* };
     }
 
-    pub fn begin(saving: *Saving, session: *const rsql.SessionHead) void {
-        saving.* = .of(session, saving.candidates);
+    pub fn begin(saving: *Saving, session: *const rsql.SessionHead, reached: ?*Reached) void {
+        saving.* = .of(session, if (reached) |source| source.files() catch &.{} else saving.candidates);
     }
 
     pub fn lookupNext(saving: *Saving, a: anytype) bool {
@@ -166,10 +205,25 @@ pub const Saving = struct {
     }
 
     pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !bool {
+        return saving.saveBounded(a, faults, null);
+    }
+
+    pub fn saveBounded(saving: *Saving, a: anytype, faults: store_core.Faults, unshown_bytes: ?*usize) !bool {
+        if (unshown_bytes) |bytes| {
+            if (saving.found != null) {
+                saving.next += 1;
+                return true;
+            }
+            if (bytes.* != 0 and saving.body.length > Candidate.door_bytes -| bytes.*) {
+                saving.next = @intCast(saving.candidates.len);
+                return true;
+            }
+        }
         const capture = switch (try saving.importNext(a, faults)) {
             .more => return false,
             .done => |result| result orelse return true,
         };
+        if (unshown_bytes) |bytes| bytes.* += @intCast(capture.bytes);
         try insert(a, saving.session.?, capture.name_or_directory, capture.content_id, capture.bytes);
         return true;
     }

@@ -1442,6 +1442,7 @@ test "SH-64 ordered Message parts stream and reject invalid media" {
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     var encoded_png: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
     _ = std.base64.standard.Encoder.encode(&encoded_png, png);
+    const media = @import("input_media.zig");
     const cases = [_]struct {
         data: []const u8,
         mime: []const u8,
@@ -1452,8 +1453,15 @@ test "SH-64 ordered Message parts stream and reject invalid media" {
     }{
         .{ .data = &encoded_jpeg, .mime = "image/jpeg", .image = jpeg },
         .{ .data = &encoded_png, .mime = "image/png", .image = png },
+        .{ .data = media.fixtureBase64(media.gif_fixture), .mime = "image/gif", .image = media.gif_fixture },
+        .{ .data = media.fixtureBase64(media.webp_fixture), .mime = "image/webp", .image = media.webp_fixture },
+        .{ .data = media.fixtureBase64(media.animated_gif), .mime = "image/gif", .failure = error.AnimatedImage },
         .{ .data = &encoded_jpeg, .mime = "image/png", .failure = error.ImageMimeMismatch },
-        .{ .data = &encoded_jpeg, .mime = "image/gif", .failure = error.UnsupportedImage },
+        .{ .data = &encoded_png, .mime = "image/jpeg", .failure = error.ImageMimeMismatch },
+        .{ .data = &encoded_jpeg, .mime = "image/gif", .failure = error.ImageMimeMismatch },
+        .{ .data = &encoded_jpeg, .mime = "image/webp", .failure = error.ImageMimeMismatch },
+        .{ .data = &encoded_jpeg, .mime = "image/bmp", .failure = error.UnsupportedImage },
+        .{ .data = &encoded_png, .mime = "Image/PNG", .failure = error.UnsupportedImage },
         .{ .data = "!!!!", .mime = "image/jpeg", .failure = error.InvalidBase64 },
         .{ .data = &encoded_jpeg, .mime = "image/jpeg", .separator = "", .failure = error.InvalidJsonShape },
         .{ .data = &encoded_jpeg, .mime = "image/jpeg", .tail = ",", .failure = error.InvalidJsonShape },

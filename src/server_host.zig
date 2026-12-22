@@ -1,3 +1,4 @@
+const DispatchWake = @import("DispatchWake.zig");
 const std = @import("std");
 const connection = @import("connection.zig");
 const ModelLists = @import("ModelLists.zig");
@@ -25,7 +26,6 @@ const store_module = @import("store.zig");
 const stderr = @import("stderr.zig");
 const host_drain = @import("host_drain.zig");
 const host_settings = @import("host_settings.zig");
-const child_exit_wake = @import("child_exit_wake.zig");
 
 pub const default_bash_timeout_ms = @import("host_settings.zig").default_bash_timeout_ms;
 pub const default_bash_path = @import("host_settings.zig").default_bash_path;
@@ -309,7 +309,9 @@ pub const Lifecycle = struct {
     turns_paused: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(Stop) = .init(.unasked),
     drain_until_ns: std.atomic.Value(u64) = .init(0),
-    dispatch_wake: std.Io.Event = .unset,
+    homes_started: std.Io.Event = .unset,
+    dispatch_wake: DispatchWake = .{},
+    testing_wait: if (@import("builtin").is_test) ?struct { context: *anyopaque, run: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
     intake_wake: ?std.posix.fd_t = null,
     launch_mutex: std.Io.Mutex = .init,
     diagnostics: ?*HostDiagnostics = null,
@@ -319,6 +321,12 @@ pub const Lifecycle = struct {
 
     pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
         return .{ .io = io, .lease = lease, .turns_paused = .init(paused), .intake_wake = intake_wake, .store_redo = store_redo };
+    }
+
+    pub fn initServing(io: std.Io, lease: *platform.StoreLease, paused: bool, pair: [2]std.posix.fd_t, store_redo: ?*const std.atomic.Value(bool)) Lifecycle {
+        var lifecycle = init(io, lease, paused, pair[1], store_redo);
+        lifecycle.dispatch_wake = .fromIntake(pair);
+        return lifecycle;
     }
 
     pub fn sampleMemory(self: *Lifecycle) ?@import("profile_memory.zig").HostSample {
@@ -433,7 +441,7 @@ pub const Lifecycle = struct {
             }
             break :blk answer;
         };
-        if (answer == .drain and answer.drain.changed) self.dispatch_wake.set(self.io);
+        if (answer == .drain and answer.drain.changed) self.dispatch_wake.signal();
         return answer;
     }
 
@@ -450,6 +458,16 @@ pub const Lifecycle = struct {
 
     fn recordStop(self: *Lifecycle, record: host_drain.Record) void {
         self.lease.recordStop(record.text()) catch |err| stderr.print("rui: stop record not written: {s}\n", .{@errorName(err)});
+    }
+
+    pub fn tryLaunch(self: *Lifecycle) !void {
+        if (!self.launch_mutex.tryLock()) return error.LaunchDeferred;
+        errdefer self.endLaunch();
+        if (!self.launchAllowed()) return error.HostDispatchSuppressed;
+    }
+
+    pub fn endLaunch(self: *Lifecycle) void {
+        self.launch_mutex.unlock(self.io);
     }
 
     pub fn withEffectLaunch(self: *Lifecycle, context: anytype, comptime launch: anytype) !void {
@@ -516,8 +534,22 @@ pub const Lifecycle = struct {
         self.turns_paused.store(paused, .release);
     }
 
+    pub fn finishHomeStartup(self: *Lifecycle) void {
+        if (!self.homes_started.isSet()) self.homes_started.set(self.io);
+    }
+
+    pub fn awaitHomes(self: *Lifecycle, storage: *store_module.Store) !void {
+        if (storage.lanes().len == 1) return;
+        self.homes_started.waitUncancelable(self.io);
+        for (storage.lanes()) |*lane| if (!lane.acceptsClients()) return error.MultiLaneDispatchUnavailable;
+    }
+
+    pub fn dispatchSender(self: *Lifecycle) DispatchWake.Sender {
+        return self.dispatch_wake.sender();
+    }
+
     pub fn wakeDispatch(self: *Lifecycle) void {
-        self.dispatch_wake.set(self.io);
+        self.dispatch_wake.signal();
     }
 
     pub fn resetDispatchWake(self: *Lifecycle) void {
@@ -528,19 +560,9 @@ pub const Lifecycle = struct {
         return self.dispatch_wake.isSet();
     }
 
-    pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32) void {
-        self.dispatch_wake.waitTimeout(self.io, .{ .duration = .{
-            .raw = .fromMilliseconds(timeout_ms),
-            .clock = .awake,
-        } }) catch {};
-    }
-
-    pub fn dispatchWake(self: *Lifecycle) child_exit_wake.Wake {
-        return .{ .event = &self.dispatch_wake, .io = self.io };
-    }
-
-    pub fn connectDispatchWake(self: *Lifecycle, store: *store_module.Store) void {
-        store.commitWake().store(&self.dispatch_wake, .release);
+    pub fn awaitDispatchWake(self: *Lifecycle, timeout_ms: u32, waiting: []const *store_module.Store.WaitingLane) void {
+        if (comptime @import("builtin").is_test) if (self.testing_wait) |hook| return hook.run(hook.context);
+        store_module.Store.awaitDispatch(waiting, self.dispatch_wake.waitUntil(DispatchWake.afterMs(timeout_ms)));
     }
 
     pub fn openUninherited(self: *Lifecycle, context: anytype, comptime open: anytype) @TypeOf(open(context)) {
@@ -1686,8 +1708,12 @@ test "SH-125 an effect launch runs only while open, is refused in every other ph
         try std.testing.expectEqual(row.runs, lifecycle.launchAllowed());
         var calls: usize = 0;
         if (row.runs) {
+            try lifecycle.tryLaunch();
+            try std.testing.expectError(error.LaunchDeferred, lifecycle.tryLaunch());
+            lifecycle.endLaunch();
             try lifecycle.withEffectLaunch(&calls, Launch.run);
         } else {
+            try std.testing.expectError(error.HostDispatchSuppressed, lifecycle.tryLaunch());
             try std.testing.expectError(error.HostDispatchSuppressed, lifecycle.withEffectLaunch(&calls, Launch.run));
         }
         try std.testing.expectEqual(@as(usize, if (row.runs) 1 else 0), calls);

@@ -164,6 +164,8 @@ pub const Command = enum {
                     .{ .code = .host_settings_modes_conflict, .a = "paths", .b = "check" },
                     .{ .code = .host_settings_modes_conflict, .a = "edit", .b = "paths" },
                     .{ .code = .host_settings_modes_conflict, .a = "edit", .b = "check" },
+                    .{ .code = .host_settings_modes_conflict, .a = "edit", .b = "settings" },
+                    .{ .code = .host_settings_modes_conflict, .a = "edit", .b = "set" },
                 },
             },
             .host_pause => .{ .resource = .host, .name = "pause", .description = std.fmt.comptimePrint("Shut down the Host, interrupting all work in this Store. Saved work resumes when a Host starts again, including on the next rui; to end a Session's work for good, use rui session stop. Waits up to {d} seconds for the Host to release the Store and reports retirement confirmed or unconfirmed. Retry lost acknowledgment with the original --instance only. --drain first holds new Turns and lets running work finish, up to --drain-seconds (default {d}, 1..{d}; implies --drain): work waiting on a person or a held Turn never holds it open, and what is still running at the limit is interrupted as pause does. The Host keeps draining if this command is interrupted; a repeat can only make the stop sooner.", .{ product_defaults.host_shutdown_seconds, host_drain.default_seconds, host_drain.max_seconds }), .options = destination ++ &[_]Option{ value("instance", "HEX"), flag("drain"), numeric("drain-seconds", "N", 1, host_drain.max_seconds, .count_malformed) } },
@@ -248,7 +250,7 @@ const compaction_help = label_help ++ parent_help ++ preset_help ++ reasoning_he
 ++ model_capability.model_help ++ "Your connection determines which models and limits are available.\n";
 
 const message_help =
-    \\--text TEXT, --text-file FILE and --image FILE may be repeated in Message order. Images are local PNG or JPEG files.
+    \\--text TEXT, --text-file FILE and --image FILE may be repeated in Message order. Images are local still PNG, JPEG, GIF or WebP files.
     \\--text-file - selects stdin once. Without explicit text, nonterminal stdin precedes images when nonempty.
     \\With explicit text, nonempty stdin must be selected with --text-file -; with no operands stdin supplies the Message.
     \\
@@ -988,7 +990,11 @@ test "Host settings modes and generic overrides share the start grammar" {
         try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "--store-hex") == null);
     }
     try expectValidation(.host_settings, &.{"--paths"}, false);
-    try expectValidation(.host_settings, &.{ "--check", "--set", "example.path=value" }, false);
+    for ([_][2][]const u8{ .{ "--settings", "other.json" }, .{ "--set", "example.path=value" } }) |source| {
+        try expectValidation(.host_settings, &.{ "--check", source[0], source[1] }, false);
+        const conflict = try expectRefusal(.host_settings, &.{ "--edit", source[0], source[1] }, .host_settings_modes_conflict, "edit");
+        try std.testing.expectEqualStrings(source[0][2..], conflict.other.?);
+    }
     for ([_][]const u8{ "--paths", "--check" }) |mode| {
         _ = try expectRefusal(.host_settings, &.{ "--edit", mode }, .host_settings_modes_conflict, "edit");
     }

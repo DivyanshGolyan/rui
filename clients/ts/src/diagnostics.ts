@@ -19,7 +19,7 @@ export type DiagnosticSelector =
 const details = {
 	unknown: [], interrupted: [], http: [],
 	credential: ["unknown", "read", "lock", "validation", "renewal", "publication", "login_required"],
-	codec: ["unknown", "unsupported_feature", "unsupported_item", "web_search", "incompatible_connection"],
+	codec: ["unknown", "unsupported_feature", "unsupported_item", "web_search", "incompatible_connection", "model_not_allowed"],
 	transport: ["unknown", "timeout", "trust", "proxy", "connection"],
 	tool: ["unknown", "prepare", "spawn", "denied", "superseded", "capture", "disconnected"],
 	storage: ["unknown", "capacity", "unavailable"],

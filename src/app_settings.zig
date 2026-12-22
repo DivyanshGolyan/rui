@@ -756,7 +756,7 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
     self.connection_notice = switch (result) {
         .answered => |answer| switch (answer) {
             .committed => switch (kind) {
-                .add, .anthropic, .key_login => "Connection saved.",
+                .add, .anthropic, .standard_openai => "Connection saved.",
                 .edit => "Changes saved.",
                 .remove => "Removal saved. Chats stay readable.",
             },

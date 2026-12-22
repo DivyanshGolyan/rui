@@ -47,7 +47,7 @@ pub const Request = struct {
                     .keep, .clear => edit.patch.catalog_provider,
                 },
             } } },
-            .key_login => return error.UnsupportedHostConfiguration,
+            .standard_openai => |key| .{ .standard_openai = try a.dupe(u8, key) },
             .anthropic => |key| .{ .anthropic = try a.dupe(u8, key) },
             .remove => change,
         };
@@ -214,10 +214,12 @@ test "Connection edit job keeps captured text and confirms uncertainty once with
     }
 }
 
-test "Anthropic preset edit owns the pasted key after the form clears" {
-    var key = "synthetic-key".*;
-    const request = try Request.capture(std.testing.allocator, connection.Name.parse("anthropic-2").?, .{ .anthropic = &key });
-    defer request.destroy(std.testing.allocator);
-    @memset(&key, 0);
-    try std.testing.expectEqualStrings("synthetic-key", request.change.?.anthropic);
+test "preset edits own the pasted key after the form clears" {
+    inline for (.{ "anthropic", "standard_openai" }) |preset| {
+        var key = "synthetic-key".*;
+        const request = try Request.capture(std.testing.allocator, connection.Name.parse("example").?, @unionInit(host.ConnectionChange, preset, &key));
+        defer request.destroy(std.testing.allocator);
+        @memset(&key, 0);
+        try std.testing.expectEqualStrings("synthetic-key", @field(request.change.?, preset));
+    }
 }

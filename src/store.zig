@@ -14,6 +14,7 @@ const store_test_fixtures = @import("store/tests.zig");
 
 pub const ModelCatalogSource = @import("store/domain/model_facts.zig").Source;
 pub const Store = store_core.Store;
+pub const LaneUnit = @import("store/lane_unit.zig").Unit;
 pub const QueueMeasurement = @import("store/queue.zig").Measurement;
 pub const Ticket = store_core.Ticket;
 pub const TicketSet = store_core.TicketSet;
@@ -27,6 +28,9 @@ pub const CapturedSkill = @import("store/domain/skills.zig").Capture;
 pub const MessageCapture = @import("store/domain/skills.zig").MessageCapture;
 pub const MessageSkillFailure = @import("store/domain/skills.zig").MessageFailure;
 pub const BoundSkill = @import("store/domain/skills.zig").BoundSkill;
+pub const AgentsMdLatest = @import("store/domain/agents_md.zig").Latest;
+pub const ClientRequest = @import("store/client_request.zig");
+pub const ReachedAgentsMd = @import("store/domain/agents_md.zig").Reached;
 pub const AgentsMdCandidate = @import("store/domain/agents_md.zig").Candidate;
 pub const agentsMdDigest = @import("store/domain/agents_md.zig").directoryDigest;
 pub const InitialSkills = @import("store/domain/skills.zig").Initial;
@@ -162,6 +166,7 @@ pub const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 pub const ImportedItem = model_settlement_domain.ImportedItem;
 
 test {
+    _ = @import("store/lane_unit.zig");
     _ = @import("store/Store.zig");
     _ = opening;
     _ = @import("store/domain/action.zig");

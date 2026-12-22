@@ -28,7 +28,8 @@ const host_launch = @import("host_launch.zig");
 
 const run_entry = @import("sign_in_run.zig");
 pub const Activation = run_entry.Activation;
-pub const Activate = *const fn (std.process.Init, selection.Intent, ?*const host_start.Connection) anyerror!Activation;
+const Cancellation = @import("client.zig").Cancellation;
+pub const Activate = *const fn (std.process.Init, selection.Intent, ?*const Cancellation) anyerror!Activation;
 pub const Ready = *const fn (std.process.Init, []const u8) core.Readinesses;
 const Published = run_entry.Published;
 const Outcome = run_entry.Outcome;
@@ -105,7 +106,7 @@ const FormFault = enum { inspect, map };
 fn ensureFormWithFault(self: *Self, fault: ?FormFault) !*Form {
     if (self.form) |mapped| return mapped.value;
     if (fault == .inspect) return error.InjectedConnectionInspectFailure;
-    const original: host_start.ConnectionInfo = if (self.state.setup().anthropic) .{} else try host_start.formStart(self.init, self.target.slice());
+    const original: host_start.OpenAiForm = if (self.state.setup().form == .builtin) try host_start.openAiForm(self.init, self.target.slice()) else .{};
     if (fault == .map) return error.InjectedFormMapFailure;
     const mapped = try pages.Mapped(Form).map();
     mapped.value.init(original, self.selectors.model);
@@ -232,37 +233,38 @@ fn runAttempt(self: *Self) !Published {
             }
             try provider_login.codex(init_, .{ .provider = .codex }, codex_auth.login, display, cancelled, publish);
         },
-        .key => {
-            const Change = host_start.ConnectionChange;
-            const Model = protocol.Bounded(protocol.max_model_bytes);
-            const name, const change, const model = switch (frozen.setup) {
-                .key_login => |login| .{
-                    provider_route.nameOf(.openai),
-                    Change{ .key_login = .{ .endpoint = login.endpoint, .key = login.key, .publish = publish } },
-                    try Model.from(frozen.intent.model.?),
-                },
-                .anthropic => |key| anthropic: {
-                    const existing = try host_start.inspectSavedConnections(init_, store, &failure);
-                    const free = @import("connection_name.zig").Name.fromLabel("Anthropic", &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
-                    const discovered = self.discover(init_, store, free, key, self.task.requests().stopSignal().?) catch {
-                        return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
+        .key, .existing, .recheck => switch (frozen.setup) {
+            .account => if (!publish()) return error.LoginInterrupted,
+            .reuse => {
+                try host_start.requireReusableOpenAi(init_, store);
+                if (!publish()) return error.LoginInterrupted;
+            },
+            .save => |save| {
+                const name = save.name orelse free: {
+                    const label = switch (save.change) {
+                        .anthropic => "Anthropic",
+                        .standard_openai => "OpenAI",
+                        .add => |add| add.label,
+                        .edit, .remove => unreachable,
                     };
-                    if (!publish()) return error.LoginInterrupted;
-                    break :anthropic .{ free, Change{ .anthropic = key }, discovered };
-                },
-                .account, .recheck => unreachable,
-            };
-            connection = try run_entry.Publication.fromHost(try host_start.editSavedConnection(init_, store, name, change, &failure), model);
-        },
-        .existing => if (!publish()) return error.LoginInterrupted,
-        .recheck => {
-            if (!publish()) return error.LoginInterrupted;
-            const receipt = self.run.savedReceipt() orelse return error.ConnectionNotActive;
-            const result = host_start.confirmSavedConnection(init_, store, receipt.check, &failure) catch |err| blk: {
-                if (receipt.check.intended != null) return err;
-                break :blk host_start.ConnectionPublication{ .unconfirmed = .{ .check = receipt.check, .cause = err } };
-            };
-            connection = try run_entry.Publication.fromHost(result, receipt.model);
+                    const existing = try host_start.inspectSavedConnections(init_, store, &failure);
+                    break :free @import("connection_name.zig").Name.fromLabel(label, &existing, host_start.SavedConnections.admitsNew) orelse return error.NoConnectionName;
+                };
+                const model = if (save.change == .anthropic)
+                    self.discover(init_, store, name, save.change.anthropic, self.task.requests().stopSignal().?) catch {
+                        return if (cancelled()) error.LoginInterrupted else error.AnthropicListingFailed;
+                    }
+                else
+                    try protocol.Bounded(protocol.max_model_bytes).from(frozen.intent.model.?);
+                const result = try host_start.editGuidedConnection(init_, store, name, save.change, &failure, publish);
+                connection = try run_entry.Publication.fromHost(result, model);
+            },
+            .recheck => {
+                if (!publish()) return error.LoginInterrupted;
+                const receipt = self.run.savedReceipt() orelse return error.ConnectionNotActive;
+                const result = host_start.confirmSavedConnection(init_, store, receipt.check, &failure) catch |err| host_start.ConnectionPublication{ .unconfirmed = .{ .check = receipt.check, .cause = err } };
+                connection = try run_entry.Publication.fromHost(result, receipt.model);
+            },
         },
     }
     return self.activatePublished(connection);
@@ -281,7 +283,7 @@ fn activatePublished(self: *Self, connection: ?run_entry.Publication) Published 
             break :save if (preferences.update(home, receipt.defaults(), &readiness)) |_| {} else |err| err;
         },
     };
-    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent, plan.intended), .connection = connection };
+    return .{ .defaults = defaults, .activation = self.activate.?(init_, plan.intent, if (frozen.setup == .account) null else self.task.requests().cancellation), .connection = connection };
 }
 fn closeBrowser(self: *Self) ?core.Failure {
     std.debug.assert(self.task.thread == null);
@@ -300,7 +302,7 @@ fn beginWithFault(self: *Self, ctx: *vxfw.EventContext, attempt: core.Attempt, f
     self.attempt = attempt;
     self.code = .{};
     std.debug.assert(self.run.outcome == null);
-    if (self.run.frozen == null or !self.run.frozen.?.target().keepsSaved(attempt)) self.run.saved = null;
+    if (self.run.frozen == null or self.run.frozen.?.setup != .recheck) self.run.saved = null;
     self.handoff.arm();
     if (self.init == null) return;
     if (attempt == .browser) {
@@ -360,11 +362,7 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
                 .committed => {},
                 .unconfirmed => |u| {
                     try writer.print("Connection settings publication unconfirmed ({s}). ", .{@errorName(u.cause)});
-                    if (u.receipt.check.intended) |*pair| {
-                        try writer.writeAll("Retained private key ");
-                        try @import("TerminalText.zig").writeShellWord(writer, pair.key_file.slice());
-                        try writer.writeAll(". Reopen Sign-in to recheck.\n");
-                    } else try writer.writeAll("Recheck before use.\n");
+                    try writer.writeAll("Recheck before use.\n");
                     return @as(?anyerror, u.cause);
                 },
                 .failed => |failure| {
@@ -381,10 +379,6 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
                 .failed => |cause| {
                     try writer.print("{s}\n", .{core.Failure.hostDown(default_error != null).words()});
                     return @as(?anyerror, default_error orelse cause);
-                },
-                .pending => {
-                    try writer.writeAll("Connection saved, not active in the serving Host. Reopen Sign-in for pause/start instructions.\n");
-                    return @as(?anyerror, default_error orelse error.ConnectionNotActive);
                 },
                 .active => {
                     if (default_error != null) try writer.print("{s}\n", .{core.Failure.defaults.words()});
@@ -430,11 +424,15 @@ fn settle(self: *Self, presentation: Presentation) anyerror!void {
 }
 
 fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
-    const frozen: sign_in_freeze.Frozen = .{ .target = if (self.run.frozen) |last| last.target() else null, .saved = self.run.frozen != null and self.run.savedReceipt() != null };
+    const frozen: ?sign_in_freeze.Frozen = if (self.run.frozen) |last| switch (last.setup) {
+        .account => |provider| .{ .account = provider },
+        .reuse => .reusable,
+        else => if (self.run.savedReceipt() != null) .saved else null,
+    } else null;
     switch (sign_in_freeze.freeze(attempt, action, frozen)) {
         .nothing => return false,
         .again => {
-            self.run.frozen.?.setup = .{ .recheck = frozen.target.? };
+            if (frozen.? == .saved) self.run.frozen.?.setup = .recheck;
             return true;
         },
         .account => |provider| {
@@ -450,23 +448,12 @@ fn freeze(self: *Self, attempt: core.Attempt, action: core.Action) !bool {
 
 fn freezeForm(self: *Self) !bool {
     const form = try self.ensureForm();
-    const endpoint_edit = form.endpointEdit();
-    const endpoint: ?[]const u8 = switch (endpoint_edit) {
-        .unchanged => |value| value,
-        .base => |base| @import("endpoint_value.zig").endpointUnder(self.initAllocator(), base, "/responses", .refused) catch |err| switch (err) {
-            error.InvalidBaseUrl => null,
-            else => return err,
-        },
-    };
-    defer if (endpoint_edit == .base) if (endpoint) |value| self.initAllocator().free(value);
-    const key = form.submittedKey();
-    const model = switch (sign_in_freeze.formModel(.{
-        .anthropic = self.state.setup().anthropic,
+    const answer = switch (sign_in_freeze.freezeForm(self.state.setup(), .{
         .refused = form.refusedField(),
-        .endpoint_valid = endpoint != null,
-        .custom = if (endpoint) |value| !std.mem.eql(u8, value, host_start.openai_endpoint) else false,
-        .key = key != null,
+        .base = form.base.text(),
+        .key = form.key.text(),
         .model = form.model.text(),
+        .openai = form.openai,
         .recommended = @import("product_defaults.zig").recommended_model,
     })) {
         .invalid => |invalid| {
@@ -474,21 +461,14 @@ fn freezeForm(self: *Self) !bool {
             _ = self.state.step(.{ .invalid = invalid.field });
             return false;
         },
-        .anthropic => {
-            self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = .{ .store = self.target.slice() }, .setup = .{ .anthropic = key.?.provided } };
-            return true;
-        },
-        .model => |model| model,
+        .ready => |ready| ready,
     };
-    var intent = self.selectors;
-    if (self.target.slice().len != 0) intent.store = self.target.slice();
-    intent.provider = "openai";
-    intent.model = model;
-    self.run.frozen = .{ .set_default = self.state.setup().set_default, .intent = intent, .setup = .{ .key_login = .{ .key = key.?, .endpoint = endpoint_edit } } };
+    self.run.frozen = .{
+        .set_default = answer.set_default,
+        .intent = .{ .store = if (self.target.slice().len == 0) self.selectors.store else self.target.slice(), .provider = answer.provider, .model = answer.model },
+        .setup = answer.setup,
+    };
     return true;
-}
-fn initAllocator(self: *Self) std.mem.Allocator {
-    return if (self.init) |init_| init_.gpa else std.heap.c_allocator;
 }
 
 fn activateDrawn(self: *Self, ctx: *vxfw.EventContext, action: core.Action) !void {
@@ -498,7 +478,7 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
     if (!self.layout.drawn.shown().current(self.state)) return;
     var next = self.state;
     const effect = next.step(.{ .activate = .{ .attempt = self.layout.drawn.attempt, .page = self.layout.drawn.page, .action = action } });
-    const replace_form = next.setup().anthropic != self.state.setup().anthropic;
+    const replace_form = action == .choose;
     const plan: core.Activation = .of(effect, .{
         .leaves = self.state.current(),
         .reaches = next.current(),
@@ -535,9 +515,6 @@ fn activateDrawnWithFault(self: *Self, ctx: *vxfw.EventContext, action: core.Act
             return self.setupFailed(ctx, err);
         };
         self.issue = null;
-    }
-    if (self.state.endpointForForm(action, plan.open_form)) |destination| {
-        self.form.?.value.chooseEndpoint(destination);
     }
     try self.apply(ctx, effect);
     ctx.consumeAndRedraw();
@@ -618,7 +595,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 fn pasteEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !bool {
-    if (self.state.setup().anthropic and self.state.current() == .api and self.paste != .ignore) {
+    if (self.state.setup().form == .anthropic and self.state.current() == .api and self.paste != .ignore) {
         const focused = self.layout.drawn.shown().activeField(self.state, self.task.thread != null) == .key;
         const paste = @import("panel_editor.zig").KeyPaste.check(input, self.paste == .field, focused, &self.issue);
         if (paste == .cancel) if (self.form) |form| form.value.wipeKey();
@@ -767,7 +744,7 @@ fn pasteStatus(self: *const Self, a: std.mem.Allocator) std.mem.Allocator.Error!
     if (self.state.current() != .api) return null;
     const mapped = self.form orelse return null;
     const field = mapped.value.refusedField() orelse return null;
-    return try std.fmt.allocPrint(a, "Paste refused in {s}. Press Enter or edit it to continue.", .{mapped.value.label(field)});
+    return try std.fmt.allocPrint(a, "Paste refused in {s}. Press Enter or edit it to continue.", .{Form.label(field)});
 }
 const Seen = core.Seen;
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -806,7 +783,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
     const title: []const u8 = switch (self.state.current()) {
         .account => if (self.state.setup().set_default) "Welcome to Rui" else "Add connection",
         .method => "ChatGPT account",
-        .api => if (self.state.setup().anthropic) "Connect to Anthropic" else "Connect with an API key",
+        .api => if (self.state.setup().form == .anthropic) "Connect to Anthropic" else "Connect with an API key",
         .browser => "Continue in your browser",
         .device => "Use a device code",
         .stopping => "Stopping sign-in",
@@ -841,12 +818,13 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             if (self.form) |mapped| {
                 const form = mapped.value;
                 const field_width = Panel.valueWidth(room) -| 1;
-                if (self.state.setup().anthropic) {
-                    try appendEditor(&rows, ctx, "API key", &form.key, .key, field_width, "Paste your Anthropic API key");
+                if (self.state.setup().form == .anthropic) {
+                    try appendEditor(&rows, ctx, Form.label(.key), &form.key, .key, field_width, "Paste your Anthropic API key");
                 } else {
-                    try appendEditor(&rows, ctx, form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
-                    try appendEditor(&rows, ctx, form.label(.key), &form.key, .key, field_width, if (form.keepsSource()) "Existing source (type to replace)" else "Paste your API key");
-                    try appendEditor(&rows, ctx, form.label(.model), &form.model, .model, field_width, "Required for custom services");
+                    const custom = self.state.offers(.base);
+                    if (custom) try appendEditor(&rows, ctx, Form.label(.base), &form.base, .base, field_width, "HTTPS base URL");
+                    try appendEditor(&rows, ctx, Form.label(.key), &form.key, .key, field_width, if (form.openai.reusable) "Existing source (type to replace)" else "Paste your API key");
+                    try appendEditor(&rows, ctx, Form.label(.model), &form.model, .model, field_width, if (custom) "Required for custom services" else @import("product_defaults.zig").recommended_model);
                 }
                 try button(&buttons, a, "Connect", .connect, .connect);
             }
@@ -880,7 +858,7 @@ fn drawSeen(self: *Self, ctx: vxfw.DrawContext, owner: vxfw.Widget, seen: Seen) 
             try button(&buttons, a, "Retry", .retry, .retry);
         },
         .pending => {
-            try append(&rows, a, "Saved", "The serving Host may still use old settings.", null, null);
+            try append(&rows, a, "Saved", "The Host has not loaded the saved settings.", null, null);
             try append(&rows, a, "Warning", "Pause interrupts ALL chats on this Store.", null, null);
             const pause_command = try hostCommand(a, "pause", self.target.slice());
             const start_command = try hostCommand(a, "start", self.target.slice());
@@ -1144,7 +1122,7 @@ test "Sign-in guided fields keep edits focus caret masking and paste authority" 
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     var page: Self = .{};
     defer page.closeForm();
-    try testingSend(&page, &ctx, "\x1b[B\r", 90, 28);
+    try testingSend(&page, &ctx, "\t\t\t\r\t", 90, 28);
     try std.testing.expect(page.state.page == .api and page.state.focus == .key);
     try testingSend(&page, &ctx, "\x1b[200~sk-private-key\n\x1b[201~", 90, 28);
     try std.testing.expect(page.task.thread == null and page.state.page == .api);
@@ -1169,7 +1147,7 @@ test "Sign-in guided fields keep edits focus caret masking and paste authority" 
     form.model.release();
     try std.testing.expect(try page.freeze(.key, .connect));
     try std.testing.expectEqualStrings("service-model", page.run.frozen.?.intent.model.?);
-    try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
+    try std.testing.expect(page.run.frozen.?.setup.save.change == .add);
     @memset(&form.key_bank, 'q');
     form.wipeKey();
     for (form.key_bank) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
@@ -1204,7 +1182,7 @@ test "Sign-in accepts a visible provider immediately but editing requires commit
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
+        var page: Self = .{ .state = .{ .page = .api, .destination = .custom, .focus = .key } };
         defer page.closeForm();
         const form = try page.ensureForm();
         _ = form.key.set("sk-before", "sk-before".len);
@@ -1263,8 +1241,8 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
             gate.entered.set(task.io);
             gate.released.waitUncancelable(task.io);
             const frozen = gate.page.run.frozen.?;
-            try gate.key.set(frozen.setup.key_login.key.provided);
-            try gate.base.set(frozen.setup.key_login.endpoint.base);
+            try gate.key.set(frozen.setup.save.change.add.credential.pasted_key);
+            try gate.base.set(frozen.setup.save.change.add.base_url);
             try gate.model.set(frozen.intent.model.?);
         }
     };
@@ -1273,7 +1251,7 @@ test "Sign-in queued edits cannot change frozen fields before redraw or worker j
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
+        var page: Self = .{ .state = .{ .page = .api, .destination = .custom, .focus = .key } };
         defer page.closeForm();
         const form = try page.ensureForm();
         _ = form.key.set("sk-before", "sk-before".len);
@@ -1336,7 +1314,7 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        var page: Self = .{ .state = .{ .page = .api, .focus = switch (field) {
+        var page: Self = .{ .state = .{ .page = .api, .destination = .custom, .focus = switch (field) {
             .base => .base,
             .key => .key,
             .model => .model,
@@ -1379,7 +1357,7 @@ test "SUI-63 Sign-in Status shows the whole refusal at every width, breaking onl
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u16{ 46, 90, 140 }) |width| {
         errdefer std.debug.print("width={d}\n", .{width});
-        var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
+        var page: Self = .{ .state = .{ .page = .api, .destination = .custom, .focus = .key } };
         defer page.closeForm();
         _ = try page.ensureForm();
         _ = try testingDraw(&page, ctx.alloc, width, 30);
@@ -1397,7 +1375,7 @@ test "SUI-63 Sign-in cross-field paste refusals name the locked field, block Con
 
     errdefer std.debug.print("cross-field block 1\n", .{});
     {
-        var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
+        var page: Self = .{ .state = .{ .page = .api, .destination = .custom, .focus = .key } };
         defer page.closeForm();
         const form = try page.ensureForm();
         _ = form.base.set("https://custom.invalid/v1", "https://custom.invalid/v1".len);
@@ -1418,7 +1396,7 @@ test "SUI-63 Sign-in cross-field paste refusals name the locked field, block Con
 
     errdefer std.debug.print("cross-field block 2\n", .{});
     {
-        var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
+        var page: Self = .{ .state = .{ .page = .api, .destination = .custom, .focus = .key } };
         defer page.closeForm();
         const form = try page.ensureForm();
         _ = form.key.set("sk-valid", 8);
@@ -1783,9 +1761,9 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         answer.launch = switch (case) {
             .refused => .failed(.child_refused, error.HostStartupFailed),
             .activation_error => null,
-            .success, .pending => .{ .outcome = .{ .ready = .{ .facts = .{ .store = answer.store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = .unserved, .openai = .key_file, .chatgpt = .unserved }) } }, .adopted = case == .pending } } },
+            .pending => .failed(.child_closed, error.HostRestartFailed),
+            .success => .{ .outcome = .{ .ready = .{ .facts = .{ .store = answer.store, .instance = @splat(1), .active_capacity = 4, .started_at = 1, .custody_occupied = 0, .paused = false, .capabilities = .{ .bash = true, .connections = protocol.connectionsOfRoutes(.{ .codex = .unserved, .openai = .key_file, .chatgpt = .unserved }) } } } } },
         };
-        answer.pending = case == .pending;
         if (answer.launch) |*launch| {
             if (launch.outcome == .failed) {
                 launch.outcome.failed.store = answer.store;
@@ -1795,7 +1773,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
             @memcpy(launch.startup_bytes[0..marker.len], marker);
             launch.startup_len = marker.len;
         }
-        var page: Self = .{ .init = init_, .state = .{ .page = .{ .saving = .existing } }, .run = .{ .outcome = .{ .published = .{ .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {}, .activation = if (case == .activation_error) error.HostReadinessUnconfirmed else answer } } } };
+        var page: Self = .{ .init = init_, .state = .{ .page = .{ .saving = .existing } }, .run = .{ .outcome = .{ .published = .{ .defaults = if (defaults_failed) error.UnsupportedPreferencesVersion else {}, .activation = if (case == .activation_error) error.HostReadinessUnconfirmed else answer, .connection = if (case == .pending) .{ .committed = testingReceipt() } else null } } } };
         const form = try page.ensureForm();
         @memset(&form.key_bank, 's');
         try page.task.start(init_.io, &page, Worker.finish);
@@ -1826,7 +1804,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
         const expected: ?anyerror = if (defaults_failed) error.UnsupportedPreferencesVersion else switch (case) {
             .refused => error.HostStartupFailed,
             .activation_error => error.HostReadinessUnconfirmed,
-            .pending => error.ConnectionNotActive,
+            .pending => error.HostRestartFailed,
             .success => null,
         };
         if (expected) |err| try std.testing.expectError(err, ended) else try ended;
@@ -1846,7 +1824,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
 test "Sign-in cleanup failure retains original error resource identity and departure recovery" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var path: @FieldType(host_start.Connection, "key_file") = .{};
+    var path: host_start.KeyPath = .{};
     try path.set("/synthetic path/.openai-owned.key");
     var page: Self = .{ .run = .{ .outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.DirectorySyncFailed, .cleanup = .{ .cause = error.AccessDenied, .key_file = path } } } } } } };
     var report: std.Io.Writer.Allocating = .init(arena.allocator());
@@ -1857,15 +1835,15 @@ test "Sign-in cleanup failure retains original error resource identity and depar
     try std.testing.expectEqual(count, report.written().len);
 }
 
-fn testingReceipt(pair: host_start.Connection) run_entry.Receipt {
-    return .{ .check = .{ .name = provider_route.nameOf(.openai), .expected = .{ .entry = @splat(1) }, .intended = pair }, .model = .{} };
+fn testingReceipt() run_entry.Receipt {
+    return .{ .check = .{ .name = provider_route.nameOf(.openai), .expected = .{ .entry = @splat(1) } }, .model = .{} };
 }
 
 test "Sign-in API pending receipt never authorizes a later ChatGPT method" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    var page: Self = .{ .run = .{ .saved = .{ .connection = .{ .committed = testingReceipt(.{}) } } } };
+    var page: Self = .{ .run = .{ .saved = .{ .connection = .{ .committed = testingReceipt() } } } };
     try std.testing.expect(try page.freeze(.browser, .{ .method = .browser }));
     try page.begin(&ctx, .browser);
     try std.testing.expect(page.run.saved == null);
@@ -1877,49 +1855,18 @@ test "Sign-in API pending receipt never authorizes a later ChatGPT method" {
     try std.testing.expect(std.mem.indexOf(u8, report.written(), "not active") == null);
 }
 
-test "Sign-in scoped retry keeps admitted model Store and pair instead of old selectors" {
-    var connection: host_start.Connection = .{};
-    try connection.endpoint.set("https://custom.invalid/service");
-    try connection.key_file.set("/synthetic-host/.openai-owned.key");
+test "Sign-in scoped retry keeps admitted model and Store instead of old selectors" {
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .recheck }, .saved = .{ .connection = .{ .committed = testingReceipt() } } },
     };
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
     try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
     try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
     try std.testing.expect(page.run.frozen.?.setup == .recheck);
-    try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedReceipt().?.check.intended.?.key_file.slice());
     try std.testing.expect(try page.freeze(.existing, .{ .reuse = .codex }));
     try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.setup.account);
-}
-
-test "Sign-in URL validation distinguishes invalid input from allocation failure" {
-    var rig: BrowserRig = undefined;
-    try rig.open();
-    defer rig.close();
-    try rig.send("\x1b[B\r");
-    const form = rig.page.form.?.value;
-    _ = form.key.set("synthetic-key", 13);
-    _ = form.model.set("test-model", 10);
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    for ([_]bool{ true, false }) |fail| {
-        rig.page.init.?.gpa = if (fail) failing.allocator() else std.testing.allocator;
-        defer rig.page.init.?.gpa = std.testing.allocator;
-        const invalid = "https://custom.invalid/v1?query";
-        _ = form.base.set(invalid, invalid.len);
-        try std.testing.expect(!try rig.page.freeze(.key, .connect));
-        try std.testing.expectEqualStrings("Use an HTTPS base URL without credentials, query or fragment.", rig.page.issue.?);
-        rig.page.issue = null;
-        const valid = "https://custom.invalid/v1";
-        _ = form.base.set(valid, valid.len);
-        if (fail) {
-            try std.testing.expectError(error.OutOfMemory, rig.page.freeze(.key, .connect));
-            try std.testing.expect(rig.page.run.frozen == null);
-        } else try std.testing.expect(try rig.page.freeze(.key, .connect));
-        try std.testing.expect(rig.page.issue == null);
-    }
 }
 
 test "Connect on the API form stops at the field the sign-in core names, with its words" {
@@ -1928,29 +1875,27 @@ test "Connect on the API form stops at the field the sign-in core names, with it
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     var page: Self = .{};
     defer page.closeForm();
-    try testingSend(&page, &ctx, "\x1b[B\r", 90, 28);
+    try testingSend(&page, &ctx, "\t\t\t\r", 90, 28);
     const form = page.form.?.value;
-    const Step = struct { base: []const u8, key: []const u8, field: ?core.Field, words: ?[]const u8 = null };
+    const Step = struct { base: []const u8, key: []const u8, field: core.Field, words: ?[]const u8 = null };
     for ([_]Step{
         .{ .base = "http://plain.invalid/v1", .key = "", .field = .base, .words = "Use an HTTPS base URL without credentials, query or fragment." },
         .{ .base = "https://custom.invalid/v1", .key = "", .field = .key, .words = "Enter one API key without spaces. Pasted keys stay masked." },
         .{ .base = "https://custom.invalid/v1", .key = "sk-private-key", .field = .model, .words = "Enter the model ID served by this custom Responses API." },
-        .{ .base = form.initial_base.slice(), .key = "sk-private-key", .field = null },
     }) |step| {
         errdefer std.debug.print("step {any}\n", .{step});
         _ = form.base.set(step.base, step.base.len);
         _ = form.key.set(step.key, step.key.len);
         page.issue = null;
         const frozen = try page.freeze(.key, .connect);
-        try std.testing.expectEqual(step.field == null, frozen);
-        if (step.field) |field| {
-            try std.testing.expectEqual(@as(core.Control, switch (field) {
-                .base => .base,
-                .key => .key,
-                .model => .model,
-            }), page.state.focus);
-            try std.testing.expectEqualStrings(step.words.?, page.issue.?);
-        } else try std.testing.expectEqualStrings(@import("product_defaults.zig").recommended_model, page.run.frozen.?.intent.model.?);
+        try std.testing.expect(!frozen);
+        const field = step.field;
+        try std.testing.expectEqual(@as(core.Control, switch (field) {
+            .base => .base,
+            .key => .key,
+            .model => .model,
+        }), page.state.focus);
+        try std.testing.expectEqualStrings(step.words.?, page.issue.?);
     }
 }
 
@@ -2000,7 +1945,8 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
             result.set(provider_route.nameOf(.codex), .configured);
             return result;
         }
-        fn activate(init_: std.process.Init, _: selection.Intent, _: ?*const host_start.Connection) !Activation {
+        fn activate(init_: std.process.Init, _: selection.Intent, apply_settings: ?*const Cancellation) !Activation {
+            try std.testing.expect(apply_settings == null);
             if (std.mem.eql(u8, init_.environ_map.get("LATER").?, "failed")) return error.HostReadinessUnconfirmed;
             return testingActivation(init_);
         }
@@ -2021,6 +1967,7 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         answer.launch.?.outcome.failed.store = answer.store;
         page.attempt = .existing;
         page.state = .{ .page = .{ .saving = .existing } };
+        page.run.frozen = .{ .setup = .{ .account = .codex }, .intent = .{} };
         page.run.outcome = .{ .published = .{ .defaults = error.UnsupportedPreferencesVersion, .activation = answer } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .failed);
@@ -2029,7 +1976,7 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         try page.advance(&rig.ctx);
         try std.testing.expect(page.receipts.kept != null);
         try page.stageReceipt(null);
-        var key_file: @FieldType(host_start.Connection, "key_file") = .{};
+        var key_file: host_start.KeyPath = .{};
         try key_file.set("/synthetic owned/.openai-retained.key");
         page.state = .{ .page = .{ .saving = .key } };
         page.run.outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.InjectedCredentialWriteFailure, .cleanup = .{ .cause = error.AccessDenied, .key_file = key_file } } } } };
@@ -2073,8 +2020,8 @@ test "Sign-in receipt admission retains old metadata when the scratch file canno
     const page = &rig.page;
     page.state = .{ .page = .method, .attempt = 7, .focus = .browser };
     page.attempt = .key;
-    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = host_start.openai_endpoint } } } };
-    page.run.saved = .{ .connection = .{ .committed = testingReceipt(.{}) } };
+    page.run.frozen = .{ .intent = .{ .store = "/old-store", .provider = "openai", .model = "old-model" }, .setup = .recheck };
+    page.run.saved = .{ .connection = .{ .committed = testingReceipt() } };
     page.run.outcome = .{ .failed = .{ .cause = error.LoginDenied } };
     page.scratch = Hooks.unavailable;
     try rig.send("\r");
@@ -2186,8 +2133,8 @@ test "Sign-in receipt budget admits the full escaped cleanup identity" {
     try rig.open();
     defer rig.close();
     const page = &rig.page;
-    var path: @FieldType(host_start.Connection, "key_file") = .{};
-    var native_path: @FieldType(@FieldType(host_start.Connection, "key_file"), "bytes") = @splat(1);
+    var path: host_start.KeyPath = .{};
+    var native_path: @FieldType(host_start.KeyPath, "bytes") = @splat(1);
     native_path[0] = '/';
     try path.set(&native_path);
     const retained: Outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.RetainedSaveCause, .cleanup = .{ .cause = error.RetainedCleanupCause, .key_file = path } } } } };
@@ -2405,14 +2352,12 @@ test "Sign-in pending and uncertain API receipts survive replacement by a ChatGP
         try rig.open();
         defer rig.close();
         const page = &rig.page;
-        var connection: host_start.Connection = .{};
-        try connection.endpoint.set("https://custom.example/responses");
-        try connection.key_file.set("/synthetic retained/.private.key");
         var activation = try testingActivation(page.init.?);
-        activation.pending = true;
+        activation.launch = .failed(.setup, error.HostRestartFailed);
+        host_start.handoverFailed(&activation.launch.?, .{ .outcome = .{ .failed = .starting } });
         page.attempt = .key;
         page.state = .{ .page = .{ .saving = .key } };
-        page.run.outcome = .{ .published = .{ .defaults = {}, .activation = activation, .connection = if (uncertain) .{ .unconfirmed = .{ .receipt = testingReceipt(connection), .cause = error.DirectorySyncFailed } } else .{ .committed = testingReceipt(connection) } } };
+        page.run.outcome = .{ .published = .{ .defaults = {}, .activation = activation, .connection = if (uncertain) .{ .unconfirmed = .{ .receipt = testingReceipt(), .cause = error.DirectorySyncFailed } } else .{ .committed = testingReceipt() } } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .pending and page.run.saved != null);
         try page.stageReceipt(null);
@@ -2421,12 +2366,11 @@ test "Sign-in pending and uncertain API receipts survive replacement by a ChatGP
         try page.beginWithFault(&rig.ctx, .browser, .worker_start);
         try std.testing.expect(page.run.saved == null and page.state.page == .failed);
         var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
-        try std.testing.expectError(if (uncertain) error.DirectorySyncFailed else error.ConnectionNotActive, page.stopTo(&report.writer));
+        try std.testing.expectError(if (uncertain) error.DirectorySyncFailed else error.HostRestartFailed, page.stopTo(&report.writer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "InjectedWorkerStartFailure"));
         if (uncertain) {
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), connection.key_file.slice()));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "DirectorySyncFailed"));
-        } else try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "Connection saved, not active"));
+        } else try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "Host handover:"));
     }
 }
 
@@ -2450,57 +2394,67 @@ test "Sign-in API form setup retains inspect and map causes across recovery with
     }
 }
 
-test "Sign-in stale blank key cannot activate a superseded connection, and retry reloads the form after join" {
+test "Sign-in reuses the current working OpenAI source but only edits the revision shown" {
     const Hooks = struct {
         var activations: std.atomic.Value(u32) = .init(0);
-        fn yes() bool {
-            return true;
-        }
-        fn activate(init_: std.process.Init, _: selection.Intent, _: ?*const host_start.Connection) !Activation {
+        fn activate(init_: std.process.Init, _: selection.Intent, _: ?*const Cancellation) !Activation {
             _ = activations.fetchAdd(1, .monotonic);
             return testingActivation(init_);
         }
     };
-    var rig: BrowserRig = undefined;
-    try rig.open();
-    defer rig.close();
-    const page = &rig.page;
-    Hooks.activations.store(0, .monotonic);
-    page.activate = Hooks.activate;
-    page.selectors.model = "custom-model";
-    const store = try std.fs.path.join(rig.arena.allocator(), &.{ rig.env.get("HOME").?, "selected" });
-    try page.target.set(store);
-    var failure: @import("start_report.zig").Failure = undefined;
-    const first = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://first.example/v1" }, .key = .{ .provided = "first-key" }, .publish = Hooks.yes } }, &failure);
-    try std.testing.expect(first == .committed);
-    const assignment = try host_start.connectionAssignment(page.init.?, rig.arena.allocator(), store, &first.committed.intended.?);
-    try std.testing.expect(std.mem.indexOf(u8, assignment, "first-key") == null);
-    try rig.send("\t\t\t\r");
-    try std.testing.expect(page.state.page == .api and page.form.?.value.original.reusable());
-    const endpoint = first.committed.intended.?.endpoint.slice();
-    const other = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .unchanged = endpoint }, .key = .{ .provided = "second-key" }, .publish = Hooks.yes } }, &failure);
-    try std.Io.Dir.cwd().deleteFile(page.init.?.io, other.committed.intended.?.key_file.slice());
-    page.state.focus = .connect;
-    try rig.send("\r");
-    try rig.wait(testingCompleted);
-    try page.advance(&rig.ctx);
-    try std.testing.expect(page.task.thread == null and page.form == null and page.run.frozen == null and page.run.saved == null);
-    try std.testing.expect(page.state.page == .failed and page.state.page.failed.failure == .superseded and page.state.page.failed.retry == .key);
-    try std.testing.expectEqual(@as(u32, 0), Hooks.activations.load(.monotonic));
-    try rig.send("\r");
-    try std.testing.expect(page.state.page == .api and page.form != null);
-    try std.testing.expectEqualStrings(endpoint, page.form.?.value.original.endpoint.slice());
-    try std.testing.expect(!page.form.?.value.original.reusable());
-    var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
-    try std.testing.expectError(error.ConnectionSuperseded, page.stopTo(&report.writer));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "ConnectionSuperseded"));
-    try std.testing.expectEqual(@as(u32, 0), Hooks.activations.load(.monotonic));
+    const Change = enum { label, source, gateway, unusable };
+    for (std.enums.values(Change)) |change| for ([_]bool{ false, true }) |paste| {
+        var rig: BrowserRig = undefined;
+        try rig.open();
+        defer rig.close();
+        const page = &rig.page;
+        Hooks.activations.store(0, .monotonic);
+        page.activate = Hooks.activate;
+        page.selectors.model = "custom-model";
+        const store = try std.fs.path.join(rig.arena.allocator(), &.{ rig.env.get("HOME").?, "selected" });
+        try page.target.set(store);
+        var failure: @import("start_report.zig").Failure = undefined;
+        const first = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .standard_openai = "first-key" }, &failure);
+        try rig.send("\t\r");
+        try std.testing.expect(page.state.page == .api and page.form.?.value.openai.reusable);
+        if (paste) try rig.send("replacement-key");
+        const patch: host_start.ConnectionPatch = switch (change) {
+            .label => .{ .label = "Another label" },
+            .source => .{ .credential = .{ .pasted_key = "another-key" } },
+            .gateway => .{ .base_url = "https://gateway.example/v1" },
+            .unusable => .{ .credential = .{ .environment = "MISSING_KEY" } },
+        };
+        const other = try host_start.editSavedConnection(page.init.?, store, first.committed.name, .{ .edit = .{ .expected = first.committed.expected.entry, .patch = patch } }, &failure);
+        page.state.focus = .connect;
+        try rig.send("\r");
+        try rig.wait(testingCompleted);
+        try page.advance(&rig.ctx);
+        const saved = try host_start.inspectSavedConnections(page.init.?, store, &failure);
+        try std.testing.expectEqual(other.committed.expected.entry, saved.slice()[0].revision);
+        const reusable = change == .label or change == .source;
+        if (!paste and reusable) {
+            try std.testing.expect(page.state.page == .connected and page.run.saved == null);
+            try std.testing.expectEqual(@as(u32, 1), Hooks.activations.load(.monotonic));
+            continue;
+        }
+        try std.testing.expect(page.task.thread == null and page.form == null and page.run.frozen == null and page.run.saved == null);
+        try std.testing.expect(page.state.page == .failed and page.state.page.failed.failure == .superseded and page.state.page.failed.retry == .key);
+        try std.testing.expectEqual(@as(u32, 0), Hooks.activations.load(.monotonic));
+        try rig.send("\r");
+        try std.testing.expect(page.state.page == .api and page.form != null);
+        if (change == .gateway) try std.testing.expect(page.form.?.value.openai.revision == null) else try std.testing.expectEqual(other.committed.expected.entry, page.form.?.value.openai.revision.?);
+        try std.testing.expectEqual(reusable, page.form.?.value.openai.reusable);
+        var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
+        try std.testing.expectError(error.ConnectionSuperseded, page.stopTo(&report.writer));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "ConnectionSuperseded"));
+        try std.testing.expectEqual(@as(u32, 0), Hooks.activations.load(.monotonic));
+    };
 }
 
 test "Sign-in matching recheck keeps original uncertainty authority and never activates before confirmed durability" {
     const Hooks = struct {
         var activations: usize = 0;
-        fn activate(init_: std.process.Init, _: selection.Intent, _: ?*const host_start.Connection) !Activation {
+        fn activate(init_: std.process.Init, _: selection.Intent, _: ?*const Cancellation) !Activation {
             activations += 1;
             return testingActivation(init_);
         }
@@ -2512,14 +2466,11 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         const page = &rig.page;
         Hooks.activations = 0;
         page.activate = Hooks.activate;
-        var connection: host_start.Connection = .{};
-        try connection.endpoint.set("https://custom.example/responses");
-        try connection.key_file.set("/synthetic retained/.private.key");
         const form = try page.ensureForm();
         _ = form.model.set("custom-model", "custom-model".len);
-        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = .{ .unchanged = connection.endpoint.slice() } } } };
+        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .recheck };
         page.state.page = .{ .saving = .key };
-        page.run.outcome = .{ .published = page.activatePublished(.{ .unconfirmed = .{ .receipt = testingReceipt(connection), .cause = error.DirectorySyncFailed } }) };
+        page.run.outcome = .{ .published = page.activatePublished(.{ .unconfirmed = .{ .receipt = testingReceipt(), .cause = error.DirectorySyncFailed } }) };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expect(page.state.page == .pending);
         try page.stageReceipt(null);
@@ -2528,13 +2479,12 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         page.state.page = .{ .saving = .recheck };
         const cause = if (renamed) error.InjectedCredentialDirectorySyncFailure else error.InjectedCredentialRenameFailure;
         page.run.outcome = if (renamed)
-            .{ .published = page.activatePublished(.{ .unconfirmed = .{ .receipt = testingReceipt(connection), .cause = cause } }) }
+            .{ .published = page.activatePublished(.{ .unconfirmed = .{ .receipt = testingReceipt(), .cause = cause } }) }
         else
             .{ .failed = .{ .cause = cause } };
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expectEqual(@as(usize, 0), Hooks.activations);
         try std.testing.expect(page.form.?.value == form and page.run.savedReceipt() != null);
-        try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedReceipt().?.check.intended.?.key_file.slice());
         try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
         if (renamed) {
             try std.testing.expect(page.state.page == .pending);
@@ -2548,7 +2498,6 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try std.testing.expectError(error.DirectorySyncFailed, page.stopTo(&report.writer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "(DirectorySyncFailed)"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), @errorName(cause)));
-        try std.testing.expectEqual(@as(usize, if (renamed) 2 else 1), std.mem.count(u8, report.written(), connection.key_file.slice()));
         const count = report.written().len;
         try page.stopTo(&report.writer);
         try std.testing.expectEqual(count, report.written().len);
@@ -2576,52 +2525,6 @@ test "Sign-in unknown API settings reach typed form failure instead of a guessed
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "SettingsInvalid"));
 }
 
-test "OpenAI onboarding rechecks the original key after a label edit and leaves defaults alone" {
-    const Fixture = struct {
-        var calls: usize = 0;
-        fn activate(init_: std.process.Init, intent: selection.Intent, pair: ?*const host_start.Connection) !Activation {
-            try std.testing.expectEqualStrings("openai", intent.provider.?);
-            try std.testing.expectEqualStrings(host_start.openai_endpoint, pair.?.endpoint.slice());
-            try std.testing.expect(try api_key.present(pair.?.key_file.slice()));
-            calls += 1;
-            var answer = try testingActivation(init_);
-            answer.pending = calls == 1;
-            return answer;
-        }
-    };
-    var rig: BrowserRig = undefined;
-    try rig.open();
-    defer rig.close();
-    const page = &rig.page;
-    const home = rig.env.get("HOME").?;
-    const store = try std.fs.path.join(rig.arena.allocator(), &.{ home, "selected" });
-    try page.target.set(store);
-    Fixture.calls = 0;
-    page.activate = Fixture.activate;
-    try rig.send("\t\r");
-    const form = page.form.?.value;
-    _ = form.key.set("fixture-key", "fixture-key".len);
-    page.state.focus = .connect;
-    try rig.send("\r");
-    try rig.wait(testingCompleted);
-    try page.advance(&rig.ctx);
-    const check = page.run.savedReceipt().?.check;
-    try std.testing.expectEqual(0, form.key.text().len);
-    try std.testing.expect(page.state.page == .pending);
-    var failure: @import("start_report.zig").Failure = undefined;
-    const edit = try host_start.editSavedConnection(page.init.?, store, check.name, .{ .edit = .{ .expected = check.expected.entry, .patch = .{ .label = "Renamed" } } }, &failure);
-    try std.testing.expect(edit == .committed);
-    try rig.send("\r");
-    try rig.wait(testingCompleted);
-    try page.advance(&rig.ctx);
-    try std.testing.expect(page.state.page == .connected);
-    try std.testing.expectEqualStrings(check.intended.?.key_file.slice(), page.run.savedReceipt().?.check.intended.?.key_file.slice());
-    try std.testing.expectEqual(edit.committed.expected.entry, (try host_start.inspectSavedConnections(page.init.?, store, &failure)).slice()[0].revision);
-    try std.testing.expectEqual(0, (try preferences.load(home)).provider.len);
-    var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());
-    try std.testing.expectError(error.ConnectionNotActive, page.stopTo(&report.writer));
-}
-
 test "Anthropic onboarding masks and cancels a key, retries a refused listing and rechecks the same named connection" {
     const Fixture = struct {
         fn discover(_: std.process.Init, _: []const u8, _: @import("connection_name.zig").Name, key: []const u8, _: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
@@ -2631,8 +2534,7 @@ test "Anthropic onboarding masks and cancels a key, retries a refused listing an
             return model;
         }
         var calls: usize = 0;
-        fn activate(_: std.process.Init, intent: selection.Intent, connection: ?*const host_start.Connection) !Activation {
-            try std.testing.expectEqual(null, connection);
+        fn activate(_: std.process.Init, intent: selection.Intent, _: ?*const Cancellation) !Activation {
             try std.testing.expectEqualStrings("anthropic", intent.provider.?);
             try std.testing.expectEqualStrings("claude-fixture", intent.model.?);
             calls += 1;
@@ -2805,4 +2707,160 @@ test "Sign-in method descriptions fit narrow terminals" {
         const text = try testingText(surface, arena.allocator());
         for ([_][]const u8{ "This computer", "SSH or remote", "Unavailable" }) |description| try std.testing.expect(std.mem.indexOf(u8, text, description) != null);
     }
+}
+
+test "Sign-in guided key setup activates the chosen name and model and preserves every unrelated entry" {
+    const Fixture = struct {
+        const Saved = enum { none, standard, several, gateway, messages, keyless };
+        const Choice = enum { openai, custom, reuse };
+        var activated: ?Activation = null;
+        var fail_restart: bool = false;
+
+        fn activate(_: std.process.Init, intent: selection.Intent, apply_settings: ?*const Cancellation) !Activation {
+            try std.testing.expect(apply_settings != null);
+            var answer: Activation = .{ .binding = .{}, .store = .{} };
+            try answer.binding.provider.set(intent.provider.?);
+            try answer.binding.model.set(intent.model.?);
+            try answer.store.set(intent.store.?);
+            answer.launch = if (fail_restart) .failed(.setup, error.HostRestartFailed) else .{ .outcome = .{ .ready = .{ .facts = undefined, .adopted = true } } };
+            activated = answer;
+            return answer;
+        }
+
+        fn entries(alloc: std.mem.Allocator, bytes: []const u8) ![]std.json.Value {
+            const doc = try std.json.parseFromSliceLeaky(std.json.Value, alloc, bytes, .{});
+            return doc.object.get("connections").?.array.items;
+        }
+
+        fn find(items: []std.json.Value, name: []const u8) !std.json.Value {
+            for (items) |item| if (std.mem.eql(u8, item.object.get("name").?.string, name)) return item;
+            return error.MissingConnection;
+        }
+    };
+    const standard = @import("provider_name.zig").api_base_url;
+    const custom_base = "https://new.example/v1";
+    for (std.enums.values(Fixture.Saved)) |prior| for (std.enums.values(Fixture.Choice)) |choice| {
+        const editable = prior == .standard or prior == .several;
+        if (choice == .reuse and !editable) continue;
+        errdefer std.debug.print("guided {s} with {s}\n", .{ @tagName(choice), @tagName(prior) });
+        var rig: BrowserRig = undefined;
+        try rig.open();
+        defer rig.close();
+        const alloc = rig.arena.allocator();
+        const page = &rig.page;
+        const store = try std.fs.path.join(alloc, &.{ rig.env.get("HOME").?, "selected" });
+        const path = try std.fs.path.join(alloc, &.{ store, "host.json" });
+        try page.target.set(store);
+        try rig.env.put("OLD_KEY", "old-key");
+        var failure: @import("start_report.zig").Failure = undefined;
+        const several = prior == .several;
+        const Format = struct { family: []const u8, dialect: []const u8, web_search: bool };
+        const formats = [_]Format{
+            .{ .family = "messages", .dialect = "anthropic-messages/1", .web_search = false },
+            .{ .family = "responses", .dialect = "openai-responses/2", .web_search = true },
+        };
+        const served: []const Format = switch (prior) {
+            .messages => formats[0..1],
+            .several => &formats,
+            else => formats[1..],
+        };
+        const headers: []const struct { name: []const u8, from: struct { kind: []const u8, value: []const u8 } } = if (several)
+            &.{.{ .name = "x-team", .from = .{ .kind = "literal", .value = "blue" } }}
+        else
+            &.{};
+        const rules: []const struct { models: []const []const u8, family: []const u8 } = if (several) &.{.{ .models = &.{"chosen-*"}, .family = "responses" }} else &.{};
+        const seed = try std.json.Stringify.valueAlloc(alloc, .{.{
+            .name = if (prior == .none) "custom" else "openai",
+            .label = "Keep my label",
+            .base_url = if (prior == .gateway) "https://old.example/v1" else if (prior == .keyless) "http://localhost:42069/v1" else standard,
+            .credential = try std.json.parseFromSliceLeaky(std.json.Value, alloc, if (prior == .keyless)
+                \\{"kind":"none"}
+            else if (several)
+                \\{"kind":"key","placement":"x-api-key","source":{"kind":"env","name":"OLD_KEY"}}
+            else
+                \\{"kind":"key","placement":"bearer","source":{"kind":"env","name":"OLD_KEY"}}
+            , .{}),
+            .formats = served,
+            .headers = headers,
+            .refusals = &[_]std.json.Value{},
+            .assign = rules,
+            .models = .{ .list = if (prior == .messages) "anthropic" else "openai" },
+        }}, .{});
+        try host_start.savedEdit(page.init.?, store, "connections", seed, &failure);
+        _ = try host_start.editSavedConnection(page.init.?, store, @import("connection_name.zig").Name.parse("sibling").?, .{ .add = .{
+            .label = "Untouched",
+            .base_url = "https://sibling.example/v1",
+            .credential = .{ .environment = "OTHER_KEY" },
+            .dialect = .@"open-responses/1",
+        } }, &failure);
+        const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(1024 * 1024));
+        const custom = choice == .custom;
+        const edit = choice == .openai and editable;
+        const name: []const u8 = if (custom) (if (prior == .none) "custom-2" else "custom") else switch (prior) {
+            .gateway, .messages, .keyless => "openai-2",
+            else => "openai",
+        };
+        Fixture.activated = null;
+        Fixture.fail_restart = prior == .standard;
+        page.activate = Fixture.activate;
+        try rig.send(if (custom) "\t\t\t\r" else "\t\r");
+        const text = try testingText(try testingDraw(page, alloc, 90, 28), alloc);
+        try std.testing.expectEqual(custom, std.mem.indexOf(u8, text, "Base URL") != null);
+        if (custom) try rig.send(custom_base ++ "\t");
+        if (choice != .reuse) try rig.send("\x1b[200~new-key\x1b[201~");
+        try rig.send("\tchosen-model\t\r");
+        try rig.wait(testingCompleted);
+        try page.advance(&rig.ctx);
+        if (Fixture.fail_restart) {
+            if (choice == .reuse) {
+                try std.testing.expect(page.state.page == .failed and page.state.page.failed.failure == .host and page.state.page.failed.retry == .existing);
+            } else {
+                try std.testing.expect(page.state.page == .pending);
+            }
+            Fixture.fail_restart = false;
+            Fixture.activated = null;
+            try rig.send("\r");
+            try rig.wait(testingCompleted);
+            try page.advance(&rig.ctx);
+        }
+        try std.testing.expect(page.state.page == .connected);
+        const active = Fixture.activated orelse return error.MissingActivation;
+        try std.testing.expectEqualStrings(name, active.binding.provider.slice());
+        try std.testing.expectEqualStrings("chosen-model", active.binding.model.slice());
+        try std.testing.expectEqual(choice != .reuse, page.run.savedReceipt() != null);
+        const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(1024 * 1024));
+        if (prior == .standard) {
+            var report: std.Io.Writer.Allocating = .init(alloc);
+            try std.testing.expectError(error.HostRestartFailed, page.stopTo(&report.writer));
+        }
+        if (choice == .reuse) {
+            try std.testing.expectEqualStrings(before, after);
+            continue;
+        }
+        const old = try Fixture.entries(alloc, before);
+        const updated = try Fixture.entries(alloc, after);
+        try std.testing.expectEqual(old.len + @as(usize, @intFromBool(!edit)), updated.len);
+        const target = (try Fixture.find(updated, name)).object;
+        const credential = target.get("credential").?;
+        var key: api_key.Key = .{};
+        defer key.wipe();
+        try std.testing.expect(try api_key.read(credential.object.get("source").?.object.get("path").?.string, &key));
+        try std.testing.expect(std.mem.eql(u8, "new-key", key.slice()));
+        if (!edit) {
+            try std.testing.expectEqualStrings(if (custom) "Custom" else "OpenAI", target.get("label").?.string);
+            try std.testing.expectEqualStrings(if (custom) custom_base else standard, target.get("base_url").?.string);
+            const format = target.get("formats").?.array.items[0].object;
+            try std.testing.expectEqualStrings("openai-responses/2", format.get("dialect").?.string);
+            try std.testing.expectEqual(!custom, format.get("web_search").?.bool);
+        }
+        for (old) |*entry| {
+            const original = entry.object.get("name").?.string;
+            if (edit and std.mem.eql(u8, original, name)) {
+                const saved = entry.object.getPtr("credential").?;
+                saved.object.getPtr("source").?.* = credential.object.get("source").?;
+            }
+            const expected = try std.json.Stringify.valueAlloc(alloc, entry.*, .{});
+            try std.testing.expect(std.mem.indexOf(u8, after, expected) != null);
+        }
+    };
 }

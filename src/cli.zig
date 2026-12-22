@@ -1297,8 +1297,8 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
     const draft = try host_start.SettingsDraft.open(init, arena, selected);
     var errors: std.Io.File.Writer = .init(.stderr(), io, &.{});
     const notice = &errors.interface;
-    const confirmation: ?[]const u8 = done: {
-        errdefer notice.print("Edit file: {f}\n", .{std.zig.fmtString(draft.path)}) catch |err| stderr.diagnostic("Could not report the edit file ({s}).\n", .{@tagName(caller_error.of(err))});
+    const outcome: SettingsEditOutcome = done: {
+        errdefer reportEditPath(notice, "Edit file: ", draft.path);
         var failure: start_report.Failure = undefined;
         const stdin = std.Io.File.stdin();
         next: switch (@as(command.Document.Effect, .open)) {
@@ -1307,7 +1307,7 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
                 recordExit(.environment);
                 try notice.writeAll("rui: The editor failed. Settings were not saved.\n");
                 const bytes = try host_start.readPrivateDocument(io, draft.path, buffer, &failure);
-                if (draft.document.step(.{ .draft = bytes }) == .unchanged) break :done null;
+                if (draft.document.step(.{ .draft = bytes }) == .unchanged) break :done .editor_failed;
                 return error.Reported;
             },
             .read => {
@@ -1315,7 +1315,7 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
                     continue :next draft.document.step(.{ .invalid = try stdin.isTty(io) });
                 continue :next draft.document.step(.{ .draft = bytes });
             },
-            .unchanged => break :done "Settings unchanged. Nothing saved.\n",
+            .unchanged => break :done .unchanged,
             .validate => |bytes| {
                 const result = draft.save(init, arena, bytes, &failure) catch |err| switch (err) {
                     error.SettingsInvalid => continue :next draft.document.step(.{ .invalid = try stdin.isTty(io) }),
@@ -1327,7 +1327,7 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
                     else => return err,
                 };
                 switch (result) {
-                    .committed => break :done "Settings saved. They take effect the next time the Host starts.\n",
+                    .committed => break :done .committed,
                     .unconfirmed => |cause| {
                         recordExit(.unconfirmed);
                         try notice.print("rui: host.json was replaced but the save could not be confirmed ({s}).\n", .{@tagName(caller_error.of(cause))});
@@ -1342,15 +1342,42 @@ fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Wr
                 var input = stdin.readerStreaming(io, &line);
                 continue :next draft.document.step(.{ .answer = try input.interface.takeDelimiter('\n') });
             },
-            .refuse => return writeAttemptRefusal(io, .save, &failure, .invalid),
-            .declined => {
-                recordExit(.invalid);
-                return error.Reported;
-            },
+            .refuse => |sentence_for| return writeAttemptRefusal(io, sentence_for, &failure, .invalid),
         }
     };
-    try std.Io.Dir.cwd().deleteFile(io, draft.path);
-    try output.writeAll(confirmation orelse return error.Reported);
+    try outcome.finish(io, draft.path, output, notice);
+}
+
+fn reportEditPath(notice: *std.Io.Writer, comptime prefix: []const u8, path: []const u8) void {
+    notice.print(prefix ++ "{f}\n", .{std.zig.fmtString(path)}) catch |err| stderr.diagnostic("Could not report the edit file ({s}).\n", .{@tagName(caller_error.of(err))});
+}
+
+const SettingsEditOutcome = enum {
+    committed,
+    unchanged,
+    editor_failed,
+
+    fn finish(self: SettingsEditOutcome, io: std.Io, path: []const u8, output: *std.Io.Writer, notice: *std.Io.Writer) !void {
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch reportEditPath(notice, "rui: Could not remove the edit file ", path);
+        try output.writeAll(switch (self) {
+            .committed => "Settings saved. They take effect the next time the Host starts.\n",
+            .unchanged => "Settings unchanged. Nothing saved.\n",
+            .editor_failed => return error.Reported,
+        });
+    }
+};
+
+test "settings edit cleanup failure preserves the outcome and reports the draft path" {
+    for ([_]SettingsEditOutcome{ .committed, .unchanged }, [_][]const u8{ "Settings saved.", "Settings unchanged." }) |result, prefix| {
+        var out_buffer: [128]u8 = undefined;
+        var error_buffer: [128]u8 = undefined;
+        var output = std.Io.Writer.fixed(&out_buffer);
+        var notice = std.Io.Writer.fixed(&error_buffer);
+        const path = "/store/.edit-test-host.json";
+        try result.finish(std.Io.failing, path, &output, &notice);
+        try std.testing.expect(std.mem.startsWith(u8, output.buffered(), prefix));
+        try std.testing.expectEqualStrings("rui: Could not remove the edit file " ++ path ++ "\n", notice.buffered());
+    }
 }
 
 fn host(init: std.process.Init, command: cli_args.Command, parsed: *const cli_args.Parsed) !void {
@@ -1710,17 +1737,21 @@ fn launchHost(init: std.process.Init, request: host_start.Spawn, ops: host_start
     const incompatible = result.outcome == .failed and result.outcome.failed.cause.kind == .incompatible;
     if (!activation.startHandoverWanted(incompatible, request.frozen != null)) return;
     const home = init.environ_map.get("HOME") orelse return;
-    var batch = @import("host_coordinator.zig").restart(init, init.gpa, .{
-        .home = home,
-        .scope = .{ .store = request.dir },
-    }, if (progress == null) .ignore else .inherit) catch |err| return host_start.launchFailure(result, .setup, err, null);
-    defer batch.deinit(init.gpa);
-    const own = batch.selected(request.dir);
+    const own = handoverHost(init, home, request.dir, progress) catch |err| return host_start.launchFailure(result, .setup, err, null);
     switch (activation.startStep(own)) {
         .attach => host_start.spawn(init, request, ops, progress, result),
         .keep_incompatible => {},
         .report => host_start.handoverFailed(result, own),
     }
+}
+
+fn handoverHost(init: std.process.Init, home: []const u8, store: []const u8, progress: ?HostLaunchProgress) anyerror!@import("host_activation.zig").Selected {
+    var batch = try @import("host_coordinator.zig").restart(init, init.gpa, .{
+        .home = home,
+        .scope = .{ .store = store },
+    }, if (progress == null) .ignore else .inherit);
+    defer batch.deinit(init.gpa);
+    return batch.selected(store);
 }
 
 pub fn reportHostLaunch(io: std.Io, result: *const HostLaunchResult, quiet: bool, overrides: bool, shown: usize) !void {
@@ -2349,7 +2380,7 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     }
     const entry = try init.gpa.create(OverviewEntry);
     defer init.gpa.destroy(entry);
-    try prepareOverview(init, options, entry);
+    try prepareOverview(init, options, entry, .{});
     const summary = if (entry.launch) |*launch| launch.summary() else null;
     const refused = if (summary) |*launch| if (launch.* == .failed and launch.failed.reason() != null) launch.* else null else null;
     if (refused == null) if (entry.launch) |*launch| try reportHostLaunch(init.io, launch, true, false, 0);
@@ -2532,11 +2563,20 @@ const OverviewEntry = struct {
     login_at: ?u64,
 };
 
-fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *OverviewEntry) !void {
-    return prepareOverviewUsing(init, options, entry, .{}, null);
-}
+const OverviewLaunch = struct {
+    host: host_start.Ops = .{},
+    apply_settings: ?*const client.Cancellation = null,
+    handover: *const @TypeOf(handoverHost) = handoverHost,
+    restart: *const fn (?*anyopaque, std.process.Init, []const u8, []const u8, *const client.Cancellation) anyerror!@import("host_activation.zig").Selected = restartChosen,
 
-fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entry: *OverviewEntry, ops: host_start.Ops, connection: ?*const host_start.Connection) !void {
+    fn restartChosen(_: ?*anyopaque, init: std.process.Init, home: []const u8, store: []const u8, cancellation: *const client.Cancellation) !@import("host_activation.zig").Selected {
+        var batch = try @import("host_restart_all.zig").restartChosen(init, init.gpa, home, store, cancellation);
+        defer batch.deinit(init.gpa);
+        return batch.selected(store);
+    }
+};
+
+fn prepareOverview(init: std.process.Init, options: NewSessionOptions, entry: *OverviewEntry, ops: OverviewLaunch) !void {
     if (options.model) |model| try admitModel(model);
     const intent: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
     var cwd = try std.Io.Dir.cwd().openDir(init.io, ".", .{});
@@ -2560,11 +2600,7 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     }
     try entry.store.set(destination.path);
     entry.launch = .failed(.setup, error.HostLaunchFailed);
-    var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
-    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
-    defer memory.deinit();
-    const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
-    startSelectedOverviewHost(init, destination.path, &snapshot, choice, &served, assignments, ops, &entry.launch.?);
+    startSelectedOverviewHost(init, home, destination.path, &snapshot, choice, ops, &entry.launch.?);
     if (entry.launch.?.outcome == .ready) {
         entry.binding = snapshot.launched(choice, &entry.launch.?.outcome.ready.facts.capabilities.connections);
         var canonical: [protocol.max_store_bytes]u8 = undefined;
@@ -2573,19 +2609,15 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
     }
 }
 
-fn activateOverview(init: std.process.Init, intent: new_session_selection.Intent, connection: ?*const host_start.Connection) !@import("SignIn.zig").Activation {
-    return activateOverviewConnectionUsing(init, intent, connection, .{});
+fn activateOverview(init: std.process.Init, intent: new_session_selection.Intent, apply_settings: ?*const client.Cancellation) !@import("SignIn.zig").Activation {
+    return activateOverviewUsing(init, intent, .{ .apply_settings = apply_settings });
 }
 
-fn activateOverviewUsing(init: std.process.Init, intent: new_session_selection.Intent, ops: host_start.Ops) !@import("SignIn.zig").Activation {
-    return activateOverviewConnectionUsing(init, intent, null, ops);
-}
-
-fn activateOverviewConnectionUsing(init: std.process.Init, intent: new_session_selection.Intent, connection: ?*const host_start.Connection, ops: host_start.Ops) !@import("SignIn.zig").Activation {
+fn activateOverviewUsing(init: std.process.Init, intent: new_session_selection.Intent, ops: OverviewLaunch) !@import("SignIn.zig").Activation {
     const entry = try init.gpa.create(OverviewEntry);
     defer init.gpa.destroy(entry);
-    try prepareOverviewUsing(init, .{ .store = intent.store, .provider = intent.provider, .model = intent.model }, entry, ops, connection);
-    return .{ .pending = connection != null and entry.launch != null and entry.launch.?.outcome == .ready and entry.launch.?.outcome.ready.adopted, .binding = entry.binding orelse return error.HostModelUnavailable, .store = entry.store, .launch = entry.launch };
+    try prepareOverview(init, .{ .store = intent.store, .provider = intent.provider, .model = intent.model }, entry, ops);
+    return .{ .binding = entry.binding orelse return error.HostModelUnavailable, .store = entry.store, .launch = entry.launch };
 }
 
 fn storeReadiness(init: std.process.Init, store: []const u8, local: provider_selection.Readinesses) defaults_report.Overlay {
@@ -2619,8 +2651,23 @@ fn overviewProviderReady(init: std.process.Init, store: []const u8) provider_sel
     return storeReadiness(init, store, localReadiness(init)).readiness;
 }
 
-fn startSelectedOverviewHost(init: std.process.Init, store: []const u8, snapshot: *const new_session_selection.Snapshot, choice: new_session_selection.Choice, readiness: *const provider_selection.Readinesses, assignments: []const []const u8, ops: host_start.Ops, result: *HostLaunchResult) void {
-    startHost(init, store, assignments, readiness, ops, null, result);
+fn startSelectedOverviewHost(init: std.process.Init, home: []const u8, store: []const u8, snapshot: *const new_session_selection.Snapshot, choice: new_session_selection.Choice, ops: OverviewLaunch, result: *HostLaunchResult) void {
+    if (ops.apply_settings) |cancellation| guided: {
+        host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
+        const selected = (switch (result.outcome) {
+            .failed => |*failure| if (failure.cause.kind == .incompatible) ops.handover(init, home, store, null) else return,
+            .ready => |*ready| if (ready.adopted) ops.restart(ops.host.context, init, home, store, cancellation) else break :guided,
+        }) catch |err| return launchFailure(result, .setup, err, null);
+        if (result.outcome == .failed and @import("host_activation.zig").startStep(selected) == .keep_incompatible) return;
+        switch (selected.attachment()) {
+            .refused => return host_start.handoverFailed(result, selected),
+            .instance => |instance| host_start.attachVerified(init.io, store, ops.host, instance, result),
+            .fresh => {
+                host_start.spawn(init, .{ .dir = store }, ops.host, null, result);
+                if (result.outcome == .ready and result.outcome.ready.adopted) return host_start.handoverFailed(result, .{ .outcome = .replacement_observed });
+            },
+        }
+    } else launchHost(init, .{ .dir = store }, ops.host, null, result);
     if (result.outcome == .failed) return;
     if (!snapshot.serves(choice, &result.outcome.ready.facts.capabilities.connections)) {
         const selector = result.outcome.ready.selector;
@@ -2918,9 +2965,9 @@ noinline fn writeRefusal(io: std.Io, failure: *const start_report.Failure, statu
     return writeAttemptRefusal(io, .start, failure, status);
 }
 
-fn writeAttemptRefusal(io: std.Io, attempt: host_start.Attempt, failure: *const start_report.Failure, status: caller_exit.Status) error{Reported} {
+fn writeAttemptRefusal(io: std.Io, sentence_for: ?host_start.Attempt, failure: *const start_report.Failure, status: caller_exit.Status) error{Reported} {
     recordExit(status);
-    host_start.report(io, attempt, failure);
+    host_start.report(io, sentence_for, failure);
     return error.Reported;
 }
 
@@ -5501,7 +5548,7 @@ fn closeDescriptor(fd: std.posix.fd_t) void {
 }
 
 const LaunchFixture = struct {
-    const Scenario = enum { success, os_error, refusal, timeout, missing_key, already_ready, closed, full, identity, competitor, competitor_pending, competitor_absent, competitor_died, access, interrupted, migration_success, migration_timeout, migration_both, migration_eof, migration_final };
+    const Scenario = enum { success, os_error, refusal, timeout, missing_key, already_ready, incompatible, closed, full, identity, competitor, competitor_pending, competitor_absent, competitor_died, access, interrupted, migration_success, migration_timeout, migration_both, migration_eof, migration_final };
     scenario: Scenario,
     launches: usize = 0,
     observations: usize = 0,
@@ -5513,8 +5560,6 @@ const LaunchFixture = struct {
     chatgpt: bool = false,
     store_identity: ?[]const u8 = null,
     assignments: usize = 0,
-    expected_assignment: ?[]const u8 = null,
-    assignments_match: bool = true,
     report_fd: c_int = -1,
     report_reads: usize = 0,
     deadline_valid: bool = true,
@@ -5547,6 +5592,7 @@ const LaunchFixture = struct {
             self.deadline_valid = self.deadline_valid and deadline == expected;
         }
         if (self.scenario == .access) return .access_failure;
+        if (self.scenario == .incompatible) return .incompatible;
         const ready = self.scenario == .already_ready or (self.launches != 0 and switch (self.scenario) {
             .success, .missing_key, .competitor, .migration_final => true,
             .competitor_pending => self.reads >= 2,
@@ -5576,7 +5622,6 @@ const LaunchFixture = struct {
             if (std.mem.eql(u8, std.mem.span(argv[at].?), "--" ++ settings_handoff.input_option)) continue;
             std.debug.assert(std.mem.eql(u8, std.mem.span(argv[at].?), "--set"));
             self.assignments += 1;
-            if (self.expected_assignment) |expected| self.assignments_match = self.assignments_match and std.mem.eql(u8, expected, std.mem.span(argv[at + 1].?));
         }
         report_fd.* = std.c.dup(2);
         std.debug.assert(report_fd.* >= 0);
@@ -6375,7 +6420,7 @@ test "Host launch activation preserves refusal timeout warnings and an unserved 
         var scratch: codex_credentials.Scratch = undefined;
         try codex_credentials.install(path, &record, null, &scratch);
         var fixture: LaunchFixture = .{ .scenario = case.scenario, .openai = case.openai };
-        const activation = try activateOverviewUsing(init, .{ .store = store, .provider = @tagName(case.provider), .model = product_defaults.recommended_model }, fixture.ops());
+        const activation = try activateOverviewUsing(init, .{ .store = store, .provider = @tagName(case.provider), .model = product_defaults.recommended_model }, .{ .host = fixture.ops() });
         try std.testing.expectEqual(true, activation.launch != null);
         const launch = &activation.launch.?;
         try std.testing.expectEqual(case.kind == null, launch.outcome == .ready);
@@ -6412,20 +6457,80 @@ test "Host launch activation preserves refusal timeout warnings and an unserved 
     }
 }
 
-test "Host launch guided activation requires frozen pair and exact fresh identity even before loser refusal" {
-    const Gate = struct {
-        fn yes() bool {
-            return true;
+fn saveScopedOpenAI(init: std.process.Init, store: []const u8) !void {
+    var failure: start_report.Failure = undefined;
+    _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .standard_openai = "only-scoped-key" }, &failure);
+}
+
+test "Host launch guided activation attaches after restarting an adopted or incompatible Host" {
+    const Restart = struct {
+        const activation = @import("host_activation.zig");
+        const current: activation.Outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = true } };
+        const restarted: activation.Outcome = .{ .ready = .{ .instance = @splat(1), .pid = 2, .settings_matched = true } };
+        var outcome: activation.Outcome = undefined;
+        var expected_store: []const u8 = undefined;
+        var token: client.Cancellation = .{};
+        var calls: usize = 0;
+        var host_gone: bool = false;
+        var launch_fixture: *LaunchFixture = undefined;
+
+        fn handover(_: std.process.Init, _: []const u8, store: []const u8, progress: ?HostLaunchProgress) !activation.Selected {
+            try std.testing.expect(launch_fixture.scenario == .incompatible);
+            try std.testing.expect(progress == null);
+            launch_fixture.scenario = .already_ready;
+            return finish(store);
+        }
+
+        fn run(raw: ?*anyopaque, _: std.process.Init, _: []const u8, store: []const u8, cancellation: *const client.Cancellation) !activation.Selected {
+            try std.testing.expect(LaunchFixture.cast(raw) == launch_fixture and launch_fixture.scenario != .incompatible);
+            try std.testing.expect(cancellation == &token);
+            return finish(store);
+        }
+
+        fn finish(store: []const u8) !activation.Selected {
+            try std.testing.expectEqualStrings(expected_store, store);
+            calls += 1;
+            if (outcome == .ready) launch_fixture.openai = true;
+            if (host_gone) launch_fixture.scenario = .success;
+            return .{ .outcome = outcome };
         }
     };
-    const Case = struct { scenario: LaunchFixture.Scenario, exact: bool = true, delayed: bool = false, openai: bool = true, pending: bool };
+    const Case = struct {
+        scenario: LaunchFixture.Scenario = .already_ready,
+        exact: bool = true,
+        delayed: bool = false,
+        openai: bool = true,
+        host_gone: bool = false,
+        launches: usize = 0,
+        restart: @import("host_activation.zig").Outcome = Restart.current,
+        failure: ?[]const u8 = null,
+    };
     for ([_]Case{
-        .{ .scenario = .success, .pending = false },
-        .{ .scenario = .success, .exact = false, .pending = true },
-        .{ .scenario = .already_ready, .pending = true },
-        .{ .scenario = .already_ready, .openai = false, .pending = false },
-        .{ .scenario = .competitor, .pending = true },
-        .{ .scenario = .competitor, .delayed = true, .pending = true },
+        .{ .scenario = .success, .launches = 1 },
+        .{ .scenario = .success, .exact = false, .launches = 1 },
+        .{},
+        .{ .restart = Restart.restarted },
+        .{ .scenario = .incompatible, .restart = Restart.restarted },
+        .{ .scenario = .incompatible, .restart = Restart.restarted, .host_gone = true, .failure = "replacement Host observed" },
+        .{ .scenario = .incompatible, .restart = .{ .unsupported = .of(.not_start_eligible) }, .failure = "different Rui version" },
+        .{ .scenario = .incompatible, .restart = .not_needed, .host_gone = true, .launches = 1 },
+        .{ .restart = .{ .ready = .{ .instance = @splat(1), .pid = 2, .settings_matched = false } }, .failure = "settings not verified" },
+        .{ .restart = .{ .ready = .{ .instance = @splat(2), .pid = 2, .settings_matched = true } }, .failure = "replacement Host observed" },
+        .{ .host_gone = true, .restart = Restart.restarted, .failure = "replacement Host observed" },
+        .{ .restart = .{ .already_ready = .{ .instance = @splat(2), .pid = 1, .settings_matched = true } }, .failure = "replacement Host observed" },
+        .{ .restart = .not_needed, .host_gone = true, .launches = 1 },
+        .{ .restart = .not_needed, .failure = "replacement Host observed" },
+        .{ .restart = .superseded, .failure = "newer build already running" },
+        .{ .restart = .{ .already_ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = false } }, .failure = "settings not verified" },
+        .{ .openai = false, .restart = Restart.restarted },
+        .{ .openai = false, .failure = "does not serve this provider" },
+        .{ .restart = .cancelled, .failure = "activation cancelled" },
+        .{ .restart = .{ .failed = .stopping }, .failure = "stop failed" },
+        .{ .restart = .{ .unconfirmed = .verifying }, .failure = "verify unconfirmed" },
+        .{ .restart = .{ .unsupported = .of(.application_owned) }, .failure = "application-owned Host" },
+        .{ .restart = .{ .refused = .{ .stage = .checking, .failure = .init(.settings_invalid, "invalid") } }, .failure = "settings refused" },
+        .{ .scenario = .competitor, .launches = 1 },
+        .{ .scenario = .competitor, .delayed = true, .launches = 1 },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -6438,29 +6543,27 @@ test "Host launch guided activation requires frozen pair and exact fresh identit
         defer arena.deinit();
         const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
         const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
-        var failure: start_report.Failure = undefined;
-        const saved = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://first.example/v1" }, .key = .{ .provided = "fixture-first-key" }, .publish = Gate.yes } }, &failure);
-        _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://second.example/v2" }, .key = .{ .provided = "fixture-second-key" }, .publish = Gate.yes } }, &failure);
-        const frozen_assignment = try host_start.connectionAssignment(init, arena.allocator(), store, &saved.committed.intended.?);
-        var fixture: LaunchFixture = .{ .scenario = case.scenario, .exact_identity = case.exact, .delay_refusal = case.delayed, .openai = case.openai, .expected_assignment = frozen_assignment };
-        const activation = try activateOverviewConnectionUsing(init, .{ .store = store, .provider = "openai", .model = "custom-model" }, &saved.committed.intended.?, fixture.ops());
-        try std.testing.expectEqual(case.pending, activation.pending);
+        try saveScopedOpenAI(init, store);
+        var fixture: LaunchFixture = .{ .scenario = case.scenario, .exact_identity = case.exact, .delay_refusal = case.delayed, .openai = case.openai };
+        Restart.launch_fixture = &fixture;
+        Restart.expected_store = store;
+        Restart.calls = 0;
+        Restart.outcome = case.restart;
+        Restart.host_gone = case.host_gone;
+        const activation = try activateOverviewUsing(init, .{ .store = store, .provider = "openai", .model = "custom-model" }, .{ .host = fixture.ops(), .apply_settings = &Restart.token, .handover = Restart.handover, .restart = Restart.run });
         try std.testing.expectEqualStrings("custom-model", activation.binding.model.slice());
         try std.testing.expectEqualStrings("openai", activation.binding.provider.slice());
-        if (case.openai) {
-            try std.testing.expect(activation.launch.?.outcome == .ready);
-            try std.testing.expectEqual(case.pending, activation.launch.?.outcome.ready.adopted);
-        } else {
+        const existing = case.scenario != .success or !case.exact;
+        try std.testing.expectEqual(@as(usize, @intFromBool(existing)), Restart.calls);
+        if (case.failure) |words| {
             try std.testing.expect(activation.launch.?.outcome == .failed);
-            try std.testing.expectEqual(@as(host_launch.Result.Cause.Kind, .provider_unserved), activation.launch.?.outcome.failed.cause.kind);
-            try std.testing.expectEqual(error.HostModelUnavailable, activation.launch.?.outcome.failed.cause.err);
+            try std.testing.expectEqualStrings(words, activation.launch.?.summary().words());
+        } else {
+            try std.testing.expect(activation.launch.?.outcome == .ready);
+            try std.testing.expectEqual(existing and !case.host_gone, activation.launch.?.outcome.ready.adopted);
         }
-        try std.testing.expectEqual(@as(usize, if (case.scenario == .already_ready) 0 else 1), fixture.launches);
-        if (fixture.launches != 0) {
-            try std.testing.expectEqual(@as(usize, 1), fixture.assignments);
-            try std.testing.expect(fixture.assignments_match);
-            try std.testing.expect(std.mem.indexOf(u8, frozen_assignment, "fixture-first-key") == null);
-        }
+        try std.testing.expectEqual(case.launches, fixture.launches);
+        try std.testing.expectEqual(@as(usize, 0), fixture.assignments);
         if (case.scenario == .success) try std.testing.expectEqualStrings(LaunchFixture.note, activation.launch.?.startup());
         if (case.scenario == .competitor) {
             try std.testing.expectEqual(@as(usize, 0), activation.launch.?.startup_len);
@@ -6547,7 +6650,7 @@ test "Host launch chosen usable bindings attach before startup document admissio
         var fixture: LaunchFixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
         const entry = try init.gpa.create(OverviewEntry);
         defer init.gpa.destroy(entry);
-        try prepareOverviewUsing(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider), .model = "explicit-model" }, entry, fixture.ops(), null);
+        try prepareOverview(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider), .model = "explicit-model" }, entry, .{ .host = fixture.ops() });
         try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
         try std.testing.expectEqualStrings("explicit-model", entry.binding.?.model.slice());
         const invalid = document == .malformed or document == .insecure or document == .unreadable;
@@ -6566,7 +6669,7 @@ test "Host launch chosen usable bindings attach before startup document admissio
         }
         if (ready) try std.testing.expectEqual(@as(usize, 1), fixture.observations);
         fixture = .{ .scenario = if (ready) .already_ready else .success, .chatgpt = true };
-        try prepareOverviewUsing(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) }, entry, fixture.ops(), null);
+        try prepareOverview(init, .{ .store = store, .provider = if (saved_selector) null else @tagName(provider) }, entry, .{ .host = fixture.ops() });
         try std.testing.expectEqualStrings(@tagName(provider), entry.binding.?.provider.slice());
         try std.testing.expectEqualStrings(if (saved_selector) "saved-model" else if (provider == .openai and (ready or !invalid)) "" else product_defaults.recommended_model, entry.binding.?.model.slice());
         try std.testing.expectEqual(ready or !invalid, entry.launch.?.outcome == .ready);
@@ -6574,11 +6677,6 @@ test "Host launch chosen usable bindings attach before startup document admissio
 }
 
 test "Host launch scoped private keys start the Host before choosing a model" {
-    const Gate = struct {
-        fn yes() bool {
-            return true;
-        }
-    };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var home_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -6590,19 +6688,18 @@ test "Host launch scoped private keys start the Host before choosing a model" {
     defer arena.deinit();
     const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
     const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
-    var failure: start_report.Failure = undefined;
-    _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://custom.example/v1" }, .key = .{ .provided = "only-scoped-key" }, .publish = Gate.yes } }, &failure);
+    try saveScopedOpenAI(init, store);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try std.testing.expect(!try api_key.present(try credential_location.default(&environment, .openai, &path_buffer)));
     const entry = try init.gpa.create(OverviewEntry);
     defer init.gpa.destroy(entry);
     var fixture: LaunchFixture = .{ .scenario = .already_ready };
     for ([_]?[]const u8{ null, "openai" }) |provider| {
-        try prepareOverviewUsing(init, .{ .store = store, .provider = provider }, entry, fixture.ops(), null);
+        try prepareOverview(init, .{ .store = store, .provider = provider }, entry, .{ .host = fixture.ops() });
         try std.testing.expectEqualStrings("openai", entry.binding.?.provider.slice());
         try std.testing.expectEqualStrings("", entry.binding.?.model.slice());
         try std.testing.expect(entry.launch.?.outcome == .ready);
-        try prepareOverviewUsing(init, .{ .store = store, .provider = provider, .model = "custom-model" }, entry, fixture.ops(), null);
+        try prepareOverview(init, .{ .store = store, .provider = provider, .model = "custom-model" }, entry, .{ .host = fixture.ops() });
         try std.testing.expectEqualStrings("custom-model", entry.binding.?.model.slice());
         try std.testing.expect(entry.launch.?.outcome == .ready);
         try std.testing.expectEqual(@as(usize, 0), fixture.launches);
@@ -6704,7 +6801,7 @@ test "Host selection round trips every Store placement and interface through def
             try binding.model.set("test-model");
             var unserved: LaunchFixture = .{ .scenario = .already_ready, .openai = false, .store_identity = if (kind == .mysql) mysql_identity else null };
             const fresh: new_session_selection.Snapshot = .{ .intent = .{}, .defaults = .{} };
-            startSelectedOverviewHost(init, dir, &fresh, .{ .resolved = binding }, &readiness, &.{}, unserved.ops(), result);
+            startSelectedOverviewHost(init, home, dir, &fresh, .{ .resolved = binding }, .{ .host = unserved.ops() }, result);
             try std.testing.expectEqual(host_launch.Result.Cause.Kind.provider_unserved, result.outcome.failed.cause.kind);
             try std.testing.expectEqualStrings(dir, result.outcome.failed.store.slice());
         }

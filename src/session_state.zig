@@ -614,6 +614,7 @@ test "a continuation is recorded only when the current Operation continues witho
         .{ .code = .compacted, .continues = true },
         .{ .code = .context_overflow, .continues = true },
         .{ .code = .interrupted, .continues = false },
+        .{ .code = .superseded, .continues = false },
         .{ .code = .tool_proposals, .continues = false },
         .{ .code = null, .continues = false },
     };

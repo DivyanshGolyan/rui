@@ -6,7 +6,7 @@ for the unit binary's live dialect check:
 
   mysql_server.py start NAME SOCKET_DIR STATUS_FILE
       `docker run --detach` (the pull included), with root's password from
-      RUI_TEST_MYSQL_ROOT_PASSWORD; writes the exit status to STATUS_FILE.
+      RUI_TEST_MYSQL_ROOT_PASSWORD; writes the TLS endpoint or failure status to STATUS_FILE.
   mysql_server.py wait NAME STATUS_FILE
       fails when `start` failed, else blocks until the server is ready.
 
@@ -17,7 +17,9 @@ Its Unix socket is SOCKET_DIR/mysqld.sock, a directory shared with the host.
 It also holds the one pinned ProxySQL image, which `start_proxy` runs in
 front of a server through that same directory (store_rounds_cases.py).
 """
+import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -138,31 +140,41 @@ def wait_ready(name):
                                                  for line in logs.splitlines()))
 
 
-def main(argv, root_password):
+def main(argv, root_password, github_env=None):
     if argv[:1] == ["start"] and len(argv) == 4:
         name, socket_dir, status_file = argv[1:]
+        status = "1"
         try:
-            start(name, socket_dir, root_password, *UNIT_SERVER, command=UNIT_SERVER_COMMAND)
-            status = "0"
+            port, ca = start_tls(name, socket_dir, root_password, *UNIT_SERVER, "--env", "MYSQL_ROOT_HOST=%",
+                                 command=UNIT_SERVER_COMMAND)
+            status = json.dumps(live_engines.mysql_tls(port, ca))
+            return 0
         except subprocess.CalledProcessError as error:
             print(error.stderr, file=sys.stderr)
-            status = str(error.returncode)
-        with open(status_file, "w") as file:
-            file.write(status)
-        return int(status)
+            status = str(abs(error.returncode))
+            return error.returncode
+        finally:
+            pending = Path(status_file + ".tmp")
+            pending.write_text(status)
+            pending.replace(status_file)
     if argv[:1] == ["wait"] and len(argv) == 3:
         name, status_file = argv[1:]
-        status = host_process.wait_for(lambda: open(status_file).read() if os.path.exists(status_file) else "",
+        status = host_process.wait_for(lambda: Path(status_file).read_text() if os.path.exists(status_file) else "",
                                        f"{status_file} from mysql_server.py start", timeout=READY_SECONDS,
                                        interval=1)
-        if status != "0":
+        if status.isdecimal():
             raise SystemExit(f"mysql_server.py start exited {status}")
-        wait_ready(name)
+        tls = json.loads(status)
+        if github_env:
+            with open(github_env, "a", encoding="utf-8") as out:
+                for key, value in tls.items():
+                    print(f"{key}={value}", file=out)
         return 0
     raise SystemExit(__doc__)
 
 
 if __name__ == "__main__":
     password = os.environ.get(live_engines.MYSQL_ROOT_PASSWORD, "")
+    github_env = os.environ.get("GITHUB_ENV")
     host_process.enter()
-    sys.exit(main(sys.argv[1:], password))
+    sys.exit(main(sys.argv[1:], password, github_env))

@@ -274,8 +274,8 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         .connected => |connection| .{ .stdio = connection },
         .probing, .unavailable => return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, config.name())),
     };
-    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
-    const launch_result = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
+    active.running = @as(Running, undefined);
+    active.running.?.prepare(results.allocator, arena, .{
         .storage = .{ .io = results.io, .directory = results.retention.scratch_path, .budget = results.retention.sharedBudget(), .action = active.attempt.binding.action_id },
         .target = target,
         .client = server_settings.client,
@@ -283,17 +283,19 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         .id = 1,
         .server_name = config.name(),
         .timeout_ms = input.timeout_ms,
-    } }, begin);
-    switch (launch_result) {
+    }, nowMs(results.io)) catch |err| {
+        active.running = null;
+        return err;
+    };
+    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
+    switch (active.attempt.launch(.channel, now, .{ .active = active, .now = nowMs(results.io) }, begin)) {
         .started => {},
         .authority, .handoff => |err| return err,
     }
 }
 
 fn begin(context: anytype) !void {
-    context.active.running = @as(Running, undefined);
-    errdefer context.active.running = null;
-    try context.active.running.?.start(context.results.allocator, context.input, nowMs(context.results.io));
+    context.active.running.?.activate(context.now);
 }
 
 fn readContent(canonical: *store.Store, session: []const u8, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {
@@ -420,42 +422,50 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
     }
 }
 
-fn runDocsCall(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn, sent: []u8) ![]const u8 {
+fn runDocsCall(comptime names: []const []const u8, remote: []const u8, reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn, sent: []u8) ![]const u8 {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
     const store_testing = store.testing;
-    const tools = @import("tools.zig");
+    const relist = @import("server_mcp_relist.zig");
     const output_retention = @import("output_retention.zig");
     const Script = @import("mcp/test_server.zig");
     const poll = @import("test_poll");
     const gpa = std.testing.allocator;
-    const records = comptime store_testing.hostToolRecordsWith(&.{.{ .name = "docs__fetch_page", .remote_name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch a page.", .input_schema = "{\"type\":\"object\"}" }});
-    var digests: [records.len][32]u8 = undefined;
-    for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
-    const host_tool_set: tools.HostToolSet = .{ .records = &records, .digests = &digests };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: store.Store = undefined;
-    try store_testing.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
-    defer storage.close() catch unreachable;
-    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-    const workspace = try store.testingCanonicalCwd(std.testing.io, &workspace_buffer);
-    var configure = try store_testing.completeConfiguration("mcp-prefix-configure", "", workspace, "model-a");
-    configure.configuration.tools = try .of(&.{"docs__fetch_page"});
-    configure.configuration.permission_mode.state = .value;
-    try configure.configuration.permission_mode.value.set("bypass");
-    const session = (try storage.configure(&configure, .{})).accepted.session;
-    try store_testing.submitTestMessage(&storage, &tmp, "task", "mcp-prefix-task", session.slice(), "fetch");
-    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-    try store.settleCallsForTesting(&storage, &tmp, model, "mcp-prefix-calls", &.{.{ .item_id = "item", .name = "docs__fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
-    const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
-    var script: Script = .{ .reply = reply };
+    var script: Script = .{ .reply = Script.listReply(names), .more = &.{reply} };
     try script.start();
     defer script.stop();
     var url_buffer: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
     var configs = [_]Server{try Server.testingHttp(&mcp_client, "docs", url, token, 10_000)};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    try store_testing.testingStoreToolSet(&storage, &tmp, std.testing.io, null);
+    defer storage.close() catch unreachable;
+    var owner = try relist.Relist.init(gpa, &configs, 1);
+    defer owner.deinit();
+    _ = owner.ask(0);
+    try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(std.testing.io, &storage, 0));
+    try std.testing.expectEqual(names.len, owner.status(0).tools);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const catalog = (try storage.readHostToolSet(arena.allocator())).?.toolSet();
+    const alias = for (catalog.records) |*record| {
+        if (record.owner == .mcp and std.mem.eql(u8, record.remoteName(), remote)) break record.name;
+    } else return error.MissingTool;
+    try std.testing.expect(@import("tool_name.zig").valid(alias));
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace = try store.testingCanonicalCwd(std.testing.io, &workspace_buffer);
+    var configure = try store_testing.completeConfiguration("mcp-prefix-configure", "", workspace, "model-a");
+    configure.configuration.tools = try .of(&.{alias});
+    configure.configuration.permission_mode.state = .value;
+    try configure.configuration.permission_mode.value.set("bypass");
+    const session = (try storage.configure(&configure, .{})).accepted.session;
+    try store_testing.submitTestMessage(&storage, &tmp, "task", "mcp-prefix-task", session.slice(), "fetch");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try store.settleCallsForTesting(&storage, &tmp, model, "mcp-prefix-calls", &.{.{ .item_id = "item", .name = alias, .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
+    const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
     configs[0].transport.http.sign_in = sign_in;
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
@@ -486,18 +496,22 @@ fn runDocsCall(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn,
     };
     var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
-    try std.testing.expect(script.request_received.load(.acquire));
+    try std.testing.expectEqual(2, script.requests.load(.acquire));
     const seen = script.seen[0..script.seen_len];
     @memcpy(sent[0..seen.len], seen);
     return sent[0..seen.len];
 }
 
-test "MCP call of a prefixed tool sends the name its server listed" {
+test "MCP aliases call dotted and maximum length tools by their listed names over HTTP" {
     const Script = @import("mcp/test_server.zig");
+    const names = [_][]const u8{ "domains.list", &@as([128]u8, @splat('z')), "bash" };
+    const reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}");
     var buffer: [4096]u8 = undefined;
-    const sent = try runDocsCall(Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"), "t", null, &buffer);
-    try std.testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"fetch_page\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, sent, "docs__fetch_page") == null);
+    inline for (names) |name| {
+        const sent = try runDocsCall(&names, name, reply, "t", null, &buffer);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"" ++ name ++ "\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sent, "mcp-name: " ++ name ++ "\r\n") != null);
+    }
 }
 
 test "an MCP call carries the sign-in's token, and a 401 to it leaves the next call unsent until a new sign-in" {
@@ -525,7 +539,7 @@ test "an MCP call carries the sign-in's token, and a 401 to it leaves the next c
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
 
     var buffer: [4096]u8 = undefined;
-    const sent = try runDocsCall("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "", &signed, &buffer);
+    const sent = try runDocsCall(&.{"fetch_page"}, "fetch_page", "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "", &signed, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
     try std.testing.expectEqual(@import("server_mcp_auth.zig").Bearer{ .refused = .refused }, try signed.state.load(scratch, 0));
 }

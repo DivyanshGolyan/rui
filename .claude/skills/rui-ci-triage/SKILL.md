@@ -10,8 +10,8 @@ Rerun, retry and assertion rules live in [Landing](../../../docs/agents/landing.
 
 ## 1. Find the failure record
 
-- For a Promote or other qualification run, read the `report` job's annotations first (`get_check_run` or the check run's annotations). Each `Promotion verdict` notice files one cause; its format is owned by `tests/ci/promotion_lines.py`. Open logs only for what a verdict leaves unexplained.
-- Fetch failed-job logs through the GitHub MCP: `get_job_logs` with `run_id` and `failed_only: true` (or one `job_id`) and `return_content: true`. Large logs land in a file; search the file. On a 5xx from the log endpoint, fetch again.
+- For a Promote or other qualification run, read the `report` job's annotations first (`gh api repos/DivyanshGolyan/rui/check-runs/JOB_ID/annotations`). Each `Promotion verdict` notice files one cause; its format is owned by `tests/ci/promotion_lines.py`. Open logs only for what a verdict leaves unexplained.
+- List a run's jobs with `gh api 'repos/DivyanshGolyan/rui/actions/runs/RUN_ID/jobs?per_page=100'`. Save each failed job's log with `gh api repos/DivyanshGolyan/rui/actions/jobs/JOB_ID/logs > FILE`, then search the file. On a 5xx from the log endpoint, fetch again.
 - `check` and `check-full` run fixtures in parallel, so their output interleaves. Never classify from the tail. Search the whole log for the driver's per-fixture record: `failed: exit=`, `terminated with signal`, `panic:`, `timed out`. A Python gate's own error (for example `renderer mutation gate failed:`) sits just before `##[error]`.
 - Green runs also print Tracebacks, `AssertionError`, `BrokenPipeError` and "failed" from negative-path tests. Never classify a failure from those lines.
 - Record the signature as fixture plus assertion text. Line numbers shift between SHAs.

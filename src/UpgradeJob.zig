@@ -564,7 +564,7 @@ test "the run's status: checking, the release found, each restart step, then how
         job.phase.store(case[0], .release);
         try std.testing.expectEqualDeep(upgrade_status.Run{ .installing = .{ .found = found, .step = case[1] } }, job.status());
     }
-    job.result = .{ .installation = .{ .installed = .{ .operation_build = "/b", .selected_after = "/b", .selected_version = .{ .schema = 60, .patch = 1 } } }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/s", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1 } } } }}) }, .store = "/s" };
+    job.result = .{ .installation = .{ .installed = .{ .operation_build = "/b", .selected_after = "/b", .selected_version = .{ .schema = 60, .patch = 1 } } }, .hosts = .{ .version = .{ .schema = 1, .patch = 2 }, .entries = @constCast(&[_]@import("host_restart_report.zig").Entry{.{ .socket = "", .store = "/s", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(0), .pid = 1, .settings_matched = true } } } }}) }, .store = "/s" };
     endForTest(&job);
     try std.testing.expectEqualDeep(upgrade_status.Run{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 60, .patch = 1 }, .restarted = true } }, .outcome = .compatible } }, job.status());
     job.result = null;
@@ -653,8 +653,8 @@ test "window guidance ignores only other Store warnings after selected Host read
     const HostLifecycle = @import("HostLifecycle.zig");
     const receipt: Installation.Receipt = .{ .operation_build = "/prepared", .selected_after = "/selected", .selected_version = .{ .schema = 60, .patch = 1 } };
     const selected_rows = [_]struct { outcome: HostLifecycle.ActivationOutcome, ready: bool = false, guidance: bool = false }{
-        .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 1 } }, .ready = true },
-        .{ .outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 1 } }, .ready = true },
+        .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = true } }, .ready = true },
+        .{ .outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 1, .settings_matched = false } }, .ready = true },
         .{ .outcome = .{ .client_incompatible = 1 }, .ready = true },
         .{ .outcome = .not_needed },
         .{ .outcome = .superseded },
@@ -720,7 +720,7 @@ test "#1792 Esc while preparing ends cancelled without failure guidance" {
 test "the Upgrade ending uses every Host result not the selected Store supersession" {
     var entries = [_]@import("host_restart_report.zig").Entry{
         .{ .socket = "", .store = "/selected", .state = .{ .outcome = .superseded } },
-        .{ .socket = "", .store = "/other", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 42 } } } },
+        .{ .socket = "", .store = "/other", .state = .{ .outcome = .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } } } },
     };
     const job: Self = .{ .life = .{ .stage = .{ .finished = .check } }, .checked = news_check, .result = .{
         .installation = .{ .installed = .{ .operation_build = "/build", .selected_after = "/build", .selected_version = .{ .schema = 60, .patch = 1 } } },

@@ -179,7 +179,7 @@ const ActivityRange = fn (comptime []const u8, comptime ?[]const u8) []const u8;
 fn activityToolSources(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     const enabled = kindOn(kinds, 5);
     return "completed_groups AS (SELECT last.acceptance_position AS position,last.operation_id FROM model_output_item last @sqlite_index(model_output_call_acceptance) " ++
-        "WHERE last.session_ref=?1 AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.operation_id", "last.acceptance_position") ++
+        "WHERE last.session_ref=?1 AND last.call_ordinal IS NOT NULL AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.operation_id", "last.acceptance_position") ++
         " UNION ALL SELECT last.acceptance_position,last.parent_operation_id FROM action_operation last @index(action_operation_acceptance) " ++
         "WHERE last.session_ref=?1 AND last.background_position IS NULL AND " ++ enabled ++ " AND " ++ range("last.acceptance_position", null) ++ " AND " ++ toolGroupCompletesAtLast("last.parent_operation_id", "last.acceptance_position") ++
         " UNION ALL SELECT last.background_position,last.parent_operation_id FROM action_operation last @index(action_operation_background) " ++
@@ -202,7 +202,7 @@ fn activityVisibleInputs(comptime range: ActivityRange, comptime kinds: []const 
             sql = sql ++ "SELECT e.session_position AS position,0 AS ordinal,2 AS kind,e.source_admission_id AS id FROM conversation_entry e @index(conversation_entry_activity_user) " ++
                 "WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.source_kind=" ++ kind ++ " AND (" ++ kinds ++ "/4)%2=1 AND " ++ range("e.session_position", "0");
         } else {
-            sql = sql ++ "SELECT admission_position AS position,0 AS ordinal," ++ (if (source == 1) "1" else "11") ++ " AS kind,admission_id AS id FROM admission @index(admission_activity) " ++
+            sql = sql ++ "SELECT admission_position AS position,0 AS ordinal,CASE WHEN admitted_at>0 THEN " ++ (if (source == 1) "1" else "11") ++ " END AS kind,admission_id AS id FROM admission @index(admission_activity) " ++
                 "WHERE session_ref=?1 AND source_kind=" ++ kind ++ " AND (" ++ kinds ++ (if (source == 1) "/2" else "/2048") ++ ")%2=1 AND " ++ range("admission_position", "0");
         }
     }
@@ -222,11 +222,11 @@ fn kindOn(comptime kinds: []const u8, comptime kind: u5) []const u8 {
 fn activityDeliveredEntries(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     return "SELECT e.session_position AS position,0 AS ordinal,3 AS kind,e.source_admission_id AS id FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
         "WHERE e.session_ref=?1 AND e.entry_kind=3 AND " ++ kindOn(kinds, 3) ++ " AND " ++ range("e.session_position", "0") ++
-        " UNION ALL SELECT e.session_position,0,16,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+        " UNION ALL SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 16 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
         "WHERE e.session_ref=?1 AND e.entry_kind=2 AND " ++ kindOn(kinds, 16) ++ " AND " ++ range("e.session_position", "0") ++
-        " UNION ALL SELECT e.session_position,0,17,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+        " UNION ALL SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 17 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
         "WHERE e.session_ref=?1 AND e.entry_kind=4 AND " ++ kindOn(kinds, 17) ++ " AND " ++ range("e.session_position", "0") ++
-        " UNION ALL SELECT e.session_position,0,18,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+        " UNION ALL SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 18 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
         "WHERE e.session_ref=?1 AND e.entry_kind=5 AND " ++ kindOn(kinds, 18) ++ " AND " ++ range("e.session_position", "0") ++ order;
 }
 
@@ -234,7 +234,7 @@ fn activitySettingChanges(comptime range: ActivityRange, comptime kinds: []const
     const on = kindOn(kinds, 13);
     return "SELECT r.change_position AS position," ++ change_ordinal ++ " AS ordinal,13 AS kind,r.revision AS id FROM session_revision r @index(session_revision_change) " ++
         "JOIN revision_fields f ON (r.changed_fields/f.weight)%2=1 WHERE r.session_ref=?1 AND r.change_position IS NOT NULL AND " ++ on ++ " AND " ++ range("r.change_position", change_ordinal) ++
-        " UNION ALL SELECT refused_position,0,13,revision FROM session_revision @index(session_revision_refusal) WHERE session_ref=?1 AND refused_position IS NOT NULL AND " ++ on ++ " AND " ++ range("refused_position", "0") ++ order;
+        " UNION ALL SELECT refused_position,0,CASE WHEN refused_at IS NOT NULL THEN 13 END,revision FROM session_revision @index(session_revision_refusal) WHERE session_ref=?1 AND refused_position IS NOT NULL AND " ++ on ++ " AND " ++ range("refused_position", "0") ++ order;
 }
 
 fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, comptime order: []const u8) [4][]const u8 {
@@ -246,21 +246,21 @@ fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, co
     return .{
         "SELECT position,ordinal,kind,id FROM visible_admissions UNION ALL SELECT position,ordinal,kind,id FROM visible_users" ++
             " UNION ALL SELECT position,ordinal,kind,id FROM delivered_entries" ++
-            " UNION ALL SELECT session_position,0,4,NULL FROM model_output_item @index(model_output_kind_history) " ++
+            " UNION ALL SELECT session_position,0,CASE WHEN call_ordinal IS NOT NULL THEN 4 END,NULL FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=3 AND " ++ on(4) ++ " AND " ++ range("session_position", "0") ++ order,
         "SELECT position,ordinal,kind,NULL AS id FROM tool_completions UNION ALL SELECT position,ordinal,kind,id FROM visible_values" ++
             " UNION ALL SELECT outcome_position,0,6,turn_id FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_code IS NOT NULL AND " ++ on(6) ++ " AND " ++ range("outcome_position", "0") ++
-            " UNION ALL SELECT stop_position,0,7,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND " ++ on(7) ++ " AND " ++ range("stop_position", "0") ++ order,
-        "SELECT session_position AS position,0 AS ordinal,10 AS kind,NULL AS id FROM model_output_item @index(model_output_kind_history) " ++
+            " UNION ALL SELECT stop_position,0,CASE WHEN stopped_at IS NOT NULL THEN 7 END,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND " ++ on(7) ++ " AND " ++ range("stop_position", "0") ++ order,
+        "SELECT session_position AS position,0 AS ordinal,CASE WHEN hosted_action IS NOT NULL THEN 10 END AS kind,NULL AS id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
-            " UNION ALL SELECT approval_position,1,12,action_id FROM action_operation @index(action_operation_approval) " ++
+            " UNION ALL SELECT approval_position,1,CASE WHEN parent_operation_id>0 THEN 12 END,action_id FROM action_operation @index(action_operation_approval) " ++
             "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
             " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @sqlite_index(model_call_compaction_bases) " ++
             "JOIN model_output_item summary ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
             "WHERE o.session_ref=?1 AND o.purpose=1 AND " ++ store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o", null) ++
             " AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++ order,
         "SELECT position,ordinal,kind,id FROM setting_changes" ++
-            " UNION ALL SELECT session_position,0,14,operation_id FROM model_output_item @index(model_output_kind_history) " ++
+            " UNION ALL SELECT session_position,0,CASE WHEN attempt_ordinal>0 THEN 14 END,operation_id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT position,0,CASE kind WHEN 'approval' THEN 12 ELSE 6 END,source_id FROM session_inbox @index(session_inbox_feed) " ++
             "WHERE target_ref=?1 AND (kind='approval' AND " ++ on(12) ++ " OR kind='ending' AND " ++ on(6) ++ ") AND " ++ range("position", "0") ++
@@ -339,8 +339,8 @@ fn ActivityPage(comptime forward: bool) type {
     const sources = activitySources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order);
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), {s}, visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal FROM entries " ++
-            "UNION ALL SELECT position,ordinal FROM completions UNION ALL SELECT position,ordinal FROM others UNION ALL SELECT position,ordinal FROM changes{s}", .{ session_settings.revision_fields_cte, activitySettingChanges(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityToolSources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", false, input_kinds), activityValueInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", true, input_kinds), activityDeliveredEntries(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), sources[0], sources[1], sources[2], sources[3], order }),
+        .sql = std.fmt.comptimePrint("WITH RECURSIVE {s}, setting_changes AS ({s}), {s}, visible_admissions AS ({s}), visible_values AS ({s}), visible_users AS ({s}), delivered_entries AS ({s}), entries AS ({s}), completions AS ({s}), others AS ({s}), changes AS ({s}) SELECT position,ordinal,kind FROM entries " ++
+            "UNION ALL SELECT position,ordinal,kind FROM completions UNION ALL SELECT position,ordinal,kind FROM others UNION ALL SELECT position,ordinal,kind FROM changes{s}", .{ session_settings.revision_fields_cte, activitySettingChanges(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityToolSources(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", false, input_kinds), activityValueInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), activityVisibleInputs(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", true, input_kinds), activityDeliveredEntries(if (forward) Range.after else Range.before, if (forward) "?5" else "?4", order), sources[0], sources[1], sources[2], sources[3], order }),
         .Args = if (forward) struct { session: []const u8, end: u64, position: u64, ordinal: u64, kinds: u64 } else struct { session: []const u8, position: u64, ordinal: u64, kinds: u64, lower: u64 },
         .Row = ActivityPageRow,
         .cardinality = .each,
@@ -405,19 +405,21 @@ fn Publications(comptime forward: bool) type {
     const ended = if (FeedRole.ending(true) == .hidden) "outcome_code<>'" ++ TurnOutcome.completed_code ++ "'" else "outcome_code IS NOT NULL";
     comptime std.debug.assert(FeedRole.ending(false) == .row and FeedRole.published_tool == .step);
     comptime std.debug.assert(@backingInt(FeedRole.setting) == 0);
+    // MySQL: with a one-row estimate, FORCE INDEX can scan an entire covering index.
+    // Checking each publication's payload keeps these reads on the position range.
     return rsql.Read(.{
-        .sql = "WITH messages(position,ordinal,steps,at) AS (SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_user) " ++
+        .sql = "WITH messages(position,ordinal,steps,at) AS (SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_user) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=1 AND e.source_kind IN (" ++ feedSources(true, false) ++ ") AND e.session_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT e.session_position,0,0,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+            "UNION ALL SELECT e.session_position,0,CASE WHEN e.content_id IS NOT NULL THEN 0 END,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
             "WHERE e.session_ref=?1 AND e.entry_kind=3 AND e.session_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT e.session_position,1," ++ published_calls ++ "," ++
             "coalesce(b.background_at,nullif(a.resolved_at,0),nullif(op.resolved_at,0)) " ++ publication_source ++ "BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT i.session_position,0,1,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
+            "UNION ALL SELECT i.session_position,0,CASE WHEN i.hosted_action IS NOT NULL THEN 1 END,op.resolved_at FROM model_output_item i @index(model_output_kind_history) LEFT JOIN model_call op ON op.operation_id=i.operation_id " ++
             "WHERE i.session_ref=?1 AND i.item_kind=5 AND i.session_position BETWEEN ?2 AND ?3 " ++
             "), events(position,ordinal,steps,at) AS (SELECT admission_position,0,CASE WHEN source_kind IN (" ++ feedSources(false, true) ++ ") THEN 1 ELSE 0 END,admitted_at FROM admission @index(admission_activity) " ++
             "WHERE session_ref=?1 AND source_kind IN (" ++ feedSources(false, false) ++ ") AND admission_position BETWEEN ?2 AND ?3 " ++
             "UNION ALL SELECT outcome_position,0,0,NULL FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND " ++ ended ++ " AND outcome_position BETWEEN ?2 AND ?3 " ++
-            "UNION ALL SELECT stop_position,0,0,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position BETWEEN ?2 AND ?3 " ++
+            "UNION ALL SELECT stop_position,0,CASE WHEN stopped_at IS NOT NULL THEN 0 END,NULL FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position BETWEEN ?2 AND ?3 " ++
             ") SELECT position,ordinal,steps,at,NULL AS source_ref,NULL AS source_id,NULL AS digest,NULL AS frame FROM messages " ++
             "UNION ALL SELECT position,ordinal,steps,at,NULL,NULL,NULL,NULL FROM events " ++
             "UNION ALL SELECT change_position,0,0,NULL,NULL,NULL,NULL,NULL FROM session_revision @index(session_revision_change) WHERE session_ref=?1 AND " ++ change ++ " AND change_position BETWEEN ?2 AND ?3 " ++
@@ -443,7 +445,7 @@ const source_kinds = kinds: {
 
 pub const activity_sequence_guard = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT 1 AS found FROM " ++ unpositioned_admission ++ " " ++
+    .sql = "SELECT admitted_at>0 AS found FROM " ++ unpositioned_admission ++ " " ++
         "UNION ALL SELECT 1 FROM command @index(command_stop_position) WHERE session_ref=?1 AND stop_position IS NULL " ++
         "UNION ALL SELECT 1 FROM turn @index(turn_open) WHERE outcome_at=0 AND session_ref=?1 AND outcome_position IS NOT NULL " ++
         "UNION ALL SELECT 1 FROM turn @index(turn_outcome_position) WHERE session_ref=?1 AND outcome_position IS NULL AND outcome_at<>0 LIMIT 1",
@@ -457,10 +459,10 @@ pub const queued = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT m.admission_id,m.admission_position," ++ content_domain.Field.columns("c", "m.content_id") ++ " " ++
         "FROM admission m @index(admission_activity) " ++ content_domain.Field.join("c", "m.content_id") ++ "WHERE m.session_ref=?1 AND " ++ rules.render(sourced_input.person("m")) ++ " " ++
-        "AND m.admission_position<=?2 AND m.admission_position>coalesce((SELECT prior.admission_position FROM admission prior @index(admission_activity) " ++
+        "AND m.admission_position<=?2 AND m.admission_position>coalesce((SELECT CASE WHEN prior.admitted_at>0 THEN prior.admission_position END FROM admission prior @index(admission_activity) " ++
         "WHERE prior.session_ref=?1 AND " ++ rules.render(sourced_input.person("prior")) ++ " AND prior.admission_position<=?2 AND (" ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_admission_id=prior.admission_id AND e.session_position<=?2) OR " ++
-        "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=?1 AND s.admission_cutoff>=prior.admission_id AND s.stop_position<=?2)) " ++
+        "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=?1 AND s.admission_cutoff>=prior.admission_id AND s.stop_position<=?2 AND s.kind>0)) " ++
         "ORDER BY prior.admission_position DESC LIMIT 1),0) ORDER BY m.admission_position DESC",
     .Args = struct { session: []const u8, position: u64 },
     .Row = struct { admission_id: rsql.Positive, admission_position: rsql.Positive, c_ref: rsql.Positive, c_length: ?u64, c_digest: ?[32]u8, c_private: ?bool, c_form: ?u8 },
@@ -500,54 +502,83 @@ pub const SessionObservation = struct {
 };
 
 pub fn inspectSession(a: *EdgeReadAccess, session_ref: []const u8, observation: *SessionObservation) !void {
-    var current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } };
-    var found: store_access.Found = undefined;
-    configuration_domain.readSaved(a, session_ref, &current, &found);
+    var read: Inspection = .{ .session = session_ref, .out = observation };
+    read.start(a);
     try a.run();
-    if (!found.get()) {
-        observation.* = .{};
-        return;
-    }
-    try configuration_domain.checkSaved(&current);
-    const policy = model_capability.compactionPolicy(current.model.slice(), configuration_domain.compacts(&current), current.compaction_trigger, current.output_reservation);
-    observation.* = .{
-        .found = true,
-        .revision = current.revision,
-        .tool_set_id = current.tool_set_id,
-        .compaction_trigger = policy.compaction_trigger,
-        .output_reservation = policy.output_reservation,
-        .compaction_trigger_override = current.compaction_trigger,
-        .output_reservation_override = current.output_reservation,
-        .reasoning_effort = configuration_domain.effectiveReasoningEffort(&current),
-        .reasoning_effort_override = current.reasoning_effort,
-    };
-    try observation.session.set(session_ref);
-    observation.workspace = current.workspace;
-    observation.provider = current.provider;
-    observation.codec = current.codec;
-    observation.model = current.model;
-    try observation.permission_mode.set(if (current.permission_mode == 0) "ask" else "bypass");
-    const instructions_id = current.instructions_id.?;
-    if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
-    var instructions: content_metadata.Row = undefined;
-    var output_schema: content_metadata.Row = undefined;
-    var counts: report_domain.SessionCounts = .{ .session = session_ref };
-    var archive: report_domain.archive_state.Result = undefined;
-    a.read(report_domain.archive_state, .{ .session = session_ref }, &archive);
-    a.read(content_metadata, .{ .content_id = @intCast(instructions_id) }, &instructions);
-    if (current.output_schema_id) |content_id| a.read(content_metadata, .{ .content_id = @intCast(content_id) }, &output_schema);
-    counts.queue(a);
+    if (!try read.settings(a)) return;
     try runCounts(a);
-    observation.archive_state = if (archive) |row| row.archive_state else .active;
-    observation.instructions = .{ .length = instructions.byte_length, .digest = instructions.digest };
-    if (current.output_schema_id != null) observation.output_schema = .{ .length = output_schema.byte_length, .digest = output_schema.digest };
-    counts.queuePending(a);
+    read.pending(a);
     try runCounts(a);
-    const counted = try counts.judge();
-    observation.pending_messages = counted.pending;
-    observation.action_count = counted.actions;
-    observation.rejected_call_count = counted.rejected;
+    try read.finish();
 }
+
+pub const Inspection = struct {
+    session: []const u8,
+    out: *SessionObservation,
+    current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } },
+    found: store_access.Found = undefined,
+    instructions: content_metadata.Row = undefined,
+    output_schema: content_metadata.Row = undefined,
+    counts: report_domain.SessionCounts = undefined,
+    archive: report_domain.archive_state.Result = undefined,
+
+    pub fn start(self: *Inspection, a: anytype) void {
+        configuration_domain.readSaved(a, self.session, &self.current, &self.found);
+    }
+
+    pub fn settings(self: *Inspection, a: anytype) !bool {
+        const current = &self.current;
+        const observation = self.out;
+        const session_ref = self.session;
+        if (!self.found.get()) {
+            observation.* = .{};
+            return false;
+        }
+        try configuration_domain.checkSaved(current);
+        const policy = model_capability.compactionPolicy(current.model.slice(), configuration_domain.compacts(current), current.compaction_trigger, current.output_reservation);
+        observation.* = .{
+            .found = true,
+            .revision = current.revision,
+            .tool_set_id = current.tool_set_id,
+            .compaction_trigger = policy.compaction_trigger,
+            .output_reservation = policy.output_reservation,
+            .compaction_trigger_override = current.compaction_trigger,
+            .output_reservation_override = current.output_reservation,
+            .reasoning_effort = configuration_domain.effectiveReasoningEffort(current),
+            .reasoning_effort_override = current.reasoning_effort,
+        };
+        try observation.session.set(session_ref);
+        observation.workspace = current.workspace;
+        observation.provider = current.provider;
+        observation.codec = current.codec;
+        observation.model = current.model;
+        try observation.permission_mode.set(if (current.permission_mode == 0) "ask" else "bypass");
+        const instructions_id = current.instructions_id.?;
+        if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
+        self.counts = .{ .session = session_ref };
+        a.read(report_domain.archive_state, .{ .session = session_ref }, &self.archive);
+        a.read(content_metadata, .{ .content_id = @intCast(instructions_id) }, &self.instructions);
+        if (current.output_schema_id) |content_id| a.read(content_metadata, .{ .content_id = @intCast(content_id) }, &self.output_schema);
+        self.counts.queue(a);
+        return true;
+    }
+
+    pub fn pending(self: *Inspection, a: anytype) void {
+        const observation = self.out;
+        observation.archive_state = if (self.archive) |row| row.archive_state else .active;
+        observation.instructions = .{ .length = self.instructions.byte_length, .digest = self.instructions.digest };
+        if (self.current.output_schema_id != null) observation.output_schema = .{ .length = self.output_schema.byte_length, .digest = self.output_schema.digest };
+        self.counts.queuePending(a);
+    }
+
+    pub fn finish(self: *Inspection) !void {
+        const observation = self.out;
+        const counted = try self.counts.judge();
+        observation.pending_messages = counted.pending;
+        observation.action_count = counted.actions;
+        observation.rejected_call_count = counted.rejected;
+    }
+};
 
 fn runCounts(a: anytype) !void {
     return store_access.runNamed(a, report_domain.session_count_failures ++ report_domain.work_failures, error.CorruptStore);
@@ -577,7 +608,7 @@ const answer_entry = blk: {
 
 pub const missing_assistant_entry = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT 1 AS missing FROM model_output_item item JOIN model_call op ON op.operation_id=item.operation_id " ++
+    .sql = "SELECT 1 AS missing FROM model_output_item item @index(model_output_kind_history) JOIN model_call op ON op.operation_id=item.operation_id " ++
         "LEFT JOIN conversation_entry e ON e.session_ref=item.session_ref AND e.session_position=item.session_position " ++
         "WHERE item.session_ref=?1 AND item.session_position>=?2 AND item.session_position<=?3 AND item.item_kind=2 " ++
         "AND op.purpose=0 AND " ++ store_schema.oneOf("op.resolution_code", &accepted_resolutions) ++
@@ -1519,7 +1550,7 @@ fn searchContent(a: anytype, scratch: *SearchScratch, location: ContentLocation,
     }
 }
 
-const ActivityPageRow = struct { position: rsql.Positive, ordinal: u64 };
+const ActivityPageRow = struct { position: rsql.Positive, ordinal: u64, kind: u8 };
 
 const ItemAt = struct {
     position: u64,
@@ -1532,7 +1563,7 @@ const ItemAt = struct {
 };
 
 const call_candidates_sql = "ops AS (SELECT parent_operation_id AS operation_id FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND background_position IS NULL " ++
-    "UNION SELECT operation_id FROM model_output_item @sqlite_index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 " ++
+    "UNION SELECT operation_id FROM model_output_item @sqlite_index(model_output_call_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 AND call_ordinal IS NOT NULL " ++
     "UNION SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position>=?4 AND background_position IS NULL UNION SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position>=?4), " ++
     "tool_groups AS (SELECT op.operation_id,max(" ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ ") AS position " ++
     "FROM ops CROSS JOIN model_call op ON op.operation_id=ops.operation_id LEFT JOIN model_output_item tool_call @index(model_output_compaction_anchor) ON tool_call.operation_id=op.operation_id AND tool_call.item_kind=3 " ++
@@ -1651,7 +1682,7 @@ const activity_message = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT m.command_key,m.turn_id,m.content_id," ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=m.session_ref AND e.source_admission_id=m.admission_id AND e.session_position<=?2) AS applied," ++
-        "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=m.session_ref AND s.admission_cutoff>=m.admission_id AND s.stop_position<=?2) AS excluded," ++
+        "EXISTS(SELECT 1 FROM command s WHERE s.session_ref=m.session_ref AND s.admission_cutoff>=m.admission_id AND s.stop_position<=?2 AND s.kind>0) AS excluded," ++
         rules.render(sourced_input.consistent("m", "c")) ++ " " ++
         "AND (m.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=m.turn_id AND e.content_id=m.content_id))) AS consistent," ++
@@ -1747,7 +1778,7 @@ const EntryRange = struct { session: []const u8, lower: u64, upper: u64 };
 fn ReasoningEntries(comptime forward: bool) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "SELECT item.session_position,item.operation_id,item.item_ordinal,op.resolved_at,entry.item_parts," ++
+        .sql = "SELECT item.session_position,item.operation_id,CASE WHEN item.attempt_ordinal>0 THEN item.item_ordinal END AS item_ordinal,op.resolved_at,entry.item_parts," ++
             "(SELECT p.first_ordinal FROM model_output_page p WHERE p.operation_id=item.operation_id AND p.item_ordinal=item.item_ordinal ORDER BY p.first_ordinal DESC LIMIT 1) AS last_page " ++
             "FROM model_output_item item @index(model_output_kind_history) JOIN model_call op ON op.operation_id=item.operation_id " ++
             "LEFT JOIN conversation_entry entry ON entry.source_operation_id=item.operation_id AND entry.source_item_ordinal=item.item_ordinal " ++
@@ -2195,7 +2226,7 @@ const StopRead = struct {
 };
 
 pub noinline fn visitCorpus(a: *ReadAccess, session: []const u8, position: u64, kind: @import("../../session_search.zig").Kind, visitor: anytype) !void {
-    const mapped = try pages.Mapped(CorpusScratch).map();
+    const mapped = pages.Mapped(CorpusScratch).map() catch return error.OutOfMemory;
     defer mapped.unmap();
     const scratch = mapped.value;
     var projection: ItemProjection = undefined;
@@ -2629,7 +2660,7 @@ const timer_source = "LEFT JOIN action_value v ON v.admission_id=t.first_admissi
     "AND m.source_kind=4 AND m.retry_turn_id IS NULL AND m.source_action_id IS NULL AND action.background_position IS NOT NULL " ++
     "AND o.purpose=0 AND o.import_ordinal IS NULL AND operation.import_ordinal IS NULL " ++
     "AND NOT EXISTS(SELECT 1 FROM admission other @index(admission_session_order) WHERE other.session_ref=m.session_ref " ++
-    "AND other.turn_id=m.turn_id AND other.admission_id<=o.input_cutoff AND other.admission_id<>m.admission_id) " ++
+    "AND other.turn_id=m.turn_id AND other.admission_id<=o.input_cutoff AND other.admission_id<>m.admission_id AND other.admitted_at>0) " ++
     "AND EXISTS(" ++ action_domain.offeredCallSelectSql("action", "operation", "1") ++ " AND tool_call.session_ref=m.session_ref AND " ++
     tool_record.sql.runnerTest("tool.owner", "tool.name", .timer) ++ ")) ";
 

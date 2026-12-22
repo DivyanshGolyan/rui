@@ -364,7 +364,7 @@ pub const host_tool_records = rsql.Read(.{
     .Row = struct {
         ordinal: u64,
         name: Bounded(tool_record.max_name_bytes),
-        remote_name: Bounded(tool_record.max_name_bytes),
+        remote_name: Bounded(tool_record.max_remote_bytes),
         owner: tool_record.Owner,
         server: Bounded(tool_record.max_server_bytes),
         replay: Bounded(6),
@@ -429,7 +429,11 @@ pub const ToolPrefixes = struct {
 
 fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, digest: *const [32]u8, set_id: u64, detail: ?[]const u8, start: usize, end: usize) void {
     if (start == 0) a.write(insert_set, .{ .id = set_id, .digest = digest.*, .count = tool_set.records.len, .detail = detail });
-    for (tool_set.records[start..end], start..) |*each, ordinal| insertRecordMember(a, set_id, ordinal, each);
+    insertRecordRange(a, tool_set.records[start..end], set_id, start);
+}
+
+fn insertRecordRange(a: anytype, records: []const tool_record.Record, set_id: u64, start: usize) void {
+    for (records, start..) |*each, ordinal| insertRecordMember(a, set_id, ordinal, each);
 }
 
 fn insertRecordMember(a: anytype, set_id: u64, ordinal: u64, each: *const tool_record.Record) void {
@@ -452,25 +456,64 @@ fn insertRecordMember(a: anytype, set_id: u64, ordinal: u64, each: *const tool_r
     }, 1);
 }
 
+const Proposal = struct {
+    id: u64,
+    winner: winning_set.Result = undefined,
+
+    fn queue(slot: *?Proposal, batch: *Batch, row: insert_set.Args) void {
+        slot.* = .{ .id = row.id };
+        batch.rows[batch.count] = .{ .row = row, .winner = &slot.*.?.winner };
+        batch.count += 1;
+    }
+};
+
+const Batch = struct {
+    rows: [3]Claim = undefined,
+    count: usize = 0,
+};
+
+pub fn claimConfiguration(a: anytype, apps: *AppSet, tools: ?*Selection, loaded: ?*Selection, arena: std.mem.Allocator) !bool {
+    if (a.contentCopies() <= 1) return false;
+    var batch: Batch = .{};
+    if (apps.phase == .saving) Proposal.queue(&apps.phase.saving, &batch, try appRow(a, apps, arena));
+    for ([_]?*Selection{ tools, loaded }) |candidate| {
+        const selection = candidate orelse continue;
+        if (selection.set == null) Proposal.queue(&selection.proposal, &batch, try selection.row(a));
+    }
+    if (batch.count == 0) return false;
+    Claim.queueAll(a, batch.rows[0..batch.count]);
+    return true;
+}
+
 pub const AppSet = struct {
     declaration: ?app_tools.Declaration = null,
-    phase: enum { idle, required, declaring, looking, saving, done } = .idle,
+    phase: union(enum) { idle, required, declaring, looking, saving: ?Proposal, done } = .idle,
     digest: [32]u8 = undefined,
     set: lookup_tool_set.Result = null,
     saving: AppSaving = undefined,
     set_id: ?u64 = null,
 };
 
-pub fn insertAppToolSet(a: anytype, apps: *AppSet, detail_arena: std.mem.Allocator) !u64 {
-    try apps.saving.insert(a);
+fn appRow(a: anytype, apps: *AppSet, detail_arena: std.mem.Allocator) !insert_set.Args {
     const set_id = try a.identity(.tool_set_id);
     const declared = apps.declaration.?.toolSet();
     var members: [app_tools.max_records]tool_record.DetailMember = undefined;
     if (declared.records.len > members.len) return error.CorruptStore;
     for (declared.records, members[0..declared.records.len]) |*record, *member| member.* = .{ .owner = record.owner, .name = record.name };
     const detail = try detail_arena.create([tool_record.setDetailBytes(app_tools.max_records)]u8);
-    insertHostToolSet(a, &declared, &apps.digest, set_id, tool_record.setDetail(detail, members[0..declared.records.len]), 0, declared.records.len);
-    return set_id;
+    return .{ .id = set_id, .digest = apps.digest, .count = declared.records.len, .detail = tool_record.setDetail(detail, members[0..declared.records.len]) };
+}
+
+pub fn insertAppToolSet(a: anytype, apps: *AppSet, detail_arena: std.mem.Allocator) !u64 {
+    const declared = apps.declaration.?.toolSet();
+    if (apps.phase.saving) |proposal| {
+        const id = proposal.winner.tool_set_id.get();
+        if (proposal.id == id) insertRecordRange(a, declared.records, id, 0);
+        return id;
+    }
+    const row = try appRow(a, apps, detail_arena);
+    insertHostToolSet(a, &declared, &apps.digest, row.id, row.detail, 0, declared.records.len);
+    return row.id;
 }
 
 pub const StoredPolicy = struct { replay: []const u8, restart_limit: u64, wait_ms: u64 };
@@ -499,6 +542,11 @@ pub const Selection = struct {
     digest: [32]u8,
     detail: []const u8,
     set: lookup_set.Result = null,
+    proposal: ?Proposal = null,
+
+    fn row(selection: *const Selection, a: anytype) !insert_set.Args {
+        return .{ .id = try a.identity(.tool_set_id), .digest = selection.digest, .count = selection.names.count, .detail = selection.detail };
+    }
 
     pub fn of(tool_set: *const tool_record.HostToolSet, names: *const command_input.ToolsField, detail: *SelectionDetail) ?Selection {
         var digest: tool_record.SetDigest = .init();
@@ -583,7 +631,7 @@ const selection_records = rsql.Read(.{
     .Args = struct { set: u64, host: u64, defaults: bool = false },
     .Row = struct {
         name: Bounded(tool_record.max_name_bytes),
-        remote_name: Bounded(tool_record.max_name_bytes),
+        remote_name: Bounded(tool_record.max_remote_bytes),
         owner: tool_record.Owner,
         server: Bounded(tool_record.max_server_bytes),
         replay: Bounded(6),
@@ -774,8 +822,15 @@ pub fn lookupSelection(a: anytype, selection: *Selection) void {
 
 pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64, app_set: u64, required: ?*const tool_record.Record) !u64 {
     if (selection.set) |row| return row.tool_set_id.get();
-    const set_id = try a.identity(.tool_set_id);
-    a.write(insert_set, .{ .id = set_id, .digest = selection.digest, .count = selection.names.count, .detail = selection.detail });
+    const set_id = if (selection.proposal) |proposal| id: {
+        const winner = proposal.winner.tool_set_id.get();
+        if (winner != proposal.id) return winner;
+        break :id winner;
+    } else id: {
+        const row = try selection.row(a);
+        a.write(insert_set, row);
+        break :id row.id;
+    };
     var names = selection.names.iterator();
     var ordinal: u64 = 0;
     while (names.next()) |name| : (ordinal += 1) {
@@ -797,7 +852,7 @@ const AppMember = struct {
     set_id: u64,
     shadowed: bool,
     name: Bounded(tool_record.max_name_bytes),
-    remote_name: Bounded(tool_record.max_name_bytes),
+    remote_name: Bounded(tool_record.max_remote_bytes),
     owner: tool_record.Owner,
     server: Bounded(tool_record.max_server_bytes),
     replay: Bounded(6),
@@ -916,6 +971,26 @@ pub const Member = struct {
     owner: tool_record.Owner,
     source: u64,
     digest: [32]u8,
+};
+
+const keep_set = rsql.Write(.{ .sql = insert_set.text, .Args = insert_set.Args, .expect = .{ .at_most = 1 }, .keep_existing = true });
+const winning_set = rsql.Read(.{ .sql = lookup_set.text, .Args = lookup_set.Args, .Row = lookup_set.Row, .cardinality = .one });
+
+const Claim = struct {
+    row: insert_set.Args,
+    winner: *winning_set.Result,
+
+    fn before(_: void, left: Claim, right: Claim) bool {
+        return std.mem.lessThan(u8, &left.row.digest, &right.row.digest);
+    }
+
+    fn queueAll(a: anytype, claims: []Claim) void {
+        std.mem.sort(Claim, claims, {}, before);
+        for (claims) |*claim| {
+            a.write(keep_set, claim.row);
+            a.read(winning_set, .{ .digest = claim.row.digest }, claim.winner);
+        }
+    }
 };
 
 pub const Interning = struct {
@@ -1065,5 +1140,35 @@ test "saved selection hashes requested names in canonical order across reversed 
         try std.testing.expectEqualStrings("{\"rui\":[\"beta\"],\"provider\":[],\"mcp\":[\"alpha\",\"gamma\"],\"app\":[],\"imported\":[]}", selection.detail);
         _ = saved.visit(&rows[0]);
         try std.testing.expectError(error.CorruptStore, saved.selection(&detail));
+    }
+}
+
+test "tool set claims take the same lock order for reversed batches and retain each answer destination" {
+    const Recorder = struct {
+        order: [3]u8 = undefined,
+        destinations: [3]*winning_set.Result = undefined,
+        count: usize = 0,
+
+        pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
+            self.order[self.count] = args.digest[31];
+        }
+
+        pub fn read(self: *@This(), comptime S: type, args: S.Args, destination: *S.Result) void {
+            std.debug.assert(args.digest[31] == self.order[self.count]);
+            self.destinations[self.count] = destination;
+            self.count += 1;
+        }
+    };
+    for ([_][3]u8{ .{ 2, 0, 1 }, .{ 1, 0, 2 } }) |input| {
+        var answers: [3]winning_set.Result = undefined;
+        var claims: [3]Claim = undefined;
+        for (&claims, input) |*claim, key| {
+            claim.* = .{ .row = .{ .id = key + 1, .digest = @splat(0), .count = 0, .detail = null }, .winner = &answers[key] };
+            claim.row.digest[31] = key;
+        }
+        var recorder: Recorder = .{};
+        Claim.queueAll(&recorder, &claims);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2 }, &recorder.order);
+        for (recorder.destinations, &answers) |destination, *answer| try std.testing.expect(destination == answer);
     }
 }

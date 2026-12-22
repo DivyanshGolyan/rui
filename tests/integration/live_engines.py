@@ -10,15 +10,26 @@ REQUIRE = "RUI_TEST_REQUIRE_ENGINES"
 MYSQL_SOCKET = "RUI_TEST_MYSQL_SOCKET"
 MYSQL_ROOT_PASSWORD = "RUI_TEST_MYSQL_ROOT_PASSWORD"
 MYSQL_RECORD = "RUI_TEST_MYSQL_RECORD"
+MYSQL_PORT = "RUI_TEST_MYSQL_PORT"
+MYSQL_CA = "RUI_TEST_MYSQL_CA"
+MYSQL_START = (MYSQL_SOCKET, MYSQL_ROOT_PASSWORD, MYSQL_RECORD)
 ENGINES = {
-    "mysql": (MYSQL_SOCKET, MYSQL_ROOT_PASSWORD, MYSQL_RECORD),
+    "mysql": (*MYSQL_START, MYSQL_PORT, MYSQL_CA),
     "postgres": ("RUI_TEST_PG_PORT", "RUI_TEST_PG_PASSWORD", "RUI_TEST_PG_CA_FILE"),
 }
 VARIABLES = (REQUIRE, *(name for names in ENGINES.values() for name in names))
 
 
+def mysql_tls(port, ca):
+    return {MYSQL_PORT: str(port), MYSQL_CA: ca}
+
+
+def mysql_environment(socket, password, port, ca):
+    return {MYSQL_SOCKET: socket, MYSQL_ROOT_PASSWORD: password, **mysql_tls(port, ca)}
+
+
 def export_lines(engine, values, environ):
-    names = ENGINES[engine]
+    names = MYSQL_START if engine == "mysql" else ENGINES[engine]
     if len(values) != len(names):
         raise ValueError(f"{engine} takes {len(names)} values: {', '.join(names)}")
     required = environ.get(REQUIRE, "")

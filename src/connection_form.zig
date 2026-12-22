@@ -5,10 +5,55 @@ const connection = @import("connection.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const endpoint_bytes = @import("endpoint_value.zig").max_endpoint_bytes;
 
+pub const SavedRevision = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+pub const CredentialEdit = union(enum) {
+    keyless,
+    pasted_key: []const u8,
+    file: []const u8,
+    environment: []const u8,
+    command: []const u8,
+};
+
+pub const ConnectionPatch = struct {
+    rules: ?[]const Rule = null,
+    label: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    credential: ?CredentialEdit = null,
+    dialect: ?connection.Codec = null,
+    catalog_provider: union(enum) { keep, clear, set: []const u8 } = .keep,
+};
+
+pub const ConnectionChange = union(enum) {
+    standard_openai: []const u8,
+    anthropic: []const u8,
+    add: struct {
+        label: []const u8,
+        base_url: []const u8,
+        credential: CredentialEdit,
+        dialect: connection.Codec,
+        rules: ?[]const Rule = null,
+        catalog_provider: ?[]const u8 = null,
+    },
+    edit: struct { expected: SavedRevision, patch: ConnectionPatch },
+    remove: SavedRevision,
+};
+
+pub const OpenAiForm = struct {
+    name: ?connection.Name = @import("provider_route.zig").nameOf(.openai),
+    revision: ?SavedRevision = null,
+    reusable: bool = false,
+};
+
+pub fn validResponsesBase(base: []const u8) bool {
+    var buffer: [endpoint_bytes]u8 = undefined;
+    return connection.previewRequestUrl(&buffer, base, connection.Family.responses.defaultPath(), false) != null;
+}
+
 pub const Target = struct {
     name: connection.Name,
     label: Bounded(connection.max_label_bytes),
-    revision: [32]u8,
+    revision: SavedRevision,
 };
 
 pub const Screen = union(enum) {

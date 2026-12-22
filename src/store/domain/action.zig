@@ -576,6 +576,7 @@ pub const SupersedingControl = struct {
 
 pub const ActionAttemptAdmission = struct {
     permit: ActionDispatchPermit,
+    watch: ?attempt.MessageCutoff = null,
 };
 
 pub const ActionResolutionCode = enum {
@@ -607,7 +608,7 @@ pub const ActionExecutionInput = struct {
     arguments: ContentReference,
     timeout_ms: u64,
     runner: union(enum) {
-        bash: struct { workspace: Bounded(workspace_path.max_bytes), watch: ?attempt.MessageCutoff = null, arguments: content_domain.StoredContent },
+        bash: struct { workspace: Bounded(workspace_path.max_bytes), arguments: content_domain.StoredContent },
         read_image: struct { workspace: Bounded(workspace_path.max_bytes) },
         github_pr_watch: struct { workspace: Bounded(workspace_path.max_bytes) },
         timer: struct { workspace: Bounded(workspace_path.max_bytes) },
@@ -616,7 +617,7 @@ pub const ActionExecutionInput = struct {
             parent: ?Bounded(session_id.max_reference_bytes),
             root: Bounded(session_id.max_reference_bytes),
             name: Bounded(tool_name.max_bytes),
-            remote_name: Bounded(tool_name.max_bytes),
+            remote_name: Bounded(tool_name.max_remote_bytes),
             server: Bounded(tool_defs.max_server_bytes),
             input_schema: ?ContentReference,
             metadata: ?ContentReference,
@@ -699,8 +700,7 @@ pub const BashLaunch = struct {
 
     pub fn admit(launch: BashLaunch, input: AdmitNextBash.Input, out: *ActionExecutionInput) !ActionAttemptAdmission {
         const offer: BashOffer = .{ .timeout_ms = input.timeout_ms, .out = out };
-        try offer.fill(input.handle, input.session, launch);
-        return offer.admission();
+        return offer.fill(input.handle, input.session, launch);
     }
 };
 
@@ -747,19 +747,15 @@ pub const BashOffer = struct {
         return std.fmt.bytesToHex(random, .lower);
     }
 
-    pub fn fill(offer: BashOffer, handle: [32]u8, session: change_ring.Id, launch: BashLaunch) !void {
+    pub fn fill(offer: BashOffer, handle: [32]u8, session: change_ring.Id, launch: BashLaunch) !ActionAttemptAdmission {
         const out = offer.out;
         out.binding = launch.binding;
         try out.session.set(&session);
         try out.sender_handle.set(&handle);
         out.arguments = launch.arguments;
         out.timeout_ms = launch.timeout_ms;
-        out.runner.bash.watch = .{ .cutoff = launch.cutoff, .session = session };
         out.runner.bash.arguments = .{ .content_id = launch.content, .reference = launch.arguments };
-    }
-
-    pub fn admission(offer: BashOffer) ActionAttemptAdmission {
-        return .{ .permit = .{ .binding = offer.out.binding } };
+        return .{ .watch = .{ .cutoff = launch.cutoff, .session = session }, .permit = .{ .binding = launch.binding } };
     }
 };
 
@@ -1166,13 +1162,13 @@ pub fn messageCutoffSql(comptime session: []const u8) []const u8 {
 
 const message_cutoff_sql = messageCutoffSql("action.session_ref");
 
-const dispatch_facts = rsql.Read(.{
+pub const dispatch_facts = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT operation.turn_id,action.session_ref AS session," ++ message_cutoff_sql ++ " AS message_cutoff," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped " ++
+    .sql = "SELECT operation.turn_id,action.session_ref AS session," ++ message_cutoff_sql ++ " AS message_cutoff," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped,action.background_position IS NOT NULL AS background " ++
         "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action.session_ref=?3 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
     .Args = struct { action_id: u64, parent_operation_id: u64, session: []const u8 },
-    .Row = struct { turn_id: rsql.Positive, session: Bounded(change_ring.id_bytes), message_cutoff: u64, stopped: bool },
+    .Row = struct { turn_id: rsql.Positive, session: Bounded(change_ring.id_bytes), message_cutoff: u64, stopped: bool, background: bool },
     .cardinality = .optional,
 });
 
@@ -1187,7 +1183,7 @@ pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding, generat
     return .{ .cutoff = found.message_cutoff, .session = found.session.bytes, .generation = generation };
 }
 
-const message_after_launch = rsql.Read(.{
+pub const message_after_launch = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=action.session_ref AND m.admission_id>?2 AND m.turn_id IS NULL AND " ++ rules.render(sourced_input.message("m")) ++ ") AS present FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id WHERE action.action_id=?1 AND action.session_ref=?3 AND action.background_position IS NULL AND action.resolution_code IS NULL AND active.outcome_code IS NULL AND NOT " ++ rules.render(actionStopped("action", "operation")),
     .Args = struct { action_id: u64, cutoff: u64, session: []const u8 },
@@ -1209,8 +1205,25 @@ const resolve_action = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleActionAttemptBinding } },
 });
 
+pub fn resolveAttempt(r: anytype, binding: ActionAttemptBinding, session: rsql.SessionHead, code: ActionResolutionCode, content_id: u64, sized: history_totals.Sized, background: bool, observed: ?Evidence) !void {
+    const positions = try r.positions(session);
+    const position = try positions.take(1);
+    if (!background) positions.added(.{ .result = sized });
+    r.write(resolve_action, .{
+        .action_id = binding.action_id,
+        .code = code,
+        .content_id = content_id,
+        .position = position,
+        .parent_operation_id = binding.parent_operation_id,
+        .session = session,
+    });
+    if (failureEvidence(code, observed)) |evidence| queueAction(r, session, binding.action_id, evidence);
+    positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = background, .attempted = true } });
+    if (!background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
+}
+
 pub const SettleAttempt = struct {
-    pub const rounds = transition.rounds(.{ .facts = .{.always}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
+    pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
     pub fn owner(t: *const SettleAttempt) transition.Owner {
@@ -1224,6 +1237,9 @@ pub const SettleAttempt = struct {
     pub const Declined = error{};
 
     input: Input,
+    reached: ?*agents_md.Reached = null,
+    checked: usize = 0,
+    unshown_bytes: ?usize = null,
     final_input: sourced_input.Final = .{},
     facts: held_facts.Result = undefined,
     code: ActionResolutionCode = undefined,
@@ -1241,7 +1257,11 @@ pub const SettleAttempt = struct {
         const found = if (t.facts) |*row| row else return error.StaleActionAttemptBinding;
         if (found.parent_operation_id.get() != binding.parent_operation_id) return error.StaleActionAttemptBinding;
         switch (at) {
-            .facts => {
+            .facts, .directories => {
+                if (t.reached) |reached| {
+                    if (reached.lookup(r, &t.input.binding.session, &t.checked)) return .{ .round = .directories };
+                }
+                t.input.captures.begin(&found.session, t.reached);
                 const facts: attempt_settlement.Facts = .{
                     .turn_id = found.turn_id.get(),
                     .runner = found.runner,
@@ -1266,7 +1286,10 @@ pub const SettleAttempt = struct {
                 if (try t.saveResult(r, found) == .round) return .{ .round = .parts };
             },
             .content, .parts => if (try t.saveResult(r, found) == .round) return .{ .round = .parts },
-            .capture => if (!try t.input.captures.save(r, r.faults())) return .{ .round = .capture },
+            .capture => {
+                const budget = if (t.unshown_bytes) |*bytes| bytes else null;
+                if (!try t.input.captures.saveBounded(r, r.faults(), budget)) return .{ .round = .capture };
+            },
         }
         if (t.input.captures.lookupNext(r)) return .{ .round = .capture };
         if (r.faults().before_commit) return error.InjectedCommitFailure;
@@ -1285,24 +1308,10 @@ pub const SettleAttempt = struct {
             .saved => |saved| saved,
         };
         const content_id = saved.content_id;
-        const positions = try r.positions(found.session);
-        const position = try positions.take(1);
-        if (!found.background) positions.added(.{ .result = saved.sized() });
-        r.write(resolve_action, .{
-            .action_id = binding.action_id,
-            .code = t.code,
-            .content_id = content_id,
-            .position = position,
-            .parent_operation_id = binding.parent_operation_id,
-            .session = found.session,
-        });
-        if (failureEvidence(t.code, if (t.kept) t.input.evidence else null)) |evidence| queueAction(r, found.session, binding.action_id, evidence);
-        positions.event(.{ .call_answered = .{ .operation = binding.parent_operation_id, .background = found.background, .attempted = true } });
-        if (!found.background) tool_fulfillment.placeGroup(r, positions, binding.parent_operation_id, position);
+        try resolveAttempt(r, binding, found.session, t.code, content_id, saved.sized(), found.background, if (t.kept) t.input.evidence else null);
         try t.final_input.admit(r, &found.session, binding.action_id, content_id, saved.sized(), .{ .background = found.background, .stopped = found.stopped });
         try turn_domain.queueStopCompletion(r, t.completion, binding.turn_id);
         try turn_domain.queueContinuation(r, binding.turn_id, found.session);
-        t.input.captures.begin(&found.session);
         return .saved;
     }
 
@@ -1692,7 +1701,7 @@ const mcp_input = rsql.Read(.{
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 AND action.session_ref=?4 AND action." ++ action_attempted_sql ++
         " AND action.resolution_code IS NULL AND " ++ mcpCallSql("action", "operation"),
     .Args = CoreNames.Call,
-    .Row = struct { position: ?rsql.Positive, session: *Bounded(session_id.max_reference_bytes), sender_handle: *Bounded(32), name: *Bounded(tool_name.max_bytes), remote_name: *Bounded(tool_name.max_bytes), server: *Bounded(tool_defs.max_server_bytes), input_schema_ref: rsql.Positive, input_schema_length: ?u64, input_schema_digest: ?[32]u8, input_schema_private: ?bool, timeout_ms: rsql.Positive, bash_offered: bool, metadata_id: ?rsql.Positive },
+    .Row = struct { position: ?rsql.Positive, session: *Bounded(session_id.max_reference_bytes), sender_handle: *Bounded(32), name: *Bounded(tool_name.max_bytes), remote_name: *Bounded(tool_name.max_remote_bytes), server: *Bounded(tool_defs.max_server_bytes), input_schema_ref: rsql.Positive, input_schema_length: ?u64, input_schema_digest: ?[32]u8, input_schema_private: ?bool, timeout_ms: rsql.Positive, bash_offered: bool, metadata_id: ?rsql.Positive },
     .cardinality = .optional,
 });
 test "MCP execution input uses each engine's tool-name content layout" {
