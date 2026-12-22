@@ -1083,10 +1083,9 @@ pub const EndpointEdit = union(enum) {
     base: []const u8,
 
     fn keepsSettings(self: EndpointEdit, connection: *const served_connection.Connection) !bool {
-        if (self != .builtin) return true;
         var buffer: [providers.Connected.max_url_bytes]u8 = undefined;
         const url = try responsesUrl(connection, &buffer) orelse return false;
-        return std.mem.eql(u8, url, openai_endpoint);
+        return self != .builtin or std.mem.eql(u8, url, openai_endpoint);
     }
 
     pub fn resolve(self: EndpointEdit, gpa: std.mem.Allocator, request_path: []const u8) ![]const u8 {
@@ -1214,8 +1213,7 @@ fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, saved_
         const entry = &list.array.items[i];
         entry.object = try entry.object.clone(gpa);
         if (edit != .builtin) {
-            const responses = saved_entry.endpointFor(.responses) orelse return invalid(failure, "formats", "key setup requires a Responses format on the saved connection");
-            const request_path = responses.requestPath();
+            const request_path = saved_entry.endpointFor(.responses).?.requestPath();
             const endpoint = try edit.resolve(gpa, request_path);
             const base = std.mem.cutSuffix(u8, endpoint, request_path) orelse return invalid(failure, "formats", "the endpoint must end with the saved Responses path");
             try put(gpa, entry, "base_url", .{ .string = base });
@@ -2615,11 +2613,12 @@ test "the connection form saves the request format it shows, and changes only th
 test "guided key setup saves the chosen endpoint and keeps settings only for the same service" {
     const Form = @import("sign_in_form.zig").Form;
     const Destination = @import("sign_in.zig").ApiDestination;
-    const cases = [_]struct { base: []const u8, path: ?[]const u8 = null, canonical: bool = false }{
+    const cases = [_]struct { base: []const u8, path: ?[]const u8 = null, canonical: bool = false, responses: bool = true }{
         .{ .base = "https://gateway.test/v1" },
         .{ .base = "https://api.openai.com/v1", .path = "/custom" },
         .{ .base = "https://gateway.test", .path = "/v1/responses" },
         .{ .base = "https://gateway.test/v1/responses" },
+        .{ .base = "https://gateway.test/v1", .responses = false },
         .{ .base = "https://api.openai.com/v1", .canonical = true },
         .{ .base = "https://api.openai.com", .path = "/v1/responses", .canonical = true },
     };
@@ -2637,15 +2636,16 @@ test "guided key setup saves the chosen endpoint and keeps settings only for the
         const dir = try testHostDir(&tmp, &path);
         try env.put("HOME", dir);
         var failure: start_report.Failure = undefined;
+        const path_field = if (case.path) |value| try std.fmt.allocPrint(scratch, "\"path\":\"{s}\",", .{value}) else "";
+        const responses = if (case.responses) try std.fmt.allocPrint(scratch, "{{\"family\":\"responses\",\"dialect\":\"open-responses/1\",{s}\"web_search\":false}},", .{path_field}) else "";
         const raw = try std.fmt.allocPrint(scratch,
             \\[{{"name":"openai","label":"Gateway","base_url":"{s}",
             \\ "credential":{{"kind":"key","placement":"x-api-key","source":{{"kind":"saved"}}}},
-            \\ "formats":[{{"family":"responses","dialect":"open-responses/1",{s}"web_search":false}},
-            \\            {{"family":"messages","dialect":"anthropic-messages/1","web_search":false}}],
+            \\ "formats":[{s}{{"family":"messages","dialect":"anthropic-messages/1","web_search":false}}],
             \\ "headers":[{{"name":"x-team","from":{{"kind":"literal","value":"blue"}}}}],
             \\ "refusals":[{{"status":403,"body_contains":"denied","means":"key_rejected"}}],
             \\ "assign":[{{"models":["group-*"],"family":"messages"}}],"models":{{"list":"openai"}}}},{s}]
-        , .{ case.base, if (case.path) |value| try std.fmt.allocPrint(scratch, "\"path\":\"{s}\",", .{value}) else "", @embedFile("connection_presets/anthropic.json") });
+        , .{ case.base, responses, @embedFile("connection_presets/anthropic.json") });
         try savedEdit(init, dir, "connections", raw, &failure);
         const form = try scratch.create(Form);
         form.init(try inspectConnection(init, dir), null);
@@ -2665,8 +2665,8 @@ test "guided key setup saves the chosen endpoint and keeps settings only for the
         const prior = (try parse(scratch, raw, &failure)).array.items;
         try std.testing.expectEqual(2, entries.len);
         try expectJsonEqual(prior[1], entries[1]);
-        if (destination == .builtin and !case.canonical) {
-            try expectJsonEqual(try parse(scratch, try openAiConnectionText(scratch, openai_endpoint, identity.key_file), &failure), entries[0]);
+        if (!case.responses or (destination == .builtin and !case.canonical)) {
+            try expectJsonEqual(try parse(scratch, try openAiConnectionText(scratch, expected, identity.key_file), &failure), entries[0]);
         } else {
             if (destination == .custom) try put(scratch, &prior[0], "base_url", .{ .string = base });
             try put(scratch, prior[0].object.getPtr("credential").?, "source", try fileKeySource(scratch, identity.key_file, &failure));
