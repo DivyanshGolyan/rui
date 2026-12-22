@@ -4641,11 +4641,11 @@ pub const Lane = struct {
     pub fn orderRecovery(lane: *Lane, session: change_ring.Id) !void {
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
-        try lane.inbox.recovery.order(session, lane.inbox.sequence);
+        try lane.inbox.recovery.order(std.heap.page_allocator, session, lane.inbox.sequence);
     }
 
     pub fn recovered(lane: *Lane, session: change_ring.Id) void {
-        lane.inbox.recovery.recovered(session);
+        lane.inbox.recovery.recovered(std.heap.page_allocator, session);
     }
 
     pub fn recoveryTurn(lane: *Lane, session: change_ring.Id) bool {
@@ -4857,7 +4857,7 @@ pub const Lane = struct {
         inbox.protected = .empty;
         inbox.checked = null;
         lane.ready.orderAdmissions(null);
-        inbox.recovery.deinit();
+        inbox.recovery.deinit(std.heap.page_allocator);
         lane.engine.mysql.state.independent = null;
         lane.unit = null;
     }

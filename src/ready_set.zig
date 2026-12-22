@@ -50,8 +50,8 @@ pub const RecoveryOrder = struct {
     const Position = struct { through: u64, remaining: usize = 0 };
     positions: std.AutoHashMapUnmanaged(Id, Position) = .empty,
 
-    pub fn order(ready: *RecoveryOrder, session: Id, sequence: u64) !void {
-        const position = try ready.positions.getOrPut(std.heap.page_allocator, session);
+    pub fn order(ready: *RecoveryOrder, gpa: std.mem.Allocator, session: Id, sequence: u64) !void {
+        const position = try ready.positions.getOrPut(gpa, session);
         if (!position.found_existing) position.value_ptr.* = .{ .through = sequence };
         position.value_ptr.remaining += 1;
     }
@@ -60,19 +60,19 @@ pub const RecoveryOrder = struct {
         return (ready.positions.get(session) orelse return null).through;
     }
 
-    pub fn recovered(ready: *RecoveryOrder, session: Id) void {
+    pub fn recovered(ready: *RecoveryOrder, gpa: std.mem.Allocator, session: Id) void {
         const pending = &ready.positions;
         const position = pending.getPtr(session).?;
         position.remaining -= 1;
         if (position.remaining == 0) {
             const removed = pending.remove(session);
             std.debug.assert(removed);
-            if (pending.count() == 0) ready.deinit();
+            if (pending.count() == 0) ready.deinit(gpa);
         }
     }
 
-    pub fn deinit(ready: *RecoveryOrder) void {
-        ready.positions.clearAndFree(std.heap.page_allocator);
+    pub fn deinit(ready: *RecoveryOrder, gpa: std.mem.Allocator) void {
+        ready.positions.clearAndFree(gpa);
     }
 };
 
@@ -1062,7 +1062,7 @@ test "ready_set admits the continuation that became ready first, whatever its op
 
 test "ready_set withholds only the recovering chat until its last settlement" {
     var order: RecoveryOrder = .{};
-    defer order.deinit();
+    defer order.deinit(std.testing.allocator);
     var set: ReadySet = .empty;
     defer set.deinit(std.testing.allocator);
     set.orderAdmissions(&order);
@@ -1071,15 +1071,15 @@ test "ready_set withholds only the recovering chat until its last settlement" {
         row.actions.set(.bash, .{ .key = i, .gone = false });
         try set.apply(std.testing.allocator, sessionId(i), row);
     }
-    try order.order(sessionId(1), 4);
-    try order.order(sessionId(1), 9);
+    try order.order(std.testing.allocator, sessionId(1), 4);
+    try order.order(std.testing.allocator, sessionId(1), 9);
     for ([_]usize{ 2, 2, 1 }, 0..) |expected, step| {
         var picks: [1]ActionPick = undefined;
         try std.testing.expectEqualDeep(sessionId(expected), set.pickOldest(.bash, &picks)[0].session);
         try std.testing.expectEqualDeep(sessionId(expected), set.pickModel(.message, Providers.full).?.session);
         if (step < 2) {
             try std.testing.expectEqual(4, order.through(sessionId(1)).?);
-            order.recovered(sessionId(1));
+            order.recovered(std.testing.allocator, sessionId(1));
         }
     }
     try std.testing.expectEqual(0, order.positions.capacity());
