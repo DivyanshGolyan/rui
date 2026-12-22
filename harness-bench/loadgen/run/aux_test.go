@@ -1,6 +1,7 @@
 package run
 
 import (
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -63,17 +64,18 @@ func TestAuxCalls(t *testing.T) {
 			}
 		}
 	}
-	if status, _ := send("POST", "/api/telemetry", `{"model":"m9","tools":[1],"x":"`+strings.Repeat("y", 400)+`"}`); status != 404 {
+	body := `{"model":"SECRET","tools":[1],"x":"` + strings.Repeat("y", 400) + `"}`
+	if status, _ := send("POST", "/api/SECRET?key=SECRET", body); status != 404 {
 		t.Errorf("undeclared call: %d", status)
 	}
 	f := s.expect("failed")
 	reason := fmt.Sprint(f["reason"])
-	for _, want := range []string{"undeclared call POST /api/telemetry", `model "m9"`, "tools 1", "yyyy"} {
+	for _, want := range []string{"undeclared call POST", "tools 1", fmt.Sprintf("body sha256=%x", sha256.Sum256([]byte(body)))} {
 		if !strings.Contains(reason, want) {
 			t.Errorf("reason %q lacks %q", reason, want)
 		}
 	}
-	if len(reason) > 600 {
+	if strings.Contains(reason, "SECRET") || len(reason) > 600 {
 		t.Errorf("reason is %d bytes", len(reason))
 	}
 	s.end()
