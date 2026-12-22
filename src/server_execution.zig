@@ -862,8 +862,9 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
             endListing(run, active, kind, work);
         }
     };
-    run.shared.lifecycle.connectDispatchWake(run.shared.store);
-    defer run.shared.store.setCommitWake(null);
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    run.shared.store.attachDispatch(&registration, run.shared.store.lanes(), run.shared.lifecycle.dispatchSender());
+    defer run.shared.store.detachDispatch(&registration);
     var child_wake: child_exit_wake.Wake = .{ .dispatch = run.shared.lifecycle.dispatchSender() };
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
@@ -6878,8 +6879,9 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     try storage.settle();
     host.lifecycle.dispatch_wake = try DispatchWake.init();
     defer host.lifecycle.dispatch_wake.deinit();
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.setCommitWake(null);
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6933,8 +6935,9 @@ test "Session mail owner exit reports a failed parked round through the delivery
     try storage.settle();
     host.lifecycle.dispatch_wake = try DispatchWake.init();
     defer host.lifecycle.dispatch_wake.deinit();
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.setCommitWake(null);
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -7010,8 +7013,9 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     host.lifecycle.dispatch_wake = try DispatchWake.init();
     defer host.lifecycle.dispatch_wake.deinit();
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.setCommitWake(null);
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -10251,8 +10255,9 @@ const HostSchedule = struct {
         parts.attach(&host, &lease);
         host.lifecycle.dispatch_wake = try DispatchWake.init();
         defer host.lifecycle.dispatch_wake.deinit();
-        host.lifecycle.connectDispatchWake(&storage);
-        defer storage.setCommitWake(null);
+        var registration: store_module.Store.DispatchRegistration = undefined;
+        storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+        defer storage.detachDispatch(&registration);
         const budget: ScratchBudget = .{ .used = &host.scratch_used, .limit = 32 * 1024 * 1024 };
         var entries: [8]output_retention.Entry = @splat(.{});
         var retention = output_retention.Queue.initialize(io, root, budget, &entries);
