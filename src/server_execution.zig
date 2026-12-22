@@ -1,9 +1,9 @@
+const DispatchWake = @import("DispatchWake.zig");
 const provider_facts = @import("provider_diagnostics.zig");
 const diagnostics = @import("diagnostic.zig");
 const std = @import("std");
 const provider_route = @import("provider_route.zig");
 const connection = @import("connection.zig");
-const connection_names = @import("connection_names.zig");
 const listing_slot = @import("listing_slot.zig");
 const tool_result = @import("tool_result.zig");
 const server_mcp = @import("server_mcp.zig");
@@ -257,7 +257,7 @@ test "MRF-11 a model outcome is recorded from the captured routed turn: a refusa
 test "MRF-12 a routed refusal requests a refresh even if the connection has changed owner" {
     const name = provider_route.nameOf(.codex);
     var served: providers.Providers = .{};
-    try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
+    try served.table.set(name, .{ .formats = .testingResponses("https://example.test/v1/responses"), .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
     var host: Fixture = .{
         .io = std.testing.io,
         .allocator = std.testing.allocator,
@@ -810,7 +810,7 @@ fn resolveListingUrls(run: *Run, urls: *listing_slot.ListingArray(?[]const u8)) 
     for (listing_slot.ListingSlot.all) |kind| {
         if (usageRead(run.settings.providers, kind)) |found| {
             var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-            const url = usage_fetch.url(&url_buffer, found.served.endpoint).?;
+            const url = usage_fetch.url(&url_buffer, found.served.formats.url(.responses).?).?;
             urls.set(kind, run.shared.allocator.dupe(u8, url) catch continue);
             continue;
         }
@@ -846,14 +846,15 @@ fn withReactor(run: *Run, workspace: *Workspace, budget: ScratchBudget, listing_
             endListing(run, active, kind, work);
         }
     };
-    run.shared.lifecycle.connectDispatchWake(run.shared.store);
-    defer run.shared.store.commitWake().store(null, .release);
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    run.shared.store.attachDispatch(&registration, run.shared.store.lanes(), run.shared.lifecycle.dispatchSender());
+    defer run.shared.store.detachDispatch(&registration);
     const deferral = run.shared.store.queue().deferOnThisThread();
     defer deferral.end();
     const ownership = run.shared.store.mailOwnership();
     defer ownership.end();
     defer run.shared.lifecycle.finishParkedMailOnExit(run.shared.store);
-    const child_wake: child_exit_wake.Wake = run.shared.lifecycle.dispatchWake();
+    var child_wake: child_exit_wake.Wake = .{ .dispatch = run.shared.lifecycle.dispatchSender() };
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
     withTransport(run, workspace, reactor, budget, &child_wake);
@@ -867,9 +868,9 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             if (url != null) break true;
         } else false;
         if (call_capacity == 0 and !any_listing) break :reactor null;
-        var endpoints: connection_names.NameArray([]const u8) = .{};
+        var endpoints: provider.Endpoints = .{};
         for (served_names, run.settings.providers.table.values[0..run.settings.providers.table.len]) |name, served| {
-            endpoints.set(name, served.endpoint) catch unreachable;
+            endpoints.set(name, served.formats) catch unreachable;
         }
         reactor_storage.init(run.shared.allocator, run.shared.io, .{
             .endpoints = endpoints,
@@ -881,7 +882,7 @@ fn initReactor(run: *Run, reactor_storage: *provider.Reactor, budget: ScratchBud
             .budget = budget,
             .credentials = &run.credentials,
             .listing_urls = listing_urls,
-            .wake = run.shared.lifecycle.dispatchWake(),
+            .wake = run.shared.lifecycle.dispatchSender(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 catalogUnavailable(err);
@@ -909,7 +910,7 @@ fn withTransport(run: *Run, workspace: *Workspace, reactor: ?*provider.Reactor, 
     };
     if (reactor != null) run.scratch_budget = budget;
     defer run.scratch_budget = null;
-    const group_scan = startBashGroupScan(run, child_wake.event);
+    const group_scan = startBashGroupScan(run, child_wake.dispatch);
     defer if (group_scan) |thread| {
         run.bash_groups.?.stop(thread);
         run.shared.allocator.destroy(run.bash_groups.?);
@@ -995,13 +996,30 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, hosted: *const HostedActi
 }
 
 fn catchUpCorpus(run: *Run, pace: *corpus_pace.Pace) corpus_pace.Step {
-    const step = pace.step(server_host.nowNs(run.shared.io), run.shared.store.commitGeneration());
-    if (step != .index) return step;
-    const pending = run.shared.store.catchUpCorpus() catch |err| {
+    return indexCorpus(run.shared.store, pace) catch |err| {
         run.shared.lifecycle.fenceDispatch("session search indexing", err);
         return pace.failed();
     };
-    return pace.finished(pending);
+}
+
+fn indexCorpus(storage: *store_module.Store, pace: *corpus_pace.Pace) !corpus_pace.Step {
+    const step = pace.step(server_host.nowNs(storage.io), storage.commitGeneration());
+    if (step != .index) return step;
+    return pace.finished(try storage.catchUpCorpus());
+}
+
+pub fn finishCorpus(storage: *store_module.Store, served: anyerror!server_host.Stop) !void {
+    const stop = try served;
+    if (stop != .normal or storage.isFenced()) return;
+    drainCorpus(storage, server_host.nowNs(storage.io) +| std.time.ns_per_s) catch |err|
+        stderr.print("rui: session search indexing at shutdown failed: {s}\n", .{@errorName(err)});
+}
+
+pub fn drainCorpus(storage: *store_module.Store, until: u64) !void {
+    var pace: corpus_pace.Pace = .{};
+    while (try indexCorpus(storage, &pace) == .index) {
+        if (server_host.nowNs(storage.io) >= until) return;
+    }
 }
 
 fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
@@ -1440,7 +1458,7 @@ fn usageRead(served: *const providers.Providers, kind: listing_slot.ListingSlot)
     const entry = &served.table.values[index];
     if (entry.credential != .chatgpt_device or entry.list != null) return null;
     var buffer: [providers.Connected.max_url_bytes]u8 = undefined;
-    _ = usage_fetch.url(&buffer, entry.endpoint) orelse return null;
+    _ = usage_fetch.url(&buffer, entry.formats.url(.responses) orelse return null) orelse return null;
     return .{ .name = served.table.names[index], .served = entry };
 }
 
@@ -1693,7 +1711,7 @@ fn relistWaitMs(run: *Run) u64 {
 }
 
 fn awaitDispatchWake(run: *Run, timeout_ms: u32) void {
-    run.shared.lifecycle.awaitDispatchWake(timeout_ms);
+    run.shared.lifecycle.awaitDispatchWake(timeout_ms, &.{});
 }
 
 fn serviceSignIns(run: *Run) bool {
@@ -2003,7 +2021,7 @@ fn serviceDueBash(run: *Run, workspace: *Workspace, now: std.Io.Clock.Timestamp,
     return made_progress;
 }
 
-fn startBashGroupScan(run: *Run, wake: *std.Io.Event) ?std.Thread {
+fn startBashGroupScan(run: *Run, wake: DispatchWake.Sender) ?std.Thread {
     const scanner = run.shared.allocator.create(bash_group_scan.Scanner) catch return null;
     scanner.* = .{ .io = run.shared.io, .wake = wake };
     const thread = signal_stack.spawn(.{}, bash_group_scan.Scanner.run, .{scanner}) catch {
@@ -2472,7 +2490,7 @@ test "start_agent preserves the first canonical read fault" {
             .catalog => try testing.failReadsExcept(&storage, "provider_model_fact", "model_id"),
         }
         var served: providers.Providers = .{};
-        try served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "https://example.test/v1/responses", .credential = .none });
+        try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("https://example.test/v1/responses"), .credential = .none });
         var host = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = &storage, .model_lists = .init(io, std.testing.allocator, &served) };
         defer host.model_lists.deinit();
         var parts: TestParts = undefined;
@@ -2982,7 +3000,7 @@ fn admitNewAttempt(
     const start = if (run.lane_count > 1) null else run.requestStart(preparation) orelse if (!engaged and startedModel(run, lane_zero) != null) openedStart(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..width] };
-    const admitted = run.shared.store.admitModelSet(kind, faults, start, pending, &batch) catch |err| {
+    const admitted = store_module.Store.Sets.admitModelSet(run.shared.store, kind, faults, start, pending, &batch) catch |err| {
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
         lanes.settle(run, batch.items(), preparation, .retire);
@@ -3374,8 +3392,12 @@ fn finishLaneAdvance(run: *Run, reactor: ?*provider.Reactor, requests: Requests,
             owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
-            const leased = run.settings.providers.get(request.provider).?.credential.leased();
-            switch (execution.modelDecision(.{ .prepared = .{ .authentication_required = leased } })) {
+            const served = run.settings.providers.get(request.provider).?;
+            _ = served.requestUrl(request.codec) catch |err| {
+                request.deinit(run.shared.io, run.scratch_budget.?);
+                return finishModelPreparationFailure(run, slot, owner, err, model_adapter.preparationEvidence(err, null), null);
+            };
+            switch (execution.modelDecision(.{ .prepared = .{ .authentication_required = served.credential.leased() } })) {
                 .authenticate => {
                     run.shared.probes.traceOperation("model_auth_start", owner.binding);
                     run.slots.moveSlot(run.shared.lifecycle, slot, .model_authenticating, .{ .owner = owner });
@@ -3622,7 +3644,7 @@ fn launchPreparedRequest(
     const served = run.settings.providers.get(request.provider).?;
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    served.requestHeaders(served.endpoint, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
+    served.requestHeaders(request.codec, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
         request.deinit(run.shared.io, run.scratch_budget.?);
         run.shared.lifecycle.fenceDispatch("provider preparation", err);
         run.slots.release(slot, &run.shared);
@@ -3765,7 +3787,7 @@ fn completeTransfer(
     var answered_response: ?provider.SealedResponse = null;
     defer retireAnsweredResponse(&answered_response);
     const read = readErrorResponse(run, workspace, active, completion.outcome, &answered_response);
-    const decision = execution.transferDecision(completion.outcome, read.error_response);
+    const decision = execution.transferDecision(completion.outcome, read.error_response, active.transfer.rateLimit());
     var code_buffer: [96]u8 = undefined;
     var diagnostic_buffer: [512]u8 = undefined;
     const diagnostic = execution.quotaDetail(decision, &diagnostic_buffer);
@@ -3873,7 +3895,7 @@ fn failTransfer(
         .may_refresh = active.rejection == .refresh_once,
         .words = transport_policy.unansweredWords(outcome),
     });
-    if (plan.pause) |name| pauseRateLimited(run, name, failure);
+    if (plan.pause) |pause| pauseRateLimited(run, pause.connection, pause.delay);
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
         .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response, observation),
@@ -3940,12 +3962,12 @@ test "an unanswered failure's report names the connection that failed" {
     try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
-fn pauseRateLimited(run: *Run, name: []const u8, failure: execution.TransferFailure) void {
+fn pauseRateLimited(run: *Run, name: []const u8, delay: provider.RetryDelay) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
     run.shared.store.connectionPauses().pause(name, retry_policy.restUntil(.{
         .waits_ms = run.settings.limits.retry_waits_ms,
-        .retry_after_ms = failure.retry_after_ms,
-        .retry_after_deadline_ms = failure.retry_after_deadline_ms,
+        .retry_after_ms = delay.ms,
+        .retry_after_deadline_ms = delay.deadline_ms,
     }, now_ms));
 }
 
@@ -4151,7 +4173,7 @@ fn flushSettlements(run: *Run, workspace: *Workspace, pending: *SettlePending) v
     var results: [store_module.max_lanes]store_module.BashAdmissions.Answer = undefined;
     var offered = false;
     for (pending.entries[0..count], 0..) |*entry, index| items[index] = settleItemOf(run, workspace, entry, &offered);
-    run.shared.store.settleModelSuccessSet(items[0..count], results[0..count]);
+    store_module.Store.Sets.settleModelSuccessSet(run.shared.store, items[0..count], results[0..count]);
     for (pending.entries[0..count], results[0..count]) |*entry, result| finishSettled(run, workspace, entry, result);
     pending.* = .{};
 }
@@ -4689,7 +4711,7 @@ test "definite signed-out listing and usage authentication drops only that conne
     for ([_]bool{ false, true }) |listing| {
         var served: providers.Providers = .{};
         try served.table.set(names[0], .{
-            .endpoint = "http://127.0.0.1:1/backend-api/codex/responses",
+            .formats = .testingResponses("http://127.0.0.1:1/backend-api/codex/responses"),
             .credential = if (listing) .{ .chatgpt_plan = .{ .path = "/unused" } } else .{ .chatgpt_device = .{ .path = "/unused" } },
             .list = if (listing) .chatgpt_plan else null,
         });
@@ -4711,8 +4733,8 @@ test "definite signed-out listing and usage authentication drops only that conne
         try states.init(&names, &host.usage, 1);
         defer states.deinit();
         try states.grow(1);
-        var endpoints: connection_names.NameArray([]const u8) = .{};
-        try endpoints.set(names[0], served.get(names[0]).?.endpoint);
+        var endpoints: provider.Endpoints = .{};
+        try endpoints.set(names[0], served.get(names[0]).?.formats);
         var reactor: provider.Reactor = undefined;
         try reactor.initForTesting(std.testing.allocator, io, .{
             .endpoints = endpoints,
@@ -4916,8 +4938,8 @@ test "a leased model list waits behind every model slot, and its lease always go
 
     const models_url = "http://127.0.0.1:1/v1/models";
     var served: providers.Providers = .{};
-    served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:1/responses", .credential = .{ .chatgpt_device = .{ .path = path, .refresh = .synthetic } } }) catch unreachable;
-    served.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:1/v1/responses", .credential = .{ .chatgpt_plan = .{ .path = path, .refresh = .{ .fixture_endpoint = "http://127.0.0.1:1/token" } } }, .list = .chatgpt_plan }) catch unreachable;
+    served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses("http://127.0.0.1:1/responses"), .credential = .{ .chatgpt_device = .{ .path = path, .refresh = .synthetic } } }) catch unreachable;
+    served.table.set(provider_route.nameOf(.chatgpt), .{ .formats = .testingResponses("http://127.0.0.1:1/v1/responses"), .credential = .{ .chatgpt_plan = .{ .path = path, .refresh = .{ .fixture_endpoint = "http://127.0.0.1:1/token" } } }, .list = .chatgpt_plan }) catch unreachable;
     const plan_source = served.get(provider_route.nameOf(.chatgpt)).?.credential.signIn().?;
     const device_source = served.get(provider_route.nameOf(.codex)).?.credential.signIn().?;
     var records: [1]execution.CustodyRecord = @splat(.{});
@@ -6396,8 +6418,11 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6415,14 +6440,14 @@ test "parked Session mail is delivered by the Host loop's next poll after its pr
     try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
 
     stall.open.set(io);
-    host.lifecycle.awaitDispatchWake(5000);
+    host.lifecycle.awaitDispatchWake(5000, &.{});
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     for (0..16) |_| {
         if (storage.mailState().parked == null) break;
         host.lifecycle.resetDispatchWake();
         if (try native.pollMail()) continue;
         if (storage.mailState().parked == null) break;
-        host.lifecycle.awaitDispatchWake(5000);
+        host.lifecycle.awaitDispatchWake(5000, &.{});
         try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     }
     try std.testing.expectEqual(1, try testing.queryU64(&storage, delivered, .{}));
@@ -6449,8 +6474,11 @@ test "Session mail owner exit reports a failed parked round through the delivery
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
     _ = try storage.sendAgentMessage(first, target.slice(), .{});
     try storage.settle();
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6524,8 +6552,11 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     parts.attach(&host, undefined);
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
     var native: NativeTurn = .{ .run = &dispatch, .reactor = null, .workspace = undefined, .measurement = undefined, .hosted = undefined, .attempts = undefined };
-    host.lifecycle.connectDispatchWake(&storage);
-    defer storage.commitWake().store(null, .release);
+    host.lifecycle.dispatch_wake = try DispatchWake.init();
+    defer host.lifecycle.dispatch_wake.deinit();
+    var registration: store_module.Store.DispatchRegistration = undefined;
+    storage.attachDispatch(&registration, storage.lanes(), host.lifecycle.dispatchSender());
+    defer storage.detachDispatch(&registration);
 
     var stall: testing.SyncStall = .{};
     defer stall.open.set(io);
@@ -6545,13 +6576,13 @@ test "a child result parked behind a slow sync reaches its parent on the loop's 
     try std.testing.expectEqual(0, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
 
     stall.open.set(io);
-    host.lifecycle.awaitDispatchWake(5000);
+    host.lifecycle.awaitDispatchWake(5000, &.{});
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     for (0..16) |_| {
         host.lifecycle.resetDispatchWake();
         if (try native.pollMail()) continue;
         if (storage.mailState().parked == null) break;
-        host.lifecycle.awaitDispatchWake(5000);
+        host.lifecycle.awaitDispatchWake(5000, &.{});
         try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
     }
     try std.testing.expectEqual(1, try testing.queryU64(&storage, parent_admissions, .{parent.slice()}));
@@ -7854,7 +7885,7 @@ test "an encode failure or a damaged Session history settles unanswered and rele
         var counted: CountedEndpoint = undefined;
         if (ordered_limit) {
             try counted.init(root, run.scratch_budget.?);
-            served.table.set(provider_route.nameOf(.codex), .{ .endpoint = counted.peer.url(), .credential = .none }) catch unreachable;
+            served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(counted.peer.url()), .credential = .none }) catch unreachable;
         }
         defer if (ordered_limit) counted.deinit();
         if (ordered_limit) {
@@ -8283,18 +8314,7 @@ const ReloadScript = struct {
     }
 };
 
-fn listOf(comptime names: []const []const u8) []const u8 {
-    const Script = @import("mcp/test_server.zig");
-    const body = comptime blk: {
-        var text: []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[";
-        for (names, 0..) |name, index| {
-            if (index != 0) text = text ++ ",";
-            text = text ++ "{\"name\":\"" ++ name ++ "\",\"inputSchema\":{\"type\":\"object\"}}";
-        }
-        break :blk text ++ "]}}";
-    };
-    return Script.jsonReply(body);
-}
+const listOf = @import("mcp/test_server.zig").listReply;
 
 const reload_asked_one = "Asked 1 MCP server to list its tools again: docs. New tools can be searched for with find_tools after a server answers.";
 
@@ -8447,7 +8467,7 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
-    try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta" })});
+    try fixture.start(&mcp_client, listOf(&.{ "alpha", "gamma" }), &.{listOf(&.{ "alpha", "beta.list" })});
     defer fixture.script.stop();
     var owner = try server_mcp_relist.Relist.init(std.testing.allocator, &fixture.servers, 1);
     defer owner.deinit();
@@ -8484,13 +8504,13 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     try std.testing.expect(!storage.isFenced());
 
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
-    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta")));
+    try std.testing.expect((try store_module.testing.hasHostTool(&storage, "beta_list_e0cfaa0e")));
     try std.testing.expect(!(try store_module.testing.hasHostTool(&storage, "gamma")));
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try testing.settleItemsForTesting(&storage, &tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
     var search_cwd: [protocol.max_workspace_bytes]u8 = undefined;
     var search_configure = try testing.completeConfiguration("reload-search-config", "", try testing.canonicalCwd(io, &search_cwd), "model-a");
-    search_configure.configuration.tools = try .of(&.{ "beta", "find_tools" });
+    search_configure.configuration.tools = try .of(&.{ "beta_list_e0cfaa0e", "find_tools" });
     search_configure.configuration.loaded_tools = try .of(&.{"find_tools"});
     const search = (try storage.configure(&search_configure, .{})).accepted.session;
     try testing.submitTestMessage(&storage, &tmp, "reload-search-config-message", "reload-search-config-message", search.slice(), "search");
@@ -8500,13 +8520,13 @@ test "a model reload settles in the pass that asks, and a find_tools search find
         .name = "find_tools",
         .encoded_call_id = "call-1",
         .decoded_call_id = "call-1",
-        .encoded_arguments = "{\\\"words\\\":\\\"beta\\\"}",
-        .decoded_arguments = "{\"words\":\"beta\"}",
+        .encoded_arguments = "{\\\"words\\\":\\\"beta.list\\\"}",
+        .decoded_arguments = "{\"words\":\"beta.list\"}",
     }});
     const search_input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &search_input));
     var found: [512]u8 = undefined;
-    try std.testing.expect(std.mem.indexOf(u8, try reloadText(&storage, search, search_input.binding.action_id, &found), "- beta: ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try reloadText(&storage, search, search_input.binding.action_id, &found), "- beta_list_e0cfaa0e: ") != null);
 }
 
 test "a reload while a list is in flight folds into the next list, one extra list and not two" {
@@ -8933,6 +8953,89 @@ const PendingOverflowFixture = struct {
         try std.testing.expect(!self.storage.isFenced());
     }
 };
+
+test "prepared requests require the saved family before authentication or dispatch" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    for ([_]bool{ true, false }) |leased| {
+        for ([_]bool{ false, true }) |supported| {
+            const mapped = try pages.Mapped(PendingOverflowFixture).map();
+            defer mapped.unmap();
+            const fixture = mapped.value;
+            fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
+            try fixture.init();
+            defer fixture.deinit();
+            const owner = try fixture.admit(0, "saved-family", false);
+            const run = &fixture.run;
+            const slot = run.slots.at(0);
+            const peer = try http.testing.Peer.start(gpa, .{});
+            defer peer.stop();
+            const name = provider_route.nameOf(.codex);
+            const formats: provider.Formats = if (supported) .testingResponses(peer.url()) else .one(.{ .url = peer.url(), .codec = .@"anthropic-messages/1" });
+            var served: providers.Providers = .{};
+            try served.table.set(name, .{ .formats = formats, .credential = if (leased) .{ .chatgpt_device = .{ .path = "/unused", .refresh = .synthetic } } else .none });
+            run.settings.providers = &served;
+            var worker: AuthWorker = .{ .io = io };
+            run.auth_worker = &worker;
+            run.scratch_budget = fixture.budget();
+            run.credentials = .{ .allocator = gpa, .io = io };
+            defer run.credentials.deinit();
+            var endpoints: provider.Endpoints = .{};
+            try endpoints.set(name, formats);
+            var reactor: provider.Reactor = undefined;
+            try reactor.initForTesting(gpa, io, .{ .credentials = &run.credentials, .endpoints = endpoints, .capacity = 1, .inactivity_seconds = 5, .scratch_path = fixture.path(), .budget = fixture.budget() });
+            defer reactor.deinit();
+            var preparation: model_adapter.Preparation = undefined;
+            var retained: ?named_scratch.Owner = null;
+            preparation.page.open(owner.binding);
+            try preparation.init(io, fixture.path(), fixture.budget(), protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
+            defer if (preparation.state.active) preparation.cancel();
+            defer if (slot.* == .model_authenticating) {
+                preparation.request.deinit(io, fixture.budget());
+                run.slots.release(slot, &run.shared);
+            } else if (slot.* == .provider) {
+                slot.provider.transfer.deinit();
+                run.slots.release(slot, &run.shared);
+            };
+            var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
+            var scratch_written = false;
+            var advances: usize = 0;
+            while (slot.* == .model_preparing) : (advances += 1) {
+                try std.testing.expect(advances < 4096);
+                try std.testing.expect(advanceModelPreparation(run, &reactor, 0, &preparation, .{ .fixed = &preparation.request }, &listings, 64, 4));
+                scratch_written = scratch_written or fixture.host.scratch_used.load(.acquire) != 0;
+            }
+            try std.testing.expect(scratch_written);
+            try std.testing.expect(retained == null);
+            if (supported and leased) {
+                try std.testing.expect(worker.state == .requested);
+                try std.testing.expect(slot.* == .model_authenticating);
+            } else try std.testing.expect(worker.state == .idle);
+            if (supported and !leased) {
+                try std.testing.expect(slot.* == .provider);
+                try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(5)), .{ .peer = peer, .reactor = &reactor }, struct {
+                    fn sent(context: anytype) !bool {
+                        try context.reactor.client.drive(context.reactor);
+                        try context.peer.pump();
+                        return context.peer.seen.requests == 1;
+                    }
+                }.sent);
+            } else {
+                try reactor.client.drive(&reactor);
+                try peer.pump();
+                try std.testing.expectEqual(0, peer.seen.requests);
+            }
+            if (!supported) {
+                try fixture.expectReleased();
+                try std.testing.expect(fixture.host.lifecycle.launchAllowed());
+                var observed: store_module.Observed = undefined;
+                try fixture.storage.observeCommand("saved-family-first", null, &observed);
+                const failed = observed.full.observation.kind.message.?.queue.?.state.failed;
+                try std.testing.expectEqualStrings("incompatible_saved_connection", failed.code.slice());
+            }
+        }
+    }
+}
 
 test "durable launches visit only the calls waiting for a sync" {
     const mapped = try pages.Mapped(PendingOverflowFixture).map();

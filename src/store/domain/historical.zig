@@ -42,7 +42,6 @@ const content_metadata = content_domain.content_metadata;
 const store_schema = @import("../schema.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const ContentWindow = content_domain.ContentWindow;
-const Ordinary = store_core.Ordinary;
 const accepted_resolutions = store_schema.accepted_resolutions;
 
 pub const PrefixSeal = prefix_seal.PrefixSeal;
@@ -331,10 +330,14 @@ pub const RequestPage = struct {
         return error.PageRead;
     }
 
-    fn keepRead(self: *RequestPage, read: Read) void {
+    pub fn keepRead(self: *RequestPage, read: Read) void {
         const exchange = self.page.?.exchange();
         exchange.* = read;
         self.read = exchange;
+    }
+
+    fn finishRead(self: *RequestPage, question: Question, answer: ?Answer) void {
+        if (answer) |value| self.keepRead(.{ .question = question, .answer = value }) else self.read = null;
     }
 
     fn answered(self: *const RequestPage) bool {
@@ -456,6 +459,23 @@ pub const RequestPage = struct {
     pub fn prefixSeal(self: *RequestPage) !?PrefixSeal {
         std.debug.assert(self.active);
         return (try self.ask(.prefix_seal)).prefix_seal;
+    }
+
+    fn keepMessagePart(view: *RequestPage, part: content_parts.Part) RequestPage.MessageProgress {
+        const value = view.page.?.messagePart();
+        value.* = .{
+            .kind = part.kind,
+            .content = .{ .view = view, .content_id = @intCast(part.content_id), .length = part.reference.length, .digest = part.reference.digest },
+        };
+        return .{ .ready = value };
+    }
+
+    pub fn belongsTo(self: *const RequestPage, lane: *const store_core.Lane) bool {
+        return lane.homes(&self.binding.session);
+    }
+
+    pub fn sealInput(self: *RequestPage) RecordSeal.Input {
+        return .{ .binding = self.binding, .session = self.session_head.?, .seal = &self.read.?.question.record_seal };
     }
 
     pub fn recordPrefixSeal(self: *RequestPage, seal: *const PrefixSeal) !void {
@@ -710,29 +730,6 @@ const declared_tools = rsql.Read(.{
     .cardinality = .each,
 });
 
-fn readTools(self: *Store, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
-    return self.queue().run(readToolsHeld, self.bindTo(&view.binding.session), .{ view, walk, ordinal });
-}
-
-fn readToolsHeld(lane: *store_core.Lane, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
-    const entry = try store_core.enter(lane, .none);
-    defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    return entry.finishSessionRead(Ordinary.none, toolsFrom(&access, view, walk, ordinal));
-}
-
-fn toolsFrom(a: *ReadAccess, view: *RequestPage, walk: Page.ToolWalk, ordinal: u64) !void {
-    const page = view.page.?;
-    var tools: Page.Tools = undefined;
-    page.queueTools(a, view, keysOf(view), &tools, walk, ordinal);
-    store_access.runAs(a, error.CorruptStore) catch |err| {
-        page.tools_walk = .{};
-        return err;
-    };
-    page.tools_complete = page.tools_end < tool_batch;
-}
-
 const historical_provider_tool = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT member.ordinal,tool.name FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
@@ -741,29 +738,6 @@ const historical_provider_tool = rsql.Read(.{
     .Row = struct { ordinal: u64, name: *Bounded(tool_defs.max_name_bytes) },
     .cardinality = .optional,
 });
-
-fn readProviderTool(self: *Store, view: *RequestPage, out: *HistoricalTool) !void {
-    return self.queue().run(readProviderToolHeld, self.bindTo(&view.binding.session), .{ view, out });
-}
-
-fn readProviderToolHeld(lane: *store_core.Lane, view: *RequestPage, out: *HistoricalTool) !void {
-    const entry = try store_core.enter(lane, .none);
-    defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    return entry.finishSessionRead(Ordinary.none, providerToolOf(&access, view, out));
-}
-
-fn providerToolOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalTool) !void {
-    var row: historical_provider_tool.Row = undefined;
-    row.name = &out.name;
-    var found: store_access.Found = undefined;
-    a.readInto(historical_provider_tool, .{ .set = view.tool_set_id, .ordinal = view.next_tool }, &row, &found);
-    try store_access.runAs(a, error.CorruptStore);
-    if (!found.get()) return error.CorruptStore;
-    view.next_tool = row.ordinal + 1;
-    out.owner = .provider;
-}
 
 pub fn requestBinding(settings: *const HistoricalSettings) replay_binding.Binding {
     return replay_wire.bindingOf(replay_wire.wireOf(settings.provider, settings.codec), settings.model.slice());
@@ -1147,50 +1121,203 @@ pub noinline fn readPage(self: *Store, page: *RequestPage) !void {
         page.keepRead(.{ .question = question });
         return err;
     };
-    if (answer) |value| page.keepRead(.{ .question = question, .answer = value }) else page.read = null;
+    page.finishRead(question, answer);
 }
 
-pub noinline fn readPageSet(self: *Store, pages: []const *RequestPage, results: []anyerror!void) void {
-    const Slot = struct {
-        at: usize,
-        question: RequestPage.Question,
-        unit: union(enum) {
-            settings: struct { run: transition.Run(SettingsQuery), t: SettingsQuery, scratch: SettingsQuery.Scratch },
-            entry: struct { run: transition.Run(EntryQuery), t: EntryQuery, batch: BatchRead },
-        },
+pub const PageQuery = struct {
+    pub const rounds = transition.rounds(.{
+        .fields = .{ .branch, error.CorruptStore },
+        .window = .{.raw},
+        .overflow = .{ .branch, error.CorruptStore },
+        .parts = .{ .branch, error.HistoricalEntryReadFailed },
+        .results = .{ .paged, error.HistoricalEntryReadFailed },
+    });
+    pub const round_budget = 0;
+    pub const begin: ?rounds.At = null;
+    pub const commit: transition.Commit = .none;
+    pub const Result = void;
+    pub const Ordinary = store_core.Ordinary.none;
+
+    view: *RequestPage,
+    question: RequestPage.Question,
+    answer: ?RequestPage.Answer = null,
+    data: *Scratch,
+
+    pub const Scratch = union {
+        turn: turn_start_time.Row,
+        seal: session_prefix_seal.Row,
+        boundary: reads_domain.First(output_boundary.Row),
+        tools: Page.Tools,
+        provider: struct { row: historical_provider_tool.Row, found: store_access.Found },
+        results: Page.Results,
+        parts: PartRead,
+        content: ContentRead,
     };
+
+    pub fn storeWideDamage(t: *const PageQuery) bool {
+        return t.question == .content or t.question == .message_part;
+    }
+
+    pub fn step(t: *PageQuery, r: *transition.Round(PageQuery), ran: ?rounds.At) !transition.Next(PageQuery) {
+        const view = t.view;
+        switch (t.question) {
+            .turn_start => {
+                if (ran == null) {
+                    t.data.* = .{ .turn = undefined };
+                    r.read(turn_start_time, .{ .turn_id = view.binding.turn_id }, &t.data.turn);
+                    return .{ .round = .fields };
+                }
+                t.answer = .{ .turn_start = t.data.turn.created_at };
+            },
+            .prefix_seal => {
+                if (ran == null) {
+                    t.data.* = .{ .seal = undefined };
+                    queuePrefixSeal(r, view.binding, &t.data.seal);
+                    return .{ .round = .fields };
+                }
+                t.answer = .{ .prefix_seal = try decodePrefixSeal(t.data.seal.prefix_seal) };
+            },
+            .outputs_step => {
+                if (view.outputs_validated) {
+                    t.answer = .{ .outputs_step = true };
+                    return .{ .done = {} };
+                }
+                if (ran == null) {
+                    t.data.* = .{ .boundary = .{} };
+                    r.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &t.data.boundary);
+                    return .{ .round = .fields };
+                }
+                t.answer = .{ .outputs_step = try settleBoundary(view, &t.data.boundary) };
+            },
+            .tools => |tools| {
+                const page = view.page.?;
+                if (ran == null) {
+                    t.data.* = .{ .tools = undefined };
+                    page.queueTools(r, view, keysOf(view), &t.data.tools, tools.walk, tools.ordinal);
+                    return .{ .round = .fields };
+                }
+                page.tools_complete = page.tools_end < tool_batch;
+            },
+            .provider_tool => |out| {
+                if (ran == null) {
+                    t.data.* = .{ .provider = undefined };
+                    t.data.provider.row.name = &out.name;
+                    r.readInto(historical_provider_tool, .{ .set = view.tool_set_id, .ordinal = view.next_tool }, &t.data.provider.row, &t.data.provider.found);
+                    return .{ .round = .fields };
+                }
+                if (!t.data.provider.found.get()) return error.CorruptStore;
+                view.next_tool = t.data.provider.row.ordinal + 1;
+                out.owner = .provider;
+                t.answer = .provider_tool;
+            },
+            .content => |content| {
+                const window = &content.reader.window;
+                const bytes = content.destination;
+                if (ran == null) {
+                    t.data.* = .{ .content = undefined };
+                    if (try t.data.content.queue(window, content.start, bytes)) {
+                        const pending = t.data.content;
+                        try r.readRaw(@intCast(window.content_id), pending.start, pending.destination);
+                        return .{ .round = .window };
+                    }
+                } else try t.data.content.finish(window, content.start, bytes);
+                if (content.reader.textWitness()) |witness| try witness.verify(content.start, bytes);
+                t.answer = .{ .content = bytes.len };
+            },
+            .parts => {
+                if (ran == null) t.data.* = .{ .parts = .{} };
+                if (try t.data.parts.advance(r, view, ran)) |at| return .{ .round = at };
+            },
+            .tool_result => {
+                const page = view.page.?;
+                if (ran != null) page.results_complete = page.results_end < result_batch;
+                const result = bufferedResult(view) catch |err| switch (err) {
+                    error.PageRead => {
+                        t.data.* = .{ .results = undefined };
+                        page.queueResults(r, view, &t.data.results);
+                        return .{ .round = .results };
+                    },
+                    else => return err,
+                };
+                t.answer = .{ .tool_result = result };
+            },
+            .message_part => {
+                var read: MessageRead = .{};
+                if (ran == null) if (try read.queue(r, view)) |at| return .{ .round = at };
+                t.answer = .{ .message_part = read.progress };
+            },
+            .corrupt => return error.CorruptStore,
+            .entry, .settings, .record_seal => unreachable,
+        }
+        return .{ .done = {} };
+    }
+
+    pub fn failed(t: *PageQuery) void {
+        if (t.question == .tools) t.view.page.?.tools_walk = .{};
+    }
+
+    pub fn finish(t: *PageQuery) void {
+        t.view.finishRead(t.question, t.answer);
+    }
+};
+
+pub const PageUnit = struct {
+    at: usize,
+    question: RequestPage.Question,
+    unit: union(enum) {
+        settings: struct { run: transition.Run(SettingsQuery), t: SettingsQuery, scratch: SettingsQuery.Scratch },
+        entry: struct { run: transition.Run(EntryQuery), t: EntryQuery, batch: BatchRead },
+    },
+    pub fn init(slot: *PageUnit, self: *Store, page: *RequestPage, at: usize) ?store_core.SetItem {
+        const read: *RequestPage.Read = page.read.?;
+        std.debug.assert(read.answer == null);
+        const lane: *store_core.Lane = self.bindTo(&page.binding.session);
+        switch (read.question) {
+            .settings => |out| {
+                slot.* = .{ .at = at, .question = read.question, .unit = .{ .settings = undefined } };
+                const unit = &slot.unit.settings;
+                unit.t = .{ .view = page, .out = out, .selector = self.storedSelector(), .scratch = &unit.scratch };
+                return unit.run.readItem(lane, &unit.t);
+            },
+            .entry => |after| {
+                slot.* = .{ .at = at, .question = read.question, .unit = .{ .entry = undefined } };
+                const unit = &slot.unit.entry;
+                unit.t = .{ .view = page, .after = after, .batch = &unit.batch };
+                return unit.run.readItem(lane, &unit.t);
+            },
+            else => return null,
+        }
+    }
+    pub fn finish(slot: *PageUnit, page: *RequestPage, done: *const store_core.SetItem) !void {
+        const answer: anyerror!RequestPage.Answer = if (done.completion.lost()) error.StoreFenced else switch (slot.unit) {
+            .settings => |*unit| if (unit.run.answer) |_| RequestPage.Answer.settings else |err| err,
+            .entry => |*unit| if (unit.run.answer) |found| RequestPage.Answer{ .entry = .{ .ready = found } } else |err| err,
+        };
+        if (answer) |value| {
+            page.keepRead(.{ .question = slot.question, .answer = value });
+        } else |err| {
+            page.keepRead(.{ .question = slot.question });
+            return err;
+        }
+    }
+};
+
+pub noinline fn readPageSet(self: *Store, pages: []const *RequestPage, results: []anyerror!void) void {
+    const Slot = PageUnit;
     comptime std.debug.assert(@sizeOf(Slot) <= 4096);
     std.debug.assert(results.len == pages.len);
     var slots: [store_core.compiled_lanes]Slot = undefined;
     var set: [store_core.compiled_lanes]store_core.SetItem = undefined;
     var n: usize = 0;
     for (pages, results, 0..) |page, *result, at| {
-        const read: *RequestPage.Read = page.read.?;
-        std.debug.assert(read.answer == null);
         const lane: *store_core.Lane = self.bindTo(&page.binding.session);
         const taken: bool = for (set[0..n]) |earlier| {
             if (earlier.context == @as(*anyopaque, lane)) break true;
         } else false;
-        if (!taken) switch (read.question) {
-            .settings => |out| {
-                const slot: *Slot = &slots[n];
-                slot.* = .{ .at = at, .question = read.question, .unit = .{ .settings = undefined } };
-                const unit = &slot.unit.settings;
-                unit.t = .{ .view = page, .out = out, .selector = self.storedSelector(), .scratch = &unit.scratch };
-                set[n] = unit.run.readItem(lane, &unit.t);
-                n += 1;
-                continue;
-            },
-            .entry => |after| {
-                const slot: *Slot = &slots[n];
-                slot.* = .{ .at = at, .question = read.question, .unit = .{ .entry = undefined } };
-                const unit = &slot.unit.entry;
-                unit.t = .{ .view = page, .after = after, .batch = &unit.batch };
-                set[n] = unit.run.readItem(lane, &unit.t);
-                n += 1;
-                continue;
-            },
-            else => {},
+        if (!taken) if (slots[n].init(self, page, at)) |item| {
+            set[n] = item;
+            n += 1;
+            continue;
         };
         result.* = readPage(self, page);
     }
@@ -1199,17 +1326,7 @@ pub noinline fn readPageSet(self: *Store, pages: []const *RequestPage, results: 
     self.runReadSet(set[0..n]);
     for (slots[0..n], set[0..n]) |*slot, *done| {
         const page: *RequestPage = pages[slot.at];
-        const answer: anyerror!RequestPage.Answer = if (done.completion.lost()) error.StoreFenced else switch (slot.unit) {
-            .settings => |*unit| if (unit.run.answer) |_| RequestPage.Answer.settings else |err| err,
-            .entry => |*unit| if (unit.run.answer) |found| RequestPage.Answer{ .entry = .{ .ready = found } } else |err| err,
-        };
-        if (answer) |value| {
-            page.keepRead(.{ .question = slot.question, .answer = value });
-            results[slot.at] = {};
-        } else |err| {
-            page.keepRead(.{ .question = slot.question });
-            results[slot.at] = err;
-        }
+        results[slot.at] = slot.finish(page, done);
     }
 }
 
@@ -1219,31 +1336,23 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             try @call(.never_inline, readHistoricalSettings, .{ self, page, out });
             break :answer .settings;
         },
-        .outputs_step => .{ .outputs_step = try @call(.never_inline, validateHistoricalOutputsStep, .{ self, page }) },
         .entry => |after_position| .{ .entry = try @call(.never_inline, readHistoricalEntry, .{ self, page, after_position }) },
-        .parts => answer: {
-            try @call(.never_inline, readHistoricalParts, .{ self, page });
-            break :answer null;
-        },
-        .message_part => .{ .message_part = try @call(.never_inline, Store.readHistoricalMessagePart, .{ self, page }) },
-        .tool_result => .{ .tool_result = try @call(.never_inline, readHistoricalToolResult, .{ self, page }) },
-        .tools => |tools| answer: {
-            try @call(.never_inline, readTools, .{ self, page, tools.walk, tools.ordinal });
-            break :answer null;
-        },
-        .provider_tool => |out| answer: {
-            try @call(.never_inline, readProviderTool, .{ self, page, out });
-            break :answer .provider_tool;
-        },
-        .prefix_seal => try readAttemptField(self, page.binding, .prefix_seal),
-        .turn_start => try readAttemptField(self, page.binding, .turn_start),
         .record_seal => |*seal| answer: {
             try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, page.session_head.?, seal });
             break :answer .record_seal;
         },
-        .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self.bindTo(&page.binding.session), &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
-        .corrupt => return error.SessionDamaged,
+        else => try self.queue().run(readHistoricalQuestionHeld, self.bindTo(&page.binding.session), .{ page, question }),
     };
+}
+
+fn readHistoricalQuestionHeld(lane: *store_core.Lane, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
+    const entry = try store_core.enter(lane, .none);
+    defer entry.release();
+    var scratch: PageQuery.Scratch = undefined;
+    var query: PageQuery = .{ .view = page, .question = question, .data = &scratch };
+    try entry.finishRead(PageQuery, &query, transition.run(&entry, PageQuery, &query, .{}));
+    if (question == .content) lane.noteContentRead(query.answer.?.content);
+    return query.answer;
 }
 
 fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {
@@ -1258,48 +1367,12 @@ fn readHistoricalEntryHeld(lane: *store_core.Lane, view: *RequestPage, after_pos
     return .{ .ready = try entry.finishSessionRead(EntryQuery.Ordinary, transition.run(&entry, EntryQuery, &query, .{})) };
 }
 
-fn validateHistoricalOutputsStep(self: *Store, view: *RequestPage) !bool {
-    return self.queue().run(validateHistoricalOutputsStepHeld, self.bindTo(&view.binding.session), .{view});
-}
-
-fn validateHistoricalOutputsStepHeld(lane: *store_core.Lane, view: *RequestPage) !bool {
-    const entry = try store_core.enter(lane, .none);
-    defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    return entry.finishSessionRead(Ordinary.none, checkOutputsStep(&access, view));
-}
-
 const turn_start_time = rsql.Read(.{
     .sql = "SELECT created_at FROM turn WHERE turn_id=?1",
     .Args = struct { turn_id: u64 },
     .Row = struct { created_at: u64 },
     .cardinality = .one,
 });
-
-fn turnStartOf(a: *ReadAccess, binding: AttemptBinding) !u64 {
-    var row: turn_start_time.Row = undefined;
-    a.read(turn_start_time, .{ .turn_id = binding.turn_id }, &row);
-    try store_access.runAs(a, error.CorruptStore);
-    return row.created_at;
-}
-
-const AttemptField = enum { prefix_seal, turn_start };
-
-noinline fn readAttemptField(self: *Store, binding: AttemptBinding, field: AttemptField) !RequestPage.Answer {
-    return self.queue().run(readAttemptFieldHeld, self.bindTo(&binding.session), .{ binding, field });
-}
-
-fn readAttemptFieldHeld(lane: *store_core.Lane, binding: AttemptBinding, field: AttemptField) !RequestPage.Answer {
-    const entry = try store_core.enter(lane, .none);
-    defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    return switch (field) {
-        .prefix_seal => .{ .prefix_seal = try entry.finishSessionRead(Ordinary.none, prefixSealOf(&access, binding)) },
-        .turn_start => .{ .turn_start = try entry.finishSessionRead(Ordinary.none, turnStartOf(&access, binding)) },
-    };
-}
 
 const session_prefix_seal = rsql.Read(.{
     .loop_debt = true,
@@ -1309,9 +1382,13 @@ const session_prefix_seal = rsql.Read(.{
     .cardinality = .one,
 });
 
+fn queuePrefixSeal(a: anytype, binding: AttemptBinding, row: *session_prefix_seal.Row) void {
+    a.read(session_prefix_seal, .{ .operation = binding.operation_id }, row);
+}
+
 pub fn prefixSealOf(a: *ReadAccess, binding: AttemptBinding) !?PrefixSeal {
     var row: session_prefix_seal.Row = undefined;
-    a.read(session_prefix_seal, .{ .operation = binding.operation_id }, &row);
+    queuePrefixSeal(a, binding, &row);
     try store_access.runAs(a, error.CorruptStore);
     return decodePrefixSeal(row.prefix_seal);
 }
@@ -1535,14 +1612,6 @@ fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.
     };
     const declares: RequestPage.CurrentDeclares = .{ .after_previous = row.declares_after_previous, .alone = row.declares_alone, .previous_position = row.previous_position };
     view.current_declares = declares.of(declarationAnchor(keysOf(view)));
-}
-
-fn checkOutputsStep(a: *ReadAccess, view: *RequestPage) !bool {
-    if (view.outputs_validated) return true;
-    var first: reads_domain.First(output_boundary.Row) = .{};
-    a.readEach(output_boundary, .{ .operation = view.binding.operation_id }, 1, &first);
-    try store_access.runAs(a, error.CorruptStore);
-    return settleBoundary(view, &first);
 }
 
 fn settleBoundary(view: *RequestPage, first: *const reads_domain.First(output_boundary.Row)) !bool {
@@ -2367,7 +2436,7 @@ const Page = struct {
         }
     };
 
-    fn queueResults(page: *Page, a: *ReadAccess, view: *RequestPage, visitor: *Results) void {
+    fn queueResults(page: *Page, a: anytype, view: *RequestPage, visitor: *Results) void {
         page.results_prefetched = 0;
         page.results_end = 0;
         page.results_next = 0;
@@ -2528,36 +2597,77 @@ fn outputAt(view: *RequestPage, position: u64) error{CorruptStore}!HistoricalOut
     };
 }
 
-pub fn messagePartFrom(a: *ReadAccess, view: *RequestPage) !RequestPage.MessageProgress {
-    return switch (try view.message_cursor.?.value.step(a)) {
-        .raw, .certified => .pending,
-        .rows => rows: {
-            try store_access.runAs(a, error.CorruptStore);
-            break :rows .pending;
-        },
-        .done => .{ .ready = null },
-        .part => |part| ready: {
-            const value = view.page.?.messagePart();
-            value.* = .{
-                .kind = part.kind,
-                .content = .{ .view = view, .content_id = @intCast(part.content_id), .length = part.reference.length, .digest = part.reference.digest },
-            };
-            break :ready .{ .ready = value };
-        },
-    };
+const ContentRead = struct {
+    start: u64,
+    destination: []u8,
+
+    pub fn readRaw(read: *ContentRead, _: u64, start: u64, destination: []u8) error{PageRead}!void {
+        read.* = .{ .start = start, .destination = destination };
+        return error.PageRead;
+    }
+
+    fn queue(read: *ContentRead, window: *ContentWindow, start: u64, bytes: []u8) !bool {
+        if (window.prefetch) |cache| if (bytes.len > cache.len) {
+            read.* = .{ .start = start, .destination = bytes };
+            return true;
+        };
+        window.readHeld(read, start, bytes) catch |err| switch (err) {
+            error.PageRead => return true,
+            else => return err,
+        };
+        return false;
+    }
+
+    fn finish(read: ContentRead, window: *ContentWindow, start: u64, bytes: []u8) !void {
+        if (window.prefetch) |cache| if (read.destination.ptr == cache.ptr) {
+            window.recordPrefetch(read.start, read.destination.len);
+            const remaining = bytes[@intCast(read.start - start)..];
+            @memcpy(remaining, read.destination[0..remaining.len]);
+        };
+        try window.verifyRange(start, bytes);
+    }
+};
+
+test "historical content verifies the whole range across a prefetch boundary" {
+    const source = "abcdefghij";
+    var cache: [6]u8 = undefined;
+    var bytes: [4]u8 = undefined;
+    for ([_]bool{ false, true }) |damage| {
+        var window: ContentWindow = .of(1, .{ .length = source.len, .digest = content_string.digest(source) }, .request);
+        window.prefetch = &cache;
+        var read: ContentRead = undefined;
+        try std.testing.expect(try read.queue(&window, 0, &bytes));
+        @memcpy(read.destination, source[0..6]);
+        try read.finish(&window, 0, &bytes);
+        try std.testing.expectEqualStrings("abcd", &bytes);
+        if (damage) cache[5] = 'X';
+        try std.testing.expect(try read.queue(&window, 4, &bytes));
+        @memcpy(read.destination, source[6..]);
+        try read.finish(&window, 4, &bytes);
+        if (damage) {
+            try std.testing.expectError(error.CorruptStore, read.queue(&window, 8, bytes[0..2]));
+        } else {
+            try std.testing.expectEqualStrings("efgh", &bytes);
+            try std.testing.expect(!try read.queue(&window, 8, bytes[0..2]));
+            try std.testing.expectEqualStrings("ij", bytes[0..2]);
+        }
+    }
 }
 
-fn readHistoricalParts(self: *Store, view: *RequestPage) !void {
-    return self.queue().run(readHistoricalPartsHeld, self.bindTo(&view.binding.session), .{view});
-}
+const MessageRead = struct {
+    progress: RequestPage.MessageProgress = .pending,
 
-fn readHistoricalPartsHeld(lane: *store_core.Lane, view: *RequestPage) !void {
-    const entry = try store_core.enter(lane, .none);
-    defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    return entry.finishSessionRead(Ordinary.none, partsFrom(&access, view));
-}
+    fn queue(read: *MessageRead, a: anytype, view: *RequestPage) !?PageQuery.rounds.At {
+        switch (try view.message_cursor.?.value.step(a)) {
+            .rows => return .fields,
+            .raw => return .window,
+            .certified => {},
+            .done => read.progress = .{ .ready = null },
+            .part => |part| read.progress = view.keepMessagePart(part),
+        }
+        return null;
+    }
+};
 
 fn appendParts(page: *Page, position: u64, first: u64, count: u64, bytes: []const u8) error{CorruptStore}!void {
     var buffer: [packed_parts.capacity]packed_parts.Part = undefined;
@@ -2570,46 +2680,55 @@ fn appendParts(page: *Page, position: u64, first: u64, count: u64, bytes: []cons
     page.parts_end += records.len;
 }
 
-fn partsFrom(a: *ReadAccess, view: *RequestPage) !void {
-    const cursor = &view.output_parts.?;
-    const page = view.page.?;
-    page.parts_next = 0;
-    page.parts_end = 0;
-    errdefer page.parts_end = 0;
-    if (cursor.next == 0) {
-        for (page.items[0..page.items_end]) |*item| {
-            const position = item.session_position.get();
-            if (position < cursor.position or item.part_count == 0) continue;
-            if (@min(item.part_count, packed_parts.capacity) > Page.part_batch - page.parts_end) break;
-            const bytes = if (item.item_parts) |*value| value.slice() else break;
-            const first = page.parts_end;
-            appendParts(page, position, 0, item.part_count, bytes) catch break;
-            try item.leadingReferences(page.parts[first..page.parts_end]);
-            if (item.part_count > packed_parts.capacity) break;
+const PartRead = struct {
+    args: part_content.Args = undefined,
+    visitor: Page.PartContent = undefined,
+
+    fn advance(self: *PartRead, a: anytype, view: *RequestPage, ran: ?PageQuery.rounds.At) !?PageQuery.rounds.At {
+        const cursor = &view.output_parts.?;
+        const page = view.page.?;
+        if (ran == .parts) {
+            if (self.visitor.damaged) return error.CorruptStore;
+            return null;
         }
-        if (page.parts_end == 0 or page.parts[0].position != cursor.position) return error.CorruptStore;
-    } else {
-        const row = page.decoded(overflow_page.Row);
-        const first = if (cursor.next == packed_parts.capacity) 0 else cursor.next - packed_parts.capacity + 1;
-        a.read(overflow_page, .{ .operation = cursor.operation_id, .item = cursor.item_ordinal, .first = first }, row);
-        try store_access.runAs(a, error.CorruptStore);
-        if (row.first_ordinal != cursor.next) return error.CorruptStore;
-        try appendParts(page, cursor.position, cursor.next, cursor.count, row.item_parts.slice());
+        page.parts_next = 0;
+        page.parts_end = 0;
+        errdefer page.parts_end = 0;
+        if (cursor.next == 0) {
+            for (page.items[0..page.items_end]) |*item| {
+                const position = item.session_position.get();
+                if (position < cursor.position or item.part_count == 0) continue;
+                if (@min(item.part_count, packed_parts.capacity) > Page.part_batch - page.parts_end) break;
+                const bytes = if (item.item_parts) |*value| value.slice() else break;
+                const first = page.parts_end;
+                appendParts(page, position, 0, item.part_count, bytes) catch break;
+                try item.leadingReferences(page.parts[first..page.parts_end]);
+                if (item.part_count > packed_parts.capacity) break;
+            }
+            if (page.parts_end == 0 or page.parts[0].position != cursor.position) return error.CorruptStore;
+        } else {
+            const row = page.decoded(overflow_page.Row);
+            const first = if (cursor.next == packed_parts.capacity) 0 else cursor.next - packed_parts.capacity + 1;
+            if (ran == null) {
+                a.read(overflow_page, .{ .operation = cursor.operation_id, .item = cursor.item_ordinal, .first = first }, row);
+                return .overflow;
+            }
+            if (row.first_ordinal != cursor.next) return error.CorruptStore;
+            try appendParts(page, cursor.position, cursor.next, cursor.count, row.item_parts.slice());
+        }
+        if (view.inline_readers == 0) page.shelve(.batch, page.entry_bytes_count);
+        for (page.parts[0..page.parts_end]) |*part| {
+            if (!part.known(page.empty_bag_id)) break;
+        } else return null;
+        inline for (@typeInfo(part_content.Args).@"struct".field_names, 0..) |name, index| {
+            const record = &page.parts[@min(index / 2, page.parts_end - 1)].record;
+            @field(self.args, name) = if (index % 2 == 0) record.extras_content_id else record.text_content_id orelse record.extras_content_id;
+        }
+        self.visitor = .{ .page = page, .decoded = page.decoded(part_content.Row) };
+        a.readEachFrom(part_content, &self.args, part_ids, &self.visitor);
+        return .parts;
     }
-    if (view.inline_readers == 0) page.shelve(.batch, page.entry_bytes_count);
-    for (page.parts[0..page.parts_end]) |*part| {
-        if (!part.known(page.empty_bag_id)) break;
-    } else return;
-    var args: part_content.Args = undefined;
-    inline for (@typeInfo(part_content.Args).@"struct".field_names, 0..) |name, index| {
-        const record = &page.parts[@min(index / 2, page.parts_end - 1)].record;
-        @field(args, name) = if (index % 2 == 0) record.extras_content_id else record.text_content_id orelse record.extras_content_id;
-    }
-    var visitor: Page.PartContent = .{ .page = page, .decoded = page.decoded(part_content.Row) };
-    a.readEachFrom(part_content, &args, part_ids, &visitor);
-    try store_access.runAs(a, error.HistoricalEntryReadFailed);
-    if (visitor.damaged) return error.CorruptStore;
-}
+};
 
 fn nextPart(view: *RequestPage) error{CorruptStore}!?HistoricalPart {
     const cursor = &view.output_parts.?;
@@ -2662,24 +2781,6 @@ fn partFits(item: OutputItemKind, array: output_format.PartArray, kind: output_f
     };
 }
 
-fn readHistoricalToolResult(
-    self: *Store,
-    view: *RequestPage,
-) !?HistoricalToolResult {
-    return self.queue().run(readHistoricalToolResultHeld, self.bindTo(&view.binding.session), .{view});
-}
-
-fn readHistoricalToolResultHeld(
-    lane: *store_core.Lane,
-    view: *RequestPage,
-) !?HistoricalToolResult {
-    const entry = try store_core.enter(lane, .none);
-    defer entry.release();
-    var access: ReadAccess = .open(&entry);
-    defer access.deinit();
-    return entry.finishSessionRead(Ordinary.none, nextGroupResult(&access, view));
-}
-
 const output_reference = rules.render(tool_fulfillment.content("tool_call", "action"));
 
 const served_consistent_sql = "coalesce(item.call_name_content_id=tool_call.name_content_id AND item.call_id_content_id=tool_call.call_id_content_id " ++
@@ -2726,16 +2827,11 @@ const group_results = rsql.Read(.{
     .cardinality = .each,
 });
 
-fn nextGroupResult(a: *ReadAccess, view: *RequestPage) !?HistoricalToolResult {
+fn bufferedResult(view: *RequestPage) !?HistoricalToolResult {
     std.debug.assert(view.active_tool_group_source_id != null);
     const page = view.page.?;
     while (true) {
-        if (page.results_next == page.results_end and !page.results_complete) {
-            var results: Page.Results = undefined;
-            page.queueResults(a, view, &results);
-            try store_access.runAs(a, error.HistoricalEntryReadFailed);
-            page.results_complete = page.results_end < result_batch;
-        }
+        if (page.results_next == page.results_end and !page.results_complete) return error.PageRead;
         if (page.results_next == page.results_end) {
             const read = if (view.active_tool_group_item) |last| last + 1 else 0;
             if (view.active_tool_group_count == 0 or read != view.active_tool_group_items) return error.CorruptStore;

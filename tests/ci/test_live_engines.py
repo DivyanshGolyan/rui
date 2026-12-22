@@ -1,4 +1,6 @@
 import os
+import subprocess
+from contextlib import redirect_stdout
 import fcntl
 from pathlib import Path
 import re
@@ -38,6 +40,29 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(len(launch), 1, launch)
         self.assertIn('store_shards.py" "$unit_mode" "$test_binary"', launch[0])
         self.assertIn('"$directory/host_process.py" exec', launch[0])
+
+    def test_unit_mysql_wait_receives_every_startup_outcome(self):
+        for outcome, code in ((("3401", "/ca.crt"), 0), (subprocess.CalledProcessError(42, "docker"), 42),
+                              (SystemExit("server exited"), 1), (host_process.WaitTimeout("not ready"), 1)):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root:
+                status = Path(root, "status")
+                github_env = Path(root, "env")
+                start = ["start", "db", root, str(status)]
+                wait = ["wait", "db", str(status)]
+                with patch.object(mysql_server, "start_tls", side_effect=[outcome]):
+                    if isinstance(outcome, (SystemExit, host_process.WaitTimeout)):
+                        with self.assertRaises(type(outcome)):
+                            mysql_server.main(start, "password")
+                    else:
+                        self.assertEqual(code, mysql_server.main(start, "password"))
+                self.assertTrue(status.is_file())
+                if code:
+                    with self.assertRaisesRegex(SystemExit, f"start exited {code}$"):
+                        mysql_server.main(wait, "", github_env)
+                    self.assertFalse(github_env.exists())
+                else:
+                    self.assertEqual(0, mysql_server.main(wait, "", github_env))
+                    self.assertEqual(github_env.read_text().splitlines(), ["RUI_TEST_MYSQL_PORT=3401", "RUI_TEST_MYSQL_CA=/ca.crt"])
 
     def test_the_fixture_boundary_keeps_every_live_engine_variable(self):
         environ = {name: f"value of {name}" for name in live_engines.VARIABLES}
@@ -203,7 +228,7 @@ class ExportTest(unittest.TestCase):
 
 class VerifyTest(unittest.TestCase):
     def verify_at(self, path):
-        with patch("builtins.print"):
+        with redirect_stdout(None):
             return live_engines.verify_mysql({live_engines.MYSQL_RECORD: str(path)})
 
     def verify(self, record):

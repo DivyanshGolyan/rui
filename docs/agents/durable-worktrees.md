@@ -4,11 +4,11 @@ Use a directory on a persistent volume for the source clone, linked worktrees, a
 
 ## Create a worktree under a persistent root
 
-From an existing Rui checkout on a persistent volume, run these commands in a shell. Choose a fresh name for each lane. The example uses `origin/main` from the checkout's `origin` remote and puts the worktree and evidence in sibling directories under a dedicated root in your home directory.
+From an existing Rui checkout on a persistent volume, run these commands in a shell. Name each branch after its work, as in `fix-thinking-timer`. The example uses `origin/main` from the checkout's `origin` remote and puts the worktree and evidence in sibling directories under a dedicated root in your home directory.
 
 ```sh
-lane=$(mktemp -d "$HOME/rui-work.XXXXXXXX") &&
-branch="work/${lane##*/}" &&
+branch=fix-thinking-timer && lane="$HOME/rui-work/$branch" &&
+mkdir -p "$HOME/rui-work" && mkdir "$lane" &&
 git fetch origin main &&
 git worktree add -b "$branch" "$lane/tree" origin/main &&
 mkdir "$lane/evidence" &&

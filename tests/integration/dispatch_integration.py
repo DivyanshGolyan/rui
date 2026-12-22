@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import resource
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -15,16 +16,17 @@ import tempfile
 import threading
 import time
 
+import bash_fixture
 import host_process
 from host_process import HostDiagnostics, PauseGate, PeerCensus, ReleaseGate, canonical_fixture_root, dispose_all, fixture_workspace, preserve_failure_metadata, retain_failure_state, stop_process, wait_for_execution_release
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 from model_fixture import (
-    ROOT, RUI, MODEL_CONTEXT_PARTS, FailureEndpoint, ResponseSpec, SuccessEndpoint,
+    ROOT, RUI, BACKGROUND_RECEIPT_NOTE, MODEL_CONTEXT_PARTS, FailureEndpoint, ResponseSpec, SuccessEndpoint,
     assert_model_cleanup_census, classification_population, command,
     completed_observation, configure, configure_lost_reply, crash_host,
     encode_sse, finish_command, message, message_lost_reply,
     model_instructions, request_system_prompt, observe, read_action, read_result, retry_message,
-    sse_answer, sse_many, sse_tool_calls, start_command, start_host, stop_host,
+    sse_answer, sse_many, sse_tool_calls, start_command, start_host, stop_host, stop_host_cleanly,
     wait_for, wait_for_result_release, wait_model_cleanup,
 )
 from model_fixture import dispose_dispatch, stop_endpoint
@@ -149,9 +151,8 @@ def failed_response_export_case(state, processes, endpoints):
     incomplete = encode_sse([{"type": "response.incomplete", "response": {"status": "incomplete"}}], done=False)
     binary = bytes(range(256)) * 1025 + b"\x00\xfftail\r\n"
     endpoint = SuccessEndpoint([incomplete, ResponseSpec(binary, {}, status=400)], chunk_sizes=(65536,))
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
+    endpoints.append(endpoint)
+    endpoint.start()
     store = state / "failed-response-export"
     host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
     processes.append(host)
@@ -161,7 +162,7 @@ def failed_response_export_case(state, processes, endpoints):
         message(state, store, f"export-{label}", session, label)
         result = wait_for(lambda: (value := observe(store, f"export-{label}")).get("result") and value, label)
         assert result["result"]["code"] == code, result
-    stop_host(host)
+    stop_host_cleanly(host)
     processes.remove(host)
     records = failed_response_records(store)
     assert len(records) == 2 and [body for _, body in records] == [incomplete, binary], records
@@ -320,9 +321,8 @@ def empty_response_retention_case(state, processes, endpoints, status):
     nonempty = ResponseSpec(body, {"X-Request-Id": "nonempty-control"}, status=400)
     empty_attempts = 1 if status == 400 else 4
     endpoint = SuccessEndpoint([*[empty] * empty_attempts, nonempty, *[empty] * empty_attempts, nonempty])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
+    endpoints.append(endpoint)
+    endpoint.start()
     host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
     processes.append(host)
     session = configure(state, store, label + "-config", None, "gpt-6-sol")
@@ -408,9 +408,8 @@ def compaction_cases(state, processes, endpoints, releases):
 
     def endpoint_for(responses):
         endpoint = SuccessEndpoint(responses)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         return endpoint, f"http://127.0.0.1:{endpoint.server_port}/responses"
 
     def patch(store, session, key, *flags):
@@ -499,7 +498,7 @@ def compaction_cases(state, processes, endpoints, releases):
         assert request_system_prompt(restarted) == address, restarted
         execution = wait_for(lambda: (value := command("session", "inspect", "--store", store, "--session", session)["execution"])["custody_occupied"] == "0" and value, "compaction custody release")
         assert execution["scratch_used_bytes"] == "0" and not execution["dispatch_fenced"], execution
-        stop_host(host)
+        stop_host_cleanly(host)
         processes.remove(host)
         with sqlite3.connect(store / "rui.sqlite3") as database:
             database.execute("DELETE FROM conversation_entry WHERE source_operation_id=(SELECT max(operation_id) FROM model_call) AND source_item_ordinal=0")
@@ -585,7 +584,119 @@ def compaction_cases(state, processes, endpoints, releases):
     stop_endpoint(endpoint, endpoints)
 
 
-def host_compaction_case(state, processes, endpoints):
+def start_switch_host(store, responses, processes, endpoints):
+    endpoint = SuccessEndpoint(responses)
+    endpoints.append(endpoint)
+    endpoint.start()
+    base = f"http://127.0.0.1:{endpoint.server_port}"
+    connections = [
+        {"name": name, "label": name, "base_url": base + "/v1", "credential": {"kind": "none"},
+         "headers": [], "refusals": [], "assign": [], "models": {"list": listing},
+         "formats": [{"family": family, "dialect": dialect, "web_search": False}]}
+        for name, family, dialect, listing in (
+            ("chat", "chat_completions", "openai-chat-completions/1", "catalog"),
+            ("messages", "messages", "anthropic-messages/1", "anthropic"),
+        )
+    ]
+    host = start_host(store, base + "/responses", "--set", "connections=" + json.dumps(connections))
+    processes.append(host)
+    return host, endpoint
+
+
+def chat_answer():
+    return encode_sse([{"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": "chat-model",
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "answered on Chat"}, "finish_reason": "stop"}]}])
+
+
+def assert_bash_continuation(endpoint, name, path, args, background_action):
+    assert endpoint.paths == ["/responses", path], endpoint.paths
+    request = json.loads(endpoint.requests[1])
+    assert request["model"] == f"{name}-model" and "input" not in request, request
+    rows = [row for row in request["messages"] if row["role"] != "system"]
+    first, assistant, response, *later = rows
+    original = history(json.loads(endpoint.requests[0])["input"])
+    texts = [part["text"] for item in original if item.get("role") in ("developer", "user") for part in item["content"]]
+    assert texts[-1] == "check the ledger", texts
+    assert first == {"role": "user", "content": [{"type": "text", "text": text} for text in texts]}, first
+    assert assistant["role"] == "assistant", assistant
+    if name == "messages":
+        assert assistant["content"] == [{"type": "tool_use", "id": "ledger-call", "name": "bash", "input": args}], assistant
+        assert response["role"] == "user" and not later, rows
+        output, *followup = response["content"]
+        assert output["type"] == "tool_result" and output["tool_use_id"] == "ledger-call", output
+    else:
+        call, = assistant["tool_calls"]
+        assert call["type"] == "function" and call["id"] == "ledger-call", call
+        assert call["function"]["name"] == "bash" and json.loads(call["function"]["arguments"]) == args, call
+        output = response
+        assert output["role"] == "tool" and output["tool_call_id"] == "ledger-call", output
+        assert [row["role"] for row in later] == ([] if background_action is None else ["user"]), later
+        followup = later[0]["content"] if later else []
+    result = "Bash succeeded. Exit code: 0.\nstdout:\nledger-result"
+    if background_action is None:
+        assert output["content"] == result and not followup, response
+    else:
+        assert json.loads(output["content"]) == {
+            "action": background_action, "execution": "background", "accepted": True, "note": BACKGROUND_RECEIPT_NOTE,
+        }, output
+        assert followup == [
+            {"type": "text", "text": "next question"},
+            {"type": "text", "text": f"[Rui: background Action {background_action} reached its final Resolution. The result follows.]\n"},
+            {"type": "text", "text": result},
+        ], followup
+
+
+def tool_continuation_cases(state, processes, endpoints, releases):
+    messages = encode_sse([
+        {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "messages-model",
+            "content": [], "stop_reason": None, "usage": {"input_tokens": 10, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "answered on Messages"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 1}},
+        {"type": "message_stop"},
+    ], done=False)
+    for name, path, answer, expected in (
+        ("messages", "/v1/messages", messages, b"answered on Messages"),
+        ("chat", "/v1/chat/completions", chat_answer(), b"answered on Chat"),
+    ):
+        for queued in (False, True):
+            case = state / f"switch-{name}-{queued}"
+            case.mkdir(mode=0o700)
+            store = case / "store"
+            gate = ReleaseGate(case / "release")
+            releases.append(gate.release)
+            started = case / "started"
+            cmd = f'{{ : > {shlex.quote(str(started))}; IFS= read -r result && printf %s "$result"; }} < {shlex.quote(str(gate.path))}'
+            args = {"cmd": cmd, "timeout_ms": None, "description": "Read the ledger result"}
+            calls = sse_tool_calls("ledger", [("bash", "ledger-call", json.dumps(args))])
+            host, endpoint = start_switch_host(store, [calls, answer], processes, endpoints)
+            session = bash_fixture.configure(case, store, "configure", permission="bypass")
+            message(case, store, "running", session, "check the ledger")
+            wait_for(started.exists, "Bash waiting for the ledger result")
+            background_action = None
+            if queued:
+                background_action = bash_fixture.action_for(store, session)["action"]
+                message(case, store, "queued", session, "next question")
+                assert observe(store, "queued")["state"] == "queued"
+            result = command("session", "configure", "--store", store, "--record", case / "switch.json",
+                             "--session", session, "--key", "switch", "--connection", name, "--model", f"{name}-model")
+            assert result["answer"]["status"] == "accepted", result
+            assert endpoint.paths == ["/responses"], endpoint.paths
+            gate.assert_held()
+            os.write(gate.fd, b"ledger-result\n")
+            gate.release()
+            wait_for(lambda: len(endpoint.requests) >= 2, f"Bash continuation on {name}, queued={queued}")
+            assert_bash_continuation(endpoint, name, path, args, background_action)
+            for key in (["running", "queued"] if queued else ["running"]):
+                wait_for(lambda: completed_observation(store, key), key)
+                assert read_result(store, key) == expected
+            stop_host(host)
+            processes.remove(host)
+            stop_endpoint(endpoint, endpoints)
+
+
+def host_compaction_case(state, processes, endpoints, releases):
     overflow = encode_sse([{"type": "response.failed", "response": {
         "status": "failed", "error": {"code": "context_length_exceeded"},
     }}], done=False)
@@ -600,14 +711,15 @@ def host_compaction_case(state, processes, endpoints):
     covered, _, _ = sse_answer("host-covered", "host-covered-r", "host-covered-m", "covered answer")
     recovered, _, _ = sse_answer("host-recovered", "host-r", "host-m", "recovered answer")
     switched, _, _ = sse_answer("host-switched", "host-r2", "host-m2", "answer on the new model")
-    endpoint = SuccessEndpoint([covered, overflow, summary, recovered, switched])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
-    url = f"http://127.0.0.1:{endpoint.server_port}/responses"
+    release = threading.Event()
+    releases.append(release.set)
+    args = {"cmd": "printf ledger-result", "timeout_ms": None, "description": "Print the ledger result"}
+    calls = sse_tool_calls("ledger", [("bash", "ledger-call", json.dumps(args))])
+    running = sse_answer("running", "running-r", "running-m", "finished on Responses")[0]
+    back = sse_answer("back", "back-r", "back-m", "back on Responses")[0]
     store = state / "compaction-host-written"
-    host = start_host(store, url)
-    processes.append(host)
+    responses = [covered, overflow, summary, recovered, switched, calls, (running, release), chat_answer(), back]
+    host, endpoint = start_switch_host(store, responses, processes, endpoints)
     session = configure(state, store, "host-config", None, "gpt-6-sol")
     instructions = state / "host-compaction-instructions.txt"
     instructions.write_text("Keep every ledger number.")
@@ -641,11 +753,56 @@ def host_compaction_case(state, processes, endpoints):
     after = json.loads(endpoint.requests[4])
     assert after["model"] == "gpt-6.1-sol", after
     assert summary_text in texts(after, "assistant") and "covered answer" not in texts(after, "assistant"), after
+
+    def change(key, *args):
+        result = command("session", "configure", "--store", store, "--record", state / f"{key}.json",
+                         "--session", session, "--key", key, *args)
+        assert result["answer"]["status"] == "accepted", result
+
+    change("allow-bash", "--permission-mode", "bypass")
+    message(state, store, "running", session, "check the ledger")
+    wait_for(lambda: len(endpoint.requests) == 7, "Responses continuation after Bash")
+    continuation = history(json.loads(endpoint.requests[6])["input"])
+    output, = [item for item in continuation if item.get("type") == "function_call_output"]
+    assert output["call_id"] == "ledger-call" and "ledger-result" in output["output"], output
+    message(state, store, "queued", session, "next question")
+    assert observe(store, "queued")["state"] == "queued"
+    change("to-chat", "--connection", "chat", "--model", "chat-model")
+    release.set()
+    for key in ("running", "queued"):
+        wait_for(lambda: completed_observation(store, key), key)
+        assert read_result(store, key) == b"answered on Chat"
+    assert endpoint.paths[6:] == ["/responses", "/v1/chat/completions"], endpoint.paths
+    request = json.loads(endpoint.requests[7])
+    assert request["model"] == "chat-model" and "input" not in request, request
+    rows = request["messages"]
+    answers = [part["text"] for row in rows if row["role"] == "assistant" for part in row.get("content") or []]
+    assert summary_text in answers and "covered answer" not in answers, rows
+    assert "finished on Responses" in answers, rows
+    assert [part["text"] for row in rows if row["role"] == "user" for part in row["content"]][-2:] == ["check the ledger", "next question"], rows
+    call, = [call for row in rows for call in row.get("tool_calls", [])]
+    assert call["function"]["name"] == "bash" and json.loads(call["function"]["arguments"]) == args, call
+    assert [row for row in rows if row["role"] == "tool"] == [{"role": "tool", "tool_call_id": call["id"], "content": output["output"]}], rows
+
+    change("back-to-responses", "--connection", "codex", "--model", "gpt-6.1-sol")
+    message(state, store, "back", session, "one more")
+    wait_for(lambda: completed_observation(store, "back"), "answer after switching back")
+    assert read_result(store, "back") == b"back on Responses"
+    assert endpoint.paths[8:] == ["/responses"], endpoint.paths
+    returned = json.loads(endpoint.requests[8])
+    assert returned["model"] == "gpt-6.1-sol" and "answered on Chat" in texts(returned, "assistant"), returned
+    assert summary_text in texts(returned, "assistant") and user_texts(returned)[-1] == "one more", returned
     stop_host(host)
     processes.remove(host)
     with sqlite3.connect(store / "rui.sqlite3") as database:
-        assert database.execute("SELECT purpose,resolution_code FROM model_call ORDER BY operation_id").fetchall() == [
-            (0, "answer"), (0, "context_overflow"), (1, "compacted"), (0, "answer"), (0, "answer")]
+        outcomes = database.execute("SELECT purpose,resolution_code FROM model_call ORDER BY operation_id").fetchall()
+        assert outcomes == [
+            (0, "answer"), (0, "context_overflow"), (1, "compacted"), (0, "answer"), (0, "answer"),
+            (0, "tool_proposals"), (0, "answer"), (0, "answer"), (0, "answer")], outcomes
+        assert database.execute(
+            "SELECT r.codec FROM model_call c JOIN session_revision r ON r.session_ref=c.session_ref "
+            "AND r.revision=c.settings_revision ORDER BY c.operation_id"
+        ).fetchall() == [("openai-responses/2",)] * 7 + [("openai-chat-completions/1",), ("openai-responses/2",)]
     stop_endpoint(endpoint, endpoints)
 
 
@@ -660,9 +817,8 @@ def http_quota_cases(state, processes, endpoints):
             ResponseSpec(body, {"X-Request-Id": request_id, "Retry-After": "0"}, 429)
             for _ in range(4)
         ])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         store = state / provider_code
         host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
                           "--test-retry-waits-ms", "1,1,1")
@@ -702,9 +858,8 @@ def http_quota_cases(state, processes, endpoints):
         ResponseSpec(b'{"error":{"code":"rate_limit_exceeded","resets_at":1800000123}}', {}, 429),
         answer,
     ])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
+    endpoints.append(endpoint)
+    endpoint.start()
     store = state / "rate-limit-control"
     host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
                       "--test-retry-waits-ms", "1,1,1")
@@ -722,9 +877,8 @@ def http_quota_cases(state, processes, endpoints):
         (503, {"code": "cyber_policy", "message": "Flagged."}, "provider_policy", "cyber_policy: Flagged."),
     ):
         endpoint = SuccessEndpoint([ResponseSpec(json.dumps({"error": error}).encode(), {}, status) for _ in range(4)])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         store = state / f"refusal-{status}"
         host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
                           "--test-retry-waits-ms", "1,1,1")
@@ -763,9 +917,8 @@ def failure_correlation_cases(state, processes, endpoints, selected="all"):
             ResponseSpec(body, {"X-Request-Id": value} if value else {}, status)
             for value in request_ids
         ])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         store = state / identity
         flags = ["--test-phase-trace", "--test-retry-waits-ms", "1,1,1"]
         if schema:
@@ -828,9 +981,8 @@ def empty_answer_cases(state, processes, endpoints):
         reasoning.pop("created_by")
         items.extend((reasoning, item))
     endpoint = SuccessEndpoint(bodies)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
+    endpoints.append(endpoint)
+    endpoint.start()
     store = state / label
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     host = start_host(store, url)
@@ -881,9 +1033,8 @@ def stream_failure_cases(state, processes, endpoints):
     ]
     for label, bodies, code, attempts in cases:
         endpoint = SuccessEndpoint(bodies)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         store = state / ("stream-" + label)
         host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         processes.append(host)
@@ -941,9 +1092,8 @@ def refusal_cases(state, processes, endpoints):
     ]
     body = encode_sse(events)
     endpoint = SuccessEndpoint([body, sse_answer(label + "-next", "reason", "next", "Next answer")[0]])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
+    endpoints.append(endpoint)
+    endpoint.start()
     store = state / label
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     host = start_host(store, url)
@@ -1002,9 +1152,8 @@ def sse_framing_cases(state, processes, endpoints):
         body += b"\r\n".join(b"data: " + line for line in event.split(b"\n")) + b"\r\n\r\n"
     body += terminal + b"data:[DONE]\r\r"
     endpoint = SuccessEndpoint([body, sse_answer("next", "r2", "m2", "Next")[0]])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
+    endpoints.append(endpoint)
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     store = state / "sse-framing"
     host = start_host(store, url)
@@ -1039,9 +1188,8 @@ def sse_framing_cases(state, processes, endpoints):
         prefix = b": raw-only prefix\nfuture: ignored\n" + notification
         rejected_body = prefix + b"data: " + event + b"\n\n"
         endpoint = SuccessEndpoint([rejected_body])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         store = state / f"sse-{label}"
         host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         processes.append(host)
@@ -1104,9 +1252,8 @@ def phased_message_cases(state, processes, endpoints):
                    text_item("tail", "After final commentary", nonfinal)]
     endpoint = SuccessEndpoint([response("tools", first_items), response("answer", final_items),
                                 response("later", later_items)])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
+    endpoints.append(endpoint)
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     host = start_host(store, url)
     processes.append(host)
@@ -1181,9 +1328,8 @@ def phased_message_cases(state, processes, endpoints):
                  text_item("bad-final-one", "First final", "final_answer"),
                  text_item("bad-final-two", "Second final", "final_answer")]
     endpoint = SuccessEndpoint([response("duplicate-finals", bad_items)])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints[endpoint] = thread
-    thread.start()
+    endpoints.append(endpoint)
+    endpoint.start()
     store = state / "duplicate-finals-store"
     host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
     processes.append(host)
@@ -1222,9 +1368,8 @@ def held_message_denial_cases(state, processes, endpoints):
             sse_tool_calls(f"{label}-tools", calls),
             sse_answer(f"{label}-answer", f"{label}-reasoning", f"{label}-message", "Understood")[0],
         ])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         host = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         processes.append(host)
         session = configure(state, store, f"{label}-held-config", None, "gpt-6-sol")
@@ -1280,9 +1425,8 @@ def read_image_cases(state, processes, endpoints):
             sse_answer("image-answer", "image-reasoning", "image-message", "Image received")[0],
             sse_answer("replay-answer", "replay-reasoning", "replay-message", "Image replayed")[0],
         ])
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         store = workspace / "store"
         url = f"http://127.0.0.1:{endpoint.server_port}/responses"
         host = start_host(store, url)
@@ -1351,9 +1495,8 @@ def builtin_instruction_cases(state, processes, endpoints, releases):
 
     def endpoint_for(responses):
         endpoint = SuccessEndpoint(responses)
-        thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        endpoints[endpoint] = thread
-        thread.start()
+        endpoints.append(endpoint)
+        endpoint.start()
         return endpoint, f"http://127.0.0.1:{endpoint.server_port}/responses"
 
     def config(store, key, model, provider="codex", session=None, instructions=baseline):
@@ -1553,17 +1696,13 @@ def failed_response_retention_cases(state, endpoint, processes):
 def main(mode="all", correlation_case="all"):
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-dispatch."))
     endpoint = FailureEndpoint()
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     url = f"http://127.0.0.1:{endpoint.server_port}/responses"
     processes = []
-    endpoints = {endpoint: endpoint_thread}
+    endpoints = [endpoint]
     releases = [endpoint.release.set]
     success_endpoint = None
-    success_thread = None
     proposal_endpoint = None
-    proposal_thread = None
     continuation_endpoint = None
-    continuation_thread = None
     proposal_milestones = None
     proposal_gate_keeper = None
     continuation_diagnostics = None
@@ -1610,7 +1749,7 @@ def main(mode="all", correlation_case="all"):
                 completed = True
                 return
         if mode == "failed-response-retention":
-            endpoint_thread.start()
+            endpoint.start()
             failed_response_retention_cases(state, endpoint, processes)
             completed = True
             return
@@ -1625,7 +1764,8 @@ def main(mode="all", correlation_case="all"):
                 completed = True
                 return
         if independent or mode == "host-compaction":
-            host_compaction_case(state, processes, endpoints)
+            host_compaction_case(state, processes, endpoints, releases)
+            tool_continuation_cases(state, processes, endpoints, releases)
             if mode == "host-compaction":
                 completed = True
                 return
@@ -1636,7 +1776,7 @@ def main(mode="all", correlation_case="all"):
             return
         for status in (400, 200):
             empty_response_retention_case(state, processes, endpoints, status)
-        endpoint_thread.start()
+        endpoint.start()
         compaction_cases(state, processes, endpoints, releases)
         forbidden_effect = state / "proposal-must-not-launch"
         calls = [
@@ -1660,9 +1800,8 @@ def main(mode="all", correlation_case="all"):
             sse_tool_calls("proposal-response", calls),
             *race_responses,
         ])
-        proposal_thread = threading.Thread(target=proposal_endpoint.serve_forever, daemon=True)
-        endpoints[proposal_endpoint] = proposal_thread
-        proposal_thread.start()
+        endpoints.append(proposal_endpoint)
+        proposal_endpoint.start()
         proposal_url = f"http://127.0.0.1:{proposal_endpoint.server_port}/responses"
         proposal_store = state / "proposal-store"
         proposal_host = start_host(proposal_store, proposal_url)
@@ -1887,9 +2026,8 @@ def main(mode="all", correlation_case="all"):
             sse_tool_calls("queued-calls", queued_calls),
             queued_sse,
         ])
-        continuation_thread = threading.Thread(target=continuation_endpoint.serve_forever, daemon=True)
-        endpoints[continuation_endpoint] = continuation_thread
-        continuation_thread.start()
+        endpoints.append(continuation_endpoint)
+        continuation_endpoint.start()
         continuation_store = state / "continuation-store"
         continuation_host = start_host(
             continuation_store,
@@ -2136,9 +2274,8 @@ def main(mode="all", correlation_case="all"):
             "response-2", "reasoning-2", "message-2", second_answer.decode()
         )
         success_endpoint = SuccessEndpoint([first_sse, second_sse])
-        success_thread = threading.Thread(target=success_endpoint.serve_forever, daemon=True)
-        endpoints[success_endpoint] = success_thread
-        success_thread.start()
+        endpoints.append(success_endpoint)
+        success_endpoint.start()
         success_url = f"http://127.0.0.1:{success_endpoint.server_port}/responses"
         success_store = state / "success-store"
         success_host = start_host(success_store, success_url)
@@ -2359,9 +2496,8 @@ def main(mode="all", correlation_case="all"):
                 retry_sse,
             ]
         )
-        retry_thread = threading.Thread(target=retry_endpoint.serve_forever, daemon=True)
-        endpoints[retry_endpoint] = retry_thread
-        retry_thread.start()
+        endpoints.append(retry_endpoint)
+        retry_endpoint.start()
         retry_store = state / "retry-store"
         retry_host = start_host(
             retry_store,
@@ -2400,9 +2536,8 @@ def main(mode="all", correlation_case="all"):
 
         paced_sse, _, _ = sse_answer("paced-response", "paced-reasoning", "paced-message-item", "paced answer")
         paced_endpoint = SuccessEndpoint([ResponseSpec(b"rate limited", {"Retry-After": "2"}, 429), paced_sse, paced_sse])
-        paced_thread = threading.Thread(target=paced_endpoint.serve_forever, daemon=True)
-        endpoints[paced_endpoint] = paced_thread
-        paced_thread.start()
+        endpoints.append(paced_endpoint)
+        paced_endpoint.start()
         paced_store = state / "paced-store"
         paced_host = start_host(paced_store, f"http://127.0.0.1:{paced_endpoint.server_port}/responses")
         processes.append(paced_host)
@@ -2426,9 +2561,8 @@ def main(mode="all", correlation_case="all"):
             retry_date_seconds=4, chunk_delay=1,
         )
         dated_endpoint = SuccessEndpoint([dated_failure, retry_sse])
-        dated_thread = threading.Thread(target=dated_endpoint.serve_forever, daemon=True)
-        endpoints[dated_endpoint] = dated_thread
-        dated_thread.start()
+        endpoints.append(dated_endpoint)
+        dated_endpoint.start()
         dated_store = state / "dated-retry-store"
         dated_host = start_host(dated_store, f"http://127.0.0.1:{dated_endpoint.server_port}/responses")
         processes.append(dated_host)
@@ -2454,11 +2588,8 @@ def main(mode="all", correlation_case="all"):
             ResponseSpec(b"authentication rejected", {"X-Request-Id": request_id} if request_id else {}, 401)
             for request_id in permanent_request_ids
         ])
-        permanent_thread = threading.Thread(
-            target=permanent_endpoint.serve_forever, daemon=True
-        )
-        endpoints[permanent_endpoint] = permanent_thread
-        permanent_thread.start()
+        endpoints.append(permanent_endpoint)
+        permanent_endpoint.start()
         for index, request_id in enumerate(permanent_request_ids):
             permanent_store = state / f"permanent-store-{index}"
             permanent_host = start_host(
@@ -2526,11 +2657,8 @@ def main(mode="all", correlation_case="all"):
             ),
         )
         disposition_endpoint = SuccessEndpoint([case[1] for case in disposition_cases])
-        disposition_thread = threading.Thread(
-            target=disposition_endpoint.serve_forever, daemon=True
-        )
-        endpoints[disposition_endpoint] = disposition_thread
-        disposition_thread.start()
+        endpoints.append(disposition_endpoint)
+        disposition_endpoint.start()
         for case_index, (name, _, expected_code) in enumerate(disposition_cases, 1):
             disposition_store = state / f"{name}-store"
             disposition_host = start_host(
@@ -2570,11 +2698,8 @@ def main(mode="all", correlation_case="all"):
         local_read_endpoint = SuccessEndpoint(
             [sse_answer("local-read", "local-read-r", "local-read-m", "unused")[0]]
         )
-        local_read_thread = threading.Thread(
-            target=local_read_endpoint.serve_forever, daemon=True
-        )
-        endpoints[local_read_endpoint] = local_read_thread
-        local_read_thread.start()
+        endpoints.append(local_read_endpoint)
+        local_read_endpoint.start()
         local_read_store = state / "local-read-store"
         local_read_host = start_host(
             local_read_store,
@@ -2631,11 +2756,8 @@ def main(mode="all", correlation_case="all"):
                 continued_later,
             ]
         )
-        continued_thread = threading.Thread(
-            target=continued_endpoint.serve_forever, daemon=True
-        )
-        endpoints[continued_endpoint] = continued_thread
-        continued_thread.start()
+        endpoints.append(continued_endpoint)
+        continued_endpoint.start()
         continued_store = state / "continued-retry-store"
         continued_host = start_host(
             continued_store,
@@ -2731,11 +2853,8 @@ def main(mode="all", correlation_case="all"):
                 )
             ]
         )
-        contradictory_thread = threading.Thread(
-            target=contradictory_endpoint.serve_forever, daemon=True
-        )
-        endpoints[contradictory_endpoint] = contradictory_thread
-        contradictory_thread.start()
+        endpoints.append(contradictory_endpoint)
+        contradictory_endpoint.start()
         contradictory_store = state / "contradictory-evidence-store"
         contradictory_host = start_host(
             contradictory_store,
@@ -2827,9 +2946,8 @@ def main(mode="all", correlation_case="all"):
         pending_endpoint = SuccessEndpoint(
             [(pending_first_sse, first_release), (pending_second_sse, second_release)]
         )
-        pending_thread = threading.Thread(target=pending_endpoint.serve_forever, daemon=True)
-        endpoints[pending_endpoint] = pending_thread
-        pending_thread.start()
+        endpoints.append(pending_endpoint)
+        pending_endpoint.start()
         pending_store = state / "pending-store"
         pending_host = start_host(
             pending_store, f"http://127.0.0.1:{pending_endpoint.server_port}/responses"
@@ -2883,9 +3001,8 @@ def main(mode="all", correlation_case="all"):
             ResponseSpec(schema_candidate, {"X-Request-Id": request_id} if request_id else {})
             for request_id in schema_request_ids
         ])
-        schema_thread = threading.Thread(target=schema_endpoint.serve_forever, daemon=True)
-        endpoints[schema_endpoint] = schema_thread
-        schema_thread.start()
+        endpoints.append(schema_endpoint)
+        schema_endpoint.start()
         for index, request_id in enumerate(schema_request_ids):
             schema_store = state / f"unsupported-schema-store-{index}"
             schema_host = start_host(
@@ -3014,9 +3131,8 @@ def main(mode="all", correlation_case="all"):
             }),
         ]
         invalid_endpoint = SuccessEndpoint([ResponseSpec(rows[0][0], {}), *(row[0] for row in rows[1:])])
-        invalid_thread = threading.Thread(target=invalid_endpoint.serve_forever, daemon=True)
-        endpoints[invalid_endpoint] = invalid_thread
-        invalid_thread.start()
+        endpoints.append(invalid_endpoint)
+        invalid_endpoint.start()
         for index, (invalid_body, expected_code, expected_detail) in enumerate(rows):
             invalid_store = state / f"invalid-output-{index}"
             invalid_host = start_host(
@@ -3113,9 +3229,8 @@ def main(mode="all", correlation_case="all"):
             "metadata-blocked": (ResponseSpec(metadata_body, {"X-Request-Id": "metadata-blocked"}), metadata_release),
             "succeed": sse_answer("concurrent-success", "concurrent-reasoning", "concurrent-message", "fine")[0],
         })
-        concurrent_thread = threading.Thread(target=concurrent_endpoint.serve_forever, daemon=True)
-        endpoints[concurrent_endpoint] = concurrent_thread
-        concurrent_thread.start()
+        endpoints.append(concurrent_endpoint)
+        concurrent_endpoint.start()
         concurrent_store = state / "concurrent-failed-responses"
 
         def start_concurrent_host():
@@ -3213,11 +3328,8 @@ def main(mode="all", correlation_case="all"):
                 )
             )
         output_fault_endpoint = SuccessEndpoint(fault_responses)
-        output_fault_thread = threading.Thread(
-            target=output_fault_endpoint.serve_forever, daemon=True
-        )
-        endpoints[output_fault_endpoint] = output_fault_thread
-        output_fault_thread.start()
+        endpoints.append(output_fault_endpoint)
+        output_fault_endpoint.start()
         for index, (fault, expected_code) in enumerate(
             (
                 ("response-acquire", "response_capture_failed"),
@@ -3279,9 +3391,8 @@ def main(mode="all", correlation_case="all"):
         scratch_endpoint = SuccessEndpoint(
             [sse_answer("scratch-response", "scratch-r", "scratch-m", "x" * 100_000)[0]]
         )
-        scratch_thread = threading.Thread(target=scratch_endpoint.serve_forever, daemon=True)
-        endpoints[scratch_endpoint] = scratch_thread
-        scratch_thread.start()
+        endpoints.append(scratch_endpoint)
+        scratch_endpoint.start()
         scratch_store = state / "response-scratch-store"
         scratch_host = start_host(
             scratch_store,
@@ -3318,9 +3429,8 @@ def main(mode="all", correlation_case="all"):
         large_answer = "z" * 100_000
         byte_payload = sse_many("large-answer", 1, large_answer)
         growth_endpoint = SuccessEndpoint([count_payload, byte_payload])
-        growth_thread = threading.Thread(target=growth_endpoint.serve_forever, daemon=True)
-        endpoints[growth_endpoint] = growth_thread
-        growth_thread.start()
+        endpoints.append(growth_endpoint)
+        growth_endpoint.start()
         growth_store = state / "growth-store"
         growth_host = start_host(
             growth_store, f"http://127.0.0.1:{growth_endpoint.server_port}/responses",
@@ -3432,9 +3542,8 @@ def main(mode="all", correlation_case="all"):
             sse_answer("projection-1", "p-r1", "p-m1", parts)[0],
             sse_answer("projection-2", "p-r2", "p-m2", "caller-first")[0],
         ])
-        projection_thread = threading.Thread(target=projection_endpoint.serve_forever, daemon=True)
-        endpoints[projection_endpoint] = projection_thread
-        projection_thread.start()
+        endpoints.append(projection_endpoint)
+        projection_endpoint.start()
         projection_store = state / "projection-store"
         projection_url = f"http://127.0.0.1:{projection_endpoint.server_port}/responses"
         host = start_host(projection_store, projection_url)
@@ -3669,11 +3778,8 @@ def main(mode="all", correlation_case="all"):
             "prepared after restart",
         )[0]
         preparation_endpoint = SuccessEndpoint([preparation_sse])
-        preparation_thread = threading.Thread(
-            target=preparation_endpoint.serve_forever, daemon=True
-        )
-        endpoints[preparation_endpoint] = preparation_thread
-        preparation_thread.start()
+        endpoints.append(preparation_endpoint)
+        preparation_endpoint.start()
         preparation_store = state / "known-preparation-store"
         preparation_host = start_host(
             preparation_store,
@@ -3783,11 +3889,8 @@ def main(mode="all", correlation_case="all"):
             "prelaunch-recovered", "prelaunch-r", "prelaunch-m", "prelaunch answer"
         )[0]
         prelaunch_endpoint = SuccessEndpoint([prelaunch_sse])
-        prelaunch_thread = threading.Thread(
-            target=prelaunch_endpoint.serve_forever, daemon=True
-        )
-        endpoints[prelaunch_endpoint] = prelaunch_thread
-        prelaunch_thread.start()
+        endpoints.append(prelaunch_endpoint)
+        prelaunch_endpoint.start()
         prelaunch_store = state / "crash-prelaunch-store"
         prelaunch_handoff = PauseGate("model.before_handoff")
         releases.append(prelaunch_handoff.close)
@@ -3883,11 +3986,8 @@ def main(mode="all", correlation_case="all"):
         launched_endpoint = SuccessEndpoint(
             [(launched_lost, launched_release), launched_recovered]
         )
-        launched_thread = threading.Thread(
-            target=launched_endpoint.serve_forever, daemon=True
-        )
-        endpoints[launched_endpoint] = launched_thread
-        launched_thread.start()
+        endpoints.append(launched_endpoint)
+        launched_endpoint.start()
         launched_store = state / "crash-launched-store"
         launched_host = start_host(
             launched_store,
@@ -3930,9 +4030,8 @@ def main(mode="all", correlation_case="all"):
             "sealed-recovered", "sealed-r", "sealed-m", "sealed answer"
         )[0]
         sealed_endpoint = SuccessEndpoint([sealed_lost, sealed_recovered])
-        sealed_thread = threading.Thread(target=sealed_endpoint.serve_forever, daemon=True)
-        endpoints[sealed_endpoint] = sealed_thread
-        sealed_thread.start()
+        endpoints.append(sealed_endpoint)
+        sealed_endpoint.start()
         sealed_store = state / "crash-sealed-store"
         sealed_result = PauseGate("model.result_ready")
         releases.append(sealed_result.close)
@@ -3986,11 +4085,8 @@ def main(mode="all", correlation_case="all"):
             "committed-response", "committed-r", "committed-m", "committed answer"
         )[0]
         committed_endpoint = SuccessEndpoint([committed_sse])
-        committed_thread = threading.Thread(
-            target=committed_endpoint.serve_forever, daemon=True
-        )
-        endpoints[committed_endpoint] = committed_thread
-        committed_thread.start()
+        endpoints.append(committed_endpoint)
+        committed_endpoint.start()
         committed_store = state / "crash-committed-store"
         committed_host = start_host(
             committed_store,
@@ -4039,11 +4135,8 @@ def main(mode="all", correlation_case="all"):
                 capacity_answer,
             ]
         )
-        capacity_thread = threading.Thread(
-            target=capacity_endpoint.serve_forever, daemon=True
-        )
-        endpoints[capacity_endpoint] = capacity_thread
-        capacity_thread.start()
+        endpoints.append(capacity_endpoint)
+        capacity_endpoint.start()
         durable_wait_store = state / "durable-capacity-wait-store"
         durable_wait_host = start_host(
             durable_wait_store,
@@ -4145,9 +4238,8 @@ def main(mode="all", correlation_case="all"):
                 ResponseSpec(b"remaining retry", {}, 422),
             ]
         )
-        stale_thread = threading.Thread(target=stale_endpoint.serve_forever, daemon=True)
-        endpoints[stale_endpoint] = stale_thread
-        stale_thread.start()
+        endpoints.append(stale_endpoint)
+        stale_endpoint.start()
         stale_store = state / "retry-release-order-store"
         stale_host = start_host(
             stale_store,
@@ -4224,9 +4316,8 @@ def main(mode="all", correlation_case="all"):
                 (ResponseSpec(b"selected retry", {}, 422), backlog_retry_release),
             ]
         )
-        backlog_thread = threading.Thread(target=backlog_endpoint.serve_forever, daemon=True)
-        endpoints[backlog_endpoint] = backlog_thread
-        backlog_thread.start()
+        endpoints.append(backlog_endpoint)
+        backlog_endpoint.start()
         backlog_store = state / "retry-age-backlog-store"
         backlog_host = start_host(backlog_store, None)
         processes.append(backlog_host)
@@ -4308,11 +4399,8 @@ def main(mode="all", correlation_case="all"):
                 (ResponseSpec(b"new work", {}, 422), recovery_new_release),
             ]
         )
-        recovery_thread = threading.Thread(
-            target=recovery_endpoint.serve_forever, daemon=True
-        )
-        endpoints[recovery_endpoint] = recovery_thread
-        recovery_thread.start()
+        endpoints.append(recovery_endpoint)
+        recovery_endpoint.start()
         recovery_store = state / "exhausted-control-store"
         recovery_host = start_host(recovery_store, None)
         processes.append(recovery_host)
@@ -4379,7 +4467,7 @@ def main(mode="all", correlation_case="all"):
         )
         time.sleep(0.2)
         assert len(recovery_endpoint.requests) == 2
-        stop_host(recovery_host)
+        stop_host_cleanly(recovery_host)
         processes.remove(recovery_host)
         database = sqlite3.connect(recovery_store / "rui.sqlite3")
         try:
@@ -4555,11 +4643,8 @@ def main(mode="all", correlation_case="all"):
                 exhaustion_answer,
             ]
         )
-        exhaustion_thread = threading.Thread(
-            target=exhaustion_endpoint.serve_forever, daemon=True
-        )
-        endpoints[exhaustion_endpoint] = exhaustion_thread
-        exhaustion_thread.start()
+        endpoints.append(exhaustion_endpoint)
+        exhaustion_endpoint.start()
         exhaustion_store = state / "retry-exhaustion-store"
         exhaustion_host = start_host(
             exhaustion_store,
@@ -4633,9 +4718,8 @@ def main(mode="all", correlation_case="all"):
                 ),
             },
         )
-        capacity_thread = threading.Thread(target=capacity_endpoint.serve_forever, daemon=True)
-        endpoints[capacity_endpoint] = capacity_thread
-        capacity_thread.start()
+        endpoints.append(capacity_endpoint)
+        capacity_endpoint.start()
         capacity_store = state / "capacity-store"
         host = start_host(
             capacity_store,
@@ -4678,9 +4762,8 @@ def main(mode="all", correlation_case="all"):
             },
         )
         mcs1_endpoint.h2_max_concurrent_streams = 1
-        mcs1_thread = threading.Thread(target=mcs1_endpoint.serve_forever, daemon=True)
-        endpoints[mcs1_endpoint] = mcs1_thread
-        mcs1_thread.start()
+        endpoints.append(mcs1_endpoint)
+        mcs1_endpoint.start()
         mcs1_store = state / "mcs1-store"
         mcs1_host = start_host(
             mcs1_store,
@@ -4717,9 +4800,8 @@ def main(mode="all", correlation_case="all"):
             "first": slow_response,
             "second": (silent_response, silent_release),
         })
-        slow_thread = threading.Thread(target=slow_endpoint.serve_forever, daemon=True)
-        endpoints[slow_endpoint] = slow_thread
-        slow_thread.start()
+        endpoints.append(slow_endpoint)
+        slow_endpoint.start()
         slow_store = state / "silent-sibling-store"
         slow_host = start_host(
             slow_store,
@@ -4917,11 +4999,8 @@ def main(mode="all", correlation_case="all"):
         preparation_stop_endpoint = SuccessEndpoint(
             [sse_answer("preparation-stop-response", "preparation-stop-r", "preparation-stop-m", "must not launch")[0]]
         )
-        preparation_stop_thread = threading.Thread(
-            target=preparation_stop_endpoint.serve_forever, daemon=True
-        )
-        endpoints[preparation_stop_endpoint] = preparation_stop_thread
-        preparation_stop_thread.start()
+        endpoints.append(preparation_stop_endpoint)
+        preparation_stop_endpoint.start()
         preparation_stop_store = state / "preparation-stop-store"
         preparation_stop_gate = PauseGate("model.preparation_advanced", occurrence=1)
         releases.append(preparation_stop_gate.close)
@@ -4991,11 +5070,8 @@ def main(mode="all", correlation_case="all"):
             "prepared after shutdown",
         )[0]
         preparation_shutdown_endpoint = SuccessEndpoint([preparation_shutdown_sse])
-        preparation_shutdown_thread = threading.Thread(
-            target=preparation_shutdown_endpoint.serve_forever, daemon=True
-        )
-        endpoints[preparation_shutdown_endpoint] = preparation_shutdown_thread
-        preparation_shutdown_thread.start()
+        endpoints.append(preparation_shutdown_endpoint)
+        preparation_shutdown_endpoint.start()
         preparation_shutdown_store = state / "preparation-shutdown-store"
         offline_shutdown_host = start_host(preparation_shutdown_store, None)
         processes.append(offline_shutdown_host)
@@ -5424,9 +5500,8 @@ def main(mode="all", correlation_case="all"):
             unlink_calls,
         )
         unlink_endpoint = SuccessEndpoint([unlink_output])
-        unlink_thread = threading.Thread(target=unlink_endpoint.serve_forever, daemon=True)
-        endpoints[unlink_endpoint] = unlink_thread
-        unlink_thread.start()
+        endpoints.append(unlink_endpoint)
+        unlink_endpoint.start()
         unlink_url = f"http://127.0.0.1:{unlink_endpoint.server_port}/responses"
         for fault, pattern, launched in (
             ("response-unlink", "response-[0-9]*.tmp", False),

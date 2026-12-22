@@ -171,10 +171,7 @@ pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
     const gpa = memory.allocator();
-    const target = try savedPath(init, gpa, dir);
-    var directory = try std.Io.Dir.cwd().createDirPathOpen(init.io, std.fs.path.dirname(target).?, .{ .permissions = .fromMode(0o700) });
-    directory.close(init.io);
-    const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
+    const target = try savedWritePath(init, gpa, dir);
     const Edit = struct {
         init: std.process.Init,
         gpa: std.mem.Allocator,
@@ -187,11 +184,49 @@ pub fn savedEditExpecting(init: std.process.Init, dir: []const u8, path: []const
             return editSaved(init_, ctx.gpa, ctx.path, ctx.value, ctx.expect, ctx.failure, current);
         }
     };
-    switch (try private_file.edit(init.io, target, buffer, Edit{ .init = init, .gpa = gpa, .path = path, .value = value, .expect = expect, .failure = failure }, Edit.apply, null)) {
+    switch (try saveSettings(init.io, gpa, target, Edit{ .init = init, .gpa = gpa, .path = path, .value = value, .expect = expect, .failure = failure })) {
         .committed => {},
         .unconfirmed => |cause| return cause,
     }
 }
+
+fn savedWritePath(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8) ![]const u8 {
+    const target = try savedPath(init, gpa, dir);
+    var directory = try std.Io.Dir.cwd().createDirPathOpen(init.io, std.fs.path.dirname(target).?, .{ .permissions = .fromMode(0o700) });
+    directory.close(init.io);
+    return target;
+}
+
+fn saveSettings(io: std.Io, gpa: std.mem.Allocator, target: []const u8, change: anytype) !private_file.Publication {
+    const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
+    return private_file.edit(io, target, buffer, change, @TypeOf(change).apply, null);
+}
+
+pub const SettingsDraft = struct {
+    const Document = @import("host_settings_command.zig").Document;
+    document: Document,
+    path: []const u8,
+    target: []const u8,
+
+    pub fn open(init: std.process.Init, arena: std.mem.Allocator, dir: []const u8) !SettingsDraft {
+        const target = try savedWritePath(init, arena, dir);
+        const document: Document = .{ .original = try private_file.readAlloc(init.io, target, arena, hs.max_document_bytes + 1) };
+        const path = try private_file.createDraft(init.io, arena, target, document.initial());
+        return .{ .document = document, .path = path, .target = target };
+    }
+
+    pub fn save(self: SettingsDraft, init: std.process.Init, arena: std.mem.Allocator, bytes: []const u8, failure: *start_report.Failure) !private_file.Publication {
+        const settings = try init.gpa.create(hs.Settings);
+        defer init.gpa.destroy(settings);
+        settings.* = .{};
+        defer settings.deinit();
+        var validation = checks;
+        validation.show_json_line = true;
+        try validateSaved(init, bytes, settings, validation, failure);
+        try hs.checkServedConnections(settings, failure);
+        return saveSettings(init.io, arena, self.target, Document.Replacement{ .document = self.document, .bytes = bytes });
+    }
+};
 
 pub const Restore = enum { restored, unchanged, no_checkpoint };
 
@@ -285,9 +320,13 @@ fn encodeSaved(init: std.process.Init, gpa: std.mem.Allocator, document: std.jso
     const bytes = try encoded(gpa, document);
     if (bytes.len > hs.max_document_bytes) return invalid(failure, "settings", "saved document exceeds the document byte bound");
     settings.deinit();
-    try hs.apply(settings, init.gpa, bytes, .file, checks, failure);
-    try detachedPaths(settings, failure);
+    try validateSaved(init, bytes, settings, checks, failure);
     return bytes;
+}
+
+fn validateSaved(init: std.process.Init, bytes: []const u8, settings: *hs.Settings, validation: hs.Checks, failure: *start_report.Failure) !void {
+    try hs.apply(settings, init.gpa, bytes, .file, validation, failure);
+    try detachedPaths(settings, failure);
 }
 
 fn newConnectionKeyPath(init: std.process.Init, gpa: std.mem.Allocator, parent: []const u8, name: []const u8) ![]const u8 {
@@ -759,7 +798,7 @@ const NamedCandidate = struct {
     }
 
     fn firstModel(self: NamedCandidate, init: std.process.Init, deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool)) !protocol.Bounded(protocol.max_model_bytes) {
-        var connected: providers.Connected = .{};
+        var connected: providers.Connected = .{ .allocator = init.gpa };
         defer connected.wipe();
         var failure: start_report.Failure = undefined;
         const entry = &self.entry.value;
@@ -845,7 +884,7 @@ fn evaluateDraftConnection(init: std.process.Init, payload: check_worker.Candida
     if (settings.connections.entries.len != 1) return .invalid;
     const entry = &settings.connections.entries[0].value;
     const pasted = (draft_scope.admitCandidate(entry.access(), payload.pasted_key) orelse return .invalid).pasted;
-    var connected: providers.Connected = .{};
+    var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
     resolveConnection(init, settings, entry, &connected, &failure, .{ .serving = .{ .deadline = deadline, .cancel = cancel } }, pasted) catch return .credential_unavailable;
     const served = connected.served(entry) orelse return .invalid;
@@ -1407,6 +1446,11 @@ pub noinline fn readDocument(init: std.process.Init, source: []const u8, setting
     _ = try readDocumentAt(init, source, settings, failure);
 }
 
+pub fn readPrivateDocument(io: std.Io, path: []const u8, buffer: []u8, failure: *start_report.Failure) error{SettingsInvalid}![]const u8 {
+    const bytes = private_file.read(io, path, buffer) catch return invalid(failure, "settings", "must be a readable private file within the document byte bound");
+    return bytes orelse return invalid(failure, "settings", "file does not exist");
+}
+
 fn readDocumentAt(init: std.process.Init, source: []const u8, settings: *hs.Settings, failure: *start_report.Failure) !bool {
     if (std.mem.eql(u8, source, "-")) return readPipeAt(init, .stdin(), settings, failure);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
@@ -1416,8 +1460,7 @@ fn readDocumentAt(init: std.process.Init, source: []const u8, settings: *hs.Sett
     const buffer = try gpa.alloc(u8, hs.max_document_bytes + 1);
     var cwd: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = if (std.fs.path.isAbsolute(source)) source else try std.fs.path.join(gpa, &.{ cwd[0..try std.Io.Dir.cwd().realPath(init.io, &cwd)], source });
-    const bytes = private_file.read(init.io, path, buffer) catch return invalid(failure, "settings", "must be a readable private file within the document byte bound");
-    const document = bytes orelse return invalid(failure, "settings", "file does not exist");
+    const document = try readPrivateDocument(init.io, path, buffer, failure);
     try hs.apply(settings, init.gpa, document, .file, checks, failure);
     const json = try parse(gpa, document, failure);
     return json.object.contains("providers");
@@ -1453,9 +1496,10 @@ fn readExact(io: std.Io, file: std.Io.File, buffer: []u8) !void {
 
 pub const Attempt = start_report.Attempt;
 
-pub noinline fn report(io: std.Io, attempt: Attempt, failure: *const start_report.Failure) void {
+pub noinline fn report(io: std.Io, sentence_for: ?Attempt, failure: *const start_report.Failure) void {
     var buffer: [start_report.max_line_bytes]u8 = undefined;
     std.Io.File.stdout().writeStreamingAll(io, start_report.line(failure, &buffer)) catch {};
+    const attempt = sentence_for orelse return;
     var writer = std.Io.Writer.fixed(&buffer);
     @import("host_launch.zig").writeSentence(&writer, attempt, failure) catch unreachable;
     const sentence = writer.buffered();
@@ -1500,9 +1544,16 @@ pub fn mcpSignIns(environ: *const std.process.Environ.Map, buffer: []u8) ?[]cons
     return credential_location.mcpDirectory(environ, buffer) catch null;
 }
 
-pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution) !void {
+pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, mode: ConnectionResolution) !?start_report.Failure {
     connected.wipe();
-    for (settings.connections.entries) |*entry| try resolveConnection(init, settings, &entry.value, connected, failure, mode, null);
+    for (settings.connections.entries) |*entry| {
+        var failure: start_report.Failure = undefined;
+        resolveConnection(init, settings, &entry.value, connected, &failure, mode, null) catch |err| {
+            if (err == error.SettingsInvalid) return failure;
+            return err;
+        };
+    }
+    return null;
 }
 
 fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, served: *const served_connection.Connection, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution, pasted_key: ?[]const u8) !void {
@@ -1517,8 +1568,7 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
     const fixture = hs.fixtureEndpoint(settings, resolved.url);
     const presentation: providers.Connected.Presentation = .{
         .label = served.label,
-        .codec = resolved.codec,
-        .web_search = if (served.endpointFor(resolved.family)) |endpoint| endpoint.web_search else false,
+        .formats = .one(resolved),
         .list = switch (served.models.list) {
             .openai => .openai,
             .chatgpt_plan => .chatgpt_plan,
@@ -1530,11 +1580,11 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
         .sign_in => |kind| {
             var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = credential_location.connectionCredentialFile(init.environ_map, name, &path_buffer) catch |err| return connectionFailure(failure, name, field, err);
-            connected.add(served.name, presentation, resolved.url, .{ .sign_in = .{ .kind = kind, .path = path } }, fixture) catch |err| return connectionFailure(failure, name, field, err);
+            connected.add(served.name, presentation, .{ .sign_in = .{ .kind = kind, .path = path } }, fixture) catch |err| return connectionFailure(failure, name, field, err);
             return;
         },
         .none => {
-            connected.add(served.name, presentation, resolved.url, .none, fixture) catch |err| return connectionFailure(failure, name, field, err);
+            connected.add(served.name, presentation, .none, fixture) catch |err| return connectionFailure(failure, name, field, err);
             return;
         },
         .key => {},
@@ -1545,7 +1595,7 @@ fn resolveConnection(init: std.process.Init, settings: *const hs.Settings, serve
         .admission => "admission-placeholder",
         .serving => |serving| @import("command_key.zig").load(init, access.key.command, &key_buffer, serving.deadline, serving.cancel) catch |err| return connectionFailure(failure, name, field, err),
     } else loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
-    connected.add(served.name, presentation, resolved.url, .{ .key = bytes }, fixture) catch |err| return connectionFailure(failure, name, field, err);
+    connected.add(served.name, presentation, .{ .key = bytes }, fixture) catch |err| return connectionFailure(failure, name, field, err);
 }
 
 fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []const u8, err: anyerror) anyerror {
@@ -2956,9 +3006,9 @@ test "a document without connections adds none: OpenAI stays with the built-in s
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
     try hs.apply(settings, arena.allocator(), "{}", .file, checks, &failure);
-    var connected: providers.Connected = .{};
+    var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
-    try resolveConnections(init, settings, &connected, &failure, .admission);
+    try std.testing.expect((try resolveConnections(init, settings, &connected, .admission)) == null);
     try std.testing.expectEqual(@as(usize, 0), connected.len);
 }
 
@@ -2980,13 +3030,13 @@ test "SH-176 a connection under a non-built-in name is served at its own URL and
         var failure: start_report.Failure = undefined;
         const document = try std.fmt.allocPrint(arena.allocator(), "{{\"providers\":{{\"openai\":{{\"key\":{{\"env\":\"RUI_TEST_UNSET_PROVIDER_KEY\"}}}}}},\"connections\":[" ++ connection_text ++ "]}}", .{name});
         try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
-        var connected: providers.Connected = .{};
+        var connected: providers.Connected = .{ .allocator = init.gpa };
         defer connected.wipe();
-        try resolveConnections(init, settings, &connected, &failure, .admission);
+        try std.testing.expect((try resolveConnections(init, settings, &connected, .admission)) == null);
         try std.testing.expectEqual(@as(usize, 1), connected.len);
         const entry = &connected.entries[0];
         try std.testing.expectEqualStrings(name, entry.name.slice());
-        try std.testing.expectEqualStrings("https://alpha.example/v1/responses", entry.url[0..entry.url_len]);
+        try std.testing.expectEqualStrings("https://alpha.example/v1/responses", entry.formats.only().url);
         try std.testing.expectEqualStrings("sk-synthetic-connection-key-0001", entry.key.bytes[0..entry.key.len]);
         supersedeProviders(settings);
         try std.testing.expectEqual(std.mem.eql(u8, name, "openai"), settings.providers.entries.openai == null);

@@ -17,7 +17,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from urllib.parse import quote
 
@@ -1295,9 +1294,7 @@ def tool_custody_cases(root, binary, releases, operation):
             credentials.parent.mkdir(mode=0o700, parents=True)
             codex_fixture.credentials(credentials)
             endpoint = fixture.SuccessEndpoint([])
-            thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-            thread.start()
-            endpoints = {endpoint: thread}
+            endpoint.start()
             try:
                 extra = ("--set", "providers={}",
                     "--set", "providers.codex.endpoint=" + str(f"http://127.0.0.1:{endpoint.server_port}/responses"),
@@ -1371,7 +1368,7 @@ def tool_custody_cases(root, binary, releases, operation):
                         assert outcome["ready"]["pid"] == peer_pid(c.ready["socket"]), outcome
                         assert bytes(outcome["ready"]["instance"]).hex() == current["instance"], outcome
             finally:
-                fixture.stop_endpoint(endpoint, endpoints)
+                endpoint.retire()
 
 
 def terminal_setup(c):
@@ -1566,9 +1563,10 @@ def browsing_case(root, binary, releases, artifacts):
         "peer": [tree.answer("Completion received")],
     })
     replies.update({f"topic {i:02}": [tree.answer(f"Note {i:02}")] for i in range(17)})
-    with model.SuccessEndpoint([], replies) as endpoint, contextlib.ExitStack() as stack:
-        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
-        stack.callback(endpoint.shutdown)
+    with contextlib.ExitStack() as stack:
+        endpoint = model.SuccessEndpoint([], replies)
+        stack.callback(endpoint.retire)
+        endpoint.start()
         c = stack.enter_context(case(root, binary, releases, "terminal-browsing"))
         c.old_selection()
         url = f"http://127.0.0.1:{endpoint.server_port}/responses"

@@ -71,7 +71,6 @@ There is no separate compaction-attempt limit, aggregate Turn request allowance 
 Inspection's `context_estimate` is null unless the next call's purpose depends on it, and when shown it reaches the trigger exactly when a call admitted now compacts.
 No built-in instruction version is stored, so the pressure estimate cannot tell old wording after a binary upgrade.
 
-A model change applies from the next Turn, and a running reply finishes on its model.
 Rui never moves a chat to another connection by itself.
 A switch costs one cache miss and needs no Store column.
 There is no durable-history limit.

@@ -675,6 +675,36 @@ def wait_for_execution_release(inspect, deadline):
 class TestHTTPServer(http.server.ThreadingHTTPServer):
 
     h2_max_concurrent_streams = 100
+    thread = None
+
+    def start(self):
+        assert self.thread is None, f"{type(self).__name__} already started"
+        self.thread = threading.Thread(target=self.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def retire(self, timeout=5):
+        thread = self.thread
+        serving = thread is not None and thread.ident is not None
+
+        def shutdown():
+            if serving:
+                try:
+                    self.shutdown()
+                except BaseException:
+                    dispose_all(self.shutdown)
+                    raise
+
+        def join():
+            if serving:
+                thread.join(timeout=timeout)
+                assert not thread.is_alive(), f"{type(self).__name__} thread did not retire"
+
+        dispose_all(shutdown, self.server_close, join)
+
+    @property
+    def retired(self):
+        return self.fileno() == -1 and (self.thread is None or not self.thread.is_alive())
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
@@ -1292,12 +1322,14 @@ class HostStartError(RuntimeError):
         self.pid = pid
 
 
+def bounded_detail(text):
+    marker = " [truncated]"
+    return text if len(text) <= 512 else text[:512 - len(marker)] + marker
+
+
 def cleanup_failure(error):
     try:
-        detail = str(error)
-        if len(detail) > 512:
-            marker = " [truncated]"
-            detail = detail[:512 - len(marker)] + marker
+        detail = bounded_detail(str(error))
     except BaseException:
         detail = "<message unavailable>"
     trace = error.__traceback__
@@ -1320,7 +1352,10 @@ def dispose_all(*disposals):
         primary = incoming_error if incoming_error is not None else errors[0][1]
         for index, error in errors:
             try:
+                nested = [] if error is primary else list(getattr(error, "__notes__", ()))
                 primary.add_note(f"Fixture disposal {index} failed: {cleanup_failure(error)}")
+                for note in nested:
+                    primary.add_note(f"Fixture disposal {index}: {bounded_detail(note)}")
             except BaseException:
                 pass
         if incoming_error is None:
@@ -1331,6 +1366,13 @@ def close_stdin(process):
     if process.stdin is not None:
         process.stdin.close()
         process.stdin = None
+
+
+def stop_host_cleanly(process):
+    process.terminate()
+    status = process.wait(timeout=10)
+    assert status == 0, status
+    stop_process(process)
 
 
 def stop_process(process, timeout=10, *, seal_observations=True):

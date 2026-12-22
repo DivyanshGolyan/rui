@@ -1,6 +1,8 @@
 const std = @import("std");
 const codec_abi = @import("codec_abi.zig");
 
+pub const RetryDelay = struct { ms: ?u64 = null, deadline_ms: ?i64 = null };
+
 pub const Disposition = enum {
     success,
     permanent_http,
@@ -122,8 +124,14 @@ pub const Finished = struct {
     cause: Cause,
     status: ?u16,
     headers_local_failure: bool = false,
+    should_retry: ?bool = null,
     retry_after_ms: ?u64 = null,
     retry_after_deadline_ms: ?i64 = null,
+
+    fn directive(finished: Finished) ?bool {
+        const status = finished.status orelse return null;
+        return if (status >= 400 and status != 401) finished.should_retry else null;
+    }
 };
 
 pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
@@ -147,7 +155,7 @@ pub fn outcome(finished: Finished) error{InvalidHttpEvidence}!TransferOutcome {
         .refused,
         .peer_silent,
         .inactive,
-        => .temporary_connection,
+        => if (finished.directive() == false) .permanent_transport else .temporary_connection,
         .local_failure => .permanent_transport,
     };
     return .{ .transport_finished = .{
@@ -191,10 +199,11 @@ pub fn unansweredWords(finished: TransferOutcome) ?[]const u8 {
 fn answered(finished: Finished) error{InvalidHttpEvidence}!Evidence {
     const status = finished.status orelse return error.InvalidHttpEvidence;
     if (status < 100 or status > 599) return error.InvalidHttpEvidence;
+    const retry = finished.directive() orelse (status == 408 or status == 429 or status >= 500);
     return .{
         .disposition = if (status >= 200 and status < 300)
             .success
-        else if (status == 408 or status == 429 or status >= 500)
+        else if (retry)
             .temporary_http
         else
             .permanent_http,
@@ -213,13 +222,21 @@ pub fn parseRetryAfter(value: []const u8, now_seconds: i64) ?RetryAfter {
     if (value.len == 0 or value.len > 128) return null;
     if (std.fmt.parseInt(u64, value, 10)) |seconds| {
         const delay_ms = std.math.mul(u64, seconds, 1000) catch return null;
-        if (delay_ms > std.math.maxInt(i64)) return null;
-        const now_ms = std.math.mul(i64, now_seconds, 1000) catch return null;
-        _ = std.math.add(i64, now_ms, @intCast(delay_ms)) catch return null;
-        return .{ .delay_ms = delay_ms };
+        return .{ .delay_ms = checkedDelay(delay_ms, now_seconds) orelse return null };
     } else |_| {}
     const due_seconds = parseHttpDate(value, now_seconds) orelse return null;
     return .{ .deadline_ms = std.math.mul(i64, due_seconds, 1000) catch return null };
+}
+
+pub fn parseRetryAfterMs(value: []const u8, now_seconds: i64) ?u64 {
+    return checkedDelay(digits(u64, value) orelse return null, now_seconds);
+}
+
+fn checkedDelay(delay_ms: u64, now_seconds: i64) ?u64 {
+    const delay = std.math.cast(i64, delay_ms) orelse return null;
+    const now_ms = std.math.mul(i64, now_seconds, 1000) catch return null;
+    _ = std.math.add(i64, now_ms, delay) catch return null;
+    return delay_ms;
 }
 
 const day_names = [_][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };

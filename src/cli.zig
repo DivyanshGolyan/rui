@@ -1240,6 +1240,7 @@ fn hostSettings(init: std.process.Init, command: cli_args.Command, parsed: *cons
             failure = .init(.settings_invalid, "private launch protocol requires its matching check or start entry");
             return writeAttemptRefusal(init.io, attempt, &failure, .invalid);
         },
+        .edit_document => return editSettings(init, selected, &output.interface),
         .list_paths => return host_start.listPaths(&output.interface),
         .check => |check| {
             const settings = try std.heap.c_allocator.create(host_settings.Settings);
@@ -1274,6 +1275,108 @@ fn hostSettings(init: std.process.Init, command: cli_args.Command, parsed: *cons
                 else => {},
             };
         },
+    }
+}
+
+fn runSettingsEditor(io: std.Io, command: []const u8, path: []const u8) bool {
+    var child = std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", command, "rui", path } }) catch return false;
+    defer child.kill(io);
+    return (child.wait(io) catch return false).success();
+}
+
+fn editSettings(init: std.process.Init, selected: []const u8, output: *std.Io.Writer) !void {
+    const command = @import("host_settings_command.zig");
+    const io = init.io;
+    var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = init.gpa };
+    var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const editor = command.editor(init.environ_map.get("VISUAL"), init.environ_map.get("EDITOR"));
+    const invocation = try std.fmt.allocPrint(arena, "{s} \"$1\"", .{editor});
+    const buffer = try arena.alloc(u8, host_settings.max_document_bytes + 1);
+    const draft = try host_start.SettingsDraft.open(init, arena, selected);
+    var errors: std.Io.File.Writer = .init(.stderr(), io, &.{});
+    const notice = &errors.interface;
+    const outcome: SettingsEditOutcome = done: {
+        errdefer reportEditPath(notice, "Edit file: ", draft.path);
+        var failure: start_report.Failure = undefined;
+        const stdin = std.Io.File.stdin();
+        next: switch (@as(command.Document.Effect, .open)) {
+            .open => continue :next draft.document.step(.{ .editor_succeeded = runSettingsEditor(io, invocation, draft.path) }),
+            .editor_failed => {
+                recordExit(.environment);
+                try notice.writeAll("rui: The editor failed. Settings were not saved.\n");
+                const bytes = try host_start.readPrivateDocument(io, draft.path, buffer, &failure);
+                if (draft.document.step(.{ .draft = bytes }) == .unchanged) break :done .editor_failed;
+                return error.Reported;
+            },
+            .read => {
+                const bytes = host_start.readPrivateDocument(io, draft.path, buffer, &failure) catch
+                    continue :next draft.document.step(.{ .invalid = try stdin.isTty(io) });
+                continue :next draft.document.step(.{ .draft = bytes });
+            },
+            .unchanged => break :done .unchanged,
+            .validate => |bytes| {
+                const result = draft.save(init, arena, bytes, &failure) catch |err| switch (err) {
+                    error.SettingsInvalid => continue :next draft.document.step(.{ .invalid = try stdin.isTty(io) }),
+                    error.ContentChanged => {
+                        recordExit(.refused);
+                        try notice.writeAll("rui: host.json changed while editing. Settings were not saved.\n");
+                        return error.Reported;
+                    },
+                    else => return err,
+                };
+                switch (result) {
+                    .committed => break :done .committed,
+                    .unconfirmed => |cause| {
+                        recordExit(.unconfirmed);
+                        try notice.print("rui: host.json was replaced but the save could not be confirmed ({s}).\n", .{@tagName(caller_error.of(cause))});
+                        return error.Reported;
+                    },
+                }
+            },
+            .ask => {
+                try @import("host_launch.zig").writeSentence(notice, .save, &failure);
+                try notice.writeAll("Edit again? [Y/n] ");
+                var line: [128]u8 = undefined;
+                var input = stdin.readerStreaming(io, &line);
+                continue :next draft.document.step(.{ .answer = try input.interface.takeDelimiter('\n') });
+            },
+            .refuse => |sentence_for| return writeAttemptRefusal(io, sentence_for, &failure, .invalid),
+        }
+    };
+    try outcome.finish(io, draft.path, output, notice);
+}
+
+fn reportEditPath(notice: *std.Io.Writer, comptime prefix: []const u8, path: []const u8) void {
+    notice.print(prefix ++ "{f}\n", .{std.zig.fmtString(path)}) catch |err| stderr.diagnostic("Could not report the edit file ({s}).\n", .{@tagName(caller_error.of(err))});
+}
+
+const SettingsEditOutcome = enum {
+    committed,
+    unchanged,
+    editor_failed,
+
+    fn finish(self: SettingsEditOutcome, io: std.Io, path: []const u8, output: *std.Io.Writer, notice: *std.Io.Writer) !void {
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch reportEditPath(notice, "rui: Could not remove the edit file ", path);
+        try output.writeAll(switch (self) {
+            .committed => "Settings saved. They take effect the next time the Host starts.\n",
+            .unchanged => "Settings unchanged. Nothing saved.\n",
+            .editor_failed => return error.Reported,
+        });
+    }
+};
+
+test "settings edit cleanup failure preserves the outcome and reports the draft path" {
+    for ([_]SettingsEditOutcome{ .committed, .unchanged }, [_][]const u8{ "Settings saved.", "Settings unchanged." }) |result, prefix| {
+        var out_buffer: [128]u8 = undefined;
+        var error_buffer: [128]u8 = undefined;
+        var output = std.Io.Writer.fixed(&out_buffer);
+        var notice = std.Io.Writer.fixed(&error_buffer);
+        const path = "/store/.edit-test-host.json";
+        try result.finish(std.Io.failing, path, &output, &notice);
+        try std.testing.expect(std.mem.startsWith(u8, output.buffered(), prefix));
+        try std.testing.expectEqualStrings("rui: Could not remove the edit file " ++ path ++ "\n", notice.buffered());
     }
 }
 
@@ -2651,9 +2754,10 @@ fn admitHost(init: std.process.Init, source: HostAdmissionSource, selected: []co
 }
 
 fn finishHostAdmission(init: std.process.Init, selected: []const u8, settings: *host_settings.Settings, failure: *start_report.Failure, attempt: host_start.Attempt) !host_settings.Prepared {
-    var connected: providers.Connected = .{};
+    var connected: providers.Connected = .{ .allocator = init.gpa };
     defer connected.wipe();
-    host_start.resolveConnections(init, settings, &connected, failure, .admission) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
+    if (try host_start.resolveConnections(init, settings, &connected, .admission)) |refusal|
+        return writeAttemptRefusal(init.io, attempt, &refusal, caller_exit.knownError(error.SettingsInvalid));
     const served = providers.fromSettings(settings, &connected);
     if (try served.proxyRefusal(std.heap.c_allocator)) |reason| {
         var text: [start_report.max_refusal_message_bytes]u8 = undefined;
@@ -2672,6 +2776,51 @@ fn settleHostServe(io: std.Io, outcome: host_serve_runtime.Outcome) !void {
         .refusal => |rejected| writeRefusal(io, &rejected.failure, rejected.status),
         .failure => |err| err,
     };
+}
+
+test "connection allocation failure propagates through Host admission and serving" {
+    const gpa = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(gpa);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const settings = try gpa.create(host_settings.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    settings.providers.entries = .{ .codex = null, .openai = null, .chatgpt = null };
+    settings.connections.entries = &.{.{ .value = .{
+        .name = @import("connection.zig").Name.parse("local").?,
+        .label = "Local",
+        .base_url = "http://127.0.0.1:9/v1",
+        .credential = .none,
+        .headers = &.{},
+        .refusals = &.{},
+        .formats = &.{.{ .family = .responses, .dialect = .@"openai-responses/2", .web_search = false }},
+        .assign = &.{},
+        .models = .{ .list = .openai, .allow = null },
+    }, .document = .{} }};
+    const directory = "/tmp/rui-connection-test";
+    try host_settings.anchor(settings, directory);
+    var failure: start_report.Failure = .init(.settings_invalid, "stale refusal");
+    const prepared = try host_settings.seal(settings, &failure);
+    var vtable = std.testing.io.vtable.*;
+    vtable.operate = std.Io.failingOperate;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = failing.allocator(), .io = io, .environ_map = &environment, .preopens = .empty };
+    const admission = finishHostAdmission(init, directory, settings, &failure, .start);
+    try std.testing.expect(failing.has_induced_failure);
+    failing = .init(gpa, .{ .fail_index = 0 });
+    const serving = host_serve_runtime.run(init, .{ .directory = directory, .prepared = prepared, .tuning = .{} }, struct {
+        fn receive(_: std.Io, outcome: host_serve_runtime.Outcome) host_serve_runtime.Outcome {
+            return outcome;
+        }
+    }.receive);
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectError(error.OutOfMemory, admission);
+    try std.testing.expect(serving == .failure);
+    try std.testing.expectEqual(error.OutOfMemory, serving.failure);
 }
 
 test "start report CLI publishes once before settling every Host outcome" {
@@ -2796,9 +2945,9 @@ noinline fn writeRefusal(io: std.Io, failure: *const start_report.Failure, statu
     return writeAttemptRefusal(io, .start, failure, status);
 }
 
-fn writeAttemptRefusal(io: std.Io, attempt: host_start.Attempt, failure: *const start_report.Failure, status: caller_exit.Status) error{Reported} {
+fn writeAttemptRefusal(io: std.Io, sentence_for: ?host_start.Attempt, failure: *const start_report.Failure, status: caller_exit.Status) error{Reported} {
     recordExit(status);
-    host_start.report(io, attempt, failure);
+    host_start.report(io, sentence_for, failure);
     return error.Reported;
 }
 

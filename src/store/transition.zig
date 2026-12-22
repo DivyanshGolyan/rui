@@ -574,6 +574,7 @@ pub fn Run(comptime T: type) type {
 
         pub fn setItem(r: *Self, target: *store_core.Lane, t: *T, input: *const T.Input, faults: Faults) Queue.SetItem {
             t.* = .{ .input = input.* };
+            r.answer = error.StoreFenced;
             r.t = t;
             r.core.faults = faults;
             const Hooks = struct {
@@ -628,7 +629,7 @@ pub fn Run(comptime T: type) type {
                     const self: *Self = @ptrCast(@alignCast(item.run));
                     if (!item.began) return;
                     self.deinit();
-                    self.answer = self.entry.finishSessionRead(T.Ordinary, self.outcome);
+                    self.answer = self.entry.finishRead(T, self.t, self.outcome);
                     self.entry.release();
                 }
             };

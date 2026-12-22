@@ -7,7 +7,6 @@ import pathlib
 import shutil
 import sys
 import tempfile
-import threading
 import time
 import urllib.parse
 
@@ -172,8 +171,7 @@ def run():
         {"access_token": second, "refresh_token": "plan-refresh-2", "token_type": "Bearer", "scope": PLAN_SCOPE},
         {"access_token": third, "refresh_token": "plan-refresh-3", "token_type": "Bearer", "scope": PLAN_SCOPE},
     ]
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     url = f"http://127.0.0.1:{endpoint.server_port}/v1/responses"
     store = state / "store"
     host = None
@@ -313,7 +311,7 @@ def run():
         incoming_error = sys.exc_info()[1]
         errors = []
         for dispose in (lambda: fixture.stop_host(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5)):
+                        endpoint.retire):
             try:
                 dispose()
             except BaseException as error:

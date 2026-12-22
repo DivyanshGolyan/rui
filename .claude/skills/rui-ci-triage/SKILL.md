@@ -6,12 +6,12 @@ description: Triage CI: find why a Rui run is red and whether the commit under t
 # rui-ci-triage
 
 Name the failing fixture and assertion from the log, decide whether the commit under test caused it, and route the fix.
-Rerun, retry and assertion rules live in [Landing](../../../docs/agents/landing.md#ci-failures) and Evidence; this skill never relaxes them.
+Rerun, retry and assertion rules live in [Landing](../../../docs/agents/landing.md#ci-failures); this skill never relaxes them.
 
 ## 1. Find the failure record
 
-- For a Promote or other qualification run, read the `report` job's annotations first (`get_check_run` or the check run's annotations). Each `Promotion verdict` notice files one cause; its format is owned by `tests/ci/promotion_lines.py`. Open logs only for what a verdict leaves unexplained.
-- Fetch failed-job logs through the GitHub MCP: `get_job_logs` with `run_id` and `failed_only: true` (or one `job_id`) and `return_content: true`. Large logs land in a file; search the file. On a 5xx from the log endpoint, fetch again.
+- For a Promote or other qualification run, read the `report` job's annotations first (`gh api repos/DivyanshGolyan/rui/check-runs/JOB_ID/annotations`). Each `Promotion verdict` notice files one cause; its format is owned by `tests/ci/promotion_lines.py`. Open logs only for what a verdict leaves unexplained.
+- List a run's jobs with `gh api 'repos/DivyanshGolyan/rui/actions/runs/RUN_ID/jobs?per_page=100'`. Save each failed job's log with `gh api repos/DivyanshGolyan/rui/actions/jobs/JOB_ID/logs > FILE`, then search the file. On a 5xx from the log endpoint, fetch again.
 - `check` and `check-full` run fixtures in parallel, so their output interleaves. Never classify from the tail. Search the whole log for the driver's per-fixture record: `failed: exit=`, `terminated with signal`, `panic:`, `timed out`. A Python gate's own error (for example `renderer mutation gate failed:`) sits just before `##[error]`.
 - Green runs also print Tracebacks, `AssertionError`, `BrokenPipeError` and "failed" from negative-path tests. Never classify a failure from those lines.
 - Record the signature as fixture plus assertion text. Line numbers shift between SHAs.
@@ -32,7 +32,7 @@ Before blaming the commit under test or calling it a stale base, look up the sig
 
 - **Infrastructure first** for a cancelled or timed-out job. Read the aggregate's "Name each failed job and its cause" lines (check.yml). A Mac job cancelled at exactly 15 minutes with no steps never got a runner; rerun the failed jobs. A compile job that times out after a dependency change may have restored only a cold cache: compare its cache restore and snapshot size with the last green run of that job. Cache save and budget rules live in `.github/actions/setup/caches` and `.github/workflows/cache-maintenance.yml`, checked by `tests/ci/test_cache_snapshot.py`. A failed step can still save a cache, but a job timeout, runner loss, forced cancellation or upload failure can prevent it; check the save step's upload result.
   Suspect the diff only after these are ruled out.
-- **Broken main** when the failing file or fixture is not in the PR's diff. Reproduce on main HEAD before routing it to the PR's owner: `gh workflow run check.yml --ref main -f base=$(git rev-parse origin/stable) -f full_selection=true`.
+- **Broken main** when the failing file or fixture is not in the PR's diff. First look for an open `main-red` issue or a recent run that already answers this. Otherwise run only the failing target, once. If you cannot name one target, reproduce the whole selection on main HEAD before routing it to the PR's owner: `gh workflow run check.yml --ref main -f base=$(git rev-parse origin/stable) -f full_selection=true`.
   Selection covers `base..main`, so a base at the last promoted commit selects every Linux check the merged batch touched.
   For a failure isolated to `test-store`, run `gh workflow run check.yml --ref main -f base=$(git rev-parse origin/stable) -f 'linux_targets=["test-store"]'`.
   For a failing `check-full` shard, use `check-full` as the target, and the two Linux partitions run.
@@ -48,7 +48,7 @@ Search the open CI issues for the signature before filing, and group them by fix
 
 ## 4. Fix and prove an intermittent
 
-- Mac-only reds can be timing or buffer-size races that slower hosted Macs expose, not named Darwin divergences. Reproduce on Linux by forcing the suspected ordering, using the peer delays from Evidence, or by imposing Darwin-sized limits such as a small AF_UNIX send buffer.
+- Mac-only reds can be timing or buffer-size races that slower hosted Macs expose, not named Darwin divergences. Reproduce on Linux by forcing the suspected ordering, or by imposing Darwin-sized limits such as a small AF_UNIX send buffer.
 - Darwin's temp root is long and is a symlink (`/var` to `/private/var`, `/tmp` to `/private/tmp`). A test that compares a resolved path with an unresolved one, or packs a temp path into a fixed-size field such as a socket path, fails only on Mac. Reproduce it on Linux by pointing `TMPDIR` at a long symlinked directory.
 - Accept a race fix only when the forced run fails without it and passes with it. A later Mac green proves nothing alone.
 - Changes to fixtures that use raw sockets or wait on process lifetime need real native Mac evidence: PRs run no macOS, so dispatch Selected checks with `native_targets` on the candidate.

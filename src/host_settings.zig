@@ -35,6 +35,7 @@ pub const PresetCheck = *const fn (std.mem.Allocator, std.json.ObjectMap) error{
 pub const Checks = struct {
     preset: PresetCheck,
     host_field: connection.HostField,
+    show_json_line: bool = false,
 };
 const Kind = enum { text, path, url, count, flag, choice, secret, named, providers, presets, text_list };
 
@@ -1039,8 +1040,15 @@ const Json = struct {
     fn next(self: *Json, at: []const u8) Error!std.json.Token {
         return self.scanner.nextAllocMax(self.read.arena, .alloc_always, self.read.max_bytes) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            else => refuse(self.read.failure, at, "must be well-formed JSON"),
+            else => self.syntaxError(at, "must be well-formed JSON"),
         };
+    }
+
+    fn syntaxError(self: *Json, at: []const u8, reason: []const u8) error{SettingsInvalid} {
+        if (!self.read.checks.show_json_line) return refuse(self.read.failure, at, reason);
+        const line = 1 + std.mem.countScalar(u8, self.scanner.input[0..self.scanner.cursor], '\n');
+        var buffer: [96]u8 = undefined;
+        return refuse(self.read.failure, at, std.fmt.bufPrint(&buffer, "{s} (line {d})", .{ reason, line }) catch unreachable);
     }
 };
 fn tokenText(token: std.json.Token) []const u8 {
@@ -1067,7 +1075,7 @@ fn parseJson(read: *const Read, document: []const u8, at: []const u8) Error!std.
         const here = if (depth == 0) at else if (frames[depth - 1].key != null) frames[depth - 1].key_path else frames[depth - 1].path;
         const token = try json.next(here);
         if (token == .end_of_document) {
-            if (depth != 0 or root == null) return refuse(read.failure, here, "must contain one JSON value");
+            if (depth != 0 or root == null) return json.syntaxError(here, "must contain one JSON value");
             return root.?;
         }
         if (depth > 0) {
@@ -1101,7 +1109,7 @@ fn parseJson(read: *const Read, document: []const u8, at: []const u8) Error!std.
             else => return refuse(read.failure, here, "must be a JSON value"),
         };
         if (depth == 0) {
-            if (root != null) return refuse(read.failure, here, "must contain exactly one JSON value");
+            if (root != null) return json.syntaxError(here, "must contain exactly one JSON value");
             root = value;
         } else {
             const parent = &frames[depth - 1];

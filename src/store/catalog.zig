@@ -322,7 +322,7 @@ const written_tables = blk: {
             .columns = &.{
                 .{ .name = "tool_record_id", .type = .int, .range = .{ .min = 1 } },
                 .{ .name = "name", .text_role = .exact, .type = .{ .text = .{ .min = 1, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
-                .{ .name = "remote_name", .text_role = .exact, .type = .{ .text = .{ .min = 0, .max = tool_defs.max_name_bytes } }, .charset = "A-Za-z0-9_-" },
+                .{ .name = "remote_name", .text_role = .exact, .type = .{ .text = .{ .min = 0, .max = tool_defs.max_remote_bytes } }, .charset = "A-Za-z0-9_.-" },
                 .{ .name = "owner", .type = .{ .tag = &.{ "rui", "provider", "mcp", "app", "imported" } } },
                 .{
                     .name = "server",

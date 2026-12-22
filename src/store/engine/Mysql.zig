@@ -1,3 +1,4 @@
+const DispatchWake = @import("../../DispatchWake.zig");
 const std = @import("std");
 const write_batch = @import("../write_batch.zig");
 const timing = @import("../ticket_timing.zig");
@@ -43,6 +44,7 @@ pub const State = struct {
     pauses: *const @import("../../connection_pause.zig").Pauses = &@import("../../connection_pause.zig").none,
     epoch: u64 = 0,
     issued: ?*const engine.Marks = null,
+    independent: ?*std.atomic.Value(bool) = null,
     lane: Lane = 0,
     lanes: u8 = 1,
     commit_seq: u64 = 0,
@@ -344,6 +346,7 @@ fn lost(self: *Mysql) Failure {
             break :blk error.FailedAfterCommit;
         },
     };
+    if (s.independent) |fenced| Store.signalFence(fenced);
     self.state.failure = err;
     self.state.rerunnable = decided.rerunnable;
     return err;
@@ -501,7 +504,10 @@ pub fn stepRowGuard(self: *Mysql) Failure!bool {
 fn writeSave(s: *State) !void {
     const w = s.connection.batch();
     try w.print(fence_head ++ "{d}" ++ fence_epoch ++ "{d}" ++ fence_tail, .{ s.commit_seq, s.epoch });
-    if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, value| try w.print("," ++ issued.mark() ++ "=GREATEST(" ++ issued.mark() ++ ",{d})", .{value - 1});
+    if (s.issued) |counters| inline for (engine.issued_identities, counters) |issued, *counter| {
+        const value = if (s.independent != null) @atomicLoad(u64, counter, .monotonic) else counter.*;
+        try w.print("," ++ issued.mark() ++ "=GREATEST(" ++ issued.mark() ++ ",{d})", .{value - 1});
+    };
     try w.print(" WHERE lane={d};" ++ fence_guard, .{s.lane});
     try s.connection.writeCommit();
 }
@@ -602,6 +608,8 @@ pub fn startPass(self: *Mysql) Failure!void {
 }
 
 pub fn awaitAnswer(self: *Mysql) Failure!void {
+    const start = if (metrics.enabled) awakeNs(self.state.io) else 0;
+    defer if (metrics.enabled) self.state.counters.synchronous(.answer, awakeNs(self.state.io) -| start);
     while (!try self.answered()) self.state.connection.awaitReadable() catch try self.settleFailure(self.lost());
 }
 
@@ -619,6 +627,16 @@ pub fn awaitAny(lanes: []const *Mysql) Settled {
     return awaitLanes(lanes);
 }
 
+pub fn awaitDispatch(lanes: []const *Mysql, wait: DispatchWake.Wait) void {
+    var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
+    for (lanes, connections[0..lanes.len]) |lane, *connection| {
+        if (lane.state.pass_settled) return;
+        connection.* = &lane.state.connection;
+        if (connection.*.arrived() catch return) return;
+    }
+    wire.Connection.awaitAnyReadable(connections[0..lanes.len], wait) catch {};
+}
+
 fn awaitLanes(lanes: []const *Mysql) Settled {
     var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
     for (lanes, connections[0..lanes.len]) |lane, *connection| connection.* = &lane.state.connection;
@@ -627,7 +645,7 @@ fn awaitLanes(lanes: []const *Mysql) Settled {
             const arrived = lane.answered() catch |err| return .{ .lane = index, .failure = err };
             if (arrived) return .{ .lane = index, .failure = null };
         }
-        wire.Connection.awaitAnyReadable(connections[0..lanes.len]) catch {};
+        wire.Connection.awaitAnyReadable(connections[0..lanes.len], null) catch {};
     }
 }
 
@@ -1048,6 +1066,7 @@ pub fn excusesFailure(self: *const Mysql, failure: anyerror) bool {
 }
 
 fn settleLostTail(self: *Mysql) Failure!void {
+    if (self.state.independent != null) return error.FailedAfterCommit;
     if (!self.reconnectUnsaved()) return self.state.failure orelse error.FailedAfterCommit;
     self.forgetLostTransaction();
     self.state.tail = self.state.tail.on(.proved, self.state.lanes);
@@ -1082,6 +1101,7 @@ pub fn settleCommit(self: *Mysql) Failure!void {
 }
 
 fn settleLostCommit(self: *Mysql) Failure!void {
+    if (self.state.independent != null) return error.CommitOutcomeUnknown;
     const s = self.state;
     const reads: ?[]const u8 = s.connection.copyCommitTail(allocator);
     defer if (reads) |text| allocator.free(text);
@@ -1268,6 +1288,8 @@ pub fn totalChanges(self: *const Mysql) i64 {
 }
 pub fn releaseEntry(_: *Mysql) void {}
 pub fn awaitRaw(self: *Mysql) Failure!void {
+    const start = if (metrics.enabled) awakeNs(self.state.io) else 0;
+    defer if (metrics.enabled) self.state.counters.synchronous(.raw, awakeNs(self.state.io) -| start);
     while (!try self.rawAnswered()) self.state.connection.awaitReadable() catch return self.rawLost(error.StoreConnectionLost);
 }
 
@@ -1567,4 +1589,64 @@ test "mysql reconnect login owns its credentials even with ssl-ca trust" {
     try std.testing.expectEqualStrings("secret", options.password);
     try std.testing.expectEqualStrings("db", options.database);
     try std.testing.expect(options.address.tcp_tls.trust == .system);
+}
+
+test "dispatch poll probes buffered TLS beside a lane waiting on a lock" {
+    const readU64 = @import("../mysql_testing.zig").readU64;
+    var environ = try std.testing.environ.createMap(std.testing.allocator);
+    defer environ.deinit();
+    const port = environ.get("RUI_TEST_MYSQL_PORT") orelse {
+        if ((try @import("../wire/required_engines.zig").fromEnviron(&environ)).contains(.mysql)) return error.MissingMysqlTlsPort;
+        return error.SkipZigTest;
+    };
+    const options: wire.Options = .{
+        .address = .{ .tcp_tls = .{
+            .host = "127.0.0.1",
+            .port = try std.fmt.parseInt(u16, port, 10),
+            .trust = .{ .ca_file = environ.get("RUI_TEST_MYSQL_CA") orelse return error.MissingCa },
+        } },
+        .user = "root",
+        .password = environ.get("RUI_TEST_MYSQL_ROOT_PASSWORD") orelse return error.MissingPassword,
+        .database = "mysql",
+    };
+    var refusal: std.Io.Writer.Discarding = .init(&.{});
+    var lane: Mysql = .{ .state = try createState(null, std.testing.io) };
+    defer destroyState(lane.state);
+    const connection = &lane.state.connection;
+    try connection.open(options, &refusal.writer);
+    defer connection.close();
+    var sibling: Mysql = .{ .state = try createState(null, std.testing.io) };
+    defer destroyState(sibling.state);
+    const pending = &sibling.state.connection;
+    try pending.open(options, &refusal.writer);
+    defer pending.close();
+    try connection.query("SELECT CONNECTION_ID()");
+    const id = try readU64(connection);
+    var buffer: [128]u8 = undefined;
+    const lock = try std.fmt.bufPrint(&buffer, "SELECT GET_LOCK('dispatch-{d}', 60)", .{id});
+    try connection.query(lock);
+    try std.testing.expectEqual(@as(u64, 1), try readU64(connection));
+    try pending.query(lock);
+    try std.testing.expect(!try pending.arrived());
+    var wake = try DispatchWake.init();
+    defer wake.deinit();
+    try connection.query("SELECT 7");
+    var socket_wait: DispatchWake.Wait = .{};
+    socket_wait.add(connection.fd, std.c.POLL.IN, DispatchWake.afterMs(10_000));
+    try std.testing.expect(try socket_wait.poll());
+    const into = connection.cipher_in[connection.cipher_len..];
+    const bytes = std.c.recv(connection.fd, into.ptr, into.len, 0);
+    try std.testing.expect(bytes > 0);
+    connection.cipher_len += @intCast(bytes);
+    const deadline = DispatchWake.afterMs(10_000);
+    while (true) {
+        awaitDispatch(&.{ &sibling, &lane }, wake.waitUntil(deadline));
+        try std.testing.expect(DispatchWake.nowNs() < deadline);
+        if (try connection.arrived()) break;
+    }
+    try std.testing.expect(!try pending.arrived());
+    try std.testing.expectEqual(@as(u64, 7), try readU64(connection));
+    try connection.query("SELECT RELEASE_ALL_LOCKS()");
+    try std.testing.expectEqual(@as(u64, 1), try readU64(connection));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(pending));
 }

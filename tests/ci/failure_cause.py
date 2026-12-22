@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Name why a Selected checks or Promote run failed, and rerun it once when only infrastructure failed.
+"""Name why a Selected checks or Promote run failed, and retry eligible failures.
 
 A job failed for infrastructure when no runner ran it or the runner was lost,
 or when a step that only fetches or installs stopped: cancelled, or failed with
@@ -8,12 +8,10 @@ a check failure, including a timeout in a step that builds or tests.
 
 `explain` runs in an aggregate whose requirement failed and prints each failed
 job of the run attempt with its cause. `retry` runs after the run completes:
-on the first attempt of a pull request's run or of a promotion whose every
-failure was infrastructure, while that PR run still tests the PR's head or no
-later promotion started, it reruns the failed jobs once. A rerun job
-never repeats a test that ran: its tests were skipped or never started. A
-promotion's rerun reruns `qualified` and Release with it, so publication still
-waits for every tier, and Release resumes rather than repeats a publication.
+it retries infrastructure failures on the first attempt of a current PR or
+promotion. Later attempts of the latest promotion retry only when no runner
+took any of the failed jobs outside the aggregates. A promotion also reruns
+`qualified` and Release, so publication still waits for every tier.
 """
 import argparse
 import json
@@ -29,6 +27,9 @@ PROMOTE_EVENTS = frozenset({"workflow_dispatch", "schedule"})
 PROMOTE_AGGREGATES = frozenset({"qualified"})
 SELF_HOSTED_LABEL = "rui-mac"
 PINNED = f"; it was routed to {SELF_HOSTED_LABEL}, whose job-started hook rejects an automatic rerun"
+INFRA = frozenset({"infra", "unassigned"})
+
+
 def causes(jobs, annotations_of, log_of, finished=True):
     found = []
     for job in jobs:
@@ -37,6 +38,8 @@ def causes(jobs, annotations_of, log_of, finished=True):
         if job["status"] != "completed" and not finished:
             continue
         kind, why = cause(job, annotations_of(job), log_of(job) if needs_log(job) else None)
+        if kind == "infra" and not (job.get("runner_id") or job.get("runner_name") or job.get("steps")):
+            kind = "unassigned"
         if SELF_HOSTED_LABEL in (job.get("labels") or ()):
             why += PINNED
         found.append((job["name"], kind, why))
@@ -47,19 +50,28 @@ def promotion(run):
     return run["event"] in PROMOTE_EVENTS and run["name"] == PROMOTE
 
 
-def retry_refusal(run, found, current):
-    if run["conclusion"] != "failure":
-        return f"the run concluded {run['conclusion']}"
+def attempt_refusal(run, found):
     if run["event"] != "pull_request" and not promotion(run):
         return f"the run is a {run['event']} run of {run['name']}, neither a pull request's admission nor a promotion"
-    if run["run_attempt"] != 1:
-        return f"attempt {run['run_attempt']} already follows a retry or a manual rerun"
     if not found:
         return "only an aggregate failed, so the failure is its requirement, not infrastructure"
-    if checks := [name for name, kind, _ in found if kind != "infra"]:
+    if checks := [name for name, kind, _ in found if kind not in INFRA]:
         return "checks failed: " + ", ".join(checks)
     if pinned := [name for name, _, why in found if why.endswith(PINNED)]:
         return f"{SELF_HOSTED_LABEL} would reject a bot-triggered rerun of " + ", ".join(pinned)
+    if run["run_attempt"] != 1:
+        if not promotion(run):
+            return f"attempt {run['run_attempt']} already follows a retry or a manual rerun"
+        if any(kind != "unassigned" for _, kind, _ in found):
+            return "after attempt 1 only jobs that never got a runner can retry"
+    return None
+
+
+def retry_refusal(run, found, current):
+    if run["conclusion"] != "failure":
+        return f"the run concluded {run['conclusion']}"
+    if refusal := attempt_refusal(run, found):
+        return refusal
     if promotion(run):
         if current != run["id"]:
             return f"promotion run {current} started later; a rerun would queue behind or displace it"
@@ -85,11 +97,14 @@ def explain(repository, run_id, attempt, event, workflow):
     if not found:
         lines.append("No job of this run failed: the requirement above failed by itself, "
                      "such as a draft or a selection its results do not match.")
-    elif all(kind == "infra" for _, kind, _ in found):
-        automatic = attempt == "1" and (event == "pull_request" or promotion({"event": event, "name": workflow}))
-        follow = (f"{workflow} reruns the failed jobs once when the run finishes."
-                  if automatic else "Rerun the failed jobs.")
-        lines.append(f"Infrastructure only, no check failed. {follow}")
+    elif all(kind in INFRA for _, kind, _ in found):
+        run = dict(event=event, name=workflow, run_attempt=int(attempt))
+        if refusal := attempt_refusal(run, found):
+            follow = f"No automatic retry: {refusal}."
+        else:
+            current_run = "no newer Promote run exists" if promotion(run) else "the PR is open at this head"
+            follow = f"{workflow} retries the failed jobs if the run finishes with only these failures and {current_run}."
+        lines.append(f"Only infrastructure failures so far. {follow}")
     print("\n".join(f"::error::{line}" for line in lines))
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as output:
@@ -113,7 +128,9 @@ def retry(repository, run_id, dry_run):
     if refusal := retry_refusal(run, found, current(repository, run)):
         print(f"No retry: {refusal}.")
         return
-    print(f"Infrastructure only on attempt 1 of {run['name']} for {run['head_sha']}: rerunning the failed jobs once.")
+    action = "would rerun" if dry_run else "rerunning"
+    print(f"Infrastructure only on attempt {run['run_attempt']} of {run['name']} for {run['head_sha']}: "
+          f"{action} the failed jobs.")
     if not dry_run:
         gh("api", "-X", "POST", f"repos/{repository}/actions/runs/{run_id}/rerun-failed-jobs")
 
@@ -122,7 +139,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("explain", help="name each failed job of this run attempt and its cause")
-    rerun = commands.add_parser("retry", help="rerun a completed run's failed jobs once if only infrastructure failed")
+    rerun = commands.add_parser("retry", help="rerun a completed run's eligible infrastructure failures")
     rerun.add_argument("--run-id", required=True)
     rerun.add_argument("--dry-run", action="store_true", help="classify without rerunning")
     args = parser.parse_args()

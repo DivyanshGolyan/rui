@@ -1379,6 +1379,24 @@ test "every endpoint up to max_endpoints registers before the bounded refusal" {
     try std.testing.expectError(error.TooManyEndpoints, client.addEndpoint("http://127.0.0.1:99/refused"));
 }
 
+test "an additional path can share a full origin table but cannot add another origin" {
+    var client: http.Client = undefined;
+    try client.init(std.testing.allocator, std.testing.io, .{
+        .endpoint_limit = http.max_endpoints + 1,
+        .stream_capacity = 1,
+        .inactivity_ns = std.time.ns_per_s,
+        .connect_timeout_ns = std.time.ns_per_s,
+    });
+    defer client.deinit();
+    for (0..http.max_endpoints) |index| {
+        var text: [48]u8 = undefined;
+        _ = try client.addEndpoint(try std.fmt.bufPrint(&text, "http://127.0.0.1:{d}/first", .{index + 1}));
+    }
+    try std.testing.expectError(error.TooManyEndpoints, client.addEndpoint("http://127.0.0.1:99/refused"));
+    _ = try client.addEndpoint("http://127.0.0.1:1/second");
+    try std.testing.expectError(error.TooManyEndpoints, client.addEndpoint("http://127.0.0.1:1/third"));
+}
+
 test "https: trust is loaded by the first https endpoint, and a missing CA file fails it" {
     var client: http.Client = undefined;
     try client.init(std.testing.allocator, std.testing.io, .{

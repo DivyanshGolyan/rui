@@ -1087,7 +1087,7 @@ test "a set of one model output settles as the single settlement does" {
             defer set_output.close();
             const items = [_]Store.SettleItem{.{ .binding = set_binding, .output = &set_output.output, .faults = .{} }};
             var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-            set.settleModelSuccessSet(&items, &results);
+            Store.Sets.settleModelSuccessSet(&set, &items, &results);
             try std.testing.expect((try results[0]) == null);
 
             const stored = "SELECT count(*) FROM model_output_item";
@@ -1132,7 +1132,7 @@ test "a set of one Bash output admits its call as the single Bash settlement doe
             var set_head: action_domain.ArgumentsHead = .{};
             const items = [_]Store.SettleItem{.{ .binding = set_binding, .output = &set_output.output, .faults = .{}, .bash = .{ .capacity = capacity, .timeout_ms = 1234, .out = &set_input, .head = &set_head } }};
             var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-            set.settleModelSuccessSet(&items, &results);
+            Store.Sets.settleModelSuccessSet(&set, &items, &results);
             const set_admission = try results[0];
 
             try std.testing.expect(single_admission != null);
@@ -1167,7 +1167,7 @@ test "a set item with an invalid Bash timeout is refused before anything settles
             var head: action_domain.ArgumentsHead = .{};
             const items = [_]Store.SettleItem{.{ .binding = binding, .output = &output.output, .faults = .{}, .bash = .{ .capacity = capacity, .timeout_ms = 0, .out = &input, .head = &head } }};
             var results: [1]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-            storage.settleModelSuccessSet(&items, &results);
+            Store.Sets.settleModelSuccessSet(&storage, &items, &results);
             try std.testing.expectError(error.InvalidActionTimeout, results[0]);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation", .{}));
@@ -1211,7 +1211,7 @@ test "store.mysql settle set takes one model output per lane in one queue take" 
         .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
     };
     var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-    storage.settleModelSuccessSet(&items, &results);
+    Store.Sets.settleModelSuccessSet(&storage, &items, &results);
     try std.testing.expect((try results[0]) == null);
     try std.testing.expect((try results[1]) == null);
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
@@ -1244,7 +1244,7 @@ test "store.mysql settle set reruns only the lane that lost its connection befor
         .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
     };
     var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-    storage.settleModelSuccessSet(&items, &results);
+    Store.Sets.settleModelSuccessSet(&storage, &items, &results);
     try std.testing.expect((try results[0]) == null);
     try std.testing.expect((try results[1]) == null);
     try std.testing.expectEqual(before_b + 1, state_b.testing_shape.reconnects);
@@ -1275,7 +1275,7 @@ test "store.mysql settle set answers StoreFenced for a lane that refuses entry a
         .{ .binding = admitted.b, .output = &out_b.output, .faults = .{} },
     };
     var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-    storage.settleModelSuccessSet(&items, &results);
+    Store.Sets.settleModelSuccessSet(&storage, &items, &results);
     lane_b.loss.rewind_pending = false;
     try std.testing.expect((try results[0]) == null);
     try std.testing.expectError(error.StoreFenced, results[1]);
@@ -1312,7 +1312,7 @@ test "store.mysql settle set refuses a stale binding on one lane and leaves that
         .{ .binding = stale, .output = &out_b.output, .faults = .{} },
     };
     var results: [2]anyerror!?action_domain.ActionAttemptAdmission = undefined;
-    storage.settleModelSuccessSet(&items, &results);
+    Store.Sets.settleModelSuccessSet(&storage, &items, &results);
     try std.testing.expect((try results[0]) == null);
     if (results[1]) |_| return error.TestUnexpectedResult else |err| try std.testing.expectEqual(expected, err);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
