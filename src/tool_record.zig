@@ -430,10 +430,6 @@ pub const HostToolSet = struct {
         return .{ .host_tool_set = self };
     }
 
-    pub fn writeMissingTool(self: *const HostToolSet, name: []const u8, out: *std.Io.Writer) !void {
-        try self.missingTool(name).write(out);
-    }
-
     pub fn find(self: *const HostToolSet, name: []const u8) ?usize {
         var low: usize = 0;
         var high = self.records.len;
@@ -1169,7 +1165,7 @@ test "MCP missing tools reports late servers and keeps long refusals within the 
     const set: HostToolSet = .{ .records = &.{}, .digests = &.{}, .configured_servers = &servers };
     var buffer: [HostToolSet.max_refusal_message_bytes]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    try set.writeMissingTool("lookup", &writer);
+    try set.missingTool("lookup").write(&writer);
     try std.testing.expectEqualStrings("spec.tools: lookup is not a known tool; MCP servers a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t are unavailable and may provide it", writer.buffered());
 
     for (&names, &servers) |*name, *server| server.* = name;

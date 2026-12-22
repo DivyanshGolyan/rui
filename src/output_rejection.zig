@@ -11,7 +11,7 @@ pub const Reason = blk: {
     var all: [std.meta.tags(codec.Reason).len + extra.len][]const u8 = undefined;
     var n = 0;
     for (std.meta.tags(codec.Reason)) |reason| switch (reason) {
-        .context_overflow, .provider_connection_closed, .temporary_provider_failure, .continuation_unavailable, .reasoning_deadline_exceeded => {},
+        .context_overflow, .provider_connection_closed, .temporary_provider_failure, .continuation_unavailable, .reasoning_deadline_exceeded, .provider_output_limit => {},
         else => {
             all[n] = codec.reasonName(reason);
             n += 1;

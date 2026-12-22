@@ -7,9 +7,11 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"harnessbench/loadgen/clock"
+	"harnessbench/loadgen/codec"
 	"harnessbench/loadgen/core"
 	"harnessbench/loadgen/users"
 )
@@ -20,7 +22,10 @@ type (
 		err    error
 	}
 	requestEvent struct {
-		req    core.Request
+		parts  []core.Part
+		bytes  int
+		now    int64
+		detail func() string
 		answer chan core.Reply
 	}
 	replyDone struct {
@@ -32,6 +37,9 @@ type (
 	trailerDone struct {
 		id string
 		t  timing
+	}
+	settledEvent struct {
+		s users.Settlement
 	}
 	userDone struct {
 		row *userRow
@@ -45,6 +53,7 @@ type (
 type driver struct {
 	plan    *core.Plan
 	prof    *core.Profile
+	codec   codec.Codec
 	mach    *core.Machine
 	planDir string
 	harness string
@@ -67,6 +76,13 @@ type driver struct {
 	calls    []*callRow
 	byID     map[string]*callRow
 	userRows []*userRow
+	byTurn   map[[2]int]*userRow
+	lv       *levelRun
+	aux      []auxRow
+	auxCount map[string]int
+	auxIDs   atomic.Int64
+	detail   func() string
+	drainBy  atomic.Int64
 
 	drained                            bool
 	pendingTrailers                    int
@@ -100,8 +116,20 @@ func (d *driver) handle(e any) {
 		d.runnerFail("runner closed stdin before seal")
 	case attachedEvent:
 		d.attached(e)
+	case auxEvent:
+		d.auxCall(e)
 	case requestEvent:
-		d.apply(d.mach.Step(e.req), e.answer)
+		n := len(d.calls)
+		d.detail = e.detail
+		d.apply(d.mach.Step(core.Request{Ev: d.mach.Match(e.parts, e.bytes), Now: e.now}), e.answer)
+		if d.lv != nil && len(d.calls) > n {
+			d.lv.received(d.calls[n], e.now)
+		}
+		d.detail = nil
+	case openedEvent:
+		d.opened(e)
+	case windowEvent:
+		d.windowWritten(e)
 	case replyDone:
 		row := d.byID[e.id]
 		if row == nil {
@@ -127,6 +155,12 @@ func (d *driver) handle(e any) {
 			ev = core.Rejected{Agent: e.row.Agent, Turn: e.row.Turn, Reason: e.o.Err}
 		}
 		d.apply(d.mach.Step(ev), nil)
+	case settledEvent:
+		now := e.s.At
+		if row := d.byTurn[[2]int{e.s.Agent, e.s.Turn}]; row != nil && e.s.Err == "" {
+			row.SettledNs = now
+		}
+		d.apply(d.mach.Step(core.Settled{Agent: e.s.Agent, Turn: e.s.Turn, Now: now, Err: e.s.Err}), nil)
 	case failEvent:
 		d.fail(e.f)
 	case core.ArgsWriting:
@@ -163,6 +197,8 @@ func (d *driver) control(m ctlMsg) {
 		}
 		d.phase = "running"
 		d.goRun()
+	case "next", "repeat", "stop":
+		d.levelCommand(m.Type)
 	case "seal":
 		if d.phase != "running" {
 			d.runnerFail("seal before go")
@@ -189,7 +225,11 @@ func (d *driver) usersDialer(raw json.RawMessage) (func() (users.Client, error),
 		if err := json.Unmarshal(raw, &l); err != nil || l.Socket == "" {
 			return nil, errors.New("attach needs one users socket before go")
 		}
-		return func() (users.Client, error) { return users.DialLine(l.Socket) }, nil
+		var settled func(users.Settlement)
+		if d.plan.Header.Version == 2 {
+			settled = func(s users.Settlement) { d.post(settledEvent{s: s}) }
+		}
+		return func() (users.Client, error) { return users.DialLine(l.Socket, settled) }, nil
 	case "rui":
 		var cfg users.RuiConfig
 		if err := json.Unmarshal(raw, &cfg); err != nil || cfg.Socket == "" {
@@ -202,8 +242,8 @@ func (d *driver) usersDialer(raw json.RawMessage) (func() (users.Client, error),
 
 func (d *driver) attach(dial func() (users.Client, error)) {
 	client, err := dial()
-	if err == nil {
-		if perr := client.Prepare(len(d.plan.Agents)); perr != nil {
+	if err == nil && d.lv == nil {
+		if perr := client.Open(0, len(d.plan.Agents)); perr != nil {
 			_ = client.Close()
 			client, err = nil, perr
 		}
@@ -224,12 +264,34 @@ func (d *driver) attached(e attachedEvent) {
 }
 
 func (d *driver) goRun() {
+	go d.tick()
+	if d.lv != nil {
+		d.sampler = startSampler(d.cpus)
+		d.startNs = clock.Now()
+		d.apply(d.mach.Step(core.Start{Now: d.startNs}), nil)
+		return
+	}
+	if turns := d.plan.HistoryTurns(); turns > 0 {
+		say(d.stdout, d.stderr, seedingMsg{Type: "seeding", Turns: turns})
+		d.apply(d.mach.Step(core.Seed{Now: clock.Now()}), nil)
+		return
+	}
+	d.start()
+}
+
+func (d *driver) start() {
 	d.sampler = startSampler(d.cpus)
 	effs := d.mach.Step(core.Start{Now: clock.Now()})
 	d.startNs, d.beginNs, d.endNs = d.mach.Times()
+	if d.plan.Header.Mode == "timed" {
+		d.drainAfter(d.endNs)
+	}
 	say(d.stdout, d.stderr, startedMsg{Type: "started", StartNs: d.startNs, BeginNs: d.beginNs, EndNs: d.endNs})
-	go d.tick()
 	d.apply(effs, nil)
+}
+
+func (d *driver) drainAfter(end int64) {
+	d.drainBy.Store(end + d.plan.Header.DrainNs)
 }
 
 func (d *driver) tick() {
@@ -263,13 +325,17 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 				d.fail(failure{Phase: "internal", Reason: "submit before the users client attached"})
 				return
 			}
-			row := &userRow{Agent: e.Agent, Turn: e.Turn, DueNs: e.DueNs}
+			row := &userRow{Agent: e.Agent, Turn: e.Turn, DueNs: e.DueNs, History: e.History}
 			d.userRows = append(d.userRows, row)
+			if d.lv != nil {
+				d.lv.users = append(d.lv.users, row)
+			}
+			d.byTurn[[2]int{e.Agent, e.Turn}] = row
 			d.client.Submit(e.Agent, e.Turn, e.Text, func(o users.Outcome) {
 				d.post(userDone{row: row, o: o})
 			})
 		case core.Reply:
-			row := &callRow{Agent: e.Agent, Turn: e.Turn, Call: e.Call, ResponseID: e.ResponseID, Cutoff: e.Cutoff, Proof: "none"}
+			row := &callRow{Agent: e.Agent, Turn: e.Turn, Call: e.Call, ResponseID: e.ResponseID, Cutoff: e.Cutoff, Proof: "none", History: e.Step.History}
 			if e.Step.Action != nil {
 				kind := e.Step.Action.Kind
 				row.Kind = &kind
@@ -292,12 +358,24 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			if row := d.byID[e.ResponseID]; row != nil {
 				row.Proof = e.State
 			}
+		case core.Open:
+			d.openLevel(e)
+		case core.Measuring:
+			d.measuring(e)
+		case core.Measured:
+			d.closeWindow(e)
+		case core.Seeded:
+			d.start()
 		case core.Drained:
 			d.turnsFinished = true
 			d.drainedNs = e.At
 			d.drainIfReady()
 		case core.Fail:
-			d.fail(failureFrom(e.Failure))
+			f := failureFrom(e.Failure)
+			if f.Phase == "request" && !e.Explained && d.detail != nil {
+				f.Reason += ": " + d.detail()
+			}
+			d.fail(f)
 		default:
 			d.fail(failure{Phase: "internal", Reason: fmt.Sprintf("unexpected effect %T", eff)})
 		}
@@ -318,6 +396,10 @@ func (d *driver) fail(f failure) {
 		return
 	}
 	d.result = 1
+	if d.lv != nil && d.lv.level >= 0 {
+		level := d.lv.level
+		f.Level = &level
+	}
 	list, total := d.mach.Cursors(50)
 	co := cursorsOut{List: []cursorOut{}, Total: total}
 	for _, c := range list {
@@ -339,7 +421,7 @@ func (d *driver) seal() {
 		d.fail(failure{Phase: "runner", Reason: "runner sealed before the run drained"})
 		return
 	}
-	h := assess(d.calls, d.userRows, d.sampler)
+	h := assess(d.calls, d.userRows, d.sampler, d.limits())
 	d.result = 0
 	if err := d.finish("ok", nil, &h); err != nil {
 		d.result = 1
@@ -371,15 +453,23 @@ func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 		EndNs:         d.endNs,
 		DrainedNs:     d.drainedNs,
 		Calls:         len(d.calls),
-		AuxCalls:      0,
+		AuxCalls:      len(d.aux),
 	}
 	if fo != nil {
 		rf.Failure = fo
 	}
-	if h != nil {
-		rf.Health = h
+	if h == nil && d.sampler != nil {
+		partial := assess(d.calls, d.userRows, d.sampler, d.limits())
+		h = &partial
 	}
-	err := writeLedger(d.out, d.calls, d.userRows, rf)
+	rf.Health = h
+	if d.lv != nil {
+		if d.lv.window != nil {
+			d.lv.window.finish()
+		}
+		rf.Levels = d.lv.measured
+	}
+	err := writeLedger(d.out, d.calls, d.userRows, d.aux, rf)
 	if d.client != nil {
 		if cerr := d.client.Close(); cerr != nil {
 			fmt.Fprintf(d.stderr, "loadgen run: close users: %v\n", cerr)
@@ -387,4 +477,11 @@ func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 		d.client = nil
 	}
 	return err
+}
+
+func (d *driver) limits() limitsOut {
+	if d.plan.Header.Mode == "levels" {
+		return breakingLimits
+	}
+	return timingLimits
 }

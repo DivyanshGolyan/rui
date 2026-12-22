@@ -6,7 +6,7 @@ import unittest
 import build_files
 from caller_errors import (
     CATALOG, ROOT, allowance_growth, check, error_sites, inventory_path, lex, mapped_names,
-    needs_bootstrap, pending_names, production, read_sources, standard_names, toolchain_version,
+    pending_names, production, read_sources,
 )
 
 
@@ -134,28 +134,6 @@ fn live() anyerror!void { return error.NewCallerError; }
         with self.assertRaisesRegex(ValueError, "unclosed block"):
             production(lex('test "broken" { return error.TestOnly;'))
 
-    def test_bootstrap_uses_the_trusted_install_owners_exact_compiler_pin(self):
-        setup = "archive=zig-x86_64-linux-0.17.0\narchive=zig-aarch64-macos-0.17.0\n"
-        self.assertEqual(toolchain_version(setup), "0.17.0")
-        for invalid in ("", setup + "archive=zig-aarch64-linux-0.18.0\n"):
-            with self.subTest(setup=invalid):
-                with self.assertRaisesRegex(ValueError, "one exact Zig release"):
-                    toolchain_version(invalid)
-
-    def test_standard_bootstrap_reads_pinned_sources_and_skips_test_blocks(self):
-        with tempfile.TemporaryDirectory() as directory:
-            std = Path(directory)
-            (std / "io.zig").write_text('pub const ReadError = error{NotOpenForReading};\n'
-                                        'return error.@"Expected closing ]";\n'
-                                        'test fixture { const E = error{NotStandardProduction}; }')
-            environment = '.{ .version = "0.17.0", .std_dir = "' + str(std) + '" }'
-            self.assertEqual(standard_names("0.17.0", environment),
-                             {"NotOpenForReading", "Expected closing ]"})
-            with self.assertRaisesRegex(ValueError, "needs pinned Zig"):
-                standard_names("0.18.0", environment)
-        with self.assertRaisesRegex(ValueError, "no Zig std sources"):
-            standard_names("0.17.0", environment)
-
     def test_repository_caller_sources_are_classified(self):
         self.assertEqual(check(read_sources()), [])
 
@@ -206,39 +184,17 @@ class TrustedPending(unittest.TestCase):
         if trusted:
             self.git("update-ref", "refs/remotes/origin/main", "HEAD")
 
-    def test_bootstrap_comes_from_trusted_production_names_not_candidate_pending(self):
-        self.write(CATALOG, "// Before the pending tuple existed.\n")
-        self.write("src/cli.zig", 'return error.OldFailure;\ntest "fixture" { return error.TestOnly; }\n')
-        self.write("src/client.zig", "return error.LegacyClientFailure;")
-        self.write("src/store/nested/owner.zig", "return error.NestedOwnerFailure;")
-        self.commit("trusted legacy owners", trusted=True)
-        self.write(CATALOG, catalog(("OldFailure", "LegacyClientFailure"), ("Classified", "NewContextual")))
-        self.write("src/preferences.zig", "return error.NewContextual;")
-        self.assertEqual(allowance_growth(self.root, bootstrap_names=set()), [])
-        self.assertEqual(check(read_sources(self.root)), [])
-        self.write(CATALOG, catalog(("OldFailure", "NestedOwnerFailure", "NewCallerError", "TestOnly")))
-        self.write("src/cli.zig", "return error.NewCallerError;")
-        self.commit("candidate grows bootstrap")
-        self.assertEqual(allowance_growth(self.root, bootstrap_names=set()), [
-            f"{CATALOG}: pending error NestedOwnerFailure exceeds the trusted allowance",
-            f"{CATALOG}: pending error NewCallerError exceeds the trusted allowance",
-            f"{CATALOG}: pending error TestOnly exceeds the trusted allowance",
-        ])
-
-    def test_std_only_names_are_bootstrap_eligible_but_never_enlarge_an_existing_tuple(self):
-        self.write(CATALOG, "// Before pending existed.\n")
-        self.commit("before the catalog ratchet", trusted=True)
-        self.assertTrue(needs_bootstrap(self.root))
-        self.write(CATALOG, catalog(("NotOpenForReading",)))
-        self.write("src/client.zig", "const E = error{NotOpenForReading};")
-        external = {"NotOpenForReading", "AnotherStdError"}
-        self.assertEqual(allowance_growth(self.root, bootstrap_names=external), [])
-        self.commit("seed inherited std failure", trusted=True)
-        self.assertFalse(needs_bootstrap(self.root))
-        self.write(CATALOG, catalog(("NotOpenForReading", "AnotherStdError")))
-        self.assertEqual(allowance_growth(self.root, bootstrap_names=external), [
-            f"{CATALOG}: pending error AnotherStdError exceeds the trusted allowance",
-        ])
+    def test_a_base_without_the_pending_tuple_fails_with_one_reason(self):
+        self.write("src/cli.zig", "return error.OldFailure;")
+        for message, source in (("no catalog", None), ("no tuple", "// no tuple\n")):
+            with self.subTest(base=message):
+                if source:
+                    self.write(CATALOG, source)
+                self.commit(message, trusted=True)
+                self.write(CATALOG, catalog(("OldFailure",)))
+                with self.assertRaisesRegex(ValueError, f"merge base .* has no {CATALOG} pending tuple"):
+                    allowance_growth(self.root)
+                (self.root / CATALOG).unlink()
 
     def test_existing_pending_can_only_shrink_and_cannot_restore_a_removed_name(self):
         self.write(CATALOG, catalog(("A", "B")))

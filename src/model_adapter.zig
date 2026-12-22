@@ -20,6 +20,7 @@ const provider = @import("provider.zig");
 const providers = @import("providers.zig");
 const output_decode = @import("output_decode.zig");
 const request_encoding = @import("request_encoding.zig");
+const object_check = @import("codecs/object_check.zig");
 const store = @import("store.zig");
 const stderr = @import("stderr.zig");
 const tools = @import("tools.zig");
@@ -500,7 +501,7 @@ test "provider interpretation retries clean close but not incomplete framing or 
     try expectStreamFailure(": keepalive\n\n", .temporary, "provider_transport_failure");
     try expectStreamFailure("data: {\"type\":\"response.created\"}\n\n", .temporary, "provider_transport_failure");
     try expectStreamFailure("data: {\"type\":\"response.created\"}\n", .permanent, "malformed_provider_output");
-    try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n", .permanent, "malformed_provider_output");
+    try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n", .permanent, "provider_output_limit");
     try expectStreamFailure("data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}\n\n", .permanent, "provider_reasoning_deadline_exceeded");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":123}\n\n", .permanent, "malformed_provider_output");
     try expectStreamFailure("data: {\"type\":\"error\",\"code\":\"slow_down\",\"code\":\"future\"}\n\n", .permanent, "malformed_provider_output");
@@ -509,7 +510,7 @@ test "provider interpretation retries clean close but not incomplete framing or 
 pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diagnostics.Evidence {
     var fact: diagnostics.Fact = .{ .effect = .excluded };
     fact.cause = switch (err) {
-        error.ModelImageUnsupported, error.UnsupportedOutputSchemaRoute => .{ .codec = .unsupported_feature },
+        error.UnsupportedOutputSchemaRoute => .{ .codec = .unsupported_feature },
         error.RequestScratchExhausted => .{ .storage = .capacity },
         error.RequestSealFailed, error.InjectedRequestWriteFailure, error.InjectedRequestSealFailure => .{ .storage = .unavailable },
         error.CodecDeclined => if (preparation) |p| decline: {
@@ -530,7 +531,6 @@ pub fn preparationEvidence(err: anyerror, preparation: ?*const Preparation) diag
 pub fn preparationFailureCode(err: anyerror) []const u8 {
     return switch (err) {
         error.OrderedInputLimit => @import("failure_class.zig").ordered_input_limit,
-        error.ModelImageUnsupported => "model_image_input_unsupported",
         error.ResourceExceeded => "resource_exceeded",
         error.ContinuationUnavailable => "continuation_unavailable",
         error.IncompatibleConnection => "incompatible_saved_connection",
@@ -579,6 +579,8 @@ pub const PreparationFaults = struct {
 
 const max_ordered_request_bytes: u64 = 512_000_000;
 const max_replayed_images: u16 = 1500;
+const omitted_for_model = "[Image omitted: this model does not accept images.]";
+const omitted_for_size = "[Image omitted: it is too large for this model.]";
 
 const RequestWriter = struct {
     io: std.Io,
@@ -935,15 +937,23 @@ pub const Preparation = struct {
         json: JsonEmission,
         raw: request_encoding.RawCursor,
         base64: request_encoding.Base64Cursor,
+        object: ObjectRead,
         history_memo,
 
         fn readsContent(self: *const Emission) bool {
             return switch (self.*) {
                 .none, .fixed, .history_memo => false,
                 .json => |*json| json.bytes == null,
-                .raw, .base64 => true,
+                .raw, .base64, .object => true,
             };
         }
+    };
+
+    const ObjectRead = struct {
+        content: store.HistoricalContent,
+        check: object_check.ObjectCheck,
+        offset: u64 = 0,
+        buffer: [request_encoding.window_bytes]u8 = undefined,
     };
 
     pub fn init(
@@ -1283,19 +1293,23 @@ pub const Preparation = struct {
         return switch (part.kind) {
             .text => self.loadItemHeader(.input_text, 0b1),
             .image => |image| image: {
-                try self.admitImage(image.media);
+                if (self.imageOmission(image.media)) |note| {
+                    self.handles[0] = .{ .text = note };
+                    break :image self.loadItemHeader(.input_text, 0b1);
+                }
+                if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
+                self.state.replayed_images += 1;
                 break :image self.loadItemHeader(.{ .input_image = contractValue(codec_abi.ImageMime, image.media.format) }, 0b1);
             },
         };
     }
 
-    fn admitImage(self: *Preparation, media: anytype) !void {
-        if (self.state.image_capability == .unsupported) return error.ModelImageUnsupported;
+    fn imageOmission(self: *Preparation, media: anytype) ?[]const u8 {
+        if (self.state.image_capability == .unsupported) return omitted_for_model;
         if (self.state.routes.binding(self.settings.provider.slice()).imageCostRule(self.settings.model.slice()) == .astra_auto and
             @import("input_media.zig").astraAuto(media.width, media.height) == .impossible)
-            return error.OrderedInputLimit;
-        if (self.state.replayed_images == max_replayed_images) return error.OrderedInputLimit;
-        self.state.replayed_images += 1;
+            return omitted_for_size;
+        return null;
     }
 
     fn toolResultItem(self: *Preparation) !Next {
@@ -1569,6 +1583,16 @@ pub const Preparation = struct {
                     self.state.emission = .{ .base64 = .{ .offset = 0, .carry_length = 0, .encoded_length = 0, .encoded_offset = 0 } };
                     return true;
                 },
+                .object => |handle| {
+                    std.debug.assert(self.item.has(handle));
+                    const content = switch (self.handles[handle]) {
+                        .content => |content| content,
+                        else => unreachable,
+                    };
+                    try self.page.openContent(content, &self.reader);
+                    self.state.emission = .{ .object = .{ .content = content, .check = .init() } };
+                    return true;
+                },
                 .content => |content| {
                     std.debug.assert(self.item.has(content.handle));
                     self.state.content = .{ .handle = content.handle, .escape = content.escape };
@@ -1643,24 +1667,42 @@ pub const Preparation = struct {
             .fixed => |*fixed| {
                 if (!try fixed.cursor.advance(fixed.bytes, &self.writer, bytes_left)) return false;
             },
-            .json => |*json| {
-                if (!try self.advanceJson(json, bytes_left)) return false;
-                if (json.bytes == null) self.reader.close();
-            },
+            .json => |*json| if (!try self.advanceJson(json, bytes_left)) return false,
             .raw => |*cursor| {
                 const source = HistoricalSource{ .reader = &self.reader };
                 if (!try cursor.advance(source, &self.writer, bytes_left)) return false;
-                self.reader.close();
             },
             .base64 => |*cursor| {
                 const source = HistoricalSource{ .reader = &self.reader };
                 if (!try cursor.advance(source, &self.writer, bytes_left)) return false;
-                self.reader.close();
+            },
+            .object => |*read| {
+                const replayed = try self.advanceObjectRead(read, bytes_left) orelse return false;
+                self.closeEmission();
+                try self.startSegment(replayed, .verbatim);
+                return true;
             },
             .history_memo => if (!try self.advanceMemoCopy(bytes_left, items_left)) return false,
         }
-        self.state.emission = .{ .none = {} };
+        self.closeEmission();
         return true;
+    }
+
+    fn advanceObjectRead(self: *Preparation, read: *ObjectRead, bytes_left: *usize) !?Segment {
+        const source = HistoricalSource{ .reader = &self.reader };
+        while (bytes_left.* != 0) {
+            const length = source.contentLength();
+            const wanted: usize = @intCast(@min(length - read.offset, read.buffer.len, bytes_left.*));
+            if (wanted != 0 and try source.readContent(read.offset, read.buffer[0..wanted]) != wanted) return error.ShortCanonicalRead;
+            read.offset += wanted;
+            bytes_left.* -= wanted;
+            switch (read.check.feed(read.buffer[0..wanted], read.offset == length)) {
+                .undecided => {},
+                .object => return .{ .source = .{ .content = read.content } },
+                .not_object => return .{ .source = .{ .bytes = "{}" } },
+            }
+        }
+        return null;
     }
 
     fn advanceJson(self: *Preparation, json: *JsonEmission, bytes_left: *usize) !bool {
@@ -2397,6 +2439,7 @@ fn settleComposedForTesting(
         .call_count = calls.len,
         .answer_length = 0,
         .answer_digest = protocol.contentDigest(""),
+        .ending = .whole,
         .response_id = .{},
         .model_evidence = .{ .len = 7, .bytes = .{1} ++ @as([774]u8, @splat(0)) },
         .request_id = .{},
@@ -3729,6 +3772,7 @@ fn settleItemsForTesting(setup: *PreparationTestSetup, binding: store.AttemptBin
         .call_count = calls,
         .answer_length = 0,
         .answer_digest = protocol.contentDigest(""),
+        .ending = .whole,
         .response_id = .{},
         .model_evidence = .{ .len = 7, .bytes = .{1} ++ @as([774]u8, @splat(0)) },
         .request_id = .{},
@@ -3856,6 +3900,198 @@ fn messagesCallForTesting(comptime thinking: bool, comptime call_id: []const u8)
         "data: {\"type\":\"content_block_stop\",\"index\":" ++ call_index ++ "}\n\n" ++
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
         "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn cutMessagesCallForTesting(comptime call_id: []const u8, comptime partial: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_" ++ call_id ++ "\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"" ++ call_id ++ "\",\"name\":\"bash\",\"input\":{}}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"" ++ partial ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+fn cutCallForTesting(codec: protocol.Codec, comptime call_id: []const u8) []const u8 {
+    const item = "{\"type\":\"function_call\",\"id\":\"item_" ++ call_id ++ "\",\"status\":\"incomplete\",\"name\":\"bash\",\"call_id\":\"" ++ call_id ++ "\",\"arguments\":\"{\\\"cmd\\\":\\\"ec\"}";
+    return switch (codec) {
+        .@"anthropic-messages/1" => cutMessagesCallForTesting(call_id, "{\\\"cmd\\\":\\\"ec"),
+        .@"openai-chat-completions/1" => "data: {\"id\":\"c\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"" ++ call_id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ec\"}}]}}]}\n\n" ++
+            "data: {\"id\":\"c\",\"model\":\"model-a\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" ++
+            "data: [DONE]\n\n",
+        else => "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\n" ++
+            "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r_" ++ call_id ++ "\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[" ++ item ++ "]}}\n\n",
+    };
+}
+
+const cut_call_text_for_testing = "Your reply reached its length limit, so this call to 'bash' was cut off and did not run. Send the content in several smaller calls.";
+
+test "a call cut at the length limit replays with its length result in a request each codec accepts" {
+    inline for (.{ .@"openai-responses/2", .@"anthropic-messages/1", .@"openai-chat-completions/1" }) |tag| {
+        const codec: protocol.Codec = tag;
+        const replay = try replayTextAfterCallForTesting(codec, .host_default, .{ .stream = cutCallForTesting(tag, "call_1") }, .{ .stream = cutCallForTesting(tag, "call_2") });
+        defer replay.deinit();
+        for ([_]std.json.Value{ replay.request.value, replay.resumed.value }) |request| {
+            var arguments: usize = 0;
+            var results: usize = 0;
+            switch (codec) {
+                .@"anthropic-messages/1" => for (request.object.get("messages").?.array.items) |message| {
+                    for (message.object.get("content").?.array.items) |block| {
+                        const kind = block.object.get("type").?.string;
+                        if (std.mem.eql(u8, kind, "tool_use")) {
+                            try std.testing.expectEqual(@as(usize, 0), block.object.get("input").?.object.count());
+                            arguments += 1;
+                        } else if (std.mem.eql(u8, kind, "tool_result")) {
+                            try std.testing.expectEqualStrings(cut_call_text_for_testing, block.object.get("content").?.string);
+                            results += 1;
+                        }
+                    }
+                },
+                .@"openai-chat-completions/1" => for (request.object.get("messages").?.array.items) |message| {
+                    if (message.object.get("tool_calls")) |calls| for (calls.array.items) |call| {
+                        try std.testing.expectEqualStrings("{\"cmd\":\"ec", call.object.get("function").?.object.get("arguments").?.string);
+                        arguments += 1;
+                    };
+                    if (std.mem.eql(u8, message.object.get("role").?.string, "tool")) {
+                        try std.testing.expectEqualStrings(cut_call_text_for_testing, message.object.get("content").?.string);
+                        results += 1;
+                    }
+                },
+                else => for (request.object.get("input").?.array.items) |item| {
+                    const kind = (item.object.get("type") orelse continue).string;
+                    if (std.mem.eql(u8, kind, "function_call")) {
+                        try std.testing.expectEqualStrings("{\"cmd\":\"ec", item.object.get("arguments").?.string);
+                        try std.testing.expectEqualStrings("incomplete", item.object.get("status").?.string);
+                        arguments += 1;
+                    } else if (std.mem.eql(u8, kind, "function_call_output")) {
+                        try std.testing.expectEqualStrings(cut_call_text_for_testing, item.object.get("output").?.string);
+                        results += 1;
+                    }
+                },
+            }
+            try std.testing.expect(arguments != 0);
+            try std.testing.expectEqual(arguments, results);
+        }
+    }
+}
+
+test "a call nested past the depth limit in a length-limited reply is judged cut off and replays as an empty input" {
+    const depth = @import("codecs/json.zig").max_depth;
+    const arguments = "{\\\"a\\\":" ++ @as([depth]u8, @splat('[')) ++ "1" ++ @as([depth]u8, @splat(']')) ++ "}";
+    const replay = try replayTextAfterCallForTesting(.@"anthropic-messages/1", .host_default, .{ .stream = cutMessagesCallForTesting("call_1", arguments) }, .{ .stream = messagesCallForTesting(false, "call_2") });
+    defer replay.deinit();
+    for ([_]std.json.Value{ replay.request.value, replay.resumed.value }) |request| {
+        const messages = request.object.get("messages").?.array.items;
+        var checked: usize = 0;
+        for (messages) |message| {
+            for (message.object.get("content").?.array.items) |block| {
+                const kind = block.object.get("type").?.string;
+                if (std.mem.eql(u8, kind, "tool_use") and std.mem.eql(u8, block.object.get("id").?.string, "call_1")) {
+                    try std.testing.expectEqual(@as(usize, 0), block.object.get("input").?.object.count());
+                    checked += 1;
+                } else if (std.mem.eql(u8, kind, "tool_result") and std.mem.eql(u8, block.object.get("tool_use_id").?.string, "call_1")) {
+                    try std.testing.expectEqualStrings(cut_call_text_for_testing, block.object.get("content").?.string);
+                    checked += 1;
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), checked);
+    }
+}
+
+test "a Messages request writes arguments that are not a JSON object as an empty input" {
+    const long = "{\"text\":\"" ++ @as([1500]u8, @splat('x')) ++ "\"}";
+    const cases = [_]struct { arguments: []const u8, kept: bool }{
+        .{ .arguments = long, .kept = true },
+        .{ .arguments = " {\"a\":[{}]} ", .kept = true },
+        .{ .arguments = long[0 .. long.len - 1], .kept = false },
+        .{ .arguments = "{} x", .kept = false },
+        .{ .arguments = "[1]", .kept = false },
+        .{ .arguments = "7", .kept = false },
+        .{ .arguments = "", .kept = false },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var stream: std.ArrayList(u8) = .empty;
+    try stream.appendSlice(arena.allocator(), "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cases\",\"model\":\"model-a\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (cases, 0..) |case, index| {
+        const partial = try std.json.Stringify.valueAlloc(arena.allocator(), case.arguments, .{});
+        try stream.print(arena.allocator(), "data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"case_{d}\",\"name\":\"unknown\",\"input\":{{}}}}}}\n\n", .{ index, index });
+        try stream.print(arena.allocator(), "data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n", .{ index, partial });
+        try stream.print(arena.allocator(), "data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try stream.appendSlice(arena.allocator(), "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\ndata: {\"type\":\"message_stop\"}\n\n");
+    const replay = try replayTextAfterCallForTesting(.@"anthropic-messages/1", .host_default, .{ .stream = stream.items }, .{ .stream = messagesCallForTesting(false, "call_2") });
+    defer replay.deinit();
+    for ([_]std.json.Value{ replay.request.value, replay.resumed.value }) |request| {
+        var index: usize = 0;
+        for (request.object.get("messages").?.array.items) |message| {
+            for (message.object.get("content").?.array.items) |block| {
+                if (!std.mem.eql(u8, block.object.get("type").?.string, "tool_use") or index == cases.len) continue;
+                const expected = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), if (cases[index].kept) cases[index].arguments else "{}", .{});
+                try std.testing.expect(jsonEqualForTesting(expected, block.object.get("input").?));
+                index += 1;
+            }
+        }
+        try std.testing.expectEqual(cases.len, index);
+    }
+}
+
+test "a Host summary cut at the length limit is never accepted, with or without a call" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("cut-summary-config");
+    var update: wire_request.ConfigureCommand = .{};
+    try update.key.set("cut-summary-instructions");
+    try update.session.set(session.slice());
+    update.configuration.compaction_instructions = try store.testingBytesContent(&setup.tmp, "cut-summary-instructions-text", "Summarize.");
+    defer update.removeTemporaryContent(std.testing.io) catch unreachable;
+    try std.testing.expect(try setup.storage.configure(&update, .{}) == .accepted);
+    try setup.submit("cut-summary-input", "cut-summary-input", session.slice(), "write it");
+    const call = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try setup.storage.settleModelAttemptFailure(call, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
+    const host = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try std.testing.expectEqual(store.ModelOperationKind.compaction, try setup.storage.modelOperationKind(host));
+    const message = "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"status\":\"incomplete\",\"content\":[{\"type\":\"output_text\",\"text\":\"half a summ\"}]}";
+    const tool_call = "{\"type\":\"function_call\",\"id\":\"fc\",\"status\":\"incomplete\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{\"}";
+    const head = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":";
+    const middle = "}\n\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[";
+    try std.testing.expectError(error.ProviderOutputLimit, settleStreamForTesting(&setup, host, "cut-summary-text", head ++ message ++ middle ++ message ++ "]}}\n\n", .@"openai-responses/1", .assistant_response));
+    try std.testing.expectError(error.SummaryCalledTool, settleStreamForTesting(&setup, host, "cut-summary-call", head ++ tool_call ++ middle ++ tool_call ++ "]}}\n\n", .@"openai-responses/1", .assistant_response));
+}
+
+test "a length-limited reply runs its finished call, rejects the cut one and continues the Turn" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("length-limit-config");
+    try setup.submit("length-limit-input", "length-limit-input", session.slice(), "write it");
+    const source = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const finished = "{\"type\":\"function_call\",\"id\":\"fc_done\",\"status\":\"completed\",\"name\":\"bash\",\"call_id\":\"done\",\"arguments\":\"{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run\\\",\\\"timeout_ms\\\":null}\"}";
+    const cut = "{\"type\":\"function_call\",\"id\":\"fc_cut\",\"status\":\"incomplete\",\"name\":\"bash\",\"call_id\":\"cut\",\"arguments\":\"{\\\"cmd\\\":\\\"cat <<\"}";
+    const sse = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ finished ++ "}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":" ++ cut ++ "}\n\n" ++
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[" ++ finished ++ "," ++ cut ++ "]}}\n\n";
+    try settleStreamForTesting(&setup, source, "length-limit-sse", sse, .@"openai-responses/1", .assistant_response);
+    try std.testing.expectEqual(@as(u64, 1), try store.testing.sqlite_only.queryU64(&setup.storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1", .{source.operation_id}));
+    const effect = (try setup.storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+    _ = try setup.storage.settleActionAttempt(effect, .succeeded, "ran", .{});
+    const next = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const request = try prepareMemoForTesting(&setup, next, null, .{});
+    defer std.testing.allocator.free(request.bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, request.bytes, .{});
+    defer parsed.deinit();
+    var seen: usize = 0;
+    for (requestHistory(parsed.value)) |item| {
+        const kind = (item.object.get("type") orelse continue).string;
+        if (!std.mem.eql(u8, kind, "function_call_output")) continue;
+        const output = item.object.get("output").?.string;
+        if (std.mem.eql(u8, item.object.get("call_id").?.string, "done")) {
+            try std.testing.expect(std.mem.indexOf(u8, output, "ran") != null);
+        } else try std.testing.expectEqualStrings(cut_call_text_for_testing, output);
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), seen);
 }
 
 test "a Messages Session replays an empty thinking block before its call and asks for drop_block" {
@@ -3996,6 +4232,7 @@ fn settleStreamForTesting(setup: *PreparationTestSetup, binding: store.AttemptBi
         .answer_item_ordinal = result.answer_item_ordinal,
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
+        .ending = result.ending,
         .response_id = result.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
@@ -4232,6 +4469,7 @@ test "compaction preparation appends request only trigger and replays asymmetric
         .answer_item_ordinal = result.answer_item_ordinal,
         .answer_length = result.answer_length,
         .answer_digest = result.answer_digest,
+        .ending = result.ending,
         .response_id = result.evidence.response_id,
         .model_evidence = accepted.model_evidence,
         .request_id = .{},
@@ -6268,6 +6506,7 @@ test "historical accepted assistant output a database team deleted or moved read
                 .answer_item_ordinal = validated.answer_item_ordinal,
                 .answer_length = validated.answer_length,
                 .answer_digest = validated.answer_digest,
+                .ending = validated.ending,
                 .response_id = validated.evidence.response_id,
                 .model_evidence = testing_absent_model_evidence,
                 .request_id = .{},
@@ -7572,8 +7811,21 @@ test "canonical ordered Action Resolution background final prefixes the same par
     }
 }
 
+fn omittedPartsForTesting(comptime note: []const u8) []const u8 {
+    return "[{\"type\":\"input_text\",\"text\":\"before\"},{\"type\":\"input_text\",\"text\":\"" ++ note ++ "\"},{\"type\":\"input_text\",\"text\":\"after\"}]";
+}
+
+fn surroundedImageForTesting(bytes: []const u8) [3]OrderedTestPart {
+    return .{ .{ .bytes = "before" }, .{ .bytes = bytes, .kind = .{ .image = .{} } }, .{ .bytes = "after" } };
+}
+
+fn expectImageNoteForTesting(request: []const u8, comptime note: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, request, omittedPartsForTesting(note)));
+    try std.testing.expectEqual(null, std.mem.indexOf(u8, request, "input_image"));
+}
+
 test "image model policy checks retained Message and Action inputs" {
-    const image = OrderedTestPart{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } };
+    const image = surroundedImageForTesting(@embedFile("codecs/fixtures/image-input/pixel.png"));
     const text = OrderedTestPart{ .bytes = "plain" };
     for ([_][]const u8{ "gpt-3.5-turbo-0125", "gpt-4.1", "unlisted-image-policy-model" }) |model_name| {
         for (0..3) |producer| {
@@ -7589,14 +7841,16 @@ test "image model policy checks retained Message and Action inputs" {
             try change.configuration.compaction_trigger.value.set("10000");
             try change.configuration.model.value.set(model_name);
             try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
-            try submitOrderedForTesting(&setup, session.slice(), "image-policy-message", if (producer == 1) &.{image} else &.{text});
+            try submitOrderedForTesting(&setup, session.slice(), "image-policy-message", if (producer == 1) &image else &.{text});
             var binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             if (producer == 2) {
                 try proposeOrderedActionsForTesting(&setup, binding, &.{.{ .item_id = "image-item", .call_id = "image-call" }});
                 const action = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-                try settleOrderedForTesting(&setup, action, &.{image});
+                try settleOrderedForTesting(&setup, action, &image);
                 binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             }
+            var first: ?[]u8 = null;
+            defer if (first) |bytes| std.testing.allocator.free(bytes);
             for (0..2) |attempt| {
                 if (attempt != 0) {
                     try setup.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
@@ -7604,14 +7858,14 @@ test "image model policy checks retained Message and Action inputs" {
                     var retry = (try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
                     binding = try retry.permit.consume();
                 }
+                const result = try prepareMemoForTesting(&setup, binding, null, .{});
+                defer std.testing.allocator.free(result.bytes);
                 if (std.mem.eql(u8, model_name, "gpt-3.5-turbo-0125") and producer != 0) {
-                    try std.testing.expectError(error.ModelImageUnsupported, prepareMemoForTesting(&setup, binding, null, .{}));
-                    try std.testing.expectEqualStrings("model_image_input_unsupported", preparationFailureCode(error.ModelImageUnsupported));
-                } else {
-                    const result = try prepareMemoForTesting(&setup, binding, null, .{});
-                    defer std.testing.allocator.free(result.bytes);
-                    try std.testing.expectEqual(producer != 0, std.mem.indexOf(u8, result.bytes, "\"type\":\"input_image\"") != null);
-                }
+                    try expectImageNoteForTesting(result.bytes, omitted_for_model);
+                } else try std.testing.expectEqual(producer != 0, std.mem.indexOf(u8, result.bytes, "\"type\":\"input_image\"") != null);
+                if (first) |bytes| {
+                    try std.testing.expectEqualStrings(bytes, result.bytes);
+                } else first = try std.testing.allocator.dupe(u8, result.bytes);
             }
             try std.testing.expect(!setup.storage.isFenced());
         }
@@ -7619,7 +7873,7 @@ test "image model policy checks retained Message and Action inputs" {
 }
 
 test "image model policy rechecks retained inputs after model switch" {
-    const image = OrderedTestPart{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } };
+    const image = surroundedImageForTesting(@embedFile("codecs/fixtures/image-input/pixel.png"));
     const text = OrderedTestPart{ .bytes = "plain" };
     for ([_][]const u8{ "gpt-3.5-turbo-0125", "gpt-4.1", "unlisted-image-policy-model" }) |model_name| {
         for (0..3) |producer| {
@@ -7627,12 +7881,12 @@ test "image model policy rechecks retained inputs after model switch" {
             try setup.init();
             defer setup.close();
             const session = try setup.configureImagePolicy("image-switch-config");
-            try submitOrderedForTesting(&setup, session.slice(), "image-switch-first", if (producer == 1) &.{image} else &.{text});
+            try submitOrderedForTesting(&setup, session.slice(), "image-switch-first", if (producer == 1) &image else &.{text});
             var binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             if (producer == 2) {
                 try proposeOrderedActionsForTesting(&setup, binding, &.{.{ .item_id = "switch-item", .call_id = "switch-call" }});
                 const action = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-                try settleOrderedForTesting(&setup, action, &.{image});
+                try settleOrderedForTesting(&setup, action, &image);
                 binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             }
             try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, binding, &.{"{\"type\":\"message\",\"id\":\"switch-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"}, "ok");
@@ -7646,13 +7900,21 @@ test "image model policy rechecks retained inputs after model switch" {
             try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
             try setup.submit("image-switch-next", "image-switch-next", session.slice(), "continue");
             binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const result = try prepareMemoForTesting(&setup, binding, null, .{});
+            defer std.testing.allocator.free(result.bytes);
             if (std.mem.eql(u8, model_name, "gpt-3.5-turbo-0125") and producer != 0) {
-                try std.testing.expectError(error.ModelImageUnsupported, prepareMemoForTesting(&setup, binding, null, .{}));
-            } else {
-                const result = try prepareMemoForTesting(&setup, binding, null, .{});
-                defer std.testing.allocator.free(result.bytes);
-                try std.testing.expectEqual(producer != 0, std.mem.indexOf(u8, result.bytes, "\"type\":\"input_image\"") != null);
-            }
+                try expectImageNoteForTesting(result.bytes, omitted_for_model);
+                try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, binding, &.{"{\"type\":\"message\",\"id\":\"switch-text-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"}, "ok");
+                try change.key.set("image-switch-back");
+                try change.configuration.model.value.set("gpt-4.1");
+                try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
+                try setup.submit("image-switch-again", "image-switch-again", session.slice(), "continue");
+                binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const back = try prepareMemoForTesting(&setup, binding, null, .{});
+                defer std.testing.allocator.free(back.bytes);
+                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, back.bytes, "\"type\":\"input_image\""));
+                try std.testing.expectEqual(null, std.mem.indexOf(u8, back.bytes, omitted_for_model));
+            } else try std.testing.expectEqual(producer != 0, std.mem.indexOf(u8, result.bytes, "\"type\":\"input_image\"") != null);
         }
     }
 }
@@ -7706,7 +7968,7 @@ test "old text request retries unchanged across later image message and final ac
     }
 }
 
-test "Astra image patch limit is enforced for Message and Action inputs on the OpenAI route" {
+test "Astra image patch limit omits oversized Message and Action inputs on the OpenAI route" {
     const fixtures = [_]struct { bytes: []const u8, impossible: bool }{
         .{ .bytes = @embedFile("testing/fixtures/astra-4800x6400.png"), .impossible = false },
         .{ .bytes = @embedFile("testing/fixtures/astra-4801x6400.png"), .impossible = true },
@@ -7743,26 +8005,33 @@ test "Astra image patch limit is enforced for Message and Action inputs on the O
         const configured = try setup.storage.configure(&create, .{});
         try std.testing.expect(configured == .accepted);
         const session = configured.accepted.session;
-        const image = OrderedTestPart{ .bytes = fixture.bytes, .kind = .{ .image = .{} } };
+        const image = surroundedImageForTesting(fixture.bytes);
         const text = OrderedTestPart{ .bytes = "inspect image" };
         stage = "submit";
-        try submitOrderedForTesting(&setup, session.slice(), "astra-boundary-message", if (action_input) &.{text} else &.{image});
+        try submitOrderedForTesting(&setup, session.slice(), "astra-boundary-message", if (action_input) &.{text} else &image);
         stage = "initial admission";
         var binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         if (action_input) {
             stage = "action setup";
             try proposeOrderedActionsForTesting(&setup, binding, &.{.{ .item_id = "astra-item", .call_id = "astra-call" }});
             const result_binding = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-            try settleOrderedForTesting(&setup, result_binding, &.{image});
+            try settleOrderedForTesting(&setup, result_binding, &image);
             binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         }
         stage = "prepare";
+        const prepared = try prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 16384);
+        defer std.testing.allocator.free(prepared.bytes);
         if (route.guarded and fixture.impossible) {
-            try std.testing.expectError(error.OrderedInputLimit, prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 16384));
-            try std.testing.expectEqualStrings("local_ordered_input_limit", preparationFailureCode(error.OrderedInputLimit));
+            try expectImageNoteForTesting(prepared.bytes, omitted_for_size);
+            stage = "retry";
+            try setup.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
+            try store.testing.exec(&setup.storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE operation_id=?1", .{binding.operation_id});
+            var retry = (try setup.storage.tryAdmitNextModelRetry(.empty(), .{}, null)).?;
+            binding = try retry.permit.consume();
+            const again = try prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 16384);
+            defer std.testing.allocator.free(again.bytes);
+            try std.testing.expectEqualStrings(prepared.bytes, again.bytes);
         } else {
-            const prepared = try prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 16384);
-            defer std.testing.allocator.free(prepared.bytes);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, prepared.bytes, "\"type\":\"input_image\""));
             try std.testing.expect(std.mem.indexOf(u8, prepared.bytes, "data:image/png;base64,") != null);
         }

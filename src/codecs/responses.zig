@@ -716,6 +716,7 @@ const Failure = error{
     ContextOverflow,
     ReasoningDeadlineExceeded,
     ReportedProviderFailure,
+    ProviderOutputLimit,
 } || Judge.Incompatibility || json.Error;
 
 comptime {
@@ -757,6 +758,7 @@ const Word = enum {
     clock_call,
     clock_call_output,
     completed,
+    max_output_tokens,
     assistant,
     commentary,
     partial_answer,
@@ -821,6 +823,7 @@ const Judge = struct {
     ignored: u8,
     result: Value,
     item_kind: ?codec_abi.OutputKind,
+    cut: bool,
 
     const max_frames = 5;
 
@@ -955,6 +958,14 @@ const Judge = struct {
             if (!(try self.word(.status)).is(.completed)) return error.UnsupportedItemStatus;
         }
 
+        fn completedOrCut(self: *const Frame) Incompatibility!bool {
+            if ((try self.get(.status)).shape == .absent) return false;
+            const status = try self.word(.status);
+            if (status.is(.incomplete)) return true;
+            if (!status.is(.completed)) return error.UnsupportedItemStatus;
+            return false;
+        }
+
         fn encrypted(self: *const Frame) Incompatibility!void {
             const value = try self.get(.encrypted_content);
             switch (value.shape) {
@@ -1047,6 +1058,10 @@ const Judge = struct {
                 require(.status, null);
                 return self.frame.completed();
             }
+            fn completedOrCut(self: Self) Incompatibility!bool {
+                require(.status, null);
+                return self.frame.completedOrCut();
+            }
             fn encrypted(self: Self) Incompatibility!void {
                 require(.encrypted_content, null);
                 return self.frame.encrypted();
@@ -1065,6 +1080,7 @@ const Judge = struct {
         self.ignored = 0;
         self.result = .{};
         self.item_kind = null;
+        self.cut = false;
     }
 
     fn key(self: *Judge, reader: *const json.Reader) void {
@@ -1262,7 +1278,7 @@ const Judge = struct {
                     .function_call => {
                         const rules = Rules(kindFields(.function_call)){ .frame = frame };
                         if (self.operation == .compaction) return error.UnsupportedProviderOutput;
-                        try rules.completed();
+                        self.cut = try rules.completedOrCut();
                         const caller = try rules.get(.caller);
                         switch (caller.shape) {
                             .absent, .null_value => {},
@@ -1289,7 +1305,7 @@ const Judge = struct {
                     },
                     .message => {
                         const rules = Rules(kindFields(.message)){ .frame = frame };
-                        try rules.completed();
+                        self.cut = try rules.completedOrCut();
                         if (!(try rules.word(.role)).is(.assistant)) return error.UnsupportedMessageRole;
                         const phase = try rules.get(.phase);
                         if (phase.shape != .absent and phase.shape != .null_value) {
@@ -1463,6 +1479,7 @@ pub const Stream = struct {
     done_marker: bool,
     item_count: u64,
     added_active: bool,
+    cut_item: bool,
 };
 
 pub fn begin(version: Version, operation: codec_abi.Operation) Stream {
@@ -1473,6 +1490,7 @@ pub fn begin(version: Version, operation: codec_abi.Operation) Stream {
         .done_marker = false,
         .item_count = 0,
         .added_active = false,
+        .cut_item = false,
     };
 }
 
@@ -1646,7 +1664,7 @@ fn verdict(stream: *Stream, scratch: *InterpretScratch, data: []const u8, at: *c
     switch (scratch.type.?) {
         .added => return addedItem(stream, scratch, at),
         .done => return doneItem(stream, scratch, at),
-        .completed => return completedResponse(stream, scratch, at),
+        .completed => return completedResponse(stream, scratch, at, .whole),
         .error_event => {
             if (try scratch.outer.getPtrConst(.code).get() == null) {
                 if (try scratch.outer.getPtrConst(.@"error").get()) |nested| try streamError(scratch, data, nested, &scratch.nested, .typed);
@@ -1663,6 +1681,7 @@ fn verdict(stream: *Stream, scratch: *InterpretScratch, data: []const u8, at: *c
         .incomplete => return switch (incompleteReason(scratch) orelse .incomplete) {
             .context_length_exceeded => error.ContextOverflow,
             .reasoning_deadline_exceeded => error.ReasoningDeadlineExceeded,
+            .max_output_tokens => completedResponse(stream, scratch, at, .length_limit),
             else => error.IncompleteProviderOutput,
         },
         .unsupported => return error.UnsupportedEventType,
@@ -1710,6 +1729,7 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
     const phase: codec_abi.Phase = if (kind != .message or phase_member.count == 0 or phase_member.shape != .string) .unphased else if (phase_member.word == .commentary) .commentary else if (phase_member.word == .final_answer) .final_answer else .unphased;
     stream.item_count += 1;
     stream.added_active = false;
+    stream.cut_item = stream.cut_item or judge.cut;
     return .{
         .item = .{
             .kind = kind,
@@ -1724,11 +1744,13 @@ fn doneItem(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At
     };
 }
 
-fn completedResponse(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At) Failure!Verdict {
+fn completedResponse(stream: *Stream, scratch: *const InterpretScratch, at: *codec_abi.At, ending: codec_abi.Ending) Failure!Verdict {
     at.* = .{ .stage = .response, .output_index = null };
-    if (stream.added_active) return error.UnfinishedProviderOutputItem;
+    if (ending == .whole and stream.added_active) return error.UnfinishedProviderOutputItem;
+    if (ending == .whole and stream.cut_item) return error.ContradictoryProviderOutput;
     stream.completed = true;
     var completed: codec_abi.Completed = .{
+        .ending = ending,
         .check = null,
         .response_id = .{ .start = 0, .length = 0 },
         .served_model = null,
@@ -1747,7 +1769,11 @@ fn responseCheck(scratch: *const InterpretScratch, completed: *codec_abi.Complet
     const response = try scratch.outer.getPtrConst(.response).required();
     if (response.shape != .object) return error.UnexpectedJsonDelimiter;
     const members = &scratch.response;
-    if (try (try members.getPtrConst(.status).required()).compared() != .completed) return error.UnsupportedResponseStatus;
+    const expected: Word = switch (completed.ending) {
+        .whole => .completed,
+        .length_limit => .incomplete,
+    };
+    if (try (try members.getPtrConst(.status).required()).compared() != expected) return error.UnsupportedResponseStatus;
     const id = try members.getPtrConst(.id).required();
     _ = try id.compared();
     if (id.decoded == 0) return error.EmptyProviderIdentity;
@@ -2190,7 +2216,7 @@ test "every item at its longest fits max_pieces and names only handles it has" {
             for (pieces.slice()) |piece| switch (piece) {
                 .literal => |bytes| try std.testing.expect(bytes.len != 0),
                 .content => |content| try std.testing.expect(header.has(content.handle)),
-                .base64 => |handle| try std.testing.expect(header.has(handle)),
+                .object, .base64 => |handle| try std.testing.expect(header.has(handle)),
             };
         };
     };
@@ -2303,7 +2329,7 @@ test "persistent reasoning is one configuration item where an Operation starts i
             for (pieces.slice()) |piece| try request.writeAll(switch (piece) {
                 .literal => |bytes| bytes,
                 .content => "m",
-                .base64 => unreachable,
+                .object, .base64 => unreachable,
             });
         } else false;
         if (case.request) |expected| {
@@ -2653,7 +2679,7 @@ test "an incomplete response names a reasoning deadline apart from its other rea
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}", "reasoning_deadline_exceeded" },
         .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"context_length_exceeded\"}}}", "context_overflow" },
-        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}", "incomplete_provider_output" },
+        .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens_later\"}}}", "incomplete_provider_output" },
         .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded_later\"}}}", "incomplete_provider_output" },
         .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"completed\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}", "incomplete_provider_output" },
         .{ "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":7}}}", "incomplete_provider_output" },

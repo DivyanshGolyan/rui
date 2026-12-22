@@ -145,6 +145,7 @@ const cores = .{
     .{ "codecs/json.zig", @import("codecs/json.zig") },
     .{ "codecs/json_document.zig", @import("codecs/json_document.zig") },
     .{ "codecs/messages.zig", @import("codecs/messages.zig") },
+    .{ "codecs/object_check.zig", @import("codecs/object_check.zig") },
     .{ "codecs/responses.zig", @import("codecs/responses.zig") },
     .{ "codecs/responses_clock.zig", @import("codecs/responses_clock.zig") },
     .{ "codex_credential_policy.zig", @import("codex_credential_policy.zig") },
@@ -154,7 +155,6 @@ const cores = .{
     .{ "command_queue.zig", @import("command_queue.zig") },
     .{ "command_reply.zig", @import("command_reply.zig") },
     .{ "command_spec.zig", @import("command_spec.zig") },
-    .{ "command_value.zig", @import("command_value.zig") },
     .{ "compaction_floor.zig", @import("compaction_floor.zig") },
     .{ "configuration_admission.zig", @import("configuration_admission.zig") },
     .{ "configuration_apply.zig", @import("configuration_apply.zig") },
@@ -218,8 +218,6 @@ const cores = .{
     .{ "github_arguments.zig", @import("github_arguments.zig") },
     .{ "github_catalog.zig", @import("github_catalog.zig") },
     .{ "github_discovery.zig", @import("github_discovery.zig") },
-    .{ "github_discussion.zig", @import("github_discussion.zig") },
-    .{ "github_discussion_compare.zig", @import("github_discussion_compare.zig") },
     .{ "github_fields_generated.zig", @import("github_fields_generated.zig") },
     .{ "github_observation.zig", @import("github_observation.zig") },
     .{ "github_polling.zig", @import("github_polling.zig") },
@@ -512,14 +510,7 @@ test {
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
     _ = @import("code_digest.zig");
-    _ = @import("github_discussion_compare_test.zig");
-    _ = @import("github_discussion_fetch.zig");
-    _ = @import("github_pr_watch_test.zig");
-    _ = @import("github_watch_baseline.zig");
-    _ = @import("github_watch_codec.zig");
-    _ = @import("github_watch_events.zig");
     _ = @import("github_watch_file.zig");
-    _ = @import("github_watch_history.zig");
     _ = @import("github_workflow_poll_test.zig");
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
@@ -689,13 +680,6 @@ fn importNames(comptime importer: []const u8) [cores.len][]const u8 {
 test "the HTTP/1.1 parser stays within the core boundary" {
     if (core_boundary.check(@embedFile("http1/Parser.zig"), &.{})) |violation| {
         std.debug.print("http1/Parser.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
-        return error.CoreBoundaryViolation;
-    }
-}
-
-test "the HTTP/1.1 request writer stays within the core boundary" {
-    if (core_boundary.check(@embedFile("http1/request.zig"), &.{"Parser.zig"})) |violation| {
-        std.debug.print("http1/request.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }

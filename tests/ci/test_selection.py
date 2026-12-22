@@ -1,4 +1,5 @@
 import ast
+import functools
 import json
 import re
 import os
@@ -20,6 +21,7 @@ import fixture_reach
 from dependency_replay import sqlite_bump, with_entry
 from select_tests import (ACCEPTANCE_INPUTS, BOOTSTRAP_INPUTS, BUILD_HUB, BUILD_MODULES, CACHE_POLICY, CHECK_COVERS, CI_RUNNABLE, CONTENT_RULES, DEPENDENCY_MANIFEST, DIAGNOSTIC_INTEGRATIONS, FIXTURES, ci_policy, documentation, PR_UNIT_ROOTS, changed_dependencies, dependency_entries, LIVE_POSTGRES_TARGETS, LIVE_RULES,
                           POLICY_SELF_CHECKS, RENDERER_HARNESSES, ROOT, RULES, SCREEN_TARGETS, SETUP_PARTS, TEST_CODE, UNIT_ROOTS, Graph, covers, execution_batches, matches, select,
+                          unchanged_self_checks, unit_source,
                           setup_requirements, tree_graph, uses_live_mysql, live_mysql_suites, mysql_provisioning, tooling)
 from select_tests import BROAD, DIRECT, GRAPH, attribute, tree_fixture_literals
 from qualification import LONG_GATES, NATIVE, SHARDS_BESIDE_LONG_GATE, qualification, shards
@@ -31,17 +33,53 @@ from host_process import dispose_all, wait_for
 AVAILABLE = set(build_files.steps())
 
 
-POLICY_UNITS = {
-    "driver": "test_selection.FullCheckPartitionTest", "admission": "test_admission",
-    "publication": "test_release_publication", "artifact": "test_build_artifact",
-    "locality": "test_client_locality", "formal": "test_formal_models",
-    "promotion": "test_promotion", "store": "test_store_engine_boundary",
-}
-NEW_POLICY_UNITS = ("promotion", "store")
+CODE_UNITS = frozenset({
+    "caller_errors.TrustedPending", "comments", "conflict_alert", "deep_modules_allowance", "docs_only",
+    "flake_sources.FlakeSourcesTest", "fresh_candidate", "historical_upgrade_artifact", "mac_runner",
+    "release_under_test", "screens_cleanup", "sparse_checkouts", "typescript_policy",
+})
+HOST_UNITS = frozenset({
+    "case_deadline", "policy_suite", "prepush", "prepush_red", "store_shards.LauncherTest", "unit_reach",
+    "fixture_user", "control_fixture", "loop_cost",
+})
+VERIFY_UNITS = frozenset({
+    "verify_rui", "verify_rui_build_here", "verify_rui_host_serve", "verify_rui_seed_fixture", "verify_rui_shots",
+})
+BUILD_UNITS = frozenset({
+    "build_artifact", "carry_results", "ci_plan", "coverage", "pr_shape", "promote_native_partitions", "promotion",
+    "quarantine.ListedTest", "quarantine.RunSelectedTest", "rsql_collector_fingerprint",
+    "selection.AssertedTextSelectionTest", "selection.BinarySourceSelectionTest", "selection.RuleMatchTest",
+    "admission", "agent_hooks", "unit_roots",
+})
+RELEASE_UNITS = frozenset({"release.PlanTest", "release_publication", "installer_boundary"})
+POLICY_UNITS = {short: f"test_{short}" for short in (
+    CODE_UNITS | HOST_UNITS | VERIFY_UNITS | BUILD_UNITS | RELEASE_UNITS | {
+        "build_transport", "selection.FullCheckPartitionTest", "client_locality", "formal_models",
+        "store_engine_boundary"})}
+CI_CODE_UNITS = frozenset(POLICY_UNITS) - {"formal_models", "client_locality"}
+FIXTURE_TREE_UNITS = frozenset({
+    "caller_errors.TrustedPending", "deep_modules_allowance", "docs_only", "flake_sources.FlakeSourcesTest",
+    "pr_shape", "selection.AssertedTextSelectionTest", "selection.BinarySourceSelectionTest", "admission",
+    "agent_hooks", "release.PlanTest", "case_deadline", "prepush", "prepush_red", "unit_reach",
+    "control_fixture", "verify_rui",
+})
+ALWAYS_RUN_CLASSES = (
+    "test_caller_errors.CallerErrors", "test_flake_sources.SleepOrderingTest", "test_quarantine.ListTest",
+    "test_release.InstallerTemplateTest", "test_selection.SelectionTest", "test_store_shards.ExclusiveOwnerTest",
+)
+SOURCE_LINTS = (
+    "test_content_owner", "test_host_settings_locality", "test_import_architecture", "test_key_reads",
+    "test_platform_boundary", "test_provider_locality", "test_store_schema_version",
+)
 POLICY_PROBES = {
-    "driver": "tests/integration/check.sh", "admission": "build.zig", "publication": "tests/ci/release_publication.py",
-    "artifact": "tests/ci/build_artifact.py", "locality": "src/cli.zig", "formal": "tests/formal/mysql_ownership/MysqlOwnership.tla",
-    "promotion": "tests/ci/promotion.py", "store": "src/store/schema.zig",
+    **{short: "tests/ci/unnamed_probe.py" for short in CI_CODE_UNITS},
+    **{short: "build/unit.zig" for short in BUILD_UNITS},
+    **{short: "tests/integration/host_process.py" for short in HOST_UNITS},
+    **{short: ".claude/skills/verify-rui/scripts/frames.json" for short in VERIFY_UNITS},
+    **{short: "release/platforms.json" for short in RELEASE_UNITS},
+    "build_transport": "src/build_transport.sh", "selection.FullCheckPartitionTest": "tests/integration/check.sh",
+    "client_locality": "src/cli.zig", "formal_models": "tests/formal/mysql_ownership/MysqlOwnership.tla",
+    "store_engine_boundary": "src/store/schema.zig",
 }
 REPO_PATH = re.compile(r"(?:src|release|docs|tests|research|clients|screen-emulator|\.github|\.claude)/\S+"
                        r"|build(?:\.zig\S*|/\S*)|install\.sh|openapi\.json|README\.md")
@@ -1478,31 +1516,57 @@ class SelectionTest(unittest.TestCase):
 
     def test_policy_self_checks_run_only_when_their_inputs_change(self):
         every = set(POLICY_UNITS)
+        store = "store_engine_boundary"
         for paths, run in (
-                (["src/cli.zig", "src/store/Store.zig", "tests/integration/human_cli_integration.py",
-                  "README.md", "clients/ts/src/wire.ts"],
-                 {"locality", "host_settings", "store", "flake", "imports", "harness", "verify"}),
-                (["tests/ci/select_tests.py"], every - {"formal"}),
-                (["tests/ci/requirements.txt"], every - {"locality", "formal"}),
-                (["tests/formal/mysql_ownership/MysqlOwnership.tla"], {"formal", "harness"}),
-                (["tests/ci/test_formal_models.py"], every - {"locality"}),
-                (["build.zig"], {"driver", "admission", "coverage", "imports", "flake", "harness"}),
-                ([".github/workflows/release.yml"], every - {"driver", "publication", "artifact", "locality", "formal"}),
-                (["src/wire_version.zig"], {"locality", "host_settings", "flake", "imports", "harness", "verify"}),
-                (["tests/integration/check.sh"], {"driver", "harness", "verify"}),
-                (["tests/integration/host_process.py", "src/cli.zig"],
-                 {"driver", "locality", "host_settings", "flake", "imports", "harness", "verify"}),
-                (["clients/ts/src/nested/client.ts"], {"locality", "host_settings", "flake"}),
-                (["tests/ci/client_locality.py"], every - {"formal"}),
-                (["tests/ci/test_client_locality.py"], every - {"formal"}),
-                (["tests/ci/caller_errors.py"], every - {"formal"}),
-                (["tests/ci/import_architecture.py"], every - {"formal"}),
-                (["tests/ci/host_settings_locality.py"], every - {"formal"}),
+                (["src/unnamed_probe.zig", "tests/integration/unnamed_probe.py", "docs/unnamed_probe.md"],
+                 {"client_locality"}),
+                (["src/store/unnamed_probe.zig"], {"client_locality", store}),
+                (["tests/ci/unnamed_probe.py"], CI_CODE_UNITS),
+                ([".github/workflows/unnamed_probe.yml"], CI_CODE_UNITS),
+                (["tests/formal/unnamed_probe.tla"], {"formal_models"}),
+                (["tests/ci/test_formal_models.py"], every - {"client_locality"}),
+                (["clients/ts/src/nested/unnamed_probe.ts"], {"client_locality"}),
+                (["tests/ci/client_locality.py"], every - {"formal_models"}),
+                (["tests/ci/test_client_locality.py"], every - {"formal_models"}),
+                (["tests/ci/caller_errors.py"], every - {"formal_models"}),
+                (["tests/ci/import_architecture.py"], every - {"formal_models"}),
+                (["tests/ci/host_settings_locality.py"], every - {"formal_models"}),
                 ):
             for phase in ("development", "review"):
                 with self.subTest(paths=paths, phase=phase):
                     skips = select(paths, phase, AVAILABLE)["policy_skips"]
                     self.assertEqual(set(short_names(skips)), every - run)
+
+    def test_each_policy_self_check_is_selected_by_every_module_it_imports(self):
+        @functools.cache
+        def imported(path, source):
+            names = set()
+            for node in ast.walk(ast.parse(source)):
+                if isinstance(node, ast.Import):
+                    names.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    names.add(node.module)
+            files = (next((file for folder in ("tests/ci", "tests/integration")
+                           if (file := ROOT / folder / f"{name}.py").is_file()), None) for name in names)
+            return {file.relative_to(ROOT).as_posix() for file in files if file}
+
+        for unit, _ in POLICY_SELF_CHECKS:
+            root = f"tests/ci/{unit.partition('.')[0]}.py"
+            pending = [(root, unit_source(unit))]
+            if unit.startswith("test_verify_rui"):
+                script = ".claude/skills/verify-rui/scripts/verify-rui"
+                pending.append((script, (ROOT / script).read_text()))
+            reached = set()
+            while pending:
+                path, source = pending.pop()
+                reached.add(path)
+                for found in imported(path, source) - reached:
+                    reached.add(found)
+                    pending.append((found, (ROOT / found).read_text()))
+            missed = sorted(path for path in reached
+                            if not path.startswith("tests/ci/") and unit in unchanged_self_checks([path]))
+            with self.subTest(unit=unit):
+                self.assertEqual(missed, [])
 
     def test_ci_policy_does_not_make_build_qualification_universal(self):
         for path in (".github/workflows/check.yml",
@@ -1633,7 +1697,7 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(select(["tests/qualification/linux-memory/results.json"], "review", AVAILABLE)["targets"], [])
 
     def test_real_mcp_sdk_is_selected_with_transport_and_fixture(self):
-        for path in ("src/mcp/Listing.zig", "src/http1/request.zig",
+        for path in ("src/mcp/Listing.zig", "src/http1/Parser.zig",
                      "tests/integration/mcp_sdk/server.mjs",
                      "tests/integration/mcp_sdk/package-lock.json"):
             targets = set(select([path], "review", AVAILABLE)["targets"])
@@ -1870,24 +1934,7 @@ fi
                     self.assertNotIn('uses: ./.github/actions/setup', policy)
                     self.assertIn('uses: ./.github/actions/policy', policy)
                     composite = Path('.github/actions/policy/action.yml').read_text()
-                    bootstrap_steps = re.findall(
-                        r'(?m)^    - uses: \./\.github/actions/setup\n(?:      .*\n)*', composite)
-                    self.assertEqual(len(bootstrap_steps), 1)
-                    self.assertEqual(composite.count('uses: ./.github/actions/setup'), 1)
-                    bootstrap = bootstrap_steps[0]
-                    self.assertEqual([line.strip() for line in bootstrap.splitlines()
-                                      if line.strip() and not line.lstrip().startswith('#')], [
-                        '- uses: ./.github/actions/setup',
-                        "if: ${{ steps.caller-bootstrap.outputs.needed == 'true' }}",
-                        'with:',
-                        "targets: '[]'",
-                        "compiled: 'true'",
-                        "cold: 'true'",
-                        "publish-caches: 'false'",
-                    ])
-                    self.assertIn('id: caller-bootstrap', composite)
-                    self.assertIn('python3 -B tests/ci/caller_errors.py --bootstrap-needed', composite)
-                    workflow = workflow.replace(bootstrap, '', 1)
+                    self.assertNotIn('uses: ./.github/actions/setup', composite)
                     producer = re.search(r'(?ms)^  linux_build:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     diagnostic_gate = ("publish-caches: ${{ github.ref == 'refs/heads/main' && "
                                        "!(github.event_name == 'workflow_dispatch' && inputs.cache_profile) }}")
@@ -2809,51 +2856,82 @@ class PolicySelfCheckTableTest(unittest.TestCase):
     def test_table_names_the_declared_units(self):
         self.assertEqual({unit for unit, _ in POLICY_SELF_CHECKS}, set(POLICY_UNITS.values()))
 
-    def test_new_entries_carry_the_ci_code_globs(self):
+    def test_each_tooling_entry_carries_the_ci_code_globs(self):
         table = dict(POLICY_SELF_CHECKS)
-        for short in NEW_POLICY_UNITS:
+        for short in CI_CODE_UNITS:
             with self.subTest(unit=short):
                 self.assertTrue({"tests/ci/*", ".github/*"} <= set(table[POLICY_UNITS[short]]))
 
     def test_source_only_change_skips_the_modules_that_do_not_read_src(self):
-        run = {"locality"}
+        run = {"client_locality"}
         for phase in ("development", "review"):
             with self.subTest(phase=phase):
-                self.assertEqual(self.skipped(["src/session.zig"], phase), set(POLICY_UNITS) - run)
+                self.assertEqual(self.skipped(["src/unnamed_probe.zig"], phase), set(POLICY_UNITS) - run)
 
     def test_each_declared_module_runs_for_a_change_to_its_own_input(self):
         table = dict(POLICY_SELF_CHECKS)
+        self.assertEqual(set(POLICY_PROBES), set(POLICY_UNITS))
         for short, path in POLICY_PROBES.items():
             with self.subTest(unit=short, path=path):
                 self.assertTrue(matches(path, table[POLICY_UNITS[short]]))
                 self.assertNotIn(short, self.skipped([path]))
 
-    def test_undeclared_modules_always_run(self):
+    def test_a_declared_unit_also_runs_for_a_path_its_own_code_names(self):
+        named = "src/store/migrations.zig"
+        unit, other = "release.PlanTest", "coverage"
+        table = dict(POLICY_SELF_CHECKS)
+        for short in (unit, other):
+            self.assertFalse(matches(named, table[POLICY_UNITS[short]]))
+        self.assertNotIn(unit, self.skipped([named]))
+        self.assertIn(other, self.skipped([named]))
+
+    def test_a_class_entry_reads_no_other_test_class(self):
+        own = unit_source("test_selection.RuleMatchTest")
+        self.assertIn("class RuleMatchTest", own)
+        self.assertIn("class FakeClock", own)
+        self.assertIn("POLICY_PROBES", own)
+        self.assertNotIn("class SelectionTest", own)
+        self.assertNotIn("class AssertedTextSelectionTest", own)
+
+    def test_undeclared_modules_and_classes_always_run(self):
         declared = {unit.split(".")[0] for unit in POLICY_UNITS.values()}
         undeclared = {path.stem for path in Path(__file__).parent.glob("test_*.py")} - declared
-        self.assertIn("test_release", undeclared)
-        self.assertIn("test_platform_boundary", undeclared)
-        self.assertIn("test_pr_shape", undeclared)
-        for paths in ([], ["src/session.zig"], ["tests/ci/policy.py"], ["build.zig"], [".github/workflows/check.yml"],
-                      ["docs/contracts/store.md"]):
+        for unit in SOURCE_LINTS:
+            self.assertIn(unit, undeclared)
+        for paths in ([], ["src/unnamed_probe.zig"], ["tests/ci/policy.py"], ["build.zig"],
+                      [".github/workflows/check.yml"], ["docs/contracts/store.md"]):
             with self.subTest(paths=paths):
                 skipped_units = select(paths, "development", AVAILABLE)["policy_skips"]
                 self.assertFalse(undeclared & {unit.split(".")[0] for unit in skipped_units})
+                prefixes = tuple(unit + "." for unit in skipped_units)
+                self.assertEqual([name for name in ALWAYS_RUN_CLASSES if f"{name}.".startswith(prefixes)], [])
+
+    def test_the_classes_that_always_run_exist(self):
+        for name in ALWAYS_RUN_CLASSES:
+            module, kind = name.split(".")
+            with self.subTest(name=name):
+                self.assertIn(f"\nclass {kind}(", (Path(__file__).parent / f"{module}.py").read_text())
 
     def test_no_change_skips_every_declared_unit(self):
         self.assertEqual(self.skipped([]), set(POLICY_UNITS))
 
     def test_repo_paths_read_by_each_module_match_its_inputs(self):
         table = dict(POLICY_SELF_CHECKS)
-        for short in NEW_POLICY_UNITS:
-            unit = POLICY_UNITS[short]
+        tracked = set(subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True).stdout.split())
+        for short, unit in POLICY_UNITS.items():
             with self.subTest(unit=unit):
-                source = (Path(__file__).parent / f"{unit}.py").read_text()
-                literals = {node.value for node in ast.walk(ast.parse(source))
+                literals = {node.value for node in ast.walk(ast.parse(unit_source(unit)))
                             if isinstance(node, ast.Constant) and isinstance(node.value, str)}
-                unnamed = sorted(value for value in literals if REPO_PATH.fullmatch(value)
-                                 and not (matches(value, table[unit]) or matches(f"{value}/x", table[unit])))
-                self.assertEqual(unnamed, [], f"{unit} names paths none of its declared inputs match")
+                paths = {value for value in literals if REPO_PATH.fullmatch(value)}
+                outside = {value for value in paths
+                           if not (matches(value, table[unit]) or matches(f"{value}/x", table[unit]))}
+                for value in outside & tracked:
+                    self.assertEqual(unchanged_self_checks([value]).count(unit), 0, value)
+                if short not in FIXTURE_TREE_UNITS:
+                    self.assertEqual(sorted(outside - tracked), [],
+                                     f"{unit} names paths none of its declared inputs match")
+                if short in ("promotion", "store_engine_boundary"):
+                    self.assertEqual(sorted(outside), [], f"{unit} reads only what it declares")
 
 
 class HostMemoryGateInputsSelectionTest(unittest.TestCase):
@@ -2861,7 +2939,7 @@ class HostMemoryGateInputsSelectionTest(unittest.TestCase):
         for path in ("src/codecs/fixtures/image-input/pixel.png",
                      "tests/ci/host_memory.py", "tests/ci/busy_host.py", "tests/ci/host_history.py",
                      "tests/integration/h2_fixture.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
-                     "tests/ci/bash_timing.py"):
+                     "tests/ci/bash_timing.py", "harness-bench/bench/plan.py", "harness-bench/bench/ledger.py"):
             with self.subTest(path=path):
                 self.assertTrue(select([path], "review", AVAILABLE)["linux_memory_checks"])
 
@@ -2887,8 +2965,18 @@ class LoadgenSelectionTest(unittest.TestCase):
             with self.subTest(phase=phase):
                 self.assertTrue(select(["harness-bench/loadgen/core/machine.go"], phase, AVAILABLE)["loadgen"])
 
+    def test_harness_bench_source_selects_the_loadgen_check_not_the_full_check(self):
+        for path in ("harness-bench/bench/verdict.py", "harness-bench/harnesses/x/adapter.ts"):
+            with self.subTest(path=path):
+                result = select([path], "review", AVAILABLE)
+                self.assertTrue(result["loadgen"])
+                self.assertFalse(result["linux_memory_checks"])
+                self.assertNotIn("check", result["targets"])
+                self.assertNotIn("Unclassified path: full PR set and the full check", result["reasons"])
+
     def test_unrelated_change_does_not_select_the_loadgen_check(self):
-        for path in ("src/client.zig", "tests/ci/test_selection.py", "harness-bench/loadgen_notes.md"):
+        for path in ("src/client.zig", "tests/ci/test_selection.py", "harness-bench/RULES.md",
+                     "harness-bench/loadgen/contract.md"):
             with self.subTest(path=path):
                 self.assertFalse(select([path], "review", AVAILABLE)["loadgen"])
 
@@ -2906,6 +2994,14 @@ class LoadgenSelectionTest(unittest.TestCase):
         found = [command for name, command in prepush.checks(["harness-bench/loadgen/core/machine.go"], AVAILABLE, "HEAD")
                  if name == "loadgen"]
         self.assertEqual(found, [prepush.loadgen_check(shutil.which("go"))])
+
+    def test_prepush_runs_the_harness_bench_tests_with_the_loadgen_check(self):
+        import prepush
+        planned = dict(prepush.checks(["harness-bench/bench/plan.py"], AVAILABLE, "HEAD"))
+        self.assertEqual(planned["harness-bench"][-5:],
+                         ["discover", "-s", "harness-bench/bench", "-t", "harness-bench"])
+        self.assertIn("loadgen", planned)
+        self.assertIn("tests/ci: test_mixed_workload.py", planned)
 
     def test_prepush_has_no_loadgen_check_for_unrelated_change(self):
         import prepush
@@ -3027,7 +3123,7 @@ class LinkedDependencySelectionTest(unittest.TestCase):
                 if select([path], "review", AVAILABLE, graph=graph)["fast_targets"]:
                     failures.append((path, "declared small class selects a PR target"))
                 continue
-            explicit = (ci_policy(path) or path.startswith(("tests/qualification/", "harness-bench/loadgen/"))
+            explicit = (ci_policy(path) or path.startswith(("tests/qualification/", "harness-bench/"))
                         or path in DIAGNOSTIC_INTEGRATIONS or graph.targets(path)
                         or any(matches(path, patterns) for patterns in rules)
                         or matches(path, BOOTSTRAP_INPUTS) or path in BUILD_MODULE_PATHS
@@ -3115,6 +3211,58 @@ class MysqlTestModulesTest(unittest.TestCase):
         for path in ("src/store/schema.zig", "src/store/domain/action.zig", "src/store/rsql_table.zig"):
             with self.subTest(path=path):
                 self.assertIn("store.archive_tests.", mysql_test_modules([path]))
+
+    def test_an_importer_reached_only_through_a_hub_keeps_just_its_quick_and_unrecorded_tests(self):
+        from select_tests import MYSQL_HUB_IMPORTERS, STORE_MYSQL_TIMES, mysql_test_modules, mysql_test_names
+        speeds = {"quick": 0.999, "slow": 1.0, "unrecorded": None}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src/store/tests").mkdir(parents=True)
+            (root / "tests/ci").mkdir(parents=True)
+            importers = {"plain_user": '@import("../plain.zig"); @import("../hub.zig");'}
+            importers.update({f"hub_user_{index}": '@import("../hub.zig");' for index in range(MYSQL_HUB_IMPORTERS - 1)})
+            for name, source in importers.items():
+                (root / f"src/store/tests/{name}.zig").write_text(source)
+            modules = {"changed": "store.hub.", "non-hub importer": "store.tests.plain_user.",
+                       "hub importer": "store.tests.hub_user_0."}
+            inventory = [f"{module}test.{speed} case" for module in modules.values() for speed in speeds]
+            (root / STORE_MYSQL_TIMES).write_text(json.dumps(
+                {f"{module}test.{speed} case": seconds for module in modules.values()
+                 for speed, seconds in speeds.items() if seconds is not None}))
+            selection = mysql_test_modules(["src/store/hub.zig", "src/store/plain.zig"], root)
+            chosen = set(mysql_test_names(selection, inventory, root))
+            for source, module in modules.items():
+                for speed in speeds:
+                    with self.subTest(source=source, speed=speed):
+                        self.assertEqual(f"{module}test.{speed} case" in chosen,
+                                         (source, speed) != ("hub importer", "slow"))
+            (root / "src/store/tests/hub_user_0.zig").unlink()
+            self.assertNotIn("~", "".join(mysql_test_modules(["src/store/hub.zig"], root)))
+
+    def test_the_hubs_of_the_tree(self):
+        from select_tests import MYSQL_HUB_IMPORTERS, STORE_TESTS, importing_tests
+        tests = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / STORE_TESTS).glob("*.zig")}
+        hubs = {str(path.relative_to(ROOT)) for path in (ROOT / "src/store").rglob("*.zig")
+                if len(importing_tests(str(path), tests)) >= MYSQL_HUB_IMPORTERS}
+        self.assertEqual(hubs, {"src/store/Store.zig", "src/store/testing.zig", "src/store/tests.zig"})
+
+    def test_a_hub_alone_selects_no_slow_test_of_an_unrelated_module(self):
+        from select_tests import MYSQL_ALWAYS, STORE_MYSQL_TIMES, mysql_test_modules, mysql_test_names
+        times = json.loads((ROOT / STORE_MYSQL_TIMES).read_text(encoding="utf-8"))
+        aggregate = "store.tests.test_0"
+        inventory = [*times, aggregate]
+        slow = {name for name, seconds in times.items() if seconds >= 1}
+        hubs = {"src/store/Store.zig": "store.Store.", "src/store/testing.zig": "store.testing.",
+                "src/store/tests.zig": "store.tests.test"}
+        for path, own in hubs.items():
+            with self.subTest(path=path):
+                chosen = mysql_test_names(mysql_test_modules([path]), inventory)
+                related = (own, *MYSQL_ALWAYS)
+                self.assertEqual([name for name in chosen if name in slow and not name.startswith(related)], [])
+                self.assertTrue(any(not name.startswith(related) for name in slow))
+                self.assertTrue(any(name.startswith("store.tests.tool_set.") for name in chosen))
+                if path == "src/store/tests.zig":
+                    self.assertIn(aggregate, chosen)
 
 
 class StoreLiveMysqlLegTest(unittest.TestCase):

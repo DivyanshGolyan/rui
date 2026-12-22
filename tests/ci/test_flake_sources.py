@@ -10,7 +10,7 @@ import unittest
 
 import flake_sources as flake
 from flake_sources import (ROOT, ZIG_POLL_HELPER, PYTHON_POLL_HELPER, zig_blocks, zig_sleep_ordering,
-    sleep_python_tree, python_sleep_ordering, sleep_ordering, sleep_keys, tree_sources,
+    sleep_python_tree, python_sleep_ordering, sleep_ordering, sleep_keys, read_sources,
     review_base_sources, review_base_ceiling, moved_ceiling, sleep_allowlist_problems, load_sleep_allowance)
 
 
@@ -190,7 +190,7 @@ class FlakeSourcesTest(unittest.TestCase):
             zig.write_text('fn helper() void {}\ntest "one" {}\ntest "two" { io.sleep(1); }\n')
             self.assertEqual(run(), 1)
 
-    def test_trusted_base_and_bootstrap(self):
+    def test_trusted_base(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             def git(*args):
@@ -202,12 +202,16 @@ class FlakeSourcesTest(unittest.TestCase):
             git('add', '.')
             git('commit', '-qm', 'base')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+            missing = f'merge base .* has no {flake.ALLOWANCE} to compare against'
+            with self.assertRaisesRegex(ValueError, missing):
+                flake.trusted_allowance(root)
+            with self.assertRaisesRegex(ValueError, missing):
+                flake.review_base_ceiling(root)
+            with contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(flake.main([], root), 1)
+            self.assertRegex(errors.getvalue(), missing)
             (root / 'tests/x.py').write_text('time.sleep(1)\ntime.sleep(1)\n')
-            expected = {'tests/x.py': {'fixed_sleep': {'<module>': [1, 'Existing fixed sleep recorded at migration']}}}
-            self.assertEqual(flake.trusted_allowance(root), expected)
-            with contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(flake.main(['--seed'], root), 0)
-            self.assertEqual(flake.validate(json.loads(output.getvalue())), expected)
+            expected = {'tests/x.py': {'fixed_sleep': {'<module>': [1, 'settle']}}}
             target = root / flake.ALLOWANCE
             target.parent.mkdir(parents=True)
             target.write_text(json.dumps(expected))
@@ -215,6 +219,9 @@ class FlakeSourcesTest(unittest.TestCase):
             git('commit', '-qm', 'seed')
             git('update-ref', 'refs/remotes/origin/main', 'HEAD')
             self.assertEqual(flake.validate(flake.trusted_allowance(root)), expected)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(flake.main(['--seed'], root), 0)
+            self.assertEqual(flake.validate(json.loads(output.getvalue())), expected)
             target.write_text(json.dumps({'tests/x.py': {'fixed_sleep': 2}}))
             with self.assertRaises(ValueError):
                 flake.validate(json.loads(target.read_text()))
@@ -257,7 +264,7 @@ class FlakeSourcesTest(unittest.TestCase):
 class SleepOrderingTest(unittest.TestCase):
 
     def test_tree_matches_the_shrink_only_allowlist(self):
-        tree = list(tree_sources())
+        tree = list(read_sources(ROOT).items())
         base = dict(review_base_sources())
         offenses = sleep_ordering(tree)
         ceiling = moved_ceiling(offenses, review_base_ceiling(sources=base), sleep_keys(tree), sleep_keys(base.items()))
@@ -401,9 +408,8 @@ class Handler:
             (root / "src/a.zig").write_text(
                 'fn peer(io: std.Io) void {\n    io.sleep(.fromMilliseconds(5), .awake) catch {};\n}\n'
                 'test "measured" {\n    try std.testing.io.sleep(.fromMilliseconds(5), .awake);\n}\n')
-            (root / "tests/ci/test_harness_contracts.py").write_text(
-                'SLEEP_ORDERED = {("src/a.zig", "moved"): (1, "peer"), ("src/a.zig", "measured"): (1, "settle")}\n')
-
+            (root / flake.ALLOWANCE).write_text(json.dumps({"src/a.zig": {"fixed_sleep": {
+                "moved": [1, "peer"], "measured": [1, "settle"]}}}))
             def git(*args):
                 subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@example.com",
                                 "-c", "commit.gpgsign=false", *args], capture_output=True, check=True)
@@ -412,11 +418,6 @@ class Handler:
             git("commit", "-qm", "base")
             git("update-ref", "refs/remotes/origin/main", "HEAD")
             self.assertEqual(review_base_ceiling(root), {("src/a.zig", "moved"): 1, ("src/a.zig", "measured"): 1})
-            (root / "tests/ci/test_harness_contracts.py").write_text("ALLOWED = {}\n")
-            git("commit", "-qam", "renamed")
-            git("update-ref", "refs/remotes/origin/main", "HEAD")
-            with self.assertRaisesRegex(AssertionError, "no single SLEEP_ORDERED"):
-                review_base_ceiling(root)
 
     def test_every_allowlist_entry_has_a_reason(self):
         self.assertEqual([key for key, (count, reason) in load_sleep_allowance().items()

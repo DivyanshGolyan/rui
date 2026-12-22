@@ -33,15 +33,15 @@ def announced(result):
     return match[1]
 
 
-Rule = collections.namedtuple("Rule", "route rewrite before_forward match_record exchanges mutations")
+Rule = collections.namedtuple("Rule", "route rewrite before_forward match_record beside exchanges mutations")
 
 
 class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
-    def __init__(self, host, route=None, rewrite=None, *, before_forward=None, match_record=None):
+    def __init__(self, host, route=None, rewrite=None, *, before_forward=None, match_record=None, beside=None):
         self.path = pathlib.Path(host.rui_ready_fields["socket"])
         self.backend = self.path.with_name("=" + self.path.name[1:])
         self.rule_lock = threading.Lock()
-        self.arm(route, rewrite, before_forward=before_forward, match_record=match_record)
+        self.arm(route, rewrite, before_forward=before_forward, match_record=match_record, beside=beside)
         self.lines = set()
         self.lines_lock = threading.Lock()
         staging = self.path.with_name("~" + self.path.name[1:])
@@ -63,8 +63,8 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
         self.thread = threading.Thread(target=self.serve_forever)
         self.thread.start()
 
-    def arm(self, route, rewrite=None, *, before_forward=None, match_record=None):
-        rule = Rule(route, rewrite, before_forward, match_record, [], [])
+    def arm(self, route, rewrite=None, *, before_forward=None, match_record=None, beside=None):
+        rule = Rule(route, rewrite, before_forward, match_record, beside or {}, [], [])
         with self.rule_lock:
             self._rule = rule
         return types.SimpleNamespace(exchanges=rule.exchanges, mutations=rule.mutations)
@@ -161,9 +161,11 @@ class Exchange(socketserver.BaseRequestHandler):
         record = body[int(fields.get(b"X-Rui-Environment-Bytes", b"0")):]
         if route in ("/v1/message", "/v1/control/permission-decision"):
             rule.mutations.append((route, record))
-        if route == rule.route and rule.before_forward is not None:
-            if not rule.before_forward(record):
-                return
+        gate, after = rule.beside.get(route, (None, None))
+        if route == rule.route:
+            gate = rule.before_forward
+        if gate is not None and not gate(record):
+            return
         with os_semantics.unix_stream() as backend:
             backend.settimeout(15)
             backend.connect(str(self.server.backend))
@@ -174,6 +176,8 @@ class Exchange(socketserver.BaseRequestHandler):
                 if not part:
                     break
                 response += part
+        if after is not None:
+            response = after(response)
         selected = route == rule.route
         if selected and rule.match_record is not None:
             requested = json.loads(record)

@@ -43,6 +43,7 @@ fn encodeForTesting(encoder: *Encoder, carry: ?*Carry, items: []const TestItem, 
                 var allowance: usize = 17;
                 while (!try cursor.advance(encoding.MemorySource{ .bytes = item.handles[handle].? }, &sink, &allowance)) allowance = 17;
             },
+            .object => |handle| try out.writeAll(item.handles[handle].?),
             .content => |content| switch (content.escape) {
                 .verbatim => try out.writeAll(item.handles[content.handle].?),
                 .json_string_v1 => try std.json.Stringify.encodeJsonStringChars(item.handles[content.handle].?, .{}, out),
@@ -447,7 +448,7 @@ test "additive typed image pieces stay bounded over the new value domain" {
                     for (pieces.slice()) |piece| switch (piece) {
                         .literal => |bytes| try std.testing.expect(bytes.len != 0),
                         .content => |content| try std.testing.expect(header.has(content.handle)),
-                        .base64 => |handle| try std.testing.expect(header.has(handle)),
+                        .object, .base64 => |handle| try std.testing.expect(header.has(handle)),
                     };
                 }
             }
@@ -492,6 +493,43 @@ test "additive image-only and repeated parts keep MIME framing and order" {
             }, &out);
             try std.testing.expectEqualStrings("{\"type\":\"function_call_output\",\"call_id\":\"call\\\"\\n\",\"output\":[" ++ expected_png ++ ",{\"type\":\"input_text\",\"text\":\"between\"}," ++ expected_jpeg ++ "," ++ expected_png ++ "]}", out.buffered());
         }
+    }
+}
+
+test "a text part alone in a Message and in a Tool Result makes a JSON request on every codec" {
+    for (std.enums.values(Codec)) |codec| {
+        const effort: codec_abi.Effort = if (codec.clientClock()) .persistent else .low;
+        var carry = codecs.initialCarry(codec, effort);
+        var encoder = codecs.resumeFrom(carry);
+        var buffer: [2048]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        try encodeForTesting(&encoder, &carry, &.{
+            .{ .item = .{ .settings = .{ .effort = effort, .starting_effort = effort, .session_affinity = @splat(0), .output_limit = 64, .model_length = 1 } }, .handles = &.{"m"} },
+            .{ .item = .{ .message = .instruction }, .handles = &.{"i"} },
+            .{ .item = .history_start },
+            .{ .item = .{ .image_message_open = .user } },
+            .{ .item = .input_text, .handles = &.{"only message part"} },
+            .{ .item = .image_message_close },
+            .{ .item = .{ .output_open = .{ .kind = .function_call, .phase = .unphased, .omit_reasoning_text = false } }, .handles = &.{ "browser", "call", "{}" } },
+            .{ .item = .output_close },
+            .{ .item = .image_tool_open, .handles = &.{"call"} },
+            .{ .item = .input_text, .handles = &.{"only result part"} },
+            .{ .item = .image_tool_close },
+            .{ .item = .history_end },
+            .{ .item = .{ .operation = effort } },
+            .{ .item = .tools_start },
+        }, &out);
+        if (codec.clientClock()) try encodeForTesting(&encoder, &carry, &.{
+            .{ .item = .required_read, .handles = &.{ "curr_time", "UTC time", "{}" } },
+        }, &out);
+        try encodeForTesting(&encoder, &carry, &.{
+            .{ .item = .text_format },
+            .{ .item = .request_end },
+        }, &out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.buffered(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "only message part\"}]"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.buffered(), "only result part\"}]"));
     }
 }
 

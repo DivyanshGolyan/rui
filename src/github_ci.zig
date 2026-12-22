@@ -756,3 +756,39 @@ test "GitHub CI unavailable rollup or candidate evidence retains explicitly link
         }
     }
 }
+
+test "GitHub CI paged head listings reject a moved total, a repeated row and a short page" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const Client = struct {
+        total: u64 = page_size + 1,
+        next_total: u64 = page_size + 1,
+        next_id: u64 = page_size + 1,
+        next_rows: usize = 1,
+
+        pub fn graphql(_: @This(), _: Allocator, _: transport.GraphqlRequest) !transport.Response {
+            return error.UnexpectedRead;
+        }
+
+        pub fn get(self: @This(), arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
+            const first = std.mem.indexOf(u8, endpoint.resource, "&page=1&") != null;
+            var body: std.Io.Writer.Allocating = .init(arena);
+            try body.writer.print("{{\"total_count\":{d},\"check_runs\":[", .{if (first) self.total else self.next_total});
+            for (0..if (first) page_size else self.next_rows) |i| {
+                try body.writer.print("{s}{{\"id\":{d},\"name\":\"ci\",\"head_sha\":\"" ++ test_sha ++ "\",\"status\":\"queued\",\"conclusion\":null,\"html_url\":\"u\"}}", .{ if (i == 0) "" else ",", if (first) i + 1 else self.next_id });
+            }
+            try body.writer.writeAll("]}");
+            return .{ .status = 200, .body = body.written() };
+        }
+    };
+    const target = try @import("github_target.zig").parse("https://github.com/a/b/commit/" ++ test_sha);
+    var progress: Progress = .{};
+    try std.testing.expectEqual(page_size + 1, (try observeScoped(a, Client{}, target, "check_run", null, &progress)).len);
+    for ([_]Client{ .{ .next_total = page_size + 2 }, .{ .next_id = 1 } }) |client| {
+        try std.testing.expectError(error.ObservationGap, observeScoped(a, client, target, "check_run", null, &progress));
+    }
+    try std.testing.expectError(invalid, observeScoped(a, Client{ .next_rows = 0 }, target, "check_run", null, &progress));
+    const oversized: Client = .{ .total = page_size * watch.observation_page_limit + 1 };
+    try std.testing.expectError(error.ObservationLimit, observeScoped(a, oversized, target, "check_run", null, &progress));
+}

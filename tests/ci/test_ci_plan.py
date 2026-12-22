@@ -45,6 +45,7 @@ class PlanTest(unittest.TestCase):
     def test_only_a_pull_request_may_skip_policy_self_checks(self):
         for event_name, draft, promotion, skips in (('pull_request', False, False, ['test_unchanged']),
                                                     ('pull_request', True, False, ['test_unchanged']),
+                                                    ('pull_request', False, True, []),
                                                     ('schedule', False, False, []),
                                                     ('workflow_dispatch', False, False, []),
                                                     ('workflow_dispatch', False, True, [])):
@@ -160,7 +161,7 @@ class PlanTest(unittest.TestCase):
                                 'promotion': 'promotion'}[name],
                     linux_memory=not documentation and promotion,
                     cache_execution=not documentation and promotion,
-                    typecheck_macos=not documentation and promotion,
+                    typecheck_macos=False,
                     policy_skips=['test_unchanged'] if event == 'pull_request' else [],
                     loadgen=False,
                     compile_only=False,
@@ -195,7 +196,7 @@ class PlanTest(unittest.TestCase):
                     self.assertEqual(result.outputs['native_targets'], [])
 
     def test_ready_pr_tier_runs_only_linux_compile_and_selected_linux_suites(self):
-        promotion_only = ('cache_execution_checks', 'typecheck_macos', 'linux_memory_checks')
+        left_to_promotion = ('cache_execution_checks', 'typecheck_macos', 'linux_memory_checks')
         for mac_required, native_targets, upgrade, retry, obligations in product(
                 (False, True), ([], ['test-logic']), (False, True), (False, True), (False, True)):
             with self.subTest(mac=mac_required, native=native_targets, upgrade=upgrade, retry=retry,
@@ -203,7 +204,7 @@ class PlanTest(unittest.TestCase):
                 original = dict(selection(), targets=['check', 'test-store'],
                     fast_targets=['test-logic', 'test-store'], mac_required=mac_required,
                     native_targets=native_targets, upgrade_required=upgrade, retry=retry,
-                    **{key: obligations for key in promotion_only})
+                    **{key: obligations for key in left_to_promotion})
                 output = plan(original, event_name='pull_request', draft=False,
                               promotion=False, change_kind=ChangeKind.NORMAL).outputs
                 self.assertEqual(output['targets'], ['test-logic', 'test-store'])
@@ -224,8 +225,9 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(promoted['native_targets'],
                                  ['admission-debug-integration', 'check-full', 'test-logic'])
                 self.assertTrue(promoted['native'])
-                for key in ('cache_execution', 'typecheck_macos', 'linux_memory'):
+                for key in ('cache_execution', 'linux_memory'):
                     self.assertEqual(promoted[key], obligations, key)
+                self.assertFalse(promoted['typecheck_macos'], 'the native macOS build compiles these sources')
 
     def test_all_unit_obligation_widens_only_compilation_on_ready_candidates(self):
         for targets in ([], ['test-native'], ['test-store'], ['test-logic'], ['test'], ['check'], ['check-full']):
@@ -343,12 +345,12 @@ class PrMySqlMigrationTest(unittest.TestCase):
             with self.subTest(case=name):
                 base = selection(kind is ChangeKind.DOCUMENTATION)
                 source = dict(base, fast_targets=['test-logic', 'test-store'], mysql_migration=migration,
-                              mysql_tests=['store.mysql_dialect_check.', 'store.tests.tool_set.'])
+                              mysql_tests=['store.mysql_dialect_check.', '~store.tests.tool_set.'])
                 output = plan(source, event_name=event, draft=draft, promotion=promotion, change_kind=kind,
                               compile_only=name == 'compile only').outputs
                 self.assertIs(output['pr_mysql_migration'], expected)
                 self.assertEqual(output['pr_mysql_tests'],
-                                 'store.mysql_dialect_check. store.tests.tool_set.' if expected else '')
+                                 'store.mysql_dialect_check. ~store.tests.tool_set.' if expected else '')
         output = plan(selection(), event_name='pull_request', draft=False, promotion=False,
                       change_kind=ChangeKind.NORMAL).outputs
         self.assertIs(output['pr_mysql_migration'], False)

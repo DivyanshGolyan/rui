@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -326,7 +327,8 @@ func TestMachineFailures(t *testing.T) {
 			stepCase{"first request", req("go", 1010), []Effect{firstReply("r1", 0)}},
 			stepCase{"arguments", ArgsWriting{ResponseID: "r1", Now: 1015}, nil},
 			stepCase{"follow-up", req("go", 1020, res("r1-call", "boom")), failed(Failure{
-				Phase: "request", Agent: 0, HasAgent: true, ResponseID: "r1", State: "Streaming", Reason: "tool result failed proof"})},
+				Phase: "request", Agent: 0, HasAgent: true, ResponseID: "r1", State: "Streaming", Explained: true,
+				Reason: `tool result failed proof: shell call wanted "Exit code: 0." and got 4 bytes "boom"`})},
 		)},
 		{"tool result too early", oneTool(shellAct("ls", 500)), append(oneAgentStart(),
 			stepCase{"first request", req("go", 1010), []Effect{firstReply("r1", 500)}},
@@ -424,5 +426,267 @@ func TestMachineFailures(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			runScript(t, NewMachine(tt.plan, testProfile), tt.steps)
 		})
+	}
+}
+
+func provenAct(kind, proof string) *Action {
+	a := shellAct("ls", 0)
+	a.Kind, a.Proof = kind, proof
+	return a
+}
+
+func TestMachineCallProof(t *testing.T) {
+	const static = "Exit code: 0. "
+	const failedProof = "tool result failed proof: "
+	long := "a" + strings.Repeat("é", 150) + strings.Repeat("z", 100) + strings.Repeat("é", 100) + "b"
+	tests := []struct {
+		name, kind, proof, output, want, reason string
+	}{
+		{"both present", "shell", "P-1", static + "P-1", "verified", ""},
+		{"proof missing", "shell", "P-1", static + "P-2", "",
+			`shell call wanted "P-1" and got 17 bytes "Exit code: 0. P-2"`},
+		{"static missing", "shell", "P-1", "P-1", "",
+			`shell call wanted "Exit code: 0." and got 3 bytes "P-1"`},
+		{"empty output", "shell", "P-1", "", "",
+			`shell call wanted "Exit code: 0." and got 0 bytes ""`},
+		{"long output cut between runes", "skill", "P-1", long, "",
+			`skill call wanted "P-1" and got 602 bytes "a` + strings.Repeat("é", 99) + " [...] " +
+				strings.Repeat("é", 99) + `b"`},
+		{"output at the excerpt limit", "skill", "P-1", strings.Repeat("x", 400), "",
+			`skill call wanted "P-1" and got 400 bytes "` + strings.Repeat("x", 400) + `"`},
+		{"proof only", "skill", "P-1", "P-1", "verified", ""},
+		{"neither", "skill", "", "anything", "unproven", ""},
+		{"content parts", "skill", "a<b/c", `[{"type":"input_text","text":"a\u003cb\/c"}]`, "verified", ""},
+		{"content parts plain", "skill", "P-1", `[{"type":"input_text","text":"x P-1 y"}]`, "verified", ""},
+		{"content parts without it", "skill", "P-1", `[{"text":"x"}]`, "",
+			`skill call wanted "P-1" and got 14 bytes "[{\"text\":\"x\"}]"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewMachine(oneTool(provenAct(tt.kind, tt.proof)), testProfile)
+			m.Step(Start{Now: 1000})
+			m.Step(Due{Agent: 0, Now: 1000})
+			m.Step(Request{Ev: Evidence{UserText: "go"}, Now: 1010})
+			m.Step(ArgsWriting{ResponseID: "r1", Now: 1020})
+			got := m.Step(req("go", 1030, res("r1-call", tt.output)))
+			if tt.want == "" {
+				if f, ok := got[0].(Fail); !ok || f.Reason != failedProof+tt.reason {
+					t.Fatalf("effects = %+v, want %q", got, failedProof+tt.reason)
+				}
+				return
+			}
+			if p, ok := got[0].(Proof); !ok || p.State != tt.want {
+				t.Fatalf("effects = %+v, want proof %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMachineProofOnlyInOwedResult(t *testing.T) {
+	plan := fixedPlan([]Step{row(0, 0, 0, 0, "go", provenAct("skill", "P-1")),
+		row(0, 0, 1, 0, "", provenAct("skill", "P-2")), row(0, 0, 2, 0, "", nil)})
+	m := NewMachine(plan, testProfile)
+	m.Step(Start{Now: 1000})
+	m.Step(Due{Agent: 0, Now: 1000})
+	m.Step(Request{Ev: Evidence{UserText: "go"}, Now: 1010})
+	m.Step(ArgsWriting{ResponseID: "r1", Now: 1020})
+	m.Step(req("go", 1030, res("r1-call", "P-1")))
+	m.Step(ArgsWriting{ResponseID: "r2", Now: 1040})
+	got := m.Step(req("go", 1050, res("r1-call", "P-1 P-2"), res("r2-call", "none")))
+	want := `tool result failed proof: skill call wanted "P-2" and got 4 bytes "none"`
+	if f, ok := got[0].(Fail); !ok || f.Reason != want {
+		t.Fatalf("effects = %+v, want %q", got, want)
+	}
+}
+
+func historyRow(agent, turn int, prompt string) Step {
+	s := row(agent, turn, 0, 0, prompt, nil)
+	s.History = true
+	return s
+}
+
+func historyPlan(parallel int) *Plan {
+	p := timedPlan(
+		[]Step{historyRow(0, 0, "a0"), historyRow(0, 1, "a1"), row(0, 2, 0, 30, "a2", nil), row(0, 3, 0, 0, "a3", nil)},
+		[]Step{row(1, 0, 0, 40, "b0", nil), row(1, 1, 0, 0, "b1", nil)},
+		[]Step{historyRow(2, 0, "c0"), row(2, 1, 0, 50, "c1", nil), row(2, 2, 0, 0, "c2", nil)},
+	)
+	p.Header.Version, p.Header.HistoryTurnsParallel = 2, parallel
+	return p
+}
+
+func playTurn(m *Machine, agent, turn int, prompt string, now int64) []Effect {
+	m.Step(Accepted{Agent: agent, Turn: turn, Now: now})
+	got := m.Step(Request{Ev: Evidence{UserText: prompt}, Now: now})
+	reply, ok := got[0].(Reply)
+	if !ok || reply.Cutoff {
+		return got
+	}
+	return m.Step(Sent{ResponseID: reply.ResponseID, Now: now + 1})
+}
+
+func TestMachineSeedsHistoryBeforeStart(t *testing.T) {
+	submit := func(agent, turn int, text string, due int64) Submit {
+		return Submit{Agent: agent, Turn: turn, Text: text, DueNs: due, History: true}
+	}
+	tests := []struct {
+		parallel int
+		seed     []Effect
+		turns    []stepCase
+	}{
+		{1, []Effect{submit(0, 0, "a0", 5000)}, []stepCase{
+			{"a0", nil, []Effect{submit(0, 1, "a1", 5101)}},
+			{"a1", nil, []Effect{submit(2, 0, "c0", 5201)}},
+			{"c0", nil, []Effect{Seeded{}}},
+		}},
+		{2, []Effect{submit(0, 0, "a0", 5000), submit(2, 0, "c0", 5000)}, []stepCase{
+			{"a0", nil, []Effect{submit(0, 1, "a1", 5101)}},
+			{"c0", nil, nil},
+			{"a1", nil, []Effect{Seeded{}}},
+		}},
+	}
+	turnOf := map[string][2]int{"a0": {0, 0}, "a1": {0, 1}, "c0": {2, 0}}
+	for _, tt := range tests {
+		m := NewMachine(historyPlan(tt.parallel), testProfile)
+		if got := m.Step(Seed{Now: 5000}); !reflect.DeepEqual(got, tt.seed) {
+			t.Fatalf("parallel %d seed = %+v, want %+v", tt.parallel, got, tt.seed)
+		}
+		for i, s := range tt.turns {
+			at := turnOf[s.name]
+			got := playTurn(m, at[0], at[1], s.name, int64(5100+100*i))
+			if !reflect.DeepEqual(got, s.want) {
+				t.Fatalf("parallel %d turn %s = %+v, want %+v", tt.parallel, s.name, got, s.want)
+			}
+		}
+		want := []Effect{SubmitAt{Agent: 0, At: 9030}, SubmitAt{Agent: 1, At: 9040}, SubmitAt{Agent: 2, At: 9050}}
+		if got := m.Step(Start{Now: 9000}); !reflect.DeepEqual(got, want) {
+			t.Fatalf("start = %+v, want %+v", got, want)
+		}
+		wantSubmit := []Effect{Submit{Agent: 0, Turn: 2, Text: "a2", DueNs: 9030}}
+		if got := m.Step(Due{Agent: 0, Now: 9030}); !reflect.DeepEqual(got, wantSubmit) {
+			t.Fatalf("due = %+v, want %+v", got, wantSubmit)
+		}
+	}
+}
+
+func TestMachineHistoryDeadline(t *testing.T) {
+	m := NewMachine(historyPlan(1), testProfile)
+	m.Step(Seed{Now: 5000})
+	if got := m.Step(Tick{Now: 5500}); got != nil {
+		t.Fatalf("within the turn timeout: %+v", got)
+	}
+	got := m.Step(Tick{Now: 5501})
+	f, ok := got[0].(Fail)
+	if !ok || f.Phase != "deadline" || f.Agent != 0 || f.State != "Submit" {
+		t.Fatalf("effects = %+v, want agent 0 past its deadline", got)
+	}
+}
+
+func TestMachineStartNeedsHistory(t *testing.T) {
+	m := NewMachine(historyPlan(1), testProfile)
+	if _, ok := m.Step(Start{Now: 1})[0].(Fail); !ok {
+		t.Fatal("start before the history did not fail")
+	}
+}
+
+var lineProfile = &Profile{
+	Name: "null", Wire: "openai-responses", Route: "/responses", Users: "line",
+	TLS: true, HTTP2: true, MaxStreams: 100, Tools: testProfile.Tools,
+}
+
+func settlePlan() *Plan {
+	p := fixedPlan([]Step{row(0, 0, 0, 0, "one", nil), row(0, 1, 0, 0, "two", nil)})
+	p.Header.Version, p.Header.HistoryTurnsParallel = 2, 1
+	return p
+}
+
+func settling(t *testing.T) *Machine {
+	t.Helper()
+	m := NewMachine(settlePlan(), lineProfile)
+	m.Step(Start{Now: 1000})
+	m.Step(Due{Agent: 0, Now: 1000})
+	return m
+}
+
+func TestMachineTurnEndsAtSettlement(t *testing.T) {
+	request := stepCase{"request", req("one", 1010), []Effect{Reply{
+		Agent: 0, Turn: 0, Call: 0, ResponseID: "r1", Step: row(0, 0, 0, 0, "one", nil)}}}
+	accepted := func(at int64, want ...Effect) stepCase {
+		return stepCase{"accepted", Accepted{Agent: 0, Turn: 0, Now: at}, want}
+	}
+	sent := func(at int64, want ...Effect) stepCase {
+		return stepCase{"sent", Sent{ResponseID: "r1", Now: at}, want}
+	}
+	settled := func(at int64, want ...Effect) stepCase {
+		return stepCase{"settled", Settled{Agent: 0, Turn: 0, Now: at}, want}
+	}
+	next := func(due int64) Effect { return Submit{Agent: 0, Turn: 1, Text: "two", DueNs: due} }
+	tests := []struct {
+		name  string
+		steps []stepCase
+	}{
+		{"settled last", []stepCase{request, accepted(1011), sent(1020), settled(1030, next(1030))}},
+		{"settled seen before the flush returned", []stepCase{request, accepted(1011), settled(1019), sent(1020, next(1020))}},
+		{"accepted reported last", []stepCase{request, sent(1020), settled(1030), accepted(1025, next(1030))}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runScript(t, settling(t), tt.steps)
+		})
+	}
+}
+
+func TestMachineSettlementFailures(t *testing.T) {
+	answer := []Event{Accepted{Agent: 0, Turn: 0, Now: 1005}, req("one", 1010), Sent{ResponseID: "r1", Now: 1020}}
+	settled := Settled{Agent: 0, Turn: 0, Now: 1030}
+	tests := []struct {
+		name   string
+		events []Event
+		phase  string
+		state  string
+		reason string
+	}{
+		{"before the answer", []Event{Accepted{Agent: 0, Turn: 0, Now: 1005}, settled},
+			"settle", "Submit", "harness settled turn 0 of agent 0 before the model's final answer"},
+		{"twice", append([]Event{req("one", 1010)}, Sent{ResponseID: "r1", Now: 1020}, settled, settled),
+			"settle", "Settling", "harness settled turn 0 of agent 0 twice"},
+		{"other turn", append(answer, Settled{Agent: 0, Turn: 1, Now: 1030}),
+			"settle", "Settling", "harness settled turn 1 of agent 0 which is not in progress"},
+		{"client error", append(answer, Settled{Agent: 0, Turn: 0, Err: "harness settled turn 0 of agent 0 as failed: x"}),
+			"settle", "Settling", "harness settled turn 0 of agent 0 as failed: x"},
+		{"never", append(answer, Tick{Now: 1521}), "deadline", "Settling", "deadline: Settling"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := settling(t)
+			var got []Effect
+			for _, ev := range tt.events {
+				got = m.Step(ev)
+			}
+			f, ok := got[0].(Fail)
+			if !ok || f.Phase != tt.phase || f.State != tt.state || f.Reason != tt.reason || f.Agent != 0 {
+				t.Fatalf("effects = %+v, want %s %s %q", got, tt.phase, tt.state, tt.reason)
+			}
+		})
+	}
+}
+
+func TestMachineDrainNeedsSettlement(t *testing.T) {
+	m := settling(t)
+	m.Step(Accepted{Agent: 0, Turn: 0, Now: 1005})
+	m.Step(req("one", 1010))
+	m.Step(Sent{ResponseID: "r1", Now: 1020})
+	m.Step(Settled{Agent: 0, Turn: 0, Now: 1030})
+	m.Step(Accepted{Agent: 0, Turn: 1, Now: 1035})
+	m.Step(req("two", 1040))
+	if got := m.Step(Sent{ResponseID: "r2", Now: 1050}); got != nil {
+		t.Fatalf("answer alone = %+v, want nothing", got)
+	}
+	if list, _ := m.Cursors(1); list[0].State != "Settling" || list[0].Owed != "settlement" {
+		t.Fatalf("cursor = %+v", list[0])
+	}
+	want := []Effect{Drained{At: 1060}}
+	if got := m.Step(Settled{Agent: 0, Turn: 1, Now: 1060}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("settled = %+v, want %+v", got, want)
 	}
 }

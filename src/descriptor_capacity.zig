@@ -81,6 +81,12 @@ pub fn calculate(
     var fixed_host = try add(store_lease, try add(sqlite_own, syncer_wal));
     fixed_host = try add(fixed_host, listener);
     fixed_host = try add(fixed_host, bash_ready_set);
+    const bash_launch_pad: usize = switch (os_tag) {
+        .linux => 4,
+        .macos => 0,
+        else => return error.UnsupportedDescriptorPlatform,
+    };
+    fixed_host = try add(fixed_host, bash_launch_pad);
     const transport_wake: usize = if (transport == .none)
         0
     else switch (os_tag) {
@@ -233,25 +239,25 @@ fn multiply(left: usize, right: usize) !usize {
 test "requirement uses simultaneous owner populations rather than summing exclusive maxima" {
     const linux = try calculate(3, 2, 32, 10, 2, .requests, false, .linux);
     try std.testing.expectEqual(@as(usize, 3), linux.inherited);
-    try std.testing.expectEqual(@as(usize, 10), linux.fixed_host);
+    try std.testing.expectEqual(@as(usize, 14), linux.fixed_host);
     try std.testing.expectEqual(@as(usize, 52), linux.clients);
     try std.testing.expectEqual(@as(usize, 16), linux.execution);
     try std.testing.expectEqual(@as(usize, 0), linux.authentication);
     try std.testing.expectEqual(@as(usize, 2), linux.self_wake);
     try std.testing.expectEqual(@as(usize, 32), linux.lines);
-    try std.testing.expectEqual(@as(usize, 115), linux.total);
+    try std.testing.expectEqual(@as(usize, 119), linux.total);
 
     const managed = try calculate(3, 2, 32, 10, 2, .requests, true, .linux);
     try std.testing.expectEqual(@as(usize, 6), managed.authentication);
-    try std.testing.expectEqual(@as(usize, 121), managed.total);
+    try std.testing.expectEqual(@as(usize, 125), managed.total);
 
     const listing = try calculate(3, 2, 32, 10, 2, .requests_and_model_list, false, .linux);
-    try std.testing.expectEqual(@as(usize, 11), listing.fixed_host);
-    try std.testing.expectEqual(@as(usize, 116), listing.total);
+    try std.testing.expectEqual(@as(usize, 15), listing.fixed_host);
+    try std.testing.expectEqual(@as(usize, 120), listing.total);
 
     const without_transport = try calculate(3, 2, 32, 10, 2, .none, false, .linux);
-    try std.testing.expectEqual(@as(usize, 9), without_transport.fixed_host);
-    try std.testing.expectEqual(@as(usize, 114), without_transport.total);
+    try std.testing.expectEqual(@as(usize, 13), without_transport.fixed_host);
+    try std.testing.expectEqual(@as(usize, 118), without_transport.total);
 
     const macos = try calculate(3, 2, 32, 10, 2, .requests, true, .macos);
     try std.testing.expectEqual(@as(usize, 11), macos.fixed_host);
@@ -329,8 +335,8 @@ test "catalog discovery reserves its sockets beyond model capacity" {
 
 test "default managed Host budgets all creating-Message contents at a typical Linux limit" {
     const requirement = try calculate(3, 100, 32, 100, 3, .{ .listings = 0 }, true, .linux);
-    try std.testing.expectEqual(@as(usize, 1161), requirement.total);
+    try std.testing.expectEqual(@as(usize, 1165), requirement.total);
     const reserve = requirement.total - try callDescriptors(100);
     try std.testing.expectEqual(@as(usize, 10), try callDescriptors(1));
-    try std.testing.expectEqual(@as(usize, 77), try fitCalls(reserve, 1024));
+    try std.testing.expectEqual(@as(usize, 76), try fitCalls(reserve, 1024));
 }

@@ -315,10 +315,6 @@ fn sleepToward(io: std.Io, until: i96) !bool {
     return true;
 }
 
-pub fn awaitRetirement(io: std.Io, store: []const u8) !bool {
-    return awaitRetirementWithin(io, store, product_defaults.host_shutdown_seconds * std.time.ns_per_s);
-}
-
 pub fn awaitRetirementWithin(io: std.Io, store: []const u8, within_ns: u64) !bool {
     const until = nowNanos(io) + within_ns;
     while (platform.StoreLease.observe(io, store) != .unowned) {

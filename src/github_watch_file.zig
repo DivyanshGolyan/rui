@@ -292,8 +292,8 @@ test "PR watch scratch zeroes regrowth across translated pages and reports buffe
     try std.testing.expectError(error.EndOfStream, reader.takeByte());
     try events.writeAt(page_size - 1, "\x03\x00new");
     const direct = source.open(events, page_size - 1, &.{});
-    var bytes: [3]u8 = undefined;
-    const event = try @import("github_watch_events.zig").readEvent(direct, &bytes);
-    try std.testing.expectEqualStrings("new", event);
+    var record: [5]u8 = undefined;
+    try direct.readSliceAll(&record);
+    try std.testing.expectEqualStrings("\x03\x00new", &record);
     try std.testing.expectEqual(page_size + 4, source.logicalPos());
 }

@@ -32,14 +32,7 @@ RUI = "src/cli.zig"
 HOST = "src/server.zig"
 CALLER = "src/client.zig"
 FUNCTIONAL_CORES = "src/logic_tests.zig"
-HOST_MODULES = ('HostDiagnostics', 'TerminalText', 'TestObservation', 'bash', 'bounded', 'call_classification', 'change_ring',
-                'codex_auth', 'codex_credential_policy', 'codex_credentials', 'codex_token_wire', 'execution',
-                'execution_turn', 'failed_responses', 'history_memo', 'message_agent_arguments', 'model_adapter',
-                'named_scratch', 'os.descriptor_limit', 'os.pages', 'output_decode', 'output_format',
-                'output_retention', 'platform', 'preference_values', 'preferences', 'protocol', 'provider',
-                'server', 'server_execution', 'server_host', 'cli_grammar', 'session_work', 'signal_stack',
-                'stderr', 'store', 'transport_policy', 'http', 'Connection', 'Engine', 'Resolver',
-                'Stream', 'proxy', 'tls', 'job', 'tls_client')
+HOST_ROOTS = (HOST, "src/preferences.zig")
 LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
@@ -55,7 +48,8 @@ MODULES = {
     "wire_identity": "openapi.json",
 }
 PACKAGES = {"std", "builtin", "pele", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
-            "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition"}
+            "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition",
+            "store_sources"}
 
 PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http", "test-pg"})
 
@@ -229,9 +223,7 @@ class Graph:
             r'\.\{ "([^"]+\.zig)", @import', read(FUNCTIONAL_CORES).split("const cores = .{", 1)[1].split("\n};", 1)[0])}
         self.tests = {name for name in self.production if matches(name, TEST_CODE)}
         product = {source: targets - self.tests for source, targets in self.production.items() if source not in self.tests}
-        host = [HOST, *(name for module in HOST_MODULES for name in self.production
-                        if f"/{name}".endswith("/" + module.replace(".", "/") + ".zig"))]
-        self.host = self.closure(product, host)
+        self.host = self.closure(product, HOST_ROOTS)
         rui = self.closure(product, [RUI])
         callers = {}
         for source, targets in product.items():
@@ -248,10 +240,9 @@ class Graph:
             if self.scripts(scripts) & mysql_cases:
                 self.live_mysql.add(target)
             self.owners[target] = {name for name in names if matches(name, owners)}
-            owners = [*self.owners[target], *(host if HOST in owners else ())]
             self.reached[target] = self.reached.get(target, set()) | self.scripts(scripts)
-            dispatch = self.closure(callers, owners) & (self.host | {RUI})
-            self.driven[target] = ((self.closure(product, owners) | dispatch) & rui
+            dispatch = self.closure(callers, self.owners[target]) & (self.host | {RUI})
+            self.driven[target] = ((self.closure(product, self.owners[target]) | dispatch) & rui
                                    | self.closure(self.production, executables))
 
     def zig(self, name, source):
@@ -593,6 +584,7 @@ VAXIS_CLIPBOARD_TARGETS = ("test-native", "test-vaxis-clipboard", "human-cli-int
 BUILD_MODULES = {
     "build/product.zig": BUILD_HUB,
     "build/ci.zig": BUILD_HUB,
+    "build/store_sources.zig": BUILD_HUB,
     "build/screen.zig": ("check-full", "skills-integration", "upgrade-integration"),
     "build/unit.zig": ("test", "test-full", "test-logic", "test-http", "test-pg", "mysql-wire-integration"),
     FIXTURE_TABLE: tuple(sorted(step for step, owner in build_files.steps().items() if owner == FIXTURE_TABLE)),
@@ -658,19 +650,81 @@ CLIENT_LOCALITY_INPUTS = ("src/*.zig", "clients/ts/src/*", "tests/ci/client_loca
 
 
 CI_CODE_INPUTS = ("tests/ci/*", ".github/*")
+BUILD_INPUTS = (*CI_CODE_INPUTS, "build.zig", "build.zig.zon", "build/*")
+RELEASE_INPUTS = (*CI_CODE_INPUTS, "release/*", "install.sh", "src/download_policy.zig",
+                  "tests/integration/os_semantics.py")
+HOST_PROCESS_INPUTS = ("tests/integration/host_process.py", "tests/integration/live_engines.py",
+                       "tests/integration/network_variables.py", "tests/integration/os_semantics.py",
+                       "tests/integration/pause_client.py")
+HOST_FIXTURE_INPUTS = (*BUILD_INPUTS, "openapi.json", "release/platforms.json", "src/http/http.zig",
+                       "src/store/migrations.zig", *HOST_PROCESS_INPUTS)
+MODEL_FIXTURE_INPUTS = (*HOST_FIXTURE_INPUTS, "tests/integration/control_fixture.py",
+                        "tests/integration/fixture_socket.py", "tests/integration/h2_fixture.py",
+                        "tests/integration/model_fixture.py", "tests/integration/product_defaults.py",
+                        "src/action_receipt.zig", "src/built_in_tool.zig", "src/model_catalog*.zig",
+                        "src/model_instructions*", "src/product_defaults.zig")
+VERIFY_RUI_INPUTS = (*MODEL_FIXTURE_INPUTS, ".claude/skills/*",
+                     *(f"tests/integration/{name}.py" for name in (
+                         "bash_fixture", "codex_fixture", "codex_integration", "peer_integration",
+                         "session_list_fixture", "terminal_leader", "terminal_process", "terminal_screen",
+                         "upgrade_fixture")),
+                     "src/overview_view.zig", "src/serve_grammar.zig", "src/store/rsql_table.zig",
+                     "src/codecs/fixtures/image-input/*")
 
-POLICY_SELF_CHECKS = (
-    ("test_selection.FullCheckPartitionTest",
-     ("tests/ci/*", "build.zig", "tests/integration/check.sh", "tests/integration/host_process.py",
-      "tests/integration/live_engines.py", "tests/integration/requirements.txt", "openapi.json")),
-    ("test_admission", ("tests/ci/*", ".github/*", "build.zig")),
-    ("test_release_publication", ("tests/ci/*",)),
-    ("test_build_artifact", ("tests/ci/*",)),
-    ("test_client_locality", CLIENT_LOCALITY_INPUTS),
-    ("test_formal_models", ("tests/formal/*", "tests/ci/test_formal_models.py", "tests/ci/formal_evidence.py")),
-    ("test_promotion", CI_CODE_INPUTS),
-    ("test_store_engine_boundary", (*CI_CODE_INPUTS, "src/store*")),
+POLICY_SELF_CHECK_GROUPS = (
+    (CI_CODE_INPUTS, (
+        "test_caller_errors.TrustedPending", "test_comments", "test_conflict_alert", "test_deep_modules_allowance",
+        "test_docs_only", "test_flake_sources.FlakeSourcesTest", "test_fresh_candidate",
+        "test_historical_upgrade_artifact", "test_mac_runner", "test_release_under_test", "test_screens_cleanup",
+        "test_sparse_checkouts", "test_typescript_policy")),
+    (BUILD_INPUTS, (
+        "test_build_artifact", "test_carry_results", "test_ci_plan", "test_coverage", "test_pr_shape",
+        "test_promote_native_partitions", "test_promotion", "test_rsql_collector_fingerprint")),
+    ((*BUILD_INPUTS, *HOST_PROCESS_INPUTS), (
+        "test_quarantine.ListedTest", "test_quarantine.RunSelectedTest",
+        "test_selection.AssertedTextSelectionTest", "test_selection.BinarySourceSelectionTest",
+        "test_selection.RuleMatchTest")),
+    ((*CI_CODE_INPUTS, "src/build_*"), ("test_build_transport",)),
+    ((*BUILD_INPUTS, "release/*", "openapi.json", "tests/formal/check.py"), ("test_admission",)),
+    ((*BUILD_INPUTS, ".claude/*"), ("test_agent_hooks",)),
+    ((*BUILD_INPUTS, "tests/integration/check.sh", "src/unit_test_partition.zig"), ("test_unit_roots",)),
+    (RELEASE_INPUTS, ("test_release.PlanTest", "test_release_publication")),
+    ((*RELEASE_INPUTS, *HOST_FIXTURE_INPUTS, "src/platform.zig", "src/store_path.zig",
+      "tests/integration/installer_integration.py"), ("test_installer_boundary",)),
+    (HOST_FIXTURE_INPUTS, ("test_case_deadline", "test_policy_suite", "test_prepush", "test_prepush_red")),
+    ((*HOST_FIXTURE_INPUTS, "tests/integration/check.sh", "src/unit_test_partition.zig"),
+     ("test_store_shards.LauncherTest", "test_unit_reach")),
+    ((*HOST_FIXTURE_INPUTS, ".agents/*", "tests/integration/requirements.txt"), ("test_fixture_user",)),
+    (MODEL_FIXTURE_INPUTS, ("test_control_fixture",)),
+    ((*MODEL_FIXTURE_INPUTS, "harness-bench/loadgen/*"), ("test_loop_cost",)),
+    (VERIFY_RUI_INPUTS, (
+        "test_verify_rui", "test_verify_rui_build_here", "test_verify_rui_host_serve",
+        "test_verify_rui_seed_fixture", "test_verify_rui_shots")),
+    ((*CI_CODE_INPUTS, "build.zig", "tests/integration/check.sh", *HOST_PROCESS_INPUTS,
+      "tests/integration/requirements.txt", "openapi.json"),
+     ("test_selection.FullCheckPartitionTest",)),
+    (CLIENT_LOCALITY_INPUTS, ("test_client_locality",)),
+    (("tests/formal/*", "tests/ci/test_formal_models.py", "tests/ci/formal_evidence.py"), ("test_formal_models",)),
+    ((*CI_CODE_INPUTS, "src/store*"), ("test_store_engine_boundary",)),
 )
+POLICY_SELF_CHECKS = tuple((unit, inputs) for inputs, units in POLICY_SELF_CHECK_GROUPS for unit in units)
+
+
+@cache
+def unit_source(unit):
+    module, _, name = unit.partition(".")
+    path = ROOT / "tests/ci" / f"{module}.py"
+    source = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if not name:
+        return source
+    return "\n".join(ast.get_source_segment(source, node) for node in ast.parse(source).body
+                     if not isinstance(node, ast.ClassDef) or node.name == name
+                     or not any(getattr(member, "name", "").startswith("test_") for member in node.body))
+
+
+def unchanged_self_checks(paths):
+    return [unit for unit, inputs in POLICY_SELF_CHECKS
+            if not any(matches(path, inputs) or path in unit_source(unit) for path in paths)]
 
 
 SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integration", "canonical-failure-integration",
@@ -926,7 +980,9 @@ DIAGNOSTIC_INTEGRATIONS = (
 
 
 QUALIFICATION_ROOT = "tests/qualification/"
-LOADGEN_ROOT = "harness-bench/loadgen/"
+HARNESS_BENCH_ROOT = "harness-bench/"
+LOADGEN_ROOT = HARNESS_BENCH_ROOT + "loadgen/"
+MIXED_WORKLOAD_IMPORTS = tuple(f"{HARNESS_BENCH_ROOT}bench/{name}.py" for name in ("__init__", "ledger", "plan"))
 
 
 def select(paths, phase, available, graph=None, contents=None, fixture_literals=None, reach=None):
@@ -974,9 +1030,9 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             shortcut = True
         if matches(path, EXTRA_OWN_FILES["host-memory"]):
             linux_memory_checks = True
-            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, busy Host fixtures, loop_cost.py and its plan writer, harness-bench/loadgen)")
-        if path.startswith(LOADGEN_ROOT):
-            reasons.add("Load generator: the loadgen policy check runs its Go tests; the memory gate runs its bench")
+            reasons.add("Host memory gate input: the bench the memory gate runs (host_memory.py, busy Host fixtures, loop_cost.py, its plan writer and reducer, harness-bench/loadgen)")
+        if path.startswith(HARNESS_BENCH_ROOT):
+            reasons.add("Benchmark harness: the loadgen policy check runs its Go and Python tests")
             shortcut = True
         matched = shortcut
         for patterns, checks, native_checks, reason in RULES:
@@ -1140,9 +1196,8 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             "cache_execution_checks": cache_execution_checks,
             "typecheck_macos": typecheck_macos,
             "linux_memory_checks": linux_memory_checks, "manual_checks": sorted(manual_checks),
-            "policy_skips": [unit for unit, inputs in POLICY_SELF_CHECKS
-                             if not any(matches(path, inputs) for path in paths)],
-            "loadgen": any(path.startswith(LOADGEN_ROOT) for path in changed),
+            "policy_skips": unchanged_self_checks({*changed, *paths}),
+            "loadgen": any(path.startswith(HARNESS_BENCH_ROOT) and not path.endswith(".md") for path in changed),
             "reasons": sorted(reasons)}
 
 
@@ -1177,20 +1232,45 @@ def has_mysql_leg(source):
         for path in production_imports(source, tests=True))
 
 
-MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.session.")
+MYSQL_ALWAYS = ("store.archive_tests.", "store.mysql_dialect_check.", "store.tests.round_budget.", "store.tests.session.")
 STORE_TESTS = "src/store/tests/"
+MYSQL_HUB_IMPORTERS = 20
+MYSQL_QUICK_SECONDS = 1
+MYSQL_QUICK = "~"
+STORE_TESTS_OWN = ("store.tests.test.", "store.tests.test_")
 
 
 def store_module(path):
     return path[len("src/"):-len(".zig")].replace("/", ".") + "."
 
 
+def importing_tests(path, tests):
+    name = Path(path).name
+    return [test for test, source in tests.items() if f'/{name}"' in source or f'"{name}"' in source]
+
+
 def mysql_test_modules(paths, root=ROOT):
     changed = [path for path in paths if path.startswith("src/store/") and path.endswith(".zig")]
-    names = {'/' + Path(path).name + '"' for path in changed} | {'"' + Path(path).name + '"' for path in changed}
-    importers = [str(test.relative_to(root)) for test in sorted((root / STORE_TESTS).glob("*.zig"))
-                 if any(name in test.read_text(encoding="utf-8") for name in names)] if names else []
-    return sorted({store_module(path) for path in [*changed, *importers]} | set(MYSQL_ALWAYS))
+    tests = {str(test.relative_to(root)): test.read_text(encoding="utf-8")
+             for test in sorted((root / STORE_TESTS).glob("*.zig"))} if changed else {}
+    full, quick = set(changed), set()
+    for path in changed:
+        importers = importing_tests(path, tests)
+        (quick if len(importers) >= MYSQL_HUB_IMPORTERS else full).update(importers)
+    full = {store_module(path) for path in full} | set(MYSQL_ALWAYS)
+    if "store.tests." in full:
+        full = full - {"store.tests."} | set(STORE_TESTS_OWN)
+    quick = {store_module(path) for path in quick} - full
+    return sorted(full) + [MYSQL_QUICK + module for module in sorted(quick)]
+
+
+def mysql_test_names(selection, inventory, root=ROOT):
+    times = json.loads((root / STORE_MYSQL_TIMES).read_text(encoding="utf-8"))
+    quick = tuple(module.removeprefix(MYSQL_QUICK) for module in selection if module.startswith(MYSQL_QUICK))
+    full = tuple(module for module in selection if not module.startswith(MYSQL_QUICK))
+    return [name for name in inventory
+            if name.startswith(full)
+            or name.startswith(quick) and (name not in times or times[name] < MYSQL_QUICK_SECONDS)]
 
 
 def mysql_leg_tests(paths, contents):
@@ -1213,7 +1293,7 @@ EXTRA_OWN_FILES = {"dispatch-retention-integration": DISPATCH_RETENTION_INPUTS,
                    "host-memory": ("src/codecs/fixtures/image-input/pixel.png",
                                    "tests/ci/host_memory.py", "tests/ci/busy_host.py", "tests/ci/host_history.py",
                                    I + "h2_fixture.py", "tests/ci/loop_cost.py", "tests/ci/mixed_workload.py",
-                                   "tests/ci/bash_timing.py", "tests/ci/mysql_cost.py", LOADGEN_ROOT + "*"),
+                                   "tests/ci/bash_timing.py", "tests/ci/mysql_cost.py", LOADGEN_ROOT + "*", *MIXED_WORKLOAD_IMPORTS),
                    "host-process-test": (I + "host_process.py",)}
 # Zig 0.17.1: the compiler crashes (SEGV) on some collect builds.
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store")

@@ -125,6 +125,7 @@ pub const Validated = struct {
     answer_item_ordinal: ?u64,
     answer_length: u64,
     answer_digest: [32]u8,
+    ending: codec_abi.Ending,
     evidence: Evidence,
 };
 
@@ -136,19 +137,24 @@ pub const EventData = struct {
     charged: u64 = 0,
 
     pub fn init(self: *EventData, io: std.Io, scratch_path: []const u8, name: []const u8, budget: ScratchBudget, fail_unlink: bool, retained: *?named_scratch.Owner) !void {
+        const file = try open(io, scratch_path, name, fail_unlink, retained);
+        self.* = .{ .io = io, .file = file, .budget = budget };
+    }
+
+    pub fn open(io: std.Io, scratch_path: []const u8, name: []const u8, fail_unlink: bool, retained: *?named_scratch.Owner) !std.Io.File {
         retained.* = null;
         var scratch = try std.Io.Dir.cwd().openDir(io, scratch_path, .{});
         defer scratch.close(io);
         const file = try scratch.createFile(io, name, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
         if (fail_unlink) {
-            retained.* = .init(io, file, null, name, budget, 0, .injected_failure);
+            retained.* = .init(io, file, null, name, null, 0, .injected_failure);
             return error.InjectedEventDataUnlinkFailure;
         }
         scratch.deleteFile(io, name) catch |err| {
-            retained.* = .init(io, file, null, name, budget, 0, .native);
+            retained.* = .init(io, file, null, name, null, 0, .native);
             return err;
         };
-        self.* = .{ .io = io, .file = file, .budget = budget };
+        return file;
     }
 
     pub fn append(self: *EventData, newline: bool, bytes: []const u8) !void {
@@ -205,6 +211,12 @@ pub const EventData = struct {
     pub fn seal(self: *EventData) !void {
         const length = self.file.length(self.io) catch return error.EventDataSealFailed;
         if (length != self.length) return error.EventDataSealFailed;
+    }
+
+    pub fn empty(self: *EventData) !void {
+        defer self.* = undefined;
+        defer self.budget.release(self.charged);
+        self.file.setLength(self.io, 0) catch return error.EventDataWriteFailed;
     }
 
     pub fn deinit(self: *EventData) void {
@@ -306,6 +318,7 @@ pub noinline fn interpret(
             .answer_item_ordinal = null,
             .answer_length = 0,
             .answer_digest = @splat(0),
+            .ending = .whole,
             .evidence = .{ .response_id = .{ .len = 0 }, .served_model = .{ .len = 0 } },
         },
         .model_evidence = .{ .len = 0 },
@@ -372,6 +385,7 @@ fn read(
     validated.answer_item_ordinal = grammar.answer.ordinal;
     validated.answer_length = grammar.answer.length;
     validated.answer_digest = grammar.answer.digest;
+    validated.ending = grammar.ending;
 }
 
 noinline fn retryIndexed(first: *SseEvents, capture: []const u8, kind: codec_abi.Operation, rejection: *Rejection) !void {
@@ -718,6 +732,7 @@ fn classifyFailure(err: anyerror) Failure {
     return switch (err) {
         error.ContextOverflow => .{ .code = "provider_context_overflow", .cause = .{ .provider = .unknown } },
         error.ReasoningDeadlineExceeded => .{ .code = failure_class.reasoning_deadline_exceeded, .cause = .{ .provider = .unknown } },
+        error.ProviderOutputLimit => .{ .code = failure_class.output_limit, .cause = .{ .provider = .unknown } },
         error.TemporaryProviderFailure => .{ .code = "provider_temporary_error", .cause = .{ .provider = .unavailable } },
         error.ProviderConnectionClosed => .{ .code = "provider_transport_failure", .cause = .{ .transport = .connection } },
         error.EventDataScratchExhausted => .{ .code = "response_data_exhausted", .cause = .{ .storage = .capacity } },
@@ -1055,6 +1070,7 @@ const Grammar = struct {
     call_count: u64,
     compacted: bool,
     answer: AnswerSelection,
+    ending: codec_abi.Ending,
     evidence: *Evidence,
     added: ?struct { kind: output_format.OutputItemKind, id_digest: [32]u8 },
     base: u64,
@@ -1073,6 +1089,7 @@ const Grammar = struct {
         self.call_count = 0;
         self.compacted = false;
         self.answer = .{ .digest = protocol.contentDigest("") };
+        self.ending = .whole;
         self.evidence = evidence;
         self.added = null;
         self.base = 0;
@@ -1136,6 +1153,8 @@ const Grammar = struct {
     }
 
     noinline fn complete(self: *Grammar, data: []const u8, completed: *const codec_abi.Completed) !void {
+        self.ending = completed.ending;
+        if (self.ending == .length_limit and (self.operation == .compaction or self.call_count == 0)) return error.ProviderOutputLimit;
         if (self.item_count == 0) return error.MissingProviderOutputItems;
         if (self.answer.finals > 1) return error.MultipleFinalAnswers;
         switch (self.operation) {
@@ -1151,8 +1170,10 @@ const Grammar = struct {
         while (codecs.nextMember(self.codec, data, &cursor)) |member| switch (member) {
             .terminal => |*terminal| {
                 const kind = outputKind(terminal.kind);
+                const id_digest = Decoded.of(data, terminal.id, null, null).digest;
+                if (self.ending == .length_limit) if (self.added) |dropped| if (dropped.kind == kind and std.mem.eql(u8, &dropped.id_digest, &id_digest)) continue;
                 const raw_digest = if (Transcript.commitsRaw(kind)) digestOf(data, terminal.whole) else null;
-                transcript.append(kind, Decoded.of(data, terminal.id, null, null).digest, raw_digest);
+                transcript.append(kind, id_digest, raw_digest);
             },
             .terminal_failed => |reason| return reasonError(reason),
             .bag, .part, .part_end => unreachable,
@@ -2451,6 +2472,131 @@ test "responses usage distinguishes recorded counts from unusable summaries" {
     }
 }
 
+const Cut = enum { reasoning, text, cut_text, finished_call, cut_call };
+
+fn cutReplyForTesting(out: *std.Io.Writer, codec: protocol.Codec, items: []const Cut) !void {
+    switch (codec) {
+        .@"anthropic-messages/1" => {
+            try out.writeAll("data: " ++ messages_start ++ "\n\n");
+            for (items, 0..) |item, index| {
+                try out.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":", .{index});
+                switch (item) {
+                    .reasoning => try out.writeAll("{\"type\":\"thinking\",\"thinking\":\"\"}"),
+                    .text, .cut_text => try out.writeAll("{\"type\":\"text\",\"text\":\"\"}"),
+                    .finished_call, .cut_call => try out.print("{{\"type\":\"tool_use\",\"id\":\"t{d}\",\"name\":\"bash\",\"input\":{{}}}}", .{index}),
+                }
+                try out.print("}}\n\ndata: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":", .{index});
+                try out.writeAll(switch (item) {
+                    .reasoning => "{\"type\":\"signature_delta\",\"signature\":\"sig\"}",
+                    .text, .cut_text => "{\"type\":\"text_delta\",\"text\":\"par\"}",
+                    .finished_call => "{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}",
+                    .cut_call => "{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ec\"}",
+                });
+                try out.print("}}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+            }
+            try out.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}\n\ndata: " ++ messages_stop ++ "\n\n");
+        },
+        .@"openai-chat-completions/1" => {
+            var calls: usize = 0;
+            for (items) |item| {
+                try out.writeAll("data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{");
+                switch (item) {
+                    .reasoning => try out.writeAll("\"reasoning_content\":\"think\""),
+                    .text, .cut_text => try out.writeAll("\"content\":\"par\""),
+                    .finished_call, .cut_call => {
+                        try out.print("\"tool_calls\":[{{\"index\":{d},\"id\":\"t{d}\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{s}\"}}}}]", .{ calls, calls, if (item == .cut_call) "{\\\"cmd\\\":\\\"ec" else "{}" });
+                        calls += 1;
+                    },
+                }
+                try out.writeAll("}}]}\n\n");
+            }
+            try out.writeAll("data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n");
+        },
+        else => {
+            var buffer: [2048]u8 = undefined;
+            var sent = std.Io.Writer.fixed(&buffer);
+            for (items, 0..) |item, index| {
+                if (index != 0) try sent.writeAll(",");
+                const start = sent.end;
+                switch (item) {
+                    .reasoning => try sent.print("{{\"type\":\"reasoning\",\"id\":\"i{d}\",\"encrypted_content\":\"x\",\"summary\":[]}}", .{index}),
+                    .text, .cut_text => try sent.print("{{\"type\":\"message\",\"id\":\"i{d}\",\"role\":\"assistant\",\"status\":\"{s}\",\"content\":[{{\"type\":\"output_text\",\"text\":\"par\"}}]}}", .{ index, if (item == .cut_text) "incomplete" else "completed" }),
+                    .finished_call, .cut_call => try sent.print("{{\"type\":\"function_call\",\"id\":\"i{d}\",\"status\":\"{s}\",\"name\":\"bash\",\"call_id\":\"t{d}\",\"arguments\":\"{s}\"}}", .{ index, if (item == .cut_call) "incomplete" else "completed", index, if (item == .cut_call) "{\\\"cmd\\\":\\\"ec" else "{}" }),
+                }
+                try out.print("data: {{\"type\":\"response.output_item.done\",\"output_index\":{d},\"item\":{s}}}\n\n", .{ index, sent.buffered()[start..] });
+            }
+            try out.print("data: {{\"type\":\"response.incomplete\",\"response\":{{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"max_output_tokens\"}},\"output\":[{s}]}}}}\n\n", .{sent.buffered()});
+        },
+    }
+}
+
+test "a reply at the length limit is accepted only as an assistant reply with a tool call, under every codec" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const codec_list = [_]protocol.Codec{ pinned, messages_codec, .@"openai-chat-completions/1" };
+    const cases = [_]struct { items: []const Cut, calls: ?u64 }{
+        .{ .items = &.{.cut_call}, .calls = 1 },
+        .{ .items = &.{ .finished_call, .cut_call }, .calls = 2 },
+        .{ .items = &.{ .text, .cut_call }, .calls = 1 },
+        .{ .items = &.{ .finished_call, .cut_text }, .calls = 1 },
+        .{ .items = &.{.cut_text}, .calls = null },
+        .{ .items = &.{.reasoning}, .calls = null },
+        .{ .items = &.{}, .calls = null },
+    };
+    for (codec_list) |codec| for (cases, 0..) |case, row| {
+        errdefer std.debug.print("{t} row {d}\n", .{ codec, row });
+        var sse: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sse.deinit();
+        try cutReplyForTesting(&sse.writer, codec, case.items);
+        const result = validateTestingWire(&tmp, codec, sse.written(), 64 * 1024, .assistant_response);
+        const calls = case.calls orelse {
+            try std.testing.expectError(error.ProviderOutputLimit, result);
+            continue;
+        };
+        const accepted = try result;
+        try std.testing.expectEqual(codec_abi.Ending.length_limit, accepted.output.ending);
+        try std.testing.expectEqual(calls, accepted.output.call_count);
+    };
+    try std.testing.expectEqualStrings("provider_output_limit", failureCode(error.ProviderOutputLimit));
+    for (codec_list) |codec| {
+        var sse: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer sse.deinit();
+        try cutReplyForTesting(&sse.writer, codec, &.{.cut_text});
+        try std.testing.expectError(error.ProviderOutputLimit, validateTestingWire(&tmp, codec, sse.written(), 64 * 1024, .compaction));
+    }
+}
+
+test "a Chat Completions call cut before its first argument byte keeps no arguments" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sse = "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t\",\"type\":\"function\",\"function\":{\"name\":\"bash\"}}]}}]}\n\n" ++
+        "data: {\"id\":\"c\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+    const accepted = try validateTestingWire(&tmp, .@"openai-chat-completions/1", sse, 64 * 1024, .assistant_response);
+    for (accepted.records[0..accepted.record_count]) |record| {
+        if (record.tag == .arguments) return std.testing.expectEqual(@as(u64, 0), record.decoded_length);
+    }
+    return error.TestExpectedEqual;
+}
+
+test "a Responses length limit drops an item never finished, and only that ending admits a cut item" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const call = "{\"type\":\"function_call\",\"id\":\"f\",\"status\":\"completed\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{}\"}";
+    const cut = "{\"type\":\"function_call\",\"id\":\"f\",\"status\":\"incomplete\",\"name\":\"bash\",\"call_id\":\"c\",\"arguments\":\"{\"}";
+    const unfinished = "{\"type\":\"message\",\"id\":\"m\"}";
+    const done = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":";
+    const added = "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":" ++ unfinished ++ "}\n\n";
+    const limited = "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"r\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[";
+    const dropped = try validateTestingSse(&tmp, done ++ call ++ "}\n\n" ++ added ++ limited ++ call ++ "," ++ unfinished ++ "]}}\n\n", 64 * 1024);
+    try std.testing.expectEqual(@as(u64, 1), dropped.output.item_count);
+    const completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[" ++ cut ++ "]}}\n\n";
+    try std.testing.expectError(error.ContradictoryProviderOutput, validateTestingSse(&tmp, done ++ cut ++ "}\n\n" ++ completed, 64 * 1024));
+    const filtered = "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"content_filter\"}}}\n\n";
+    try std.testing.expectError(error.IncompleteProviderOutput, validateTestingSse(&tmp, done ++ call ++ "}\n\n" ++ filtered, 64 * 1024));
+    const cut_reasoning = "{\"type\":\"reasoning\",\"id\":\"r\",\"status\":\"incomplete\",\"encrypted_content\":\"x\",\"summary\":[]}";
+    try std.testing.expectError(error.UnsupportedItemStatus, validateTestingSse(&tmp, done ++ cut_reasoning ++ "}\n\n", 64 * 1024));
+}
+
 test "context overflow and a reasoning deadline require the exact provider word over SSE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2470,7 +2616,7 @@ test "context overflow and a reasoning deadline require the exact provider word 
         .{ error.TemporaryProviderFailure, "{\"type\":\"error\",\"code\":\"other\",\"error\":{\"code\":\"context_length_exceeded\"}}" },
         .{ error.IncompleteProviderOutput, "{\"type\":\"response.failed\",\"response\":{\"status\":\"completed\",\"error\":{\"code\":\"context_length_exceeded\"}}}" },
         .{ error.TemporaryProviderFailure, "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\"context_length_exceeded\"}}}" },
-        .{ error.IncompleteProviderOutput, "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}" },
+        .{ error.ProviderOutputLimit, "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}" },
         .{ error.ReasoningDeadlineExceeded, "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded\"}}}" },
         .{ error.IncompleteProviderOutput, "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"reasoning_deadline_exceeded_later\"}}}" },
         .{ error.DuplicateJsonField, "{\"type\":\"error\",\"code\":\"context_length_exceeded\",\"code\":\"other\"}" },
@@ -2622,7 +2768,7 @@ test "MSG-3 a redacted thinking block is copied whole, and a refusal names its c
 test "MSG-4 the stop reasons that end without an answer name their failure" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try std.testing.expectError(error.IncompleteProviderOutput, validateTestingWire(&tmp, messages_codec, messagesStream(&.{
+    try std.testing.expectError(error.ProviderOutputLimit, validateTestingWire(&tmp, messages_codec, messagesStream(&.{
         messages_start,
         "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}",
         "{\"type\":\"message_stop\"}",
@@ -2955,7 +3101,7 @@ test "openai-chat-completions/1 names each ended or failed stream by its outcome
     const cases = [_]struct { name: []const u8, stream: []const u8, outcome: anyerror }{
         .{ .name = "no [DONE]", .stream = comptime text ++ chatChunk("{}", "\"stop\""), .outcome = error.IncompleteProviderOutput },
         .{ .name = "ends inside an item", .stream = text, .outcome = error.ProviderConnectionClosed },
-        .{ .name = "length", .stream = comptime text ++ chatChunk("{}", "\"length\"") ++ "data: [DONE]\n\n", .outcome = error.IncompleteProviderOutput },
+        .{ .name = "length", .stream = comptime text ++ chatChunk("{}", "\"length\"") ++ "data: [DONE]\n\n", .outcome = error.ProviderOutputLimit },
         .{ .name = "content_filter", .stream = comptime text ++ chatChunk("{}", "\"content_filter\"") ++ "data: [DONE]\n\n", .outcome = error.PermanentProviderFailure },
         .{ .name = "error inside an item", .stream = comptime text ++ "data: {\"error\":{\"message\":\"busy\",\"type\":\"server_error\",\"code\":null}}\n\n", .outcome = error.TemporaryProviderFailure },
         .{ .name = "overflow", .stream = "data: {\"error\":{\"message\":\"Too long.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}\n\n", .outcome = error.ContextOverflow },
