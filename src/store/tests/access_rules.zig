@@ -68,12 +68,19 @@ test "Store entry points queue and fence only through canonical access" {
         const enter = "enter" ++ "(lane, ";
         if (std.mem.eql(u8, file.name, "lane_unit.zig")) {
             const count = std.mem.count(u8, source, enter);
-            try std.testing.expectEqual(4, count);
-            inline for (.{ "b", "s", "a", "pre" }) |owner| {
+            try std.testing.expectEqual(3, count);
+            inline for (.{ "b", "s", "a" }) |owner| {
                 try std.testing.expectEqual(1, std.mem.count(u8, source, owner ++ ".entry.finish("));
                 try std.testing.expectEqual(1, std.mem.count(u8, source, owner ++ ".entry.release()"));
             }
             continue;
+        }
+        if (std.mem.eql(u8, file.name, "Store.zig")) {
+            const read = source[std.mem.indexOf(u8, source, "pub const LaneLoan = struct {").?..];
+            const owner = read[0..std.mem.indexOf(u8, read, "\n    };").?];
+            inline for (.{ "pre.entry = try enter(lane, ", "pre.entry.finish(", "pre.entry.finishSessionRead(", "pre.entry.release()" }) |step| {
+                try std.testing.expectEqual(1, std.mem.count(u8, owner, step));
+            }
         }
         var entries = std.mem.splitSequence(u8, source, enter);
         _ = entries.next();
@@ -83,7 +90,7 @@ test "Store entry points queue and fence only through canonical access" {
         }
     }
     try std.testing.expectEqual(@as(usize, 5), locks);
-    try std.testing.expectEqual(@as(usize, 11), inbox_locks);
+    try std.testing.expectEqual(@as(usize, 13), inbox_locks);
     try std.testing.expectEqual(@as(usize, 1), fence_stores);
     try std.testing.expectEqual(@as(usize, 1), fence_loads);
     try std.testing.expect(entered > 0);

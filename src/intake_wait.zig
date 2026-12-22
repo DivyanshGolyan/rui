@@ -32,7 +32,7 @@ pub const Wait = struct {
                 .write => |deadline| .{ .act = .write, .wake_at = deadline },
                 .wait => |until| .{ .act = .idle, .wake_at = until },
             },
-            .working, .retired, .closed => .{ .act = .idle },
+            .working, .parked, .returned, .retired, .closed => .{ .act = .idle },
         };
     }
 
@@ -45,7 +45,7 @@ pub const Wait = struct {
     }
 
     pub fn cleanup(state: State, cleanup_retry_at: i128, now: i128) i128 {
-        if (state == .working) return never;
+        if (state == .working or state == .parked) return never;
         if (cleanup_retry_at > now) return cleanup_retry_at;
         return if (state == .closed) now else never;
     }
@@ -87,6 +87,7 @@ test "an exchange polls its socket until its deadline, expires past it, prepares
         .{ .state = .reply, .reply = .{ .write = now + 7 }, .want = .{ .act = .write, .wake_at = now + 7 } },
         .{ .state = .reply, .reply = .{ .wait = now + 3 }, .want = .{ .act = .idle, .wake_at = now + 3 } },
         .{ .state = .reply, .atomic_only = true, .deadline = now - 1, .reply = .fill, .want = .{ .act = .fill } },
+        .{ .state = .parked, .deadline = now - 1, .want = .{ .act = .idle } },
         .{ .state = .working, .deadline = now - 1, .atomic_only = true, .reply = .retire, .want = .{ .act = .idle } },
         .{ .state = .retired, .deadline = now - 1, .atomic_only = true, .reply = .retire, .want = .{ .act = .idle } },
         .{ .state = .closed, .deadline = now - 1, .atomic_only = true, .reply = .retire, .want = .{ .act = .idle } },
@@ -108,6 +109,7 @@ test "intake waits at most a second, polls its listener unless closed or backing
 
     const CleanupRow = struct { state: State, retry_at: i128, want: i128 };
     for ([_]CleanupRow{
+        .{ .state = .parked, .retry_at = now + 5, .want = Wait.never },
         .{ .state = .working, .retry_at = now + 5, .want = Wait.never },
         .{ .state = .retired, .retry_at = now + 5, .want = now + 5 },
         .{ .state = .closed, .retry_at = now + 5, .want = now + 5 },

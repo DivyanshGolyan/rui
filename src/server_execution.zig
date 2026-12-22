@@ -759,6 +759,7 @@ const ListingWork = struct {
 };
 
 pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execution_owner.Execution) void {
+    defer shared.lifecycle.finishHomeStartup();
     const parts = execution_state.attempts(shared.store, shared.probes, settings.background_after_ms);
     var run: Run = .{ .shared = shared, .settings = settings, .execution = execution_state, .slots = .{ .pool = parts.custody }, .lane_count = @intCast(shared.store.lanes().len) };
     run.bash_pad = .init();
@@ -1422,6 +1423,7 @@ fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane, sche
     }
     run.homes = links[0..homes.len];
     for (homes) |*home| home.link.unit.attach(lifecycle.dispatchSender());
+    lifecycle.finishHomeStartup();
     defer drainHomes(native, homes);
     dispatchHomes(native, homes, schedule) catch |err| {
         lifecycle.stopDispatch("independent MySQL lanes", err);
@@ -10829,7 +10831,7 @@ const HostSchedule = struct {
                 try std.testing.expect(session.began and session.requests == 1 and !session.settled);
                 session.proof = unit.lane.pendingTicketForTesting();
             },
-            .message => if (self.message == null) {
+            .mutation => if (unit.work.mutation == .message and self.message == null) {
                 try std.testing.expect(self.preflight);
                 self.message = unit.lane.pendingTicketForTesting();
             },
@@ -10850,7 +10852,7 @@ const HostSchedule = struct {
                 for (self.sessions) |session| try std.testing.expect(session.binding != null);
             },
             .model => try std.testing.expectEqual(store_module.TicketState.pending, storage.ticketState(unit.retained.ticket.?)),
-            .message => {
+            .mutation => if (unit.work.mutation == .message) {
                 try std.testing.expectEqual(store_module.TicketState.pending, storage.ticketState(self.message.?));
                 try std.testing.expect(!self.client.done.load(.acquire));
             },
