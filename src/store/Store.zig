@@ -1880,9 +1880,7 @@ pub const Store = struct {
     fn catchUpCorpusHeld(lane: *Lane) !bool {
         const entry = try enter(lane, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(&access, reads_domain.visitCorpus));
+        return entry.finish(Ordinary.none, lane.engine.sqlite.catchUpCorpus(&entry));
     }
 
     pub fn searchSessions(self: *Store, request: *const @import("../session_search.zig").Request, out: *@import("../session_search.zig").Page) !void {
@@ -1896,9 +1894,7 @@ pub const Store = struct {
         }
         const entry = try enter(lane, .none);
         defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(&access, reads_domain.visitCorpus, request, out));
+        return entry.finish(Ordinary.corpus_search, lane.engine.sqlite.searchCorpus(&entry, request, out));
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {
@@ -2009,7 +2005,7 @@ pub const Store = struct {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
                         return false;
                     }
-                    if (err == error.CorruptStore) return error.SessionDamaged;
+                    if (sessionDamaged(err)) return error.SessionDamaged;
                 }
                 try entry.finishCapture(watched.failed, result);
                 return true;
@@ -4819,6 +4815,29 @@ const EntryTrace = union(enum) {
     }
 };
 
+const CorpusVisit = enum {
+    visited,
+    damaged,
+    unfinished,
+
+    fn of(result: anyerror!void, failure: ?ReadAccess.Error) !CorpusVisit {
+        if (result) |_| return .visited else |reported| {
+            const err = failure orelse reported;
+            if (sessionDamaged(err)) return .damaged;
+            return switch (err) {
+                error.ContentNotFound => .damaged,
+                error.CorpusWitnessRead => .visited,
+                error.CorpusQuantum => .unfinished,
+                else => err,
+            };
+        }
+    }
+};
+
+fn sessionDamaged(err: anyerror) bool {
+    return err == error.CorruptStore;
+}
+
 pub const Entry = struct {
     const max_result_bytes = 1024;
 
@@ -4873,14 +4892,17 @@ pub const Entry = struct {
 
     pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
-        const names = @typeInfo(@typeInfo(Result).error_union.error_set).error_set.error_names;
-        const damage = comptime if (names) |listed| for (listed) |name| {
-            if (std.mem.eql(u8, name, "CorruptStore")) break true;
-        } else false else true;
         if (result) |value| return value else |err| {
-            if (damage and err == error.CorruptStore) return error.SessionDamaged;
+            if (sessionDamaged(err)) return error.SessionDamaged;
             return self.finish(Expected, @as(Result, err));
         }
+    }
+
+    pub fn visitCorpus(self: *const Entry, session: []const u8, position: u64, kind: @import("../session_search.zig").Kind, visitor: anytype) !CorpusVisit {
+        var access: ReadAccess = .open(self);
+        defer access.deinit();
+        const result = reads_domain.visitCorpus(&access, session, position, kind, visitor);
+        return CorpusVisit.of(result, access.failure);
     }
 
     fn SessionRead(comptime Result: type) type {
@@ -5552,6 +5574,25 @@ const Survey = packed struct(u16) {
         return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
     }
 };
+
+test "corpus damage distinguishes unavailable Session rows, visitor stops and engine failures" {
+    const Case = struct { result: anyerror!void, failure: ?ReadAccess.Error = null, expected: anyerror!CorpusVisit };
+    for ([_]Case{
+        .{ .result = {}, .expected = .visited },
+        .{ .result = error.CorpusWitnessRead, .expected = .visited },
+        .{ .result = error.CorpusQuantum, .expected = .unfinished },
+        .{ .result = error.ContentNotFound, .expected = .damaged },
+        .{ .result = error.CorruptStore, .expected = .damaged },
+        .{ .result = error.CorruptStore, .failure = error.CorruptStore, .expected = .damaged },
+        .{ .result = error.CorruptStore, .failure = error.StatementFailed, .expected = error.StatementFailed },
+        .{ .result = error.StatementPrepareFailed, .expected = error.StatementPrepareFailed },
+        .{ .result = error.ContentReadFailed, .expected = error.ContentReadFailed },
+        .{ .result = error.CanonicalStorageFull, .expected = error.CanonicalStorageFull },
+        .{ .result = error.InvalidCorpusProgress, .expected = error.InvalidCorpusProgress },
+    }) |case| {
+        try std.testing.expectEqual(case.expected, CorpusVisit.of(case.result, case.failure));
+    }
+}
 
 test "only the failed lane's connection can defer fencing or request a rewind" {
     var storage: Store = undefined;

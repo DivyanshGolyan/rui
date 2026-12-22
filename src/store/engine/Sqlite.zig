@@ -461,12 +461,12 @@ pub fn registerCorpusPublication(self: *Sqlite, session: []const u8, position: u
     return Corpus.register(self, session, position, search_kind);
 }
 
-pub fn catchUpCorpus(self: *Sqlite, source: anytype, comptime visit: anytype) !bool {
-    return Corpus.catchUp(self, source, visit);
+pub fn catchUpCorpus(self: *Sqlite, source: *const store_core.Entry) !bool {
+    return Corpus.catchUp(self, source);
 }
 
-pub fn searchCorpus(self: *Sqlite, source: anytype, comptime visit: anytype, request: *const api.Request, out: *api.Page) !void {
-    return Corpus.search(self, source, visit, request, out);
+pub fn searchCorpus(self: *Sqlite, source: *const store_core.Entry, request: *const api.Request, out: *api.Page) !void {
+    return Corpus.search(self, source, request, out);
 }
 
 const Corpus = struct {
@@ -481,9 +481,15 @@ const Corpus = struct {
 
     const Publication = struct {
         key: i64,
-        session: Bounded(@import("../../session_id.zig").bytes),
-        position: u64,
-        kind: api.Kind,
+        item: ?Item,
+
+        const Item = struct {
+            session: @FieldType(api.Hit, "session"),
+            session_label: @FieldType(api.Hit, "session_label"),
+            archived: bool,
+            position: u64,
+            kind: api.Kind,
+        };
     };
 
     fn register(self: *Sqlite, session: []const u8, position: u64, kind: api.Kind) !void {
@@ -530,7 +536,7 @@ const Corpus = struct {
         return result;
     }
 
-    fn search(self: *Sqlite, source: anytype, comptime visit: anytype, request: *const api.Request, out: *api.Page) !void {
+    fn search(self: *Sqlite, source: *const store_core.Entry, request: *const api.Request, out: *api.Page) !void {
         const db = self.database;
         const current = try checkpoint(self);
         var cursor: CursorState = undefined;
@@ -560,16 +566,24 @@ const Corpus = struct {
             const candidate = (try newest(db, candidate_query, cursor.before)) orelse return;
             cursor.before = candidate.key;
             const hit = &out.hits[out.count];
-            if (!try metadata(db, candidate.key, &cursor.start, hit)) continue;
+            const publication = try metadata(self, .exact, candidate.key) orelse continue;
+            const item = publication.item orelse continue;
+            if (!cursor.start.admits(item.kind, item.archived)) continue;
+            hit.session = item.session;
+            hit.session_label = item.session_label;
+            hit.archived = item.archived;
+            hit.position = item.position;
+            hit.kind = item.kind;
+            hit.ordinal = 0;
             hit.witness_count = 0;
             if (candidate.linked) {
                 var match: LinkedMatch = .{ .words = words, .hit = hit };
-                try visit(source, hit.session.slice(), hit.position, hit.kind, &match);
+                if (try source.visitCorpus(hit.session.slice(), hit.position, hit.kind, &match) != .visited) continue;
             } else {
                 for (words) |word| {
                     const located = &hit.witnesses[hit.witness_count];
                     if (!try witness(db, candidate.key, word, words, located)) break;
-                    if (!try verifyWitness(source, visit, hit, located)) break;
+                    if (!try verifyWitness(source, hit, located)) break;
                     hit.witness_count += 1;
                 }
             }
@@ -581,38 +595,44 @@ const Corpus = struct {
         }
     }
 
-    fn catchUp(self: *Sqlite, source: anytype, comptime visit: anytype) !bool {
+    fn catchUp(self: *Sqlite, source: *const store_core.Entry) !bool {
         var state = try checkpoint(self);
         if (state.indexed == state.latest) return false;
-        try advanceCorpus(self, source, visit, &state);
+        try advanceCorpus(self, source, &state);
         return state.indexed < state.latest;
     }
 
-    fn advanceCorpus(self: *Sqlite, source: anytype, comptime visit: anytype, state: *Checkpoint) !void {
+    fn advanceCorpus(self: *Sqlite, source: *const store_core.Entry, state: *Checkpoint) !void {
         const db = self.database;
         const mapping = try pages.Mapped(Indexer).map();
         defer mapping.unmap();
         const indexer = mapping.value;
         try sqlite.exec(db, "BEGIN IMMEDIATE");
         errdefer sqlite.rollback(db);
-        const insert = try self.cachedStatic("INSERT INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
-        defer sqlite.resetCached(insert);
+        indexer.insert = try self.cachedStatic("INSERT INTO corpus_fts(rowid,body,field,part,byte_offset,linked) VALUES(?1,?2,?3,?4,?5,?6)");
         indexer.budget = byte_budget;
         for (0..batch_limit) |_| {
             if (state.indexed == state.latest or indexer.budget == 0) break;
-            const item = try nextPublication(self, state.indexed);
-            indexer.insert = insert;
-            indexer.base_row = item.key * stride;
+            const publication = try metadata(self, .next, state.indexed) orelse return error.CorruptStore;
+            indexer.base_row = publication.key * stride;
             indexer.progress = state.progress;
             indexer.field = 0;
-            visit(source, item.session.slice(), item.position, item.kind, indexer) catch |err| switch (err) {
-                error.CorpusQuantum => {
+            const outcome = if (publication.item) |item| try source.visitCorpus(item.session.slice(), item.position, item.kind, indexer) else .damaged;
+            switch (outcome) {
+                .visited => {},
+                .damaged => if (indexer.progress.chunk != 0) {
+                    const remove_chunks = try self.cachedStatic("DELETE FROM corpus_fts WHERE rowid>=?1 AND rowid<?2");
+                    defer sqlite.resetCached(remove_chunks);
+                    try sqlite.bindI64(remove_chunks, 1, indexer.base_row);
+                    try sqlite.bindI64(remove_chunks, 2, indexer.base_row + stride);
+                    try sqlite.expectDone(remove_chunks);
+                },
+                .unfinished => {
                     state.progress = indexer.progress;
                     break;
                 },
-                else => return err,
-            };
-            state.indexed = item.key;
+            }
+            state.indexed = publication.key;
             state.progress = .{};
         }
         const advance = try self.cachedStatic("UPDATE store SET corpus_indexed=?1,corpus_field=?2,corpus_byte_offset=?3,corpus_chunk=?4,corpus_skipping=?5 WHERE slot=1");
@@ -624,16 +644,6 @@ const Corpus = struct {
         try sqlite.bindI64(advance, 5, @intFromBool(state.progress.skipping));
         try sqlite.expectDone(advance);
         try sqlite.exec(db, "COMMIT");
-    }
-
-    fn nextPublication(self: *Sqlite, after: i64) !Publication {
-        const stmt = try self.cachedStatic("SELECT key,session_ref,position,kind FROM corpus_publication WHERE key>?1 ORDER BY key LIMIT 1");
-        defer sqlite.resetCached(stmt);
-        try sqlite.bindI64(stmt, 1, after);
-        if (!try row(stmt)) return error.CorruptStore;
-        var item: Publication = .{ .key = c.sqlite3_column_int64(stmt, 0), .session = .{}, .position = try positive(stmt, 2), .kind = try kindAt(stmt, 3) };
-        try sqlite.readText(stmt, 1, &item.session);
-        return item;
     }
 
     const Progress = struct {
@@ -680,7 +690,7 @@ const Corpus = struct {
 
         pub fn content(self: *Indexer, field: api.Field, part: ?u32, reader: anytype, read_context: anytype, length: u64) !void {
             if (!self.selectField()) return;
-            if (self.progress.offset > length) return error.CorruptStore;
+            if (self.progress.offset > length) return error.InvalidCorpusProgress;
             while (self.progress.offset < length) {
                 const wanted = @min(length - self.progress.offset, self.buffer.len);
                 if (wanted > self.budget) return error.CorpusQuantum;
@@ -704,7 +714,7 @@ const Corpus = struct {
 
         fn chunk(self: *Indexer, field: api.Field, part: ?u32, offset: u64, text: []const u8, linked: bool) !void {
             if (text.len == 0) return;
-            if (self.progress.chunk == std.math.maxInt(u24)) return error.CorruptStore;
+            if (self.progress.chunk == std.math.maxInt(u24)) return error.InvalidCorpusProgress;
             defer sqlite.resetUnstepped(self.insert);
             try sqlite.bindI64(self.insert, 1, self.base_row + self.progress.chunk);
             try sqlite.bindText(self.insert, 2, text);
@@ -728,22 +738,34 @@ const Corpus = struct {
         return .{ .key = @divTrunc(c.sqlite3_column_int64(stmt, 0), stride), .linked = c.sqlite3_column_int(stmt, 1) != 0 };
     }
 
-    fn metadata(db: *c.sqlite3, key: i64, filter: *const api.Start, hit: *api.Hit) !bool {
-        const stmt = try sqlite.prepare(db, "SELECT p.session_ref,p.position,p.kind,s.label,s.archive_seq IS NOT NULL FROM corpus_publication p JOIN session s USING(session_ref) WHERE p.key=?1");
-        defer _ = c.sqlite3_finalize(stmt);
+    fn metadata(self: *Sqlite, comptime select: enum { exact, next }, key: i64) !?Publication {
+        const stmt = try self.cachedStatic("SELECT s.session_ref,s.label,p.position,s.archive_seq IS NOT NULL,p.key,p.kind " ++
+            "FROM corpus_publication p LEFT JOIN session s USING(session_ref) WHERE p.key" ++
+            (if (select == .next) ">?1 ORDER BY p.key LIMIT 1" else "=?1"));
+        defer sqlite.resetCached(stmt);
         try sqlite.bindI64(stmt, 1, key);
-        if (!try row(stmt)) return error.CorruptStore;
-        hit.kind = try kindAt(stmt, 2);
-        hit.archived = c.sqlite3_column_int(stmt, 4) != 0;
-        if (!filter.admits(hit.kind, hit.archived)) return false;
-        try sqlite.readText(stmt, 0, &hit.session);
-        hit.position = try positive(stmt, 1);
-        hit.ordinal = 0;
-        hit.session_label = null;
-        if (c.sqlite3_column_type(stmt, 3) != c.SQLITE_NULL) {
-            hit.session_label = .{};
-            try sqlite.readText(stmt, 3, &hit.session_label.?);
+        if (!try row(stmt)) return null;
+        var publication: Publication = .{ .key = c.sqlite3_column_int64(stmt, 4), .item = null };
+        var item: Publication.Item = undefined;
+        if (!try readSession(stmt, &item)) return publication;
+        const kind = sqlite.readPositive(stmt, 5) catch return publication;
+        item.kind = std.enums.fromInt(api.Kind, kind - 1) orelse return publication;
+        if (item.kind == .label) return publication;
+        publication.item = item;
+        return publication;
+    }
+
+    fn readSession(stmt: *c.sqlite3_stmt, item: anytype) !bool {
+        const session = try sqlite.columnText(stmt, 0);
+        if (!@import("../../session_id.zig").valid(session)) return false;
+        try item.session.set(session);
+        item.session_label = null;
+        if (c.sqlite3_column_type(stmt, 1) != c.SQLITE_NULL) {
+            item.session_label = .{};
+            item.session_label.?.set(try sqlite.columnText(stmt, 1)) catch return false;
         }
+        item.position = sqlite.readPositive(stmt, 2) catch return false;
+        item.archived = c.sqlite3_column_int(stmt, 3) != 0;
         return true;
     }
 
@@ -758,11 +780,9 @@ const Corpus = struct {
                 return;
             }
             cursor.labels_before = c.sqlite3_column_int64(stmt, 4);
-            const archived = c.sqlite3_column_int(stmt, 3) != 0;
-            if (!filter.archive.includes(archived)) continue;
-            const text = c.sqlite3_column_text(stmt, 1) orelse return error.CorruptStore;
-            const label = text[0..@intCast(c.sqlite3_column_bytes(stmt, 1))];
             const hit = &out.hits[out.count];
+            if (!try readSession(stmt, hit) or !filter.archive.includes(hit.archived)) continue;
+            const label = hit.session_label.?.slice();
             hit.witness_count = 0;
             for (words) |word| {
                 if (!try matchText(&hit.witnesses[hit.witness_count], .label, null, 0, label, word, words)) break;
@@ -770,12 +790,7 @@ const Corpus = struct {
             }
             if (hit.witness_count != words.len) continue;
             hit.kind = .label;
-            try sqlite.readText(stmt, 0, &hit.session);
-            hit.position = try positive(stmt, 2);
             hit.ordinal = 0;
-            hit.archived = archived;
-            hit.session_label = .{};
-            try sqlite.readText(stmt, 1, &hit.session_label.?);
             out.count += 1;
         }
         if (!try row(stmt)) cursor.labels_before = 0;
@@ -831,13 +846,9 @@ const Corpus = struct {
         }
     };
 
-    fn verifyWitness(source: anytype, comptime visit: anytype, hit: *const api.Hit, expected: *const api.Witness) !bool {
+    fn verifyWitness(source: *const store_core.Entry, hit: *const api.Hit, expected: *const api.Witness) !bool {
         var verifier: Verifier = .{ .expected = expected };
-        visit(source, hit.session.slice(), hit.position, hit.kind, &verifier) catch |err| switch (err) {
-            error.CorpusWitnessRead => return verifier.matched,
-            else => return err,
-        };
-        return false;
+        return try source.visitCorpus(hit.session.slice(), hit.position, hit.kind, &verifier) == .visited and verifier.matched;
     }
 
     const Verifier = struct {
@@ -884,17 +895,5 @@ const Corpus = struct {
             c.SQLITE_DONE => false,
             else => error.StatementFailed,
         };
-    }
-
-    fn kindAt(stmt: *c.sqlite3_stmt, column: c_int) !api.Kind {
-        const n = c.sqlite3_column_int(stmt, column);
-        const kind = std.enums.fromInt(api.Kind, n - 1) orelse return error.CorruptStore;
-        return if (kind == .label) error.CorruptStore else kind;
-    }
-
-    fn positive(stmt: *c.sqlite3_stmt, column: c_int) !u64 {
-        const n = c.sqlite3_column_int64(stmt, column);
-        if (n <= 0) return error.CorruptStore;
-        return @intCast(n);
     }
 };

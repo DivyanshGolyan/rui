@@ -851,3 +851,139 @@ test "corpus search lists every Session whose label holds every word ahead of Ac
     try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("schema clea") } }, out);
     try std.testing.expectEqualSlices(api.Highlight, &.{ .{ .offset = 0, .length = 6 }, .{ .offset = 7, .length = 4 } }, out.hits[1].witnesses[0].highlights.slice());
 }
+
+const CorpusDamage = enum {
+    entry,
+    content,
+    private,
+    part,
+    payload,
+    session,
+    call,
+    action,
+
+    fn sql(damage: CorpusDamage) [:0]const u8 {
+        return switch (damage) {
+            .entry => "DELETE FROM conversation_entry WHERE session_ref=?1 AND entry_kind=3",
+            .content => "DELETE FROM content WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
+            .private => "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
+            .part => "DELETE FROM content_part WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1) AND ordinal=1",
+            .payload => "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT part_content_id FROM content_part JOIN admission USING(content_id) WHERE session_ref=?1 AND ordinal=1)",
+            .session => "DELETE FROM session WHERE session_ref=?1",
+            .action => "DELETE FROM action_operation WHERE session_ref=?1",
+            .call => "UPDATE model_output_item SET field_metadata=zeroblob(120) WHERE session_ref=?1 AND call_ordinal=0",
+        };
+    }
+};
+
+const CorpusPosition = enum { first, middle, last, partial, indexed };
+
+fn checkCorpusDamage(damage: CorpusDamage, position: CorpusPosition, reopen: bool) !void {
+    const api = @import("../../session_search.zig");
+    const fixtures = @import("../tests.zig");
+    const sql = store_testing.sqlite_only;
+    errdefer std.debug.print("corpus damage {t}, {t}, reopen={}\n", .{ damage, position, reopen });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const good = try configureTestSession(&storage, "intact");
+    const bad = try fixtures.configurePeerSender(&storage, "damaged");
+    const text = try arena.allocator().alloc(u8, if (position == .partial) 600 * 1024 else "amber vanished".len);
+    @memset(text, ' ');
+    const call = damage == .call or damage == .action;
+    if (call) @memcpy(text[0..6], "prompt") else @memcpy(text[0.."amber vanished".len], "amber vanished");
+    const model = if (damage == .entry or call) blk: {
+        try submitTestMessage(&storage, &tmp, "prompt", "prompt", bad.slice(), if (call and position == .partial) text else "prompt");
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        if (!call or position != .partial) try std.testing.expect(!try storage.catchUpCorpus());
+        break :blk binding;
+    } else null;
+    if (position != .first) try submitTestMessage(&storage, &tmp, "older", "older", good.slice(), "amber older");
+    switch (damage) {
+        .entry => try store_testing.settleAnswerTestTurn(&storage, &tmp, model.?, "answer", &.{.{ .encoded = text, .decoded = text }}),
+        .call, .action => {
+            const message = try fixtures.messageCall(arena.allocator(), "send", .{ .id = good.slice(), .text = "hello" });
+            try fixtures.settleCallsForTesting(&storage, &tmp, model.?, "linked", &.{message});
+        },
+        .part, .payload => try store_testing.submitTestMessageParts(&storage, &tmp, "parts", bad.slice(), &.{ .{ .bytes = if (position == .indexed) "head" else text }, .{ .bytes = if (position == .indexed) text else "tail" } }),
+        else => try submitTestMessage(&storage, &tmp, "lost", "lost", bad.slice(), text),
+    }
+    if (position != .last) try submitTestMessage(&storage, &tmp, "newer", "newer", good.slice(), "amber newer");
+    if (position == .partial) {
+        try std.testing.expect(try storage.catchUpCorpus());
+        try std.testing.expect(try storage.catchUpCorpus());
+    }
+    if (position == .indexed) try std.testing.expect(!try storage.catchUpCorpus());
+    switch (damage) {
+        .content, .session, .action => try sql.withoutForeignKeys(&storage, damage.sql(), .{bad.slice()}),
+        else => try sql.exec(&storage, damage.sql(), .{bad.slice()}),
+    }
+    try std.testing.expectEqual(1, @import("../sqlite.zig").c.sqlite3_changes(storage.sqliteDatabase()));
+    if (reopen) {
+        try storage.close();
+        try testingStore(&storage, &tmp, std.testing.io);
+    }
+    if (position != .indexed) {
+        try std.testing.expect(!try storage.catchUpCorpus());
+        try storage.close();
+        try testingStore(&storage, &tmp, std.testing.io);
+    }
+    const page = try arena.allocator().create(api.Page);
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
+    try std.testing.expect(page.status == .ready and !page.catching_up and page.next == null);
+    try std.testing.expectEqual(@as(u8, if (position == .first or position == .last) 1 else 2), page.count);
+    for (page.hits[0..page.count]) |*hit| try std.testing.expect(hit.session.eql(good.slice()));
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from(if (call) "message" else "vanished") } }, page);
+    try std.testing.expectEqual(0, page.count);
+    switch (damage) {
+        .session => try std.testing.expect(!(try storage.inspectSessionForTesting(bad.slice())).found),
+        .content, .part => {
+            const id = try sql.queryU64(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1", .{bad.slice()});
+            try std.testing.expectError(error.ContentNotFound, storage.openPublicPart(bad.slice(), .{ .message = id }, 1, 0));
+        },
+        .payload => {
+            const result = try arena.allocator().create(protocol.ActivitySearchFacts);
+            var request: protocol.ActivitySearch = .{ .session = bad };
+            try request.query.set("tail");
+            try std.testing.expectError(error.SessionDamaged, storage.searchActivity(&request, result));
+        },
+        else => try std.testing.expectError(error.SessionDamaged, store_core.activityPageForTesting(&storage, .{ .session = bad })),
+    }
+    try std.testing.expect(!storage.isFenced());
+}
+
+test "corpus damage skips a pending publication and finishes its batch durably" {
+    for (std.enums.values(CorpusDamage)) |damage| {
+        for ([_]CorpusPosition{ .first, .middle, .last, .partial }) |position| {
+            for ([_]bool{ false, true }) |reopen| try checkCorpusDamage(damage, position, reopen);
+        }
+    }
+}
+
+test "corpus damage after indexing omits only the stale hit" {
+    for (std.enums.values(CorpusDamage)) |damage| {
+        for ([_]bool{ false, true }) |reopen| try checkCorpusDamage(damage, .indexed, reopen);
+    }
+}
+
+test "corpus damage in a Session label omits its metadata and label hits" {
+    const api = @import("../../session_search.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSession(&storage, "label");
+    try submitTestMessage(&storage, &tmp, "text", "text", session.slice(), "amber");
+    try std.testing.expect(!try storage.catchUpCorpus());
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET label=CAST(x'616D62657220FF' AS TEXT) WHERE session_ref=?1", .{session.slice()});
+    const page = try std.testing.allocator.create(api.Page);
+    defer std.testing.allocator.destroy(page);
+    try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
+    try std.testing.expect(page.status == .ready and page.count == 0 and page.next == null);
+    try std.testing.expect(!storage.isFenced());
+}
