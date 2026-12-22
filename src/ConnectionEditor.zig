@@ -201,7 +201,7 @@ fn edit(self: *Self, field: usize, input: vxfw.Event, pasting: bool) Editor.KeyO
     const field_editor = self.editor(field).?;
     const edits = field_editor.edits;
     const change = panel_editor.event(field_editor, input, pasting, &self.issue);
-    if (field_editor.edits != edits) {
+    if (input == .paste_start or field_editor.edits != edits) {
         self.updateCheck(.invalidate);
         const slot = Row.atIndex(&self.form, field);
         if (slot == .rule) self.form.rules[slot.rule].pattern = field_editor.text();
@@ -1576,6 +1576,31 @@ test "Connection rule rows validate, scroll and remove through the drawn picker"
     try drive.key(vaxis.Key.enter);
     try std.testing.expectEqual(16, page.form.rules.len);
     try std.testing.expectEqualStrings("group-*", page.form.rules[0].pattern);
+}
+
+test "Connection editor keeps a catalog paste on its row when Find formats answers late" {
+    const target = try testTarget();
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "*", .dialect = .@"open-responses/1" }} } }, &backend);
+    defer drive.deinit();
+    const page = drive.editor;
+    page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+    try drive.row("Test connection");
+    var result: check_frame.Result = .{ .listing = .available };
+    result.append(.{ .model = try .from("a-one"), .codec = .@"open-responses/1", .answer = .no_answer });
+    page.observed(result);
+    try drive.row("Find formats");
+    try drive.row("Model catalog");
+    try std.testing.expect(page.form.check == .finding);
+    try drive.send(.paste_start);
+    result.requests[0].answer = .accepted;
+    result.append(.{ .model = try .from("b-two"), .codec = .@"anthropic-messages/1", .answer = .accepted });
+    page.observed(result);
+    try drive.send(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+    try drive.send(.paste_end);
+    try std.testing.expectEqual(1, backend.cancelled_checks);
+    try std.testing.expectEqual(null, page.form.changes().rules);
+    try std.testing.expectEqualStrings("x", page.catalog_provider.text());
 }
 
 test "Connection rule failure keeps the draft until Find formats and a successful answer" {
