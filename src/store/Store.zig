@@ -179,8 +179,24 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).served;
     }
 
-    pub fn connectionPauses(self: *Store) *connection_pause.Pauses {
+    pub fn connectionPauses(self: *Store) *const connection_pause.Pauses {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).pauses;
+    }
+
+    pub fn changePauses(self: *Store, change: union(enum) { pause: struct { name: []const u8, until_ms: i64 }, lift: []const u8, release: i64 }) void {
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        var next = owned.pauses;
+        switch (change) {
+            .pause => |p| next.pause(p.name, p.until_ms),
+            .lift => |name| next.lift(name),
+            .release => |now| next.release(now),
+        }
+        if (next.pacing == owned.pauses.pacing) return;
+        const serial = self.lanes().len == 1;
+        if (serial) self.queue().hold();
+        defer if (serial) self.queue().release();
+        owned.pauses = next;
+        if (serial) self.bind().survey.kept = .none;
     }
 
     pub fn modelTimingSource(self: *Store) *@import("../model_timing.zig").Source {
@@ -360,8 +376,7 @@ pub const Store = struct {
         owned.ids = .{ .next = .initFill(0) };
         owned.served = options.served;
         self.queue().* = .init(io, Lane.batch);
-        owned.pacing = .{ .io = io };
-        owned.pauses = .{ .shared = if (count > 1) &owned.pacing else null };
+        owned.pauses = .{};
         owned.gate = .of(&owned.served, &owned.pauses);
         if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
         var completed: u8 = 0;
@@ -2246,7 +2261,8 @@ pub const Store = struct {
                 slot.entry.release();
                 return false;
             }
-            T.Input.freezePauses(members, &slot.pauses);
+            slot.pauses = lane.host.connectionPauses().*;
+            T.Input.usePauses(members, &slot.pauses);
             for (slot.picks[0..members.len], 0..) |*pick, i| {
                 std.debug.assert(lane.homes(&pick.session));
                 for (slot.picks[0..i]) |*previous| std.debug.assert(!std.mem.eql(u8, &pick.session, &previous.session));
@@ -5280,7 +5296,6 @@ const OutOfLine = struct {
     loss: HostLoss,
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
     served: provider_route.Served,
-    pacing: connection_pause.Pauses.Shared,
     pauses: connection_pause.Pauses,
     gate: connection_pause.Gate,
     turns: lane_turns.Cursor = .{},

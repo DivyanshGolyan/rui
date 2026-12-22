@@ -1689,9 +1689,9 @@ const NativeTurn = struct {
     pub fn releasePauses(self: *const NativeTurn) u64 {
         const pauses = self.run.shared.store.connectionPauses();
         if (pauses.nextEnd() != null) {
-            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| pauses.release(now_ms) else |_| {}
+            if (store_module.readUnixMilliseconds(self.run.shared.io)) |now_ms| self.run.shared.store.changePauses(.{ .release = now_ms }) else |_| {}
         }
-        return pauses.snapshot().pacing;
+        return pauses.pacing;
     }
 
     pub fn commitGeneration(self: *const NativeTurn) u64 {
@@ -4502,7 +4502,7 @@ fn classifyArrival(run: *Run, workspace: *Workspace, active: *ProviderSlot, comp
 fn observePause(run: *Run, at: enum { arrival, service }, name: []const u8, decision: execution.TransferDecision) void {
     if ((run.homes.len != 0) != (at == .arrival)) return;
     switch (decision) {
-        .interpret_output => run.shared.store.connectionPauses().lift(name),
+        .interpret_output => run.shared.store.changePauses(.{ .lift = name }),
         .fail => |failure| {
             const plan = execution.failurePlan(failure, .{ .routed = name, .may_refresh = false, .words = null });
             if (plan.pause) |pause| pauseRateLimited(run, pause.connection, pause.delay);
@@ -4620,11 +4620,12 @@ test "an unanswered failure's report names the connection that failed" {
 
 fn pauseRateLimited(run: *Run, name: []const u8, delay: provider.RetryDelay) void {
     const now_ms = store_module.readUnixMilliseconds(run.shared.io) catch return;
-    run.shared.store.connectionPauses().pause(name, retry_policy.restUntil(.{
+    const until = retry_policy.restUntil(.{
         .waits_ms = run.settings.limits.retry_waits_ms,
         .retry_after_ms = delay.ms,
         .retry_after_deadline_ms = delay.deadline_ms,
-    }, now_ms));
+    }, now_ms);
+    run.shared.store.changePauses(.{ .pause = .{ .name = name, .until_ms = until } });
 }
 
 fn failureClass(
@@ -10740,7 +10741,7 @@ test "provider pause follows arrival order across independent homes and service 
         if (independent_dispatch) run.homes = &.{&home};
         defer run.homes = &.{};
         for ([_]bool{ false, true }) |success_last| {
-            pauses.lift("codex");
+            fixture.storage.changePauses(.{ .lift = "codex" });
             const earlier = if (success_last) limited else success;
             const later = if (success_last) success else limited;
             observePause(run, .arrival, "codex", earlier);

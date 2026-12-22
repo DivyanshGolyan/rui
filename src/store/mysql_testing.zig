@@ -3459,7 +3459,10 @@ fn proveIndependent(comptime fast: u8) !void {
         if (!unit.lane.current()) try surveyIndependent(&unit);
         try std.testing.expect(unit.lane.current());
         try std.testing.expect(try unit.admit(.message, &prep, 4, null, .{}));
+        storage.changePauses(.{ .pause = .{ .name = "codex", .until_ms = 200 } });
+        try std.testing.expect(!held.lane.admissionGate().admits("codex"));
         try finishIndependent(&unit);
+        storage.changePauses(.{ .release = 200 });
         const cohort = unit.completion().admission;
         try std.testing.expectEqual(4, cohort.saved.len);
         try std.testing.expect(!cohort.fallback);
@@ -4841,9 +4844,9 @@ fn restartWithProvider(served: bool) !void {
         try std.testing.expect(!try home.publishDue(&clock, due));
         const request: LaneUnit.Request = .{ .retry = .{ .now_ms = due, .active = inactive, .faults = .{} } };
         if (!served) return std.testing.expect(!try home.submit(request));
-        storage.connectionPauses().pause("codex", @intCast(due));
+        storage.changePauses(.{ .pause = .{ .name = "codex", .until_ms = @intCast(due) } });
         try std.testing.expect(!try home.submit(request));
-        storage.connectionPauses().release(@intCast(due));
+        storage.changePauses(.{ .release = @intCast(due) });
         try std.testing.expect(!try home.submit(.{ .retry = .{ .now_ms = due - 1, .active = inactive, .faults = .{} } }));
         transition.Delay.watch(store_core.GroupCommit);
         defer _ = transition.Delay.stop();

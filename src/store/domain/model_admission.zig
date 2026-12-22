@@ -1303,15 +1303,16 @@ pub const AdmissionPreparation = struct {
         if (self.target) |target| if (!std.mem.eql(u8, &target, &member.session)) self.deinit();
         switch (answer.verdict.deferred) {
             .pressure => |candidate| self.capture(member.kind, candidate),
-            .floor => |operation| {
+            .floor => |key| {
+                const operation = key.operation;
                 self.floor_operation = operation;
+                self.floor_revision = key.revision;
                 self.floor_session = member.session;
                 if (entry) |e| {
                     member.floor = try AdmitModel.chooseFloor(e, operation, self);
                     return null;
                 }
                 try self.prepareFloor(operation);
-                self.floor_revision = (try member.context.*).revision;
             },
             .measure => |key| if (entry) |e| {
                 self.measurement = try key.read(e);
@@ -1385,7 +1386,7 @@ pub const AdmissionPreparation = struct {
                     floor.accept(q.pending);
                 },
                 .dropped => {
-                    prep.chosen = .{ .operation = prep.floor_operation, .revision = prep.floor_revision, .choice = prep.floor.?.value.prepared.?.room.?.choice, .dropped = q.dropped.dropped() };
+                    prep.chosen = .{ .operation = prep.floor_operation, .choice = prep.floor.?.value.prepared.?.room.?.choice, .dropped = q.dropped.dropped() };
                 },
                 .measure => {
                     prep.measurement = .{ .key = prep.measuring.?, .bytes = q.measured.uncovered_bytes };
@@ -2093,11 +2094,10 @@ pub const AdmitModel = struct {
     pub const Failure = Guards || error{SessionPositionExhausted};
     pub const Result = AttemptAdmission;
     pub const Identities = struct { turn_id: ?u64, operation_id: u64 };
-    pub const Deferred = union(enum) { floor: u64, offer: tool_offer.Offered, pressure: Candidate, measure: PressureKey };
+    pub const Deferred = union(enum) { floor: struct { operation: u64, revision: u64 }, offer: tool_offer.Offered, pressure: Candidate, measure: PressureKey };
     pub const ReadBuffer = ?StoredContext.Text;
     pub const Context = error{CorruptStore}!Summary;
     const Summary = struct {
-        revision: u64,
         snapshot: ?history_totals.Totals,
         usage_tokens: ?u64,
         coverage: ?struct { covered: u64, frontier: u64, results: u64 },
@@ -2117,7 +2117,6 @@ pub const AdmitModel = struct {
             };
             const coverage = try takeContext(&compaction, &stored.row(!state.at_base, request), request, &row.head.ref);
             return .{
-                .revision = row.revision.get(),
                 .snapshot = if (stored.usage) |*usage| usage.totals else null,
                 .usage_tokens = compaction.usage_tokens,
                 .coverage = if (coverage) |value| .{ .covered = value.covered, .frontier = value.frontier, .results = value.results } else null,
@@ -2134,16 +2133,7 @@ pub const AdmitModel = struct {
         row.context = undefined;
     }
 
-    const ChosenFloor = struct {
-        operation: u64,
-        revision: ?u64 = null,
-        choice: history_floor_domain.Choice,
-        dropped: u64,
-
-        fn matches(self: ChosenFloor, operation: u64, revision: u64) bool {
-            return self.operation == operation and (self.revision == null or self.revision == revision);
-        }
-    };
+    const ChosenFloor = struct { operation: u64, choice: history_floor_domain.Choice, dropped: u64 };
     pub const Input = struct {
         id: u64,
         session: change_ring.Id,
@@ -2175,8 +2165,7 @@ pub const AdmitModel = struct {
             return inputs[0..run.len];
         }
 
-        pub fn freezePauses(inputs: []Input, snapshot: *connection_pause.Pauses) void {
-            snapshot.* = inputs[0].gate.pauses.snapshot();
+        pub fn usePauses(inputs: []Input, snapshot: *const connection_pause.Pauses) void {
             for (inputs) |*member| member.gate.pauses = snapshot;
         }
 
@@ -2359,7 +2348,9 @@ pub const AdmitModel = struct {
         switch (compaction_floor.of(purpose, compaction.previous)) {
             .deepen => {
                 const latest = (facts.latest_operation orelse return error.CorruptStore).get();
-                if (member.floor == null or !member.floor.?.matches(latest, stored.revision)) return .{ .deferred = .{ .floor = latest } };
+                const revision = facts.revision.get();
+                if (member.floor == null or member.floor.?.operation != latest or member.preparation.?.floor_revision != revision)
+                    return .{ .deferred = .{ .floor = .{ .operation = latest, .revision = revision } } };
                 deeper = member.floor;
                 floor = deeper.?.choice.floor;
             },
