@@ -166,7 +166,7 @@ fn oldestInputSql(comptime session: []const u8, comptime eligibility: []const u8
 }
 
 pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
-    return "(SELECT min(active.operation_id) FROM turn active WHERE active.session_ref=" ++ session ++ " AND " ++ continuation_ready_sql ++
+    return "(SELECT min(active.operation_id) FROM turn active @index(turn_open) WHERE active.session_ref=" ++ session ++ " AND " ++ continuation_ready_sql ++
         " AND NOT " ++ history_import_domain.importingSql(session) ++ ")";
 }
 
