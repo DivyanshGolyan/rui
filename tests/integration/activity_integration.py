@@ -113,8 +113,7 @@ def main():
         endpoint.second_release = threading.Event()
         endpoint.third_arrived = threading.Event()
         endpoint.third_release = threading.Event()
-        worker = threading.Thread(target=endpoint.serve_forever)
-        worker.start()
+        endpoint.start()
         process = None
         provider = f"http://127.0.0.1:{endpoint.server_port}/responses"
         try:
@@ -353,10 +352,7 @@ def main():
             endpoint.second_release.set()
             endpoint.third_release.set()
             if process is not None: stop_process(process)
-            endpoint.shutdown()
-            endpoint.server_close()
-            worker.join(timeout=5)
-            assert not worker.is_alive()
+            endpoint.retire()
         completed = True
     finally:
         if completed:
@@ -372,7 +368,6 @@ def performance_case(item_bytes):
     completed = False
     process = None
     endpoint = None
-    worker = None
     polling = None
     done = threading.Event()
     try:
@@ -428,8 +423,7 @@ def performance_case(item_bytes):
                 self.close_connection = True
             def log_message(self, *_args): pass
         endpoint = TestHTTPServer(("127.0.0.1", 0), Handler)
-        worker = threading.Thread(target=endpoint.serve_forever)
-        worker.start()
+        endpoint.start()
         process, fields = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         configured = command("session", "configure", "--store", store, "--record", state / "config", "--key", "config",
             "--workspace", host_process.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask")
@@ -525,9 +519,7 @@ def performance_case(item_bytes):
         disposal_errors = []
         for dispose in (lambda: stop_process(process) if process is not None else None,
                         lambda: polling.join(timeout=15) if polling is not None else None,
-                        endpoint.shutdown if endpoint is not None else None,
-                        endpoint.server_close if endpoint is not None else None,
-                        lambda: worker.join(timeout=5) if worker is not None else None):
+                        endpoint.retire if endpoint is not None else None):
             if dispose is None: continue
             try:
                 dispose()
@@ -535,8 +527,6 @@ def performance_case(item_bytes):
                 disposal_errors.append(error)
         if polling is not None and polling.is_alive():
             disposal_errors.append(AssertionError("performance polling thread did not retire after Host disposal"))
-        if worker is not None and worker.is_alive():
-            disposal_errors.append(AssertionError("performance provider thread did not retire"))
         if completed and not disposal_errors:
             shutil.rmtree(root)
             print("performance native receipts, cancellation, disposal and fixture removal complete", flush=True)

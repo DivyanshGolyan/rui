@@ -456,19 +456,15 @@ def open_held_population(socket_path, peers):
 
 def start_success_endpoint(*, large_answer_bytes=0):
     endpoint = SuccessfulEndpoint(large_answer_bytes)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
-    return endpoint, thread
+    return endpoint.start()
 
 
-def stop_success_endpoint(endpoint, thread):
+def stop_success_endpoint(endpoint):
     endpoint.release.set()
-    endpoint.shutdown()
-    endpoint.server_close()
-    thread.join(timeout=5)
+    endpoint.retire()
 
 
-def stop_control_case(process, diagnostics, endpoint, thread, *releases, connections=()):
+def stop_control_case(process, diagnostics, endpoint, *releases, connections=()):
     incoming_error = sys.exc_info()[1]
     errors = []
 
@@ -487,14 +483,7 @@ def stop_control_case(process, diagnostics, endpoint, thread, *releases, connect
     if diagnostics is not None:
         attempt(diagnostics.close)
     attempt(endpoint.release.set)
-    attempt(endpoint.shutdown)
-    attempt(endpoint.server_close)
-
-    def join():
-        thread.join(timeout=5)
-        assert not thread.is_alive(), "Control endpoint thread did not retire"
-
-    attempt(join)
+    attempt(endpoint.retire)
     if errors:
         for error in errors:
             try:
@@ -508,7 +497,7 @@ def stop_control_case(process, diagnostics, endpoint, thread, *releases, connect
 def prove_pre_handoff_stop(state):
     store = state / "pre-handoff-store"
     store.mkdir(mode=0o700)
-    endpoint, endpoint_thread = start_success_endpoint()
+    endpoint = start_success_endpoint()
     endpoint.release.set()
     process = None
     milestones = None
@@ -597,14 +586,14 @@ def prove_pre_handoff_stop(state):
         }), flush=True)
     finally:
         handoff.close()
-        stop_control_case(process, milestones, endpoint, endpoint_thread)
+        stop_control_case(process, milestones, endpoint)
     peers.finish(time.monotonic() + 5)
 
 
 def prove_sealed_interruption_and_cleanup(state):
     store = state / "sealed-store"
     store.mkdir(mode=0o700)
-    endpoint, endpoint_thread = start_success_endpoint()
+    endpoint = start_success_endpoint()
     process = None
     milestones = None
     settlement_gate = PauseGate("model.result_ready", occurrence=1)
@@ -690,7 +679,7 @@ def prove_sealed_interruption_and_cleanup(state):
         wait_execution_release(milestones, store, session, successor_deadline)
     finally:
         settlement_gate.close()
-        stop_control_case(process, milestones, endpoint, endpoint_thread)
+        stop_control_case(process, milestones, endpoint)
         if milestones is not None and sys.exc_info()[1] is None:
             milestones.assert_model_cleanup_census(processing, released["binding"])
 
@@ -698,7 +687,7 @@ def prove_sealed_interruption_and_cleanup(state):
 def prove_delivery_and_settlement_contention(state, *, sample_host=None):
     store = state / "contention-store"
     store.mkdir(mode=0o700)
-    endpoint, endpoint_thread = start_success_endpoint()
+    endpoint = start_success_endpoint()
     process = None
     milestones = None
     inspections = []
@@ -874,7 +863,7 @@ def prove_delivery_and_settlement_contention(state, *, sample_host=None):
     finally:
         settlement_gate.close()
         stop_control_case(
-            process, milestones, endpoint, endpoint_thread,
+            process, milestones, endpoint,
             inspection_gate.release,
             connections=inspections,
         )
@@ -888,7 +877,7 @@ def prove_real_settlement_contention(
 ):
     store = state / "real-settlement-contention-store"
     store.mkdir(mode=0o700)
-    endpoint, endpoint_thread = start_success_endpoint(
+    endpoint = start_success_endpoint(
         large_answer_bytes=large_answer_bytes
     )
     process = None
@@ -1181,7 +1170,7 @@ def prove_real_settlement_contention(
         inspection_gate.release()
         if milestones is not None:
             milestones.close()
-        stop_success_endpoint(endpoint, endpoint_thread)
+        stop_success_endpoint(endpoint)
         if milestones is not None and sys.exc_info()[1] is None:
             peers.finish(time.monotonic())
 
@@ -1270,8 +1259,7 @@ def prove_idle_stop_wire_recovery(state):
 def prove_retry_wait_control(state, kind):
     retry_wait_ms = 2500
     endpoint = RetryWaitEndpoint(kind)
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoint_thread.start()
+    endpoint.start()
     store = state / f"retry-wait-{kind}-store"
     process = None
     milestones = None
@@ -1409,9 +1397,7 @@ def prove_retry_wait_control(state, kind):
             stop_process(process)
         if milestones is not None:
             milestones.close()
-        endpoint.shutdown()
-        endpoint.server_close()
-        endpoint_thread.join(timeout=5)
+        endpoint.retire()
 
 
 def prove_partial_setup_cleanup():
@@ -1445,7 +1431,7 @@ def prove_partial_setup_cleanup():
 def prove_control_disposal_oracle(dispose):
     module = sys.modules[dispose.__module__]
     for broken in ((), ("connection",), ("stop",), ("gate",), ("diagnostics",),
-                   ("shutdown",), ("server",), ("join",), ("stop", "gate", "shutdown")):
+                   ("retire",), ("stop", "gate", "retire")):
         for failing_body in (False, True):
             closed = set()
             failures = {name: RuntimeError(name) for name in broken}
@@ -1457,8 +1443,7 @@ def prove_control_disposal_oracle(dispose):
                     raise failures[name]
 
             endpoint = SimpleNamespace(release=SimpleNamespace(set=lambda: close("release")),
-                                       shutdown=lambda: close("shutdown"), server_close=lambda: close("server"))
-            thread = SimpleNamespace(join=lambda timeout: close("join"), is_alive=lambda: "join" not in closed)
+                                       retire=lambda: close("retire"))
             diagnostics = SimpleNamespace(close=lambda: close("diagnostics"))
             connection = SimpleNamespace(close=lambda: close("connection"))
             with patch.object(module, "stop_process", lambda process: close("stop")), \
@@ -1468,13 +1453,13 @@ def prove_control_disposal_oracle(dispose):
                         if failing_body:
                             raise primary
                     finally:
-                        dispose(object(), diagnostics, endpoint, thread, lambda: close("gate"),
+                        dispose(object(), diagnostics, endpoint, lambda: close("gate"),
                                 connections=[connection])
                 except BaseException as error:
                     assert error is (primary if failing_body else failures[broken[0]]), error
                 else:
                     assert not failing_body and not broken
-            assert closed == {"connection", "stop", "gate", "diagnostics", "release", "shutdown", "server", "join"}, closed
+            assert closed == {"connection", "stop", "gate", "diagnostics", "release", "retire"}, closed
     print("Control disposal oracle: original assertion survives every cleanup failure; every owned resource still receives disposal")
 
 
@@ -1485,8 +1470,7 @@ def main():
     store = state / "store"
     store.mkdir(mode=0o700)
     endpoint = StreamingEndpoint()
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoint_thread.start()
+    endpoint.start()
     process = None
     completed = False
     held = []
@@ -1729,9 +1713,7 @@ def main():
         if process is not None:
             stop_process(process)
         endpoint.release.set()
-        endpoint.shutdown()
-        endpoint.server_close()
-        endpoint_thread.join(timeout=5)
+        endpoint.retire()
         if completed:
             shutil.rmtree(state)
         else:

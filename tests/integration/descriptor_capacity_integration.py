@@ -315,8 +315,7 @@ def prove_bash_spawn_with_full_client_population(state, required):
         for ordinal in range(2)
     ]
     endpoint = fixture.SuccessEndpoint(responses)
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoint_thread.start()
+    endpoint.start()
     host = None
     diagnostics = None
     held = []
@@ -444,8 +443,7 @@ def prove_bash_spawn_with_full_client_population(state, required):
         for release in releases:
             release.touch(exist_ok=True)
         for dispose in (gate.close, lambda: stop_process(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close,
-                        lambda: endpoint_thread.join(timeout=3)):
+                        lambda: endpoint.retire(timeout=3)):
             try:
                 dispose()
             except BaseException as error:
@@ -459,8 +457,6 @@ def prove_bash_spawn_with_full_client_population(state, required):
             diagnostics.snapshot_failure(lambda: {"case": "descriptor_final_population"})
             diagnostics.observations.preserve_failure(getattr(host, "rui_failure_snapshot", None))
             errors.append(error)
-        if endpoint_thread.is_alive():
-            errors.append(AssertionError("Descriptor endpoint thread did not retire"))
         if errors:
             if incoming_error is None:
                 raise errors[0]
@@ -529,8 +525,7 @@ def prove_accept_pressure(state):
         store, arm, log = root / "store", root / "arm", root / "accept.log"
         backlog_hold, backlog_ready, backlog_release = (root / name for name in ("hold", "ready", "release"))
         endpoint = HeldEndpoint()
-        worker = threading.Thread(target=endpoint.serve_forever)
-        worker.start()
+        endpoint.start()
         host = None
         connections = []
 
@@ -633,7 +628,7 @@ def prove_accept_pressure(state):
             dispose_all(*(peer.close for peer in connections),
                         lambda: stop_process(host) if host is not None else None,
                         lambda: finish_accept_records(host, log),
-                        endpoint.shutdown, endpoint.server_close, lambda: worker.join(timeout=3))
+                        lambda: endpoint.retire(timeout=3))
 
 
 def prove_accept_inheritance(state, library):
@@ -666,8 +661,7 @@ os.execv('/bin/bash', ['/bin/bash', *sys.argv[1:]])
     response = fixture.sse_tool_calls("inheritance", [("bash", "inheritance-call", json.dumps(
         {"cmd": "printf done", "timeout_ms": None, "description": "Check child descriptor isolation"}))])
     endpoint = fixture.SuccessEndpoint([response, fixture.sse_answer("inheritance-answer", "reason", "message", "done")[0]])
-    worker = threading.Thread(target=endpoint.serve_forever)
-    worker.start()
+    endpoint.start()
     host = peer = timer = None
     try:
         env = {**os.environ, os_semantics.PRELOAD: str(library),
@@ -703,15 +697,14 @@ os.execv('/bin/bash', ['/bin/bash', *sys.argv[1:]])
                     lambda: peer.close() if peer is not None else None,
                     gate.close, lambda: stop_process(host) if host is not None else None,
                     lambda: finish_accept_records(host, root / "accept.log"),
-                    endpoint.shutdown, endpoint.server_close, lambda: worker.join(timeout=3))
+                    lambda: endpoint.retire(timeout=3))
 
 
 def main():
     prove_borrower_oracle()
     state = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-descriptor-capacity-"))
     endpoint = HeldEndpoint()
-    endpoint_thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoint_thread.start()
+    endpoint.start()
     host = None
     documented = None
     diagnostics = None
@@ -848,13 +841,11 @@ def main():
         errors = []
         for dispose in (lambda: stop_process(documented) if documented is not None else None,
                         lambda: stop_process(host) if host is not None else None,
-                        endpoint.shutdown, endpoint.server_close, lambda: endpoint_thread.join(timeout=3)):
+                        lambda: endpoint.retire(timeout=3)):
             try:
                 dispose()
             except BaseException as error:
                 errors.append(error)
-        if endpoint_thread.is_alive():
-            errors.append(AssertionError("Descriptor endpoint thread did not retire"))
         if incoming_error is None and not errors:
             shutil.rmtree(state)
         else:

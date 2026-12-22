@@ -239,7 +239,7 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None):
         dispatch.stop_host(host)
 
 
-def stop_held_case(host, endpoint, thread):
+def stop_held_case(host, endpoint):
     incoming_error = sys.exc_info()[1]
     errors = []
 
@@ -255,14 +255,7 @@ def stop_held_case(host, endpoint, thread):
 
     attempt(endpoint.release_first.set)
     attempt(stop)
-    attempt(endpoint.shutdown)
-    attempt(endpoint.server_close)
-
-    def join():
-        thread.join(timeout=5)
-        assert not thread.is_alive(), "held endpoint thread did not retire"
-
-    attempt(join)
+    attempt(endpoint.retire)
     if errors:
         for error in errors:
             try:
@@ -276,8 +269,7 @@ def stop_held_case(host, endpoint, thread):
 def held_population(root):
     capacity = 8
     endpoint = HeldEndpoint()
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     store = root / "held-population-store"
     host = None
     try:
@@ -369,7 +361,7 @@ def held_population(root):
                           "held_host_cpu_seconds_in_3s": held_cpu, "held_fds": held_fds,
                           "completed_idle_fds": idle_fds}), flush=True)
     finally:
-        stop_held_case(host, endpoint, thread)
+        stop_held_case(host, endpoint)
 
 
 def held_streams(root, endpoint, after_progress=False):

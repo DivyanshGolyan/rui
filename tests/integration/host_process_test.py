@@ -438,8 +438,7 @@ def prove_h2c_fixture():
     with Server(("127.0.0.1", 0), _H2cProbeHandler) as endpoint:
         endpoint.seen, endpoint.write_errors = [], []
         endpoint.stalled = threading.Event()
-        serving = threading.Thread(target=endpoint.serve_forever, daemon=True)
-        serving.start()
+        endpoint.start()
         try:
             client = _H2cProbeClient(endpoint.server_address)
             head, frames = client.response(client.request("/echo"))
@@ -472,8 +471,7 @@ def prove_h2c_fixture():
             assert (reply.status, reply.read(), reply.version) == (201, b"abcdefgh", 11)
             plain.close()
         finally:
-            endpoint.shutdown()
-            serving.join()
+            endpoint.retire()
     print("h2c fixture: HTTP/1.1 handlers serve h2c streams; heads, frames, flow control, resets, disconnect, HTTP/1.1 kept")
 
 
@@ -1541,8 +1539,6 @@ def prove_terminal_stop_budget():
                 "start_command": start_inspector, "observe": observe, "command": command,
             }.items():
                 patches.enter_context(patch.object(terminal.fixture, name, replacement))
-            patches.enter_context(patch.object(terminal.threading, "Thread", MagicMock()))
-            terminal.threading.Thread.return_value.is_alive.return_value = False
             patches.enter_context(patch.object(time, "monotonic", lambda: clock[0]))
             patches.enter_context(patch.object(time, "sleep", side_effect=AssertionError(
                 "terminal stop clock witness waited for unmodeled external work")))

@@ -17,7 +17,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from urllib.parse import quote
 
@@ -1565,8 +1564,7 @@ def browsing_case(root, binary, releases, artifacts):
     })
     replies.update({f"topic {i:02}": [tree.answer(f"Note {i:02}")] for i in range(17)})
     with model.SuccessEndpoint([], replies) as endpoint, contextlib.ExitStack() as stack:
-        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
-        stack.callback(endpoint.shutdown)
+        stack.callback(endpoint.start().retire)
         c = stack.enter_context(case(root, binary, releases, "terminal-browsing"))
         c.old_selection()
         url = f"http://127.0.0.1:{endpoint.server_port}/responses"
