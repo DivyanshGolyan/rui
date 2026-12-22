@@ -104,12 +104,12 @@ const Run = struct {
         unreachable;
     }
 
+    pub fn awaitingFailure(self: *Run, binding: execution.CustodyBinding) bool {
+        return self.homes.len != 0 and self.homeOf(&binding.session()).unit.awaitingFailure(binding);
+    }
+
     fn release(self: *Run, slot: *ExecutionSlot) void {
-        if (self.homes.len != 0) if (Slots.slotBinding(slot)) |binding| {
-            const home = self.homeOf(&binding.session());
-            if (home.unit.awaitingFailure(binding)) return self.slots.awaitFailure(slot, self.shared.lifecycle);
-        };
-        self.slots.release(slot, &self.shared);
+        self.slots.retire(slot, self);
     }
 
     fn dispatchCapacity(self: *const Run) DispatchCapacity {
@@ -1001,7 +1001,7 @@ const SettlementLoan = union(enum) {
                 if (lost or draining) {
                     if (entry.bash) |token| run.slots.giveBack(&.{token});
                     entry.close();
-                    run.slots.release(run.slots.at(entry.slot), &run.shared);
+                    run.release(run.slots.at(entry.slot));
                     if (lost) return error.StoreFenced;
                     return;
                 }
@@ -1185,7 +1185,7 @@ const Home = struct {
         errdefer {
             if (entry.bash) |token| run.slots.giveBack(&.{token});
             entry.close();
-            run.slots.release(slot, &run.shared);
+            run.release(slot);
         }
         _ = try home.link.unit.submit(.{ .model = output });
         return true;
@@ -1232,7 +1232,7 @@ const Home = struct {
 
     fn finishFailure(run: *Run, answer: @FieldType(store_module.LaneUnit.Result, "failure")) !void {
         answer.result catch |err| if (err != error.SupersededByControl) return err;
-        if (run.slots.find(.{ .saving_failure = answer.binding })) |slot| run.slots.release(slot, &run.shared);
+        if (run.slots.find(.{ .saving_failure = answer.binding })) |slot| run.release(slot);
     }
 
     pub fn finish(home: *Home, native: *NativeTurn, draining: bool) !void {
@@ -4114,7 +4114,7 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
         .refresh = refresh,
         .evidence = claim,
         .request_id = answered.request_id,
-        .report = .init(&report),
+        .report = .init(report),
     });
     return true;
 }
@@ -4370,7 +4370,7 @@ fn completeTransfer(
         .interpret_output => return interpretTransfer(run, workspace, slot, routed, http_status.?, pending),
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
-            switch (failTransfer(run, workspace, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
+            switch (failTransfer(run, arrival.report.restore(), slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
                 .moved_on => return,
                 .retire => {
                     slot.provider.transfer.deinit();
@@ -4402,8 +4402,9 @@ fn classifyArrival(run: *Run, workspace: *Workspace, active: *ProviderSlot, comp
         else => return arrival,
     };
     if (!evidence.disposition.answered()) return arrival;
-    const response = active.transfer.partialResponse();
+    const response = active.transfer.capturedResponse();
     arrival.error_response = model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
+    arrival.report = .init(workspace.provider_failure.report);
     if (arrival.error_response == .unreadable) stderr.print("rui: provider error capture unreadable for operation {d}: {s}\n", .{ active.owner.binding.operation_id, @errorName(arrival.error_response.unreadable) });
     return arrival;
 }
@@ -4433,7 +4434,7 @@ fn finishTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed
     if (routed) |key| observePause(run, .service, key.provider.slice(), .interpret_output);
     var next = completed.next;
     switch (next) {
-        .cleanup => run.slots.release(slot, &run.shared),
+        .cleanup => run.release(slot),
         .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status),
         .named_scratch => |scratch| run.slots.moveSlot(run.shared.lifecycle, slot, .named_scratch, .{ .token = owner.token, .owner = scratch }),
     }
@@ -4441,7 +4442,7 @@ fn finishTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed
 
 fn failTransfer(
     run: *Run,
-    workspace: *Workspace,
+    report: failure_report.Report,
     slot: *ExecutionSlot,
     outcome: transport_policy.TransferOutcome,
     failure: execution.TransferFailure,
@@ -4464,11 +4465,11 @@ fn failTransfer(
     if (plan.pause) |name| observePause(run, .service, name, .{ .fail = failure });
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
-        .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response, observation),
+        .answered => |answered| return settleAnswered(run, report, slot, answered, code, diagnostic, disposition, answered_response, observation),
         .unanswered => |unanswered| unanswered,
     };
     var evidence = observation;
-    const partial = active.transfer.partialResponse();
+    const partial = active.transfer.capturedResponse();
     if (execution.partialEnding(partial.length, outcome == .response_capture_failed)) |ending| evidence.capture = retainFailedResponse(run, .{
         .file = partial.file,
         .length = partial.length,
@@ -4486,7 +4487,7 @@ const TransferEnd = enum { retire, moved_on };
 
 fn settleAnswered(
     run: *Run,
-    workspace: *Workspace,
+    report: failure_report.Report,
     slot: *ExecutionSlot,
     plan: execution.FailurePlan.Answered,
     code: []const u8,
@@ -4498,7 +4499,6 @@ fn settleAnswered(
     const active = &slot.provider;
     const owner = active.owner;
     const answered: AnsweredAttempt = .init(owner, &active.transfer);
-    const report = workspace.provider_failure.report;
     if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, report, active.rejection.refresh_once, answered_response, evidence)) return .moved_on;
     const record: store_module.ModelFailure = if (plan.rejected)
         answered.rejection(code, diagnostic.?, report)
@@ -4911,7 +4911,7 @@ fn advanceRetainedCleanup(
         var walk = run.slots.each(kind);
         while (walk.next()) |slot| switch (slot.*) {
             .bash_prepared_cleanup => |*retained| {
-                if (run.homes.len != 0 and run.homeOf(&retained.binding.session).unit.awaitingFailure(.of(retained.binding))) continue;
+                if (run.awaitingFailure(.of(retained.binding))) continue;
                 retained.cleanup.cleanup(bashScratch(run)) catch continue;
                 const closing = retained.closing;
                 run.slots.moveSlot(run.shared.lifecycle, slot, .free, {});
@@ -6079,7 +6079,7 @@ test "forced refresh captures retire before custody publication across Store cla
         } });
         defer if (slot.* == .provider) {
             slot.provider.transfer.deinit();
-            fixture.run.slots.release(slot, &fixture.run.shared);
+            fixture.run.release(slot);
         };
         const body = "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"" ++ &@as([failure_report.max_part_bytes + 1]u8, @splat('x')) ++ "\"}}";
         try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
@@ -6116,12 +6116,15 @@ test "forced refresh captures retire before custody publication across Store cla
         Boundary.retirement_observed = false;
         Boundary.observing = true;
         defer Boundary.observing = false;
-        completeTransferNow(&fixture.run, &fixture.workspace, slot, .{
+        const arrival = classifyArrival(&fixture.run, &fixture.workspace, &slot.provider, .{
             .transfer = &slot.provider.transfer,
             .outcome = .{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 401 } },
             .fact = provider_facts.answered(401),
             .queued_after = 0,
         });
+        fixture.workspace.provider_failure.report = .ofMessage("unrelated arrival");
+        var pending: ?SettleEntry = null;
+        completeTransfer(&fixture.run, &fixture.workspace, slot, arrival, &pending);
         Boundary.observing = false;
         try std.testing.expectEqual(@as(usize, 1), Boundary.closes);
         try std.testing.expect(std.c.fcntl(Boundary.response_fd, std.c.F.GETFD) < 0);
@@ -9444,7 +9447,7 @@ const PendingOverflowFixture = struct {
 
     fn deinit(self: *PendingOverflowFixture) void {
         var walk = self.run.slots.each(.model_preparing);
-        while (walk.next()) |slot| self.run.slots.release(slot, &self.run.shared);
+        while (walk.next()) |slot| self.run.release(slot);
         shutdownExecution(&self.run, self.work.value);
         self.work.unmap();
         self.retention.cleanupAll();
@@ -10606,7 +10609,7 @@ const HostSchedule = struct {
     }
 
     fn beforeSweep(self: *HostSchedule, native: *NativeTurn, homes: []Home) !?[]Home {
-        if (try self.tick(native, homes)) return null;
+        if (try self.shouldStop(native, homes)) return null;
         const index = if (self.held) self.fast else self.slow;
         return homes[index..][0..1];
     }
@@ -10663,7 +10666,7 @@ const HostSchedule = struct {
                 for (self.sessions) |session| try std.testing.expect(session.binding != null);
             },
             .model => try std.testing.expectEqual(store_module.TicketState.pending, storage.ticketState(unit.retained.ticket.?)),
-            .message => {
+            .mutation => if (unit.work.mutation == .message) {
                 try std.testing.expectEqual(store_module.TicketState.pending, storage.ticketState(self.message.?));
                 try std.testing.expect(!self.client.done.load(.acquire));
             },
@@ -10677,7 +10680,7 @@ const HostSchedule = struct {
         }
     }
 
-    fn tick(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
+    fn shouldStop(self: *HostSchedule, native: *NativeTurn, homes: []Home) !bool {
         if (server_host.nowNs(std.testing.io) >= self.deadline) return error.HostScheduleTimeout;
         const blocked = &homes[self.slow].link.unit;
         const storage = native.run.shared.store;
