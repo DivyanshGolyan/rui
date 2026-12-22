@@ -305,7 +305,7 @@ pub fn run(state: *State, context: anytype) Outcome {
     return outcome;
 }
 
-pub const max_group_passes = 16;
+pub const max_group_passes = 64;
 
 pub const GroupFacts = struct {
     progressed: bool,
@@ -467,12 +467,12 @@ const Recording = struct {
     bash_prep_count: usize = 0,
     retained_cleanup_count: usize = 0,
     drive_count: usize = 0,
-    now_samples: [128]i96 = undefined,
+    now_samples: [8 * max_group_passes]i96 = undefined,
     now_count: usize = 0,
-    order: [512]Phase = undefined,
+    order: [32 * max_group_passes]Phase = undefined,
     order_len: usize = 0,
-    lifecycle_now: [64]i96 = undefined,
-    live_bash_now: [64]i96 = undefined,
+    lifecycle_now: [4 * max_group_passes]i96 = undefined,
+    live_bash_now: [4 * max_group_passes]i96 = undefined,
 
     fn loseStore(self: *Recording, phase: Phase) void {
         if (self.lose_at != phase) return;
