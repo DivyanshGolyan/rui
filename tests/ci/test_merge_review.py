@@ -186,7 +186,7 @@ class CoverageTest(unittest.TestCase):
 
     def test_reviewer_evidence_on_the_current_base(self):
         for fields, changed, accepted in (
-            ({"base": BASE}, None, True), ({}, None, True), ({"usage_limit": {"summary": "old"}}, None, True),
+            ({"base": BASE}, None, True), ({}, None, False), ({"base": BASE, "usage_limit": {}}, None, True),
             ({"base": BASE}, AFTER, True), ({"base": OLD_BASE}, AFTER, True), ({}, BEFORE, False),
             ({"base": GONE_BASE}, None, False), ({"base": GONE_BASE}, BEFORE, False), ({"base": "main"}, None, False),
         ):
@@ -203,12 +203,12 @@ class CoverageTest(unittest.TestCase):
             ([], False, "ahead", None, True), ([found], False, "ahead", None, True),
             ([earlier], False, "ahead", None, False), ([earlier, summary(REVIEWED)], False, "ahead", None, False),
             ([broken], False, "ahead", None, False), ([], True, "ahead", None, False),
-            ([posted(REVIEWED, WHEN, True)], True, "ahead", None, True),
+            ([posted(REVIEWED, WHEN, True)], True, "ahead", None, False),
             ([found], True, "ahead", None, True), ([found], True, "diverged", None, False),
             ([earlier], True, "ahead", None, False), ([found], True, "ahead", BEFORE, True),
             ([found], True, "ahead", "2026-11-25T10:03:00Z", True), ([earlier, found], True, "ahead", None, False),
             ([posted(REVIEWED, WHEN, True, base=GONE_BASE)], True, "ahead", BEFORE, False),
-            ([posted(REVIEWED, WHEN, True, fixed=True)], True, "ahead", None, False),
+            ([posted(REVIEWED, WHEN, True, fixed=True, base=BASE)], True, "ahead", None, False),
             ([posted(REVIEWED, WHEN)], True, "ahead", None, False),
             ([posted(REVIEWED, BEFORE, True), summary(REVIEWED)], True, "ahead", None, False),
             ([summary(REVIEWED), found], True, "ahead", None, False),
@@ -258,12 +258,6 @@ class CoverageTest(unittest.TestCase):
                 self.comments = [last] if "commit_id" in first else [first, last]
                 self.reviews = [first] if "commit_id" in first else []
                 self.assertEqual(self.reason() is None, accepted)
-
-    def test_a_correction_without_a_recorded_base_cannot_outlive_a_retarget(self):
-        self.comments = [posted(REVIEWED, WHEN, True), posted(HEAD, AFTER, fixed=True)]
-        self.assertIsNone(self.reason())
-        self.pr["timelineItems"]["nodes"] = [{"createdAt": BEFORE}]
-        self.assertIn("base changed", self.reason())
 
     def test_contradictory_verdicts_with_no_observable_order_require_another_review(self):
         self.comments = [summary(HEAD)]

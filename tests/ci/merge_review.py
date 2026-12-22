@@ -90,7 +90,7 @@ def rerolled(prior, verdict, head):
     return verdict["clean"] and any(o["head"] in (verdict["head"], head) and not o["clean"] for o in prior)
 
 
-def reviewer_refusal(api, repo, prior, verdict, head, base, retargeted=False):
+def reviewer_refusal(api, repo, prior, verdict, head, base):
     if not full_id(verdict["head"]):
         return "Review requires a full commit ID."
     if rerolled(prior, verdict, head):
@@ -102,10 +102,8 @@ def reviewer_refusal(api, repo, prior, verdict, head, base, retargeted=False):
             return "--fixed requires a descendant of the immediately preceding posted review with findings."
         verdict = last
     read = verdict.get("base")
-    if read is None and not retargeted:
-        return None
     if not full_id(read) or not (read == base or ancestor(api, repo, read, base)):
-        return "The base changed since the review. Request a fresh review on the current base."
+        return "The review does not name a commit in the current base. Request a fresh review."
     return None
 
 
@@ -150,11 +148,10 @@ def checked(number, repo, api, expected_head):
         return f"PR #{number} has unresolved or unread review threads."
     if rerolled(outcomes[:-1], last, head):
         return f"PR #{number}: {REROLLED}"
-    changes = pr["timelineItems"]["nodes"]
     if last["source"] == "interim":
-        if reason := reviewer_refusal(api, repo, outcomes[:-1], last, head, base, bool(changes)):
+        if reason := reviewer_refusal(api, repo, outcomes[:-1], last, head, base):
             return reason
-    elif any(not requested_on_base(comments, instant(e["createdAt"]), instant(last["when"])) for e in changes):
+    elif any(not requested_on_base(comments, instant(e["createdAt"]), instant(last["when"])) for e in pr["timelineItems"]["nodes"]):
         return f"PR #{number}'s base changed. Request a fresh review on the current base."
     if not same_change(api, repo, last["head"], head, base):
         return f"PR #{number}'s review does not cover {head[:10]}. Request a fresh review."
