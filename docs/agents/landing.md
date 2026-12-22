@@ -1,6 +1,6 @@
 # Land a change
 
-[AGENTS.md](../../AGENTS.md#authority) owns authorization and the [standing landing grant](../../AGENTS.md#landing).
+[AGENTS.md](../../AGENTS.md#limits) says what needs approval.
 [Landing cadence](../verification/release.md#landing-cadence) owns candidate admission, promotion, releases, strict paths and recovery.
 
 ## Publish and merge
