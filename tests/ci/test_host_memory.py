@@ -3,13 +3,14 @@ import contextlib
 import io
 import json
 import os
+import re
 import resource
 import subprocess
 import sys
 import tempfile
 import unittest
 
-from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, HEADLINE_AGENTS, HEADLINE_BUDGET,
+from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, GATE_AGENTS, MIXED_BUDGET,
                          MIN_RAMP_RUNS, MIXED_ROW, PER_AGENT_BUDGET, RAMP_FROM, RAMP_RUNS, RAMP_TO, RUNS, Ramp, Readings,
                          SCENARIOS, WAITING_BUDGET, mcp_listing, raise_descriptor_limit, ramp_runs, restored_process_state, summary,
                          verdict)
@@ -18,9 +19,9 @@ MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kern
 BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024
 BASE = 3_000
 WAITING_KIB = WAITING_BUDGET // 1024
-TEST_HEADLINE_BUDGET = 12_000_000
-HEADLINE_KIB = TEST_HEADLINE_BUDGET // 1024
-HEADLINE_WITHIN = [10_000] * RUNS
+TEST_MIXED_BUDGET = 12_000_000
+MIXED_KIB = TEST_MIXED_BUDGET // 1024
+MIXED_WITHIN = [10_000] * RUNS
 
 HOST_REFUSAL = ("rui: Host cannot start: descriptor soft limit 64 is below the minimum intake requirement 4,311 "
                 "(10 ordinary clients). Rui already tried raising it.")
@@ -113,24 +114,24 @@ class PerAgentVerdictTest(unittest.TestCase):
         )
         for name, ramps, passes, per_agent, fragment in cases:
             with self.subTest(case=name):
-                judged = verdict(ramps, HEADLINE_WITHIN)
+                judged = verdict(ramps, MIXED_WITHIN)
                 self.assertEqual(judged.within, passes)
                 self.assertEqual(judged.per_agent, per_agent)
                 self.assertIn(fragment, judged.line)
                 self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
 
 
-class HeadlineVerdictTest(unittest.TestCase):
-    def test_ci_95_headline_verdict_over_its_whole_domain(self):
+class MixedVerdictTest(unittest.TestCase):
+    def test_ci_95_mixed_budget_verdict_over_its_whole_domain(self):
         good = runs(3000, 3000, 3000, 3000, 3000)
-        peak = f"At {HEADLINE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
+        peak = f"At {GATE_AGENTS:,} agents on the mixed workload, the Host's peak private memory is "
         cases = (
             ("peak well within budget", good, [10_000] * RUNS, True,
-             f"{peak}10,240,000 bytes, within the 12,000,000-byte headline budget."),
-            ("peak exactly at budget", good, [HEADLINE_KIB] * RUNS, True,
-             f"{peak}11,999,232 bytes, within the 12,000,000-byte headline budget."),
-            ("peak 1 KiB over budget fails though the waiting agents pass", good, [HEADLINE_KIB + 1] * RUNS, False,
-             f"{peak}12,000,256 bytes, past the 12,000,000-byte headline budget."),
+             f"{peak}10,240,000 bytes, within the 12,000,000-byte mixed-workload budget."),
+            ("peak exactly at budget", good, [MIXED_KIB] * RUNS, True,
+             f"{peak}11,999,232 bytes, within the 12,000,000-byte mixed-workload budget."),
+            ("peak 1 KiB over budget fails though the waiting agents pass", good, [MIXED_KIB + 1] * RUNS, False,
+             f"{peak}12,000,256 bytes, past the 12,000,000-byte mixed-workload budget."),
             ("one high peak cannot fail a within median", good, [10_000] * 4 + [12_000] * 3, True,
              f"{peak}10,240,000 bytes, within"),
             ("one low peak cannot pass an over-budget median", good, [12_000] * 4 + [1_000] * 3, False,
@@ -139,14 +140,14 @@ class HeadlineVerdictTest(unittest.TestCase):
              "The peak private memory on the mixed workload was not measured: the descriptor limit is 64."),
             ("mixed row absent fails", good, "not run", False,
              "The peak private memory on the mixed workload was not measured: not run."),
-            ("failed per-agent measure fails whatever the headline reads", "the model listing never held", [10_000] * RUNS,
+            ("failed per-agent measure fails whatever the mixed workload reads", "the model listing never held", [10_000] * RUNS,
              False, "per-agent cost not measured: the model listing never held"),
-            ("too few ramp runs fails whatever the headline reads", runs(3000), [10_000] * RUNS, False,
+            ("too few ramp runs fails whatever the mixed workload reads", runs(3000), [10_000] * RUNS, False,
              "1 of 5 ramp runs completed"),
         )
-        for name, ramps, headline_runs, passes, fragment in cases:
+        for name, ramps, mixed_runs, passes, fragment in cases:
             with self.subTest(case=name):
-                judged = verdict(ramps, headline_runs, headline_budget=TEST_HEADLINE_BUDGET)
+                judged = verdict(ramps, mixed_runs, mixed_budget=TEST_MIXED_BUDGET)
                 self.assertEqual(judged.within, passes)
                 self.assertIn(fragment, judged.line)
                 self.assertTrue(judged.line.startswith("Host memory gate " + ("passed" if passes else "failed")), judged.line)
@@ -158,10 +159,13 @@ class HeadlineVerdictTest(unittest.TestCase):
 
 
 class HeadlineTest(unittest.TestCase):
-    def test_ci_93_readme_headline_is_the_gated_budget(self):
-        readme = (Path(__file__).resolve().parents[2] / "README.md").read_text()
-        headline = f"Run {HEADLINE_AGENTS:,} agents from your app in {HEADLINE_BUDGET / 1_000_000:g} MB."
-        self.assertIn("\n" + headline + "\n", readme)
+    def test_ci_93_public_pages_state_the_same_headline(self):
+        root = Path(__file__).resolve().parents[2]
+        found = re.findall(r"^Run ([\d,]+) agents from your app in ([\d.]+) MB\.$", (root / "README.md").read_text(), re.M)
+        self.assertEqual(len(found), 1)
+        agents, mb = found[0]
+        self.assertIn(f"\nRun {agents} agents from your app in {mb} MB.\n", (root / "clients/ts/README.md").read_text())
+        self.assertIn(f"The README says {agents} agents run in {mb} MB.", (root / "docs/memory.md").read_text())
 
 
 class CleanRampTest(unittest.TestCase):
@@ -197,7 +201,7 @@ class CleanRampTest(unittest.TestCase):
                     self.assertIsNone(judged.per_agent)
                     self.assertIn(f"{counted} of {RAMP_RUNS} ramp runs completed", judged.line)
                 else:
-                    self.assertTrue(verdict(result, HEADLINE_WITHIN, budget=10**9).within)
+                    self.assertTrue(verdict(result, MIXED_WITHIN, budget=10**9).within)
 
         shortfall_cases = (
             (FIXTURE_DESCRIPTORS, None),
@@ -264,7 +268,7 @@ class MemoryTableTest(unittest.TestCase):
     def test_ci_92_memory_table_and_exit_status_over_its_rows(self):
         version = "rui 0.70.0 (abc123)"
         ramps = runs(3000, 3000, 3000, 3000, 3000)
-        judged = verdict(ramps, HEADLINE_WITHIN)
+        judged = verdict(ramps, MIXED_WITHIN)
 
         with self.subTest(case="measured ramp with every publish-only row measured"):
             readings = Readings({"Empty Host": [2188, 2184, 2192], "Model listing held at start": [10, 20],
