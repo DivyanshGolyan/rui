@@ -585,12 +585,7 @@ const Intake = struct {
         self.started = 0;
     }
 
-    fn deinit(self: *Intake) void {
-        self.finish();
-        for (self.wake) |fd| _ = std.c.close(fd);
-    }
-
-    fn finish(self: *Intake) void {
+    fn deinit(self: *Intake, wake_owner: enum { intake, host }) void {
         self.stopWorkers();
         self.lines.deinit();
         while (true) {
@@ -600,6 +595,9 @@ const Intake = struct {
         }
         self.exchanges.deinit(self.facts.allocator);
         self.polls.deinit(self.facts.allocator);
+        if (wake_owner == .intake) for (self.wake) |fd| {
+            _ = std.c.close(fd);
+        };
     }
 
     fn notify(self: *Intake) void {
@@ -1299,7 +1297,7 @@ fn serveOpened(
     var replies = Replies.init(replies_shared, replies_facts, &execution_state);
     var intake: Intake = undefined;
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
-    defer intake.finish();
+    defer intake.deinit(.host);
     intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value, &open_lines);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
@@ -3050,7 +3048,7 @@ test "intake teardown releases healthy peers before retrying retained scratch" {
     var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), null, &replies);
     intake.wake = try Intake.openIntakeWake();
     {
-        defer intake.deinit();
+        defer intake.deinit(.intake);
         for (0..2) |_| {
             var sockets: [2]c_int = undefined;
             try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
@@ -3275,7 +3273,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
         return err;
     };
     var intake_owned = true;
-    defer if (intake_owned) intake.deinit();
+    defer if (intake_owned) intake.deinit(.intake);
     var sockets: [100][2]std.posix.fd_t = undefined;
     var count: usize = 0;
     defer {
@@ -3295,7 +3293,7 @@ test "intake accepts and physically retires a hundred incomplete exchanges" {
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 100), intake.exchanges.items.len);
-    intake.deinit();
+    intake.deinit(.intake);
     intake_owned = false;
     for (sockets) |pair| {
         try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(pair[0], std.c.F.GETFL));
@@ -3369,7 +3367,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
                     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &intake.wake));
                     try setNonblocking(intake.wake[0]);
-                    defer intake.deinit();
+                    defer intake.deinit(.intake);
                     var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
                     var open = true;
                     defer if (open) listener.deinit(io);
@@ -3528,7 +3526,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
             for (wake) |fd| _ = std.c.close(fd);
             return err;
         };
-        defer intake.deinit();
+        defer intake.deinit(.intake);
         var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
         const partial_header = try address.connect(std.testing.io);
         defer partial_header.socket.close(std.testing.io);
