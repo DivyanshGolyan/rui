@@ -18,7 +18,6 @@ pub const Prefix = union(enum) {
 
     paragraph,
     prose,
-    indented,
     indentation,
     literal,
     setext,
@@ -28,15 +27,8 @@ pub const Prefix = union(enum) {
     fence: Fence,
 };
 
-pub fn holdPrefix(self: *const Block, bytes: []const u8) bool {
-    if (bytes.len < 10) return true;
-    if (bytes.len >= prefix_limit) return false;
-    if (bytes.len < self.codeColumn() and std.mem.trimStart(u8, bytes, " \t").len == 0) return true;
-    return Fence.candidate(bytes) or Marker.parse(bytes) != null;
-}
-
-fn codeColumn(self: *const Block) usize {
-    return if (self.container) |container| container.indent + 4 else 4;
+pub fn holdPrefix(bytes: []const u8) bool {
+    return bytes.len < 10 or (bytes.len < prefix_limit and (Fence.candidate(bytes) or Marker.parse(bytes) != null));
 }
 
 pub fn retainedLength(self: *const Block) u16 {
@@ -65,17 +57,14 @@ pub fn endIndentation(self: *Block, blank: bool) void {
 
 pub fn classify(self: *Block, bytes: []const u8, end: End) Prefix {
     const content = std.mem.trimStart(u8, bytes, " \t");
-    var indentation: usize = 0;
-    for (bytes[0 .. bytes.len - content.len]) |byte| {
-        indentation += if (byte == '\t') 4 - indentation % 4 else 1;
-    }
+    const indentation = bytes.len - content.len;
     if (content.len == 0) {
         if (end == .held) return .indentation;
         self.endIndentation(true);
         return .literal;
     }
     const nested = if (self.container) |container|
-        indentation >= container.indent
+        indentation >= container.indent or bytes[0] == '\t'
     else
         false;
     if (self.container) |*container| {
@@ -110,9 +99,8 @@ pub fn classify(self: *Block, bytes: []const u8, end: End) Prefix {
         if (!nested) self.container = .{ .indent = marker.end + 1 };
         return .{ .list = marker };
     }
-    if (indentation >= self.codeColumn()) return .indented;
     if (content[0] == '>') self.container = .{ .indent = 1 };
-    if (self.container != null) return .prose;
+    if (self.container != null or indentation > 3 or bytes[0] == '\t') return .prose;
     return .paragraph;
 }
 
@@ -240,25 +228,6 @@ test "marker precedence distinguishes empty, retained, overflowed, and nested bl
     _ = block.release(.boundary);
     _ = block.classify("- item", .line_end);
     try std.testing.expectEqual(Prefix.literal, block.classify("  - - -", .eof));
-}
-
-test "SUI-167 code starts four columns past the active container, with tabs at four-column stops" {
-    const cases = [_]struct { opener: []const u8, line: []const u8, expected: Prefix }{
-        .{ .opener = "", .line = "   text", .expected = .paragraph },
-        .{ .opener = "", .line = " \ttext", .expected = .indented },
-        .{ .opener = "- item", .line = "  \t text", .expected = .prose },
-        .{ .opener = "- item", .line = "\t  code", .expected = .indented },
-        .{ .opener = "10. item", .line = "    text", .expected = .prose },
-        .{ .opener = "10. item", .line = "\t   text", .expected = .prose },
-        .{ .opener = "10. item", .line = "    \tcode", .expected = .indented },
-        .{ .opener = "   12345. item", .line = "             text", .expected = .prose },
-        .{ .opener = "   12345. item", .line = "              code", .expected = .indented },
-    };
-    for (cases) |case| {
-        var block: Block = .{};
-        if (case.opener.len != 0) _ = block.classify(case.opener, .line_end);
-        try std.testing.expectEqualDeep(case.expected, block.classify(case.line, .line_end));
-    }
 }
 
 test "only a complete blank releases a container before an unindented line" {

@@ -176,10 +176,6 @@ fn push(self: *Inline, input: Byte, span: []const u8) Step {
     return .{ .effect = .overflow };
 }
 
-pub fn streamingCode(self: *const Inline) bool {
-    return self.retention == .literal and self.ticks.active();
-}
-
 pub fn streamingEmphasis(self: *const Inline) bool {
     return self.run == .emphasis and self.retention == .literal;
 }

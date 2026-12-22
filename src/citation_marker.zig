@@ -4,9 +4,11 @@ const separator = "\xee\x88\x82";
 const close = "\xee\x88\x81";
 const lead = "\xee\x88\x80cite" ++ separator;
 
+const open = "【";
+
 pub const max_held = 256;
 
-const Step = enum { pass, keep, drop, reject };
+const Step = enum { pass, keep, drop, elide, reject };
 
 const Move = struct { next: State, step: Step };
 const reject_move: Move = .{ .next = .idle, .step = .reject };
@@ -18,31 +20,97 @@ const State = enum {
     id,
     mark_1,
     mark_2,
+    printable,
 
-    inline fn move(self: State, byte: u8, held: usize) Move {
+    inline fn move(self: State, byte: u8, bytes: []const u8, drops: bool) Move {
+        const held = bytes.len - 1;
         if (self != .idle and held == max_held) return reject_move;
         return switch (self) {
-            .idle => if (byte != lead[0]) .{ .next = .idle, .step = .pass } else .{ .next = .lead, .step = .keep },
+            .idle => if (byte == lead[0]) .{ .next = .lead, .step = .keep } else if (drops and byte == open[0]) .{ .next = .printable, .step = .keep } else .{ .next = .idle, .step = .pass },
             .lead => if (byte != lead[held]) reject_move else .{ .next = if (held + 1 == lead.len) .id_start else .lead, .step = .keep },
             .id_start => if (!idByte(byte)) reject_move else .{ .next = .id, .step = .keep },
             .id => if (idByte(byte)) .{ .next = .id, .step = .keep } else if (byte != separator[0]) reject_move else .{ .next = .mark_1, .step = .keep },
             .mark_1 => if (byte != separator[1]) reject_move else .{ .next = .mark_2, .step = .keep },
             .mark_2 => if (byte == separator[2]) .{ .next = .id_start, .step = .keep } else if (byte != close[2]) reject_move else .{ .next = .idle, .step = .drop },
+            .printable => switch (printable(bytes)) {
+                .keep => .{ .next = .printable, .step = .keep },
+                .drop => .{ .next = .idle, .step = .elide },
+                .reject => reject_move,
+            },
         };
     }
 };
 
-pub const Filter = struct {
-    state: State = .idle,
-    buf: [max_held + 1]u8 = undefined,
-    anchor: usize = 0,
-    head: usize = 0,
-    tail: usize = 0,
+const Run = struct { mark: u8 = 0, len: u8 = 0 };
 
-    pub fn unchangedPrefix(self: *const Filter, bytes: []const u8, boundary: u8) []const u8 {
-        if (self.state != .idle) return bytes[0..0];
-        const end = std.mem.indexOfAny(u8, bytes, &.{ lead[0], boundary }) orelse bytes.len;
+const Phase = enum { indent, run, closing, text };
+
+const Line = struct {
+    fence: ?Run = null,
+    run: Run = .{},
+    phase: Phase = .indent,
+    code: bool = false,
+    last: u8 = '\n',
+
+    fn prose(self: *const Line) bool {
+        return self.fence == null and !self.code and !(self.phase == .run and self.run.len >= 3);
+    }
+
+    fn see(self: *Line, byte: u8) void {
+        if (byte == '`' and self.last != '`') self.code = !self.code;
+        self.last = byte;
+        self.phase = switch (self.phase) {
+            .indent => switch (byte) {
+                ' ', '\t' => .indent,
+                '`', '~' => opened: {
+                    self.run = .{ .mark = byte, .len = 1 };
+                    break :opened .run;
+                },
+                else => .text,
+            },
+            .run => if (byte == self.run.mark) longer: {
+                self.run.len +|= 1;
+                break :longer .run;
+            } else self.endRun(byte),
+            .closing => if (std.ascii.isWhitespace(byte)) .closing else .text,
+            .text => .text,
+        };
+        if (byte != '\n') return;
+        if (self.phase == .closing) self.fence = null;
+        self.phase = .indent;
+        self.code = false;
+    }
+
+    fn endRun(self: *Line, byte: u8) Phase {
+        if (self.run.len < 3) return .text;
+        const fence = self.fence orelse {
+            self.fence = self.run;
+            return .text;
+        };
+        return if (self.run.mark == fence.mark and self.run.len >= fence.len and std.ascii.isWhitespace(byte)) .closing else .text;
+    }
+};
+
+pub const Filter = struct {
+    drop_printable: bool = false,
+    state: State = .idle,
+    line: Line = .{},
+    swallow: bool = false,
+    buf: [max_held + 1]u8 = undefined,
+    anchor: u16 = 0,
+    head: u16 = 0,
+    tail: u16 = 0,
+
+    pub fn unchangedPrefix(self: *Filter, bytes: []const u8, boundary: u8) []const u8 {
+        if (self.state != .idle or self.swallow or (self.drop_printable and self.line.phase != .text)) return bytes[0..0];
+        const stops: []const u8 = if (self.drop_printable) &.{ lead[0], boundary, open[0], '`', '~', '\n' } else &.{ lead[0], boundary };
+        const end = std.mem.indexOfAny(u8, bytes, stops) orelse bytes.len;
+        if (self.drop_printable and end != 0) self.line.last = bytes[end - 1];
         return bytes[0..end];
+    }
+
+    pub fn observe(self: *Filter, byte: u8) void {
+        if (self.drop_printable) self.line.see(byte);
     }
 
     pub fn feed(self: *Filter, byte: u8, out: anytype) !void {
@@ -64,12 +132,19 @@ pub const Filter = struct {
             const byte = self.buf[self.head];
             switch (self.step(byte)) {
                 .pass => {
-                    try out.put(byte);
+                    if (self.swallow and byte == ' ') {
+                        self.swallow = false;
+                    } else try self.emit(byte, out);
                     self.head += 1;
                     self.anchor = self.head;
                 },
                 .keep => self.head += 1,
                 .drop => {
+                    self.head += 1;
+                    self.anchor = self.head;
+                },
+                .elide => {
+                    self.swallow = self.line.last == ' ' or self.line.last == '\n';
                     self.head += 1;
                     self.anchor = self.head;
                 },
@@ -90,13 +165,19 @@ pub const Filter = struct {
     }
 
     fn reject(self: *Filter, out: anytype) !void {
-        try out.put(self.buf[self.anchor]);
+        try self.emit(self.buf[self.anchor], out);
         self.anchor += 1;
         self.head = self.anchor;
     }
 
+    fn emit(self: *Filter, byte: u8, out: anytype) !void {
+        try out.put(byte);
+        self.swallow = false;
+        self.observe(byte);
+    }
+
     fn step(self: *Filter, byte: u8) Step {
-        const moved = self.state.move(byte, self.head - self.anchor);
+        const moved = self.state.move(byte, self.buf[self.anchor .. self.head + 1], self.drop_printable and self.line.prose());
         self.state = moved.next;
         return moved.step;
     }
@@ -107,27 +188,14 @@ fn idByte(byte: u8) bool {
 }
 
 const printable_limit = 96;
-pub const printable_capacity = " ".len + printable_limit + 1;
 const Match = enum { keep, drop, reject };
 
-pub fn startsPrintable(byte: u8) bool {
-    return byte == ' ' or byte == "【"[0];
-}
-
-pub fn trailingPrintable(bytes: []const u8) ?usize {
-    if (!std.mem.endsWith(u8, bytes, "】")) return null;
-    const from = bytes.len -| printable_limit;
-    const start = from + (std.mem.lastIndexOf(u8, bytes[from..], "【") orelse return null);
-    return if (printable(bytes[start..]) == .drop) start else null;
-}
-
-pub fn printable(bytes: []const u8) Match {
-    const text = if (bytes[0] == ' ') bytes[1..] else bytes;
+fn printable(text: []const u8) Match {
     if (text.len > printable_limit) return .reject;
     const patterns = [_][]const []const u8{
-        &.{ "【", "†source】" },
-        &.{ "【", "†L", "】" },
-        &.{ "【", "†L", "-L", "】" },
+        &.{ open, "†source】" },
+        &.{ open, "†L", "】" },
+        &.{ open, "†L", "-L", "】" },
     };
     for (patterns) |parts| {
         var rest = text;
@@ -145,33 +213,6 @@ pub fn printable(bytes: []const u8) Match {
         } else if (rest.len == 0) return .drop;
     }
     return .reject;
-}
-
-test "SUI-167 printable citations require complete bounded source or line references" {
-    const digits: [printable_limit - "【†source】".len]u8 = @splat('0');
-    const accepted = [_][]const u8{ "【0†source】", "【12†L003】", "【4†L5-L67】", "【" ++ digits ++ "†source】" };
-    for (accepted) |marker| {
-        for (1..marker.len) |end| try std.testing.expectEqual(Match.keep, printable(marker[0..end]));
-        try std.testing.expectEqual(Match.drop, printable(marker));
-        try std.testing.expectEqual(@as(?usize, 0), trailingPrintable(marker));
-    }
-    const literal = [_][]const u8{
-        "【†source】",
-        "【１†source】",
-        "【0‡source】",
-        "【0†Source】",
-        "【0†source ]",
-        "【1†L】",
-        "【1†L2-3】",
-        "【1†L2-L】",
-        "【1†L2-L３】",
-        "【1†L2-L3-L4】",
-        "【" ++ digits ++ "1†source】",
-    };
-    for (literal) |text| {
-        try std.testing.expectEqual(Match.reject, printable(text));
-        try std.testing.expectEqual(null, trailingPrintable(text));
-    }
 }
 
 const Collect = struct {
@@ -215,8 +256,12 @@ fn markerEnd(text: []const u8, start: usize) ?usize {
 }
 
 fn expectFiltered(input: []const u8, expected: []const u8, split: usize, boundary: ?u8) !void {
+    try expectDrawn(false, input, expected, split, boundary);
+}
+
+fn expectDrawn(drop_printable: bool, input: []const u8, expected: []const u8, split: usize, boundary: ?u8) !void {
     var actual: Collect = .{};
-    var filter: Filter = .{};
+    var filter: Filter = .{ .drop_printable = drop_printable };
     for ([_][]const u8{ input[0..split], input[split..] }) |part| {
         var remaining = part;
         while (remaining.len > 0) {
@@ -315,5 +360,72 @@ test "SUI-167 citation filtering removes only complete bounded markers across fe
         const boundary: u8 = @intCast(random.below(256));
         try expectFiltered(text[0..length], expected.slice(), split, null);
         try expectFiltered(text[0..length], expected.slice(), split, boundary);
+    }
+}
+
+test "SUI-167 printable citations are dropped from prose and kept in code" {
+    const private = "\u{e200}cite\u{e202}turn0\u{e201}";
+    const digits: [printable_limit - "【†source】".len]u8 = @splat('0');
+    const changed = [_]struct { []const u8, []const u8 }{
+        .{ "a 【0†source】 b", "a b" },
+        .{ "a【12†L003】b", "ab" },
+        .{ "a 【4†L5-L67】.", "a ." },
+        .{ "a【0†source】 b", "a b" },
+        .{ "a 【0†source】  b", "a  b" },
+        .{ "a 【0†source】\nb", "a \nb" },
+        .{ "【0†source】 b", "b" },
+        .{ "a\n【0†source】 b", "a\nb" },
+        .{ "a 【0†source】【1†L2】 b", "a b" },
+        .{ "a 【0†source】 【1†L2】 b", "a b" },
+        .{ "【" ++ digits ++ "†source】", "" },
+        .{ "【【0†source】", "【" },
+        .{ "a 【0†source【2†L3】 b", "a 【0†source b" },
+        .{ "`x 【0†source】` 【1†L2】", "`x 【0†source】` " },
+        .{ "``【0†source】`` 【1†L2】 b", "``【0†source】`` b" },
+        .{ "`unclosed 【0†source】\nb 【1†L2】 c", "`unclosed 【0†source】\nb c" },
+        .{ "```\na 【0†source】\n```\nb 【1†L2】 c", "```\na 【0†source】\n```\nb c" },
+        .{ "~~~\n【0†source】\n```\n【0†source】\n~~~\n【0†source】 d", "~~~\n【0†source】\n```\n【0†source】\n~~~\nd" },
+        .{ "````\n```\n【0†source】\n`````\n【0†source】 d", "````\n```\n【0†source】\n`````\nd" },
+        .{ "  ```\n【0†source】\n  ```  \n【0†source】 d", "  ```\n【0†source】\n  ```  \nd" },
+        .{ "``\n【0†source】 d", "``\nd" },
+        .{ "a ``` b\n【0†source】 d", "a ``` b\nd" },
+        .{ "a 【0†source】" ++ private ++ " b", "a b" },
+        .{ "a " ++ private ++ "【0†source】 b", "a b" },
+        .{ private ++ " b", " b" },
+        .{ "\u{e200}cite【0†source】 x", "\u{e200}cite x" },
+    };
+    const literal = [_][]const u8{
+        "【†source】",
+        "【１†source】",
+        "【0‡source】",
+        "【0†Source】",
+        "【0†source ]",
+        "【1†L】 b",
+        "【1†L2-3】",
+        "【1†L2-L】",
+        "【1†L2-L３】",
+        "【1†L2-L3-L4】",
+        "【" ++ digits ++ "1†source】",
+        "```python 【0†source】\n【0†source】",
+        "```【0†source】\n",
+        "~~~【0†source】",
+        "```\n```x\n【0†source】\n```",
+        "~~~\n~~\n【0†source】",
+    };
+    const marker = "【10†L5-L67】";
+    for ([_]?u8{ null, '\n', ' ' }) |boundary| {
+        for (changed) |case| {
+            for (0..case[0].len + 1) |split| try expectDrawn(true, case[0], case[1], split, boundary);
+        }
+        for (literal) |text| {
+            for (0..text.len + 1) |split| try expectDrawn(true, text, text, split, boundary);
+        }
+        for (0..marker.len) |end| {
+            const prefix = "a " ++ marker;
+            for (0..end + 3) |split| try expectDrawn(true, prefix[0 .. end + 2], prefix[0 .. end + 2], split, boundary);
+        }
+        for ([_][]const u8{ "a 【0†source】 b", marker, "```\n【0†source】\n```\n【0†source】 d" }) |text| {
+            for (0..text.len + 1) |split| try expectDrawn(false, text, text, split, boundary);
+        }
     }
 }

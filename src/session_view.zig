@@ -1245,7 +1245,7 @@ pub fn Answer(comptime Sink: type) type {
         renderer: Renderer,
         failure: ?anyerror = null,
         pub fn init(self: *@This(), sink: Sink, home: []const u8, colour: bool, destination: Destination) void {
-            self.start(sink, .{ .home = home, .colour = colour, .destination = destination }, true, null);
+            self.start(sink, .{ .home = home, .colour = colour, .destination = destination }, false, null);
         }
         fn initActivity(self: *@This(), sink: Sink, format: Format, item: *const protocol.ActivityItem, commands: ?*Commands) void {
             self.start(sink, format, item.value == .assistant, commands);
@@ -1255,7 +1255,7 @@ pub fn Answer(comptime Sink: type) type {
             self.writer = .{ .vtable = &.{ .drain = drain }, .buffer = &self.storage };
             self.renderer = .{
                 .out = &self.writer,
-                .assistant = assistant,
+                .citations = Renderer.citationFilter(format.destination, assistant),
                 .commands = commands,
                 .home = format.home,
                 .colour = format.colour,
