@@ -31,47 +31,51 @@ pub const Repository = struct {
 
     base: Text,
     id: ?u64 = null,
-    web: ?Url = null,
+    web: Url = .{},
 
     fn fullName(self: *const Repository) ?Text {
-        const web = if (self.web) |*url| url.slice() else return null;
-        return std.mem.cutPrefix(u8, web, origin);
+        return std.mem.cutPrefix(u8, self.web.slice(), origin);
     }
 
     fn bind(self: *Repository, name: Text) !void {
-        const web = if (self.web) |*url| url else return;
         if (self.fullName()) |previous| {
             if (!std.ascii.eqlIgnoreCase(previous, name)) return invalid;
             return;
         }
-        const url = std.fmt.bufPrint(&web.bytes, origin ++ "{s}", .{name}) catch return invalid;
+        const url = std.fmt.bufPrint(&self.web.bytes, origin ++ "{s}", .{name}) catch return invalid;
         const target = @import("github_target.zig").parse(url) catch return invalid;
         if (target.kind() != .repository) return invalid;
-        web.len = url.len;
+        self.web.len = url.len;
     }
 
-    fn lookup(self: *Repository, arena: Allocator, client: anytype) !void {
-        var reply: transport.Response = try client.get(arena, .{ .resource = self.base });
+    pub fn lookup(client: anytype, arena: Allocator, base: Text) !link.Repository {
+        var reply: transport.Response = try client.get(arena, .{ .resource = base });
         defer reply.deinit(arena);
+        return verify(arena, base, reply);
+    }
+
+    pub fn verify(arena: Allocator, base: Text, reply: transport.Response) !link.Repository {
         const repo = try decode(struct { id: u64, full_name: Text }, arena, reply);
         const identity: link.Repository = .{ .name = repo.full_name, .id = repo.id };
-        if (repo.id == 0 or !identity.matches(reply.redirected_repo orelse self.base)) return invalid;
-        try self.bind(repo.full_name);
+        if (repo.id == 0 or !identity.matches(reply.redirected_repo orelse base)) return invalid;
+        return identity;
+    }
+
+    fn resolve(self: *Repository, arena: Allocator, client: anytype) !void {
+        const repo = try client.repository(arena, self.base);
+        try self.bind(repo.name.?);
         self.id = repo.id;
     }
 
     pub fn read(self: *Repository, arena: Allocator, client: anytype, path: Text) !transport.Response {
         var reply: transport.Response = try client.get(arena, .{ .resource = path });
         errdefer reply.deinit(arena);
-        if (reply.status != 200 or self.web == null) return reply;
-        const prefix = reply.redirected_repo orelse self.base;
-        if (std.mem.cutPrefix(u8, prefix, "/repos/")) |name| {
-            try self.bind(name);
-        } else {
-            const id = link.Repository.numericId(prefix) orelse return invalid;
-            if (self.id == null) try self.lookup(arena, client);
-            if (self.id != id) return invalid;
-        }
+        if (reply.status != 200) return reply;
+        if (reply.redirected_repo) |prefix| {
+            if (self.id == null) try self.resolve(arena, client);
+            const identity: link.Repository = .{ .name = self.fullName(), .id = self.id };
+            if (!identity.matches(prefix)) return invalid;
+        } else try self.bind(self.base["/repos/".len..]);
         return reply;
     }
 };
@@ -106,10 +110,7 @@ pub const Pages = struct {
         const rows = try decode([]const T, arena, reply);
         if (rows.len > link.page_size) return invalid;
         if (reply.link) |header| {
-            if (repo.id == null) {
-                if (reply.redirected_repo) |prefix| repo.id = link.Repository.numericId(prefix);
-                if (repo.id == null and std.mem.indexOf(u8, header, "/repositories/") != null) try repo.lookup(arena, client);
-            }
+            if (repo.id == null and std.mem.indexOf(u8, header, "/repositories/") != null) try repo.resolve(arena, client);
             const aliases: link.Aliases = .{
                 .redirected = reply.redirected_repo,
                 .name = repo.fullName(),
@@ -128,6 +129,7 @@ const Fixture = struct {
     header: ?Text = null,
     metadata: ?Text = null,
     redirected_repo: ?Text = null,
+    page_repo: ?Text = null,
     status: u16 = 200,
 
     const path = "/repos/a/b/issues";
@@ -138,6 +140,8 @@ const Fixture = struct {
         return Pages.init(a, try @import("github_target.zig").parse("https://github.com/a/b"), path);
     }
 
+    pub const repository = Repository.lookup;
+
     fn get(self: Fixture, a: Allocator, endpoint: transport.Endpoint) !transport.Response {
         if (std.mem.eql(u8, endpoint.resource, "/repos/a/b")) {
             return .{
@@ -147,7 +151,7 @@ const Fixture = struct {
             };
         }
         if (!std.mem.startsWith(u8, endpoint.resource, path ++ "?per_page=100&page=")) return error.UnexpectedPath;
-        return .{ .status = self.status, .body = try a.dupe(u8, self.body), .link = if (self.header) |h| try a.dupe(u8, h) else null };
+        return .{ .status = self.status, .body = try a.dupe(u8, self.body), .redirected_repo = if (self.page_repo) |repo| try a.dupe(u8, repo) else null, .link = if (self.header) |h| try a.dupe(u8, h) else null };
     }
 };
 
@@ -158,13 +162,13 @@ test "GitHub pages validate numeric aliases and retain decoded strings after wip
     for ([_]Fixture{
         .{ .body = "[\"first\"]", .header = Fixture.named },
         .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"A/B\"}" },
-        .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"a/c\"}", .redirected_repo = "/repos/a/c" },
-        .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"a/c\"}", .redirected_repo = "/repositories/44" },
+        .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"a/c\"}", .page_repo = "/repos/a/c", .redirected_repo = "/repos/a/c" },
+        .{ .body = "[\"first\"]", .header = Fixture.numeric, .metadata = "{\"id\":44,\"full_name\":\"a/c\"}", .page_repo = "/repos/a/c", .redirected_repo = "/repositories/44" },
     }) |client| {
         var pages = try Fixture.pages(a);
         const rows = (try pages.next(Text, client)).?;
         try std.testing.expectEqualStrings("first", rows[0]);
-        try std.testing.expectEqual(0, (try pages.next(Text, Fixture{})).?.len);
+        try std.testing.expectEqual(0, (try pages.next(Text, Fixture{ .page_repo = client.page_repo })).?.len);
         try std.testing.expect(try pages.next(Text, Fixture{}) == null);
     }
     var pages = try Fixture.pages(a);
@@ -172,6 +176,15 @@ test "GitHub pages validate numeric aliases and retain decoded strings after wip
     try std.testing.expectError(invalid, pages.next(u8, client));
     client.metadata = "{\"id\":43,\"full_name\":\"a/b\"}";
     try std.testing.expectError(error.InvalidLink, pages.next(u8, client));
+}
+
+test "GitHub pages require a verified repository even without a continuation" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var pages = try Fixture.pages(a);
+    const client: Fixture = .{ .page_repo = "/repositories/45", .metadata = "{\"id\":44,\"full_name\":\"a/b\"}" };
+    try std.testing.expectError(invalid, pages.next(u8, client));
 }
 
 test "GitHub pages distinguish empty, full, oversized and incomplete lists" {
@@ -251,6 +264,8 @@ test "GitHub GET redirects preserve pagination, final replies and the original A
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
             const other: *Peer = @ptrCast(@alignCast(peer.options.context.?));
             const path = stream.path.items;
+            if (std.mem.eql(u8, path, "/repos/a/b")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = "/repositories/44" }});
+            if (std.mem.eql(u8, path, "/repositories/44")) return peer.respond(stream, 200, "{\"id\":44,\"full_name\":\"new/name\"}");
             if (std.mem.eql(u8, path, Fixture.path ++ "?per_page=100&page=1")) return peer.respondHeaders(stream, 301, "moved", &.{.{ .name = "location", .value = first }});
             if (std.mem.eql(u8, path, first)) return peer.respondHeaders(stream, 200, "[1]", &.{.{ .name = "link", .value = Fixture.numeric }});
             if (std.mem.eql(u8, path, Fixture.path ++ "?per_page=100&page=2")) return peer.respondHeaders(stream, 302, "", &.{.{ .name = "location", .value = "../../new/name/issues?per_page=100&page=2" }});
@@ -262,6 +277,8 @@ test "GitHub GET redirects preserve pagination, final replies and the original A
             if (std.mem.eql(u8, path, "/user")) return peer.respondHeaders(stream, 307, "", &.{.{ .name = "location", .value = other.url() }});
             peer.respond(stream, 404, "");
         }
+
+        pub const repository = Repository.lookup;
 
         fn get(self: *@This(), a: Allocator, endpoint: transport.Endpoint) !transport.Response {
             return transport.getForTest(a, std.testing.io, &secret, endpoint, null, self.deadline, &self.cancel, self.origin);
@@ -309,5 +326,5 @@ test "GitHub GET redirects preserve pagination, final replies and the original A
     };
     try pending.await(io);
     try std.testing.expectEqual(0, other.seen.connections);
-    try std.testing.expectEqual(9, peer.seen.requests);
+    try std.testing.expectEqual(11, peer.seen.requests);
 }

@@ -75,6 +75,7 @@ pub const Reply = struct {
     }
 
     pub fn retryAfter(self: Reply, now: i64) ?i64 {
+        if (self.isRedirect()) return null;
         var when = now;
         if (self.retry_after) |header| {
             if (transport_policy.parseRetryAfter(header, now)) |constraint| {

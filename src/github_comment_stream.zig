@@ -154,6 +154,8 @@ const TestClient = struct {
     incomplete: bool = false,
     const transport = @import("github_transport.zig");
 
+    pub const repository = @import("github_pages.zig").Repository.lookup;
+
     pub fn get(self: TestClient, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
         if (std.mem.endsWith(u8, endpoint.resource, "&page=2")) return error.IncompleteObservation;
         return .{

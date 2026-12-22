@@ -13,6 +13,8 @@ const Page = struct { path: Text, body: Text, status: u16 = 200, link: ?Text = n
 const Client = struct {
     pages: []const Page,
 
+    pub const repository = @import("github_pages.zig").Repository.lookup;
+
     pub fn get(self: Client, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
         for (self.pages) |page| {
             if (!std.mem.eql(u8, page.path, endpoint.resource)) continue;
@@ -444,7 +446,10 @@ const LargeComments = struct {
     edited: bool = false,
     const body: Text = &@as([16 * 1024]u8, @splat('x'));
 
+    pub const repository = @import("github_pages.zig").Repository.lookup;
+
     pub fn get(self: *LargeComments, arena: Allocator, endpoint: transport.Endpoint) !transport.Response {
+        if (std.mem.eql(u8, endpoint.resource, api)) return .{ .status = 200, .body = try arena.dupe(u8, "{\"id\":44,\"full_name\":\"a/c\"}"), .redirected_repo = try arena.dupe(u8, "/repos/a/c") };
         var path: [100]u8 = undefined;
         try equal(try std.fmt.bufPrint(&path, api ++ "/issues/7/comments?per_page=100&page={d}", .{self.issued / 100 + 1}), endpoint.resource);
         const repo = try arena.dupe(u8, "/repos/a/c");

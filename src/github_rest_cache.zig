@@ -7,6 +7,7 @@ pub const max_bytes = 2 * Response.max_body;
 
 allocator: Allocator,
 owner: ?[32]u8 = null,
+repository_id: ?u64 = null,
 entries: [32]Entry = undefined,
 len: usize = 0,
 
@@ -62,12 +63,19 @@ fn find(self: *const Cache, path: Text) ?usize {
     return null;
 }
 
+fn moveToEnd(self: *Cache, i: usize) *Entry {
+    const entry = self.entries[i];
+    const last = self.len - 1;
+    @memmove(self.entries[i..last], self.entries[i + 1 .. self.len]);
+    self.entries[last] = entry;
+    return &self.entries[last];
+}
+
 fn remove(self: *Cache, i: usize) void {
-    const entry = &self.entries[i];
+    const entry = self.moveToEnd(i);
     entry.reply.deinit(self.allocator);
     @import("secret_value.zig").wipeAndFree(self.allocator, entry.path, .fromByteUnits(1), @returnAddress());
     self.len -= 1;
-    if (i != self.len) entry.* = self.entries[self.len];
 }
 
 pub fn forget(self: *Cache, path: Text) void {
@@ -78,21 +86,6 @@ pub fn retained(self: *const Cache) usize {
     var size: usize = @sizeOf(Cache);
     for (self.entries[0..self.len]) |*entry| size += Entry.size(entry.path, entry.reply);
     return size;
-}
-
-fn makeRoom(self: *Cache, size: usize) bool {
-    while (self.len == self.entries.len or self.retained() + size > max_bytes) {
-        var largest: ?usize = null;
-        var largest_size = size;
-        for (self.entries[0..self.len], 0..) |*entry, i| {
-            const candidate = Entry.size(entry.path, entry.reply);
-            if (candidate <= largest_size) continue;
-            largest = i;
-            largest_size = candidate;
-        }
-        self.remove(largest orelse return false);
-    }
-    return true;
 }
 
 pub const Fetch = struct {
@@ -118,8 +111,7 @@ const Request = union(enum) { reuse: Response, fetch: Fetch };
 pub fn request(self: *Cache, path: Text, read: Read) Request {
     if (read == .shared) {
         if (self.find(path)) |i| {
-            const entry = &self.entries[i];
-            if (entry.current) return .{ .reuse = entry.reply };
+            if (self.entries[i].current) return .{ .reuse = self.moveToEnd(i).reply };
         }
     }
     return .{ .fetch = .{ .cache = self, .path = path } };
@@ -148,7 +140,9 @@ pub fn store(self: *Cache, path: Text, reply: Response) !void {
     if (saved.etag) |tag| if (!validTag(tag)) {
         saved.etag = null;
     };
-    if (!self.makeRoom(Entry.size(path, saved))) return;
+    const size = Entry.size(path, saved);
+    if (size > max_bytes - @sizeOf(Cache)) return;
+    while (self.len == self.entries.len or self.retained() + size > max_bytes) self.remove(0);
     const key = try self.allocator.dupe(u8, path);
     errdefer self.allocator.free(key);
     self.entries[self.len] = .{ .path = key, .reply = try copy(self.allocator, saved), .current = true };
@@ -158,7 +152,7 @@ pub fn store(self: *Cache, path: Text, reply: Response) !void {
 pub fn accept(self: *Cache, arena: Allocator, path: Text, response: *Response) !void {
     if (response.status != 304) return self.store(path, response.*);
     errdefer self.forget(path);
-    const entry = &self.entries[self.find(path) orelse return error.InvalidResponse];
+    const entry = self.moveToEnd(self.find(path) orelse return error.InvalidResponse);
     const tag = entry.reply.etag orelse return error.InvalidResponse;
     if (response.body.len != 0) return error.InvalidResponse;
     if (response.etag) |sent| {
@@ -280,7 +274,33 @@ test "GitHub conditional REST cache replays and retains a continuation added on 
     }
 }
 
-test "GitHub conditional REST cache evicts the largest representation first and misses cost one full read" {
+test "GitHub conditional REST cache revalidates active heads after more changes than slots" {
+    const a = std.testing.allocator;
+    var cache = Cache.init(a);
+    defer cache.clear();
+    const tag = "\"active\"";
+    const shared = "/repos/a/b/pulls/7";
+    var reply: Response = .{ .status = 200, .etag = @constCast(tag), .body = @constCast("{}") };
+    try cache.store(shared, reply);
+    const changes = cache.entries.len + 2;
+    for (0..changes) |head| {
+        var buffer: [80]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buffer, "/repos/a/b/actions/runs?head_sha={x:0>40}", .{head});
+        if (head + 1 == changes) reply.body = @constCast("{\"total_count\":0,\"workflow_runs\":[]}");
+        try cache.store(path, reply);
+        cache.endPoll();
+        for ([_]Text{ shared, path }) |key| {
+            try std.testing.expectEqualStrings(tag, cache.request(key, .shared).fetch.validator() orelse return error.MissingValidator);
+            var fresh: Response = .{ .status = 304, .body = &.{} };
+            defer fresh.deinit(a);
+            try cache.accept(a, key, &fresh);
+            if (std.mem.eql(u8, key, path)) try std.testing.expectEqualStrings(reply.body, fresh.body);
+        }
+        try std.testing.expect(cache.retained() <= max_bytes);
+    }
+}
+
+test "GitHub conditional REST cache evicts the least recently used pages to stay within the byte budget" {
     const a = std.testing.allocator;
     var cache = Cache.init(a);
     defer cache.clear();
@@ -292,9 +312,10 @@ test "GitHub conditional REST cache evicts the largest representation first and 
     for ([_]Text{ "/small", "/big", "/medium" }, [_]usize{ 64, big.len, big.len - 32 }) |path, length| {
         response.body = big[0..length];
         try cache.accept(a, path, &response);
-        cache.endPoll();
+        try std.testing.expect(cache.request("/small", .shared) == .reuse);
         try std.testing.expect(cache.retained() <= max_bytes);
     }
+    cache.endPoll();
     try std.testing.expect(cache.request("/small", .shared).fetch.validator() != null);
     try std.testing.expect(cache.request("/big", .shared).fetch.validator() == null);
     try std.testing.expect(cache.request("/medium", .shared).fetch.validator() != null);

@@ -41,6 +41,7 @@ pub fn RunReader(comptime Client: type) type {
             if (request == .rest and request.rest == .exact_attempt) try self.exact.put(self.arena, request.rest.exact_attempt, null);
             return self.fetch(request) catch |err| {
                 if (request == .rest and request.rest == .runs) return err;
+                if (request == .rollup and err == error.RateLimited) return null;
                 if (retryExact(err)) return null;
                 return err;
             };

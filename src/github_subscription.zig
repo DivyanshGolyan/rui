@@ -195,7 +195,7 @@ test "GitHub shifted repository page retries from the last complete sample" {
 }
 
 const Peer = @import("http").testing.Peer;
-const PollPeer = struct {
+pub const PollPeer = struct {
     peer: *Peer,
     edits: usize = 0,
     deadline: transport.Deadline,
@@ -224,7 +224,7 @@ const PollPeer = struct {
         return self.done.load(.acquire);
     }
 
-    fn exercise(comptime Scenario: type, requests: usize, comptime check: ?fn (*Peer) anyerror!void) !void {
+    pub fn exercise(comptime Scenario: type, requests: usize, comptime check: ?fn (*Peer) anyerror!void) !void {
         const io = std.testing.io;
         const peer = try Peer.start(std.testing.allocator, .{ .on_request = Scenario.respond });
         defer peer.stop();
@@ -446,6 +446,38 @@ test "GitHub poll waits for a source whose schedule and required budgets are rea
     }
 }
 
+test "GitHub watch rejects a replacement issue at the old name after a rename" {
+    var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var cancel = std.atomic.Value(bool).init(false);
+    const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
+    var limits: Limits = .{};
+    var cache = Cache.init(std.testing.allocator);
+    defer cache.clear();
+    const target = try @import("github_target.zig").parse("https://github.com/a/b/issues/7");
+    const base = "/repos/a/b";
+    const moved = "/repositories/44";
+    var prior: ?sources.Checkpoint = null;
+    for ([_]bool{ true, false, true }, 0..) |original, i| {
+        var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake), .cancel = &cancel, .memory = arena, .origin = "http://127.0.0.1:1" };
+        defer client.endPoll();
+        const prefix: ?[]u8 = if (original) @constCast(moved) else null;
+        try cache.store(base, .{ .status = 200, .redirected_repo = prefix, .body = @constCast(if (original) "{\"id\":44,\"full_name\":\"a/c\"}" else "{\"id\":45,\"full_name\":\"a/b\"}") });
+        const body = try std.fmt.allocPrint(arena,
+            \\{{"number":7,"state":"{s}","title":"x","body":null,"html_url":"https://github.com/a/{s}/issues/7","assignees":[]}}
+        , .{ if (i == 0) "open" else "closed", if (original) "c" else "b" });
+        try cache.store(base ++ "/issues/7", .{ .status = 200, .body = body, .redirected_repo = prefix });
+        const result = sources.observe(arena, &client, target, "issues", prior);
+        if (!original) {
+            try std.testing.expectError(error.InvalidResponse, result);
+            continue;
+        }
+        prior = try result;
+        try std.testing.expectEqual(i != 0, prior.?.rows[0].terminal);
+    }
+}
+
 test "GitHub conditional REST polls revalidate renamed pages and deliver only the changed second page" {
     const Scenario = struct {
         const path = "/issues/7/comments?per_page=100&page=";
@@ -558,21 +590,24 @@ test "GitHub conditional REST redirects revalidate only the address that answere
 
         fn run(self: *PollPeer) anyerror!void {
             defer self.done.store(true, .release);
-            const a = std.testing.allocator;
+            var memory = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer memory.deinit();
+            const a = memory.allocator();
             const secret: transport.Secret = .{ .bytes = @constCast("synthetic") };
             const url = self.peer.url();
             var limits: Limits = .{};
             var cache = Cache.init(a);
             defer cache.clear();
             var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = a, .origin = url[0 .. url.len - "/v1/responses".len] };
-            for ([_]?Text{ "moved", "moved", "reused", null, "moved" }) |expected| {
+            for ([_]?Text{ "moved", "moved", null, null, "moved" }) |expected| {
                 defer client.endPoll();
+                try cache.store("/repos/a/b", .{ .status = 200, .body = @constCast("{\"id\":44,\"full_name\":\"a/c\"}"), .redirected_repo = @constCast("/repositories/44") });
                 const result = client.get(a, .{ .resource = original });
                 if (expected) |body| {
                     var response = try result;
                     defer response.deinit(a);
                     try std.testing.expectEqualStrings(body, response.body);
-                    if (std.mem.eql(u8, body, "moved")) try std.testing.expectEqualStrings("/repositories/44", response.redirected_repo orelse return error.MissingRepository);
+                    try std.testing.expectEqualStrings("/repositories/44", response.redirected_repo orelse return error.MissingRepository);
                 } else try std.testing.expectError(error.InvalidResponse, result);
             }
         }
@@ -580,13 +615,13 @@ test "GitHub conditional REST redirects revalidate only the address that answere
     try PollPeer.exercise(Scenario, Scenario.hops.len, Scenario.checkReplies);
 }
 
-test "GitHub GET redirects stop before the destination until the REST deadline" {
+test "GitHub GET redirects wait for REST reset and follow Retry-After redirects immediately" {
     try PollPeer.exercise(struct {
         fn respond(peer: *Peer, stream: *Peer.Stream) void {
             if (std.mem.eql(u8, stream.path.items, "/user")) return peer.respondHeaders(stream, 301, "", &.{.{ .name = "location", .value = "/middle" }});
             if (std.mem.eql(u8, stream.path.items, "/middle")) {
                 const next: Peer.Header = .{ .name = "location", .value = "/destination" };
-                if (stream.index == 1) return peer.respondHeaders(stream, 307, "", &.{ next, .{ .name = "x-ratelimit-remaining", .value = "0" }, .{ .name = "x-ratelimit-reset", .value = "2000000120" } });
+                if (stream.index == 1) return peer.respondHeaders(stream, 307, "", &.{ next, .{ .name = "retry-after", .value = "180" }, .{ .name = "x-ratelimit-remaining", .value = "0" }, .{ .name = "x-ratelimit-reset", .value = "2000000120" } });
                 return peer.respondHeaders(stream, 302, "", &.{ next, .{ .name = "retry-after", .value = "90" } });
             }
             peer.respond(stream, 200, "{}");
@@ -603,12 +638,14 @@ test "GitHub GET redirects stop before the destination until the REST deadline" 
             var cache = Cache.init(a);
             defer cache.clear();
             var client: Client = .{ .cache = &cache, .login = "a", .limits = &limits, .io = std.testing.io, .secret = &secret, .deadline = self.deadline, .cancel = &self.cancel, .memory = a, .origin = url[0 .. url.len - "/v1/responses".len], .poll_time = 2_000_000_000 };
-            for ([_]i64{ 2_000_000_120, 2_000_000_210 }) |until| {
-                try std.testing.expectError(error.RateLimited, client.get(a, .identity));
-                try std.testing.expectEqual(until, limits.blockedUntil(.rest, client.poll_time));
-                try std.testing.expectEqual(null, limits.blockedUntil(.graphql, client.poll_time));
-                client.poll_time = until;
-            }
+            try std.testing.expectError(error.RateLimited, client.get(a, .identity));
+            try std.testing.expectEqual(2_000_000_120, limits.blockedUntil(.rest, client.poll_time));
+            try std.testing.expectEqual(null, limits.blockedUntil(.graphql, client.poll_time));
+            client.poll_time = 2_000_000_120;
+            var response = try client.get(a, .identity);
+            defer response.deinit(a);
+            try std.testing.expectEqualStrings("{}", response.body);
+            try std.testing.expectEqual(null, limits.blockedUntil(.rest, client.poll_time));
         }
-    }, 4, null);
+    }, 5, null);
 }

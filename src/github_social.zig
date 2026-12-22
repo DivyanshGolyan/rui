@@ -35,7 +35,7 @@ const Source = struct {
 
     fn init(arena: Allocator, target: Target, event: Text, previous: ?[]const Observation) !Source {
         const repo = try arena.create(Repository);
-        repo.* = .{ .web = .{}, .base = try fmt(arena, "/repos/{s}/{s}", .{ target.owner, target.repo }) };
+        repo.* = .{ .base = try fmt(arena, "/repos/{s}/{s}", .{ target.owner, target.repo }) };
         return .{
             .arena = arena,
             .target = target,
@@ -76,12 +76,12 @@ const Source = struct {
         };
         const last = if (old) |obj| obj.get("after").?.string else after;
         const before = if (old != null and eql(last, after)) old.?.get("before").?.string else last;
-        const url = try fmt(arena, "{s}/tree/{s}", .{ self.repo.web.?.slice(), name });
+        const url = try fmt(arena, "{s}/tree/{s}", .{ self.repo.web.slice(), name });
         return single(arena, .{ .identity = ref, .terminal = deleted, .payload = try payload(arena, .{ .event = self.event, .ref = ref, .before = before, .after = after, .deleted = deleted, .html_url = url }) });
     }
 
     fn parentUrl(self: Source, number: u64, is_pr: bool) !Text {
-        return fmt(self.arena, "{s}/{s}/{d}", .{ self.repo.web.?.slice(), if (is_pr) "pull" else "issues", number });
+        return fmt(self.arena, "{s}/{s}/{d}", .{ self.repo.web.slice(), if (is_pr) "pull" else "issues", number });
     }
 
     fn issue(self: Source, client: anytype, number: u64) ![]const Observation {
