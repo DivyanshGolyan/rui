@@ -259,7 +259,6 @@ fn pullRuns(a: Allocator, client: anytype, target: Target, scope: Scope, head: w
 
 fn commitStatus(a: Allocator, row: Value, sha: Text) !Observation {
     const context = try wire.text(row, "context", false);
-    const identity = try std.fmt.allocPrint(a, "status/{s}/{s}", .{ sha, context.string });
     var comparison: std.json.ObjectMap = .{};
     try comparison.put(a, "state", try wire.text(row, "state", false));
     for ([_]Text{ "description", "target_url" }) |key| {
@@ -271,7 +270,7 @@ fn commitStatus(a: Allocator, row: Value, sha: Text) !Observation {
     try payload.put(a, "sha", .{ .string = sha });
     try payload.put(a, "context", context);
     return .{
-        .identity = std.ascii.lowerString(identity, identity),
+        .identity = try std.fmt.allocPrint(a, "status/{s}/{s}", .{ sha, context.string }),
         .comparison = .{ .object = comparison },
         .payload = .{ .object = payload },
     };
@@ -661,7 +660,7 @@ test "GitHub CI commit status delivers changes per head and context independent 
     const Case = struct { posting: Posting, sha: Text = test_sha, deliveries: usize = 1 };
     for ([_]Case{
         .{ .posting = .{}, .deliveries = 0 },
-        .{ .posting = .{ .context = "CI/Lint" }, .deliveries = 0 },
+        .{ .posting = .{ .context = "CI/Lint" } },
         .{ .posting = .{ .state = "success" } },
         .{ .posting = .{ .description = "one error" } },
         .{ .posting = .{ .description = null } },
