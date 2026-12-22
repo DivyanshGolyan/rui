@@ -245,9 +245,13 @@ class Run:
                 source, message = self.events.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
                 break
-            if source == 'loadgen' and (message is None or message['type'] == 'failed'):
-                if message and message.get('phase') != 'runner':
+            if source == 'loadgen' and message is None:
+                raise Invalid(f'the load generator exited before {kind!r}; {reason}')
+            if source == 'loadgen' and message['type'] == 'failed':
+                if message.get('phase') != 'runner':
                     reason += f'; generator: {message.get("phase")}: {message.get("reason")}'
+                    if message.get('phase') in INFRASTRUCTURE_PHASES:
+                        raise Invalid(reason)
                 break
         raise HarnessFailed(reason)
 
@@ -378,16 +382,8 @@ class Run:
         if self.sampler:
             self.sampler.sample('broke')
             used = self.used(None, None, None)
-        kills = self.oom_kills()
-        reasons = [reason]
-        failed = []
-        if kills:
-            outcome, failed = 'fail', ['memory']
-            reasons.append(f'the kernel killed {kills} process(es) for memory')
-        elif outcome == 'fail':
-            failed = ['correct']
-        self.add({'level': self.current['level'], 'agents': self.current['agents'], 'outcome': outcome,
-                  'failed': failed, 'reasons': reasons, **used})
+        self.add({'level': self.current['level'], 'agents': self.current['agents'],
+                  **broken(outcome, [reason], self.oom_kills()), **used})
 
     def finish(self):
         self.stage = 'drain'
@@ -432,6 +428,31 @@ class Run:
         if self.socket_dir:
             shutil.rmtree(self.socket_dir, ignore_errors=True)
         os.sched_setaffinity(0, self.allowed)
+
+
+def broken(outcome, reasons, oom_kills):
+    if oom_kills:
+        return {'outcome': 'fail', 'failed': ['memory'],
+                'reasons': [*reasons, f'the kernel killed {oom_kills} process(es) for memory']}
+    return {'outcome': outcome, 'failed': ['correct'] if outcome == 'fail' else [], 'reasons': reasons}
+
+
+def drain(session):
+    try:
+        session.finish()
+    except HarnessFailed as error:
+        return 'fail', str(error)
+    except Invalid as error:
+        return 'invalid', str(error)
+    except OSError as error:
+        return 'invalid', f'{type(error).__name__}: {error}'
+    return None
+
+
+def after_drain(levels, fault, oom_kills):
+    if all(one['outcome'] == 'pass' for one in levels) and (fault or oom_kills):
+        outcome, reasons = (fault[0], [fault[1]]) if fault else ('fail', [])
+        levels[-1].update(broken(outcome, reasons, oom_kills))
 
 
 def read_ndjson(path):
@@ -555,7 +576,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     before = own_descendants()
     session = Run(box_kind, root, out, header, values, env, say)
-    drain_error = None
+    drain_fault = None
     try:
         try:
             session.drive(fill(manifest['adapter'], values))
@@ -566,10 +587,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         except OSError as error:
             session.break_level('invalid', f'{type(error).__name__}: {error}')
         if session.playing and not session.dead:
-            try:
-                session.finish()
-            except (HarnessFailed, Invalid, OSError) as error:
-                drain_error = str(error)
+            drain_fault = drain(session)
     finally:
         try:
             session.close()
@@ -580,12 +598,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     record = json.loads((ledger / 'run.json').read_text()) if (ledger / 'run.json').exists() else {}
     calls, users = read_ndjson(ledger / 'calls.ndjson'), read_ndjson(ledger / 'users.ndjson')
     reached = session.levels
-    if all(one['outcome'] == 'pass' for one in reached):
-        kills = session.oom_kills()
-        if drain_error or kills:
-            last = reached[-1]
-            reason = drain_error or f'the kernel killed {kills} process(es) for memory'
-            last.update(outcome='fail', failed=['memory' if kills else 'correct'], reasons=[reason])
+    after_drain(reached, drain_fault, session.oom_kills())
     for one in reached:
         if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
             one['reasons'].append(f'adapter exited with code {session.adapter_code}')
@@ -601,7 +614,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels']),
-        'files_checked': checked, 'drain_error': drain_error, 'stage_reached': session.stage,
+        'files_checked': checked, 'drain_error': drain_fault and drain_fault[1], 'stage_reached': session.stage,
         'settle_s': header['settle_ns'] / NS, 'window_s': header['window_ns'] / NS,
         'min_calls': header['min_calls'], 'max_window_s': header['max_window_ns'] / NS,
         'process_groups': sample.RULE,

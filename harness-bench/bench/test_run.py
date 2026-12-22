@@ -62,6 +62,53 @@ class PiecesTest(unittest.TestCase):
             self.assertEqual(run.wrong_files(work, expected), ['agent-1/a'])
 
 
+class Stub:
+    oom_kills = 0
+
+    def send(self, **message):
+        pass
+
+    def sample(self, label):
+        pass
+
+    def wait(self, timeout):
+        return 0
+
+
+class DrainTest(unittest.TestCase):
+    def test_only_a_harness_fault_during_drain_or_seal_fails_the_last_level(self):
+        def said(kind, **fields):
+            return 'loadgen', {'type': kind, **fields}
+
+        exited, died = ('loadgen', None), ('adapter-exit', 7)
+        drained = said('drained')
+        invalid, failed = ('invalid', None, None), ('fail', 3, 'correct')
+        cases = (
+            ('generator exits in drain', [exited], 0, invalid),
+            ('generator exits in seal', [drained, exited], 0, invalid),
+            ('bad ledger', [drained, said('failed', phase='ledger')], 0, invalid),
+            ('the adapter sees the generator exit first', [died, exited], 0, invalid),
+            ('the adapter sees a bad ledger first', [died, said('failed', phase='ledger')], 0, invalid),
+            ('adapter exits in drain', [died, said('failed', phase='runner')], 0, failed),
+            ('turns never end', [said('failed', phase='drain')], 0, failed),
+            ('out of memory as the generator exits', [exited], 1, ('fail', 3, 'memory')),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'adapter.pid').write_text('1')
+            for name, events, kills, expected in cases:
+                with self.subTest(name):
+                    session = run.Run('none', root, root, {'agents': 3, 'drain_ns': 0}, {}, {}, None)
+                    session.loadgen = session.adapter = session.sampler = Stub()
+                    for event in events:
+                        session.events.put(event)
+                    levels = [{'agents': agents, 'outcome': 'pass', 'failed': [], 'reasons': []}
+                              for agents in (2, 3)]
+                    run.after_drain(levels, run.drain(session), kills)
+                    result = run.concluded(levels, [], [2, 3])
+                    self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
+
+
 STAND_IN = '''#!/usr/bin/env python3
 import json, socket, sys
 from pathlib import Path
