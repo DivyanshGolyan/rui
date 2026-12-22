@@ -1068,6 +1068,7 @@ test "corpus damage that empties the index queue leaves the next message searcha
             try testingStore(&storage, &tmp, std.testing.io);
         }
         while (try storage.catchUpCorpus()) {}
+        if (queue != .indexed) try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT (SELECT count(*) FROM corpus_fts)+corpus_field+corpus_byte_offset+corpus_chunk FROM store WHERE slot=1", .{}));
         const page = try std.testing.allocator.create(api.Page);
         defer std.testing.allocator.destroy(page);
         for (0..2) |healthy| {
