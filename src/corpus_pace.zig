@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const gap_ns: u64 = 200 * std.time.ns_per_ms;
+pub const gap_ns: u64 = 200_000_000;
 
 pub const Step = union(enum) {
     current,
