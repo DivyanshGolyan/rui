@@ -219,7 +219,7 @@ pub fn back(self: *Self) void {
     if (self.file != .hidden) {
         self.file.step(.close);
         self.drawn_actions = null;
-        self.panel.place(Row.count(&self.form) + self.offeredActions().len - 1);
+        if (self.backend.file != null) self.panel.place(Row.count(&self.form) + self.actionIndex(.file));
         return;
     }
     const form = self.before_removal orelse return self.cancel();
@@ -599,7 +599,13 @@ fn offeredActions(self: *Self) []const Action {
     if (self.file != .hidden) return &.{ .open, .copy };
     if (self.form.screen == .remove) return &.{ .cancel_removal, .remove };
     var count: usize = 0;
-    for ([_]?Action{ .save, if (self.backend.check != null) .check else null, if (form_core.Check.canFind(&self.form)) .find else null, if (self.form.screen == .edit) .ask_removal else null, if (self.backend.file != null and self.form.screen != .anthropic) .file else null }) |maybe| {
+    for ([_]?Action{
+        .save,
+        if (self.backend.check != null) .check else null,
+        if (self.backend.file != null and self.form.screen != .anthropic) .file else null,
+        if (self.form.screen == .edit) .ask_removal else null,
+        if (form_core.Check.canFind(&self.form)) .find else null,
+    }) |maybe| {
         self.action_list[count] = maybe orelse continue;
         count += 1;
     }
@@ -610,12 +616,10 @@ fn actionIndex(self: *Self, action: Action) usize {
     return std.mem.indexOfScalar(Action, self.offeredActions(), action).?;
 }
 
-const test_action = "Test connection";
-
 fn actionWord(self: *const Self, action: Action) []const u8 {
     return switch (action) {
         .save => if (self.form.target() == null) "Save connection" else "Save changes",
-        .check => if (self.form.check.running()) "Testing…" else test_action,
+        .check => "Test connection",
         .find => "Find formats",
         .file => "Edit settings file",
         .open => if (self.form.screen == .add) "Save connection and open file" else "Open file",
@@ -626,36 +630,30 @@ fn actionWord(self: *const Self, action: Action) []const u8 {
     };
 }
 
-fn actionFooter(self: *const Self, ctx: vxfw.DrawContext, offered: []const Action) !Panel.Footer {
+fn actionFooter(self: *const Self, ctx: vxfw.DrawContext, offered: []const Action, reserve_find: bool) !Panel.Footer {
     const places = try ctx.arena.alloc(Panel.Footer.Place, offered.len);
+    const fixed = std.mem.cutSuffix(Action, offered, &.{.find}) orelse offered;
     const width = ctx.max.size().width;
-    const saved = self.form.target() != null;
-    const gap: u16 = if (saved) 1 else 3;
-    const save: u16 = 3;
-    const check = save + @as(u16, @intCast(self.actionWord(.save).len)) + gap;
-    const find = check + @as(u16, test_action.len) + gap;
-    const remove = find + @as(u16, @intCast(self.actionWord(.find).len)) + gap;
-    const file = remove + if (saved) @as(u16, @intCast(self.actionWord(.ask_removal).len)) + gap else 0;
-    const wide = width >= file + self.actionWord(.file).len;
-    const share = width >= 3 + self.actionWord(.find).len + 3 + self.actionWord(.ask_removal).len;
-    const height: u16 = if (wide) 1 else if (saved and !share) 5 else 4;
-    for (offered, places) |action, *place| {
-        place.* = if (wide) .{ .col = switch (action) {
-            .save => save,
-            .check => check,
-            .find => find,
-            .ask_removal => remove,
-            .file => file,
-            else => unreachable,
-        } } else switch (action) {
-            .save => .{},
-            .check => .{ .row = 1 },
-            .find => .{ .row = 2 },
-            .ask_removal => if (share) .{ .row = 2, .col = @intCast(Panel.valueEnd(width) - self.actionWord(.ask_removal).len) } else .{ .row = 3 },
-            .file => .{ .row = height - 1 },
-            else => unreachable,
-        };
+    const gap = 3;
+    var col: u16 = 3;
+    for (fixed, 0..) |action, i| {
+        places[i] = .{ .col = col };
+        col += @intCast(self.actionWord(action).len + gap);
     }
+    var height: u16 = 1;
+    const stacked = col - gap > width;
+    if (stacked) {
+        height = @intCast(fixed.len);
+        for (places[0..fixed.len], 0..) |*place, row| place.* = .{ .row = @intCast(row) };
+        const remove_col = 3 + self.actionWord(.file).len + gap;
+        if (std.mem.endsWith(Action, fixed, &.{ .file, .ask_removal }) and remove_col + self.actionWord(.ask_removal).len <= width) {
+            height -= 1;
+            places[fixed.len - 1] = .{ .row = height - 1, .col = @intCast(remove_col) };
+        }
+    }
+    const wrap_find = stacked or col + self.actionWord(.find).len > width;
+    if (fixed.len < offered.len) places[fixed.len] = if (wrap_find) .{ .row = height } else .{ .col = col };
+    if (wrap_find and (reserve_find or fixed.len < offered.len)) height += 1;
     return .{ .places = places, .height = height };
 }
 
@@ -811,9 +809,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const offered = self.offeredActions();
     const actions = self.action_words[0..offered.len];
     for (offered, actions) |action, *word| word.* = self.actionWord(action);
-    const offers_remove = offered.len != 0 and offered[offered.len - 1] == .ask_removal;
-    var action_width: usize = 3 + 5 * (actions.len -| 1) + if (offers_remove) @as(usize, 5) else 0;
-    for (actions) |action| action_width += try Panel.displayWidth(ctx, action, self.look.unicode);
+    const footer = try self.actionFooter(bounds, offered, configurable and self.backend.check != null);
 
     self.panel.present(.{
         .title = self.title(),
@@ -826,14 +822,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .reserve_rows = if (!configurable) 0 else 22,
         .min_status_height = if (configurable) 5 else 1,
         .action_gap = 1,
-        .footer = if (configurable) try self.actionFooter(bounds, offered) else null,
+        .footer = footer,
         .top_rule = false,
         .unicode = self.look.unicode,
         .style = self.look.style,
         .fields = self.fields,
         .actions = actions,
-        .stacked_actions = action_width > bounds.max.size().width,
-        .apart_last_action = !configurable and offers_remove,
+        .stacked_actions = footer.height > 1,
         .userdata = self,
         .on_activate = activate,
         .on_pick = pick,
@@ -1399,7 +1394,8 @@ test "Connection draft Test uses the Save candidate and cancels when the draft c
     try drive.row("Test connection");
     try std.testing.expectEqual(@as(usize, 1), fixture.checks);
     try std.testing.expectEqual(@as(usize, 0), fixture.submitted);
-    try drive.row("Testing");
+    try std.testing.expect(try drive.previewDraws(46, glyphs.text(true, "Testing connection…")));
+    try drive.row("Test connection");
     try std.testing.expectEqual(@as(usize, 1), fixture.checks);
     try drive.row("Name");
     try drive.key(vaxis.Key.left);
@@ -1681,6 +1677,44 @@ test "Connection results keep action positions, shorten long names and paint onl
         try std.testing.expect(shown.readCell(3, @intCast(failed.row)).style.eql(page.look.style.ground));
         try std.testing.expectEqualStrings(glyphs.of(true).ellipsis, shown.readCell(if (width == 40) 14 else 16, @intCast(failed.row)).char.grapheme);
         try std.testing.expect(!try drive.previewDraws(width, "Other models use"));
+    }
+}
+
+test "Find formats takes focus after the fixed actions without moving any of them" {
+    var backend: TestBackend = .{ .want = undefined };
+    const Point = struct { i16, i16 };
+    const Case = struct { width: u16, save: Point, check: Point, file: Point, remove: ?Point = null, find: Point };
+    for ([_]Case{
+        .{ .width = 40, .save = .{ 3, 18 }, .check = .{ 3, 19 }, .file = .{ 3, 20 }, .find = .{ 3, 21 } },
+        .{ .width = 72, .save = .{ 3, 21 }, .check = .{ 21, 21 }, .file = .{ 39, 21 }, .find = .{ 60, 21 } },
+        .{ .width = 40, .save = .{ 3, 18 }, .check = .{ 3, 19 }, .file = .{ 3, 20 }, .remove = .{ 24, 20 }, .find = .{ 3, 21 } },
+        .{ .width = 72, .save = .{ 3, 20 }, .check = .{ 18, 20 }, .file = .{ 36, 20 }, .remove = .{ 57, 20 }, .find = .{ 3, 21 } },
+        .{ .width = 80, .save = .{ 3, 21 }, .check = .{ 18, 21 }, .file = .{ 36, 21 }, .remove = .{ 57, 21 }, .find = .{ 66, 21 } },
+    }) |case| {
+        const saved = case.remove != null;
+        var drive = try TestDriver.init(if (saved) .{ .edit = .{ .target = try testTarget(), .base_url = try .from("https://gateway.example") } } else .add, &backend);
+        defer drive.deinit();
+        const page = drive.editor;
+        page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+        page.backend.file = .{ .init = undefined, .store = "/tmp/example", .home = "/tmp", .clipboard = &.{} };
+        try page.loadPatterns(&.{.{ .pattern = "group-*", .dialect = .@"anthropic-messages/1" }});
+        var result: check_frame.Result = .{ .listing = .available };
+        result.append(.{ .model = try .from("group-x"), .codec = .@"anthropic-messages/1", .answer = .no_answer });
+        for ([_]enum { idle, testing, failed }{ .idle, .testing, .failed }) |phase| {
+            if (phase == .testing) page.updateCheck(.submitted);
+            if (phase == .failed) page.observed(result);
+            const surface = try drive.frame(case.width, 26);
+            for ([_][]const u8{ if (saved) "Save changes" else "Save connection", "Test connection", "Edit settings file", "Remove", "Find formats" }, [_]?Point{ case.save, case.check, case.file, case.remove, if (phase == .failed) case.find else null }) |label, point| {
+                if (point) |expected| {
+                    const at = (try TestDriver.clickOn(surface, label)).mouse;
+                    try std.testing.expectEqual(expected, Point{ at.col, at.row });
+                } else try std.testing.expectError(error.ControlNotDrawn, TestDriver.clickOn(surface, label));
+            }
+            if (phase == .failed) {
+                try std.testing.expectEqual(.single, surface.readCell(@intCast(case.find[0]), @intCast(case.find[1])).style.ul_style);
+                try std.testing.expectEqual(Action.find, page.drawn_actions.?[page.panel.selectedIndex() - page.fields.len]);
+            }
+        }
     }
 }
 
