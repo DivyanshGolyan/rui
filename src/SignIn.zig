@@ -361,8 +361,11 @@ fn writeOutcome(self: *const Self, writer: *std.Io.Writer) !?anyerror {
                 .unconfirmed => |u| {
                     try writer.print("Connection settings publication unconfirmed ({s}). ", .{@errorName(u.cause)});
                     if (u.receipt.check.intended) |*pair| {
+                        var memory: std.heap.ArenaAllocator = .init(self.init.?.gpa);
+                        defer memory.deinit();
+                        const identity = try pair.identity(memory.allocator());
                         try writer.writeAll("Retained private key ");
-                        try @import("TerminalText.zig").writeShellWord(writer, pair.key_file.slice());
+                        try @import("TerminalText.zig").writeShellWord(writer, identity.key_file);
                         try writer.writeAll(". Reopen Sign-in to recheck.\n");
                     } else try writer.writeAll("Recheck before use.\n");
                     return @as(?anyerror, u.cause);
@@ -1841,7 +1844,7 @@ test "Sign-in whole joined receipt survives screen settlement and departure repo
 test "Sign-in cleanup failure retains original error resource identity and departure recovery" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    var path: @FieldType(host_start.Connection, "key_file") = .{};
+    var path: host_start.KeyPath = .{};
     try path.set("/synthetic path/.openai-owned.key");
     var page: Self = .{ .run = .{ .outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.DirectorySyncFailed, .cleanup = .{ .cause = error.AccessDenied, .key_file = path } } } } } } };
     var report: std.Io.Writer.Allocating = .init(arena.allocator());
@@ -1873,19 +1876,21 @@ test "Sign-in API pending receipt never authorizes a later ChatGPT method" {
 }
 
 test "Sign-in scoped retry keeps admitted model Store and pair instead of old selectors" {
-    var connection: host_start.Connection = .{};
-    try connection.endpoint.set("https://custom.invalid/service");
-    try connection.key_file.set("/synthetic-host/.openai-owned.key");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const endpoint = "https://custom.invalid/service";
+    const key_file = "/synthetic-host/.openai-owned.key";
+    const connection = try host_start.Connection.forTest(endpoint, key_file);
     var page: Self = .{
         .selectors = .{ .store = "/old-store", .provider = "codex", .model = "old-model" },
-        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = connection.endpoint.slice() } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
+        .run = .{ .frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = "custom-model" }, .setup = .{ .key_login = .{ .key = .{ .provided = "no-longer-borrowed" }, .endpoint = endpoint } } }, .saved = .{ .connection = .{ .committed = testingReceipt(connection) } } },
     };
     try std.testing.expect(try page.freeze(.existing, .retry));
     try std.testing.expectEqualStrings("/selected-store", page.run.frozen.?.intent.store.?);
     try std.testing.expectEqualStrings("openai", page.run.frozen.?.intent.provider.?);
     try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
     try std.testing.expect(page.run.frozen.?.setup == .recheck);
-    try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedReceipt().?.check.intended.?.key_file.slice());
+    try std.testing.expectEqualStrings(key_file, (try page.run.savedReceipt().?.check.intended.?.identity(arena.allocator())).key_file);
     try std.testing.expect(try page.freeze(.existing, .{ .reuse = .codex }));
     try std.testing.expectEqual(core.Provider.codex, page.run.frozen.?.setup.account);
 }
@@ -2051,7 +2056,7 @@ test "Sign-in replacement retains whole prior launch and cleanup receipts across
         try page.advance(&rig.ctx);
         try std.testing.expect(page.receipts.kept != null);
         try page.stageReceipt(null);
-        var key_file: @FieldType(host_start.Connection, "key_file") = .{};
+        var key_file: host_start.KeyPath = .{};
         try key_file.set("/synthetic owned/.openai-retained.key");
         page.state = .{ .page = .{ .saving = .key } };
         page.run.outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.InjectedCredentialWriteFailure, .cleanup = .{ .cause = error.AccessDenied, .key_file = key_file } } } } };
@@ -2208,8 +2213,8 @@ test "Sign-in receipt budget admits the full escaped cleanup identity" {
     try rig.open();
     defer rig.close();
     const page = &rig.page;
-    var path: @FieldType(host_start.Connection, "key_file") = .{};
-    var native_path: @FieldType(@FieldType(host_start.Connection, "key_file"), "bytes") = @splat(1);
+    var path: host_start.KeyPath = .{};
+    var native_path: @FieldType(host_start.KeyPath, "bytes") = @splat(1);
     native_path[0] = '/';
     try path.set(&native_path);
     const retained: Outcome = .{ .published = .{ .defaults = {}, .activation = error.ConnectionNotActive, .connection = .{ .failed = .{ .cause = error.RetainedSaveCause, .cleanup = .{ .cause = error.RetainedCleanupCause, .key_file = path } } } } };
@@ -2427,9 +2432,9 @@ test "Sign-in pending and uncertain API receipts survive replacement by a ChatGP
         try rig.open();
         defer rig.close();
         const page = &rig.page;
-        var connection: host_start.Connection = .{};
-        try connection.endpoint.set("https://custom.example/responses");
-        try connection.key_file.set("/synthetic retained/.private.key");
+        const endpoint = "https://custom.example/responses";
+        const key_file = "/synthetic retained/.private.key";
+        const connection = try host_start.Connection.forTest(endpoint, key_file);
         var activation = try testingActivation(page.init.?);
         activation.pending = true;
         page.attempt = .key;
@@ -2446,7 +2451,7 @@ test "Sign-in pending and uncertain API receipts survive replacement by a ChatGP
         try std.testing.expectError(if (uncertain) error.DirectorySyncFailed else error.ConnectionNotActive, page.stopTo(&report.writer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "InjectedWorkerStartFailure"));
         if (uncertain) {
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), connection.key_file.slice()));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), key_file));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "DirectorySyncFailed"));
         } else try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "Connection saved, not active"));
     }
@@ -2499,9 +2504,9 @@ test "Sign-in stale blank key cannot activate a superseded connection, and retry
     try std.testing.expect(std.mem.indexOf(u8, assignment, "first-key") == null);
     try rig.send("\t\t\t\r");
     try std.testing.expect(page.state.page == .api and page.form.?.value.original.reusable());
-    const endpoint = first.committed.intended.?.endpoint.slice();
+    const endpoint = (try first.committed.intended.?.identity(rig.arena.allocator())).endpoint;
     const other = try host_start.editSavedConnection(page.init.?, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .url = endpoint }, .key = .{ .provided = "second-key" }, .publish = Hooks.yes } }, &failure);
-    try std.Io.Dir.cwd().deleteFile(page.init.?.io, other.committed.intended.?.key_file.slice());
+    try std.Io.Dir.cwd().deleteFile(page.init.?.io, (try other.committed.intended.?.identity(rig.arena.allocator())).key_file);
     page.state.focus = .connect;
     try rig.send("\r");
     try rig.wait(testingCompleted);
@@ -2534,12 +2539,12 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         const page = &rig.page;
         Hooks.activations = 0;
         page.activate = Hooks.activate;
-        var connection: host_start.Connection = .{};
-        try connection.endpoint.set("https://custom.example/responses");
-        try connection.key_file.set("/synthetic retained/.private.key");
+        const endpoint = "https://custom.example/responses";
+        const key_file = "/synthetic retained/.private.key";
+        const connection = try host_start.Connection.forTest(endpoint, key_file);
         const form = try page.ensureForm();
         _ = form.model.set("custom-model", "custom-model".len);
-        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = connection.endpoint.slice() } } };
+        page.run.frozen = .{ .intent = .{ .store = "/selected-store", .provider = "openai", .model = form.model.text() }, .setup = .{ .key_login = .{ .key = .{ .provided = "" }, .endpoint = endpoint } } };
         page.state.page = .{ .saving = .key };
         page.run.outcome = .{ .published = page.activatePublished(.{ .unconfirmed = .{ .receipt = testingReceipt(connection), .cause = error.DirectorySyncFailed } }) };
         try page.settle(.{ .screen = &rig.ctx });
@@ -2556,7 +2561,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try page.settle(.{ .screen = &rig.ctx });
         try std.testing.expectEqual(@as(usize, 0), Hooks.activations);
         try std.testing.expect(page.form.?.value == form and page.run.savedReceipt() != null);
-        try std.testing.expectEqualStrings(connection.key_file.slice(), page.run.savedReceipt().?.check.intended.?.key_file.slice());
+        try std.testing.expectEqualStrings(key_file, (try page.run.savedReceipt().?.check.intended.?.identity(rig.arena.allocator())).key_file);
         try std.testing.expectEqualStrings("custom-model", page.run.frozen.?.intent.model.?);
         if (renamed) {
             try std.testing.expect(page.state.page == .pending);
@@ -2570,7 +2575,7 @@ test "Sign-in matching recheck keeps original uncertainty authority and never ac
         try std.testing.expectError(error.DirectorySyncFailed, page.stopTo(&report.writer));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), "(DirectorySyncFailed)"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, report.written(), @errorName(cause)));
-        try std.testing.expectEqual(@as(usize, if (renamed) 2 else 1), std.mem.count(u8, report.written(), connection.key_file.slice()));
+        try std.testing.expectEqual(@as(usize, if (renamed) 2 else 1), std.mem.count(u8, report.written(), key_file));
         const count = report.written().len;
         try page.stopTo(&report.writer);
         try std.testing.expectEqual(count, report.written().len);
@@ -2603,8 +2608,11 @@ test "OpenAI onboarding rechecks the original key after a label edit and leaves 
         var calls: usize = 0;
         fn activate(init_: std.process.Init, intent: selection.Intent, pair: ?*const host_start.Connection) !Activation {
             try std.testing.expectEqualStrings("openai", intent.provider.?);
-            try std.testing.expectEqualStrings(host_start.openai_endpoint, pair.?.endpoint.slice());
-            try std.testing.expect(try api_key.present(pair.?.key_file.slice()));
+            var memory: std.heap.ArenaAllocator = .init(init_.gpa);
+            defer memory.deinit();
+            const identity = try pair.?.identity(memory.allocator());
+            try std.testing.expectEqualStrings(host_start.openai_endpoint, identity.endpoint);
+            try std.testing.expect(try api_key.present(identity.key_file));
             calls += 1;
             var answer = try testingActivation(init_);
             answer.pending = calls == 1;
@@ -2637,7 +2645,7 @@ test "OpenAI onboarding rechecks the original key after a label edit and leaves 
     try rig.wait(testingCompleted);
     try page.advance(&rig.ctx);
     try std.testing.expect(page.state.page == .connected);
-    try std.testing.expectEqualStrings(check.intended.?.key_file.slice(), page.run.savedReceipt().?.check.intended.?.key_file.slice());
+    try std.testing.expect(page.run.savedReceipt().?.check.intended.?.entry.eql(check.intended.?.entry.slice()));
     try std.testing.expectEqual(edit.committed.expected.entry, (try host_start.inspectSavedConnections(page.init.?, store, &failure)).slice()[0].revision);
     try std.testing.expectEqual(0, (try preferences.load(home)).provider.len);
     var report: std.Io.Writer.Allocating = .init(rig.arena.allocator());

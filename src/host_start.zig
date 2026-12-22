@@ -547,8 +547,12 @@ pub fn confirmSavedConnection(init: std.process.Init, dir: []const u8, check: Pu
 }
 
 fn entryRevision(gpa: std.mem.Allocator, entry: std.json.Value) !SavedRevision {
+    return connectionRevision(try encoded(gpa, entry));
+}
+
+fn connectionRevision(bytes: []const u8) SavedRevision {
     var revision: SavedRevision = undefined;
-    std.crypto.hash.sha2.Sha256.hash(try encoded(gpa, entry), &revision, .{});
+    std.crypto.hash.sha2.Sha256.hash(bytes, &revision, .{});
     return revision;
 }
 
@@ -685,13 +689,11 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
             if (!intent.name.eql(openai_name) or retired) return .{ .settled = .reserved };
             if (login.key == .provided and !api_key.valid(login.key.provided)) return error.InvalidApiKey;
             const path = key_path orelse return error.UnsupportedHostConfiguration;
-            const saved_login = try putOpenAiConnection(gpa, document, &settings.connections, login.endpoint, path, failure);
-            var intended: Connection = .{};
-            try intended.endpoint.set(saved_login.endpoint);
-            try intended.key_file.set(path);
+            const entry = try putOpenAiConnection(gpa, document, &settings.connections, login.endpoint, path, failure);
+            const intended = Connection.from(try encoded(gpa, entry)) catch return invalid(failure, "connections", "the saved connection exceeds the connection byte bound");
             return .{ .write = .{
                 .document = document.*,
-                .check = .{ .name = intent.name, .expected = .{ .entry = try entryRevision(gpa, saved_login.entry) }, .intended = intended },
+                .check = .{ .name = intent.name, .expected = .{ .entry = connectionRevision(intended.entry.slice()) }, .intended = intended },
                 .key = login.key,
                 .publish = login.publish,
             } };
@@ -900,9 +902,13 @@ fn savedKeyPlacement(settings: *const hs.Settings, name: []const u8) served_conn
     return .bearer;
 }
 
+fn fileKeySource(gpa: std.mem.Allocator, path: []const u8, failure: *start_report.Failure) !std.json.Value {
+    return jsonValue(gpa, .{ .kind = "file", .path = path }, failure);
+}
+
 fn pastedKeySource(gpa: std.mem.Allocator, key: []const u8, key_path: ?[]const u8, failure: *start_report.Failure) !std.json.Value {
     if (!api_key.valid(key)) return error.InvalidApiKey;
-    if (key_path) |path| return jsonValue(gpa, .{ .kind = "file", .path = path }, failure);
+    if (key_path) |path| return fileKeySource(gpa, path, failure);
     return jsonValue(gpa, .{ .kind = "saved" }, failure);
 }
 
@@ -911,7 +917,7 @@ fn savedCredentialValue(gpa: std.mem.Allocator, credential: CredentialEdit, plac
     const source = switch (credential) {
         .keyless => unreachable,
         .pasted_key => |key| try pastedKeySource(gpa, key, key_path, failure),
-        .file => |path| try jsonValue(gpa, .{ .kind = "file", .path = path }, failure),
+        .file => |path| try fileKeySource(gpa, path, failure),
         .environment => |env| try jsonValue(gpa, .{ .kind = "env", .name = env }, failure),
         .command => |command| try jsonValue(gpa, .{ .kind = "command", .command = command }, failure),
     };
@@ -923,7 +929,7 @@ const ConnectionTransaction = struct {
     gpa: std.mem.Allocator,
     dir: []const u8,
     directory: std.Io.Dir,
-    key_path: @FieldType(Connection, "key_file") = .{},
+    key_path: KeyPath = .{},
     intent: ConnectionIntent,
     failure: *start_report.Failure,
     fault: ConnectionFault,
@@ -960,7 +966,7 @@ const ConnectionTransaction = struct {
                 if (write.publish != null) try checkStart(ctx.init, .{ .dir = ctx.dir }, ctx.failure);
                 const key_bytes = if (write.key) |key| switch (key) {
                     .provided => |bytes| bytes,
-                    .existing => |source| try ctx.existingKey(settings, document, source, write.check.?.intended.?.endpoint.slice()),
+                    .existing => |source| try ctx.existingKey(settings, document, source, (try write.check.?.intended.?.identity(ctx.gpa)).endpoint),
                 } else null;
                 const bytes = try encodeSaved(ctx.init, ctx.gpa, write.document, settings, ctx.failure);
                 try hs.checkServedConnections(settings, ctx.failure);
@@ -986,7 +992,7 @@ const ConnectionTransaction = struct {
         const name = check.name.slice();
         const entries: []const std.json.Value = if (lookup(document, "connections")) |list| list.array.items else &.{};
         const revision = if (connectionIndex(entries, name)) |i| try entryRevision(ctx.gpa, entries[i]) else null;
-        const matches = if (check.intended) |*pair| try matchesOpenAiConnection(ctx.init, settings, pair) else switch (check.expected) {
+        const matches = if (check.intended) |*pair| try matchesOpenAiConnection(ctx.init, settings, try pair.identity(ctx.gpa)) else switch (check.expected) {
             .entry => |want| revision != null and std.mem.eql(u8, &want, &revision.?),
             .retired => revision == null and settings.retired_connections.contains(name),
         };
@@ -1087,13 +1093,39 @@ pub const EndpointEdit = union(enum) {
     }
 };
 pub const ConnectionKey = union(enum) { provided: []const u8, existing: *const ConnectionInfo };
+pub const KeyPath = protocol.Bounded(hs.max_path_bytes);
 pub const Connection = struct {
-    endpoint: protocol.Bounded(@import("endpoint_value.zig").max_endpoint_bytes) = .{},
-    key_file: protocol.Bounded(hs.max_path_bytes) = .{},
+    entry: protocol.Bounded(served_connection.max_document_bytes) = .{},
+
+    const Identity = struct { endpoint: []const u8, key_file: []const u8 };
+
+    fn from(bytes: []const u8) !Connection {
+        var connection: Connection = .{};
+        try connection.entry.set(bytes);
+        return connection;
+    }
+
+    pub fn identity(self: *const Connection, arena: std.mem.Allocator) !Identity {
+        const value = switch (try served_connection.parse(arena, self.entry.slice(), checks.host_field)) {
+            .ok => |value| value,
+            .refused => return error.SettingsInvalid,
+        };
+        const responses = value.endpointFor(.responses) orelse return error.ConnectionUnserved;
+        return .{
+            .endpoint = try (EndpointEdit{ .base = value.base_url }).resolve(arena, responses.requestPath()),
+            .key_file = value.credential.key.source.file,
+        };
+    }
+
+    pub fn forTest(endpoint: []const u8, key_file: []const u8) !Connection {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        return from(try openAiConnectionText(arena.allocator(), endpoint, key_file));
+    }
 };
 pub const ConnectionFailure = struct {
     cause: anyerror,
-    cleanup: ?struct { cause: anyerror, key_file: @FieldType(Connection, "key_file") } = null,
+    cleanup: ?struct { cause: anyerror, key_file: KeyPath } = null,
 
     pub fn writeReport(self: *const ConnectionFailure, writer: *std.Io.Writer) !void {
         try writer.print("Connection not saved ({s})", .{@errorName(self.cause)});
@@ -1158,33 +1190,34 @@ test "a saved sign-in endpoint resolves back to exactly the admitted URL" {
     }
 }
 
-const KeyLogin = struct { entry: std.json.Value, endpoint: []const u8 };
-
-fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, saved_connections: *const served_connection.Connections, edit: EndpointEdit, key_file: []const u8, failure: *start_report.Failure) !KeyLogin {
+fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, saved_connections: *const served_connection.Connections, edit: EndpointEdit, key_file: []const u8, failure: *start_report.Failure) !std.json.Value {
     var list: std.json.Value = .{ .array = if (lookup(document.*, "connections")) |existing| try existing.array.clone() else .init(gpa) };
     const index = connectionIndex(list.array.items, "openai");
-    const request_path = if (index) |i| path: {
-        const responses = saved_connections.entries[i].value.endpointFor(.responses) orelse return invalid(failure, "formats", "key setup requires a Responses format on the saved connection");
-        break :path responses.requestPath();
-    } else default_responses_path;
-    const endpoint = try edit.resolve(gpa, request_path);
-    var next = try parse(gpa, try openAiConnectionText(gpa, endpoint, key_file), failure);
     if (index) |i| {
-        const prior = list.array.orderedRemove(i);
+        const saved_entry = &saved_connections.entries[i].value;
+        const responses = saved_entry.endpointFor(.responses) orelse return invalid(failure, "formats", "key setup requires a Responses format on the saved connection");
+        const request_path = responses.requestPath();
+        const endpoint = try edit.resolve(gpa, request_path);
         const base = std.mem.cutSuffix(u8, endpoint, request_path) orelse return invalid(failure, "formats", "the endpoint must end with the saved Responses path");
-        try put(gpa, &next, "base_url", .{ .string = base });
-        try put(gpa, &next, "formats", prior.object.get("formats").?);
-        try put(gpa, &next, "assign", prior.object.get("assign").?);
-        var models = prior.object.get("models").?;
-        if (std.mem.eql(u8, models.object.get("list").?.string, "chatgpt_plan")) {
+        const entry = &list.array.items[i];
+        entry.object = try entry.object.clone(gpa);
+        try put(gpa, entry, "base_url", .{ .string = base });
+        if (saved_entry.credential == .key) {
+            const credential = entry.object.getPtr("credential").?;
+            credential.object = try credential.object.clone(gpa);
+            try put(gpa, credential, "source", try fileKeySource(gpa, key_file, failure));
+        } else {
+            try put(gpa, entry, "credential", try savedCredentialValue(gpa, .{ .file = key_file }, .bearer, null, failure));
+            const models = entry.object.getPtr("models").?;
             models.object = try models.object.clone(gpa);
-            try put(gpa, &models, "list", .{ .string = "openai" });
+            try put(gpa, models, "list", .{ .string = "openai" });
         }
-        try put(gpa, &next, "models", models);
+    } else {
+        const endpoint = try edit.resolve(gpa, default_responses_path);
+        try list.array.append(try parse(gpa, try openAiConnectionText(gpa, endpoint, key_file), failure));
     }
-    try list.array.append(next);
-    try replaceConnectionList(gpa, document, list);
-    return .{ .entry = next, .endpoint = endpoint };
+    try put(gpa, document, "connections", list);
+    return list.array.items[index orelse list.array.items.len - 1];
 }
 
 pub fn connectionAssignment(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, connection: *const Connection) ![]const u8 {
@@ -1193,19 +1226,23 @@ pub fn connectionAssignment(init: std.process.Init, gpa: std.mem.Allocator, dir:
     settings.* = .{};
     defer settings.deinit();
     var failure: start_report.Failure = undefined;
-    var document = try saved(init, gpa, dir, settings, &failure);
-    _ = try putOpenAiConnection(gpa, &document, &settings.connections, .{ .url = connection.endpoint.slice() }, connection.key_file.slice(), &failure);
-    return std.fmt.allocPrint(gpa, "connections={s}", .{try encoded(gpa, lookup(document, "connections").?)});
+    const document = try saved(init, gpa, dir, settings, &failure);
+    var list = lookup(document, "connections") orelse std.json.Value{ .array = .init(gpa) };
+    const entry = try parse(gpa, connection.entry.slice(), &failure);
+    if (connectionIndex(list.array.items, "openai")) |i| {
+        list.array.items[i] = entry;
+    } else try list.array.append(entry);
+    return std.fmt.allocPrint(gpa, "connections={s}", .{try encoded(gpa, list)});
 }
 
-fn matchesOpenAiConnection(init: std.process.Init, settings: *const hs.Settings, connection: *const Connection) !bool {
+fn matchesOpenAiConnection(init: std.process.Init, settings: *const hs.Settings, connection: Connection.Identity) !bool {
     var entry: hs.ProviderEntry(.api_key) = .{};
     const saved_connection = try servedOpenAi(settings, &entry) orelse return false;
     try setOpenAiSource(init, saved_connection, &entry);
     const endpoint = if (entry.endpoint) |*value| value.slice() else openai_endpoint;
     return entry.key.source == .file and !entry.unauthenticated.value and
-        std.mem.eql(u8, endpoint, connection.endpoint.slice()) and
-        std.mem.eql(u8, entry.key.source.file.slice(), connection.key_file.slice());
+        std.mem.eql(u8, endpoint, connection.endpoint) and
+        std.mem.eql(u8, entry.key.source.file.slice(), connection.key_file);
 }
 
 pub const ConnectionInfo = struct {
@@ -2585,9 +2622,10 @@ test "format rules and ordered families survive edits, draft checks and guided k
     }) |case| {
         const raw = try std.fmt.allocPrint(scratch,
             \\[{{"name":"openai","label":"Gateway","base_url":"https://example.test/v1",
-            \\ "credential":{{"kind":"key","placement":"bearer","source":{{"kind":"saved"}}}},
+            \\ "credential":{{"kind":"key","placement":"x-api-key","source":{{"kind":"saved"}}}},
             \\ "formats":[{s}{{"family":"responses","dialect":"open-responses/1",{s}"web_search":true}}],
-            \\ "headers":[],"refusals":[],"assign":[{s}],"models":{{"list":"openai"}}}}]
+            \\ "headers":[{{"name":"x-team","from":{{"kind":"literal","value":"blue"}}}}],
+            \\ "refusals":[{{"status":403,"body_contains":"denied","means":"key_rejected"}}],"assign":[{s}],"models":{{"list":"openai"}}}}]
         , .{ case.extra, if (case.custom) "\"path\":\"/custom\"," else "", case.rules });
         try savedEdit(init, dir, "connections", raw, &failure);
         var detail = (try inspectSavedConnection(init, dir, openai_name, gpa, &failure)).?;
@@ -2617,21 +2655,33 @@ test "format rules and ordered families survive edits, draft checks and guided k
         const result = try editSavedConnection(init, dir, openai_name, testOpenAiKey("https://new.example/v2/", "replacement-key"), &failure);
         try std.testing.expect(result == .committed);
         const intended = &result.committed.intended.?;
-        try std.testing.expectEqualStrings(if (case.custom) "https://new.example/v2/custom" else "https://new.example/v2/responses", intended.endpoint.slice());
+        const identity = try intended.identity(scratch);
+        try std.testing.expectEqualStrings(if (case.custom) "https://new.example/v2/custom" else "https://new.example/v2/responses", identity.endpoint);
         const after = try inspectConnection(init, dir);
-        try std.testing.expectEqualStrings(intended.endpoint.slice(), after.endpoint.slice());
+        try std.testing.expectEqualStrings(identity.endpoint, after.endpoint.slice());
         try std.testing.expect(after.reusable());
-        const assignment = try connectionAssignment(init, scratch, dir, intended);
-        const launched = (try parse(scratch, std.mem.cutPrefix(u8, assignment, "connections=").?, &failure)).array.items[0];
         settings.deinit();
         settings.* = .{};
         const login = lookup(try saved(init, scratch, dir, settings, &failure), "connections").?.array.items[0];
-        try expectJsonEqual(login, launched);
+        try std.testing.expectEqualStrings("Changed", lookup(login, "label").?.string);
+        try std.testing.expectEqualStrings("x-api-key", lookup(login, "credential.placement").?.string);
+        try std.testing.expectEqualStrings(identity.key_file, lookup(login, "credential.source.path").?.string);
         try std.testing.expectEqualStrings("https://new.example/v2", login.object.get("base_url").?.string);
-        for ([_][]const u8{ "formats", "assign" }) |field| {
+        for ([_][]const u8{ "formats", "assign", "headers", "refusals" }) |field| {
             try expectJsonEqual(prior.object.get(field).?, committed.object.get(field).?);
             try expectJsonEqual(prior.object.get(field).?, login.object.get(field).?);
         }
+        const later =
+            \\[{"name":"openai","label":"Later","base_url":"http://localhost:8000",
+            \\ "credential":{"kind":"none"},"headers":[],"refusals":[],"models":{"list":"openai"},
+            \\ "formats":[{"family":"responses","dialect":"open-responses/1","path":"/later","web_search":false},
+            \\ {"family":"messages","dialect":"anthropic-messages/1","web_search":false}],
+            \\ "assign":[{"models":["changed-*"],"family":"messages"}]}]
+        ;
+        try savedEdit(init, dir, "connections", later, &failure);
+        const assignment = try connectionAssignment(init, scratch, dir, intended);
+        const launched = (try parse(scratch, std.mem.cutPrefix(u8, assignment, "connections=").?, &failure)).array.items[0];
+        try std.testing.expect(std.mem.eql(u8, try encoded(scratch, login), try encoded(scratch, launched)));
     }
 }
 
@@ -2931,7 +2981,7 @@ test "named settings retirement suppresses shadowed OpenAI across the frozen set
     const login = testOpenAiKey("https://example.test/v1", "test-key");
     const saved_key = try editSavedConnection(init, dir, name, login, &failure);
     try std.testing.expectEqual(.committed, std.meta.activeTag(saved_key));
-    try env.put("RUI_OPENAI_KEY_FILE", saved_key.committed.intended.?.key_file.slice());
+    try env.put("RUI_OPENAI_KEY_FILE", (try saved_key.committed.intended.?.identity(arena.allocator())).key_file);
     const settings = try gpa.create(hs.Settings);
     defer gpa.destroy(settings);
     settings.* = .{};
@@ -2969,7 +3019,7 @@ test "named settings retirement suppresses shadowed OpenAI across the frozen set
         try std.testing.expect(settings.providers.entries.codex != null);
     }
     try savedEdit(init, dir, "retiredConnections", "[]", &failure);
-    const connection = try openAiConnectionText(arena.allocator(), saved_key.committed.intended.?.endpoint.slice(), saved_key.committed.intended.?.key_file.slice());
+    const connection = saved_key.committed.intended.?.entry.slice();
     const list = try std.fmt.allocPrint(arena.allocator(), "[{s}]", .{connection});
     try savedEdit(init, dir, "connections", list, &failure);
     try savedEdit(init, dir, "connections", null, &failure);
@@ -4497,18 +4547,35 @@ test "guided key setup preserves catalog and access rules and converts ChatGPT p
     defer arena.deinit();
     const a = arena.allocator();
     var failure: start_report.Failure = undefined;
-    for ([_][]const u8{ "catalog", "openai", "anthropic", "chatgpt_plan" }) |list| {
+    for ([_]struct { list: []const u8, credential: enum { key, none, plan } = .key }{
+        .{ .list = "catalog" },                      .{ .list = "openai" },                            .{ .list = "anthropic" },
+        .{ .list = "catalog", .credential = .none }, .{ .list = "chatgpt_plan", .credential = .plan },
+    }) |case| {
         var document = try parse(a, "{}", &failure);
         var connections: served_connection.Connections = .{};
         defer connections.deinit();
         _ = try putOpenAiConnection(a, &document, &connections, .{ .url = openai_endpoint }, "/keys/old", &failure);
         const prior = &lookup(document, "connections").?.array.items[0];
-        const models = try jsonValue(a, .{ .list = list, .allow = .{ "sample", "family-*" }, .catalog_provider = "wafer.ai" }, &failure);
+        switch (case.credential) {
+            .key => {},
+            .none => {
+                try put(a, prior, "base_url", .{ .string = "http://localhost:8000" });
+                try put(a, prior, "credential", try jsonValue(a, .{ .kind = "none" }, &failure));
+            },
+            .plan => {
+                prior.* = try parse(a, @embedFile("connection_presets/chatgpt.json"), &failure);
+                try put(a, prior, "name", .{ .string = "openai" });
+            },
+        }
+        const models = try jsonValue(a, .{ .list = case.list, .allow = .{ "sample", "family-*" }, .catalog_provider = "wafer.ai" }, &failure);
         try put(a, prior, "models", models);
         try std.testing.expectEqual(null, try connections.parseItems(a, a, lookup(document, "connections").?.array.items, checks.host_field));
         _ = try putOpenAiConnection(a, &document, &connections, .{ .base = "https://proxy.example/v1" }, "/keys/new", &failure);
         const replaced = lookup(document, "connections").?.array.items[0];
-        const expected = if (std.mem.eql(u8, list, "chatgpt_plan")) "openai" else list;
+        try std.testing.expectEqualStrings("key", lookup(replaced, "credential.kind").?.string);
+        try std.testing.expectEqualStrings("bearer", lookup(replaced, "credential.placement").?.string);
+        try std.testing.expectEqualStrings("/keys/new", lookup(replaced, "credential.source.path").?.string);
+        const expected = if (case.credential == .key) case.list else "openai";
         try std.testing.expectEqualStrings(expected, lookup(replaced, "models.list").?.string);
         try std.testing.expectEqualStrings("wafer.ai", lookup(replaced, "models.catalog_provider").?.string);
         try expectJsonEqual(models.object.get("allow").?, lookup(replaced, "models.allow").?);
@@ -4533,11 +4600,20 @@ test "the guided launch assignment keeps every sibling connection beside the con
     inline for (.{ false, true }) |with_sibling| {
         const dir = try std.fs.path.join(a, &.{ home, if (with_sibling) "sibling" else "empty" });
         var failure: start_report.Failure = undefined;
-        if (with_sibling) try savedEdit(init, dir, "connections", sibling, &failure);
+        if (with_sibling) {
+            const initial = try openAiConnectionText(a, openai_endpoint, "/keys/old");
+            try savedEdit(init, dir, "connections", try std.fmt.allocPrint(a, "[{s},{s}", .{ initial, sibling[1..] }), &failure);
+        }
         const saved_pair = try editSavedConnection(init, dir, openai_name, testOpenAiKey("https://one.example/v1", "first-private-key"), &failure);
+        if (with_sibling) {
+            const current = try inspectSavedConnections(init, dir, &failure);
+            try std.testing.expect(current.slice()[0].name.eql(openai_name));
+            const alpha = current.slice()[1];
+            _ = try editSavedConnection(init, dir, alpha.name, .{ .edit = .{ .expected = alpha.revision, .patch = .{ .label = "Updated" } } }, &failure);
+        }
         const assignment = try connectionAssignment(init, a, dir, &saved_pair.committed.intended.?);
         try std.testing.expect(std.mem.startsWith(u8, assignment, "connections=["));
-        try std.testing.expectEqual(with_sibling, std.mem.indexOf(u8, assignment, "\"alpha\"") != null);
+        try std.testing.expectEqual(with_sibling, std.mem.indexOf(u8, assignment, "\"Updated\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, assignment, "\"openai\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, assignment, "first-private-key") == null);
     }
@@ -4569,7 +4645,8 @@ test "Host start guided connection isolates two Stores preserves providers and f
     };
     const first = try editSavedConnection(init, first_dir, openai_name, testOpenAiKey("https://one.example/v1", "first-private-key"), &failure);
     try std.testing.expect(first == .committed);
-    try std.testing.expectEqualStrings("https://one.example/v1/responses", first.committed.intended.?.endpoint.slice());
+    const first_identity = try first.committed.intended.?.identity(arena.allocator());
+    try std.testing.expectEqualStrings("https://one.example/v1/responses", first_identity.endpoint);
     const info = try inspectConnection(init, first_dir);
     try std.testing.expect(info.custom());
     try std.testing.expect(info.readiness.usable());
@@ -4581,9 +4658,9 @@ test "Host start guided connection isolates two Stores preserves providers and f
     var key_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try std.testing.expect(try api_key.read(try credential_location.default(&environment, .openai, &key_path), &key));
     try std.testing.expectEqualStrings("global-key-kept", key.slice());
-    try std.testing.expect(try api_key.read(first.committed.intended.?.key_file.slice(), &key));
+    try std.testing.expect(try api_key.read(first_identity.key_file, &key));
     try std.testing.expectEqualStrings("first-private-key", key.slice());
-    try std.testing.expectEqual(@as(u16, 0o600), (try std.Io.Dir.cwd().statFile(io, first.committed.intended.?.key_file.slice(), .{})).permissions.toMode() & 0o777);
+    try std.testing.expectEqual(@as(u16, 0o600), (try std.Io.Dir.cwd().statFile(io, first_identity.key_file, .{})).permissions.toMode() & 0o777);
     const settings = try std.testing.allocator.create(hs.Settings);
     defer std.testing.allocator.destroy(settings);
     settings.* = .{};
@@ -4593,13 +4670,13 @@ test "Host start guided connection isolates two Stores preserves providers and f
     try std.testing.expect(settings.providers.entries.codex != null and settings.providers.entries.chatgpt != null);
     try std.testing.expectEqual(@as(u64, 7), settings.execution.background_after_ms.value);
     try std.testing.expect(connectionOpenAi(settings).credential == .key);
-    try std.testing.expectEqualStrings(first.committed.intended.?.key_file.slice(), connectionOpenAi(settings).credential.key.source.file);
+    try std.testing.expectEqualStrings(first_identity.key_file, connectionOpenAi(settings).credential.key.source.file);
     try std.testing.expect((try confirmSavedConnection(init, first_dir, first.committed, &failure)) == .committed);
     const second = try editSavedConnection(init, first_dir, openai_name, testOpenAiKey("https://two.example/api", "second-private-key"), &failure);
     try std.testing.expect(second == .committed);
-    try std.testing.expect(!std.mem.eql(u8, first.committed.intended.?.key_file.slice(), second.committed.intended.?.key_file.slice()));
+    try std.testing.expect(!std.mem.eql(u8, first_identity.key_file, (try second.committed.intended.?.identity(arena.allocator())).key_file));
     try std.testing.expectEqual(second.committed.expected.entry, (try confirmSavedConnection(init, first_dir, first.committed, &failure)).conflict.?);
-    try std.testing.expect(try api_key.read(first.committed.intended.?.key_file.slice(), &key));
+    try std.testing.expect(try api_key.read(first_identity.key_file, &key));
     try std.testing.expectEqualStrings("first-private-key", key.slice());
     const assignment = try connectionAssignment(init, a, first_dir, &first.committed.intended.?);
     try std.testing.expect(std.mem.indexOf(u8, assignment, "first-private-key") == null);
@@ -4607,8 +4684,8 @@ test "Host start guided connection isolates two Stores preserves providers and f
     settings.* = .{};
     const intent = try readSources(init, .{ .dir = first_dir, .assignments = &.{assignment} }, settings, &failure);
     try finishSources(init, settings, intent, &failure);
-    try std.testing.expectEqualStrings(first.committed.intended.?.endpoint.slice()[0 .. first.committed.intended.?.endpoint.slice().len - "/responses".len], connectionOpenAi(settings).base_url);
-    try std.testing.expectEqualStrings(first.committed.intended.?.key_file.slice(), connectionOpenAi(settings).credential.key.source.file);
+    try std.testing.expectEqualStrings(first_identity.endpoint[0 .. first_identity.endpoint.len - "/responses".len], connectionOpenAi(settings).base_url);
+    try std.testing.expectEqualStrings(first_identity.key_file, connectionOpenAi(settings).credential.key.source.file);
     try std.testing.expectError(error.LoginInterrupted, editSavedConnection(init, first_dir, openai_name, .{ .key_login = .{ .endpoint = .{ .base = "https://cancelled.example" }, .key = .{ .provided = "cancelled-key" }, .publish = Gate.no } }, &failure));
     try std.testing.expect((try confirmSavedConnection(init, first_dir, second.committed, &failure)) == .committed);
     for ([_][]const u8{ "", "two words", "bad\nkey" }) |invalid_key| try std.testing.expectError(error.InvalidApiKey, editSavedConnection(init, first_dir, openai_name, testOpenAiKey("https://unused.example", invalid_key), &failure));
@@ -4641,14 +4718,15 @@ test "Host start guided connection materializes automatic routes and reuses the 
     const document = try saved(init, arena.allocator(), dir, settings, &failure);
     try std.testing.expect(!document.object.contains("providers"));
     try std.testing.expectEqualStrings("openai", connectionOpenAi(settings).name.slice());
-    try std.testing.expectEqualStrings(first.committed.intended.?.key_file.slice(), connectionOpenAi(settings).credential.key.source.file);
+    const first_identity = try first.committed.intended.?.identity(arena.allocator());
+    try std.testing.expectEqualStrings(first_identity.key_file, connectionOpenAi(settings).credential.key.source.file);
     const reuse = try inspectConnection(init, dir);
     try std.testing.expect(reuse.reusable());
-    const second = try editSavedConnection(init, dir, openai_name, .{ .key_login = .{ .endpoint = .{ .url = first.committed.intended.?.endpoint.slice() }, .key = .{ .existing = &reuse }, .publish = allowPublication } }, &failure);
+    const second = try editSavedConnection(init, dir, openai_name, .{ .key_login = .{ .endpoint = .{ .url = first_identity.endpoint }, .key = .{ .existing = &reuse }, .publish = allowPublication } }, &failure);
     try std.testing.expect(second == .committed);
     var key: api_key.Key = .{};
     defer key.wipe();
-    try std.testing.expect(try api_key.read(second.committed.intended.?.key_file.slice(), &key));
+    try std.testing.expect(try api_key.read((try second.committed.intended.?.identity(arena.allocator())).key_file, &key));
     try std.testing.expectEqualStrings("first-key", key.slice());
     var browser_path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try provider_login.createConfigDirectory(init.io, home);
@@ -4721,8 +4799,9 @@ test "Host start guided connection distinguishes key sync settings sync and reta
         const document = (try private_file.read(std.testing.io, saved_path, &after)).?;
         if (fault.document == .directory_sync) {
             try std.testing.expectEqual(error.InjectedCredentialDirectorySyncFailure, result.unconfirmed.cause);
-            try std.testing.expect(try api_key.present(result.unconfirmed.check.intended.?.key_file.slice()));
-            try std.testing.expect(std.mem.indexOf(u8, document, result.unconfirmed.check.intended.?.key_file.slice()) != null);
+            const result_identity = try result.unconfirmed.check.intended.?.identity(arena.allocator());
+            try std.testing.expect(try api_key.present(result_identity.key_file));
+            try std.testing.expect(std.mem.indexOf(u8, document, result_identity.key_file) != null);
             try std.testing.expect((try confirmSavedConnection(init, dir, result.unconfirmed.check, &failure)) == .committed);
         } else {
             try std.testing.expect(result == .failed);
@@ -4783,7 +4862,7 @@ test "Host start guided reuse refuses source-only and auth-only supersession bef
             try savedEdit(init, dir, "connections", "[{\"name\":\"openai\",\"label\":\"OpenAI\",\"base_url\":\"https://first.example/v1\",\"credential\":{\"kind\":\"key\",\"source\":{\"kind\":\"env\",\"name\":\"GUIDED_ENV_KEY\"},\"placement\":\"bearer\"},\"headers\":[],\"refusals\":[],\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/2\",\"web_search\":true}],\"assign\":[],\"models\":{\"list\":\"openai\"}}]", &failure);
         } else {
             const second = try editSavedConnection(init, dir, openai_name, testOpenAiKey("https://first.example/v1", "second-key"), &failure);
-            try std.Io.Dir.cwd().deleteFile(init.io, second.committed.intended.?.key_file.slice());
+            try std.Io.Dir.cwd().deleteFile(init.io, (try second.committed.intended.?.identity(arena.allocator())).key_file);
         }
         const target = try savedPath(init, arena.allocator(), dir);
         var before: [hs.max_document_bytes + 1]u8 = undefined;
@@ -4795,7 +4874,8 @@ test "Host start guided reuse refuses source-only and auth-only supersession bef
         try std.testing.expectEqualStrings(bytes, (try private_file.read(std.testing.io, target, &after)).?);
         var key: api_key.Key = .{};
         defer key.wipe();
-        try std.testing.expect(try api_key.read(first.committed.intended.?.key_file.slice(), &key));
+        const first_identity = try first.committed.intended.?.identity(arena.allocator());
+        try std.testing.expect(try api_key.read(first_identity.key_file, &key));
         try std.testing.expectEqualStrings("first-key", key.slice());
         try std.testing.expect(try api_key.read(try credential_location.default(&env, .openai, &path_buffer), &key));
         try std.testing.expectEqualStrings("global-key-kept", key.slice());
@@ -4805,7 +4885,7 @@ test "Host start guided reuse refuses source-only and auth-only supersession bef
         var keys: usize = 0;
         while (try entries.next(init.io)) |entry| if (std.mem.endsWith(u8, entry.name, ".key")) {
             keys += 1;
-            try std.testing.expectEqualStrings(std.fs.path.basename(first.committed.intended.?.key_file.slice()), entry.name);
+            try std.testing.expectEqualStrings(std.fs.path.basename(first_identity.key_file), entry.name);
         };
         try std.testing.expectEqual(@as(usize, 1), keys);
     }
@@ -4910,10 +4990,11 @@ test "Host start guided reuse admits equivalent automatic omitted endpoint and d
         }
         const saved_connection = try editSavedConnection(init, dir, openai_name, .{ .key_login = .{ .endpoint = .{ .url = admitted.endpoint.slice() }, .key = .{ .existing = &admitted }, .publish = allowPublication } }, &failure);
         try std.testing.expect(saved_connection == .committed);
-        try std.testing.expectEqualStrings(admitted.endpoint.slice(), saved_connection.committed.intended.?.endpoint.slice());
+        const saved_connection_identity = try saved_connection.committed.intended.?.identity(arena.allocator());
+        try std.testing.expectEqualStrings(admitted.endpoint.slice(), saved_connection_identity.endpoint);
         var key: api_key.Key = .{};
         defer key.wipe();
-        try std.testing.expect(try api_key.read(saved_connection.committed.intended.?.key_file.slice(), &key));
+        try std.testing.expect(try api_key.read(saved_connection_identity.key_file, &key));
         try std.testing.expectEqualStrings("global-source-key", key.slice());
     }
 }
@@ -4936,6 +5017,7 @@ test "Host start guided recheck separates supersession from publication durabili
         var failure: start_report.Failure = undefined;
         const first = try editSavedConnection(init, dir, openai_name, testOpenAiKey("https://first.example/v1", "private-first-key"), &failure);
         const path = try savedPath(init, arena.allocator(), dir);
+        const first_identity = try first.committed.intended.?.identity(arena.allocator());
         switch (state) {
             .matching => {},
             .missing => try std.Io.Dir.cwd().deleteFile(init.io, path),
@@ -4960,15 +5042,14 @@ test "Host start guided recheck separates supersession from publication durabili
             if (fault == .directory_sync) {
                 try std.testing.expect(confirmed == .unconfirmed);
                 try std.testing.expectEqual(error.InjectedCredentialDirectorySyncFailure, confirmed.unconfirmed.cause);
-                try std.testing.expectEqualStrings(first.committed.intended.?.endpoint.slice(), confirmed.unconfirmed.check.intended.?.endpoint.slice());
-                try std.testing.expectEqualStrings(first.committed.intended.?.key_file.slice(), confirmed.unconfirmed.check.intended.?.key_file.slice());
+                try std.testing.expect(confirmed.unconfirmed.check.intended.?.entry.eql(first.committed.intended.?.entry.slice()));
             } else try std.testing.expect(confirmed == .committed);
         }
         var after: [hs.max_document_bytes + 1]u8 = undefined;
         const current = try private_file.read(std.testing.io, path, &after);
         try std.testing.expectEqual(old == null, current == null);
         if (old) |bytes| try std.testing.expectEqualStrings(bytes, current.?);
-        try std.testing.expect(try api_key.present(first.committed.intended.?.key_file.slice()));
+        try std.testing.expect(try api_key.present(first_identity.key_file));
         if (state == .matching) try std.testing.expect((try confirmSavedConnection(init, dir, first.committed, &failure)) == .committed);
     };
 }
