@@ -130,8 +130,6 @@ def parse_write_bytes(text):
 
 def parse_rollup(text):
     values = {line.split(':')[0]: int(line.split()[1]) * 1024 for line in text.splitlines()[1:]}
-    if not values:
-        return 0, 0, 0
     return values['Pss'], values['Pss_Anon'] + values['Pss_Shmem'], values['Private_Dirty']
 
 

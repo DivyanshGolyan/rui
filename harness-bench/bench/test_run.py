@@ -3,8 +3,9 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from bench import report, run
+from bench import report, run, sample
 
 BROKEN = '''import json, os, socket, subprocess, sys
 
@@ -136,6 +137,48 @@ class DrainTest(unittest.TestCase):
                     run.after_close(levels, run.drain(session), kills)
                     result = run.concluded(levels, [], [2, 3])
                     self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
+
+
+class FailingSampler(Stub):
+    def __init__(self, mark, oom_kills):
+        self.mark, self.kills, self.rows, self.failed = mark, oom_kills, [], False
+
+    def sample(self, label):
+        self.failed = self.failed or label == self.mark
+        if self.failed:
+            self.oom_kills = self.kills
+            raise sample.Failed('sampling failed')
+
+    def timing_started(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class SamplingTest(unittest.TestCase):
+    def setUp(self):
+        LevelsTest.setUp(self)
+
+    def test_a_reading_that_fails_makes_the_run_invalid_unless_the_kernel_killed_for_memory(self):
+        lost = 'turn: level 0 turn lost'
+        cases = (
+            ('while a level plays and again at its closing sample', OK, 'begin', ['sampling failed']),
+            ('at the closing sample after a harness failure', [{'die': 'failed'}], 'broke', [lost, 'sampling failed']),
+            ('in drain after a passed level', OK, 'drained', ['sampling failed']),
+        )
+        for name, level, mark, reasons in cases:
+            for kills in (0, 1):
+                with self.subTest(name, kills=kills):
+                    shutil.rmtree(self.root / 'out', ignore_errors=True)
+                    sampler = FailingSampler(mark, kills)
+                    with mock.patch.object(sample, 'Sampler', lambda *args: sampler), \
+                            mock.patch.object(run, 'SETTLE_EXIT_S', 0):
+                        result = LevelsTest.played(self, [level])
+                    expected = ('invalid', None, reasons)
+                    if kills:
+                        expected = ('fail', 'memory', [*reasons, 'the kernel killed 1 process(es) for memory'])
+                    self.assertEqual((result['outcome'], result['broke_rule'], result['reasons']), expected)
 
 
 class LateKillTest(unittest.TestCase):
