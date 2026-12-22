@@ -124,15 +124,17 @@ pub fn startStep(selected: Selected) StartStep {
     };
 }
 
-pub fn settingsApplied(selected: Selected) bool {
-    return switch (selected) {
+pub fn settingsApplied(selected: Selected, adopted: ?protocol.InstanceId) bool {
+    const verified = switch (selected) {
         .outcome => |outcome| switch (outcome) {
-            .ready, .not_needed => true,
-            .already_ready => |running| running.settings_matched,
-            else => false,
+            .ready => |started| started.instance,
+            .already_ready => |running| if (running.settings_matched) running.instance else return false,
+            .not_needed => return adopted == null,
+            else => return false,
         },
-        .failed => false,
+        .failed => return false,
     };
+    return adopted == null or std.mem.eql(u8, &verified, &adopted.?);
 }
 
 test "SH-132 an ordinary start hands over only an incompatible start and attaches, keeps or reports each outcome" {
@@ -145,15 +147,15 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
     for (wanted) |row| try std.testing.expectEqual(row.expected, startHandoverWanted(row.incompatible, row.frozen));
     const instance: protocol.InstanceId = @splat(7);
     const cause = try protocol.Bounded(64).from("TestCause");
-    const Row = struct { selected: Selected, step: StartStep, applied: bool = false };
+    const Row = struct { selected: Selected, step: StartStep, fresh: bool = false, matching: bool = false };
     const observation: Selected = .{ .failed = .of(.observation, error.OutOfMemory) };
     const selection: Selected = .{ .failed = .of(.selection, error.NoVerifiedRelease) };
     const rows = [_]Row{
-        .{ .selected = .{ .outcome = .not_needed }, .step = .attach, .applied = true },
+        .{ .selected = .{ .outcome = .not_needed }, .step = .attach, .fresh = true },
         .{ .selected = .{ .outcome = .superseded }, .step = .attach },
         .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach },
-        .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .applied = true },
-        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach, .applied = true },
+        .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .fresh = true, .matching = true },
+        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach, .fresh = true, .matching = true },
         .{ .selected = .{ .outcome = .{ .unsupported = .of(.not_start_eligible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .unsupported = .of(.inaccessible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .target_unusable = .checking } }, .step = .keep_incompatible },
@@ -171,7 +173,9 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
     var seen: [std.meta.tags(std.meta.Tag(Outcome)).len]bool = @splat(false);
     for (rows) |row| {
         try std.testing.expectEqual(row.step, startStep(row.selected));
-        try std.testing.expectEqual(row.applied, settingsApplied(row.selected));
+        try std.testing.expectEqual(row.fresh, settingsApplied(row.selected, null));
+        try std.testing.expectEqual(row.matching, settingsApplied(row.selected, instance));
+        try std.testing.expect(!settingsApplied(row.selected, @as(protocol.InstanceId, @splat(8))));
         if (row.selected == .outcome) seen[@backingInt(std.meta.activeTag(row.selected.outcome))] = true;
     }
     for (seen) |covered| try std.testing.expect(covered);
