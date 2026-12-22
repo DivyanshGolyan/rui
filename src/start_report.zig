@@ -90,6 +90,8 @@ pub fn classify(store: Store, err: anyerror) ?Failure {
 
 fn mysqlRefusal(err: anyerror) ?Failure {
     return switch (err) {
+        error.UnsupportedMultiLaneProviderSignIn => .init(.settings_invalid, "provider sign-in requires a single-lane MySQL Host"),
+        error.UnsupportedMultiLaneMcpSignIn => .init(.settings_invalid, "MCP sign-in requires a single-lane MySQL Host"),
         error.StoreLocked => .init(.store_locked, "another Host owns this Store"),
         error.StoreSchemaMissing => .init(.store_schema_missing, "apply this build's MySQL schema before starting the Host"),
         error.StoreSchemaBehind => .init(.store_schema_behind, "the MySQL Store format is older than this build; apply its forward migrations"),
