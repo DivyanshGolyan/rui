@@ -3001,7 +3001,7 @@ fn admitNewAttempt(
     const start = if (run.lane_count > 1) null else run.requestStart(preparation) orelse if (!engaged and startedModel(run, lane_zero) != null) openedStart(run, preparation) else null;
     var admissions: [store_module.cohort_max]store_module.AttemptAdmission = undefined;
     var batch: store_module.Store.ModelAdmissions = .{ .out = admissions[0..width] };
-    const admitted = run.shared.store.admitModelSet(kind, faults, start, pending, &batch) catch |err| {
+    const admitted = store_module.Store.Sets.admitModelSet(run.shared.store, kind, faults, start, pending, &batch) catch |err| {
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
         lanes.settle(run, batch.items(), preparation, .retire);
@@ -4163,7 +4163,7 @@ fn flushSettlements(run: *Run, workspace: *Workspace, pending: *SettlePending) v
     var results: [store_module.max_lanes]store_module.BashAdmissions.Answer = undefined;
     var offered = false;
     for (pending.entries[0..count], 0..) |*entry, index| items[index] = settleItemOf(run, workspace, entry, &offered);
-    run.shared.store.settleModelSuccessSet(items[0..count], results[0..count]);
+    store_module.Store.Sets.settleModelSuccessSet(run.shared.store, items[0..count], results[0..count]);
     for (pending.entries[0..count], results[0..count]) |*entry, result| finishSettled(run, workspace, entry, result);
     pending.* = .{};
 }
