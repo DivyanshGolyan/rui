@@ -6,9 +6,6 @@ const schema = @import("schema.zig");
 const rsql = @import("rsql.zig");
 const isBounded = @import("../bounded.zig").isBounded;
 pub const Mysql = @import("engine/Mysql.zig");
-const wire = @import("wire/mysql_connection.zig");
-
-pub const max_awaited = wire.Connection.max_awaited;
 
 pub const Kind = @import("../store_target.zig").Kind;
 
@@ -505,87 +502,6 @@ pub const Engine = union(Kind) {
         };
     }
 };
-
-pub fn awaitAnyFailure(lanes: []const *Engine) ?usize {
-    var mysql: [max_awaited]*Mysql = undefined;
-    for (lanes, mysql[0..lanes.len]) |lane, *slot| slot.* = switch (lane.*) {
-        .mysql => |*s| s,
-        .sqlite => unreachable,
-    };
-    const settled = Mysql.awaitAny(mysql[0..lanes.len]);
-    return if (settled.failure != null) settled.lane else null;
-}
-
-pub const Member = struct {
-    context: *anyopaque,
-    advance: *const fn (*anyopaque) bool,
-    answered: *const fn (*anyopaque) bool,
-    awaitAnswer: *const fn (*anyopaque) void,
-    lane: *Engine,
-
-    pub fn of(comptime R: type, resumable: *R, lane: *Engine) Member {
-        const Adapter = struct {
-            fn advance(context: *anyopaque) bool {
-                const self: *R = @ptrCast(@alignCast(context));
-                return self.settled();
-            }
-
-            fn answered(context: *anyopaque) bool {
-                const self: *R = @ptrCast(@alignCast(context));
-                return self.answered();
-            }
-
-            fn awaitAnswer(context: *anyopaque) void {
-                const self: *R = @ptrCast(@alignCast(context));
-                self.awaitAnswer();
-            }
-        };
-        return .{
-            .context = resumable,
-            .advance = &Adapter.advance,
-            .answered = &Adapter.answered,
-            .awaitAnswer = &Adapter.awaitAnswer,
-            .lane = lane,
-        };
-    }
-};
-
-pub fn driveSet(members: []const Member) void {
-    driveSetWith(members, awaitAnyFailure);
-}
-
-pub var testing_widest: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
-
-pub fn driveSetWith(members: []const Member, wait: *const fn ([]const *Engine) ?usize) void {
-    std.debug.assert(members.len > 0 and members.len <= max_awaited);
-    if (comptime @import("builtin").is_test) testing_widest = @max(testing_widest, members.len);
-    for (members, 0..) |first, i| for (members[0..i]) |earlier| std.debug.assert(earlier.lane != first.lane);
-    var unfinished: [max_awaited]Member = undefined;
-    @memcpy(unfinished[0..members.len], members);
-    var count = members.len;
-    while (count > 0) {
-        var answered = false;
-        var index: usize = 0;
-        while (index < count) {
-            const m = unfinished[index];
-            if (m.advance(m.context)) {
-                count -= 1;
-                unfinished[index] = unfinished[count];
-            } else {
-                answered = answered or m.answered(m.context);
-                index += 1;
-            }
-        }
-        if (count == 0 or answered) continue;
-        if (count == 1) {
-            unfinished[0].awaitAnswer(unfinished[0].context);
-            continue;
-        }
-        var lanes: [max_awaited]*Engine = undefined;
-        for (unfinished[0..count], lanes[0..count]) |m, *slot| slot.* = m.lane;
-        if (wait(lanes[0..count])) |failed| unfinished[failed].awaitAnswer(unfinished[failed].context);
-    }
-}
 
 pub const ContentSink = union(Kind) {
     sqlite: Sqlite.ContentSink,
