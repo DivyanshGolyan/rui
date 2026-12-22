@@ -4,7 +4,7 @@ const Connection = @import("Connection.zig");
 const reply = @import("reply.zig");
 const Call = @import("Call.zig");
 const post = @import("post.zig");
-const Server = @import("../server_mcp_settings.zig").Server;
+const Authorization = @import("auth_machine.zig").Authorization;
 const Transport = @import("Transport.zig");
 const result_text = @import("result_text.zig");
 const output_retention = @import("../output_retention.zig");
@@ -16,7 +16,8 @@ const AnswerCapture = @import("AnswerCapture.zig");
 pub const window_bytes = @import("http").read_buffer_bytes;
 const request_margin = 32 * 1024;
 
-pub const Target = union(enum) { http: Server.Ready, stdio: *Connection };
+pub const HttpTarget = struct { server: Transport.Server, auth: ?Authorization = null };
+pub const Target = union(enum) { http: HttpTarget, stdio: *Connection };
 
 pub const Request = union(enum) {
     call: struct {
@@ -60,7 +61,7 @@ const State = union(enum) {
 };
 
 channel: union(enum) { http: Call, stdio: Ticket } = undefined,
-auth: ?Server.Authorization = null,
+auth: ?Authorization = null,
 received: ?Connection.OwnedReply = null,
 capture: ?AnswerCapture = null,
 gpa: Allocator,

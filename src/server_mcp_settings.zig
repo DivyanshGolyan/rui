@@ -11,10 +11,12 @@ const Connection = @import("mcp/Connection.zig");
 const reconnect = @import("mcp/reconnect.zig");
 const stderr = @import("stderr.zig");
 const auth_file = @import("mcp/auth_file.zig");
+const auth_machine = @import("mcp/auth_machine.zig");
+const Running = @import("mcp/Running.zig");
 const server_mcp_auth = @import("server_mcp_auth.zig");
 
 pub const Client = post.Client;
-pub const client: Client = .{ .name = "rui", .version = protocol.wire_version };
+pub const client = post.rui;
 pub const pollfds_per_child = 3;
 pub const spawn_transient_fds = 4;
 
@@ -117,7 +119,7 @@ pub const Server = struct {
     fallback: ?*Server = null,
     next_retired: ?*Server = null,
     dynamic: bool = false,
-    listing_auth: ?Authorization = null,
+    listing_auth: ?auth_machine.Authorization = null,
 
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
     timeout_ms: u64 = default_timeout_ms,
@@ -210,26 +212,20 @@ pub const Server = struct {
             self.state.refused(self.scratch, generation, refusal, self.nowSeconds()) catch |err| diagnoseLoadFailure(err);
         }
 
+        fn requestRefused(sign_in: *anyopaque, generation: u64, refusal: auth_machine.Refusal) void {
+            const self: *SignedIn = @ptrCast(@alignCast(sign_in));
+            self.refused(generation, refusal);
+        }
+
         fn diagnoseLoadFailure(err: anyerror) void {
             stderr.diagnostic("rui: could not reload saved MCP sign-in ({s})\n", .{@errorName(err)});
         }
     };
 
-    pub const Authorization = struct {
-        signed: *SignedIn,
-        generation: u64,
-
-        pub fn report(self: Authorization, refusal: ?server_mcp_auth.Refusal) void {
-            self.signed.refused(self.generation, refusal orelse return);
-        }
-    };
-
-    pub const Ready = struct { server: Transport.Server, auth: ?Authorization = null };
-
     pub const HttpTarget = union(enum) {
-        ready: Ready,
+        ready: Running.HttpTarget,
         hold,
-        sign_in: @import("mcp/auth_machine.zig").Reason,
+        sign_in: auth_machine.Reason,
         load_failed: anyerror,
     };
 
@@ -256,7 +252,7 @@ pub const Server = struct {
             .none => .{ .ready = .{ .server = server } },
             .token => |token| ready: {
                 server.bearer_token = token.bytes;
-                break :ready .{ .ready = .{ .server = server, .auth = .{ .signed = signed, .generation = token.generation } } };
+                break :ready .{ .ready = .{ .server = server, .auth = .{ .sign_in = signed, .generation = token.generation, .refused = SignedIn.requestRefused } } };
             },
             .hold => .hold,
             .refused => |reason| .{ .sign_in = reason },

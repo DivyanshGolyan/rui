@@ -123,7 +123,7 @@ fn probe(io: std.Io, configured: []const u8, net: Net, room: *Room, arena: std.m
     defer transport.deinit();
     const server: Transport.Server = .{ .transport = &transport, .endpoint = try transport.addServer(configured), .bearer_token = "" };
     var writer: std.Io.Writer = .fixed(&room.form);
-    const request = try post.writeList(&writer, server.bearer_token, @import("../server_mcp_settings.zig").client, 1, null);
+    const request = try post.writeList(&writer, server.bearer_token, post.rui, 1, null);
     var exchange: Exchange = undefined;
     try exchange.init(server, request, null);
     defer exchange.deinit();

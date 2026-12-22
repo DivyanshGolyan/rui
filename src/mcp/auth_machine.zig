@@ -12,6 +12,16 @@ pub const Phase = enum {
 
 pub const Refusal = union(enum) { unauthorized, insufficient_scope: ?[]const u8 };
 
+pub const Authorization = struct {
+    sign_in: *anyopaque,
+    generation: u64,
+    refused: *const fn (sign_in: *anyopaque, generation: u64, refusal: Refusal) void,
+
+    pub fn report(self: Authorization, refusal: ?Refusal) void {
+        self.refused(self.sign_in, self.generation, refusal orelse return);
+    }
+};
+
 pub const Scope = @import("../bounded.zig").Bounded(auth_record.max_scope_bytes);
 
 pub fn mergeScopes(groups: []const []const u8) error{TooLong}!Scope {
