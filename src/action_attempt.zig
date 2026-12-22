@@ -175,6 +175,7 @@ pub const Attempt = struct {
 
     pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, admitted: ?store.MessageCutoff, context: anytype, comptime begin: anytype) Launch {
         const independent_home = self.parts.store.independentHome(&self.binding.session);
+        if (independent_home and !self.parts.store.bindTo(&self.binding.session).available()) return .{ .handoff = error.LaunchDeferred };
         const proof = ticket orelse if (independent_home) self.parts.store.durableTicketFor(&self.binding.session, false) catch |err| return .{ .handoff = err } else null;
         if (independent_home) self.parts.lifecycle.tryLaunch() catch |err| return .{ .handoff = err };
         defer if (independent_home) self.parts.lifecycle.endLaunch();

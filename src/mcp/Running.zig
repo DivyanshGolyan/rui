@@ -79,6 +79,19 @@ pub const Ended = union(enum) { answer: result_text.Ended, stopped: bool };
 pub const Step = union(enum) { waiting, progress, ended: Ended };
 
 pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{OutOfMemory}!void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const staged = try self.prepare(gpa, arena.allocator(), input, now_ms);
+    self.activate(staged, now_ms);
+}
+
+pub const Staged = struct {
+    connection: *Connection,
+    request: Connection.Request,
+    storage: ?AnswerCapture.Storage,
+};
+
+pub fn prepare(self: *Running, gpa: Allocator, arena: Allocator, input: Input, now_ms: u64) error{OutOfMemory}!?Staged {
     self.* = .{
         .gpa = gpa,
         .request = &.{},
@@ -91,19 +104,13 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
         .task = if (input.request == .task) input.request.task else null,
     };
     errdefer self.deinit();
-    try self.open(input);
-}
-
-fn open(self: *Running, input: Input) error{OutOfMemory}!void {
-    var scratch: []u8 = &.{};
-    defer self.gpa.free(scratch);
     const prepared: ?Call.Prepared = switch (input.request) {
         .task => null,
         .call => |call| prepared: {
-            scratch = try self.gpa.alloc(u8, call.arguments.len);
+            const scratch = try arena.alloc(u8, call.arguments.len);
             break :prepared Call.prepare(.{ .name = call.name, .input_schema = call.input_schema, .arguments = call.arguments, .caller = call.caller }, scratch) catch |err| {
                 self.transition(.{ .init_failed = err });
-                return;
+                return null;
             };
         },
     };
@@ -117,7 +124,7 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
                 self.request_credit = .init(owner.budget);
                 if (payload_bytes > window_bytes and !self.request_credit.?.reserve(payload_bytes)) {
                     self.transition(.{ .init_failed = error.ScratchCapacityExceeded });
-                    return;
+                    return null;
                 }
             }
             try self.allocateHttp(input.storage, payload_bytes);
@@ -129,7 +136,7 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
             };
             begun catch |err| {
                 self.transition(.{ .init_failed = err });
-                return;
+                return null;
             };
             http.description = null;
             if (self.capture) |*capture| http.current.capture = capture;
@@ -139,13 +146,22 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
                 .call => .{ .call = .{ .name = prepared.?.call.name, .arguments = prepared.?.call.arguments, .caller = prepared.?.call.caller } },
                 .task => |task| .{ .task = task },
             };
-            const ticket = connection.queueWithStorage(request, input.storage) catch |err| {
-                self.transition(.{ .init_failed = err });
-                return;
-            };
-            self.channel = .{ .stdio = .{ .connection = connection, .id = ticket } };
+            return .{ .connection = connection, .request = request, .storage = input.storage };
         },
     }
+    self.transition(.init_ok);
+    return null;
+}
+
+pub fn activate(self: *Running, staged: ?Staged, now_ms: u64) void {
+    self.deadline_ms = now_ms +| self.timeout_ms;
+    self.observed_ms = now_ms;
+    const pending = staged orelse return;
+    const ticket = pending.connection.queueWithStorage(pending.request, pending.storage) catch |err| {
+        self.transition(.{ .init_failed = err });
+        return;
+    };
+    self.channel = .{ .stdio = .{ .connection = pending.connection, .id = ticket } };
     self.transition(.init_ok);
 }
 
