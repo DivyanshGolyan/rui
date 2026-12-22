@@ -986,7 +986,7 @@ test "corpus damage after indexing omits only the stale hit" {
 
 test "corpus damage to a partly indexed publication or its progress leaves a healthy message searchable" {
     const api = @import("../../session_search.zig");
-    const Damage = enum { deleted, replaced, outgrown, offset, field, past_last, encoding };
+    const Damage = enum { deleted, replaced, outgrown, offset, at_end, field, past_last, encoding };
     for (std.enums.values(Damage)) |damage| for ([_]bool{ false, true }) |reopen| {
         errdefer std.debug.print("publication {t}, reopen={}\n", .{ damage, reopen });
         var tmp = std.testing.tmpDir(.{});
@@ -1006,6 +1006,7 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
         try std.testing.expect(try storage.catchUpCorpus());
         switch (damage) {
             .offset => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_byte_offset=1<<40 WHERE slot=1", .{}),
+            .at_end => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_byte_offset=614400 WHERE slot=1", .{}),
             .field => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_field=1 WHERE slot=1", .{}),
             .past_last => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_field=1,corpus_byte_offset=0 WHERE slot=1", .{}),
             .encoding => try store_testing.sqlite_only.exec(&storage, "UPDATE content SET payload=CAST(substr(payload,1,590000)||x'207461696E74FF6564'||substr(payload,590010) AS BLOB) WHERE byte_length=614400", .{}),
@@ -1030,6 +1031,53 @@ test "corpus damage to a partly indexed publication or its progress leaves a hea
             try std.testing.expectEqual(@intFromBool(found), page.count);
         }
         try std.testing.expectEqual(0, try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM corpus_fts WHERE rowid<(SELECT min(key) FROM corpus_publication)*16777216", .{}));
+    };
+}
+
+test "corpus damage that empties the index queue leaves the next message searchable" {
+    const api = @import("../../session_search.zig");
+    const Queue = enum { unread, partial, partial_twice, indexed, rebuilding };
+    for (std.enums.values(Queue)) |queue| for ([_]bool{ false, true }) |reopen| {
+        errdefer std.debug.print("queue {t}, reopen={}\n", .{ queue, reopen });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const session = try configureTestSession(&storage, "queue");
+        const text = try std.testing.allocator.alloc(u8, 600 * 1024);
+        defer std.testing.allocator.free(text);
+        @memset(text, ' ');
+        @memcpy(text[0.."amber".len], "amber");
+        try submitTestMessage(&storage, &tmp, "first", "first", session.slice(), text);
+        try submitTestMessage(&storage, &tmp, "second", "second", session.slice(), text);
+        switch (queue) {
+            .unread => {},
+            .partial => try std.testing.expect(try storage.catchUpCorpus()),
+            .partial_twice => {
+                try std.testing.expect(try storage.catchUpCorpus());
+                try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication WHERE key=(SELECT min(key) FROM corpus_publication)", .{});
+                try std.testing.expect(try storage.catchUpCorpus());
+            },
+            .indexed => while (try storage.catchUpCorpus()) {},
+            .rebuilding => try store_testing.sqlite_only.exec(&storage, "UPDATE store SET corpus_initial=2 WHERE slot=1", .{}),
+        }
+        try store_testing.sqlite_only.exec(&storage, "DELETE FROM corpus_publication", .{});
+        if (reopen) {
+            try storage.close();
+            try testingStore(&storage, &tmp, std.testing.io);
+        }
+        while (try storage.catchUpCorpus()) {}
+        const page = try std.testing.allocator.create(api.Page);
+        defer std.testing.allocator.destroy(page);
+        for (0..2) |healthy| {
+            try storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page);
+            try std.testing.expectEqual(.ready, page.status);
+            try std.testing.expectEqual(healthy, page.count);
+            if (healthy == 1) break;
+            try submitTestMessage(&storage, &tmp, "healthy", "healthy", session.slice(), "amber healthy");
+            while (try storage.catchUpCorpus()) {}
+        }
     };
 }
 

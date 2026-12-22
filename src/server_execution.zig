@@ -6782,7 +6782,7 @@ fn checkCorpusFailure(fault: enum { checkpoint, statement }) !void {
     var dispatch: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = undefined, .slots = .{ .pool = undefined } };
     const detail: []const u8 = switch (fault) {
         .checkpoint => blk: {
-            try testing.exec(&storage, "UPDATE store SET corpus_initial=1", .{});
+            try testing.exec(&storage, "UPDATE store SET corpus_indexed=-1", .{});
             break :blk "\"detail\":\"CorruptStore\"";
         },
         .statement => blk: {
