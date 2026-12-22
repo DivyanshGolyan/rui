@@ -924,6 +924,7 @@ fn loginError(code: u16, login_sent: bool) error{ LoginRefused, ServerRefused } 
 }
 
 const Peer = struct {
+    const ssl = @import("tls_client").c;
     listener: std.c.fd_t,
     steps: []const Step,
     thread: std.Thread = undefined,
@@ -934,6 +935,7 @@ const Peer = struct {
         send: []const u8,
         expect: []const u8,
         hold: *std.Io.Event,
+        upgrade: *ssl.SSL_CTX,
         close,
     };
 
@@ -974,13 +976,23 @@ const Peer = struct {
         defer _ = std.c.close(fd);
         const timeout: std.c.timeval = .{ .sec = 10, .usec = 0 };
         _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.RCVTIMEO, @ptrCast(&timeout), @sizeOf(std.c.timeval));
+        var secure: ?*ssl.SSL = null;
+        defer if (secure) |session| ssl.SSL_free(session);
         for (self.steps, 0..) |step, index| {
             self.failed_step = index;
             switch (step) {
+                .upgrade => |context| {
+                    const session = ssl.SSL_new(context) orelse return "TLS setup failed";
+                    secure = session;
+                    if (ssl.SSL_set_fd(session, fd) != 1 or ssl.SSL_accept(session) != 1) return "TLS handshake failed";
+                },
                 .send => |bytes| {
                     var sent: usize = 0;
                     while (sent < bytes.len) {
-                        const count = std.c.send(fd, bytes[sent..].ptr, bytes.len - sent, socket_os.send_flags);
+                        const count = if (secure) |session|
+                            ssl.SSL_write(session, bytes[sent..].ptr, @intCast(bytes.len - sent))
+                        else
+                            std.c.send(fd, bytes[sent..].ptr, bytes.len - sent, socket_os.send_flags);
                         if (count <= 0) return "send failed";
                         sent += @intCast(count);
                     }
@@ -989,7 +1001,8 @@ const Peer = struct {
                     var seen: usize = 0;
                     var buffer: [4096]u8 = undefined;
                     while (seen < bytes.len) {
-                        const count = std.c.recv(fd, &buffer, @min(buffer.len, bytes.len - seen), 0);
+                        const len = @min(buffer.len, bytes.len - seen);
+                        const count = if (secure) |session| ssl.SSL_read(session, &buffer, @intCast(len)) else std.c.recv(fd, &buffer, len, 0);
                         if (count <= 0) return "the client stopped before sending what the capture holds";
                         const got = buffer[0..@intCast(count)];
                         if (!std.mem.eql(u8, got, bytes[seen..][0..got.len])) return "the client sent other bytes than the capture";
@@ -1002,6 +1015,9 @@ const Peer = struct {
         }
         self.failed_step = self.steps.len;
         var extra: [1]u8 = undefined;
+        if (secure) |session| {
+            if (ssl.SSL_pending(session) != 0) return "unexpected TLS data after QUIT";
+        }
         if (std.c.recv(fd, &extra, 1, 0) != 0) return "the client sent more than the capture holds";
         return null;
     }
@@ -1966,5 +1982,86 @@ test "login timeout advances only a pending TCP connect and stops at the last ad
             .greeting => try std.testing.expectError(error.DeadlineExceeded, connection.loginWaitFailed(error.DeadlineExceeded)),
         }
         if (case != .fallback) try std.testing.expectEqual(-1, connection.fd);
+    }
+}
+
+fn peerTlsContext() !*Peer.ssl.SSL_CTX {
+    const c = Peer.ssl;
+    const generator = c.EVP_PKEY_CTX_new_from_name(null, "EC", null) orelse return error.TlsSetupFailed;
+    defer c.EVP_PKEY_CTX_free(generator);
+    if (c.EVP_PKEY_keygen_init(generator) != 1 or c.EVP_PKEY_CTX_set_group_name(generator, "P-256") != 1) return error.TlsSetupFailed;
+    var key: ?*c.EVP_PKEY = null;
+    if (c.EVP_PKEY_generate(generator, &key) != 1) return error.TlsSetupFailed;
+    defer c.EVP_PKEY_free(key);
+    const cert = c.X509_new() orelse return error.TlsSetupFailed;
+    defer c.X509_free(cert);
+    if (c.X509_set_pubkey(cert, key) != 1 or
+        c.X509_time_adj_ex(c.X509_getm_notBefore(cert), -1, 0, null) == null or
+        c.X509_time_adj_ex(c.X509_getm_notAfter(cert), 1, 0, null) == null or
+        c.X509_sign(cert, key, c.EVP_sha256()) <= 0) return error.TlsSetupFailed;
+    const context = c.SSL_CTX_new(c.TLS_server_method()) orelse return error.TlsSetupFailed;
+    errdefer c.SSL_CTX_free(context);
+    if (c.SSL_CTX_use_certificate(context, cert) != 1 or c.SSL_CTX_use_PrivateKey(context, key) != 1) return error.TlsSetupFailed;
+    return context;
+}
+
+test "TLS backpressure resumes a batch and a streamed query without skipping or repeating bytes" {
+    const allocator = std.testing.allocator;
+    const context = try peerTlsContext();
+    defer Peer.ssl.SSL_CTX_free(context);
+    const greeting = mysql.cached_tcp.chunks[0][1];
+    var client = try mysql.Client.init(.{ .transport = .tcp_tls, .user = "rui", .password = mysql.cached_tcp.password, .database = "rui" });
+    var request: [mysql.send_buffer_min]u8 = undefined;
+    const request_len = (try client.read(greeting, &request)).event.?.start_tls;
+    var response: [mysql.send_buffer_min]u8 = undefined;
+    const response_len = (try client.read("", &response)).event.?.send;
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    for ([_]bool{ false, true }) |streamed| {
+        const len: usize = if (streamed) batch_bytes + 73123 else batch_bytes;
+        const packet = try allocator.alloc(u8, prefix_len + len);
+        defer allocator.free(packet);
+        std.mem.writeInt(u24, packet[0..3], @intCast(len + 1), .little);
+        packet[3] = 0;
+        packet[4] = 3;
+        const text = packet[prefix_len..];
+        for (text, 0..) |*byte, i| byte.* = @truncate(i ^ (i >> 8) ^ (i >> 16));
+        var release: std.Io.Event = .unset;
+        const steps = [_]Peer.Step{
+            .{ .send = greeting },                    .{ .expect = request[0..request_len] }, .{ .upgrade = context },
+            .{ .expect = response[0..response_len] }, .{ .send = &okPacket(3, 0, false) },    .{ .hold = &release },
+            .{ .expect = packet },                    .{ .send = &okPacket(1, 0, false) },    .{ .expect = &quit },
+        };
+        var port: u16 = undefined;
+        var peer = try Peer.tcp(&port, &steps);
+        const receive_window: c_int = 32768;
+        try std.testing.expectEqual(0, std.c.setsockopt(peer.listener, std.c.SOL.SOCKET, std.c.SO.RCVBUF, @ptrCast(&receive_window), @sizeOf(c_int)));
+        try peer.start();
+        defer peer.join() catch @panic("TLS peer failed");
+        defer release.set(std.testing.io);
+        var refusal: std.Io.Writer.Discarding = .init(&.{});
+        try connection.open(.{
+            .address = .{ .tcp_tls = .{ .host = "127.0.0.1", .port = port, .trust = .encrypted_only } },
+            .user = "rui",
+            .password = mysql.cached_tcp.password,
+            .database = "rui",
+            .deadline_ms = 10_000,
+        }, &refusal.writer);
+        defer connection.close();
+        const capacity: c_int = 8192;
+        try std.testing.expectEqual(0, std.c.setsockopt(connection.fd, std.c.SOL.SOCKET, std.c.SO.SNDBUF, @ptrCast(&capacity), @sizeOf(c_int)));
+        const writer = if (streamed) try connection.beginQuery(len) else connection.batch();
+        try writer.writeAll(text[0..batch_bytes]);
+        if (streamed) connection.startChunk() else try connection.startBatch();
+        try std.testing.expectEqual(Connection.Progress.writable, try connection.stepSend());
+        release.set(std.testing.io);
+        try connection.finishSend();
+        if (streamed) {
+            try writer.writeAll(text[batch_bytes..]);
+            connection.startChunk();
+            try connection.finishSend();
+        }
+        try std.testing.expect(try connection.next() == .ok);
+        try std.testing.expect(connection.isReady());
     }
 }
