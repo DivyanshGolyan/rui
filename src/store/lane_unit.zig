@@ -417,8 +417,8 @@ pub const Unit = struct {
             .pending => return false,
             .done => |outcome| u.group.outcome = outcome,
         };
-        if (executor.endGroup(u.group) and !lane.host.isFenced()) {
-            step.completion = .{ .accepted = .durable };
+        if (executor.endGroup(u.group)) {
+            step.completion = .{ .accepted = if (lane.host.isFenced()) .committed_but_fenced else .durable };
             if (step.began) if (step.after) |after| after(step);
         } else {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));

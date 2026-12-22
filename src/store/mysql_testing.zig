@@ -3707,12 +3707,20 @@ test "store.mysql independent lane admits four Sessions, reads two pages and pro
 
 test "store.mysql independent lane replies to preflight and waits for Message proof" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    try proveMessageOrder(null);
+    try proveMessageOrder(true);
+    try proveMessageOrder(false);
+}
+
+fn proveMessageOrder(loss_first: ?bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
+    defer storage.close() catch std.debug.assert(loss_first != null);
     const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "mailbox");
+    const other = try testing.configureTestSessionHomedOn(&storage, 0, store_core.compiled_lanes, "other");
+    const binding = try action_set.admitSetBash(&storage, &tmp, other.slice(), "sibling");
     const file = try tmp.dir.createFile(std.testing.io, "question", .{ .read = true });
     try file.writeStreamingAll(std.testing.io, "hello");
     try file.sync(std.testing.io);
@@ -3751,7 +3759,21 @@ test "store.mysql independent lane replies to preflight and waits for Message pr
     try std.testing.expect(unit.receive());
     while (unit.phase == .running) try std.testing.expect(!unit.advance());
     try std.testing.expect(!submission.loan.done.isSet());
-    try finishIndependent(&unit);
+    if (loss_first) |first| {
+        var sibling: LaneUnit = .{ .lane = &storage.lanes()[0] };
+        sibling.attach(wake.sender());
+        defer detachIndependent(&sibling);
+        engineOf(sibling.lane).mysql.state.testing_drop = .before_commit;
+        try sibling.settleAction(settleLaneItem(binding, "lost"));
+        if (!first) try finishIndependent(&unit);
+        while (!sibling.advance()) sibling.awaitForTesting();
+        try std.testing.expect(sibling.step.completion.lost() and storage.isFenced());
+        if (first) {
+            try std.testing.expect(!submission.loan.done.isSet());
+            try finishIndependent(&unit);
+        }
+        try std.testing.expect(if (first) unit.step.completion.accepted == .committed_but_fenced else unit.step.completion.accepted == .durable);
+    } else try finishIndependent(&unit);
     try submission.loan.result;
     try std.testing.expect(submission.loan.done.isSet() and reply == .accepted);
 }
