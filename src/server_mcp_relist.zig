@@ -72,6 +72,13 @@ pub const Relist = struct {
     pub fn enableLive(self: *Relist, io: std.Io, connections: *Connections) void {
         self.io = io;
         self.live = .init(self.allocator, io, connections, &self.servers);
+        for (self.servers.slice()) |server| self.guardSignIn(server);
+    }
+
+    fn guardSignIn(self: *Relist, server: *Server) void {
+        if (server.transport != .http) return;
+        const signed = server.transport.http.sign_in orelse return;
+        signed.state.scope_guard = .{ .mutex = &self.mutex, .io = self.io.? };
     }
 
     pub fn lock(self: *Relist) void {
@@ -117,6 +124,7 @@ pub const Relist = struct {
             if (self.capacity) |budget| try budget.acquire(use);
             errdefer if (self.capacity) |budget| budget.release(use);
             edit.target = try self.live.prepare(settings, index);
+            self.guardSignIn(edit.target.?);
             break;
         }
         errdefer if (edit.target) |server| self.dispose(server);
@@ -322,13 +330,25 @@ pub const Relist = struct {
 
     pub const Asked = struct { server: Name, generation: u64 };
 
-    pub fn signedIn(self: *Relist, url: []const u8) void {
+    pub fn requestedScope(self: *Relist, name: []const u8, url: []const u8) @import("mcp/auth_machine.zig").Scope {
+        self.lock();
+        defer self.unlock();
+        const server = self.servers.entries[self.servers.indexOf(name) orelse return .{}];
+        if (server.transport != .http or !server.transport.http.url.eql(url)) return .{};
+        const signed = server.transport.http.sign_in orelse return .{};
+        return signed.state.requested_scope;
+    }
+
+    pub fn signInChanged(self: *Relist, url: []const u8, change: enum { signed_in, signed_out }) void {
         self.lock();
         defer self.unlock();
         for (self.servers.slice(), 0..) |server, index| {
             if (server.transport != .http) continue;
             const target = &server.transport.http;
-            if (target.sign_in != null and target.url.eql(url)) _ = self.ask(index);
+            const signed = target.sign_in orelse continue;
+            if (!target.url.eql(url)) continue;
+            signed.state.requested_scope.len = 0;
+            if (change == .signed_in) _ = self.ask(index);
         }
     }
 
@@ -529,11 +549,11 @@ pub const Relist = struct {
 
     fn startList(self: *Relist, index: usize, now_ms: u64) error{ AuthenticationRequired, SignInLoadFailed }!?*offered.Pending {
         const server = self.servers.entries[index];
-        server.listing_generation = null;
+        server.listing_auth = null;
         const target: Listing.Target = switch (server.link()) {
             .http => switch (server.httpTarget() orelse return null) {
                 .ready => |ready| ready: {
-                    server.listing_generation = ready.generation;
+                    server.listing_auth = ready.auth;
                     break :ready .{ .http = ready.server };
                 },
                 .hold => return null,
@@ -565,7 +585,7 @@ pub const Relist = struct {
             },
             .failed, .authentication_required, .sign_in_load => .failed,
         };
-        server.reportRefusal(server.listing_generation, refusal);
+        if (server.listing_auth) |auth| auth.report(refusal);
         if (pending) |list| list.finish();
         self.rows[index].pending = null;
         self.rows[index].slot.end(outcome, now_ms);

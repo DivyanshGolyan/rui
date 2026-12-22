@@ -117,7 +117,7 @@ pub const Server = struct {
     fallback: ?*Server = null,
     next_retired: ?*Server = null,
     dynamic: bool = false,
-    listing_generation: ?u64 = null,
+    listing_auth: ?Authorization = null,
 
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
     timeout_ms: u64 = default_timeout_ms,
@@ -215,8 +215,19 @@ pub const Server = struct {
         }
     };
 
+    pub const Authorization = struct {
+        signed: *SignedIn,
+        generation: u64,
+
+        pub fn report(self: Authorization, refusal: ?server_mcp_auth.Refusal) void {
+            self.signed.refused(self.generation, refusal orelse return);
+        }
+    };
+
+    pub const Ready = struct { server: Transport.Server, auth: ?Authorization = null };
+
     pub const HttpTarget = union(enum) {
-        ready: struct { server: Transport.Server, generation: ?u64 = null },
+        ready: Ready,
         hold,
         sign_in: @import("mcp/auth_machine.zig").Reason,
         load_failed: anyerror,
@@ -245,17 +256,11 @@ pub const Server = struct {
             .none => .{ .ready = .{ .server = server } },
             .token => |token| ready: {
                 server.bearer_token = token.bytes;
-                break :ready .{ .ready = .{ .server = server, .generation = token.generation } };
+                break :ready .{ .ready = .{ .server = server, .auth = .{ .signed = signed, .generation = token.generation } } };
             },
             .hold => .hold,
             .refused => |reason| .{ .sign_in = reason },
         };
-    }
-
-    pub fn reportRefusal(self: *const Server, generation: ?u64, refusal: ?server_mcp_auth.Refusal) void {
-        const reason = refusal orelse return;
-        const used = generation orelse return;
-        self.transport.http.sign_in.?.refused(used, reason);
     }
 
     pub fn sendable(self: *const Server) ?Transport.Server {
@@ -742,7 +747,7 @@ fn checkSignInFile(failure: ?anyerror) !void {
 
     const before = server.httpTarget().?.ready;
     try std.testing.expectEqualStrings("", before.server.bearer_token);
-    try std.testing.expectEqual(@as(?u64, null), before.generation);
+    try std.testing.expect(before.auth == null);
 
     var record: auth_record.Record = .{ .generation = 0 };
     try record.resource.set("https://mcp.example.test/mcp");
@@ -776,9 +781,9 @@ fn checkSignInFile(failure: ?anyerror) !void {
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
     const after = server.httpTarget().?.ready;
     try std.testing.expectEqualStrings("access.one", after.server.bearer_token);
-    try std.testing.expectEqual(@as(?u64, 1), after.generation);
+    try std.testing.expectEqual(1, after.auth.?.generation);
 
-    signed.refused(after.generation.?, .unauthorized);
+    after.auth.?.report(.unauthorized);
     try std.testing.expectEqual(Server.HttpTarget{ .sign_in = .refused }, server.httpTarget().?);
     try std.testing.expectEqual(@as(?Transport.Server, null), server.sendable());
 }

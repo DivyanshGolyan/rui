@@ -108,11 +108,10 @@ test "a server's sign-in is stored privately under its URL's digest and changes 
         try std.testing.expectEqualStrings("access.one", stored.access_token.slice());
     }
 
-    _ = try change(file_path, scratch, 1, .{ .scope_requested = "write" }, 0);
     _ = try change(file_path, scratch, 1, .refresh_claimed, 0);
     try std.testing.expectError(error.Superseded, change(file_path, scratch, 1, .{ .refreshed = .{ .access_token = "access.two", .refresh_token = null, .expires_in = null, .scope = null } }, 0));
     try std.testing.expectError(error.RefreshRequiresSignIn, change(file_path, scratch, 2, .refresh_claimed, 0));
-    _ = try change(file_path, scratch, 2, .{ .refreshed = .{ .access_token = "access.two", .refresh_token = null, .expires_in = 60, .scope = "read" } }, 100);
+    _ = try change(file_path, scratch, 2, .{ .refreshed = .{ .access_token = "access.two", .refresh_token = null, .expires_in = 60, .scope = null } }, 100);
     {
         const stored = (try read(file_path, scratch)).?;
         try std.testing.expectEqual(@as(u64, 3), stored.generation);
@@ -120,44 +119,16 @@ test "a server's sign-in is stored privately under its URL's digest and changes 
         try std.testing.expectEqualStrings("access.two", stored.access_token.slice());
         try std.testing.expectEqualStrings("refresh-one", stored.refresh_token.slice());
         try std.testing.expectEqual(@as(i64, 160), stored.expires_at);
-        try std.testing.expectEqualStrings("read", stored.scope.slice());
-        try std.testing.expectEqualStrings("write", stored.required_scope.slice());
     }
 
-    _ = try change(file_path, scratch, 3, .refresh_claimed, 0);
-    _ = try change(file_path, scratch, 4, .refresh_rolled_back, 0);
-    try std.testing.expectEqualStrings("write", (try read(file_path, scratch)).?.required_scope.slice());
     var again = try testRecord("access.three");
     _ = try signIn(file_path, scratch, &again);
-    try std.testing.expectError(error.Superseded, change(file_path, scratch, 5, .{ .scope_requested = "stale" }, 0));
-    try std.testing.expectEqual(0, (try read(file_path, scratch)).?.required_scope.len);
-    _ = try change(file_path, scratch, 6, .{ .scope_requested = "write" }, 0);
-    _ = try change(file_path, scratch, 6, .signed_out, 0);
-    try std.testing.expectEqual(0, (try read(file_path, scratch)).?.required_scope.len);
+    try std.testing.expectEqual(@as(u64, 4), (try read(file_path, scratch)).?.generation);
+    _ = try change(file_path, scratch, 4, .signed_out, 0);
     try std.testing.expectEqual(@as(usize, 0), (try read(file_path, scratch)).?.access_token.len);
 
     var private = try tmp.dir.openDir(io, "private", .{});
     defer private.close(io);
     const file_stat = try private.statFile(io, std.fs.path.basename(file_path), .{});
     try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(file_stat.permissions.toMode() & 0o777)));
-}
-
-test "MCP requested scopes merge overlapping refusals from the same generation in either order" {
-    const scratch = try std.testing.allocator.create(Scratch);
-    defer std.testing.allocator.destroy(scratch);
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var directory: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var name: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const file_path = try path(try testDirectory(&tmp, &directory), "https://mcp.example.test/mcp", &name);
-    var fresh = try testRecord("access.one");
-    const scopes = [_][]const u8{ "read write", "write list" };
-    for ([_][]const u8{ "read write list", "write list read" }, 0..) |expected, i| {
-        _ = try signIn(file_path, scratch, &fresh);
-        _ = try change(file_path, scratch, fresh.generation, .{ .scope_requested = scopes[i] }, 0);
-        _ = try change(file_path, scratch, fresh.generation, .{ .scope_requested = scopes[1 - i] }, 0);
-        const full: [auth_record.max_scope_bytes]u8 = @splat('x');
-        try std.testing.expectError(error.InvalidRecord, change(file_path, scratch, fresh.generation, .{ .scope_requested = &full }, 0));
-        try std.testing.expectEqualStrings(expected, (try read(file_path, scratch)).?.required_scope.slice());
-    }
 }

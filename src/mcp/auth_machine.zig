@@ -12,6 +12,24 @@ pub const Phase = enum {
 
 pub const Refusal = union(enum) { unauthorized, insufficient_scope: ?[]const u8 };
 
+pub const Scope = @import("../bounded.zig").Bounded(auth_record.max_scope_bytes);
+
+pub fn mergeScopes(groups: []const []const u8) error{TooLong}!Scope {
+    var merged: Scope = .{};
+    var scopes: std.Io.Writer = .fixed(&merged.bytes);
+    for (groups) |group| {
+        var tokens = std.mem.tokenizeScalar(u8, group, ' ');
+        while (tokens.next()) |token| {
+            if (@import("../oauth/grant.zig").contains(scopes.buffered(), token)) continue;
+            if (scopes.end != 0) scopes.writeByte(' ') catch return error.TooLong;
+            scopes.writeAll(token) catch return error.TooLong;
+        }
+    }
+    for (scopes.buffered()) |byte| if (byte < 0x20 or byte > 0x7e) return error.TooLong;
+    merged.len = scopes.end;
+    return merged;
+}
+
 pub const Reason = enum { none, refused, expired, more_scope };
 
 pub const Slot = struct {

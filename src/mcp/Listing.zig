@@ -132,7 +132,7 @@ pub fn httpClient(self: *const Listing) ?*Transport {
 
 pub fn authRefusal(self: *const Listing) ?@import("auth_machine.zig").Refusal {
     if (!self.page_open or self.current != .http) return null;
-    return self.current.http.request.authRefusal(self.storage.request);
+    return self.current.http.request.authRefusal();
 }
 
 pub fn entries(self: *const Listing) []const Entry {

@@ -854,7 +854,7 @@ test "MCP HTTP sends every admitted request concurrently even when no reply arri
     const calls = 65;
     var connections = try runtime.Connections.initWithCapacity(gpa, io, settings, "/", null, hosts, calls);
     defer connections.deinit(gpa);
-    const server = connections.find("docs").?.sendable().?;
+    const server = connections.find("docs").?.httpTarget().?.ready;
     const requests = try gpa.alloc(Running, calls + runtime.Population.backgroundStreams(hosts.endpoints));
     defer gpa.free(requests);
     var count: usize = 0;

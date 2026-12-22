@@ -4,6 +4,7 @@ const Connection = @import("Connection.zig");
 const reply = @import("reply.zig");
 const Call = @import("Call.zig");
 const post = @import("post.zig");
+const Server = @import("../server_mcp_settings.zig").Server;
 const Transport = @import("Transport.zig");
 const result_text = @import("result_text.zig");
 const output_retention = @import("../output_retention.zig");
@@ -15,7 +16,7 @@ const AnswerCapture = @import("AnswerCapture.zig");
 pub const window_bytes = @import("http").read_buffer_bytes;
 const request_margin = 32 * 1024;
 
-pub const Target = union(enum) { http: Transport.Server, stdio: *Connection };
+pub const Target = union(enum) { http: Server.Ready, stdio: *Connection };
 
 pub const Request = union(enum) {
     call: struct {
@@ -59,6 +60,7 @@ const State = union(enum) {
 };
 
 channel: union(enum) { http: Call, stdio: Ticket } = undefined,
+auth: ?Server.Authorization = null,
 received: ?Connection.OwnedReply = null,
 capture: ?AnswerCapture = null,
 gpa: Allocator,
@@ -108,7 +110,9 @@ fn open(self: *Running, input: Input) error{OutOfMemory}!void {
         },
     };
     switch (input.target) {
-        .http => |server| {
+        .http => |target| {
+            self.auth = target.auth;
+            const server = target.server;
             const payload_bytes = switch (input.request) {
                 .call => |call| call.arguments.len,
                 .task => |task| task.task_id.len,
@@ -159,7 +163,10 @@ fn allocateHttp(self: *Running, storage: ?AnswerCapture.Storage, payload_bytes: 
 fn transition(self: *Running, event: State.Event) void {
     const next = State.next(self.state, event);
     if (self.state == .active and next != .active) switch (self.channel) {
-        .http => |*http| http.deinit(),
+        .http => |*http| {
+            if (self.auth) |auth| auth.report(http.current.authRefusal());
+            http.deinit();
+        },
         .stdio => |stream| stream.connection.discard(stream.id, self.observed_ms),
     };
     self.state = next;
@@ -281,8 +288,7 @@ fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExt
         .truncated => .{ .truncated = answer },
         .oversized => .{ .oversized = answer },
     };
-    const refusal = if (self.channel == .http) self.channel.http.current.authRefusal(self.request) else null;
-    return self.finish(.{ .answer = .{ .server_name = self.server_name, .ended = ending, .auth_refusal = refusal } });
+    return self.finishAnswer(ending);
 }
 
 fn finishAnswer(self: *Running, ending: result_text.Ending) Step {
@@ -347,7 +353,7 @@ fn freeTransport(transport: *Transport) void {
 
 fn testInput(transport: *Transport, port: u16) Input {
     return .{
-        .target = .{ .http = transport.testingServer(port, "t") catch unreachable },
+        .target = .{ .http = .{ .server = transport.testingServer(port, "t") catch unreachable } },
         .client = .{ .name = "rui", .version = "test" },
         .request = .{ .call = .{
             .name = "search",
@@ -687,7 +693,6 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
                 transport.wait(10);
             } else return error.NoHead;
             const answer = running.poll(running.deadlineMs()).?;
-            try std.testing.expectEqualStrings("write", answer.auth_refusal.?.insufficient_scope.?);
             const ended = answer.ended;
             try std.testing.expectEqual(if (case == .poll) result_text.Code.indeterminate else result_text.Code.failed, result_text.classify(ended));
             const partial = if (case == .poll) ended.outcome.task_lost.refused else ended.truncated;

@@ -69,19 +69,13 @@ pub fn requestSent(self: *const Request) bool {
     return self.exchange.requestSent();
 }
 
-pub fn authRefusal(self: *const Request, storage: []u8) ?@import("auth_machine.zig").Refusal {
+pub fn authRefusal(self: *const Request) ?@import("auth_machine.zig").Refusal {
     if (self.reading != .failed) return null;
     if (self.reading.failed == 401) return .unauthorized;
     if (self.reading.failed != 403) return null;
     const challenge = self.challenge orelse return null;
     if (challenge.refusal != .insufficient_scope) return null;
-    if (challenge.scope) |scope| {
-        if (scope.len <= storage.len) {
-            @memcpy(storage[0..scope.len], scope);
-            return .{ .insufficient_scope = storage[0..scope.len] };
-        }
-    }
-    return .{ .insufficient_scope = null };
+    return .{ .insufficient_scope = challenge.scope };
 }
 
 pub fn answerEvidence(self: *const Request, extent: reply.Extent) reply.Answer {

@@ -54,7 +54,10 @@ pub fn afterRefusedChange(err: anyerror, step: Step) Lost {
 }
 
 pub fn ended(event: auth_record.Event, loaded: auth_machine.Loaded) auth_machine.Ended {
-    return if (event == .refreshed) .{ .refreshed = loaded } else .{ .unsent = loaded };
+    return switch (event) {
+        .refreshed => .{ .refreshed = loaded },
+        .refresh_claimed, .refresh_rolled_back, .signed_in, .signed_out => .{ .unsent = loaded },
+    };
 }
 
 test "a refresh settles by what reached the token endpoint and what it answered" {
@@ -117,6 +120,6 @@ test "only a refreshed settlement ends refreshed" {
     const loaded: auth_machine.Loaded = .{ .generation = 3, .state = .ready, .expires_at = 60, .has_refresh_token = true, .refreshed = true };
     const tokens: grant.Tokens = .{ .access_token = "a", .refresh_token = null, .expires_in = null, .scope = null };
     try std.testing.expectEqual(auth_machine.Ended{ .refreshed = loaded }, ended(.{ .refreshed = tokens }, loaded));
-    for ([_]auth_record.Event{ .{ .scope_requested = "write" }, .refresh_rolled_back, .refresh_claimed, .signed_out, .{ .signed_in = tokens } }) |event|
+    for ([_]auth_record.Event{ .refresh_rolled_back, .refresh_claimed, .signed_out, .{ .signed_in = tokens } }) |event|
         try std.testing.expectEqual(auth_machine.Ended{ .unsent = loaded }, ended(event, loaded));
 }

@@ -37,7 +37,6 @@ fn answerCode(code: reply.Code) Code {
 pub const Ended = struct {
     server_name: []const u8,
     ended: Ending,
-    auth_refusal: ?auth_machine.Refusal = null,
 };
 
 const JsonFingerprint = struct {
