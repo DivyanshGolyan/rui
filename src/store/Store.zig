@@ -2861,8 +2861,8 @@ pub const Store = struct {
         captures: agents_md_domain.Saving,
         pub fn init(slot: *ActionUnit, self: *Store, item: ActionSettleItem) !void {
             try item.result.value.save(&slot.saving);
-            slot.captures = .{ .candidates = item.result.agents_md, .unshown_bytes = 0 };
-            slot.t = .{ .input = .{
+            slot.captures = .{ .candidates = item.result.agents_md };
+            slot.t = .{ .unshown_bytes = 0, .input = .{
                 .binding = item.binding,
                 .code = item.code,
                 .evidence = item.result.evidence,
