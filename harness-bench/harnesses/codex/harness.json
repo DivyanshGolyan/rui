@@ -1,0 +1,9 @@
+{"version": 1, "name": "codex-app-server", "wire": "openai-responses",
+ "transport": {"tls": true, "http2": true, "max_streams": 100},
+ "route": "/responses",
+ "tools": {
+  "shell": {"name": "exec_command", "arguments": "{\"cmd\":${command},\"login\":false,\"yield_time_ms\":30000,\"max_output_tokens\":20000}", "result_contains": "Process exited with code 0"},
+  "read": {"name": "exec_command", "arguments": "{\"cmd\":\"cat ${path|raw}\",\"login\":false,\"yield_time_ms\":30000,\"max_output_tokens\":20000}", "result_contains": "Process exited with code 0"},
+  "edit": {"name": "exec_command", "arguments": "{\"cmd\":\"sed -i 's/${old|raw}/${new|raw}/' ${path|raw}\",\"login\":false,\"yield_time_ms\":30000,\"max_output_tokens\":20000}", "result_contains": "Process exited with code 0"}},
+ "aux": [],
+ "users": "line"}

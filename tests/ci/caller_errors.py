@@ -3,11 +3,9 @@
 
 Inventory only src/cli.zig, src/cli_args.zig, src/cli_grammar.zig, src/client.zig,
 src/preferences.zig, the host_start.zig compatibility shell and root-level src/caller_*.zig. The same predicate selects
-candidate coverage and trusted bootstrap sources. Pending can only shrink from
-the trusted origin/main merge base; before that tuple existed, bootstrap from
-those trusted CLI sources and the pinned Zig standard library, never from the
-candidate's pending names. After rollout only the trusted tuple's names that
-occur in the trusted CLI inventory remain eligible.
+candidate coverage and trusted sources. Pending can only shrink from the trusted
+origin/main merge base: only the trusted tuple's names that occur in the trusted
+CLI inventory remain eligible.
 
 Closed error sets are also checked by caller_error.of at compile time. Errors
 from other owners that widen to anyerror remain internal_unexpected, exit 1
@@ -218,74 +216,25 @@ def git(root, *args):
     return subprocess.check_output(["git", "-C", str(root), *args], text=True, stderr=subprocess.PIPE).strip()
 
 
-def trusted_pending(root, base):
-    if not git(root, "ls-tree", "--name-only", base, "--", CATALOG):
-        return None
-    return pending_names(git(root, "show", f"{base}:{CATALOG}"))
-
-
-def needs_bootstrap(root=ROOT):
-    return trusted_pending(root, git(root, "merge-base", "HEAD", "origin/main")) is None
-
-
-def zig_setting(source, name):
-    tokens = [token.text for token in lex(source)]
-    values = [tokens[i + 2] for i in range(len(tokens) - 2)
-              if tokens[i:i + 2] == [name, "="]]
-    if len(values) != 1 or not values[0].startswith('"'):
-        raise ValueError(f"expected one literal Zig {name}")
-    return json.loads(values[0])
-
-
-def toolchain_version(setup_source):
-    versions = set(re.findall(r"(?m)^\s*archive=zig-\S+?-(\d+\.\d+\.\d+[^\s]*)\s*$", setup_source))
-    if len(versions) != 1:
-        raise ValueError("expected one exact Zig release in the trusted setup action")
-    return versions.pop()
-
-
-def standard_names(expected_version, environment=None):
-    if environment is None:
-        environment = subprocess.check_output(["zig", "env"], text=True, stderr=subprocess.PIPE)
-    version = zig_setting(environment, "version")
-    if version != expected_version:
-        raise ValueError(f"bootstrap needs pinned Zig {expected_version}, found {version}")
-    std = Path(zig_setting(environment, "std_dir"))
-    paths = sorted(std.rglob("*.zig"))
-    if not paths:
-        raise ValueError(f"bootstrap found no Zig std sources in {std}")
-    return {name for path in paths for name, _ in error_sites(production(lex(path.read_text())))}
-
-
-def allowance_growth(root=ROOT, bootstrap_names=None):
+def allowance_growth(root=ROOT):
     base = git(root, "merge-base", "HEAD", "origin/main")
     paths = git(root, "ls-tree", "-r", "--name-only", base, "--", "src").splitlines()
     trusted = (git(root, "show", f"{base}:{path}") for path in paths if inventory_path(path))
     inventory = {name for source in trusted for name, _ in error_sites(production(lex(source)))}
-    before = trusted_pending(root, base)
+    before = pending_names(git(root, "show", f"{base}:{CATALOG}")) if CATALOG in paths else None
     if before is None:
-        before = inventory
-        if bootstrap_names is None:
-            version = toolchain_version(git(root, "show", f"{base}:.github/actions/setup/action.yml"))
-            bootstrap_names = standard_names(version)
-        before |= set(bootstrap_names)
-    else:
-        before &= inventory
+        raise ValueError(f"merge base {base} has no {CATALOG} pending tuple to compare against; "
+                         "rebase onto current origin/main")
     current = pending_names((root / CATALOG).read_text())
     if current is None:
         raise ValueError("caller_error.zig: missing pending tuple")
     return [f"{CATALOG}: pending error {name} exceeds the trusted allowance"
-            for name in sorted(current - before)]
+            for name in sorted(current - (before & inventory))]
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bootstrap-needed", action="store_true", help="print whether trusted main predates pending")
-    args = parser.parse_args()
+    argparse.ArgumentParser(description=__doc__).parse_args()
     try:
-        if args.bootstrap_needed:
-            print(str(needs_bootstrap()).lower())
-            return 0
         failures = check(read_sources()) + allowance_growth()
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
         print(f"Caller error gate failed: {error}", file=sys.stderr)

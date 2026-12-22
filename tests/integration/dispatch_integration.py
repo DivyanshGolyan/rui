@@ -3117,10 +3117,15 @@ def main(mode="all", correlation_case="all"):
         endpoints[concurrent_endpoint] = concurrent_thread
         concurrent_thread.start()
         concurrent_store = state / "concurrent-failed-responses"
-        concurrent_host = start_host(
-            concurrent_store, f"http://127.0.0.1:{concurrent_endpoint.server_port}/responses", call_ceiling=500,
-        )
-        processes.append(concurrent_host)
+
+        def start_concurrent_host():
+            host = start_host(
+                concurrent_store, f"http://127.0.0.1:{concurrent_endpoint.server_port}/responses", call_ceiling=500,
+            )
+            processes.append(host)
+            return host
+
+        concurrent_host = start_concurrent_host()
         concurrent_sessions = {}
         for text in (*concurrent_bodies, "succeed"):
             concurrent_sessions[text] = configure(state, concurrent_store, f"{text}-config", None, "gpt-6-sol")
@@ -3175,6 +3180,9 @@ def main(mode="all", correlation_case="all"):
         assert (recovered["request_id"], recovered_body) == ("after-fault", later_bodies["after-fault"]), recovered
         assert recovered["operation"] == saved_failures("concurrent-1")["operation"], recovered
 
+        stop_host(concurrent_host)
+        processes.remove(concurrent_host)
+        concurrent_host = start_concurrent_host()
         message(state, concurrent_store, "metadata-blocked-message", concurrent_sessions["concurrent-1"], "metadata-blocked")
         wait_for(lambda: len(concurrent_endpoint.requests) == 8, "metadata request awaiting response")
         metadata_operation = saved_failures("concurrent-1")["operation"]

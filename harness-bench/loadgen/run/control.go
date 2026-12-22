@@ -54,6 +54,10 @@ type (
 		Type   string `json:"type"`
 		Agents int    `json:"agents"`
 	}
+	seedingMsg struct {
+		Type  string `json:"type"`
+		Turns int    `json:"turns"`
+	}
 	startedMsg struct {
 		Type    string `json:"type"`
 		StartNs int64  `json:"start_ns"`

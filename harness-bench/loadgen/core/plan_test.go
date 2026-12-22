@@ -118,7 +118,7 @@ func TestLoadPlanRejects(t *testing.T) {
 		{"header is not closed", `{"version":1,`, lines(row0, row1, row2), "unexpected end of JSON input"},
 		{"header unknown key", edit(validHeader, `"reply_line":"reply "}`, `"reply_line":"reply ","extra":1}`), lines(row0, row1, row2), "unknown field"},
 		{"header missing reply_line", edit(validHeader, `,"reply_line":"reply "`, ``), lines(row0, row1, row2), `missing key "reply_line"`},
-		{"version 2", edit(validHeader, `"version":1`, `"version":2`), lines(row0, row1, row2), "version 2 is not 1"},
+		{"version 3", edit(validHeader, `"version":1`, `"version":3`), lines(row0, row1, row2), "version 3 is not 1 or 2"},
 		{"profile empty", edit(validHeader, `"profile":"rui"`, `"profile":""`), lines(row0, row1, row2), "profile is empty"},
 		{"agents 0", edit(validHeader, `"agents":2`, `"agents":0`), lines(row0, row1, row2), "agents must be at least 1"},
 		{"reply_line empty", edit(validHeader, `"reply_line":"reply "`, `"reply_line":""`), lines(row0, row1, row2), "reply_line is empty"},
@@ -127,7 +127,7 @@ func TestLoadPlanRejects(t *testing.T) {
 		{"reply_line delete", edit(validHeader, `"reply_line":"reply "`, `"reply_line":"abc\u007fdef"`), lines(row0, row1, row2), "reply_line must be printable ASCII"},
 		{"turn_timeout_ns 0", edit(validHeader, `"turn_timeout_ns":600000000000`, `"turn_timeout_ns":0`), lines(row0, row1, row2), "turn_timeout_ns must be positive"},
 		{"drain_ns negative", edit(validHeader, `"drain_ns":0`, `"drain_ns":-1`), lines(row0, row1, row2), "must not be negative"},
-		{"mode burst", edit(validHeader, `"mode":"fixed"`, `"mode":"burst"`), lines(row0, row1, row2), `mode "burst" is not timed or fixed`},
+		{"mode burst", edit(validHeader, `"mode":"fixed"`, `"mode":"burst"`), lines(row0, row1, row2), `mode "burst" is not timed, fixed or levels`},
 		{"fixed with window", edit(validHeader, `"window_ns":0`, `"window_ns":5`), lines(row0, row1, row2), "fixed plans need"},
 		{"timed without cutoff", timedNoCutoff, lines(row0, row1, row2), "timed plans need window_ns and cutoff_reply_bytes above 0"},
 		{"timed without window", timedNoWindow, lines(row0, row1, row2), "timed plans need window_ns and cutoff_reply_bytes above 0"},
@@ -188,6 +188,164 @@ func TestLoadPlanRejects(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), c.want) {
 				t.Errorf("error = %q, want it to contain %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestLoadPlanHeaderVersion(t *testing.T) {
+	v2 := edit(validHeader, `"version":1`, `"version":2,"trailer":"immediate","history_turns_parallel":1`)
+	tests := []struct {
+		name, header, err string
+	}{
+		{"version 2", v2, ""},
+		{"version 2 without trailer", edit(v2, `"trailer":"immediate",`, ""), `missing key "trailer"`},
+		{"version 2 without parallel", edit(v2, `,"history_turns_parallel":1`, ""), `missing key "history_turns_parallel"`},
+		{"version 2 parallel 0", edit(v2, `"history_turns_parallel":1`, `"history_turns_parallel":0`), "at least 1"},
+		{"version 1 with parallel", edit(validHeader, `"version":1`, `"version":1,"history_turns_parallel":1`), "needs version 2"},
+		{"version 2 other trailer", edit(v2, "immediate", "later"), "is not immediate"},
+		{"version 1 with trailer", edit(validHeader, `"version":1`, `"version":1,"trailer":"immediate"`), "needs version 2"},
+		{"version 1 with null trailer", edit(validHeader, `"version":1`, `"version":1,"trailer":null`), "needs version 2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proven := edit(row0, `"output_bytes":3`, `"output_bytes":3,"proof":"A-1"`)
+			_, err := LoadPlan(writePlanFiles(t, tt.header, lines(proven, row1, row2)))
+			switch {
+			case tt.err == "" && err != nil:
+				t.Fatal(err)
+			case tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)):
+				t.Fatalf("err = %v, want it to contain %q", err, tt.err)
+			}
+		})
+	}
+}
+
+func TestLoadPlanProof(t *testing.T) {
+	v2 := edit(validHeader, `"version":1`, `"version":2,"trailer":"immediate","history_turns_parallel":1`)
+	withProof := func(row, proof string) string {
+		return edit(row, `"output_bytes":3`, `"output_bytes":3,"proof":`+proof)
+	}
+	second := `{"agent":1,"turn":0,"call":0,"offset_ns":0,"prompt":"p1","first_ns":1,"finish_ns":1,"reply_bytes":7,"action":` + shellAction + `}`
+	answer := `{"agent":1,"turn":0,"call":1,"first_ns":1,"finish_ns":1,"reply_bytes":7,"action":null}`
+	two := func(a, b string) string { return lines(a, row1, b, answer) }
+	first := withProof(row0, `"A-1"`)
+	tests := []struct {
+		name, header, rows, err string
+	}{
+		{"unique", v2, two(first, withProof(second, `"A-2"`)), ""},
+		{"same file read twice", v2, two(edit(first, `"kind":"shell"`, `"kind":"read"`), edit(withProof(second, `"A-1"`), `"kind":"shell"`, `"kind":"read"`)), ""},
+		{"duplicate", v2, two(first, withProof(second, `"A-1"`)), `duplicate proof "A-1"`},
+		{"shell without", v2, two(first, second), "a shell action needs a proof"},
+		{"read without", v2, lines(edit(row0, `"kind":"shell"`, `"kind":"read"`), row1, row2), "a read action needs a proof"},
+		{"other kind without", v2, lines(edit(row0, `"kind":"shell"`, `"kind":"edit"`), row1, row2), ""},
+		{"empty", v2, lines(withProof(row0, `""`), row1, row2), "proof is empty"},
+		{"not a string", v2, lines(withProof(row0, `3`), row1, row2), "action proof"},
+		{"null", v2, lines(withProof(row0, `null`), row1, row2), `missing key "proof"`},
+		{"version 1 ignores it", validHeader, lines(withProof(row0, `""`), row1, row2), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := writePlanFiles(t, tt.header, tt.rows)
+			p, err := LoadPlan(dir)
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("err = %v, want it to contain %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := ""
+			if p.Header.Version == 2 && (tt.name == "unique" || tt.name == "same file read twice") {
+				want = "A-1"
+			}
+			if got := p.Agents[0][0].Action.Proof; got != want {
+				t.Fatalf("proof %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestLoadPlanHistory(t *testing.T) {
+	v2 := edit(edit(validHeader, `"version":1`, `"version":2,"trailer":"immediate","history_turns_parallel":1`), `"agents":2`, `"agents":1`)
+	const (
+		h0    = `{"agent":0,"turn":0,"call":0,"history":true,"prompt":"h0","first_ns":1,"finish_ns":2,"reply_bytes":1,"action":null}`
+		h1    = `{"agent":0,"turn":1,"call":0,"history":true,"prompt":"h1","first_ns":1,"finish_ns":2,"reply_bytes":1,"action":null}`
+		timed = `{"agent":0,"turn":2,"call":0,"offset_ns":7,"prompt":"t","first_ns":1,"finish_ns":2,"reply_bytes":1,"action":null}`
+		call1 = `{"agent":0,"turn":0,"call":1,"history":true,"first_ns":1,"finish_ns":2,"reply_bytes":1,"action":null}`
+	)
+	proven := edit(shellAction, `"output_bytes":3`, `"output_bytes":3,"proof":"A-1"`)
+	tests := []struct {
+		name, header, rows, err string
+	}{
+		{"history then timed", v2, lines(h0, h1, timed), ""},
+		{"offset on a history row", v2, lines(edit(h0, `"history":true`, `"history":true,"offset_ns":0`), h1, timed), "offset_ns is only allowed"},
+		{"no offset on the first timed row", v2, lines(h0, h1, edit(timed, `"offset_ns":7,`, "")), "offset_ns is required"},
+		{"history with a tool", v2, lines(edit(h0, `"action":null`, `"action":`+proven), h1, timed), "single call with action null"},
+		{"history second call", v2, lines(h0, call1, timed), "single call with action null"},
+		{"history after a timed turn", v2, lines(edit(h0, `"history":true`, `"offset_ns":0`), h1, timed), "history turns come first"},
+		{"history only", v2, lines(h0, h1), "no turn after its history"},
+		{"history only before another agent", edit(v2, `"agents":1`, `"agents":2`), lines(h0, row2), "no turn after its history"},
+		{"version 1", edit(validHeader, `"agents":2`, `"agents":1`), lines(h0, h1, timed), `"history" needs version 2`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := LoadPlan(writePlanFiles(t, tt.header, tt.rows))
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("err = %v, want it to contain %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows := p.Agents[0]; p.HistoryTurns() != 2 || !rows[1].History || rows[2].History || rows[2].OffsetNs != 7 {
+				t.Fatalf("rows = %+v", rows)
+			}
+		})
+	}
+}
+
+func TestLoadPlanKeepsSeed(t *testing.T) {
+	header := edit(validHeader, `"version":1,`, `"version":1,"seed":"s",`)
+	p, err := LoadPlan(writePlanFiles(t, header, lines(row0, row1, row2)))
+	if err != nil {
+		t.Fatalf("LoadPlan: %v", err)
+	}
+	if string(p.Header.Seed) != `"s"` {
+		t.Errorf("seed = %s", p.Header.Seed)
+	}
+}
+
+func TestLoadPlanLevels(t *testing.T) {
+	good := `{"version":2,"profile":"rui","agents":2,"mode":"levels","levels":[1,2],"settle_ns":0,"window_ns":10,"min_calls":1,"max_window_ns":20,"turn_timeout_ns":1,"drain_ns":0,"cutoff_reply_bytes":1,"reply_line":"r","trailer":"immediate","history_turns_parallel":1}`
+	plain := edit(row0, shellAction, "null")
+	rows := lines(plain, row2)
+	tests := []struct {
+		name, header, rows, err string
+	}{
+		{"valid", good, rows, ""},
+		{"version 1", edit(edit(good, `"version":2`, `"version":1`), `,"trailer":"immediate","history_turns_parallel":1`, ""), rows, "needs version 2"},
+		{"version 2 timed", edit(edit(edit(validHeader, `"version":1`, `"version":2,"trailer":"immediate","history_turns_parallel":1`), `"mode":"fixed"`, `"mode":"timed"`), `"window_ns":0`, `"window_ns":1`), rows, "not timed"},
+		{"warmup", edit(good, `"settle_ns":0`, `"settle_ns":0,"warmup_ns":0`), rows, `no key "warmup_ns"`},
+		{"no settle", edit(good, `"settle_ns":0,`, ""), rows, `missing key "settle_ns"`},
+		{"levels outside levels mode", edit(validHeader, `"mode":"fixed"`, `"mode":"fixed","levels":[2]`), rows, "needs mode levels"},
+		{"last level short", edit(good, `[1,2]`, `[1]`), rows, "end with agents"},
+		{"not increasing", edit(good, `[1,2]`, `[2,2]`), rows, "increasing"},
+		{"max below window", edit(good, `"max_window_ns":20`, `"max_window_ns":9`), rows, "max_window_ns"},
+		{"events per second", good, lines(plain, edit(row2, `"finish_ns":1`, `"events_per_s":1`)), "needs finish_ns"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := LoadPlan(writePlanFiles(t, tt.header, tt.rows))
+			switch {
+			case tt.err == "" && err != nil:
+				t.Fatal(err)
+			case tt.err != "" && (err == nil || !strings.Contains(err.Error(), tt.err)):
+				t.Fatalf("err = %v, want it to contain %q", err, tt.err)
 			}
 		})
 	}

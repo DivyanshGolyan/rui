@@ -1,0 +1,438 @@
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bench import report, run, sample
+
+BROKEN = '''import json, os, socket, subprocess, sys
+
+config = json.load(open(sys.argv[-1]))
+when, pidfile = sys.argv[1], sys.argv[2]
+left = subprocess.Popen(['sleep', '600'], start_new_session=True, stdout=subprocess.DEVNULL)
+open(pidfile, 'w').write(str(left.pid))
+if when == 'before-ready':
+    sys.exit(5)
+server = socket.socket(socket.AF_UNIX)
+server.bind(config['socket'])
+server.listen()
+print('{"type":"ready"}', flush=True)
+conn, _ = server.accept()
+for line in conn.makefile():
+    message = json.loads(line)
+    if message['type'] != 'open':
+        sys.exit(7)
+    conn.sendall((json.dumps({'type': 'opened', 'agent': message['agent']}) + '\\n').encode())
+'''
+
+
+def broken_harness(directory, when):
+    directory.mkdir()
+    (directory / 'adapter.py').write_text(BROKEN)
+    (directory / 'manifest.json').write_text(json.dumps({
+        'name': 'broken', 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
+        'version_command': ['echo', 'broken 1'],
+        'adapter': ['python3', '{harness}/adapter.py', when, str(directory / 'left.pid')],
+        'build': None, 'persistence': 'none', 'settings': []}))
+    return str(directory)
+
+
+class PiecesTest(unittest.TestCase):
+    def test_placeholders_are_filled_or_named(self):
+        self.assertEqual(run.fill(['{rui}', '--x={a}', '{"b":1}'], {'rui': '/r', 'a': ''}),
+                         ['/r', '--x=', '{"b":1}'])
+        with self.assertRaisesRegex(run.UsageError, '--set codex='):
+            run.fill(['{codex}'], {})
+
+    def test_the_filesystem_is_the_deepest_mount_holding_the_path(self):
+        mounts = ('20 1 8:1 / / rw - ext4 /dev/a rw\n'
+                  '21 20 0:5 / /data rw shared:1 - btrfs /dev/b rw\n'
+                  '22 21 0:6 / /data/fast rw - tmpfs tmpfs rw\n')
+        for path, kind in (('/var', 'ext4'), ('/data/x', 'btrfs'), ('/data/fast', 'tmpfs'), ('/database', 'ext4')):
+            with self.subTest(path=path):
+                self.assertEqual(run.filesystem(path, mounts), kind)
+
+    def test_wrong_and_missing_files_are_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / 'agent-0').mkdir()
+            (work / 'agent-0/a').write_text('one\nrest\n')
+            expected = {(0, 'a'): 'one', (1, 'a'): 'one'}
+            self.assertEqual(run.wrong_files(work, expected), ['agent-1/a'])
+
+
+class RollupTest(unittest.TestCase):
+    def test_a_kernel_that_cannot_tell_own_memory_apart_is_refused(self):
+        head = '00400000-7ffd0000 ---p 00000000 00:00 0    [rollup]\nPss: 5 kB\n'
+        run.check_rollup(f'{head}Pss_Anon: 2 kB\nPss_Shmem: 0 kB\n')
+        for text, named in ((f'{head}Pss_Shmem: 0 kB\n', 'lacks Pss_Anon;'),
+                            (f'{head}Pss_Anon: 2 kB\n', 'lacks Pss_Shmem;'), (None, 'is missing')):
+            with self.subTest(named), self.assertRaisesRegex(run.UsageError, named):
+                run.check_rollup(text)
+
+
+class MemoryTest(unittest.TestCase):
+    def test_sums_are_peaks_of_one_sample_and_per_agent_excludes_commands_and_cache(self):
+        def row(adapter, harness, commands):
+            return {'memory_current': 5000, 'memory_peak': 9000,
+                    'own_bytes_by_group': {'adapter': adapter, 'harness': harness, 'commands': commands}}
+
+        cases = (
+            ('no samples', [], (0, 0, 0, 0)),
+            ('commands and cache are not the harness', [row(10, 30, 700)], (9000, 740, 40, 20)),
+            ('peaks of different samples are not added', [row(50, 1, 0), row(1, 60, 0), row(1, 1, 500)],
+             (9000, 502, 61, 30)),
+        )
+        for name, rows, expected in cases:
+            with self.subTest(name):
+                found = run.memory_of(rows, 2, 0)
+                self.assertEqual(tuple(found[key] for key in
+                                       ('peak_bytes', 'own_bytes', 'harness_bytes', 'per_agent_bytes')), expected)
+
+
+class Stub:
+    oom_kills = 0
+
+    def send(self, **message):
+        pass
+
+    def sample(self, label):
+        pass
+
+    def wait(self, timeout):
+        return 0
+
+
+class DrainTest(unittest.TestCase):
+    def test_only_a_harness_fault_during_drain_or_seal_fails_the_last_level(self):
+        def said(kind, **fields):
+            return 'loadgen', {'type': kind, **fields}
+
+        exited, died = ('loadgen', None), ('adapter-exit', 7)
+        drained = said('drained')
+        invalid, failed = ('invalid', None, None), ('fail', 3, 'correct')
+        cases = (
+            ('generator exits in drain', [exited], 0, invalid),
+            ('generator exits in seal', [drained, exited], 0, invalid),
+            ('bad ledger', [drained, said('failed', phase='ledger')], 0, invalid),
+            ('the adapter sees the generator exit first', [died, exited], 0, invalid),
+            ('the adapter sees a bad ledger first', [died, said('failed', phase='ledger')], 0, invalid),
+            ('adapter exits in drain', [died, said('failed', phase='runner')], 0, failed),
+            ('turns never end', [said('failed', phase='drain')], 0, failed),
+            ('out of memory as the generator exits', [exited], 1, ('fail', 3, 'memory')),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'adapter.pid').write_text('1')
+            for name, events, kills, expected in cases:
+                with self.subTest(name):
+                    session = run.Run('none', root, root, {'agents': 3, 'drain_ns': 0}, {}, {}, None)
+                    session.loadgen = session.adapter = session.sampler = Stub()
+                    for event in events:
+                        session.events.put(event)
+                    levels = [{'agents': agents, 'outcome': 'pass', 'failed': [], 'reasons': []}
+                              for agents in (2, 3)]
+                    run.after_close(levels, run.drain(session), kills)
+                    result = run.concluded(levels, [], [2, 3])
+                    self.assertEqual((result['outcome'], result['broke_at'], result['broke_rule']), expected)
+
+
+class FailingSampler(Stub):
+    def __init__(self, mark, oom_kills):
+        self.mark, self.kills, self.rows, self.failed = mark, oom_kills, [], False
+
+    def sample(self, label):
+        self.failed = self.failed or label == self.mark
+        if self.failed:
+            self.oom_kills = self.kills
+            raise sample.Failed('sampling failed')
+
+    def timing_started(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+class SamplingTest(unittest.TestCase):
+    def setUp(self):
+        LevelsTest.setUp(self)
+
+    def test_a_reading_that_fails_makes_the_run_invalid_unless_the_kernel_killed_for_memory(self):
+        lost = 'turn: level 0 turn lost'
+        cases = (
+            ('while a level plays and again at its closing sample', OK, 'begin', ['sampling failed']),
+            ('at the closing sample after a harness failure', [{'die': 'failed'}], 'broke', [lost, 'sampling failed']),
+            ('in drain after a passed level', OK, 'drained', ['sampling failed']),
+        )
+        for name, level, mark, reasons in cases:
+            for kills in (0, 1):
+                with self.subTest(name, kills=kills):
+                    shutil.rmtree(self.root / 'out', ignore_errors=True)
+                    sampler = FailingSampler(mark, kills)
+                    with mock.patch.object(sample, 'Sampler', lambda *args: sampler), \
+                            mock.patch.object(run, 'SETTLE_EXIT_S', 0):
+                        result = LevelsTest.played(self, [level])
+                    expected = ('invalid', None, reasons)
+                    if kills:
+                        expected = ('fail', 'memory', [*reasons, 'the kernel killed 1 process(es) for memory'])
+                    self.assertEqual((result['outcome'], result['broke_rule'], result['reasons']), expected)
+
+
+class LateKillTest(unittest.TestCase):
+    def test_a_kill_reported_late_replaces_only_a_broken_or_invalid_answer(self):
+        cases = (
+            ('lost reply and a kill', 'fail', ['correct'], 1, ('fail', ['memory'])),
+            ('invalid and a kill', 'invalid', [], 1, ('fail', ['memory'])),
+            ('slow and a kill', 'fail', ['delay'], 1, ('fail', ['delay'])),
+            ('passed and a kill', 'pass', [], 1, ('fail', ['memory'])),
+            ('lost reply without a kill', 'fail', ['correct'], 0, ('fail', ['correct'])),
+        )
+        for name, outcome, failed, kills, expected in cases:
+            with self.subTest(name):
+                level = {'agents': 2, 'outcome': outcome, 'failed': failed, 'reasons': ['why']}
+                run.after_close([level], None, kills)
+                self.assertEqual((level['outcome'], level['failed']), expected)
+                self.assertEqual('why' in level['reasons'], outcome != 'pass')
+
+    def test_only_slurm_lines_report_a_kill(self):
+        cases = (
+            ('[2026-12-22T07:52:54.875] error: Detected 2 oom_kill events in StepId=821.0. '
+             'Some of the step tasks have been OOM Killed.', True),
+            ('srun: error: gossypium: task 0: Out Of Memory', True),
+            ('Error: tool said out of memory, expecting an oom_kill event', False),
+        )
+        for line, expected in cases:
+            with self.subTest(line):
+                self.assertEqual(run.slurm_oom(f'started\n{line}\n'), expected)
+
+
+STAND_IN = '''#!/usr/bin/env python3
+import json, socket, sys
+from pathlib import Path
+
+args = dict(zip(sys.argv[2::2], sys.argv[3::2]))
+plan, out = Path(args['--plan']), Path(args['--out'])
+header = json.loads((plan / 'plan.json').read_text())
+script = json.loads((Path(__file__).parent / 'script.json').read_text())
+(out / 'levels').mkdir(parents=True)
+NS = 10 ** 9
+
+
+def say(**message):
+    print(json.dumps(message), flush=True)
+
+
+def fail(reason):
+    (out / 'run.json').write_text(json.dumps({'status': 'failed'}))
+    say(type='failed', phase='turn', level=level, reason=reason)
+    sys.exit(1)
+
+
+def measure():
+    attempt = script['levels'][level][min(tries, len(script['levels'][level]) - 1)]
+    begin = (level * 10 + tries + 1) * 100 * NS
+    say(type='measuring', level=level, begin_ns=begin)
+    if attempt.get('die') == 'failed':
+        fail('turn lost')
+    if attempt.get('die') == 'adapter':
+        users.sendall(b'{"type":"die"}\\n')
+        sys.stdin.readline()
+        fail('aborted')
+    agents = header['levels'][level]
+    slow = attempt.get('delay_s', 0)
+    rows = [{'agent': agent, 'turn': 0, 'call': 0, 'kind': 'shell', 'sleep_ns': 0, 'sent_ns': begin + NS,
+             'next_received_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
+    name = f'levels/{level}-{tries}.ndjson'
+    (out / name).write_text(''.join(json.dumps(row) + '\\n' for row in rows))
+    health = {'verdict': 'valid', 'reasons': []}
+    if attempt.get('late'):
+        health = {'verdict': 'invalid', 'reasons': ['frame late']}
+    say(type='measured', level=level, agents=agents, begin_ns=begin, end_ns=begin + 40 * NS,
+        calls=attempt.get('calls', 100), ideal_calls=100, rows=name, health=health)
+
+
+say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null')
+users = socket.socket(socket.AF_UNIX)
+level = tries = 0
+for line in sys.stdin:
+    message = json.loads(line)
+    kind = message['type']
+    if kind == 'attach':
+        users.connect(message['users']['socket'])
+        say(type='prepared')
+        continue
+    if kind in ('next', 'repeat'):
+        level, tries = level + (kind == 'next'), tries + 1 if kind == 'repeat' else 0
+    if kind in ('go', 'next'):
+        say(type='level', level=level, agents=header['levels'][level])
+    if kind in ('go', 'next', 'repeat'):
+        measure()
+    if kind == 'stop':
+        if script.get('stuck'):
+            fail('turns never ended')
+        say(type='drained', at_ns=1)
+    if kind == 'seal':
+        steps = [json.loads(row) for row in (plan / 'steps.ndjson').read_text().splitlines()]
+        edit = next(row for row in steps if row['action'] and row['action']['kind'] == 'edit')
+        claimed = [{'agent': edit['agent'], 'turn': edit['turn'], 'call': edit['call'], 'kind': 'edit',
+                    'proof': 'verified'}] if script.get('claims_an_edit') else []
+        (out / 'calls.ndjson').write_text(''.join(json.dumps(row) + '\\n' for row in claimed))
+        (out / 'run.json').write_text(json.dumps({'status': 'ok'}))
+        users.sendall(b'{"type":"close"}\\n')
+        say(type='finished')
+        break
+'''
+
+IDLE = '''import json, socket, sys
+
+config = json.load(open(sys.argv[-1]))
+server = socket.socket(socket.AF_UNIX)
+server.bind(config['socket'])
+server.listen()
+print('{"type":"ready"}', flush=True)
+conn, _ = server.accept()
+for line in conn.makefile():
+    sys.exit(7 if json.loads(line)['type'] == 'die' else 0)
+'''
+
+OK = [{}]
+
+
+class LevelsTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        (self.root / 'bin').mkdir()
+        (self.root / 'bin/loadgen').write_text(STAND_IN)
+        (self.root / 'bin/loadgen').chmod(0o755)
+        harness = self.root / 'idle'
+        harness.mkdir()
+        (harness / 'adapter.py').write_text(IDLE)
+        (harness / 'manifest.json').write_text(json.dumps({
+            'name': 'idle', 'profile': str(run.ROOT / 'loadgen/harness/null.json'),
+            'version_command': ['echo', 'idle 1'], 'adapter': ['python3', '{harness}/adapter.py'],
+            'build': None, 'persistence': 'none', 'settings': []}))
+        self.harness = str(harness)
+
+    def played(self, levels, **script):
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': levels, **script}))
+        said = []
+        result = run.run(self.harness, [2, 3, 4][:len(levels)], 'round-1-a', 'none', self.root / 'out',
+                         bin_dir=self.root / 'bin', say=said.append)
+        self.assertEqual(len(said), len(result['levels']))
+        return result
+
+    def test_every_level_passes_and_the_files_are_checked(self):
+        result = self.played([OK, OK, OK])
+        self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['files_checked']),
+                         ('pass', 4, None, True))
+        self.assertEqual([level['agents'] for level in result['levels']], [2, 3, 4])
+        level = result['levels'][0]
+        self.assertGreater(level['memory']['peak_bytes'], 0)
+        self.assertEqual(set(level['memory']['own_bytes_by_group']), {'adapter', 'harness', 'commands'})
+        self.assertIn('total', level['cpu_ms_per_call'])
+        self.assertFalse((self.root / 'out/state').exists())
+
+    def test_the_first_failing_level_ends_the_run(self):
+        for change, rule in (({'calls': 50}, 'throughput'), ({'delay_s': 3}, 'delay')):
+            with self.subTest(rule=rule):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([OK, [change], OK])
+                self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
+                                 ('fail', 2, 3, rule))
+                self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']),
+                                 (2, True, 0))
+
+    def test_a_late_generator_repeats_the_level_once(self):
+        result = self.played([OK, [{'late': True}, {}]])
+        self.assertEqual((result['outcome'], result['passed'], result['levels'][1]['invalid_attempts']),
+                         ('pass', 3, [['frame late']]))
+        shutil.rmtree(self.root / 'out')
+        result = self.played([OK, [{'late': True}], OK])
+        self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['invalid_at']),
+                         ('invalid', 2, None, 3))
+        self.assertTrue(result['files_checked'])
+
+    def test_a_failure_or_a_dead_adapter_fails_its_level_and_keeps_the_earlier_ones(self):
+        for die, reason in (('failed', 'turn lost'), ('adapter', 'adapter exited with code 7')):
+            with self.subTest(die=die):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                result = self.played([OK, [{'die': die}]])
+                self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
+                                 ('fail', 2, 3, 'correct'))
+                self.assertIn(reason, result['reasons'][0])
+                self.assertFalse(result['files_checked'])
+
+    def test_a_harness_that_cannot_drain_has_unchecked_files(self):
+        result = self.played([OK, [{'calls': 1}]], stuck=True)
+        self.assertEqual((result['passed'], result['broke_rule'], result['files_checked']), (2, 'throughput', False))
+        self.assertIn('turns never ended', result['drain_error'])
+        shutil.rmtree(self.root / 'out')
+        result = self.played([OK, OK], stuck=True)
+        self.assertEqual((result['outcome'], result['passed'], result['broke_at']), ('fail', 2, 3))
+
+    def test_wrong_files_fail_the_whole_run(self):
+        result = self.played([OK, OK], claims_an_edit=True)
+        self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['files_wrong']),
+                         ('fail', 0, 'correct', True))
+
+    def test_the_commands_keep_one_directory_and_resume_from_it(self):
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK, [{'calls': 1}]]}))
+        options = dict(bin_dir=self.root / 'bin', say=lambda line: None)
+        directory = self.root / 'climb'
+        report.find(self.harness, 'none', directory, start=2, top=3, **options)
+        with self.assertRaisesRegex(run.UsageError, 'holds results'):
+            report.confirm('null', 'none', directory, 'round-1-a', **options)
+        self.assertEqual([one['seed'] for one in report.results(directory)], ['round-1-find'])
+        report.find(self.harness, 'none', directory, start=2, top=3, **options)
+        self.assertEqual(len(report.results(directory)), 1)
+        self.assertIn('idle score=None (seed round-1-a has no finished confirm run)', report.summary(directory))
+
+    def test_a_result_of_another_format_is_refused(self):
+        for name, result in (('missing', {}), ('different', {'format': run.RESULT_FORMAT + 1})):
+            with self.subTest(name):
+                path = self.root / name / 'result.json'
+                path.parent.mkdir()
+                path.write_text(json.dumps(result))
+                with self.assertRaisesRegex(run.UsageError, f'{path} was written by another version'):
+                    report.results(path.parent)
+
+
+@unittest.skipUnless(shutil.which('go'), 'go builds the load generator')
+class EndToEndTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temporary.name)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def played(self, harness, name):
+        return run.run(harness, [2, 3], 'round-1-a', 'none', self.root / name, bin_dir=self.root / 'bin',
+                       timing={'settle': 1, 'window': 5, 'min_calls': 1, 'max_window': 20})
+
+    def test_the_null_harness_passes_every_level(self):
+        result = self.played('null', 'null')
+        self.assertEqual((result['outcome'], result['passed'], result['reasons'], result['adapter_exit']),
+                         ('pass', 3, [], 0))
+        self.assertTrue(result['files_checked'])
+        self.assertFalse(result['official'])
+        self.assertFalse((self.root / 'null/state').exists())
+        self.assertTrue((self.root / 'null/ledger/calls.ndjson').exists())
+
+    def test_an_adapter_that_dies_fails_the_level_and_leaves_nothing_running(self):
+        for when, stage in (('before-ready', 'start'), ('on-submit', 'level 0')):
+            with self.subTest(when=when):
+                harness = broken_harness(self.root / f'harness-{when}', when)
+                result = self.played(harness, when)
+                self.assertEqual((result['outcome'], result['passed'], result['broke_rule'], result['stage_reached']),
+                                 ('fail', 0, 'correct', stage))
+                self.assertIn('adapter exited with code', ' '.join(result['reasons']))
+                left = int((Path(harness) / 'left.pid').read_text())
+                self.assertFalse(Path(f'/proc/{left}').exists())

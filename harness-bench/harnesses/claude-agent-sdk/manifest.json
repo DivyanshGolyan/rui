@@ -1,0 +1,16 @@
+{"name": "claude-agent-sdk",
+ "version_command": ["{adapter}", "--version"],
+ "adapter": ["{adapter}", "--mode", "{mode}"],
+ "build": [["sh", "build.sh", "{adapter}", "{harness}"], "."],
+ "defaults": {"mode": "persistent"},
+ "harness_programs": ["claude"],
+ "persistence": "Claude Code appends each session to a JSONL transcript under CLAUDE_CONFIG_DIR on local disk. --set mode=resume ends the process after every turn and resumes the transcript for the next.",
+ "settings": [
+  {"setting": "mode persistent: one streaming-input query, and so one claude process, per agent", "why": "The hosting guide's long-running pattern, for continuous chat traffic, maps each active session to a long-lived query and its subprocess."},
+  {"setting": "permissionMode bypassPermissions, allowDangerouslySkipPermissions, IS_SANDBOX=1 when root", "why": "Commands run without approval or sandbox, as the rules require."},
+  {"setting": "tools [Bash, Read, Edit]", "why": "The plan's three tools."},
+  {"setting": "settingSources [], CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, own HOME and CLAUDE_CONFIG_DIR", "why": "The hosting guide's isolation settings; no settings or memory from the machine."},
+  {"setting": "systemPrompt preset claude_code", "why": "Anthropic's prompt for coding agents; the SDK default is minimal."},
+  {"setting": "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, DISABLE_TELEMETRY, DISABLE_ERROR_REPORTING, DISABLE_AUTOUPDATER", "why": "No request leaves the machine."},
+  {"setting": "NODE_EXTRA_CA_CERTS set to ca_file", "why": "The fake model has its own certificate."},
+  {"setting": "CLAUDE_CODE_MAX_RETRIES=0, CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK=1", "why": "A retry would be an unplanned model call."}]}

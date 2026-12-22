@@ -453,7 +453,7 @@ const Progress = struct {
             .refusal => |range| self.item(.{ .refusal = range }),
             .call => |entry| self.call(entry),
             .indexed => |entry| if (self.open != .none) .{ .close = self.ending() } else .{ .indexed = entry },
-            .finish => if (self.open != .none) .{ .close = self.ending() } else .nothing,
+            .finish => |reason| if (self.open == .none) .nothing else .{ .close = if (reason == .length) .quote else self.ending() },
         };
     }
 
@@ -1009,13 +1009,14 @@ fn completed(scan: *const Scan, at: *codec_abi.At) anyerror!Verdict {
         .refusal = .policy,
         .report = .{ .code = .{ .escape = .json_string_v1, .start = finish_range.start, .length = finish_range.length }, .message = null },
     } };
-    if (std.mem.eql(u8, word, "length")) return failure(.incomplete_provider_output);
-    if (!std.mem.eql(u8, word, "stop") and !std.mem.eql(u8, word, "tool_calls")) return failure(.unsupported_response_status);
+    const ending: codec_abi.Ending = if (std.mem.eql(u8, word, "length")) .length_limit else .whole;
+    if (ending == .whole and !std.mem.eql(u8, word, "stop") and !std.mem.eql(u8, word, "tool_calls")) return failure(.unsupported_response_status);
     const id = try scan.value(.id).string();
     if (id.length == 0) return reasonError(.empty_provider_identity);
     const model = try scan.value(.model).string();
     const usage = (try scan.value(.usage).once()) orelse return reasonError(.missing_provider_field);
     return .{ .completed = .{
+        .ending = ending,
         .check = null,
         .response_id = id,
         .served_model = if (model.length == 0) null else model,
@@ -1164,6 +1165,7 @@ fn encodeSteps(encoder: *Encoder, steps: []const Step, out: *std.Io.Writer) !voi
         for (pieces.slice()) |piece| switch (piece) {
             .literal => |bytes| try out.writeAll(bytes),
             .content => |content| try out.writeAll(one.strings[content.handle]),
+            .object => |handle| try out.writeAll(one.strings[handle]),
             .base64 => |handle| {
                 var buffer: [64]u8 = undefined;
                 try out.writeAll(std.base64.standard.Encoder.encode(&buffer, one.strings[handle]));
@@ -1638,7 +1640,7 @@ test "CC-8 each document interprets to its item, completion or failure" {
         .{ .document = completedText("tool_calls", "{\"prompt_tokens\":3,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":null}}"), .want = .{ .completed = .{ .uncached = 3, .cache_read = 0, .cache_write = 0, .output = 2 } } },
         .{ .document = completedText("stop", "{\"prompt_tokens\":3,\"completion_tokens\":null,\"prompt_tokens_details\":{\"cached_tokens\":null}}"), .want = .{ .completed = null } },
         .{ .document = completedText("stop", "null"), .want = .absent },
-        .{ .document = completedText("length", "null"), .want = .{ .failed = .{ .reason = .incomplete_provider_output } } },
+        .{ .document = completedText("length", "null"), .want = .absent },
         .{ .document = completedText("content_filter", "null"), .want = .{ .failed = .{ .reason = .reported_provider_failure, .refusal = .policy } } },
         .{ .document = completedText("other", "null"), .want = .{ .failed = .{ .reason = .unsupported_response_status } } },
         .{ .document = invalid(.invalid_provider_index), .want = .{ .failed = .{ .reason = .invalid_provider_index } } },
