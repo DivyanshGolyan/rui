@@ -3,7 +3,7 @@ EXTENDS Naturals
 
 CONSTANTS Lanes, Responses, ToolLanes,
           BreakLaunch, BreakTool, BreakReply, BreakAck, BreakConsume,
-          BreakStop, BreakMessage, BreakReplay, BreakSibling, BreakGate,
+          BreakStop, BreakMessage, BreakReplay, BreakSibling, BreakGate, BreakHandoff,
           BreakLimit, BreakProgress
 
 VARIABLES lane, blocked, fenced
@@ -61,7 +61,8 @@ ClientInput(i, l) ==
     /\ \E kind \in {"stop", "message"} : Update(i, [l EXCEPT !.input = kind])
 
 Handoff(i, l) ==
-    /\ blocked = {} /\ l.permit
+    /\ l.permit
+    /\ BreakHandoff \/ blocked = {}
     /\ l.unit = "proved" \/ (l.unit = "sent" /\ IF i \in ToolLanes THEN BreakTool ELSE BreakLaunch)
     /\ l.input # "stop" \/ BreakStop
     /\ l.input # "message" \/ BreakMessage
@@ -130,6 +131,10 @@ KeepLiveWork == \A i \in Lanes : lane[i].starts > 0 => lane[i].live
 NoAmbiguousReplay == \A i \in Lanes : lane[i].unit = "writing" => ~lane[i].pending /\ lane[i].seq = 0
 AllLossesCovered == blocked = {i \in Lanes : lane[i].connection # "up"}
 GroupLimit == \A i \in Lanes : lane[i].width <= 16
+
+StartAllowed ==
+    [][(\E i \in Lanes : lane'[i].starts > lane[i].starts) =>
+       (~fenced /\ \A j \in Lanes : lane[j].connection = "up")]_vars
 
 HealthyProgress == \A i \in Lanes :
     (lane[i].connection = "up" /\ ~lane[i].replied) ~>

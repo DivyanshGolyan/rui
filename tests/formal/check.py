@@ -84,6 +84,7 @@ MUTATIONS = (
     (RECOVERY, "BreakReplay", "Recovery.cfg", "NoAmbiguousReplay"),
     (RECOVERY, "BreakSibling", "Recovery.cfg", "KeepLiveWork"),
     (RECOVERY, "BreakGate", "Recovery.cfg", "AllLossesCovered"),
+    (RECOVERY, "BreakHandoff", "Recovery.cfg", "StartAllowed"),
     (RECOVERY, "BreakLimit", "FullGroup.cfg", "GroupLimit"),
     (RECOVERY, "BreakProgress", "Recovery.cfg", "a temporal property"),
     (OWNERSHIP, "BreakFenceEpoch", "AdvisoryLock.cfg", "OnlyLatestOwnerWrites"),
@@ -159,7 +160,7 @@ def run(spec, config, invariants, *, jar, switch=None, properties=True):
              spec.name],
             capture_output=True, text=True, cwd=scratch, timeout=600)
     output = result.stdout + result.stderr
-    broken = re.search(r"Invariant (\w+) is violated", output)
+    broken = re.search(r"(?:Invariant|Action property) (\w+) is violated", output)
     if broken:
         return broken.group(1), output
     if "Temporal properties were violated" in output:
