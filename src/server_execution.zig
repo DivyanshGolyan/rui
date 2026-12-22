@@ -375,6 +375,15 @@ const BashLaneMemory = struct {
         return if (lane == 0) &memory.base else &memory.mapped[lane - 1].?.lane;
     }
 
+    fn indexOf(memory: *BashLaneMemory, input: *store_module.ActionExecutionInput) u8 {
+        if (input == &memory.base.input) return 0;
+        for (memory.mapped, 1..) |mapped, i| {
+            const held = mapped orelse continue;
+            if (input == &held.lane.input) return @intCast(i);
+        }
+        unreachable;
+    }
+
     fn head(memory: *BashLaneMemory, lane: u8) ?*store_module.ArgumentsHead {
         return if (lane == 0) memory.base_head else &memory.mapped[lane - 1].?.arguments_head;
     }
@@ -440,9 +449,15 @@ const BashLaneUses = struct {
     }
 };
 
-fn freeBashLanes(run: *Run, into: *[store_module.cohort_max]u8) []u8 {
+fn freeBashLanes(run: *Run, memory: *BashLaneMemory, into: *[store_module.cohort_max]u8) []u8 {
     var found = BashLaneUses.of(run);
     for (run.homes) |home| {
+        if (!home.unit.idle()) for (home.unit.retained.members()) |*member| {
+            if (member.* != .model) continue;
+            const offer = member.model.input.bash orelse continue;
+            found.uses[found.len] = .{ .lane = memory.indexOf(offer.out), .stage = .parked };
+            found.len += 1;
+        };
         const buffer = home.buffer orelse continue;
         found.uses[found.len] = .{ .lane = buffer, .stage = .parked };
         found.len += 1;
@@ -451,7 +466,7 @@ fn freeBashLanes(run: *Run, into: *[store_module.cohort_max]u8) []u8 {
 }
 
 fn reservedBashLanes(run: *Run, workspace: *Workspace, wanted: usize, into: *[store_module.cohort_max]u8) []u8 {
-    return reserveLanes(&workspace.bash_lanes, freeBashLanes(run, into), wanted);
+    return reserveLanes(&workspace.bash_lanes, freeBashLanes(run, &workspace.bash_lanes, into), wanted);
 }
 
 fn reserveLanes(memory: anytype, free: []u8, wanted: usize) []u8 {
@@ -962,21 +977,62 @@ test {
     _ = independent;
 }
 
+const SettlementLoan = union(enum) {
+    model: ?SettleEntry,
+    action: struct { slot: usize, result: *tool_result.Result, arena: std.heap.ArenaAllocator },
+
+    fn finish(loan: *SettlementLoan, native: *NativeTurn, completed: store_module.LaneUnit.Result, lost: bool, draining: bool) !void {
+        const run = native.run;
+        switch (completed) {
+            .model => |*model| {
+                const entry = &loan.model.?;
+                const binding = model.binding;
+                std.debug.assert(std.meta.eql(binding, run.slots.at(entry.slot).provider.owner.binding));
+                const outcome = model.result;
+                if (lost or draining) {
+                    if (entry.bash) |token| run.slots.giveBack(&.{token});
+                    entry.scratch.closeSettling();
+                    run.slots.release(run.slots.at(entry.slot), &run.shared);
+                    if (lost) return error.StoreFenced;
+                    return;
+                }
+                finishSettled(run, native.workspace, entry, outcome);
+                _ = try outcome;
+            },
+            .action => |*a| {
+                const slot = run.slots.at(loan.action.slot);
+                std.debug.assert(std.meta.eql(a.binding, slot.bash.attempt.binding));
+                defer loan.action.arena.deinit();
+                defer loan.action.result.destroy();
+                const settled = a.result;
+                loan.action.result.settleRetention(if (settled) |resolved| resolved.kept else |_| false);
+                run.shared.probes.traceAction("bash_result_returned", a.binding);
+                closeBashDelivery(run, slot);
+                _ = try settled;
+            },
+            else => unreachable,
+        }
+    }
+};
+
 const LaneLink = struct {
     unit: store_module.LaneUnit,
     ready: std.DoublyLinkedList = .{},
     buffer: ?u8 = null,
 };
 
+fn canGroup(occupied: usize, free: usize, used: u64, limit: u64) bool {
+    return occupied > 1 and free != 0 and used < limit;
+}
+
 const Home = struct {
     link: LaneLink,
+    loans: [store_module.LaneUnit.Group.capacity]SettlementLoan = undefined,
     scratch: *LaneScratch,
-    pending: ?SettleEntry = null,
     round: ?LaneRound = null,
     prep: store_module.ModelAdmissionPreparation = .{},
     tokens: AdmissionLanes = undefined,
     bash: ?struct { token: execution.CustodyToken, buffer: u8 } = null,
-    delivery: struct { slot: usize, result: *tool_result.Result, arena: std.heap.ArenaAllocator } = undefined,
     rotation: independent.Rotation = .{},
     prefer_message: bool = true,
 
@@ -1065,33 +1121,59 @@ const Home = struct {
         return true;
     }
 
+    fn advanceUnit(home: *Home, native: *NativeTurn, sweep: *independent.Sweep) !void {
+        const unit = &home.link.unit;
+        if (unit.idle()) return;
+        const run = native.run;
+        const more = canGroup(run.slots.status().occupied, run.slots.freeSlots(), run.execution.facts().scratch_used_bytes, run.settings.limits.request_scratch_limit_bytes);
+        const started = switch (unit.continuation(more)) {
+            .advance => false,
+            .mutation => unit.receive(),
+            .completion => try home.complete(native),
+        };
+        if (started) {
+            sweep.note(true);
+            sweep.pending(unit);
+            return;
+        }
+        if (!unit.advanceGrouped(more)) return sweep.pending(unit);
+        sweep.note(true);
+        try home.finish(native, false);
+    }
+
     fn complete(home: *Home, native: *NativeTurn) !bool {
-        const node = home.link.ready.popFirst() orelse return false;
+        const node = home.link.ready.first orelse return false;
         const item: *Slots.Completed = @fieldParentPtr("node", node);
         const run = native.run;
         const slot = run.slots.at(item.slot);
         std.debug.assert(run.slots.indexOf(slot) == item.slot);
-        if (slot.* == .bash) return home.settleBash(native, slot);
+        const unit = &home.link.unit;
+        const loan = &home.loans[if (unit.held()) unit.retained.members().len else 0];
+        if (slot.* == .bash) {
+            _ = home.link.ready.popFirst();
+            return home.settleBash(native, slot, loan);
+        }
+        const scratch = freeSettlement(native.workspace, run.shared.probes.fails(.lane_scratch_map)) orelse return false;
+        _ = home.link.ready.popFirst();
         const completion = slot.provider.completion.?;
         std.debug.assert(completion.transfer == &slot.provider.transfer);
         const binding = slot.provider.owner.binding;
         slot.provider.completion = null;
-        completeTransfer(run, native.workspace, slot, completion, &home.pending);
-        const entry = if (home.pending) |*entry| entry else return error.UnsupportedMultiLaneModelOutcome;
+        loan.* = .{ .model = null };
+        completeTransfer(run, native.workspace, slot, completion, scratch, &loan.model);
+        const entry = if (loan.model) |*entry| entry else return error.UnsupportedMultiLaneModelOutcome;
         const output = settleItemOf(run, native.workspace, entry);
         std.debug.assert(std.meta.eql(binding, output.binding));
         errdefer {
             if (entry.bash) |token| run.slots.giveBack(&.{token});
             entry.scratch.closeSettling();
             run.slots.release(slot, &run.shared);
-            home.pending = null;
         }
         _ = try home.link.unit.submit(.{ .model = output });
-        if (entry.bash != null) home.link.buffer = entry.bash_lane;
         return true;
     }
 
-    fn settleBash(home: *Home, native: *NativeTurn, slot: *ExecutionSlot) !bool {
+    fn settleBash(home: *Home, native: *NativeTurn, slot: *ExecutionSlot, loan: *SettlementLoan) !bool {
         const run = native.run;
         const active = &slot.bash;
         const binding = active.attempt.binding;
@@ -1103,9 +1185,9 @@ const Home = struct {
         var parked = false;
         defer if (!parked) result.destroy();
         const saved = materializeBashResult(run, slot, result) orelse return true;
-        home.delivery = .{ .slot = active.attempt.token.index, .result = result, .arena = .init(run.shared.allocator) };
-        defer if (!parked) home.delivery.arena.deinit();
-        const reached = reachedAgentsMd(run, home.delivery.arena.allocator(), active.execution.session.slice(), &active.execution.named);
+        loan.* = .{ .action = .{ .slot = active.attempt.token.index, .result = result, .arena = .init(run.shared.allocator) } };
+        defer if (!parked) loan.action.arena.deinit();
+        const reached = reachedAgentsMd(run, loan.action.arena.allocator(), active.execution.session.slice(), &active.execution.named);
         errdefer {
             result.settleRetention(false);
             closeBashDelivery(run, slot);
@@ -1125,6 +1207,18 @@ const Home = struct {
         const run = native.run;
         const unit = &home.link.unit;
         const lane = unit.lane;
+        if (unit.retained.members().len != 0) {
+            var failure: ?anyerror = null;
+            for (unit.retained.members(), 0..) |*member, i| {
+                if (member.* == .message) continue;
+                home.loans[i].finish(native, member.result(), unit.lost(), draining) catch |err| {
+                    if (failure == null) failure = err;
+                };
+            }
+            if (unit.lost()) return error.StoreFenced;
+            if (failure) |err| return err;
+            return;
+        }
         const completed = unit.completion();
         switch (completed) {
             .client => return,
@@ -1156,40 +1250,12 @@ const Home = struct {
                 run.shared.probes.traceOperation("model_page_end", round.owner.binding);
                 if (!draining) round.progress = round.preparation.proceed();
             },
-            .model => |*model| {
-                home.link.buffer = null;
-                const entry = &home.pending.?;
-                const binding = model.binding;
-                std.debug.assert(std.meta.eql(binding, run.slots.at(entry.slot).provider.owner.binding));
-                const outcome = model.result;
-                if (lost or draining) {
-                    if (entry.bash) |token| run.slots.giveBack(&.{token});
-                    entry.scratch.closeSettling();
-                    run.slots.release(run.slots.at(entry.slot), &run.shared);
-                    home.pending = null;
-                    if (lost) return error.StoreFenced;
-                    return;
-                }
-                finishSettled(run, native.workspace, entry, outcome);
-                home.pending = null;
-                _ = try outcome;
-            },
+            .model, .action => unreachable,
             .bash => |bash_answer| {
                 const held = home.bash.?;
                 home.bash = null;
                 home.link.buffer = null;
                 if (try action_attempt.attachSettled(native.attempts, held.token, bash_labels, bash_answer)) |attempt| queueBashAttempt(run, native.workspace, held.buffer, attempt);
-            },
-            .action => |*a| {
-                const slot = run.slots.at(home.delivery.slot);
-                std.debug.assert(std.meta.eql(a.binding, slot.bash.attempt.binding));
-                defer home.delivery.arena.deinit();
-                defer home.delivery.result.destroy();
-                const settled = a.result;
-                home.delivery.result.settleRetention(if (settled) |resolved| resolved.kept else |_| false);
-                run.shared.probes.traceAction("bash_result_returned", a.binding);
-                closeBashDelivery(run, slot);
-                _ = try settled;
             },
         }
         if (lost) return error.StoreFenced;
@@ -1207,6 +1273,9 @@ fn collectCompletions(native: *NativeTurn) !bool {
         const active = &slot.provider;
         const home = run.homeOf(&active.owner.binding.session);
         std.debug.assert(active.completion == null);
+        if (completion.outcome == .transport_finished and completion.outcome.transport_finished.disposition == .success) {
+            if (active.transfer.routedTurn()) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
+        }
         active.completion = completion;
         active.completed = .{ .slot = active.owner.token.index };
         home.ready.append(&active.completed.node);
@@ -1243,6 +1312,7 @@ fn drainHomes(native: *NativeTurn, homes: []Home) void {
 fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane) !void {
     const run = native.run;
     const lifecycle = run.shared.lifecycle;
+    native.workspace.lane0.idle();
     const homes = try run.shared.allocator.alloc(Home, owned.len);
     var links: [store_module.max_lanes]*LaneLink = undefined;
     for (homes, owned, 0..) |*home, *lane, i| {
@@ -1273,7 +1343,7 @@ fn dispatchHomes(native: *NativeTurn, homes: []Home) !void {
         const first = rotation.next(homes.len);
         for (0..homes.len) |offset| {
             const home = &homes[(first + offset) % homes.len];
-            if (sweep.resumeUnit(&home.link.unit)) try home.finish(native, false);
+            try home.advanceUnit(native, &sweep);
         }
         if (run.shared.store.isFenced()) return error.StoreFenced;
         sweep.note(native.advanceDurableLaunches());
@@ -1998,7 +2068,7 @@ const HeapRelease = struct {
 
 fn completeTransferNow(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, completion: provider.Completion) void {
     var pending: ?SettleEntry = null;
-    completeTransfer(run, workspace, slot, completion, &pending);
+    completeTransfer(run, workspace, slot, completion, null, &pending);
     if (pending) |*entry| {
         const item = settleItemOf(run, workspace, entry);
         finishSettled(run, workspace, entry, settleSuccess(run.shared.store, item));
@@ -2982,7 +3052,7 @@ fn advanceBashPreparation(run: *Run, workspace: *Workspace) bool {
     while (walk.next()) |slot| progressed = advanceBashLane(run, workspace, slot) or progressed;
     if (run.shared.lifecycle.launchAllowed()) startOldestBash(run, workspace);
     var free: [store_module.cohort_max]u8 = undefined;
-    workspace.bash_lanes.release(freeBashLanes(run, &free));
+    workspace.bash_lanes.release(freeBashLanes(run, &workspace.bash_lanes, &free));
     return progressed;
 }
 
@@ -4124,6 +4194,7 @@ fn completeTransfer(
     workspace: *Workspace,
     slot: *ExecutionSlot,
     completion: provider.Completion,
+    scratch: ?u8,
     pending: *?SettleEntry,
 ) void {
     const active = &slot.provider;
@@ -4149,7 +4220,7 @@ fn completeTransfer(
     }
     const routed = active.transfer.routedTurn();
     switch (decision) {
-        .interpret_output => return interpretTransfer(run, workspace, slot, routed, read.http_status.?, pending),
+        .interpret_output => return interpretTransfer(run, workspace, slot, routed, read.http_status.?, scratch, pending),
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
             switch (failTransfer(run, workspace, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
@@ -4192,8 +4263,8 @@ fn readErrorResponse(run: *Run, workspace: *Workspace, active: *ProviderSlot, ou
     return .{ .error_response = error_response, .http_status = evidence.http_status };
 }
 
-fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, http_status: u16, pending: *?SettleEntry) void {
-    switch (interpretCompletion(run, workspace, &slot.provider, http_status)) {
+fn interpretTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed: ?provider.TurnStateKey, http_status: u16, scratch: ?u8, pending: *?SettleEntry) void {
+    switch (interpretCompletion(run, workspace, &slot.provider, http_status, scratch)) {
         .finished => |completed| finishTransfer(run, workspace, slot, routed, completed, http_status),
         .settle_on => |lane| pushSettlement(run, workspace, slot, routed, lane, pending),
     }
@@ -4377,7 +4448,16 @@ const Interpreted = union(enum) {
     settle_on: u8,
 };
 
-noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *ProviderSlot, http_status: u16) Interpreted {
+fn freeSettlement(workspace: *Workspace, map_fails: bool) ?u8 {
+    for (0..store_module.max_lanes) |i| {
+        const index: u8 = @intCast(i);
+        const scratch = laneScratch(workspace, index, map_fails) orelse continue;
+        if (!scratch.settlingArmed()) return index;
+    }
+    return null;
+}
+
+noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *ProviderSlot, http_status: u16, reserved: ?u8) Interpreted {
     const owner = active.owner;
     const structured_output = active.transfer.hasStructuredOutput();
     const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
@@ -4405,7 +4485,7 @@ noinline fn interpretCompletion(run: *Run, workspace: *Workspace, active: *Provi
     ) catch unreachable;
     var retained_metadata: ?named_scratch.Owner = null;
     const metadata_budget = run.shared.retention.sharedBudget().narrowed(run.settings.limits.request_scratch_limit_bytes);
-    var lane = laneOf(run, owner.binding);
+    var lane = reserved orelse laneOf(run, owner.binding);
     const scratch = laneScratch(workspace, lane, run.shared.probes.fails(.lane_scratch_map)) orelse fallback: {
         lane = lane_zero;
         break :fallback laneScratch(workspace, lane_zero, true).?;
@@ -4539,7 +4619,7 @@ fn finishSettled(run: *Run, workspace: *Workspace, entry: *SettleEntry, result: 
     const outcome = settledOutcome(run, workspace, entry, result);
     entry.scratch.closeSettling();
     recordModelOutcome(run.shared, entry.routed, entry.owner.model, outcome);
-    if (entry.routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
+    if (run.homes.len == 0) if (entry.routed) |key| run.shared.store.connectionPauses().lift(key.provider.slice());
     run.slots.release(run.slots.at(entry.slot), &run.shared);
 }
 
@@ -9060,9 +9140,18 @@ const PendingOverflowFixture = struct {
     retention: output_retention.Queue,
 
     fn init(self: *PendingOverflowFixture) !void {
+        try self.initFor(false);
+    }
+
+    fn initFor(self: *PendingOverflowFixture, grouped: bool) !void {
         self.tmp = std.testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        try store_module.testingStoreWith(&.{ .engine = .sqlite }, &self.storage, &self.tmp, std.testing.io, .{});
+        if (grouped) {
+            store_module.testing.openMysql(&self.storage, &self.tmp, std.testing.io, .{ .lanes = store_module.compiled_lanes }) catch |err| switch (err) {
+                error.MysqlRequired => return error.SkipZigTest,
+                else => return err,
+            };
+        } else try store_module.testingStoreWith(&.{ .engine = .sqlite }, &self.storage, &self.tmp, std.testing.io, .{});
         errdefer self.storage.close() catch unreachable;
         self.root_length = try self.tmp.dir.realPath(std.testing.io, &self.root);
         self.lease.paths = .{};
@@ -9096,7 +9185,10 @@ const PendingOverflowFixture = struct {
     }
 
     fn admit(self: *PendingOverflowFixture, index: usize, key: []const u8, compound: bool) !AttemptOwner {
-        const session = try store_module.testing.configureTestSession(&self.storage, key);
+        const session = if (self.storage.lanes().len > 1)
+            try store_module.testing.configureTestSessionHomedOn(&self.storage, 0, store_module.compiled_lanes, key)
+        else
+            try store_module.testing.configureTestSession(&self.storage, key);
         self.sessions[index] = session;
         var name: [96]u8 = undefined;
         try store_module.testingSubmitMessage(&self.storage, &self.tmp, try std.fmt.bufPrint(&name, "{s}-first", .{key}), try std.fmt.bufPrint(&name, "{s}-first", .{key}), session.slice(), "first");
@@ -9636,6 +9728,15 @@ test "dispatch recovers deferred MySQL loss and delivers each Message once" {
 }
 
 test "one completion call settles each answer once on its own binding" {
+    try proveCompletions(false);
+}
+
+test "a lane group holds both sealed answers and custody through proof" {
+    if (store_module.compiled_lanes < 2) return error.SkipZigTest;
+    try proveCompletions(true);
+}
+
+fn proveCompletions(grouped: bool) !void {
     var phase: []const u8 = "admit two attempts on lane zero";
     errdefer std.debug.print("settlement phase {s}\n", .{phase});
     const Bodies = struct {
@@ -9653,8 +9754,9 @@ test "one completion call settles each answer once on its own binding" {
     defer mapped.unmap();
     const fixture = mapped.value;
     fixture.* = .{ .tmp = undefined, .storage = undefined, .root = undefined, .root_length = undefined, .lease = undefined, .host = undefined, .run = undefined, .work = undefined, .retention = undefined };
-    try fixture.init();
+    try fixture.initFor(grouped);
     defer fixture.deinit();
+    defer fixture.work.value.closeLanes(std.testing.io);
     const first = try fixture.admit(0, "settle-first", false);
     const second = try fixture.admit(1, "settle-second", false);
     const peer = try http.testing.Peer.start(std.testing.allocator, .{
@@ -9705,7 +9807,42 @@ test "one completion call settles each answer once on its own binding" {
         }
     }.finished);
     phase = "one completion call takes both completions";
-    try std.testing.expect(serviceOneCompletion(&fixture.run, &reactor, fixture.work.value));
+    if (grouped) {
+        const home = try std.testing.allocator.create(Home);
+        defer std.testing.allocator.destroy(home);
+        const work = fixture.work.value;
+        work.lane0.idle();
+        home.* = .{ .link = .{ .unit = .{ .lane = &fixture.storage.lanes()[0] } }, .scratch = &work.lane0 };
+        const unit = &home.link.unit;
+        var wake = try DispatchWake.init();
+        defer wake.deinit();
+        unit.attach(wake.sender());
+        defer {
+            unit.stop();
+            unit.detach();
+        }
+        fixture.run.homes = &.{&home.link};
+        defer fixture.run.homes = &.{};
+        var native: NativeTurn = .{ .run = &fixture.run, .workspace = work, .reactor = &reactor, .hosted = undefined, .measurement = undefined, .attempts = undefined };
+        while (reactor.finishedCount() != 0) try std.testing.expect(try collectCompletions(&native));
+        try std.testing.expect(try home.complete(&native));
+        const before = fixture.storage.commitGeneration();
+        var held: usize = 0;
+        while (!unit.idle()) {
+            unit.awaitForTesting();
+            var sweep: independent.Sweep = .{};
+            try home.advanceUnit(&native, &sweep);
+            if (unit.held()) {
+                held += 1;
+                try std.testing.expectEqual(before, fixture.storage.commitGeneration());
+                try std.testing.expectEqual(2, fixture.execution.custody.occupied());
+                for (home.loans[0..held]) |*loan| try std.testing.expect(loan.model.?.scratch.settlingArmed());
+            }
+        }
+        try std.testing.expectEqual(2, held);
+        try std.testing.expectEqual(before + 1, fixture.storage.commitGeneration());
+        try fixture.expectReleased();
+    } else try std.testing.expect(serviceOneCompletion(&fixture.run, &reactor, fixture.work.value));
     phase = "both slots and custody released";
     try std.testing.expect(fixture.run.slots.at(0).* == .free);
     try std.testing.expect(fixture.run.slots.at(1).* == .free);
