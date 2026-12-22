@@ -809,7 +809,7 @@ pub const Unit = struct {
         };
         const finished = executor.endGroup(u.group);
         u.settlement = classifySettlement(finished, lane.host.isFenced(), u.group.cut != null);
-        if (u.lost()) {
+        if (u.settlement == .failed) {
             _ = @errorName(core.fence(lane.host, error.StoreFenced));
         } else if (u.began and u.work == .bash) u.work.bash.stamp();
         u.enterPhase(.idle);
