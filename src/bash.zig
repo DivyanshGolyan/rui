@@ -438,6 +438,10 @@ pub const Prepared = struct {
         self.base = null;
     }
 
+    pub fn scanPlaces(self: *const Prepared, facts: environment.HostFacts, scan: *bash_paths.Places) void {
+        scan.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
+    }
+
     pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, scan: *bash_paths.Places, pad: *const LaunchPad) !Execution {
         if (self.faults.spawn) return error.BashSpawnFailed;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
@@ -449,7 +453,7 @@ pub const Prepared = struct {
         const path = arena.dupeSentinel(u8, self.bash_path, 0) catch return error.BashSpawnFailed;
         const cwd = arena.dupeSentinel(u8, self.workspace.slice(), 0) catch return error.BashSpawnFailed;
         const argv = [_:null]?[*:0]const u8{ path, "-c", self.command.?.ptr, "bash" };
-        scan.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
+        self.scanPlaces(facts, scan);
         var named = bash_paths.Named.keep(self.allocator, scan) catch return error.BashSpawnFailed;
         errdefer named.release(self.allocator);
         var pid: std.c.pid_t = undefined;

@@ -981,7 +981,7 @@ const Home = struct {
     round: ?LaneRound = null,
     prep: store_module.ModelAdmissionPreparation = .{},
     tokens: AdmissionLanes = undefined,
-    delivery: struct { slot: usize, result: *tool_result.Result, arena: std.heap.ArenaAllocator } = undefined,
+    delivery: struct { slot: usize, result: *tool_result.Result } = undefined,
     rotation: independent.Rotation = .{},
     prefer_message: bool = true,
 
@@ -1113,9 +1113,7 @@ const Home = struct {
         var parked = false;
         defer if (!parked) result.destroy();
         const saved = materializeBashResult(run, slot, result) orelse return true;
-        home.delivery = .{ .slot = active.attempt.token.index, .result = result, .arena = .init(run.shared.allocator) };
-        defer if (!parked) home.delivery.arena.deinit();
-        const reached = reachedAgentsMd(run, home.delivery.arena.allocator(), active.execution.session.slice(), &active.execution.named);
+        home.delivery = .{ .slot = active.attempt.token.index, .result = result };
         errdefer {
             result.settleRetention(false);
             closeBashDelivery(run, slot);
@@ -1125,7 +1123,7 @@ const Home = struct {
             .binding = binding,
             .code = saved.code,
             .faults = run.shared.probes.storeFaults(.action_result),
-            .result = .{ .value = saved.value, .agents_md = reached, .evidence = bashResultEvidence(saved.code) },
+            .result = .{ .value = saved.value, .evidence = bashResultEvidence(saved.code) },
         } });
         parked = true;
         return true;
@@ -1195,7 +1193,6 @@ const Home = struct {
             .action => |*a| {
                 const slot = run.slots.at(home.delivery.slot);
                 std.debug.assert(std.meta.eql(a.binding, slot.bash.attempt.binding));
-                defer home.delivery.arena.deinit();
                 defer home.delivery.result.destroy();
                 const settled = a.result;
                 home.delivery.result.settleRetention(if (settled) |resolved| resolved.kept else |_| false);
@@ -1280,7 +1277,7 @@ fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane, sche
     defer drainHomes(native, homes);
     dispatchHomes(native, homes, schedule) catch |err| {
         lifecycle.stopDispatch("independent MySQL lanes", err);
-        return err;
+        if (comptime @TypeOf(schedule) != @TypeOf(null)) return err;
     };
 }
 
@@ -2969,6 +2966,9 @@ fn queueBashAttempt(run: *Run, workspace: *Workspace, lane: u8, attempt: action_
 
 fn startOldestBash(run: *Run, workspace: *Workspace) bool {
     const found = BashLaneUses.of(run);
+    if (run.homes.len == 0) for (found.uses[0..found.len]) |use| {
+        if (use.stage == .preparing) return false;
+    };
     var eligible = found.uses;
     if (run.homes.len != 0) for (eligible[0..found.len], found.slots[0..found.len]) |*use, slot| {
         use.available = run.shared.store.bindTo(&slot.bash_preparing.attempt.binding.session).available();
@@ -3093,6 +3093,13 @@ fn discardBashResources(
     run.slots.release(slot, &run.shared);
 }
 
+fn needsBashCapture(allocator: std.mem.Allocator, io: std.Io, scan: *const bash_paths.Places) !bool {
+    var names: [bash_paths.max_paths][]const u8 = undefined;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    return agents_md.hasGoverningFile(arena.allocator(), io, scan.list(&names));
+}
+
 fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) void {
     const action_binding = slot.bash_preparing.attempt.binding;
     run.shared.probes.traceAction("bash_prepared", action_binding);
@@ -3107,6 +3114,15 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
+    if (run.homes.len != 0) {
+        const scan = &run.bash_scan.usable()[0];
+        prepared.scanPlaces(run.settings.bash_facts, scan);
+        if (needsBashCapture(run.shared.allocator, run.shared.io, scan) catch true) {
+            settleActionFailure(run, slot, .prepare, "Bash was not started: loading AGENTS.md requires a single-lane Host.");
+            discardBashResources(run, slot, prepared.takeCleanup());
+            return;
+        }
+    }
     const ticket = launchTicket(run, &action_binding.session, "Bash dispatch handoff", run.shared.probes.hooks.observation_plan == .mixed_timing) orelse {
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
@@ -10146,6 +10162,7 @@ const HostSchedule = struct {
         try reactor.client.drive(reactor);
         for (self.sessions) |session| if (!session.settled) return false;
         if (self.thread == null) {
+            try self.checkAnswers(storage);
             native.run.shared.lifecycle.setTurnsPaused(true);
             self.thread = try std.Thread.spawn(.{}, Client.serve, .{&self.client});
             return false;
@@ -10168,6 +10185,9 @@ const HostSchedule = struct {
         try self.loans[0].loan.result;
         try std.testing.expect(self.loans[0].found.get());
         try std.testing.expectError(error.MultiLaneDispatchUnavailable, self.loans[1].loan.result);
+    }
+
+    fn checkAnswers(self: *HostSchedule, storage: *store_module.Store) !void {
         for (self.sessions, markers) |session, text| {
             try std.testing.expect(session.history and session.launched and session.settled);
             try std.testing.expectEqual(1, session.requests);
@@ -10322,4 +10342,21 @@ test "independent Bash buffers follow queued and direct owners through declines,
     links[0].bash = null;
     run.slots.table.set(run.slots.at(0), .free);
     try std.testing.expectEqual(store_module.cohort_max, freeBashLanes(&run, &free).len);
+}
+
+test "independent Bash detects a newly reached governing directory before launch without a Store read" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    (try tmp.dir.createFile(io, ".git", .{})).close(io);
+    try tmp.dir.createDirPath(io, "child");
+    var path: [platform.max_scratch_path_bytes]u8 = undefined;
+    const root = path[0..try tmp.dir.realPath(io, &path)];
+    var scan: bash_paths.Places = .{};
+    scan.scan("cd ./child", root, null);
+    try std.testing.expect(!try needsBashCapture(std.testing.allocator, io, &scan));
+    (try tmp.dir.createFile(io, "child/AGENTS.md", .{})).close(io);
+    try std.testing.expect(try needsBashCapture(std.testing.allocator, io, &scan));
+    scan.scan("echo ok", root, null);
+    try std.testing.expect(!try needsBashCapture(std.testing.allocator, io, &scan));
 }
