@@ -32,7 +32,7 @@ pub const Finished = struct {
         switch (reached orelse return .{ .settle = settled }) {
             .ready => settled.job = .prepare,
             .body => settled.deadline = finished.now_ns + Exchange.body_inactivity_ns,
-            .header, .working, .reply, .retired, .closed => {},
+            .header, .working, .parked, .returned, .reply, .retired, .closed => {},
         }
         return .{ .settle = settled };
     }
@@ -49,7 +49,8 @@ pub const Claim = struct {
         return switch (claim.state) {
             .retired => now_ns >= claim.cleanup_retry_at,
             .ready => !claim.atomic_only,
-            .header, .body, .working, .reply, .closed => false,
+            .returned => true,
+            .header, .body, .working, .parked, .reply, .closed => false,
         };
     }
 };
@@ -69,6 +70,7 @@ test "a finished worker refuses a failed exchange, hands a failed fill back to r
         .{ .job = .receive, .outcome = .body_partial, .want = .{ .settle = .{ .state = .body, .job = .receive, .deadline = now + Exchange.body_inactivity_ns } } },
         .{ .job = .receive, .outcome = .retire, .want = .{ .settle = .{ .state = .retired, .job = .receive, .deadline = held } } },
         .{ .state = .closed, .job = .receive, .outcome = .body_complete, .want = .{ .settle = .{ .state = null, .job = .receive, .deadline = held } } },
+        .{ .job = .prepare, .outcome = .park, .want = .{ .settle = .{ .state = .parked, .job = .prepare, .deadline = held } } },
         .{ .job = .prepare, .outcome = .worked, .want = .{ .settle = .{ .state = .reply, .job = .prepare, .deadline = held } } },
         .{ .job = .fill, .outcome = .worked, .want = .{ .settle = .{ .state = .reply, .job = .fill, .deadline = held } } },
         .{ .job = .cleanup, .outcome = .cleaned, .want = .{ .settle = .{ .state = .closed, .job = .cleanup, .deadline = held } } },
@@ -105,6 +107,8 @@ test "a worker claims only its own lane's exchanges: a retired one once its clea
         .{ .state = .header, .want = false },
         .{ .state = .body, .want = false },
         .{ .state = .working, .want = false },
+        .{ .state = .parked, .want = false },
+        .{ .state = .returned, .want = true },
         .{ .state = .reply, .want = false },
         .{ .state = .closed, .want = false },
     }) |row| {

@@ -101,12 +101,7 @@ fn configureHeld(lane: *Lane, input: commands.Configure.Input, faults: core.Faul
 }
 
 fn submitMessage(db: *Store, dispatch: Store.MessageDispatch, input: commands.SubmitMessage.Input, faults: core.Faults) !void {
-    if (db.lanes().len > 1) {
-        const session = input.sessionRef();
-        var client: core.LaneMessage = .{ .input = forHost(db, input), .faults = faults };
-        if (try db.bindToRef(session).post(&client.loan, session, dispatch)) return;
-    }
-    return Producer(commands.SubmitMessage).submit(db, input, faults);
+    return Producer(commands.SubmitMessage).submitDispatched(db, input, faults, dispatch);
 }
 
 fn submitMessageWithModelHeld(lane: *Lane, input: commands.SubmitMessage.Input, faults: core.Faults) !commands.SubmitMessage.Result {
@@ -152,9 +147,17 @@ fn Producer(comptime T: type) type {
         }
 
         fn submit(db: *Store, input: T.Input, faults: core.Faults) !T.Result {
+            return submitDispatched(db, input, faults, .direct);
+        }
+
+        fn submitDispatched(db: *Store, input: T.Input, faults: core.Faults, dispatch: Store.MessageDispatch) !T.Result {
             var buffer: [128]u8 = undefined;
             const submission = submissionFor(T, input, &buffer);
             const lane = try destination(db, input, submission);
+            if (T != commands.StartAgent and db.lanes().len > 1 and submission == null) {
+                var client: core.Mutation(T) = .{ .input = forHost(db, input), .faults = faults };
+                if (try lane.post(&client.loan, input.command.session.slice(), dispatch)) return;
+            }
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
             const seat = &db.mailState().seat;
             const observed = !db.queue().defers();

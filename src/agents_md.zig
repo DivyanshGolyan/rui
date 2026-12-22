@@ -48,6 +48,10 @@ pub fn changed(arena: Allocator, scratch_allocator: Allocator, io: std.Io, datab
         error.SessionNotFound => return null,
         else => return err,
     };
+    return try changedSince(arena, scratch_allocator, io, latest);
+}
+
+pub fn changedSince(arena: Allocator, scratch_allocator: Allocator, io: std.Io, latest: []const store.AgentsMdLatest) ![]const store.AgentsMdCandidate {
     const limits: Limits = .{ .bytes = door_bytes };
     var scratch: std.heap.ArenaAllocator = .init(scratch_allocator);
     defer scratch.deinit();
@@ -104,6 +108,8 @@ pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []
 pub const Unshown = struct {
     allocator: Allocator,
     discovery: std.heap.ArenaAllocator,
+    offset: usize = 0,
+    query: *store.Store.AgentsMdQuery = undefined,
     directories: []const []const u8 = &.{},
     io: std.Io = undefined,
     byte_limit: usize = undefined,
@@ -142,15 +148,28 @@ pub const Unshown = struct {
         return &self.reached;
     }
 
-    pub fn collect(self: *Unshown, database: *store.Store, session: []const u8) ![]const store.AgentsMdCandidate {
-        const query = try self.discovery.allocator().create(store.Store.AgentsMdQuery);
-        var offset: usize = 0;
-        while (self.reached.pending.checks.batch(offset, query_batch)) |batch| {
-            query.* = .{ .directories = batch.directories, .captured = batch.shown };
-            try database.readAgentsMd(session, query);
-            offset += batch.directories.len;
+    pub const Step = union(enum) {
+        query: *store.Store.AgentsMdQuery,
+        files: []const store.AgentsMdCandidate,
+    };
+
+    pub fn next(self: *Unshown) !Step {
+        if (self.reached == .pending) {
+            if (self.reached.pending.checks.batch(self.offset, query_batch)) |batch| {
+                if (self.offset == 0) self.query = try self.discovery.allocator().create(store.Store.AgentsMdQuery);
+                self.query.* = .{ .directories = batch.directories, .captured = batch.shown };
+                self.offset += batch.directories.len;
+                return .{ .query = self.query };
+            }
         }
-        return self.reached.files();
+        return .{ .files = try self.reached.files() };
+    }
+
+    pub fn collect(self: *Unshown, database: *store.Store, session: []const u8) ![]const store.AgentsMdCandidate {
+        while (true) switch (try self.next()) {
+            .query => |batch| try database.readAgentsMd(session, batch),
+            .files => |files| return files,
+        };
     }
 
     fn load(reached: *store.ReachedAgentsMd) Allocator.Error![]const store.AgentsMdCandidate {
@@ -679,6 +698,22 @@ test "agents md unshown asks the Store about every directory holding a file that
     const root = try skills.fixturePath(arena, tmp.dir);
     const deep = try std.fs.path.join(arena, &.{ root, deep_relative });
     try std.testing.expectEqual(@as(usize, levels + 1), (try withFiles(arena, io, try governingDirectories(arena, io, &.{deep}))).len);
+
+    var meter: skills.TestHighWaterAllocator = .{ .child = std.testing.allocator };
+    var scan = Unshown.init(meter.allocator());
+    defer scan.deinit();
+    _ = try scan.prepare(io, &.{deep}, .{});
+    const first = (try scan.next()).query;
+    try std.testing.expectEqual(query_batch, first.directories.len);
+    @memset(first.captured, .{ .captured = true });
+    const last = (try scan.next()).query;
+    try std.testing.expectEqual(levels + 1 - query_batch, last.directories.len);
+    @memset(last.captured, .{ .captured = true });
+    last.captured[last.directories.len - 1] = null;
+    const selected = (try scan.next()).files;
+    try std.testing.expectEqual(1, selected.len);
+    try std.testing.expectEqualStrings(deep, selected[0].directory);
+    try std.testing.expectEqual(@sizeOf(store.AgentsMdCandidate) + deep.len + selected[0].text.len, meter.live);
 
     var database: store.Store = undefined;
     try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});

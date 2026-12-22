@@ -95,6 +95,204 @@ fn factsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: 
     for (entries, out) |entry, *fact| fact.* = usage.fact(entry.name);
 }
 
+const skill_owner = @import("session_skills.zig");
+const agents_md = @import("agents_md.zig");
+const Install = struct {
+    environments: *SessionEnvironments,
+    offer: *SessionEnvironments.Offer,
+
+    fn call(context: *anyopaque, admission: store_module.Store.MessageAdmission) void {
+        const install: *@This() = @ptrCast(@alignCast(context));
+        install.environments.offer(admission.session, .{
+            .origin = if (admission.from_peer) .peer else .person,
+            .admission = admission.admission_id,
+        }, install.offer);
+    }
+};
+
+pub const Client = struct {
+    request: store_module.ClientRequest,
+    report: ?*SessionReportState = null,
+    timing: ControlTiming = undefined,
+    install: Install = undefined,
+    configuration: *const wire_request.ConfigureCommand = undefined,
+    preset: ?*store_module.PresetDecision = null,
+    reload: ?*store_module.CapturedSkill = null,
+    scan: agents_md.Unshown,
+    candidates: []const store_module.AgentsMdCandidate = &.{},
+
+    pub fn init(replies: *Replies, wake: store_module.ClientRequest.Wake) Client {
+        return .{
+            .request = .{ .store = replies.store, .wake = wake, .memory = .init(replies.allocator) },
+            .scan = .init(replies.allocator),
+        };
+    }
+
+    pub fn deinit(client: *Client) void {
+        if (client.report) |state| state.capture.deinit();
+        client.scan.deinit();
+        client.request.deinit();
+    }
+
+    pub fn ready(client: *const Client) bool {
+        return client.request.state() == .returned;
+    }
+
+    pub fn pending(client: *const Client) bool {
+        return client.request.state() != .idle;
+    }
+
+    pub fn prepare(client: *Client, self: *Replies, reply: *Reply, prepared: Prepared) !void {
+        switch (prepared.request.*) {
+            .configure, .message, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect_session => {},
+            else => return self.prepare(reply, prepared),
+        }
+        if (!client.pending() and !try self.admit(reply, prepared)) return;
+        client.advance(self, reply, prepared) catch |err| switch (err) {
+            error.MultiLaneDispatchUnavailable => return refuse(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable"),
+            error.StoreFenced => {
+                self.fenceIfStoreFailed("client request", err);
+                return refuse(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
+            },
+            else => return err,
+        };
+    }
+
+    fn advance(client: *Client, replies: *Replies, reply: *Reply, prepared: Prepared) !void {
+        const request = &client.request;
+        const result = request.collect() catch |err| {
+            if (prepared.request.* == .inspect_session) {
+                return Replies.refuseRead(replies, reply, "session inspection", err);
+            }
+            if (err == error.SessionNotFound and prepared.request.* == .configure) return client.unknownSession(replies);
+            return err;
+        };
+        if (result == .redirected) return;
+        switch (prepared.request.*) {
+            .inspect_session => |*inspect| {
+                if (result == .start) {
+                    const state = try request.arena().create(SessionReportState);
+                    state.begin(replies, prepared.number) catch |err| return replies.reportFailure(reply, err);
+                    client.report = state;
+                    return request.inspect(inspect.session.slice(), &state.reply);
+                }
+                return replies.sendInspection(reply, inspect, client.report.?);
+            },
+            inline .session_stop, .session_archive, .model_interruption, .permission_decision => |*command, tag| {
+                const kind = comptime @field(command_spec.CommandKind, @tagName(tag));
+                const op = comptime @field(store_module.ClientRequest.Operation, @tagName(tag));
+                if (result == .start) {
+                    client.timing = .init(replies.probes, replies.io, command.key, @tagName(tag), prepared.accepted_at_ns);
+                    return request.write(op, command, {}, replies.probes.storeFaults(.{ .control = client.timing.storeTrace() }));
+                }
+                return replies.answerControl(reply, prepared.drop, kind, controlSubject(kind, command), @field(result, @tagName(tag)), client.timing, command.key.slice());
+            },
+            .configure => |*command| {
+                if (result != .configure) return client.configure(replies, command, result);
+                _ = try replies.answerMutation(reply, prepared.drop, .configure, command.session.slice(), result.configure);
+            },
+            .message => |*command| {
+                if (result != .message) return client.message(replies, command, prepared, result);
+                _ = try replies.answerMutation(reply, prepared.drop, .message, command.session.slice(), result.message);
+            },
+            else => unreachable,
+        }
+    }
+
+    fn configure(client: *Client, replies: *Replies, original: *const wire_request.ConfigureCommand, result: store_module.ClientRequest.Result) !void {
+        const request = &client.request;
+        const alloc = request.arena();
+        const session = original.session.slice();
+        switch (result) {
+            .start => {
+                client.configuration = original;
+                if (original.preset != null) {
+                    client.preset = try alloc.create(store_module.PresetDecision);
+                    client.configuration = try replies.resolvePreset(original, alloc, client.preset.?);
+                    if (client.preset.?.rejection != null) return client.saveConfigure(replies, null);
+                }
+                if (session.len == 0 or original.reload_skills) return request.submitRead(.{ .exists = .{ .key = original.key.slice(), .session = session } });
+            },
+            .exists => if (!result.exists) {
+                if (original.reload_skills) {
+                    if (session.len == 0) return client.unknownSession(replies);
+                    return request.submitRead(.{ .skills = session });
+                }
+                const workspace = skill_owner.rootWorkspace(&client.configuration.configuration);
+                return client.saveConfigure(replies, try skill_owner.captureInitial(alloc, replies.allocator, replies.io, workspace, replies.bash_home));
+            },
+            .skills => {
+                client.reload = try alloc.create(store_module.CapturedSkill);
+                client.reload.?.* = try skill_owner.reloadCatalog(alloc, replies.allocator, replies.io, result.skills, replies.bash_home);
+                if (client.reload.?.* == .reload) return request.submitRead(.{ .latest = session });
+            },
+            .latest => client.reload.?.reload.agents_md = try agents_md.changedSince(alloc, replies.allocator, replies.io, result.latest),
+            else => unreachable,
+        }
+        return client.saveConfigure(replies, null);
+    }
+
+    fn unknownSession(client: *Client, replies: *Replies) !void {
+        client.reload = try client.request.arena().create(store_module.CapturedSkill);
+        client.reload.?.* = skill_owner.unknownSession();
+        return client.saveConfigure(replies, null);
+    }
+
+    fn saveConfigure(client: *Client, replies: *Replies, initial: ?*const store_module.InitialSkills) !void {
+        const command = client.configuration;
+        const receipt = if (command.session.len == 0) try client.request.arena().create(@import("creation_receipt.zig").Configuration) else null;
+        try client.request.write(.configure, command, .{ .initial = initial, .reload = client.reload, .preset = client.preset, .receipt = receipt }, replies.probes.storeFaults(.command));
+    }
+
+    fn message(client: *Client, replies: *Replies, command: *wire_request.MessageCommand, prepared: Prepared, result: store_module.ClientRequest.Result) !void {
+        const request = &client.request;
+        const alloc = request.arena();
+        const session = command.session.slice();
+        const text: skill_owner.Text = if (prepared.parts) |loan| .{ .parts = loan } else .{ .field = &command.text };
+        var input: skill_owner.PreparedMessage = .{};
+        switch (result) {
+            .start => {
+                if ((command.text.state == .value) == (prepared.parts != null)) return error.InvalidMessage;
+                if (command.configuration != null) return request.submitRead(.{ .exists = .{ .key = command.key.slice(), .session = session } });
+                return request.submitRead(.{ .preflight = .{ .key = command.key.slice(), .session = session } });
+            },
+            .exists => if (!result.exists) {
+                input = try skill_owner.prepareCreation(alloc, replies.allocator, replies.io, skill_owner.rootWorkspace(&command.configuration.?), replies.bash_home, text);
+            },
+            .preflight, .agents => {
+                if (result == .preflight) {
+                    const workspace = result.preflight orelse return client.saveMessage(replies, command, prepared, input);
+                    _ = try client.scan.prepare(replies.io, &.{workspace}, .{});
+                }
+                switch (try client.scan.next()) {
+                    .query => |query| return request.submitRead(.{ .agents = .{ .session = session, .query = query } }),
+                    .files => |files| client.candidates = files,
+                }
+                if (try skill_owner.hasReferences(alloc, replies.io, text)) return request.submitRead(.{ .skills = session });
+                input.captured = skill_owner.with(null, client.candidates);
+            },
+            .skills => input.captured = skill_owner.with(try skill_owner.bind(alloc, replies.io, text, result.skills.catalog), client.candidates),
+            else => unreachable,
+        }
+        return client.saveMessage(replies, command, prepared, input);
+    }
+
+    fn saveMessage(client: *Client, replies: *Replies, command: *wire_request.MessageCommand, prepared: Prepared, input: skill_owner.PreparedMessage) !void {
+        const alloc = client.request.arena();
+        const receipt = if (command.configuration != null) try alloc.create(@import("creation_receipt.zig").Configuration) else null;
+        const committed: ?store_module.Store.MessageCommitted = if (replies.environments) |environments| install: {
+            client.install = .{ .environments = environments, .offer = prepared.environment.? };
+            break :install .{ .context = &client.install, .call = Install.call };
+        } else null;
+        const captured = if (input.captured) |value| captured: {
+            const saved = try alloc.create(store_module.MessageCapture);
+            saved.* = value;
+            break :captured saved;
+        } else null;
+        try client.request.write(.message, command, .{ .initial = input.initial, .captured = captured, .committed = committed, .receipt = receipt, .parts = prepared.parts }, replies.probes.storeFaults(.command));
+    }
+};
+
 pub const Replies = struct {
     mcp_management: ?*@import("mcp_management.zig").Manager = null,
     io: std.Io,
@@ -156,7 +354,12 @@ pub const Replies = struct {
         };
     }
 
-    pub fn prepare(self: *Replies, reply: *Reply, prepared: Prepared) !void {
+    fn denied(reply: *Reply, status: u16, kind: protocol.ErrorType, code: []const u8) bool {
+        refuse(reply, status, kind, code);
+        return false;
+    }
+
+    fn admit(self: *Replies, reply: *Reply, prepared: Prepared) !bool {
         const request = prepared.request;
         const admission: host_request.Request = .{
             .discovery = request.* == .host_info,
@@ -168,12 +371,38 @@ pub const Replies = struct {
         };
         admission.admit() catch |err| {
             const refusal: intake_transitions.Exchange.Refusal = .of(err, .other);
-            return refuse(reply, refusal.status, refusal.kind, refusal.code);
+            return denied(reply, refusal.status, refusal.kind, refusal.code);
         };
-        if (prepared.drop == .before_admission) return;
+        if (prepared.drop == .before_admission) return false;
         if (prepared.drop == .during_admission and socket_os.shutdown(prepared.socket, std.c.SHUT.RDWR) == .failed) {
             return error.InjectedDisconnectFailed;
         }
+        if (!self.supportsGeneralRequests()) switch (request.*) {
+            .inspect_session => |*inspect| {
+                if (inspect.profile != .current or inspect.failed_response != null) return denied(reply, 501, .unsupported, "multi_lane_report_unsupported");
+                if (!self.store.acceptsClient("", inspect.session.slice())) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
+            },
+            inline .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision => |*command, tag| {
+                const session = command.session.slice();
+                if (tag == .message and session.len != 0 and command.configuration != null) return denied(reply, 501, .unsupported, "multi_lane_message_update_unsupported");
+                if (session.len == 0) {
+                    const config = switch (tag) {
+                        .configure => &command.configuration,
+                        .message => if (command.configuration) |*value| value else return denied(reply, 501, .unsupported, "multi_lane_missing_configuration"),
+                        else => return denied(reply, 501, .unsupported, "multi_lane_missing_session"),
+                    };
+                    if (config.parent.state == .value) return denied(reply, 501, .unsupported, "multi_lane_child_unsupported");
+                }
+                if (!self.store.acceptsClient(command.key.slice(), session)) return denied(reply, 503, .host_unavailable, "multi_lane_dispatch_unavailable");
+            },
+            else => {},
+        };
+        return true;
+    }
+
+    pub fn prepare(self: *Replies, reply: *Reply, prepared: Prepared) !void {
+        if (!try self.admit(reply, prepared)) return;
+        const request = prepared.request;
         const number = prepared.number;
         switch (request.*) {
             .host_info => try Replies.replyHostInfo(self, reply),
@@ -230,7 +459,6 @@ pub const Replies = struct {
         defer offer.deinit(self.allocator);
         var memory: std.heap.ArenaAllocator = .init(self.allocator);
         defer memory.deinit();
-        const skill_owner = @import("session_skills.zig");
         const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan) catch |err| switch (err) {
             error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
             error.UnsupportedMultiLaneCapture => return error.UnsupportedMultiLaneCapture,
@@ -246,38 +474,33 @@ pub const Replies = struct {
             return self.store.submitHostMessage(command, loan, inheritance.messageCallback(), initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
         };
         const environments = self.environments orelse return self.store.submitHostMessage(command, loan, null, initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
-        const Install = struct {
-            environments: *SessionEnvironments,
-            offer: *SessionEnvironments.Offer,
-
-            fn call(context: *anyopaque, admission: store_module.Store.MessageAdmission) void {
-                const install: *@This() = @ptrCast(@alignCast(context));
-                install.environments.offer(admission.session, .{
-                    .origin = if (admission.from_peer) .peer else .person,
-                    .admission = admission.admission_id,
-                }, install.offer);
-            }
-        };
         var install: Install = .{ .environments = environments, .offer = offer };
         return self.store.submitHostMessage(command, loan, .{ .context = &install, .call = Install.call }, initial_skills, if (captured_skill) |*value| value else null, receipt, faults);
     }
 
     pub noinline fn submitConfigure(self: *Replies, command: *const wire_request.ConfigureCommand, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
-        const name = command.preset orelse return Replies.configureCapturedSkills(self, command, null, receipt);
-        var decision: store_module.PresetDecision = .{ .request_digest = command.presetRequestDigest() };
+        if (command.preset == null) return self.configureCapturedSkills(command, null, receipt);
+        var memory: std.heap.ArenaAllocator = .init(self.allocator);
+        defer memory.deinit();
+        var decision: store_module.PresetDecision = undefined;
+        const resolved = self.resolvePreset(command, memory.allocator(), &decision) catch |err| return self.configureFailure(err);
+        if (decision.rejection != null) return self.store.configureWithCreationCommittedInto(command, &decision, null, null, self.allocator, null, receipt, self.probes.storeFaults(.command));
+        return self.configureCapturedSkills(resolved, &decision, receipt);
+    }
+
+    fn resolvePreset(self: *Replies, command: *const wire_request.ConfigureCommand, arena: std.mem.Allocator, decision: *store_module.PresetDecision) !*const wire_request.ConfigureCommand {
+        const name = command.preset.?;
+        decision.* = .{ .request_digest = command.presetRequestDigest() };
         if (command.session.len != 0) {
             decision.rejection = .preset_on_update;
-            return try self.store.configureWithCreationCommittedInto(command, &decision, null, null, self.allocator, null, receipt, self.probes.storeFaults(.command));
+            return command;
         }
         const preset = for (self.presets) |*entry| {
             if (std.mem.eql(u8, entry.name, name.slice())) break entry;
         } else {
             decision.rejection = .unknown_preset;
-            return try self.store.configureWithCreationCommittedInto(command, &decision, null, null, self.allocator, null, receipt, self.probes.storeFaults(.command));
+            return command;
         };
-        var memory: std.heap.ArenaAllocator = .init(self.allocator);
-        defer memory.deinit();
-        const arena = memory.allocator();
         const resolved = try arena.create(wire_request.ConfigureCommand);
         resolved.* = .{
             .store = command.store,
@@ -286,10 +509,10 @@ pub const Replies = struct {
             .require_model = command.require_model,
             .reload_skills = command.reload_skills,
         };
-        const checked = core_tools.parseAgentSpec(arena, preset.spec, &resolved.configuration) catch |err| return Replies.configureFailure(self, err);
+        const checked = try core_tools.parseAgentSpec(arena, preset.spec, &resolved.configuration);
         std.debug.assert(checked == .accepted);
         overlayConfiguration(&resolved.configuration, &command.configuration);
-        return Replies.configureCapturedSkills(self, resolved, &decision, receipt);
+        return resolved;
     }
 
     fn configureFailure(self: *Replies, err: anyerror) error{OutOfMemory}!store_module.ConfigureReply {
@@ -330,7 +553,10 @@ pub const Replies = struct {
     }
 
     fn mutationAnswer(self: *Replies, allocator: std.mem.Allocator, drop: DropMode, comptime kind: command_spec.CommandKind, subject: host_reply.MutationSubject(kind), result: host_reply.MutationResult(kind)) !?Answer {
-        if (result == .infrastructure_failure) self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
+        if (result == .infrastructure_failure) {
+            if (!self.supportsGeneralRequests() and !self.store.isFenced()) return try Answer.json(allocator, 503, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ protocol.ErrorType.host_unavailable, "multi_lane_dispatch_unavailable" });
+            self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
+        }
         if (drop == .after_commit and result != .infrastructure_failure) return null;
         return try Answer.json(allocator, host_reply.httpStatus(result), @max(command_spec.spec(kind).Reply(protocol).max_bytes, protocol.max_control_error_response_bytes), .reserved, host_reply.renderMutationReply(kind), .{ subject, result });
     }
@@ -405,9 +631,6 @@ pub const Replies = struct {
     }
 
     noinline fn replyMessage(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "message"), drop: DropMode, client_environment: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
-        if (!self.supportsGeneralRequests()) {
-            if (command.configuration != null or command.session.len != @import("change_ring.zig").id_bytes) return refuse(fd, 501, .unsupported, "multi_lane_requires_preconfigured_message");
-        }
         if ((command.text.state == .value) == (parts != null)) return error.InvalidMessage;
         const receipt = if (command.configuration != null) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
         defer if (receipt) |value| self.allocator.destroy(value);
@@ -572,16 +795,21 @@ pub const Replies = struct {
 
     noinline fn replyInspectSession(self: *Replies, fd: *Reply, request_value: *@FieldType(wire_request.Request, "inspect_session"), request_number: u64) !void {
         if (request_value.failed_response != null) return Replies.replyFailedResponse(self, fd, request_value, request_number);
-        const state = createUnfilled(self.allocator, SessionReportState) catch |err| return Replies.refuseRead(self, fd, "session inspection", err);
+        const state = createUnfilled(self.allocator, SessionReportState) catch |err| return self.reportFailure(fd, err);
         defer self.allocator.destroy(state);
-        const report = (ReportScratch{ .replies = self }).capture(&state.capture, request_number, SessionReportExport{
-            .replies = self,
-            .request = request_value,
-            .reply = &state.reply,
-        }) catch |err| {
-            if (err == error.ReportScratchCleanupFailed) return ReportScratch.cleanupFailed(self, fd, "session report scratch cleanup", err);
-            return Replies.refuseRead(self, fd, "session inspection", err);
-        };
+        state.begin(self, request_number) catch |err| return self.reportFailure(fd, err);
+        defer state.capture.deinit();
+        self.store.readSessionReport(request_value.session.slice(), request_value.profile, &state.reply) catch |err| return self.reportFailure(fd, err);
+        return self.sendInspection(fd, request_value, state);
+    }
+
+    fn reportFailure(self: *Replies, fd: *Reply, err: anyerror) void {
+        if (err == error.ReportScratchCleanupFailed) return ReportScratch.cleanupFailed(self, fd, "session report scratch cleanup", err);
+        return self.refuseRead(fd, "session inspection", err);
+    }
+
+    fn sendInspection(self: *Replies, fd: *Reply, request_value: *const protocol.InspectSession, state: *SessionReportState) !void {
+        const report = state.capture.seal() catch |err| return self.reportFailure(fd, err);
         const gated = try fd.start(.{ .report = .{ .status = 200, .content_type = "application/json", .value = report } }, .{ .hold = self.probes.hooks.inspection_reply });
         self.probes.traceSubject("inspection_captured", "session", request_value.session.slice());
         self.probes.traceSqliteDiagnostic(self.store, request_value.session.slice());
@@ -815,9 +1043,13 @@ pub const Replies = struct {
 const ReportScratch = struct {
     replies: *Replies,
 
-    fn capture(self: ReportScratch, storage: *store_module.SessionReportCapture, request_number: u64, producer: anytype) !store_module.SessionReport {
+    fn begin(self: ReportScratch, storage: *store_module.SessionReportCapture, request_number: u64) !void {
         storage.* = .{ .io = self.replies.io, .writer = null, .budget = self.replies.retention.sharedBudget() };
         try storage.create(self.replies.lease.paths.scratch.slice(), request_number, self.replies.probes.fails(.report_unlink));
+    }
+
+    fn capture(self: ReportScratch, storage: *store_module.SessionReportCapture, request_number: u64, producer: anytype) !store_module.SessionReport {
+        try self.begin(storage, request_number);
         errdefer storage.deinit();
         try producer.produce(storage);
         return storage.seal();
@@ -842,16 +1074,10 @@ const FailedResponseExport = struct {
 const SessionReportState = struct {
     capture: store_module.SessionReportCapture,
     reply: session_report_reply.Reply(store_module.SessionReportCapture),
-};
 
-const SessionReportExport = struct {
-    replies: *Replies,
-    request: *const protocol.InspectSession,
-    reply: *session_report_reply.Reply(store_module.SessionReportCapture),
-
-    fn produce(self: SessionReportExport, storage: *store_module.SessionReportCapture) !void {
-        self.reply.init(storage, self.replies.execution.facts());
-        try self.replies.store.readSessionReport(self.request.session.slice(), self.request.profile, self.reply);
+    fn begin(state: *SessionReportState, replies: *Replies, number: u64) !void {
+        try (ReportScratch{ .replies = replies }).begin(&state.capture, number);
+        state.reply.init(&state.capture, replies.execution.facts());
     }
 };
 

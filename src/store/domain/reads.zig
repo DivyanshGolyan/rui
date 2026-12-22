@@ -502,54 +502,83 @@ pub const SessionObservation = struct {
 };
 
 pub fn inspectSession(a: *EdgeReadAccess, session_ref: []const u8, observation: *SessionObservation) !void {
-    var current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } };
-    var found: store_access.Found = undefined;
-    configuration_domain.readSaved(a, session_ref, &current, &found);
+    var read: Inspection = .{ .session = session_ref, .out = observation };
+    read.start(a);
     try a.run();
-    if (!found.get()) {
-        observation.* = .{};
-        return;
-    }
-    try configuration_domain.checkSaved(&current);
-    const policy = model_capability.compactionPolicy(current.model.slice(), configuration_domain.compacts(&current), current.compaction_trigger, current.output_reservation);
-    observation.* = .{
-        .found = true,
-        .revision = current.revision,
-        .tool_set_id = current.tool_set_id,
-        .compaction_trigger = policy.compaction_trigger,
-        .output_reservation = policy.output_reservation,
-        .compaction_trigger_override = current.compaction_trigger,
-        .output_reservation_override = current.output_reservation,
-        .reasoning_effort = configuration_domain.effectiveReasoningEffort(&current),
-        .reasoning_effort_override = current.reasoning_effort,
-    };
-    try observation.session.set(session_ref);
-    observation.workspace = current.workspace;
-    observation.provider = current.provider;
-    observation.codec = current.codec;
-    observation.model = current.model;
-    try observation.permission_mode.set(if (current.permission_mode == 0) "ask" else "bypass");
-    const instructions_id = current.instructions_id.?;
-    if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
-    var instructions: content_metadata.Row = undefined;
-    var output_schema: content_metadata.Row = undefined;
-    var counts: report_domain.SessionCounts = .{ .session = session_ref };
-    var archive: report_domain.archive_state.Result = undefined;
-    a.read(report_domain.archive_state, .{ .session = session_ref }, &archive);
-    a.read(content_metadata, .{ .content_id = @intCast(instructions_id) }, &instructions);
-    if (current.output_schema_id) |content_id| a.read(content_metadata, .{ .content_id = @intCast(content_id) }, &output_schema);
-    counts.queue(a);
+    if (!try read.settings(a)) return;
     try runCounts(a);
-    observation.archive_state = if (archive) |row| row.archive_state else .active;
-    observation.instructions = .{ .length = instructions.byte_length, .digest = instructions.digest };
-    if (current.output_schema_id != null) observation.output_schema = .{ .length = output_schema.byte_length, .digest = output_schema.digest };
-    counts.queuePending(a);
+    read.pending(a);
     try runCounts(a);
-    const counted = try counts.judge();
-    observation.pending_messages = counted.pending;
-    observation.action_count = counted.actions;
-    observation.rejected_call_count = counted.rejected;
+    try read.finish();
 }
+
+pub const Inspection = struct {
+    session: []const u8,
+    out: *SessionObservation,
+    current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } },
+    found: store_access.Found = undefined,
+    instructions: content_metadata.Row = undefined,
+    output_schema: content_metadata.Row = undefined,
+    counts: report_domain.SessionCounts = undefined,
+    archive: report_domain.archive_state.Result = undefined,
+
+    pub fn start(self: *Inspection, a: anytype) void {
+        configuration_domain.readSaved(a, self.session, &self.current, &self.found);
+    }
+
+    pub fn settings(self: *Inspection, a: anytype) !bool {
+        const current = &self.current;
+        const observation = self.out;
+        const session_ref = self.session;
+        if (!self.found.get()) {
+            observation.* = .{};
+            return false;
+        }
+        try configuration_domain.checkSaved(current);
+        const policy = model_capability.compactionPolicy(current.model.slice(), configuration_domain.compacts(current), current.compaction_trigger, current.output_reservation);
+        observation.* = .{
+            .found = true,
+            .revision = current.revision,
+            .tool_set_id = current.tool_set_id,
+            .compaction_trigger = policy.compaction_trigger,
+            .output_reservation = policy.output_reservation,
+            .compaction_trigger_override = current.compaction_trigger,
+            .output_reservation_override = current.output_reservation,
+            .reasoning_effort = configuration_domain.effectiveReasoningEffort(current),
+            .reasoning_effort_override = current.reasoning_effort,
+        };
+        try observation.session.set(session_ref);
+        observation.workspace = current.workspace;
+        observation.provider = current.provider;
+        observation.codec = current.codec;
+        observation.model = current.model;
+        try observation.permission_mode.set(if (current.permission_mode == 0) "ask" else "bypass");
+        const instructions_id = current.instructions_id.?;
+        if (instructions_id < 0 or (current.output_schema_id orelse 1) < 0) return error.CorruptStore;
+        self.counts = .{ .session = session_ref };
+        a.read(report_domain.archive_state, .{ .session = session_ref }, &self.archive);
+        a.read(content_metadata, .{ .content_id = @intCast(instructions_id) }, &self.instructions);
+        if (current.output_schema_id) |content_id| a.read(content_metadata, .{ .content_id = @intCast(content_id) }, &self.output_schema);
+        self.counts.queue(a);
+        return true;
+    }
+
+    pub fn pending(self: *Inspection, a: anytype) void {
+        const observation = self.out;
+        observation.archive_state = if (self.archive) |row| row.archive_state else .active;
+        observation.instructions = .{ .length = self.instructions.byte_length, .digest = self.instructions.digest };
+        if (self.current.output_schema_id != null) observation.output_schema = .{ .length = self.output_schema.byte_length, .digest = self.output_schema.digest };
+        self.counts.queuePending(a);
+    }
+
+    pub fn finish(self: *Inspection) !void {
+        const observation = self.out;
+        const counted = try self.counts.judge();
+        observation.pending_messages = counted.pending;
+        observation.action_count = counted.actions;
+        observation.rejected_call_count = counted.rejected;
+    }
+};
 
 fn runCounts(a: anytype) !void {
     return store_access.runNamed(a, report_domain.session_count_failures ++ report_domain.work_failures, error.CorruptStore);
