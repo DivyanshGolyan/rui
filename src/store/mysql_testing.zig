@@ -3573,6 +3573,7 @@ fn finishIndependent(unit: *LaneUnit) !void {
 fn answerIndependentPage(unit: *LaneUnit, page: *historical_domain.RequestPage) !void {
     try unit.read(page);
     try finishIndependent(unit);
+    try std.testing.expect(unit.completion() == .page);
     try unit.finishPage(page);
 }
 
@@ -3622,7 +3623,7 @@ fn proveIndependent(comptime fast: u8) !void {
         try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
         try std.testing.expect(!unit.advance());
         try finishIndependent(&unit);
-        const action = (try unit.work.bash.result).?.permit.binding;
+        const action = (try unit.completion().bash).?.permit.binding;
         try std.testing.expectEqualSlices(u8, queued.slice(), &action.session);
         try std.testing.expect(unit.lane.authorized(action));
         var wrong = action;
@@ -3631,11 +3632,12 @@ fn proveIndependent(comptime fast: u8) !void {
         if (!unit.lane.current()) try surveyIndependent(&unit);
         try std.testing.expect(unit.lane.current());
         try std.testing.expect(try unit.admit(.message, &prep, 4, null, .{}));
-        try std.testing.expectEqual(4, unit.work.admission.slot.width);
         try finishIndependent(&unit);
-        const cohort = &unit.work.admission.slot;
+        const cohort = unit.completion().admission;
+        try std.testing.expectEqual(4, cohort.saved.len);
+        try std.testing.expect(!cohort.fallback);
         try std.testing.expectEqual(4, try cohort.result);
-        const admitted = cohort.admitted[0..4].*;
+        const admitted = cohort.saved[0..4].*;
         for (expected) |ref| {
             for (admitted) |answer| {
                 if (std.mem.eql(u8, &answer.session, &ref)) {
@@ -3687,16 +3689,80 @@ fn proveIndependent(comptime fast: u8) !void {
         while (unit.phase == .running) try std.testing.expect(!unit.advance());
         try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(ticket));
         try finishIndependent(&unit);
-        try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try unit.work.action.run.setAnswer(unit.step)).outcome);
+        const fast_result = unit.completion().action;
+        try std.testing.expectEqualDeep(pair.actions[fast], fast_result.binding);
+        try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try fast_result.result).outcome);
         try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(ticket));
         try std.testing.expect(!held.lane.available());
         try std.testing.expectEqual(store_core.TicketState.pending, storage.ticketState(unanswered));
         try finishIndependent(&held);
         try std.testing.expectEqual(store_core.TicketState.durable, storage.ticketState(unanswered));
-        try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try held.work.action.run.setAnswer(held.step)).outcome);
+        const slow_result = held.completion().action;
+        try std.testing.expectEqualDeep(pair.actions[slow], slow_result.binding);
+        try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try slow_result.result).outcome);
     }
     try action_set.expectResolution(&storage, pair.actions[fast].action_id, "succeeded", "saved first");
     try action_set.expectResolution(&storage, pair.actions[slow].action_id, "succeeded", "held");
+}
+
+test "store.mysql independent lane refuses every unstarted set member and preserves entered errors" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const pair = try admitSettleLanes(&storage, &tmp, "refused-set");
+    var items = [_]Store.ActionSettleItem{ settleLaneItem(pair.actions[0], "first"), settleLaneItem(pair.actions[1], "second") };
+    var results: [2]anyerror!ActionSettlement = undefined;
+    var wake = try Wake.init();
+    defer wake.deinit();
+    for (storage.lanes()[0..2]) |*lane| {
+        var unit: LaneUnit = .{ .lane = lane };
+        unit.attach(wake.sender());
+        defer detachIndependent(&unit);
+        Store.Sets.settleActionAttemptSet(&storage, &items, &results);
+        for (results) |result| try std.testing.expectError(error.StoreFenced, result);
+        try std.testing.expect(!storage.isFenced());
+    }
+    _ = try storage.settleActionAttempt(pair.actions[0], .succeeded, "original", .{});
+    Store.Sets.settleActionAttemptSet(&storage, &items, &results);
+    try std.testing.expectError(error.StaleActionAttemptBinding, results[0]);
+    try std.testing.expectEqual(ActionSettlement.Outcome.effect, (try results[1]).outcome);
+}
+
+test "store.mysql independent lane resurveys a gone Bash pick and admits the next Session" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    const stale = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "stale");
+    const live = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "live");
+    const earlier = try action_set.admitSetBash(&storage, &tmp, stale.slice(), "earlier");
+    try action_set.queueSetBash(&storage, &tmp, live.slice(), "later");
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var unit: LaneUnit = .{ .lane = &storage.lanes()[1] };
+    unit.attach(wake.sender());
+    defer detachIndependent(&unit);
+    try surveyIndependent(&unit);
+    var row: @import("../ready_set.zig").Readiness = .{ .provider = null };
+    row.actions.set(.bash, .{ .key = earlier.action_id, .gone = false });
+    try unit.lane.ready.set.apply(std.testing.allocator, earlier.session, row);
+    var input: action_domain.ActionExecutionInput = undefined;
+    const offer: action_domain.BashReservation = .{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 };
+    try std.testing.expect(try unit.pickBash(offer, .{}));
+    try finishIndependent(&unit);
+    try std.testing.expect((try unit.completion().bash) == null);
+    try std.testing.expect(!unit.lane.current());
+    try surveyIndependent(&unit);
+    try std.testing.expect(try unit.pickBash(offer, .{}));
+    try finishIndependent(&unit);
+    const saved = (try unit.completion().bash).?;
+    try std.testing.expectEqualSlices(u8, live.slice(), &saved.permit.binding.session);
+    try std.testing.expect(!storage.isFenced());
 }
 
 test "store.mysql independent lane admits four Sessions, reads two pages and proves COMMIT before its sibling" {
@@ -3802,6 +3868,9 @@ test "store.mysql independent lane fences on either side of COMMIT without publi
         }
         try std.testing.expect(storage.isFenced() and !storage.redoPending());
         try std.testing.expect(unit.step.completion.lost());
+        const rejected = unit.completion().action;
+        try std.testing.expectEqualDeep(binding, rejected.binding);
+        try std.testing.expectError(error.StoreFenced, rejected.result);
         try std.testing.expect(storage.ticketState(ticket) != .durable);
     }
 }
@@ -3835,12 +3904,12 @@ fn proveTerminal(kind: TerminalCase) !void {
     if (kind == .model) {
         try std.testing.expect(try unit.admit(.message, &prep, 1, null, .{}));
         try finishIndependent(&unit);
-        const binding = unit.work.admission.slot.admitted[0].permit.binding;
+        const binding = unit.completion().admission.saved[0].permit.binding;
         try unit.queueFailure(std.testing.allocator, .{ .model = .{ .binding = binding, .failure = .{ .uncorrelated = "provider_prepare" }, .disposition = .ordinary, .faults = .{} } });
     } else {
         try std.testing.expect(try unit.pickBash(.{ .out = &input, .capacity = .fromFree(2, true), .timeout_ms = 30_000 }, .{}));
         try finishIndependent(&unit);
-        const binding = (try unit.work.bash.result).?.permit.binding;
+        const binding = (try unit.completion().bash).?.permit.binding;
         var item = settleLaneItem(binding, @tagName(kind));
         item.code = if (kind == .cancel) .cancelled else .spawn_failed;
         try unit.queueFailure(std.testing.allocator, .{ .action = item });

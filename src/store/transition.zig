@@ -574,6 +574,7 @@ pub fn Run(comptime T: type) type {
 
         pub fn setItem(r: *Self, target: *store_core.Lane, t: *T, input: *const T.Input, faults: Faults) Queue.SetItem {
             t.* = .{ .input = input.* };
+            r.answer = error.StoreFenced;
             r.t = t;
             r.core.faults = faults;
             const Hooks = struct {

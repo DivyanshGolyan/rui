@@ -2765,6 +2765,26 @@ pub const Store = struct {
         chosen: ?ready_set.ActionPick = null,
         routed: ?ready_set.ActionPick = null,
 
+        pub fn resolve(input: action_domain.AdmitNextBash.Input, answer: transition.Plan(action_domain.AdmitNextBash).Answer, out: *ActionExecutionInput, result: *Answer) !enum { current, gone } {
+            switch (answer.verdict) {
+                .deferred => unreachable,
+                .committed => |launch| result.* = launch.admit(input, out) catch |err| {
+                    result.* = err;
+                    return err;
+                },
+                .declined => {},
+                .gone => return .gone,
+                .failed => |err| {
+                    switch (err) {
+                        error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
+                        else => result.* = err,
+                    }
+                    return err;
+                },
+            }
+            return .current;
+        }
+
         pub fn answered(admissions: *const BashAdmissions) []const Answer {
             return admissions.answers[0..admissions.outs.len];
         }
@@ -2880,24 +2900,13 @@ pub const Store = struct {
             var failure: ?anyerror = null;
             for (selected.slice()) |i| {
                 const at = free[i];
-                switch (answers[i].verdict) {
-                    .deferred => unreachable,
-                    .committed => |launch| admissions.answers[at] = launch.admit(inputs[i], admissions.outs[at]) catch |err| failed: {
-                        failure = failure orelse err;
-                        break :failed err;
-                    },
-                    .declined => {},
-                    .failed => |err| {
-                        switch (err) {
-                            error.SetCountMiss, error.StatementFailed, error.TooManyLookupKeys => {},
-                            else => admissions.answers[at] = err,
-                        }
-                        failure = failure orelse err;
-                    },
-                    .gone => {
-                        free[missed] = at;
-                        missed += 1;
-                    },
+                const selection = BashAdmissions.resolve(inputs[i], answers[i], admissions.outs[at], &admissions.answers[at]) catch |err| {
+                    failure = failure orelse err;
+                    continue;
+                };
+                if (selection == .gone) {
+                    free[missed] = at;
+                    missed += 1;
                 }
             }
             if (failure) |err| return err;

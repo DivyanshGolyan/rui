@@ -74,12 +74,10 @@ const Bash = struct {
     fn gather(b: *Bash) !?action.ActionAttemptAdmission {
         const selected = try b.run.outcome;
         if (selected.slice().len == 0) return null;
-        return switch (b.answer[0].verdict) {
-            .committed => |launch| try launch.admit(b.input[0], b.reservation.out),
-            .failed => |err| err,
-            .gone, .declined => null,
-            .deferred => unreachable,
-        };
+        var result: Store.BashAdmissions.Answer = null;
+        const selection = try Store.BashAdmissions.resolve(b.input[0], b.answer[0], b.reservation.out, &result);
+        if (selection == .gone) b.entry.lane.ready.distrust();
+        return result;
     }
 
     fn stamp(step: *Step) void {
