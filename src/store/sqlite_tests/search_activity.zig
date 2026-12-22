@@ -858,6 +858,7 @@ const CorpusDamage = enum {
     private,
     part,
     payload,
+    shortened,
     session,
     call,
     action,
@@ -869,6 +870,7 @@ const CorpusDamage = enum {
             .private => "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
             .part => "DELETE FROM content_part WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1) AND ordinal=1",
             .payload => "UPDATE content SET payload=zeroblob(byte_length) WHERE content_id=(SELECT part_content_id FROM content_part JOIN admission USING(content_id) WHERE session_ref=?1 AND ordinal=1)",
+            .shortened => "UPDATE content SET payload=substr(payload,1,7),byte_length=7 WHERE content_id=(SELECT content_id FROM admission WHERE session_ref=?1)",
             .session => "DELETE FROM session WHERE session_ref=?1",
             .action => "DELETE FROM action_operation WHERE session_ref=?1",
             .call => "UPDATE model_output_item SET field_metadata=zeroblob(120) WHERE session_ref=?1 AND call_ordinal=0",
@@ -945,7 +947,7 @@ fn checkCorpusDamage(damage: CorpusDamage, position: CorpusPosition, reopen: boo
             const id = try sql.queryU64(&storage, "SELECT admission_id FROM admission WHERE session_ref=?1", .{bad.slice()});
             try std.testing.expectError(error.ContentNotFound, storage.openPublicPart(bad.slice(), .{ .message = id }, 1, 0));
         },
-        .payload => {
+        .payload, .shortened => {
             const result = try arena.allocator().create(protocol.ActivitySearchFacts);
             var request: protocol.ActivitySearch = .{ .session = bad };
             try request.query.set("tail");
@@ -967,6 +969,31 @@ test "corpus damage skips a pending publication and finishes its batch durably" 
 test "corpus damage after indexing omits only the stale hit" {
     for (std.enums.values(CorpusDamage)) |damage| {
         for ([_]bool{ false, true }) |reopen| try checkCorpusDamage(damage, .indexed, reopen);
+    }
+}
+
+test "corpus damage in the index's own bookkeeping stops indexing and search" {
+    const sqlite_c = @import("../sqlite.zig").c;
+    const api = @import("../../session_search.zig");
+    for ([_][:0]const u8{ "kind=0", "kind=99", "position=0" }) |field| {
+        for ([_]bool{ false, true }) |indexed| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testingStore(&storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "publication");
+            try submitTestMessage(&storage, &tmp, "text", "text", session.slice(), "amber");
+            if (indexed) try std.testing.expect(!try storage.catchUpCorpus());
+            var buffer: [64]u8 = undefined;
+            const statement = try std.fmt.bufPrintSentinel(&buffer, "UPDATE corpus_publication SET {s}", .{field}, 0);
+            try std.testing.expectEqual(sqlite_c.SQLITE_OK, sqlite_c.sqlite3_exec(storage.sqliteDatabase(), statement, null, null, null));
+            if (indexed) {
+                const page = try std.testing.allocator.create(api.Page);
+                defer std.testing.allocator.destroy(page);
+                try std.testing.expectError(error.CorruptStore, storage.searchSessions(&.{ .start = .{ .query = try api.Query.from("amber") } }, page));
+            } else try std.testing.expectError(error.CorruptStore, storage.catchUpCorpus());
+        }
     }
 }
 

@@ -690,7 +690,7 @@ const Corpus = struct {
 
         pub fn content(self: *Indexer, field: api.Field, part: ?u32, reader: anytype, read_context: anytype, length: u64) !void {
             if (!self.selectField()) return;
-            if (self.progress.offset > length) return error.InvalidCorpusProgress;
+            if (self.progress.offset > length) return error.CorruptStore;
             while (self.progress.offset < length) {
                 const wanted = @min(length - self.progress.offset, self.buffer.len);
                 if (wanted > self.budget) return error.CorpusQuantum;
@@ -745,14 +745,13 @@ const Corpus = struct {
         defer sqlite.resetCached(stmt);
         try sqlite.bindI64(stmt, 1, key);
         if (!try row(stmt)) return null;
-        var publication: Publication = .{ .key = c.sqlite3_column_int64(stmt, 4), .item = null };
+        _ = try sqlite.readPositive(stmt, 2);
+        const kind = std.enums.fromInt(api.Kind, try sqlite.readPositive(stmt, 5) - 1) orelse return error.CorruptStore;
+        if (kind == .label) return error.CorruptStore;
         var item: Publication.Item = undefined;
-        if (!try readSession(stmt, &item)) return publication;
-        const kind = sqlite.readPositive(stmt, 5) catch return publication;
-        item.kind = std.enums.fromInt(api.Kind, kind - 1) orelse return publication;
-        if (item.kind == .label) return publication;
-        publication.item = item;
-        return publication;
+        const readable = try readSession(stmt, &item);
+        item.kind = kind;
+        return .{ .key = c.sqlite3_column_int64(stmt, 4), .item = if (readable) item else null };
     }
 
     fn readSession(stmt: *c.sqlite3_stmt, item: anytype) !bool {
