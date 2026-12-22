@@ -3953,6 +3953,18 @@ fn proveTerminal(kind: TerminalCase) !void {
 pub const HostSchedule = struct {
     pub const queueBash = action_set.queueSetBash;
 
+    pub fn damageMessage(storage: *Store, text: []const u8) !void {
+        try exec(storage, "UPDATE content SET private=1 WHERE digest=?1", .{testing.Blob{ .bytes = &protocol.contentDigest(text) }});
+    }
+
+    pub fn expectResolution(storage: *Store, session: []const u8, code: []const u8) !void {
+        try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(
+            storage,
+            "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code=?2 AND resolved_at IS NOT NULL",
+            .{ session, code },
+        ));
+    }
+
     pub fn expectAnswer(storage: *Store, operation: u64, text: []const u8) !void {
         const digest = protocol.contentDigest(text);
         try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(
