@@ -454,6 +454,7 @@ fn freezeForm(self: *Self) !bool {
         .key = form.key.text(),
         .model = form.model.text(),
         .openai = form.openai,
+        .recommended = @import("product_defaults.zig").recommended_model,
     })) {
         .invalid => |invalid| {
             if (invalid.issue) |words| self.issue = words;
@@ -2774,7 +2775,7 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
             .credential = .{ .environment = "OTHER_KEY" },
             .dialect = .@"open-responses/1",
         } }, &failure);
-        const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(@import("host_settings.zig").max_document_bytes));
+        const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(1024 * 1024));
         const custom = choice == .custom;
         const edit = choice == .openai and prior == .standard;
         const name: []const u8 = if (custom) (if (prior == .none) "custom-2" else "custom") else switch (prior) {
@@ -2809,7 +2810,7 @@ test "Sign-in guided key setup activates the chosen name and model and preserves
         try std.testing.expectEqualStrings(name, active.binding.provider.slice());
         try std.testing.expectEqualStrings("chosen-model", active.binding.model.slice());
         try std.testing.expectEqual(choice != .reuse, page.run.savedReceipt() != null);
-        const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(@import("host_settings.zig").max_document_bytes));
+        const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, alloc, .limited(1024 * 1024));
         if (prior == .standard) {
             var report: std.Io.Writer.Allocating = .init(alloc);
             try std.testing.expectError(error.HostRestartFailed, page.stopTo(&report.writer));

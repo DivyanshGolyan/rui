@@ -67,6 +67,7 @@ pub const FormInput = struct {
     model: []const u8,
     refused: ?Field,
     openai: connection_form.OpenAiForm,
+    recommended: []const u8,
 };
 
 pub const FormDecision = union(enum) {
@@ -89,7 +90,7 @@ pub fn freezeForm(setup: core.State.Setup, input: FormInput) FormDecision {
         .endpoint_valid = !custom or connection_form.validResponsesBase(input.base),
         .key = if (key.len == 0) setup.form == .builtin and input.openai.reusable else @import("secret_value.zig").valid(key),
         .model = input.model,
-        .recommended = @import("product_defaults.zig").recommended_model,
+        .recommended = input.recommended,
     })) {
         .invalid => |invalid| return .{ .invalid = invalid },
         .anthropic => return .{ .ready = .{ .setup = .{ .save = .{ .change = .{ .anthropic = key } } }, .model = null, .set_default = setup.set_default } },
@@ -189,7 +190,7 @@ test "Sign-in freezes a reusable source or the exact named change admitted by th
         .{ .destination = .anthropic, .expected = .{ .ready = .{ .model = null, .set_default = true, .setup = .{ .save = .{ .change = .{ .anthropic = key } } } } } },
     }) |case| {
         const state: core.State = .{ .destination = case.destination };
-        const actual = freezeForm(state.setup(), .{ .base = case.url, .key = case.pasted, .model = model, .refused = null, .openai = case.openai });
+        const actual = freezeForm(state.setup(), .{ .base = case.url, .key = case.pasted, .model = model, .refused = null, .openai = case.openai, .recommended = "recommended-model" });
         try std.testing.expectEqualDeep(case.expected, actual);
     }
 }
