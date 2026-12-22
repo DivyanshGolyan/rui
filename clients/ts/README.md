@@ -240,7 +240,7 @@ Pass an AbortSignal as `signal` to end the iterator immediately, even while it w
 
 `ruicode/pi-durable` reads the chats of a [pi-durable](https://www.npmjs.com/package/@earendil-works/pi-durable) app through that library's own `Storage` methods and lands each one in a Rui Session of its own, so a storage backend of your own works unchanged. It runs no pi-durable code: pass your already-open `Storage` and the `Context` your pi-durable gives it.
 
-Within a namespace, each conversation has its own Session. With the same pi-durable release and translation version, an unfinished import resumes where it stopped. A sealed import sends nothing.
+Within a namespace, each conversation has its own Session. With the same pi-durable release and translation version, an unfinished import resumes where it stopped. Import a conversation once nothing adds to it: a reply or tool result added between two runs can join an item that already landed, and is then left out. A sealed import sends nothing.
 
 ```ts
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";

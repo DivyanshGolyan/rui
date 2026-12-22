@@ -10,8 +10,8 @@ import { addSkipped, noneSkipped, PiTranslator, type PiScan, type PiSkipped } fr
 const PAGE = 256;
 const TRANSLATION_VERSION = 3;
 
-export const RESUME_GUIDANCE = `Resuming requires the same pi-durable release and translation version.
-If either changes, restart only unfinished imports. Call importConversation with each
+export const RESUME_GUIDANCE = `Resuming requires the same pi-durable release and translation version, and a
+conversation that nothing has added to since. If any of them changes, restart only unfinished imports. Call importConversation with each
 conversation ID and a new namespace. The CLI would also copy sealed conversations.`;
 
 /** What this spoke needs of a Host: a Session by idempotency key, and the import driver over the

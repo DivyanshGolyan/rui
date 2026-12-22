@@ -2,6 +2,7 @@
 
 import { pathToFileURL } from "node:url";
 
+import { RuiRequestError } from "../errors.ts";
 import { Rui, type ClientOptions, type HostSettings } from "../client.ts";
 import type { SessionCreate } from "../sessions.ts";
 import type { PiStorage } from "./storage.ts";
@@ -89,6 +90,13 @@ export function report(run: PiImportAll): string[] {
 	return lines;
 }
 
+export function json(run: PiImportAll): string {
+	const failed = run.failed.map(({ conversationId, error }) => ({
+		conversationId, error: { message: message(error), ...(error instanceof RuiRequestError ? { code: error.code } : {}) },
+	}));
+	return JSON.stringify({ ...run, failed });
+}
+
 function describe(imported: PiConversationImport): string {
 	const state = !imported.sealed ? `open at ${imported.landed} items`
 		: imported.scan === null ? "already imported" : `sent ${imported.sent} items, ${imported.landed} landed`;
@@ -136,7 +144,7 @@ export async function main(argv: readonly string[], write: (text: string) => voi
 	if ("error" in outcome) throw outcome.error;
 	if (closeFailure !== undefined) throw closeFailure;
 	const run = outcome.run;
-	write(parsed.json ? `${JSON.stringify(run)}\n` : `${report(run).join("\n")}\n`);
+	write(parsed.json ? `${json(run)}\n` : `${report(run).join("\n")}\n`);
 	return run.failed.length === 0 && run.conversations.every((imported) => imported.sealed) ? 0 : 1;
 }
 

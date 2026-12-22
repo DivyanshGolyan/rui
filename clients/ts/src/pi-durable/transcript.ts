@@ -142,8 +142,8 @@ export class PiTranslator {
 		};
 		if (head !== undefined) {
 			const summary = summaryOf(entry);
+			if (this.#held && this.#held.entry < head) this.#flush(ready);
 			if (this.#hasUser) {
-				if (this.#held && this.#held.entry < head) this.#flush(ready);
 				take({ kind: "head", first_kept: this.#firstKept(head), ...(summary ? { summary } : {}) });
 			} else if (summary) take({ kind: "user", parts: [{ kind: "text", text: summary }] });
 		} else {

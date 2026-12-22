@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { RuiRequestError } from "../src/errors.ts";
 import type { TranscriptItem } from "../src/history-import.ts";
-import { main, parseArguments, report } from "../src/pi-durable/cli.ts";
+import { json, main, parseArguments, report } from "../src/pi-durable/cli.ts";
 import { importConversation, listConversations, piDurableVersion, readConversation, sessionKeyOf, type PiImportAll, type PiImportHost, type PiImportOptions } from "../src/pi-durable/import.ts";
 import { PI_DURABLE_TARGET, PI_ENTRY, type PiEntryRecord } from "../src/pi-durable/storage.ts";
 import { noneSkipped, translate, type PiSkipped } from "../src/pi-durable/transcript.ts";
@@ -412,6 +412,12 @@ for (const kind of ["app.boundary", PI_ENTRY.user, PI_ENTRY.reset, PI_ENTRY.comp
 	}
 }
 
+test("PID-1 a leading reset leaves an earlier call without its late result", () => {
+	const translated = translate([assistantEntry(1, CALL_A), entry(2, PI_ENTRY.reset, { head: 2 }), resultEntry(3, RESULT_A)]);
+	assert.deepEqual(translated.items, [callItem("lost")]);
+	assert.deepEqual(fired(translated.skipped), { emptyItem: 1, unmatchedResult: 1 });
+});
+
 const OPTIONS: PiImportOptions = {
 	namespace: "maps", context: "the caller's context", pageSize: 2,
 	session: { workspace: "/w", connection: "openai", model: "gpt-6-sol", effort: null, compactAt: 1000, tools: [], permissionMode: "bypass" },
@@ -546,5 +552,10 @@ test("PID-9 the run's report names each conversation, each failure and every rea
 		"conversation 3 -> session s3: open at 1 items, consumed 1 of 1 entries",
 		"conversation 4: not imported: the storage stopped",
 		"2 sealed, 1 still open, 1 failed, skipped entries customKind=2, parts or edits reasoning=1",
+	]);
+	const refused = new RuiRequestError("invocation_error", "source_format_changed", "start again");
+	assert.deepEqual(JSON.parse(json({ ...run, failed: [...run.failed, { conversationId: 5, error: refused }] })).failed, [
+		{ conversationId: 4, error: { message: "the storage stopped" } },
+		{ conversationId: 5, error: { message: refused.message, code: "source_format_changed" } },
 	]);
 });
