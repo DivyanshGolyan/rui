@@ -4114,7 +4114,7 @@ fn beginForcedRefresh(run: *Run, slot: *ExecutionSlot, answered: *const Answered
         .refresh = refresh,
         .evidence = claim,
         .request_id = answered.request_id,
-        .report = .init(&report),
+        .report = .init(report),
     });
     return true;
 }
@@ -4370,7 +4370,7 @@ fn completeTransfer(
         .interpret_output => return interpretTransfer(run, workspace, slot, routed, http_status.?, pending),
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
-            switch (failTransfer(run, workspace, slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
+            switch (failTransfer(run, arrival.report.restore(), slot, completion.outcome, failure, routed, diagnostic, &answered_response, &code_buffer, evidence)) {
                 .moved_on => return,
                 .retire => {
                     slot.provider.transfer.deinit();
@@ -4402,8 +4402,9 @@ fn classifyArrival(run: *Run, workspace: *Workspace, active: *ProviderSlot, comp
         else => return arrival,
     };
     if (!evidence.disposition.answered()) return arrival;
-    const response = active.transfer.partialResponse();
+    const response = active.transfer.capturedResponse();
     arrival.error_response = model_adapter.interpretErrorResponse(&workspace.decode, active.transfer.codec(), run.shared.io, response.file, response.length, evidence.http_status, active.refusals, &workspace.provider_failure);
+    arrival.report = .init(workspace.provider_failure.report);
     if (arrival.error_response == .unreadable) stderr.print("rui: provider error capture unreadable for operation {d}: {s}\n", .{ active.owner.binding.operation_id, @errorName(arrival.error_response.unreadable) });
     return arrival;
 }
@@ -4441,7 +4442,7 @@ fn finishTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, routed
 
 fn failTransfer(
     run: *Run,
-    workspace: *Workspace,
+    report: failure_report.Report,
     slot: *ExecutionSlot,
     outcome: transport_policy.TransferOutcome,
     failure: execution.TransferFailure,
@@ -4464,11 +4465,11 @@ fn failTransfer(
     if (plan.pause) |name| observePause(run, .service, name, .{ .fail = failure });
     const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
     const unanswered = switch (plan.settle) {
-        .answered => |answered| return settleAnswered(run, workspace, slot, answered, code, diagnostic, disposition, answered_response, observation),
+        .answered => |answered| return settleAnswered(run, report, slot, answered, code, diagnostic, disposition, answered_response, observation),
         .unanswered => |unanswered| unanswered,
     };
     var evidence = observation;
-    const partial = active.transfer.partialResponse();
+    const partial = active.transfer.capturedResponse();
     if (execution.partialEnding(partial.length, outcome == .response_capture_failed)) |ending| evidence.capture = retainFailedResponse(run, .{
         .file = partial.file,
         .length = partial.length,
@@ -4486,7 +4487,7 @@ const TransferEnd = enum { retire, moved_on };
 
 fn settleAnswered(
     run: *Run,
-    workspace: *Workspace,
+    report: failure_report.Report,
     slot: *ExecutionSlot,
     plan: execution.FailurePlan.Answered,
     code: []const u8,
@@ -4498,7 +4499,6 @@ fn settleAnswered(
     const active = &slot.provider;
     const owner = active.owner;
     const answered: AnsweredAttempt = .init(owner, &active.transfer);
-    const report = workspace.provider_failure.report;
     if (plan.refresh_first and beginForcedRefresh(run, slot, &answered, report, active.rejection.refresh_once, answered_response, evidence)) return .moved_on;
     const record: store_module.ModelFailure = if (plan.rejected)
         answered.rejection(code, diagnostic.?, report)
@@ -6116,12 +6116,15 @@ test "forced refresh captures retire before custody publication across Store cla
         Boundary.retirement_observed = false;
         Boundary.observing = true;
         defer Boundary.observing = false;
-        completeTransferNow(&fixture.run, &fixture.workspace, slot, .{
+        const arrival = classifyArrival(&fixture.run, &fixture.workspace, &slot.provider, .{
             .transfer = &slot.provider.transfer,
             .outcome = .{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 401 } },
             .fact = provider_facts.answered(401),
             .queued_after = 0,
         });
+        fixture.workspace.provider_failure.report = .ofMessage("unrelated arrival");
+        var pending: ?SettleEntry = null;
+        completeTransfer(&fixture.run, &fixture.workspace, slot, arrival, &pending);
         Boundary.observing = false;
         try std.testing.expectEqual(@as(usize, 1), Boundary.closes);
         try std.testing.expect(std.c.fcntl(Boundary.response_fd, std.c.F.GETFD) < 0);

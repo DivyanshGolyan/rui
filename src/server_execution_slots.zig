@@ -155,6 +155,7 @@ pub const Completed = struct {
 pub const Arrival = struct {
     completion: provider.Completion,
     error_response: execution.ErrorResponse = .ordinary,
+    report: failure_report.Saved = .{},
 
     pub fn decision(self: Arrival) execution.TransferDecision {
         return execution.transferDecision(self.completion.outcome, self.error_response);
@@ -225,31 +226,6 @@ pub const ModelAuthenticatingSlot = struct {
     cancelled: bool = false,
 };
 
-const RefreshReport = struct {
-    const Part = struct { text: protocol.Bounded(failure_report.max_part_bytes) = .{}, cut: bool = false };
-    code: Part = .{},
-    message: Part = .{},
-
-    pub fn init(report: *const failure_report.Report) RefreshReport {
-        var saved: RefreshReport = .{};
-        inline for (.{ "code", "message" }) |field| {
-            const part = &@field(report, field);
-            @field(saved, field).text.set(part.text.slice()) catch unreachable;
-            @field(saved, field).cut = part.cut;
-        }
-        return saved;
-    }
-
-    pub fn restore(self: *const RefreshReport) failure_report.Report {
-        return failure_report.Report.restore(
-            if (self.code.text.len == 0) null else self.code.text.slice(),
-            self.code.cut,
-            if (self.message.text.len == 0) null else self.message.text.slice(),
-            self.message.cut,
-        ) catch unreachable;
-    }
-};
-
 pub const ModelRefreshingSlot = struct {
     claim_ticket: ?store_module.Ticket = null,
     owner: struct {
@@ -261,7 +237,7 @@ pub const ModelRefreshingSlot = struct {
     refresh: providers.Credential.Refresh,
     evidence: diagnostics.Evidence = .{},
     request_id: protocol.Bounded(256),
-    report: RefreshReport = .{},
+    report: failure_report.Saved = .{},
     requested: bool = false,
     cancelled: bool = false,
 };

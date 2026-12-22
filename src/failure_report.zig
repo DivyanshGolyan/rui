@@ -41,6 +41,31 @@ pub const Part = struct {
     }
 };
 
+pub const Saved = struct {
+    const Field = struct { text: Bounded(max_part_bytes) = .{}, cut: bool = false };
+    code: Field = .{},
+    message: Field = .{},
+
+    pub fn init(report: Report) Saved {
+        var saved: Saved = .{};
+        inline for (.{ "code", "message" }) |field| {
+            const part = &@field(report, field);
+            @field(saved, field).text.set(part.text.slice()) catch unreachable;
+            @field(saved, field).cut = part.cut;
+        }
+        return saved;
+    }
+
+    pub fn restore(self: *const Saved) Report {
+        return Report.restore(
+            if (self.code.text.len == 0) null else self.code.text.slice(),
+            self.code.cut,
+            if (self.message.text.len == 0) null else self.message.text.slice(),
+            self.message.cut,
+        ) catch unreachable;
+    }
+};
+
 pub const Report = struct {
     code: Part = .{},
     message: Part = .{},
