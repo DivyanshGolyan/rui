@@ -176,6 +176,7 @@ const cores = .{
     .{ "content_value.zig", @import("content_value.zig") },
     .{ "conversation_read.zig", @import("conversation_read.zig") },
     .{ "copy_gesture.zig", @import("copy_gesture.zig") },
+    .{ "corpus_pace.zig", @import("corpus_pace.zig") },
     .{ "corpus_window.zig", @import("corpus_window.zig") },
     .{ "creation_receipt.zig", @import("creation_receipt.zig") },
     .{ "creation_receipt_wire.zig", @import("creation_receipt_wire.zig") },

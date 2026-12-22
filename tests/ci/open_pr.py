@@ -16,7 +16,7 @@ current-head admission and the evidence in docs/agents/landing.md#review-evidenc
 "main" when its title starts "Fix main" and claims each open main-red issue its body closes. The claim
 lapses 30 minutes after that PR's last update, so a silent claimant cannot block the fix.
 
-When Codex hits its usage limit, `review` posts the pr-reviewer agent's verdict and model.
+When Codex hits its usage limit, `review` posts the stand-in reviewer's verdict and model.
 A clean verdict or `--fixed` marks the PR ready. The reviewed-merge workflow rechecks it on main.
 """
 import argparse
@@ -144,7 +144,7 @@ def post_review(api, repo, pr, args, verify=interim_evidence, land=land_clean):
     reviewed = args.head or pr["head"]["sha"]
     proof = verify(pr["number"], repo, api, reviewed, args.fixed)
     if not proof:
-        return 1, f"PR #{pr['number']} needs a verified Codex usage limit for one interim review and any correction."
+        return 1, f"PR #{pr['number']} needs a verified Codex usage limit for this interim review or correction."
     body = review_comment(reviewed, args.reviewer, findings, args.fixed, proof)
     api("POST", f"repos/{repo}/issues/{pr['number']}/comments", [("body", body)])
     posted = f"Posted the review verdict on PR #{pr['number']} at {reviewed[:10]}."
@@ -229,7 +229,7 @@ def main():
     commands.add_parser("ready", help="mark this branch's draft ready to run its full selected suite")
     resolving = commands.add_parser("resolve", help="resolve the named review threads and recheck landing")
     resolving.add_argument("threads", nargs="+", metavar="THREAD_ID")
-    review = commands.add_parser("review", help="post the pr-reviewer agent's verdict on a PR (default: this branch's)")
+    review = commands.add_parser("review", help="post the stand-in reviewer's verdict on a PR (default: this branch's)")
     review.add_argument("--pr", type=int)
     review.add_argument("--reviewer", required=True, help="the model that ran the review, as the verdict should name it")
     review.add_argument("--head", help="the head sha the reviewer reported (not the PR's head at posting time)")

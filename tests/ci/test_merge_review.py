@@ -113,14 +113,29 @@ class CoverageTest(unittest.TestCase):
         if "/compare/" in path:
             left, right = path.split("?")[0].split("/")[-1].split("...")
             self.compared.append((left, right))
-            fork = left if right == HEAD else (self.fork if left == HEAD else BASE)
+            fork = left if right != BASE else (self.fork if left == HEAD else BASE)
             tree = self.tree if left == HEAD else TREE
-            return {"status": self.status, "merge_base_commit": {"sha": fork},
+            return {"status": "identical" if left == right else self.status, "merge_base_commit": {"sha": fork},
                     "base_commit": {"sha": left, "commit": {"tree": {"sha": tree}}}}
         self.fail(path)
 
     def reason(self):
         return merge_review.pr_refusal(7, api=self.api, expected_head=HEAD)
+
+    def usage_limit(self, sha, minute):
+        failed, notice = usage_failure(sha)
+        when = f"2026-11-25T10:{minute}:00Z"
+        failed["body"] = failed["body"].replace("2026-11-25T09:42:51.687001Z", when)
+        failed["updated_at"] = when
+        notice.update(node_id=f"notice {minute}", created_at=f"2026-11-25T10:{minute}:30Z")
+        self.comments = [c for c in self.comments if c.get("node_id") != "summary"] + [failed, notice]
+
+    def stand_in(self, sha, minute, findings=None, fixed=False):
+        proof = merge_review.interim_evidence(7, "owner/repo", self.api, sha, fixed)
+        if proof:
+            body = open_pr.review_comment(sha, "agent", findings, fixed, proof)
+            self.comments.append(dict(verdict(False, f"2026-11-25T10:{minute}:00Z"), body=body))
+        return proof
 
     def test_the_trusted_summary_binds_to_the_full_candidate_not_a_receipt_or_claim(self):
         self.comments = [summary(HEAD)]
@@ -210,6 +225,33 @@ class CoverageTest(unittest.TestCase):
                       [failed, dict(limit, user={"login": "stranger"}), interim], [usage_failure(BASE)[0], limit, interim]):
             self.comments = wrong
             self.assertIn("usage", self.reason())
+
+    def test_a_push_after_a_clean_stand_in_review_needs_a_newly_limited_one(self):
+        self.comments = []
+        self.usage_limit(REVIEWED, "01")
+        self.assertTrue(self.stand_in(REVIEWED, "02"))
+        self.assertIsNone(self.stand_in(REVIEWED, "03"))
+        self.assertIsNone(self.stand_in(HEAD, "03"))
+        self.usage_limit(HEAD, "04")
+        self.status = "diverged"
+        self.assertIsNone(self.stand_in(HEAD, "05"))
+        self.status = "ahead"
+        self.assertTrue(self.stand_in(HEAD, "05"))
+        self.assertIsNone(self.reason())
+
+    def test_a_renewed_stand_in_review_with_findings_allows_only_its_correction(self):
+        middle = "e" * 40
+        self.comments = []
+        self.usage_limit(REVIEWED, "01")
+        self.assertTrue(self.stand_in(REVIEWED, "02"))
+        self.usage_limit(middle, "03")
+        self.assertTrue(self.stand_in(middle, "04", "One issue."))
+        found = list(self.comments)
+        self.usage_limit(HEAD, "05")
+        self.assertIsNone(self.stand_in(HEAD, "06"))
+        self.comments = found
+        self.assertTrue(self.stand_in(HEAD, "06", fixed=True))
+        self.assertIsNone(self.reason())
 
     def test_ready_summary_edits_preserve_only_the_original_verified_limit(self):
         folder = tempfile.TemporaryDirectory()

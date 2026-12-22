@@ -3482,14 +3482,21 @@ fn renderMysqlWithRoles(comptime text: []const u8, comptime roles: Roles, compti
             const where = for (tokens[from..], from..) |token, i| {
                 if (token.is("WHERE")) break i;
             } else return .{ .refused = "an @rows update names its key" };
+            const hinted = tokens[2].kind == .marker and std.mem.eql(u8, tokens[2].text, "@index");
+            const hint_end: usize = if (hinted) (closingToken(tokens, 3, from) orelse return .{ .refused = "rsql: @index needs its arguments in parentheses" }) + 1 else 2;
             renderer.emit("UPDATE ");
             renderer.range(from + 1, where) catch return .{ .refused = renderer.message };
-            renderer.emit(" STRAIGHT_JOIN " ++ tokens[1].text ++ " ON ");
+            renderer.emit(" STRAIGHT_JOIN " ++ tokens[1].text);
+            if (hinted) {
+                renderer.emit(" ");
+                renderer.range(2, hint_end) catch return .{ .refused = renderer.message };
+            }
+            renderer.emit(" ON ");
             renderer.range(where + 1, tokens.len) catch return .{ .refused = renderer.message };
             renderer.emit(" ");
             var depth: usize = 0;
-            var start: usize = 2;
-            for (tokens[2..from], 2..) |token, i| {
+            var start: usize = hint_end;
+            for (tokens[hint_end..from], hint_end..) |token, i| {
                 if (token.isSymbol("(")) depth += 1;
                 if (token.isSymbol(")")) depth -= 1;
                 const target = depth == 0 and token.kind == .word and (tokens[i - 1].is("SET") or tokens[i - 1].isSymbol(",")) and tokens[i + 1].isSymbol("=");
@@ -4857,6 +4864,27 @@ test "an UPDATE accepts only an index of its own table on both engines" {
     try std.testing.expectEqualStrings("UPDATE session_inbox INDEXED BY session_inbox_source SET updated_at=?2, position=1 WHERE target_ref=?1", S.sql);
     try std.testing.expectEqualStrings("UPDATE session_inbox FORCE INDEX (session_inbox_source) SET position=1 WHERE target_ref=?", comptime mysqlRendering(sql).rendered.prepared());
     try std.testing.expectEqualStrings("rsql: @index names an index of its own table, and session_inbox has no index turn_open", comptime statementError(.write, "UPDATE session_inbox @index(turn_open) SET position=1 WHERE target_ref=?1", struct { target: []const u8 }, void).?);
+}
+
+test "an @rows UPDATE takes an index of its own table before its join on both engines" {
+    const Args = RowList(struct { turn_id: u64, session: change_ring.Id, cutoff: u64 });
+    const hinted = Write(.{
+        .sql = "UPDATE admission @index(admission_session_order) SET turn_id=batch.turn_id FROM @rows(?1) batch WHERE admission.session_ref=batch.session AND admission_id<=batch.cutoff",
+        .Args = Args,
+        .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
+    });
+    const mysql = comptime hinted.mysql.prepared();
+    try std.testing.expect(std.mem.startsWith(u8, mysql, "UPDATE JSON_TABLE("));
+    try std.testing.expect(std.mem.indexOf(u8, mysql, " STRAIGHT_JOIN admission FORCE INDEX (admission_session_order) ON admission.session_ref=batch.session AND ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mysql, " ON admission.session_ref=batch.session AND admission_id<=batch.cutoff SET admission.updated_at=?, admission.turn_id=batch.turn_id") != null);
+    try std.testing.expect(std.mem.startsWith(u8, comptime sqliteOne(hinted).?, "UPDATE admission INDEXED BY admission_session_order SET "));
+    const plain = Write(.{
+        .sql = "UPDATE admission SET turn_id=batch.turn_id FROM @rows(?1) batch WHERE admission.session_ref=batch.session AND admission_id<=batch.cutoff",
+        .Args = Args,
+        .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
+    });
+    try std.testing.expect(std.mem.indexOf(u8, comptime plain.mysql.prepared(), "FORCE INDEX") == null);
+    try std.testing.expect(std.mem.indexOf(u8, comptime plain.mysql.prepared(), " STRAIGHT_JOIN admission ON admission.session_ref=batch.session") != null);
 }
 
 test "a typed statement renders @now after its Args, @session as its parameter and @index as INDEXED BY" {

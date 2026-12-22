@@ -1176,8 +1176,8 @@ def translate(expression, root, outputs, results, variables):
     return re.sub(r'!(?!=)', ' not ', expression)
 
 
-def jobs_running(workflow, outputs, event, root='plan', root_result='success', variables=None, names=None):
-    results = {root: root_result}
+def jobs_running(workflow, outputs, event, root='plan', root_result='success', variables=None, names=None, settled=None):
+    results = {root: root_result, **(settled or {})}
     runs = {root} if root_result == 'success' else set()
     text = workflow.split('\njobs:', 1)[1]
 
@@ -1207,13 +1207,13 @@ def jobs_running(workflow, outputs, event, root='plan', root_result='success', v
 
 
 PROMOTE = ROOT / '.github/workflows/promote.yml'
-PROMOTE_JOBS = ('qualify', 'release', 'dependency_lag', 'race_sweep')
+PROMOTE_JOBS = ('qualify', 'release', 'website', 'dependency_lag', 'race_sweep')
 
 
 class PromoteJobGraphTest(unittest.TestCase):
-    def runs(self, batch, outputs, variables=None):
+    def runs(self, batch, outputs, variables=None, settled=None):
         return jobs_running(PROMOTE.read_text(), outputs, 'workflow_dispatch', root='batch', root_result=batch,
-                            variables=variables, names=PROMOTE_JOBS)
+                            variables=variables, names=PROMOTE_JOBS, settled=settled)
 
     def test_each_batch_result_runs_exactly_its_jobs(self):
         idle = {'size': '0', 'reuse': 'false', 'weekly': 'false', 'daily': 'false', 'scheduled': 'true'}
@@ -1227,8 +1227,8 @@ class PromoteJobGraphTest(unittest.TestCase):
             'stable holds HEAD': ('success', idle, {'batch'}),
             'stable holds HEAD, weekly': ('success', dict(idle, weekly='true'), {'batch', 'dependency_lag'}),
             'green record reused': ('success', dict(idle, size='2', reuse='true', run='41', version='0.80.0'),
-                                    {'batch', 'release'}),
-            'normal qualify': ('success', dict(idle, size='2'), {'batch', 'qualify', 'release'}),
+                                    {'batch', 'release', 'website'}),
+            'normal qualify': ('success', dict(idle, size='2'), {'batch', 'qualify', 'release', 'website'}),
         }
         for case, (batch, outputs, expected) in cases.items():
             with self.subTest(case=case):
@@ -1243,7 +1243,30 @@ class PromoteJobGraphTest(unittest.TestCase):
             self.assertEqual(self.runs('success', dict(idle, size='2', reuse='true', run='41', version='0.80.0',
                                                        scheduled='false'),
                                        variables={'SCHEDULED_RELEASES': 'paused'}),
-                             {'batch', 'release'})
+                             {'batch', 'release', 'website'})
+        with self.subTest(case='a red qualification starts no website update'):
+            self.assertEqual(self.runs('success', dict(idle, size='2'), settled={'qualify': 'failure'}), {'batch'})
+        with self.subTest(case='a release that failed after publishing still starts the website update'):
+            self.assertEqual(self.runs('success', dict(idle, size='2'), settled={'release': 'failure'}),
+                             {'batch', 'qualify', 'website'})
+
+    def test_the_website_job_starts_the_update_and_a_failed_start_only_marks_the_job(self):
+        text = PROMOTE.read_text()
+        website = job(text, 'website')
+        self.assertIn('continue-on-error: true', website)
+        self.assertIn('environment: website', website)
+        self.assertIn('GH_TOKEN: ${{ secrets.WEBSITE_ACTIONS_TOKENS }}', website)
+        start = 'workflow run browser-trial.yml --repo DivyanshGolyan/ruicode.com --ref main -f publish=true'
+        for status in (0, 1):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                called = Path(directory) / 'called'
+                gh = Path(directory) / 'gh'
+                gh.write_text(f'#!/bin/sh\necho "$*" >> {called}\nexit {status}\n')
+                gh.chmod(0o755)
+                ran = subprocess.run(['bash', '-e', '-c', step_script(text, 'Start the ruicode.com update')],
+                                     env={'PATH': f'{directory}:/usr/bin:/bin'}, capture_output=True, text=True)
+                self.assertEqual((ran.returncode, called.read_text()), (status, start + '\n'))
+                self.assertEqual(f'then run: gh {start}' in ran.stdout, status == 1)
 
 
 class JobGraphTest(unittest.TestCase):
@@ -1505,7 +1528,7 @@ class ReleaseFlowTest(unittest.TestCase):
 
     def test_promotion_publishes_only_after_every_tier_on_the_same_sha(self):
         text = PROMOTE.read_text()
-        self.assertEqual(re.findall(r'(?m)^  ([a-z_]+):', text.split('\njobs:\n', 1)[1]), ['batch', 'qualify', 'release', 'dependency_lag', 'race_sweep', 'bisect'])
+        self.assertEqual(re.findall(r'(?m)^  ([a-z_]+):', text.split('\njobs:\n', 1)[1]), ['batch', 'qualify', 'release', 'website', 'dependency_lag', 'race_sweep', 'bisect'])
         self.assertIn("github.ref == 'refs/heads/main'", job(text, 'batch'))
         self.assertIn('main_qualified.py choose --main "$MAIN_SHA" --sha "$CHOSEN"', job(text, 'batch'))
         qualify = job(text, 'qualify')
