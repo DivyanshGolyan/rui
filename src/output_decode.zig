@@ -618,8 +618,9 @@ const SseEvents = struct {
     fn end(self: *SseEvents) !void {
         if (self.lines == 0) return;
         const staged = self.lines != 1;
-        if (!staged and self.first_line.len == 0) return error.EmptySseData;
+        self.lines = 0;
         const source = if (staged) self.events[@intCast(self.staged_start)..@intCast(self.event_data.length)] else self.first_line;
+        if (source.len == 0) return;
         while (true) {
             var normalized: codec_abi.Normalized = .{};
             if (self.plan) |plan| {
@@ -659,7 +660,6 @@ const SseEvents = struct {
             }
             if (!normalized.again) break;
         }
-        self.lines = 0;
     }
 
     fn verbatim(self: *SseEvents) !void {
@@ -671,7 +671,6 @@ const SseEvents = struct {
             .unreferenced => self.event_data.uncharge(line.len),
         }
         self.whole_start = self.event_data.length;
-        self.lines = 0;
     }
 };
 
@@ -2207,7 +2206,7 @@ test "SSE staging gives the grammar the same whole events under every line frami
     }
     try std.testing.expectError(error.IncompleteSseEvent, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata: " ++ completed_a ++ "\ndata: " ++ completed_b ++ "\n", 4096));
     try std.testing.expectError(error.IncompleteSseEvent, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata: " ++ completed ++ "\n", 4096));
-    try std.testing.expectError(error.EmptySseData, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata:\n\n", 4096));
+    try std.testing.expectError(error.ProviderConnectionClosed, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata:\n\n", 4096));
 }
 
 test "SSE line framing accepts spec fields and line endings without losing validation" {
@@ -2215,6 +2214,8 @@ test "SSE line framing accepts spec fields and line endings without losing valid
     const done = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}";
     const completed = "{\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}";
     const accepted = [_][]const u8{
+        "id: 42\ndata:\n\ndata: " ++ done ++ "\n\ndata: " ++ completed ++ "\n\n",
+        "data: " ++ done ++ "\n\ndata\n\ndata: " ++ completed ++ "\n\ndata: \r\n\r\n",
         "data: " ++ done ++ "\n\ndata: " ++ completed ++ "\n\n",
         "data: " ++ done ++ "\r\n\r\ndata: " ++ completed ++ "\r\n\r\n",
         "data:" ++ done ++ "\n\ndata:" ++ completed ++ "\n\n",
@@ -2236,8 +2237,10 @@ test "SSE line framing accepts spec fields and line endings without losing valid
     }
     const rejected = [_]struct { anyerror, []const u8 }{
         .{ error.ProviderConnectionClosed, "dat: " ++ done ++ "\n\n" },
-        .{ error.EmptySseData, "data:\n\n" },
-        .{ error.EmptySseData, "data: \r\n\r\n" },
+        .{ error.ProviderConnectionClosed, "data:\n\n" },
+        .{ error.ProviderConnectionClosed, "data: \r\n\r\n" },
+        .{ error.UnexpectedJsonEnd, "data:  \n\n" },
+        .{ error.UnexpectedJsonEnd, "data:\ndata:\n\n" },
         .{ error.TrailingJson, "data: " ++ done ++ "\ndata: " ++ done ++ "\n\n" },
         .{ error.IncompleteSseEvent, "data: " ++ done ++ "\n\ndata: " ++ completed ++ "\n" },
         .{ error.IncompleteSseEvent, "data: " ++ done ++ "\n\ndata: " ++ completed },
