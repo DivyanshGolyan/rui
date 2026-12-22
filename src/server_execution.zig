@@ -1566,18 +1566,14 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, mcp_calls: *server_mcp.Ca
         heap_release.releases +|= @intFromBool(@import("os").glibc_malloc);
     }
     run.shared.lifecycle.publishDispatch(.{ .occupied = @intCast(run.slots.occupied), .listing = listing, .indexing = corpus != .current, .releases = heap_release.releases });
-    const corpus_ms: u64 = switch (corpus) {
-        .index => return .again,
-        .wait_ns => |ns| std.math.divCeil(u64, ns, std.time.ns_per_ms) catch unreachable,
-        .current => std.math.maxInt(u64),
-    };
-    const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     const kind_ms: u32 = switch (kind) {
         .transport => if (mcp_calls.any()) 25 else transportWaitMs(&run.slots),
         .bash => 25,
         .idle => 100,
     };
-    awaitDispatchWake(run, @intCast(@min(drain_wait_ms, kind_ms, relistWaitMs(run), corpus_ms)));
+    const wait_ms = corpus.waitMs(@min(drain_wait_ms, kind_ms, relistWaitMs(run))) orelse return .again;
+    const wait_started = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
+    awaitDispatchWake(run, @intCast(wait_ms));
     const wait_finished = std.Io.Clock.Timestamp.now(run.shared.io, .awake);
     measurement.waited(wait_started, wait_finished);
     return .waited;

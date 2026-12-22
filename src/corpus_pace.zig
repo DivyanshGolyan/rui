@@ -6,6 +6,14 @@ pub const Step = union(enum) {
     current,
     index,
     wait_ns: u64,
+
+    pub fn waitMs(self: Step, deadline_ms: u64) ?u64 {
+        return switch (self) {
+            .current => deadline_ms,
+            .index => null,
+            .wait_ns => |ns| @min(deadline_ms, std.math.divCeil(u64, ns, 1_000_000) catch unreachable),
+        };
+    }
 };
 
 pub const Pace = struct {
@@ -95,4 +103,20 @@ test "corpus pace starts a catch-up at most once per gap and lets a behind one r
         },
     };
     for (cases) |turns| try expectTurns(turns);
+}
+
+test "the loop waits no longer than the pending indexing gap, in whole milliseconds rounded up" {
+    const cases = [_]struct { step: Step, deadline_ms: u64, want: ?u64 }{
+        .{ .step = .index, .deadline_ms = 100, .want = null },
+        .{ .step = .index, .deadline_ms = 0, .want = null },
+        .{ .step = .{ .wait_ns = 40_000_000 }, .deadline_ms = 100, .want = 40 },
+        .{ .step = .{ .wait_ns = 150_000_000 }, .deadline_ms = 100, .want = 100 },
+        .{ .step = .{ .wait_ns = 1 }, .deadline_ms = 100, .want = 1 },
+        .{ .step = .{ .wait_ns = 1_000_001 }, .deadline_ms = 100, .want = 2 },
+        .{ .step = .{ .wait_ns = gap_ns }, .deadline_ms = std.math.maxInt(u64), .want = 200 },
+        .{ .step = .{ .wait_ns = 1 }, .deadline_ms = 0, .want = 0 },
+        .{ .step = .current, .deadline_ms = 100, .want = 100 },
+        .{ .step = .current, .deadline_ms = 0, .want = 0 },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.want, case.step.waitMs(case.deadline_ms));
 }
