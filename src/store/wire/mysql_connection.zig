@@ -1,7 +1,8 @@
 const Waker = @import("os").Waker;
 const std = @import("std");
 pub const metrics_enabled = !@import("builtin").is_test and @import("build_options").store_metrics_prefix.len != 0;
-const metered = metrics_enabled or @import("builtin").is_test;
+const is_test = @import("builtin").is_test;
+const metered = metrics_enabled or is_test;
 const socket_os = @import("os").socket;
 pub const mysql = @import("mysql.zig");
 pub const tls = @import("tls.zig");
@@ -116,6 +117,7 @@ pub const Connection = struct {
     login_sent: bool,
     login_phase: enum { idle, connecting, handshake, auth },
     next_address: ?*std.c.addrinfo,
+    testing_hold_connect: if (is_test) ?*const bool else void,
     write_error: ?Error,
     queries: u64,
     meter: if (metered) ?Meter else void,
@@ -191,6 +193,7 @@ pub const Connection = struct {
         deadline_ms: u32,
         client: mysql.Client,
         addresses: ?*std.c.addrinfo,
+        testing_hold_connect: if (is_test) ?*const bool else void = if (is_test) null else {},
 
         pub fn resolve(options: Options) OpenError!Login {
             const client = try mysql.Client.init(.{
@@ -233,6 +236,7 @@ pub const Connection = struct {
     };
 
     pub fn reopen(self: *Connection, options: Options, refusal: *std.Io.Writer) OpenError!void {
+        try self.checkContext(options.address);
         const target = Login.resolve(options) catch |err| {
             std.crypto.secureZero(u8, self.send_buffer[0..mysql.send_buffer_min]);
             return err;
@@ -254,14 +258,19 @@ pub const Connection = struct {
         try self.nextTcp();
     }
 
-    pub fn startLogin(self: *Connection, target: *const Login) OpenError!void {
-        if ((target.address == .tcp_tls) != (self.context != null)) return error.TlsRefused;
+    fn checkContext(self: *const Connection, address: Address) error{TlsRefused}!void {
+        if ((address == .tcp_tls) != (self.context != null)) return error.TlsRefused;
         if (self.context) |*context| {
-            const verify = target.address.tcp_tls.trust != .encrypted_only;
+            const verify = address.tcp_tls.trust != .encrypted_only;
             if (verify != context.verifiesPeer()) return error.TlsRefused;
         }
+    }
+
+    pub fn startLogin(self: *Connection, target: *const Login) OpenError!void {
+        try self.checkContext(target.address);
         self.login_phase = .auth;
         self.next_address = target.addresses;
+        if (is_test) self.testing_hold_connect = target.testing_hold_connect;
         self.fd = -1;
         self.deadline_ms = target.deadline_ms;
         self.lost = false;
@@ -730,6 +739,10 @@ pub const Connection = struct {
         return error.ConnectFailed;
     }
 
+    fn connectHeld(self: *const Connection) bool {
+        return is_test and if (self.testing_hold_connect) |hold| hold.* else false;
+    }
+
     fn connectTo(self: *Connection, family: c_uint, address: *const std.c.sockaddr, len: std.c.socklen_t) OpenError!void {
         const fd = std.c.socket(family, std.c.SOCK.STREAM, 0);
         if (fd < 0) return error.SystemResources;
@@ -739,7 +752,7 @@ pub const Connection = struct {
         }
         self.fd = fd;
         if (!socket_os.configure(fd, family != std.c.AF.UNIX)) return error.SystemResources;
-        while (true) switch (std.posix.errno(std.c.connect(fd, address, len))) {
+        while (true) switch (if (self.connectHeld()) .INPROGRESS else std.posix.errno(std.c.connect(fd, address, len))) {
             .SUCCESS => {
                 self.login_phase = .auth;
                 return;
@@ -756,7 +769,7 @@ pub const Connection = struct {
 
     fn checkConnect(self: *Connection) OpenError!Progress {
         var fd = std.c.pollfd{ .fd = self.fd, .events = std.c.POLL.OUT, .revents = 0 };
-        const ready = std.c.poll(@ptrCast(&fd), 1, 0);
+        const ready = if (self.connectHeld()) 0 else std.c.poll(@ptrCast(&fd), 1, 0);
         if (ready == 0 or std.posix.errno(ready) == .INTR) return .writable;
         var result: c_int = 0;
         var result_len: std.c.socklen_t = @sizeOf(c_int);
@@ -2005,13 +2018,18 @@ test "login timeout advances only a pending TCP connect and stops at the last ad
         var address = first.addresses.?.*;
         address.next = if (case == .exhausted) null else second.addresses;
         target.addresses = &address;
+        var hold = case != .greeting;
+        target.testing_hold_connect = &hold;
         try connection.prepare(options);
         defer connection.close();
         try connection.startLogin(&target);
         if (case == .greeting) {
             while (try connection.stepLogin(&refusal.writer) == .writable) try connection.wait(std.c.POLL.OUT);
             try std.testing.expectEqual(Connection.Progress.readable, try connection.stepLogin(&refusal.writer));
-        } else connection.login_phase = .connecting;
+        } else {
+            try std.testing.expectEqual(Connection.Progress.writable, try connection.stepLogin(&refusal.writer));
+            hold = false;
+        }
         switch (case) {
             .fallback => {
                 try connection.loginWaitFailed(error.DeadlineExceeded);
@@ -2106,5 +2124,41 @@ test "TLS backpressure resumes a batch and a streamed query without skipping or 
         }
         try std.testing.expect(try connection.next() == .ok);
         try std.testing.expect(connection.isReady());
+    }
+}
+
+test "reopen refuses incompatible TLS transport and verification before invalid credentials or failed resolution" {
+    const allocator = std.testing.allocator;
+    const connection = try allocator.create(Connection);
+    defer allocator.destroy(connection);
+    var refusal: std.Io.Writer.Discarding = .init(&.{});
+    const encrypted: Address = .{ .tcp_tls = .{ .host = "127.0.0.1", .port = 3306, .trust = .encrypted_only } };
+    const plain: Address = .{ .tcp = .{ .host = "127.0.0.1", .port = 3306 } };
+    const verified: Address = .{ .tcp_tls = .{ .host = "127.0.0.1", .port = 3306, .trust = .system } };
+    const Case = struct { original: Address, replacement: Address };
+    for ([_]Case{
+        .{ .original = plain, .replacement = encrypted },
+        .{ .original = encrypted, .replacement = plain },
+        .{ .original = encrypted, .replacement = verified },
+    }) |case| {
+        var options: Options = .{ .address = case.original, .user = "rui", .password = "", .database = "rui" };
+        try connection.prepare(options);
+        defer connection.close();
+        options.address = case.replacement;
+        const target = try Connection.Login.resolve(options);
+        defer target.deinit();
+        try std.testing.expectError(error.TlsRefused, connection.startLogin(&target));
+        options.user = "";
+        try std.testing.expectError(error.InvalidOptions, Connection.Login.resolve(options));
+        try std.testing.expectError(error.TlsRefused, connection.reopen(options, &refusal.writer));
+        options.user = "rui";
+        const bad_host = "invalid::address::literal";
+        switch (options.address) {
+            .tcp => |*tcp| tcp.host = bad_host,
+            .tcp_tls => |*tcp| tcp.host = bad_host,
+            .unix_socket => unreachable,
+        }
+        try std.testing.expectError(error.HostNotFound, Connection.Login.resolve(options));
+        try std.testing.expectError(error.TlsRefused, connection.reopen(options, &refusal.writer));
     }
 }
