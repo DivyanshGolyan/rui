@@ -2,7 +2,6 @@ const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
 const content_value = @import("../../content_value.zig");
-const access = @import("../access.zig");
 const rsql = @import("../rsql.zig");
 const content = @import("content.zig");
 const parts = @import("content_parts.zig");
@@ -52,7 +51,7 @@ pub fn step(a: anytype, reader: *Reader) !Progress {
         .parts => return switch (try reader.cursor.?.value.step(a)) {
             .raw => .pending,
             .rows => blk: {
-                try access.runAs(a, error.CorruptStore);
+                try a.run();
                 break :blk .pending;
             },
             .certified => .{ .certified = .{ .identity = reader.value.reference.parts, .owner = reader.owner } },
@@ -70,7 +69,7 @@ pub fn openPart(a: anytype, session: []const u8, owner: content_value.Owner, ord
     const value = try resolve(a, session, owner);
     var selected: part_row.Result = null;
     a.read(part_row, .{ .content_id = value.content_id, .ordinal = ordinal }, &selected);
-    try access.runAs(a, error.CorruptStore);
+    try a.run();
     const row = selected orelse return error.ContentNotFound;
     const part = switch (try content.Field.of(row, "part")) {
         .present => |present| present,
@@ -87,7 +86,7 @@ fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content
         .message => |admission| blk: {
             var row: message.Result = null;
             a.read(message, .{ .session = session, .admission = admission }, &row);
-            try access.runAs(a, error.CorruptStore);
+            try a.run();
             const found = row orelse return error.ContentNotFound;
             if (!found.consistent) return error.CorruptStore;
             break :blk switch (try content.Field.of(found, "message")) {

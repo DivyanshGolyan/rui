@@ -541,8 +541,8 @@ pub const Replies = struct {
             error.ResultDeleted => return refuse(fd, 409, .result_unavailable, "result_deleted"),
             else => return Replies.refuseRead(self, fd, "result observation", err),
         };
-        const location = self.store.openContent(self.store.bind(), reference) catch |err| return Replies.refuseRead(self, fd, "result content read", err);
-        _ = try fd.start(.{ .content = .{ .location = location, .start = 0, .stream = true, .public = false } }, .{});
+        const location = self.store.openSessionContent(self.store.bind(), reference) catch |err| return Replies.refuseRead(self, fd, "result content read", err);
+        self.deliverContent(fd, .{ .location = location, .start = 0, .stream = true, .public = false });
     }
 
     noinline fn replyReadAction(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "read_action")) !void {
@@ -671,7 +671,7 @@ pub const Replies = struct {
             error.ContentNotFound, error.ContentIsText, error.RangeOutOfBounds => return refuse(fd, 409, .parts_unavailable, @errorName(err)),
             else => return Replies.refuseRead(self, fd, "public part content", err),
         };
-        try Replies.deliverPublicContent(self, fd, location, command.start, command.stream);
+        self.deliverContent(fd, .{ .location = location, .start = command.start, .stream = command.stream, .public = true });
     }
 
     noinline fn replyActivityContent(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "activity_content"), request_number: u64) !void {
@@ -680,7 +680,7 @@ pub const Replies = struct {
             else => return Replies.refuseRead(self, fd, "activity content", err),
         };
         const tools = switch (body) {
-            .content => |stored| return Replies.deliverPublicContent(self, fd, self.store.contentAt(self.store.bindToRef(command.session.slice()), stored), 0, true),
+            .content => |stored| return self.deliverContent(fd, .{ .location = self.store.contentAt(self.store.bindToRef(command.session.slice()), stored), .start = 0, .stream = true, .public = true }),
             .tool_set => |tools| tools,
         };
         var storage: store_module.SessionReportCapture = undefined;
@@ -766,11 +766,10 @@ pub const Replies = struct {
         try replyJsonGrowing(fd, 200, protocol.tools_status_reply.maxBytes(rows.len), host_reply.renderToolsStatus, .{ self.instance, rows });
     }
 
-    fn deliverPublicContent(self: *Replies, fd: *Reply, location: store_module.ContentLocation, start: u64, stream: bool) !void {
-        _ = fd.start(.{ .content = .{ .location = location, .start = start, .stream = stream, .public = true } }, .{}) catch |err| {
-            self.lifecycle.fenceDispatch("public content", err);
+    fn deliverContent(self: *Replies, fd: *Reply, content: @FieldType(Answer, "content")) void {
+        _ = fd.start(.{ .content = content }, .{}) catch |err| {
             fd.deinit();
-            return refuse(fd, 500, .invocation_error, "canonical_store_failure");
+            return self.refuseRead(fd, "reply content", err);
         };
     }
 
@@ -785,8 +784,8 @@ pub const Replies = struct {
             error.ContentNotFound => return refuse(fd, 409, .action_unavailable, @errorName(err)),
             else => return Replies.refuseRead(self, fd, phase, err),
         };
-        const location = self.store.openContent(self.store.bindToRef(command.session.slice()), resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);
-        _ = fd.start(.{ .content = .{ .location = location, .start = 0, .stream = true, .public = false } }, .{}) catch {};
+        const location = self.store.openSessionContent(self.store.bindToRef(command.session.slice()), resolved) catch |err| return Replies.refuseRead(self, fd, phase, err);
+        self.deliverContent(fd, .{ .location = location, .start = 0, .stream = true, .public = false });
     }
 
     fn refuseRead(self: *Replies, reply: *Reply, phase: []const u8, err: anyerror) void {
@@ -1205,6 +1204,131 @@ fn deliverActivityContentForTesting(replies: *Replies, fd: std.posix.fd_t, reque
     defer reply.deinit();
     try Replies.replyActivityContent(replies, &reply, &command, 0);
     sendReply(replies.io, fd, &reply) catch |err| replies.fenceIfStoreFailed("public content", err);
+}
+
+test "damaged content refuses only the affected read or ends its started body" {
+    const action_arguments = "{\"description\":\"Run\",\"cmd\":\"true\"}";
+    const Route = enum { activity, part, result, arguments, call_id };
+    const Damage = enum { digest, short, missing_content, missing_part };
+    const Case = struct {
+        fn prepareRequest(storage: *store_module.Store, tmp: *std.testing.TmpDir, route: Route, text: []const u8, request: *wire_request.Request) !void {
+            const testing = store_module.testing;
+            const session = try testing.configureTestSession(storage, "damaged");
+            switch (route) {
+                .activity => {
+                    try testing.submitTestMessage(storage, tmp, "input", "input", session.slice(), text);
+                    const position = try testing.queryU64(storage, "SELECT admission_position FROM admission WHERE command_key=?1", .{"input"});
+                    request.* = .{ .activity_content = .{ .session = session, .position = position } };
+                },
+                .part => {
+                    try testing.submitTestMessageParts(storage, tmp, "parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = text } });
+                    const id = try testing.queryU64(storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"parts"});
+                    request.* = .{ .public_part_content = .{ .session = session, .owner = .{ .message = id }, .part = 1, .stream = true } };
+                },
+                .result => {
+                    try testing.answerTestTurn(storage, tmp, session.slice(), "answer", &.{.{ .encoded = text, .decoded = text }});
+                    request.* = .{ .read_result = .{} };
+                    try request.read_result.key.set("answer-key");
+                },
+                .arguments, .call_id => {
+                    try testing.submitTestMessage(storage, tmp, "input", "input", session.slice(), "run");
+                    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    const call_id = if (route == .call_id) text else "call";
+                    const args = if (route == .arguments) text else action_arguments;
+                    const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, args, .{});
+                    defer std.testing.allocator.free(encoded);
+                    try store_module.settleCallsForTesting(storage, tmp, binding, "call", &.{.{
+                        .item_id = "item",
+                        .name = "bash",
+                        .encoded_call_id = call_id,
+                        .decoded_call_id = call_id,
+                        .encoded_arguments = encoded[1 .. encoded.len - 1],
+                        .decoded_arguments = args,
+                    }});
+                    const action = try testing.queryU64(storage, "SELECT action_id FROM action_operation WHERE session_ref=?1", .{session.slice()});
+                    const read: protocol.ReadActionArguments = .{ .session = session, .action_id = action };
+                    request.* = if (route == .arguments) .{ .read_action_arguments = read } else .{ .read_action_call_id = read };
+                },
+            }
+        }
+
+        fn check(route: Route, damage: Damage, later: bool) !void {
+            errdefer std.debug.print("{t} {t} later={}\n", .{ route, damage, later });
+            const testing = store_module.testing;
+            const sql = testing.sqlite_only;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: store_module.Store = undefined;
+            try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const good = try testing.configureTestSession(&storage, "intact");
+            var bytes: [protocol.content_window_bytes + action_arguments.len]u8 = undefined;
+            const text = bytes[0..if (later) bytes.len else action_arguments.len];
+            @memset(text, if (route == .arguments) ' ' else 'x');
+            if (route == .arguments) @memcpy(text[text.len - action_arguments.len ..], action_arguments);
+            var request: wire_request.Request = undefined;
+            try prepareRequest(&storage, &tmp, route, text, &request);
+            const digest = protocol.contentDigest(text);
+            const id = try sql.queryU64(&storage, "SELECT content_id FROM content WHERE digest=?1", .{testing.Blob{ .bytes = &digest }});
+            switch (damage) {
+                .digest => try sql.exec(&storage, "UPDATE content SET payload=CAST(substr(payload,1,byte_length-1)||X'00' AS BLOB) WHERE content_id=?1", .{id}),
+                .short => {
+                    try sql.exec(&storage, "PRAGMA ignore_check_constraints=ON", .{});
+                    defer sql.exec(&storage, "PRAGMA ignore_check_constraints=OFF", .{}) catch unreachable;
+                    try sql.exec(&storage, "UPDATE content SET payload=substr(payload,1,byte_length-1) WHERE content_id=?1", .{id});
+                },
+                .missing_part => try sql.exec(&storage, "DELETE FROM content_part WHERE part_content_id=?1", .{id}),
+                .missing_content => if (!later) try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id}),
+            }
+            var lease: platform.StoreLease = undefined;
+            lease.paths = .{};
+            var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
+            var host_parts: TestParts = undefined;
+            host_parts.attach(&host, &lease);
+            var execution_state: execution_owner.Execution = undefined;
+            execution_state.init(&.{}, null, &host_parts.lifecycle, &host.scratch_used, null);
+            var replies = Replies.init(testing_parts.sharedOf(&host), testing_parts.factsOf(&host), &execution_state);
+            var retained: ?named_scratch.Owner = null;
+            var reply: Reply = undefined;
+            reply.init(host.io, host.allocator, null);
+            defer reply.deinit();
+            try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null, .retained_scratch = &retained });
+            if (later) {
+                if (damage == .missing_content) try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{id});
+                var sockets: [2]c_int = undefined;
+                try std.testing.expectEqual(0, std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
+                defer _ = std.c.close(sockets[0]);
+                defer _ = std.c.close(sockets[1]);
+                try std.testing.expectError(error.SessionDamaged, sendReply(host.io, sockets[0], &reply));
+                _ = socket_os.shutdown(sockets[0], std.c.SHUT.WR);
+                var wire: [protocol.content_window_bytes + 512]u8 = undefined;
+                const count = std.c.recv(sockets[1], &wire, wire.len, std.c.MSG.WAITALL);
+                try std.testing.expect(count > 0);
+                const received = wire[0..@intCast(count)];
+                try std.testing.expect(std.mem.startsWith(u8, received, "HTTP/1.1 200 "));
+                try std.testing.expectEqualStrings(text[0..protocol.content_window_bytes], server_reply.bodyOf(received));
+            } else {
+                const wire = try server_reply.sentWire(host.io, host.allocator, &reply);
+                defer host.allocator.free(wire);
+                const gone = damage == .missing_content or damage == .missing_part;
+                try std.testing.expect(std.mem.startsWith(u8, wire, if (gone) "HTTP/1.1 409 " else "HTTP/1.1 500 "));
+                try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(wire), if (gone) "\"ContentNotFound\"" else "\"SessionDamaged\"") != null);
+            }
+            try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+            try std.testing.expect((try storage.inspectSessionForTesting(good.slice())).found);
+            try testing.submitTestMessage(&storage, &tmp, "next", "next", good.slice(), "still here");
+        }
+    };
+
+    for (std.enums.values(Route)) |route| {
+        for ([_]bool{ false, true }) |later| {
+            for (std.enums.values(Damage)) |damage| {
+                if (damage == .missing_part and (route != .part or later)) continue;
+                if (damage == .missing_content and !later and route != .activity and route != .part) continue;
+                try Case.check(route, damage, later);
+            }
+        }
+    }
 }
 
 test "INS-5 activity content stream native delivery reads each byte once and closes on failed handoff" {

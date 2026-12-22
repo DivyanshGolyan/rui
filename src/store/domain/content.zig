@@ -201,6 +201,8 @@ pub const Windows = struct {
     }
 };
 
+const Consumer = enum { host, reply };
+
 pub const ReadIntent = union(enum) { range, stream: ?u64, request };
 
 pub const ContentWindow = struct {
@@ -213,6 +215,7 @@ pub const ContentWindow = struct {
     prefetch_length: usize = 0,
     check: DigestCheck = .{},
     may_prefetch: bool,
+    consumer: Consumer = .host,
     inline_bytes: ?[]const u8 = null,
 
     pub fn of(content_id: i64, reference: ContentReference, intent: ReadIntent) ContentWindow {
@@ -271,6 +274,11 @@ pub const ContentReader = struct {
 
     pub fn openStream(self: *ContentReader, location: ContentLocation) void {
         self.* = .{ .window = .of(location.content_id, location.reference, .{ .stream = null }), .lane = location.lane };
+    }
+
+    pub fn openReply(self: *ContentReader, location: ContentLocation, stream: bool) void {
+        if (stream) self.openStream(location) else self.open(location);
+        self.window.consumer = .reply;
     }
 
     pub fn absorbKnown(self: *ContentReader, bytes: []const u8) error{CorruptStore}!void {
@@ -513,21 +521,25 @@ pub fn Interning(comptime capacity: usize) type {
     };
 }
 
-pub fn openContentIdentity(lane: *store_core.Lane, reference: ContentReference, private: bool) !ContentLocation {
-    return lane.host.queue().run(openContentIdentityHeld, lane, .{ reference, private });
+pub fn openContentIdentity(lane: *store_core.Lane, reference: ContentReference, consumer: Consumer) !ContentLocation {
+    return lane.host.queue().run(openContentIdentityHeld, lane, .{ reference, consumer });
 }
 
-fn openContentIdentityHeld(lane: *store_core.Lane, reference: ContentReference, private: bool) !ContentLocation {
+fn openContentIdentityHeld(lane: *store_core.Lane, reference: ContentReference, consumer: Consumer) !ContentLocation {
     const entry = try store_core.enter(lane, .none);
     defer entry.release();
-    const id = try entry.finish(error{ContentIsParts}, readContentId(&entry, reference, private));
+    const id = try readContentId(&entry, reference, consumer);
     return .{ .lane = lane, .reference = reference, .content_id = id };
 }
 
-noinline fn readContentId(entry: *const store_core.Entry, reference: ContentReference, private: bool) !i64 {
+noinline fn readContentId(entry: *const store_core.Entry, reference: ContentReference, consumer: Consumer) !i64 {
     var a: Access(.read, error{}) = .open(entry);
     defer a.deinit();
-    return contentIdOf(&a, reference, private);
+    const result = contentIdOf(&a, reference, false);
+    return switch (consumer) {
+        .host => entry.finish(error{ContentIsParts}, result),
+        .reply => entry.finishSessionRead(error{ContentIsParts}, if (a.failure) |err| err else result),
+    };
 }
 
 const lookup_public = rsql.Read(.{
@@ -574,7 +586,11 @@ fn readOwnedContentHeld(lane: *store_core.Lane, window: *ContentWindow, start: u
     defer entry.release();
     var a: Access(.read, error{}) = .open(&entry);
     defer a.deinit();
-    try entry.finish(Ordinary.content, window.readHeld(&a, start, destination));
+    const result = window.readHeld(&a, start, destination);
+    switch (window.consumer) {
+        .host => try entry.finish(Ordinary.content, result),
+        .reply => try entry.finishSessionRead(Ordinary.none, result),
+    }
     if (witness) |check| try entry.finish(Ordinary.none, check.verify(start, destination));
 }
 

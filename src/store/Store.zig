@@ -2005,7 +2005,7 @@ pub const Store = struct {
                         token.* = .{ .instance = self.instance, .generation = generation, .session = session_ref[0..session_id.bytes].* };
                         return false;
                     }
-                    if (sessionDamaged(err)) return error.SessionDamaged;
+                    if (sessionDamaged(Ordinary.none, err)) return error.SessionDamaged;
                 }
                 try entry.finishCapture(watched.failed, result);
                 return true;
@@ -4052,7 +4052,12 @@ pub const Store = struct {
 
     pub fn openContent(self: *Store, lane: *Lane, reference: ContentReference) !ContentLocation {
         std.debug.assert(lane.host == self);
-        return content_domain.openContentIdentity(lane, reference, false);
+        return content_domain.openContentIdentity(lane, reference, .host);
+    }
+
+    pub fn openSessionContent(self: *Store, lane: *Lane, reference: ContentReference) !ContentLocation {
+        std.debug.assert(lane.host == self);
+        return content_domain.openContentIdentity(lane, reference, .reply);
     }
 
     pub fn locate(self: *Store, lane: *Lane, stored: content_domain.StoredContent) ContentLocation {
@@ -4835,8 +4840,8 @@ pub const CorpusVisit = enum {
     }
 };
 
-fn sessionDamaged(err: anyerror) bool {
-    return err == error.CorruptStore;
+fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
+    return err == error.CorruptStore or (err == error.ContentNotFound and !Ordinary.contains(Expected, err));
 }
 
 pub const Entry = struct {
@@ -4894,7 +4899,7 @@ pub const Entry = struct {
     pub fn finishSessionRead(self: Entry, comptime Expected: type, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (sessionDamaged(err)) return error.SessionDamaged;
+            if (sessionDamaged(Expected, err)) return error.SessionDamaged;
             return self.finish(Expected, @as(Result, err));
         }
     }
@@ -5575,6 +5580,21 @@ const Survey = packed struct(u16) {
         return .{ .core = survey.core, .mcp = survey.mcp, .bash = survey.bash, .message = survey.message, .tool_continuation = survey.tool_continuation, .retry = survey.retry, .retry_waiting = survey.retry_waiting };
     }
 };
+
+test "damaged content distinguishes missing stored bytes from engine failures" {
+    const Case = struct { err: anyerror, resolved: bool, lookup: bool = false };
+    for ([_]Case{
+        .{ .err = error.CorruptStore, .resolved = true, .lookup = true },
+        .{ .err = error.ContentNotFound, .resolved = true },
+        .{ .err = error.StatementFailed, .resolved = false },
+        .{ .err = error.ContentReadFailed, .resolved = false },
+        .{ .err = error.StoreConnectionLost, .resolved = false },
+        .{ .err = error.CanonicalStorageFull, .resolved = false },
+    }) |case| {
+        try std.testing.expectEqual(case.resolved, sessionDamaged(Ordinary.none, case.err));
+        try std.testing.expectEqual(case.lookup, sessionDamaged(Ordinary.content, case.err));
+    }
+}
 
 test "corpus damage distinguishes unavailable Session rows, visitor stops and engine failures" {
     const Case = struct { result: anyerror!void, failure: ?anyerror = null, expected: anyerror!CorpusVisit };
