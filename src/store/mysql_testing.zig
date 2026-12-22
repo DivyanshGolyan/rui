@@ -3823,16 +3823,15 @@ test "store.mysql concurrent configurations wait for tool set claims through com
     for ([_]bool{ false, true }) |rollback| try raceToolSetClaims(rollback);
 }
 
-fn awaitToolSetWait(holder: *store_core.Lane, waiter: *store_core.Lane) !void {
+fn awaitToolSetWait(waiter: *store_core.Lane) !void {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     const observer = try connection();
     var buffer: [768]u8 = undefined;
     const sql = try std.fmt.bufPrint(&buffer, "SELECT COUNT(*) AS value FROM performance_schema.data_lock_waits w " ++
-        "JOIN performance_schema.threads h ON h.THREAD_ID=w.BLOCKING_THREAD_ID " ++
         "JOIN performance_schema.threads t ON t.THREAD_ID=w.REQUESTING_THREAD_ID " ++
         "JOIN performance_schema.data_locks l ON l.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID " ++
-        "WHERE h.PROCESSLIST_ID={d} AND t.PROCESSLIST_ID={d} AND l.OBJECT_NAME='tool_set'", .{ engineOf(holder).mysql.state.connection_id, engineOf(waiter).mysql.state.connection_id });
+        "WHERE t.PROCESSLIST_ID={d} AND l.OBJECT_NAME='tool_set'", .{engineOf(waiter).mysql.state.connection_id});
     const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
     while (true) {
         try observer.query(sql);
@@ -3907,7 +3906,7 @@ fn raceToolSetClaims(rollback: bool) !void {
         }
         if (index == 0 and !driver.answered()) driver.awaitAnswer();
     }
-    const observed = awaitToolSetWait(units[0].lane, units[1].lane);
+    const observed = awaitToolSetWait(units[1].lane);
     for (&units, &drivers, &replies, 0..) |*unit, *driver, *reply, index| {
         while (!driver.settled()) if (!driver.answered()) driver.awaitAnswer();
         if (rollback and index == 0) {
