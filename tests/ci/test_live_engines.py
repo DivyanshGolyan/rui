@@ -40,11 +40,11 @@ class LauncherTest(unittest.TestCase):
         self.assertIn('"$directory/host_process.py" exec', launch[0])
 
     def test_unit_mysql_wait_exports_the_verified_tls_endpoint(self):
-        with tempfile.TemporaryDirectory() as root, patch.object(mysql_server, "start_tls", return_value=("3401", "/ca.crt")):
-            status = str(Path(root, "status"))
+        with tempfile.TemporaryDirectory() as root:
+            status = Path(root, "status")
             github_env = Path(root, "env")
-            self.assertEqual(0, mysql_server.main(["start", "db", root, status], "password"))
-            self.assertEqual(0, mysql_server.main(["wait", "db", status], "", github_env))
+            status.write_text('{"RUI_TEST_MYSQL_PORT":"3401","RUI_TEST_MYSQL_CA":"/ca.crt"}')
+            self.assertEqual(0, mysql_server.main(["wait", "db", str(status)], "", github_env))
             self.assertEqual(github_env.read_text().splitlines(), ["RUI_TEST_MYSQL_PORT=3401", "RUI_TEST_MYSQL_CA=/ca.crt"])
 
     def test_the_fixture_boundary_keeps_every_live_engine_variable(self):

@@ -19,6 +19,7 @@ front of a server through that same directory (store_rounds_cases.py).
 """
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
@@ -154,7 +155,7 @@ def main(argv, root_password, github_env=None):
         return int(status) if status.isdecimal() else 0
     if argv[:1] == ["wait"] and len(argv) == 3:
         name, status_file = argv[1:]
-        status = host_process.wait_for(lambda: open(status_file).read() if os.path.exists(status_file) else "",
+        status = host_process.wait_for(lambda: Path(status_file).read_text() if os.path.exists(status_file) else "",
                                        f"{status_file} from mysql_server.py start", timeout=READY_SECONDS,
                                        interval=1)
         if status.isdecimal():
