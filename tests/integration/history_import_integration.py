@@ -3,7 +3,6 @@
 import json
 import shutil
 import tempfile
-import threading
 
 from control_fixture import StreamingEndpoint, configure, message, raw_request, start_host
 import host_process
@@ -100,10 +99,9 @@ def main():
     store = state / "store"
     store.mkdir(mode=0o700)
     endpoint = StreamingEndpoint()
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     process = None
     try:
-        thread.start()
+        endpoint.start()
         process, fields = start_host(store, f"http://127.0.0.1:{endpoint.server_address[1]}/responses")
         socket_path = fields["socket"]
         session = configure(state, store, "import-config")
@@ -177,7 +175,7 @@ def main():
         assert refusal(begin(socket_path, store, used)) == "source_in_other_session"
     finally:
         dispose_all(endpoint.release.set,
-                    lambda: dispose_endpoint(process, endpoint, thread, 3),
+                    lambda: dispose_endpoint(process, endpoint, 3),
                     lambda: shutil.rmtree(state))
 
 

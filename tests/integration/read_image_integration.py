@@ -64,10 +64,9 @@ def prove_case(root, name):
         delivery_response = fixture.sse_answer("delivery-answer", "delivery-reasoning", "delivery-message", "delivered")[0]
         responses.append((delivery_response, delivery_release))
     endpoint = fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints = {endpoint: thread}
+    endpoints = [endpoint]
     processes = []
-    thread.start()
+    endpoint.start()
     try:
         store = state / "store"
         pending = name.startswith(("ask-", "deny-")) or name.endswith("-pending")
@@ -251,18 +250,16 @@ def prove_mcp_mixed(root):
         def log_message(self, *args):
             pass
 
-    mcp = http.server.HTTPServer(("127.0.0.1", 0), MCPHandler)
+    mcp = host_process.TestHTTPServer(("127.0.0.1", 0), MCPHandler)
     mcp.requests = []
-    mcp_thread = threading.Thread(target=mcp.serve_forever, daemon=True)
     endpoint = fixture.SuccessEndpoint([
         fixture.sse_tool_calls("mixed", [("mixed_image", call_id, "{}")]),
         fixture.sse_answer("mixed-answer", "reasoning", "message", "continued")[0],
     ])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints = {endpoint: thread, mcp: mcp_thread}
+    endpoints = [endpoint, mcp]
     processes = []
-    mcp_thread.start()
-    thread.start()
+    mcp.start()
+    endpoint.start()
     try:
         store = state / "store"
         token = state / "token"
@@ -317,8 +314,7 @@ def prove_unsupported_retained(root):
         fixture.sse_answer("image-answer", "reasoning", "message", "received")[0],
         fixture.sse_answer("recalled-answer", "reasoning-2", "message-2", "recalled")[0],
     ])
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     processes = []
     try:
         store = state / "store"
@@ -369,7 +365,7 @@ def prove_unsupported_retained(root):
         assert after == before, (before, after)
         print("retained image on unsupported model: sent as a text note")
     finally:
-        fixture.dispose_dispatch(processes, {endpoint: thread}, [])
+        fixture.dispose_dispatch(processes, [endpoint], [])
 
 
 def main():

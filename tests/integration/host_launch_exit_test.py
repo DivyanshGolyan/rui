@@ -361,7 +361,7 @@ os.read(release, 1)
     print("action-ready credit: exact final transcript, one notification and original deadline passed")
 
 
-def check_provider_disposal(dispose_case, dispose_endpoint):
+def check_provider_disposal(dispose_case):
     owner = sys.modules[dispose_case.__module__]
     for body_failed in (True, False):
         for failing in ("wait20", "stdout", "forced", "proxy-shutdown", "proxy-close", "proxy-join"):
@@ -396,8 +396,11 @@ def check_provider_disposal(dispose_case, dispose_endpoint):
                     self.exited = True
                     return 0
 
-            class Endpoint:
+            class Endpoint(host_process.TestHTTPServer):
                 closed = False
+
+                def __init__(self, thread):
+                    self.thread = thread
 
                 def shutdown(self):
                     effect("proxy-shutdown")
@@ -421,8 +424,8 @@ def check_provider_disposal(dispose_case, dispose_endpoint):
                 def is_alive(self):
                     return self.alive
 
-            process, endpoint, thread = Process(), Endpoint(), Thread()
-            endpoints = {endpoint: thread}
+            process, thread = Process(), Thread()
+            endpoint = Endpoint(thread)
             with patch.object(owner, "forced_crash_cleanup", side_effect=lambda store: effect("forced")), \
                     redirect_stderr(io.StringIO()):
                 try:
@@ -433,7 +436,7 @@ def check_provider_disposal(dispose_case, dispose_endpoint):
                         finally:
                             dispose_case(process, "synthetic-policy-store")
                     finally:
-                        dispose_endpoint(endpoint, endpoints)
+                        endpoint.retire()
                 except BaseException as error:
                     assert error is (body_error if body_failed else cleanup_error), (
                         "provider cleanup replaced the primary failure", failing, error)
