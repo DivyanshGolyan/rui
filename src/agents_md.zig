@@ -659,7 +659,6 @@ test "reached instructions charge only unseen rendered bytes and freeze the sele
         }
         try std.testing.expectEqual(retained, meter.live);
         try std.testing.expect(meter.peak < 2 * door_bytes);
-        if (case.shown == 0) std.debug.print("reached instructions peak={d} retained={d}\n", .{ meter.peak, meter.live });
     }
 }
 
