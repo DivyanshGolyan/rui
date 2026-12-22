@@ -958,6 +958,10 @@ fn serveIndependent(run: *Run, workspace: *Workspace, reactor: ?*provider.Reacto
 
 const independent = @import("execution_lanes.zig");
 
+test {
+    _ = independent;
+}
+
 const LaneLink = struct {
     unit: store_module.LaneUnit,
     ready: std.DoublyLinkedList = .{},
@@ -1414,13 +1418,30 @@ fn waitForWork(run: *Run, reactor: ?*provider.Reactor, hosted: *const HostedActi
 }
 
 fn catchUpCorpus(run: *Run, pace: *corpus_pace.Pace) corpus_pace.Step {
-    const step = pace.step(server_host.nowNs(run.shared.io), run.shared.store.commitGeneration());
-    if (step != .index) return step;
-    const pending = run.shared.store.catchUpCorpus() catch |err| {
+    return indexCorpus(run.shared.store, pace) catch |err| {
         run.shared.lifecycle.fenceDispatch("session search indexing", err);
         return pace.failed();
     };
-    return pace.finished(pending);
+}
+
+fn indexCorpus(storage: *store_module.Store, pace: *corpus_pace.Pace) !corpus_pace.Step {
+    const step = pace.step(server_host.nowNs(storage.io), storage.commitGeneration());
+    if (step != .index) return step;
+    return pace.finished(try storage.catchUpCorpus());
+}
+
+pub fn finishCorpus(storage: *store_module.Store, served: anyerror!server_host.Stop) !void {
+    const stop = try served;
+    if (stop != .normal or storage.isFenced()) return;
+    drainCorpus(storage, server_host.nowNs(storage.io) +| std.time.ns_per_s) catch |err|
+        stderr.print("rui: session search indexing at shutdown failed: {s}\n", .{@errorName(err)});
+}
+
+pub fn drainCorpus(storage: *store_module.Store, until: u64) !void {
+    var pace: corpus_pace.Pace = .{};
+    while (try indexCorpus(storage, &pace) == .index) {
+        if (server_host.nowNs(storage.io) >= until) return;
+    }
 }
 
 fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
@@ -5142,7 +5163,7 @@ test "cancelled authentication holds custody until the worker answers" {
         try std.testing.expectEqual(@as(u64, 4), host.scratch_used.load(.acquire));
         try std.testing.expect(execution_state.custody.reserve() == null);
         if (ready) {
-            try auth.testing.lease(&worker, path, scratch);
+            try auth.testing.lease(&worker, credentials, path, scratch);
         } else auth.testing.stage(&worker, .{ .failed = .{ .err = error.AuthenticationFailed } });
         try std.testing.expect(advanceAuthentication(&run, &reactor, .{ .slot = slot, .active = &slot.model_authenticating }, &request));
         try std.testing.expect(slot.* == .free);
@@ -5472,7 +5493,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try auth.testing.lease(&worker, path, scratch);
+    try auth.testing.lease(&worker, credentials, path, scratch);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(auth.testing.idle(&worker) and work.auth == .none);
     try std.testing.expect(reactor.listings.get(kind) != null and work.credential != null);
@@ -5487,7 +5508,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     _ = host.model_lists.takeWork();
     startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
-    try auth.testing.lease(&worker, path, scratch);
+    try auth.testing.lease(&worker, credentials, path, scratch);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &worker, .{ .fixed = &request }, &listings));
     try std.testing.expect(auth.testing.idle(&worker) and work.auth == .none and !reactor.listingPending());
     try std.testing.expect(work.credential == null and work.response == null);

@@ -208,7 +208,7 @@ fn sessionStoppedUsing(comptime session: rules.Expr, comptime selected: rules.Ex
 }
 
 pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "SELECT source_stop.command_key FROM command source_stop WHERE " ++ rules.render(sessionStop(action, operation));
+    return "SELECT source_stop.command_key FROM command source_stop @index(command_stop_position) WHERE " ++ rules.render(sessionStop(action, operation));
 }
 
 /// MySQL: statistics give an index on a column that is almost always null one distinct value,
@@ -236,7 +236,7 @@ test "stop rules render the text the stop statements were built from" {
     try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM command source_stop @index(command_stop_position) WHERE source_stop.session_ref=a.session_ref AND (source_stop.action_cutoff>=a.action_id OR source_stop.selected_turn_id=operation.turn_id))) OR (EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=a.action_id) OR EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id=a.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL)))", comptime rules.render(actionStopped("a", "operation")));
     try std.testing.expectEqualStrings("(stop.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (NULL IS NULL OR t.outcome_position<=NULL))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=stop.session_ref AND selected_action.action_id<=stop.action_cutoff AND (selected_action.acceptance_position IS NULL OR (NULL IS NOT NULL AND selected_action.acceptance_position>NULL)))", comptime rules.render(stopCompleted("stop", "t", rules.of("NULL", .{}))));
     try std.testing.expectEqualStrings("(s.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (?3 IS NULL OR t.outcome_position<=?3))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=s.session_ref AND selected_action.action_id<=s.action_cutoff AND (selected_action.acceptance_position IS NULL OR (?3 IS NOT NULL AND selected_action.acceptance_position>?3)))", comptime rules.render(stopCompleted("s", "t", rules.of("?3", .{}))));
-    try std.testing.expectEqualStrings("SELECT source_stop.command_key FROM command source_stop WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)", comptime actionStopKeysSql("action", "operation"));
+    try std.testing.expectEqualStrings("SELECT source_stop.command_key FROM command source_stop @index(command_stop_position) WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)", comptime actionStopKeysSql("action", "operation"));
     try std.testing.expectEqualStrings("(EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff))", comptime rules.render(sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{}))));
 }
 
@@ -244,8 +244,9 @@ pub fn unresolved(comptime action: []const u8) rules.Expr {
     return rules.of("{action}.resolved_at=0", .{ .action = action });
 }
 
+// MySQL: comparing EXISTS to 0 or 1 keeps the stop and offer probes out of the outer join-order search.
 pub fn eligible(comptime action: []const u8, comptime operation: []const u8, comptime turn: []const u8) rules.Expr {
-    return rules.of("{unresolved} AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {stopped}", .{
+    return rules.of("{unresolved} AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND 0={stopped}", .{
         .unresolved = unresolved(action),
         .turn = turn,
         .action = action,
@@ -776,12 +777,12 @@ pub const AdmitNextBash = struct {
         .key = "k.id",
         .fields = "action.bash_timeout_override_ms,permission.workspace," ++ message_cutoff_sql ++ " AS message_cutoff,arguments.content_id AS arguments_content,arguments.form AS arguments_form," ++
             reads_domain.certificationColumns("tool_call", "operation", "active", "action", .{ "name", "call_id", "arguments" }),
-        .source = "@rows(?1) k JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id",
+        .source = "@rows(?1) k CROSS JOIN action_operation action ON action.session_ref=k.session AND action.action_id=k.id",
         .offer = content_domain.Field.joinStored("name", "tool_call.name_content_id") ++
             "JOIN session_revision permission ON permission.session_ref=action.session_ref AND permission.revision=action.permission_revision " ++
             content_domain.Field.join("rejection", "tool_call.rejection_content_id") ++ content_domain.Field.join("call_id", "tool_call.call_id_content_id"),
         .guard = "EXISTS(SELECT 1 FROM tool_set_member member " ++ offered_tool_join ++
-            "WHERE " ++ offerMemberSql("operation") ++ "AND " ++ offered_name_sql ++ " AND " ++ runnerIs(.bash) ++ ")",
+            "WHERE " ++ offerMemberSql("operation") ++ "AND " ++ offered_name_sql ++ " AND " ++ runnerIs(.bash) ++ ")=1",
     }, rsql.RowList(struct { id: u64, session: change_ring.Id }), BashReadyRow, .each);
     pub const writes = .{
         rsql.Write(.{
@@ -1168,7 +1169,12 @@ const StopFound = struct {
     }
 };
 
-const message_cutoff_sql = "coalesce((SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=action.session_ref),0)";
+pub fn messageCutoffSql(comptime session: []const u8) []const u8 {
+    return "coalesce((SELECT m.admission_id FROM admission m @index(admission_session_id) WHERE m.session_ref=" ++ session ++
+        " ORDER BY m.session_ref DESC,m.admission_id DESC LIMIT 1),0)";
+}
+
+const message_cutoff_sql = messageCutoffSql("action.session_ref");
 
 pub const dispatch_facts = rsql.Read(.{
     .loop_debt = true,

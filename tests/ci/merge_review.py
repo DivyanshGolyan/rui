@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 from conflict_alert import COMMIT, github, pages
-from pr_timeline import CODEX, MAINTAINERS, REPO, SUMMARY, code_review_time, instant, marker_state, review_outcomes
+from pr_timeline import MAINTAINERS, REPO, instant, review_outcomes
 
 CONTEXT = """
 query($owner:String!, $name:String!) {
@@ -23,11 +23,16 @@ query($owner:String!, $name:String!) {
   }
 }
 """
-LIMIT = "You have reached your Codex usage limits for code reviews."
 READ_ERRORS = (subprocess.CalledProcessError, OSError, KeyError, TypeError, ValueError, AttributeError)
-NEXT_STEP = ("Codex is the review. When it answers with a usage-limit error, get one stand-in review "
-             "from Astra in a fresh Rui Session and post its verdict with `python3 tests/ci/open_pr.py review`; "
-             "after fixing findings, post `open_pr.py review --fixed`. docs/agents/landing.md#review-evidence")
+NEXT_STEP = ("Get one GPT-6.3 Astra review in a fresh Rui Session that did not write the code. "
+             "Use Claude pr-reviewer only if Rui is unreachable. Post with `python3 tests/ci/open_pr.py review` "
+             "(docs/agents/landing.md#review-evidence).")
+
+REROLLED = "This head already has findings. Fix them on a new head."
+
+
+def simultaneous(outcomes):
+    return len(outcomes) > 1 and instant(outcomes[-2]["when"]) == instant(outcomes[-1]["when"])
 
 
 def verdicts(outcomes):
@@ -40,10 +45,11 @@ def refusal(number, outcomes, ignored=()):
     if not outcomes:
         return f"PR #{number} has no completed review.{note} {NEXT_STEP}"
     last = outcomes[-1]
-    if len(outcomes) > 1 and instant(outcomes[-2]["when"]) == instant(last["when"]):
+    if simultaneous(outcomes):
         return f"PR #{number} has simultaneous review outcomes. Request a fresh review."
     if not last["clean"]:
-        return f"PR #{number}'s latest review ({last['source']}, {last['when']}) has unresolved findings.{note} {NEXT_STEP}"
+        return (f"PR #{number}'s latest review ({last['when']}) has unresolved findings.{note} "
+                "Fix them on a new head. See docs/agents/landing.md#review-evidence.")
     return None
 
 
@@ -63,6 +69,13 @@ def ancestor(api, repo, before, after):
     return result["status"] == "ahead" and result["merge_base_commit"]["sha"] == before
 
 
+def fork(api, repo, head, base):
+    sha = api("GET", f"repos/{repo}/compare/{head}...{base}?per_page=1")["merge_base_commit"]["sha"]
+    if not full_id(sha):
+        raise ValueError("incomplete review comparison")
+    return sha
+
+
 def same_change(api, repo, reviewed, head, base):
     if reviewed == head:
         return True
@@ -80,83 +93,27 @@ def same_change(api, repo, reviewed, head, base):
     return endpoints(reviewed) == endpoints(head)
 
 
-EDIT_HISTORY = """
-query($id: ID!) {
-  node(id:$id) { ... on IssueComment {
-    userContentEdits(first:100) { totalCount nodes { editor { __typename login } editedAt deletedAt diff } }
-  } }
-}
-"""
+def rerolled(prior, verdict, head):
+    return verdict["clean"] and any(o["head"] in (verdict["head"], head) and not o["clean"] for o in prior)
 
 
-def failed_at(comment, head):
-    state = marker_state(SUMMARY, comment, ("code_review",), ("status", "commit_sha"))
-    if state and state["status"] == "failed" and state["commit_sha"] == head:
-        return code_review_time(comment)
-
-
-def verified_failure(api, comment, head, failed, posted):
-    if failed_at(comment, head) == failed and instant(comment.get("updated_at", comment["created_at"])) < posted:
-        return True
-    result = api("POST", "graphql", [("query", EDIT_HISTORY), ("id", comment["node_id"])])
-    if result.get("errors"):
-        return False
-    history = result["data"]["node"]["userContentEdits"]
-    editor = {"__typename": "Bot", "login": CODEX.removesuffix("[bot]")}
-    return len(history["nodes"]) == history["totalCount"] and any(
-        edit["editor"] == editor and not edit["deletedAt"] and edit["diff"] and instant(edit["editedAt"]) < posted
-        and failed_at({"body": edit["diff"]}, head) == failed for edit in history["nodes"])
-
-
-def limit_proof(api, comments, head, verdict):
-    bot = [c for c in comments if c["user"]["login"] == CODEX]
-    if verdict is None:
-        failures = [(c, time) for c in bot if (time := failed_at(c, head))]
-        if len(failures) != 1:
-            return None
-        summary, time = failures[0]
-        posted = None
-    else:
-        proof = verdict.get("usage_limit")
-        if not proof:
-            return None
-        posted, time = instant(verdict["when"]), proof["failed_at"]
-        summary = next((c for c in bot if c["node_id"] == proof["summary"]), None)
-        if not summary or not verified_failure(api, summary, head, time, posted):
-            return None
-    notices = [c for c in bot if (c.get("body") or "").startswith(LIMIT) and instant(time) < instant(c["created_at"])
-               and (posted is None or instant(c["created_at"]) < posted)]
-    if len(notices) != 1:
-        return None
-    found = {"summary": summary["node_id"], "failed_at": time, "notice": notices[0]["node_id"]}
-    if verdict is None or found == proof:
-        return found
-
-
-def usage_evidence(comments, prior, api, repo, head, fixed, verdict=None):
-    interim = [o for o in prior if o["source"] == "interim"]
-    if not full_id(head):
-        return None
-    if fixed:
-        if not interim or prior[-1] != interim[-1]:
-            return None
-        first = interim[-1]
-        if first["clean"] or first.get("fixed") or not full_id(first["head"]) or not ancestor(api, repo, first["head"], head):
-            return None
-        return usage_evidence(comments, prior[:-1], api, repo, first["head"], False, first)
-    if interim:
-        last = interim[-1]
-        if not last["clean"] or not full_id(last["head"]) or not ancestor(api, repo, last["head"], head):
-            return None
-    proof = limit_proof(api, comments, head, verdict)
-    if proof and all(instant(o["when"]) < instant(proof["failed_at"]) for o in prior if o["source"] != "interim"):
-        return proof
-
-
-def interim_evidence(number, repo, api, head, fixed):
-    comments, outcomes, ignored = record(number, repo, api)
-    if not ignored:
-        return usage_evidence(comments, outcomes, api, repo, head, fixed)
+def reviewer_refusal(api, repo, prior, verdict, head, base):
+    if not full_id(verdict["head"]):
+        return "Review requires a full commit ID."
+    if rerolled(prior, verdict, head):
+        return REROLLED
+    covered = [verdict]
+    if verdict.get("fixed"):
+        last = prior[-1] if prior else None
+        if (not last or simultaneous(prior) or last["source"] != "interim" or last["clean"] or last.get("fixed")
+                or not full_id(last["head"]) or not ancestor(api, repo, last["head"], verdict["head"])):
+            return "--fixed requires a descendant of the immediately preceding posted review with findings."
+        covered.append(last)
+    for each in covered:
+        read = each.get("base")
+        if not full_id(read) or read != base and fork(api, repo, each["head"], read) != fork(api, repo, each["head"], base):
+            return "The reviewed diff differs on the current base. Request a fresh review."
+    return None
 
 
 def requested_on_base(comments, changed, answered):
@@ -189,12 +146,6 @@ def checked(number, repo, api, expected_head):
     last = outcomes[-1]
     if not full_id(last["head"]):
         return f"PR #{number}'s review lacks a full commit ID."
-    answered = instant(last["when"])
-    if last["source"] == "interim":
-        proof = usage_evidence(comments, outcomes[:-1], api, repo, last["head"], last.get("fixed"), last)
-        if not proof:
-            return f"PR #{number} needs a verified Codex usage-limit response and its interim review."
-        answered = instant(proof["failed_at"])
     pr = pull_context(number, repo, api)
     if pr["state"] != "OPEN" or pr["isDraft"] is not False or pr["baseRefName"] != "main":
         return f"PR #{number} must be open and ready against main."
@@ -204,9 +155,13 @@ def checked(number, repo, api, expected_head):
     threads = pr["reviewThreads"]
     if len(threads["nodes"]) != threads["totalCount"] or any(t["isResolved"] is not True for t in threads["nodes"]):
         return f"PR #{number} has unresolved or unread review threads."
-    for event in pr["timelineItems"]["nodes"]:
-        if not requested_on_base(comments, instant(event["createdAt"]), answered):
-            return f"PR #{number}'s base changed. Request a fresh review on the current base."
+    if rerolled(outcomes[:-1], last, head):
+        return f"PR #{number}: {REROLLED}"
+    if last["source"] == "interim":
+        if reason := reviewer_refusal(api, repo, outcomes[:-1], last, head, base):
+            return reason
+    elif any(not requested_on_base(comments, instant(e["createdAt"]), instant(last["when"])) for e in pr["timelineItems"]["nodes"]):
+        return f"PR #{number}'s base changed. Request a fresh review on the current base."
     if not same_change(api, repo, last["head"], head, base):
         return f"PR #{number}'s review does not cover {head[:10]}. Request a fresh review."
     return None

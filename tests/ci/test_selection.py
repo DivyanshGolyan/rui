@@ -1529,6 +1529,7 @@ class SelectionTest(unittest.TestCase):
                 (["tests/ci/client_locality.py"], every - {"formal_models"}),
                 (["tests/ci/test_client_locality.py"], every - {"formal_models"}),
                 (["tests/ci/caller_errors.py"], every - {"formal_models"}),
+                (["tests/ci/trusted_main.py"], every - {"formal_models"}),
                 (["tests/ci/import_architecture.py"], every - {"formal_models"}),
                 (["tests/ci/host_settings_locality.py"], every - {"formal_models"}),
                 ):

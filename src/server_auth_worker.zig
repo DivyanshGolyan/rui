@@ -180,10 +180,8 @@ pub const AuthWorker = struct {
 };
 
 pub const testing = if (@import("builtin").is_test) struct {
-    const credentials = @import("codex_credentials.zig");
-
-    pub fn lease(worker: *AuthWorker, path: []const u8, scratch: *credentials.Scratch) !void {
-        try credentials.leaseInto(path, &worker.credential, scratch);
+    pub fn lease(worker: *AuthWorker, comptime source: type, path: []const u8, scratch: *source.Scratch) !void {
+        try source.leaseInto(path, &worker.credential, scratch);
         worker.advance(.{ .answer = .ready });
     }
 
@@ -327,7 +325,7 @@ test "authentication handoff borrows the sole credential lease and releases it o
     try std.testing.expect(worker.admit(acquire));
     defer testing.release(&worker);
     try std.testing.expect(!worker.admit(acquire));
-    try testing.lease(&worker, path, scratch);
+    try testing.lease(&worker, credentials, path, scratch);
     try std.testing.expect(!worker.admit(acquire));
     const borrowed = worker.take().?.ready;
     try std.testing.expect(borrowed == &worker.credential);

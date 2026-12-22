@@ -397,7 +397,7 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     var fallback_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const prospective_store = values.chosenStore(preferences.defaultStore(home, &fallback_buffer));
     const available_store: ?platform.Paths = if (prospective_store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
-    const report_host: defaults_report.Host = if (available_store) |*paths| switch (client.hostStatusAt(init.io, paths, null)) {
+    const report_host: defaults_report.Host = if (available_store) |*paths| switch (client.hostStatus(init.io, .{ .bound = paths }, null)) {
         .ready => |current| .{ .ready = current.capabilities },
         .unavailable => .unavailable,
         .fenced, .owned_unavailable => .owned_unavailable,
@@ -1203,12 +1203,12 @@ fn readTransportFailure(io: std.Io, store: []const u8, err: anyerror) anyerror {
 fn readTransportFailureAt(io: std.Io, paths: *const platform.Paths, err: anyerror) anyerror {
     holdStore(paths.selector());
     if (!client.hostUnreachable(err)) return err;
-    return classifyHostTransportFailure(err, client.hostLockStateAt(io, paths));
+    return classifyHostTransportFailure(err, client.hostLockState(io, .{ .bound = paths }));
 }
 
 fn hostTransportFailure(io: std.Io, store: []const u8, err: anyerror) anyerror {
     if (!client.hostUnreachable(err)) return err;
-    return classifyHostTransportFailure(err, client.hostLockState(io, store));
+    return classifyHostTransportFailure(err, client.hostLockState(io, .{ .selected = store }));
 }
 
 fn classifyHostTransportFailure(err: anyerror, lock: client.HostLockState) anyerror {
@@ -1269,7 +1269,7 @@ fn hostSettings(init: std.process.Init, command: cli_args.Command, parsed: *cons
                 if (err == error.SettingsInvalid) return writeAttemptRefusal(init.io, saved.attempt, &failure, caller_exit.knownError(err));
                 return err;
             };
-            if (saved.edit != null) switch (client.hostStatus(init.io, selected)) {
+            if (saved.edit != null) switch (client.hostStatus(init.io, .{ .selected = selected }, null)) {
                 .ready => |ready| diagnoseRetainedHost(selected, savedRetention(ready.settings_digest != null)),
                 else => {},
             };
@@ -1309,7 +1309,7 @@ fn host(init: std.process.Init, command: cli_args.Command, parsed: *const cli_ar
             return error.StoreAccessFailed;
         },
     };
-    const status = if (paths) |*location| client.hostStatusAt(init.io, location, null) else .unavailable;
+    const status = if (paths) |*location| client.hostStatus(init.io, .{ .bound = location }, null) else .unavailable;
     try writeHostStatus(init.io, status, if (paths) |*location| location.diagnosticsDirectory() else null);
     try validateStoreSpelling(selected);
     switch (status) {
@@ -1506,7 +1506,7 @@ fn writeToolsNotice(writer: *std.Io.Writer, outcomes: []const client.ToolResult)
 }
 
 fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.InstanceId, drain_seconds: ?u32) !void {
-    const target = explicit_instance orelse switch (client.hostStatus(io, selected)) {
+    const target = explicit_instance orelse switch (client.hostStatus(io, .{ .selected = selected }, null)) {
         .ready => |ready| ready.instance,
         .fenced => |fence| fence.instance,
         .unavailable, .owned_unavailable => {
@@ -3596,7 +3596,7 @@ pub fn sessionRequests(init: std.process.Init, read: client.ReadContext, store: 
             .this_session => {},
             .once_host_names_it => {
                 var reply: client.ObservationBuffer = .{};
-                const observed = try checkedObservation(init.io, requester.observeCommand(store, saved.key.slice(), null, &reply) catch |err| return readTransportFailure(init.io, store, err), saved.key.slice());
+                const observed = try checkedObservation(init.io, requester.observeCommand(.{ .selected = store }, saved.key.slice(), null, &reply, null, null) catch |err| return readTransportFailure(init.io, store, err), saved.key.slice());
                 if (!request_record.named(saved.kind, .{ .accepted = observed.status == .accepted, .kind = observed.kind, .target = observed.target }, session_ref)) continue;
             },
         }
@@ -3907,7 +3907,7 @@ fn observe(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const identity = try requestIdentity(init, parsed);
     const target = identity.key.slice();
     var reply_buffer: client.ObservationBuffer = .{};
-    const reply = (client.Requests{ .io = io }).observeCommandAt(&identity.paths, target, null, &reply_buffer, null, null) catch |err| return readTransportFailureAt(io, &identity.paths, err);
+    const reply = (client.Requests{ .io = io }).observeCommand(.{ .bound = &identity.paths }, target, null, &reply_buffer, null, null) catch |err| return readTransportFailureAt(io, &identity.paths, err);
     const observation = try checkedObservation(io, reply, target);
     try writeObservation(io, &observation, observationTime(io));
 }
@@ -4029,7 +4029,7 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     var reply_buffer: client.ReplyBuffer = .{};
     var output: JsonOutput = undefined;
     var sink: JsonOutput.Sink = .{ .writer = output.init(io, .stdout) };
-    const reply = try (client.Requests{ .io = io }).inspectSession(selected_store, reference, profile, &sink, &reply_buffer);
+    const reply = try (client.Requests{ .io = io }).inspectSession(.{ .selected = selected_store }, reference, profile, &sink, &reply_buffer);
     switch (reply) {
         .report => {
             try sink.writer.writeAll("\n");
@@ -4055,7 +4055,7 @@ fn readPublicParts(init: std.process.Init, parsed: *const cli_args.Parsed, kind:
     const file = try renderScratch(init);
     defer file.close(io);
     var reply_buffer: client.ReplyBuffer = .{};
-    const reply = caller.readPublicParts(store, session, owner, file, &reply_buffer) catch |err| return readTransportFailure(io, store, err);
+    const reply = caller.readPublicParts(.{ .selected = store }, session, owner, file, &reply_buffer) catch |err| return readTransportFailure(io, store, err);
     const list = switch (try protocol_reply.PublicPartsReply.decode(io, file, reply, .{ .session = session, .owner = owner })) {
         .list => |list| list,
         .failure => |failure| {
@@ -4087,7 +4087,7 @@ fn readPublicParts(init: std.process.Init, parsed: *const cli_args.Parsed, kind:
     const part = while (try iterator.next()) |part| {
         if (part.ordinal == ordinal) break part;
     } else return error.InvalidResponse;
-    if (caller.readPublicPartContent(store, session, owner, part, std.Io.File.stdout()) catch |err| return readTransportFailure(io, store, err)) |failure| {
+    if (caller.readPublicPartContent(.{ .selected = store }, session, owner, part, std.Io.File.stdout()) catch |err| return readTransportFailure(io, store, err)) |failure| {
         try writeReadFailure(io, failure, session, .stderr);
         return readFailureError(failure);
     }
@@ -4100,7 +4100,7 @@ fn readContent(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const requests_: client.Requests = .{ .io = init.io };
     const store = try selectedStore(init, parsed.get("store"), &selected_buffer);
-    if (requests_.readActivityContent(store, reference, target, item, null, std.Io.File.stdout()) catch |err| return readTransportFailure(init.io, store, err)) |failure| {
+    if (requests_.readActivityContent(.{ .selected = store }, reference, target, item, null, std.Io.File.stdout()) catch |err| return readTransportFailure(init.io, store, err)) |failure| {
         try writeReadFailure(init.io, failure, reference, .stderr);
         return readFailureError(failure);
     }
@@ -4117,13 +4117,7 @@ fn readResult(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     const identity = try requestIdentity(init, parsed);
     const target = identity.key.slice();
     var reply_buffer: client.ReplyBuffer = .{};
-    const reply = client.readResultAt(
-        .{ .io = io },
-        &identity.paths,
-        target,
-        std.Io.File.stdout(),
-        &reply_buffer,
-    ) catch |err| return readTransportFailureAt(io, &identity.paths, err);
+    const reply = (client.Requests{ .io = io }).readResult(.{ .bound = &identity.paths }, target, std.Io.File.stdout(), &reply_buffer) catch |err| return readTransportFailureAt(io, &identity.paths, err);
     switch (reply) {
         .answer => {},
         .failure => |failure| {
@@ -5077,7 +5071,7 @@ test "recover accepts only the hyphenated spelling of each command kind" {
 }
 
 fn showResult(init: std.process.Init, requester: client.Requests, saved: *const protocol_reply.MessageAddress) !void {
-    const observed = try checkedObservation(init.io, requester.observeMessage(saved) catch |err| return readTransportFailure(init.io, saved.store.slice(), err), saved.key.slice());
+    const observed = try checkedObservation(init.io, requester.observeMessage(null, saved) catch |err| return readTransportFailure(init.io, saved.store.slice(), err), saved.key.slice());
     const state = observed.state.?;
     var line: [256]u8 = undefined;
     try std.Io.File.stdout().writeStreamingAll(init.io, try std.fmt.bufPrint(&line, "admitted: {s}\nresult: {s}\n", .{ @tagName(observed.status), @tagName(state) }));
@@ -5089,7 +5083,7 @@ fn showResult(init: std.process.Init, requester: client.Requests, saved: *const 
     var renderer: AnswerRenderer = .{ .out = &output.interface, .home = init.environ_map.get("HOME") orelse "", .colour = terminal.Environment.read(init.environ_map).colour() };
     const answer = blk: {
         errdefer _ = std.c.write(1, "\x1b[0m", 4);
-        const answer = requester.readResultStream(saved.store.slice(), saved.key.slice(), &renderer, &read_buffer) catch |err| return readTransportFailure(init.io, saved.store.slice(), err);
+        const answer = requester.readResult(.{ .selected = saved.store.slice() }, saved.key.slice(), &renderer, &read_buffer) catch |err| return readTransportFailure(init.io, saved.store.slice(), err);
         if (answer == .answer) {
             try renderer.finish();
             try output.flush();
@@ -5132,7 +5126,7 @@ fn inspectWorkTo(init: std.process.Init, requester: client.Requests, store: []co
     const file = try renderScratch(init);
     errdefer file.close(init.io);
     var response: client.ReplyBuffer = .{};
-    const reply = requester.inspectSession(store, session_ref, .current, file, &response) catch |err| return readTransportFailure(init.io, store, err);
+    const reply = requester.inspectSession(.{ .selected = store }, session_ref, .current, file, &response) catch |err| return readTransportFailure(init.io, store, err);
     switch (try protocol_reply.CurrentReply.decode(init.io, file, session_ref, reply)) {
         .current => |current| return .{ .current = current, .file = file },
         .unconfigured => return error.SessionNotConfigured,
@@ -5242,13 +5236,13 @@ fn inspectAction(init: std.process.Init, requester: client.Requests, store: ?[]c
     const file = try renderScratch(init);
     defer file.close(io);
     var buffer: client.ReplyBuffer = .{};
-    const call = requester.readActionCallId(selected, reference, target, file, &buffer) catch |err| return readTransportFailure(io, selected, err);
+    const call = requester.readActionCallId(.{ .selected = selected }, reference, target, file, &buffer) catch |err| return readTransportFailure(io, selected, err);
     if (call == .command) {
         try writeCommandReply(io, call.command, .stdout, .read);
         return error.ActionReadFailed;
     }
     const call_bytes = call.answer.bytes;
-    const arguments = requester.readActionArguments(selected, reference, target, file, &buffer) catch |err| return readTransportFailure(io, selected, err);
+    const arguments = requester.readActionArguments(.{ .selected = selected }, reference, target, file, &buffer) catch |err| return readTransportFailure(io, selected, err);
     if (arguments == .command) {
         try writeCommandReply(io, arguments.command, .stdout, .read);
         return error.ActionReadFailed;
@@ -6322,11 +6316,12 @@ test "Host launch guided activation requires frozen pair and exact fresh identit
         defer arena.deinit();
         const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
         const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
-        const saved = try host_start.saveConnection(init, store, .{ .base = "https://first.example/v1" }, .{ .provided = "fixture-first-key" }, "custom-model", Gate.yes);
-        _ = try host_start.saveConnection(init, store, .{ .base = "https://second.example/v2" }, .{ .provided = "fixture-second-key" }, "another-model", Gate.yes);
-        const frozen_assignment = try host_start.connectionAssignment(init, arena.allocator(), store, &saved.saved);
+        var failure: start_report.Failure = undefined;
+        const saved = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://first.example/v1" }, .key = .{ .provided = "fixture-first-key" }, .publish = Gate.yes } }, &failure);
+        _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://second.example/v2" }, .key = .{ .provided = "fixture-second-key" }, .publish = Gate.yes } }, &failure);
+        const frozen_assignment = try host_start.connectionAssignment(init, arena.allocator(), store, &saved.committed.intended.?);
         var fixture: LaunchFixture = .{ .scenario = case.scenario, .exact_identity = case.exact, .delay_refusal = case.delayed, .openai = case.openai, .expected_assignment = frozen_assignment };
-        const activation = try activateOverviewConnectionUsing(init, .{ .store = store, .provider = "openai", .model = "custom-model" }, &saved.saved, fixture.ops());
+        const activation = try activateOverviewConnectionUsing(init, .{ .store = store, .provider = "openai", .model = "custom-model" }, &saved.committed.intended.?, fixture.ops());
         try std.testing.expectEqual(case.pending, activation.pending);
         try std.testing.expectEqualStrings("custom-model", activation.binding.model.slice());
         try std.testing.expectEqualStrings("openai", activation.binding.provider.slice());
@@ -6473,7 +6468,8 @@ test "Host launch scoped private keys start the Host before choosing a model" {
     defer arena.deinit();
     const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &environment, .preopens = .empty };
     const store = try std.fs.path.join(arena.allocator(), &.{ home, "store" });
-    _ = try host_start.saveConnection(init, store, .{ .base = "https://custom.example/v1" }, .{ .provided = "only-scoped-key" }, "custom-model", Gate.yes);
+    var failure: start_report.Failure = undefined;
+    _ = try host_start.editSavedConnection(init, store, provider_route.nameOf(.openai), .{ .key_login = .{ .endpoint = .{ .base = "https://custom.example/v1" }, .key = .{ .provided = "only-scoped-key" }, .publish = Gate.yes } }, &failure);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     try std.testing.expect(!try api_key.present(try credential_location.default(&environment, .openai, &path_buffer)));
     const entry = try init.gpa.create(OverviewEntry);
