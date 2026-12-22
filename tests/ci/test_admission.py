@@ -1505,7 +1505,7 @@ class ReleaseFlowTest(unittest.TestCase):
 
     def test_promotion_publishes_only_after_every_tier_on_the_same_sha(self):
         text = PROMOTE.read_text()
-        self.assertEqual(re.findall(r'(?m)^  ([a-z_]+):', text.split('\njobs:\n', 1)[1]), ['batch', 'qualify', 'release', 'dependency_lag', 'race_sweep', 'bisect'])
+        self.assertEqual(re.findall(r'(?m)^  ([a-z_]+):', text.split('\njobs:\n', 1)[1]), ['batch', 'qualify', 'release', 'website', 'dependency_lag', 'race_sweep', 'bisect'])
         self.assertIn("github.ref == 'refs/heads/main'", job(text, 'batch'))
         self.assertIn('main_qualified.py choose --main "$MAIN_SHA" --sha "$CHOSEN"', job(text, 'batch'))
         qualify = job(text, 'qualify')
@@ -1540,6 +1540,14 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn('rui-digests/SHA256SUMS', publication)
         self.assertIn('sha256sum --check --strict SHA256SUMS', publication)
         self.assertIn('name: rui-digests', RELEASE_BUILD.read_text())
+
+    def test_a_release_starts_the_website_update_and_a_failed_start_does_not_fail_it(self):
+        website = job(PROMOTE.read_text(), 'website')
+        self.assertIn("needs: release\n    if: ${{ !cancelled() && needs.release.result == 'success' }}", website)
+        self.assertIn('continue-on-error: true', website)
+        self.assertIn('environment: website', website)
+        self.assertIn('permissions: {}', website)
+        self.assertIn('--ref main -f publish=true', website)
 
     SUSPECTS = 'python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"'
 
