@@ -10657,7 +10657,7 @@ const HostSchedule = struct {
         self.peer = try http.testing.Peer.start(allocator, .{ .context = self, .on_request = respond });
         defer self.peer.stop();
         var served: providers.Providers = .{};
-        try served.table.set(provider_route.nameOf(.codex), .{ .formats = .testingResponses(self.peer.url()), .credential = .none, .web_search = true });
+        try served.table.set(provider_route.nameOf(.codex), .{ .formats = .one(.{ .url = self.peer.url(), .codec = .@"openai-responses/2", .web_search = true }), .credential = .none });
         var lease: platform.StoreLease = .{ .io = io, .paths = .{}, .store_dir = tmp.dir, .lock_file = null };
         try lease.paths.scratch.set(root);
         try lease.paths.store_identity.set(root);
