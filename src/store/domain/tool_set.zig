@@ -972,7 +972,7 @@ pub const Member = struct {
 const keep_set = rsql.Write(.{ .sql = insert_set.text, .Args = insert_set.Args, .expect = .{ .at_most = 1 }, .keep_existing = true });
 const winning_set = rsql.Read(.{ .sql = lookup_set.text, .Args = lookup_set.Args, .Row = lookup_set.Row, .cardinality = .one, .current = true });
 
-pub const Claim = struct {
+const Claim = struct {
     row: insert_set.Args,
     winner: *winning_set.Result,
 
@@ -980,7 +980,7 @@ pub const Claim = struct {
         return std.mem.lessThan(u8, &left.row.digest, &right.row.digest);
     }
 
-    pub fn queueAll(a: anytype, claims: []Claim) void {
+    fn queueAll(a: anytype, claims: []Claim) void {
         std.mem.sort(Claim, claims, {}, before);
         for (claims) |*claim| {
             a.write(keep_set, claim.row);

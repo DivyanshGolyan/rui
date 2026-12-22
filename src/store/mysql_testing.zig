@@ -3810,6 +3810,74 @@ test "store.mysql lane group publishes the inline save and its proof once" {
     try action_tests.expectResolution(&storage, binding.action_id, "succeeded", "inline answer");
 }
 
+test "store.mysql concurrent configurations share configured and loaded tool sets after both lookups miss" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const commands = @import("domain/command.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+    defer storage.close() catch unreachable;
+    var wake = try Wake.init();
+    defer wake.deinit();
+    var path: [protocol.max_workspace_bytes]u8 = undefined;
+    const cwd = try testing.canonicalCwd(std.testing.io, &path);
+    var keys = [2][]const u8{ "claim-a", undefined };
+    var key_buf: [32]u8 = undefined;
+    for (0..256) |n| {
+        keys[1] = try std.fmt.bufPrint(&key_buf, "claim-{d}", .{n});
+        if (storage.bindRoot(keys[1]) != storage.bindRoot(keys[0])) break;
+    } else return error.TestUnexpectedResult;
+    var requests: [2]@import("../wire_request.zig").ConfigureCommand = undefined;
+    var replies: [2]@import("../command_reply.zig").ConfigureReply = undefined;
+    var configurations: [2]commands.Configure = undefined;
+    var drivers: [2]transition.Run(commands.Configure) = undefined;
+    var units: [2]LaneUnit = undefined;
+    transition.Delay.watch(commands.Configure);
+    defer _ = transition.Delay.stop();
+    for (&units, &requests, &replies, keys, 0..) |*unit, *configure, *reply, key, index| {
+        unit.* = .{ .lane = storage.bindRoot(key) };
+        unit.attach(wake.sender());
+        configure.* = try testing.completeConfiguration(key, "", cwd, "model-a");
+        configure.configuration.tools = try .of(&.{ "bash", "find_tools" });
+        configure.configuration.loaded_tools = try .of(&.{"find_tools"});
+        configurations[index] = .{ .input = .{
+            .io = std.testing.io,
+            .served = storage.servedSet(),
+            .tools = storage.hostTools(),
+            .command = configure,
+            .preset = null,
+            .initial_skills = null,
+            .reload_capture = null,
+            .allocator = std.testing.allocator,
+            .committed = null,
+            .reply = reply,
+            .receipt = null,
+        } };
+        const driver = &drivers[index];
+        store_core.Lane.startBatch(unit.lane);
+        try driver.enter(unit.lane, &configurations[index], .{});
+        while (driver.waiting != .round or driver.waiting.round != .loaded) {
+            try std.testing.expect(!driver.settled());
+            if (!driver.answered()) driver.awaitAnswer();
+        }
+        if (!driver.answered()) driver.awaitAnswer();
+    }
+    for (&units, &drivers, &replies) |*unit, *driver, *reply| {
+        while (!driver.settled()) if (!driver.answered()) driver.awaitAnswer();
+        driver.finishUnit();
+        var executor: store_core.BatchExecutor = .{ .lane = unit.lane };
+        var closing: store_core.GroupCommit = undefined;
+        var group = executor.beginGroup(null, .pass_idle, &closing);
+        if (group.started) group.outcome = transition.drive(anyerror!void, &closing);
+        try std.testing.expect(executor.endGroup(group));
+        detachIndependent(unit);
+        try driver.answer;
+        try std.testing.expect(reply.* == .accepted and !reply.accepted.replayed);
+    }
+    try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM session_revision r JOIN session_revision other ON other.tool_set_id=r.tool_set_id AND other.loaded_tool_set_id=r.loaded_tool_set_id WHERE r.session_ref<>other.session_ref", .{}));
+}
+
 test "store.mysql lane group keeps a direct Bash permit behind the whole group proof" {
     if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
     try proveDirectBash(false);
@@ -4141,69 +4209,6 @@ fn driveClient(unit: *LaneUnit, loan: *store_core.LaneLoan) !void {
     }
     try std.testing.expect(unit.completion() == .client and loan.done.isSet());
     try loan.result;
-}
-
-test "store.mysql client Configure on two homes shares a tool set after concurrent misses" {
-    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
-    const commands = @import("domain/command.zig");
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var storage: Store = undefined;
-    try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
-    defer storage.close() catch unreachable;
-    var wake = try Wake.init();
-    defer wake.deinit();
-    var path: [protocol.max_workspace_bytes]u8 = undefined;
-    const cwd = try testing.canonicalCwd(std.testing.io, &path);
-    var keys = [2][]const u8{ "claim-a", undefined };
-    var key_buf: [32]u8 = undefined;
-    for (0..256) |n| {
-        keys[1] = try std.fmt.bufPrint(&key_buf, "claim-{d}", .{n});
-        if (storage.bindRoot(keys[1]) != storage.bindRoot(keys[0])) break;
-    } else return error.TestUnexpectedResult;
-    var requests: [2]@import("../wire_request.zig").ConfigureCommand = undefined;
-    var replies: [2]@import("../command_reply.zig").ConfigureReply = undefined;
-    var jobs: [2]store_core.Mutation(commands.Configure) = undefined;
-    var units: [2]LaneUnit = undefined;
-    transition.Delay.watch(commands.Configure);
-    defer _ = transition.Delay.stop();
-    for (&units, &requests, &replies, keys, 0..) |*unit, *configure, *reply, key, index| {
-        unit.* = .{ .lane = storage.bindRoot(key) };
-        unit.attach(wake.sender());
-        configure.* = try testing.completeConfiguration(key, "", cwd, "model-a");
-        configure.configuration.tools = try .of(&.{ "bash", "find_tools" });
-        configure.configuration.loaded_tools = try .of(&.{"find_tools"});
-        jobs[index] = .{ .input = .{
-            .io = std.testing.io,
-            .served = storage.servedSet(),
-            .tools = storage.hostTools(),
-            .command = configure,
-            .preset = null,
-            .initial_skills = null,
-            .reload_capture = null,
-            .allocator = std.testing.allocator,
-            .committed = null,
-            .reply = reply,
-            .receipt = null,
-        }, .faults = .{} };
-        try std.testing.expect(try unit.lane.enqueue(&jobs[index].loan, "", .fixture));
-        try std.testing.expect(unit.receive());
-        const driver = &unit.work.mutation.configure.run;
-        while (driver.waiting != .round or driver.waiting.round != .loaded) {
-            try std.testing.expect(!unit.advance());
-            unit.awaitForTesting();
-        }
-        unit.awaitForTesting();
-    }
-    for (&units) |*unit| {
-        try finishIndependent(unit);
-        detachIndependent(unit);
-    }
-    for (&jobs, &replies) |*job, *reply| {
-        try job.loan.result;
-        try std.testing.expect(reply.* == .accepted and !reply.accepted.replayed);
-    }
-    try std.testing.expectEqual(2, try testing.queryU64(&storage, "SELECT count(*) FROM session_revision r JOIN session_revision other ON other.tool_set_id=r.tool_set_id AND other.loaded_tool_set_id=r.loaded_tool_set_id WHERE r.session_ref<>other.session_ref", .{}));
 }
 
 test "store.mysql client FIFO proves configure, replay, stop and inspection while another home waits" {
