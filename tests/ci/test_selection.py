@@ -3212,6 +3212,58 @@ class MysqlTestModulesTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn("store.archive_tests.", mysql_test_modules([path]))
 
+    def test_an_importer_reached_only_through_a_hub_keeps_just_its_quick_and_unrecorded_tests(self):
+        from select_tests import MYSQL_HUB_IMPORTERS, STORE_MYSQL_TIMES, mysql_test_modules, mysql_test_names
+        speeds = {"quick": 0.999, "slow": 1.0, "unrecorded": None}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src/store/tests").mkdir(parents=True)
+            (root / "tests/ci").mkdir(parents=True)
+            importers = {"plain_user": '@import("../plain.zig"); @import("../hub.zig");'}
+            importers.update({f"hub_user_{index}": '@import("../hub.zig");' for index in range(MYSQL_HUB_IMPORTERS - 1)})
+            for name, source in importers.items():
+                (root / f"src/store/tests/{name}.zig").write_text(source)
+            modules = {"changed": "store.hub.", "non-hub importer": "store.tests.plain_user.",
+                       "hub importer": "store.tests.hub_user_0."}
+            inventory = [f"{module}test.{speed} case" for module in modules.values() for speed in speeds]
+            (root / STORE_MYSQL_TIMES).write_text(json.dumps(
+                {f"{module}test.{speed} case": seconds for module in modules.values()
+                 for speed, seconds in speeds.items() if seconds is not None}))
+            selection = mysql_test_modules(["src/store/hub.zig", "src/store/plain.zig"], root)
+            chosen = set(mysql_test_names(selection, inventory, root))
+            for source, module in modules.items():
+                for speed in speeds:
+                    with self.subTest(source=source, speed=speed):
+                        self.assertEqual(f"{module}test.{speed} case" in chosen,
+                                         (source, speed) != ("hub importer", "slow"))
+            (root / "src/store/tests/hub_user_0.zig").unlink()
+            self.assertNotIn("~", "".join(mysql_test_modules(["src/store/hub.zig"], root)))
+
+    def test_the_hubs_of_the_tree(self):
+        from select_tests import MYSQL_HUB_IMPORTERS, STORE_TESTS, importing_tests
+        tests = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / STORE_TESTS).glob("*.zig")}
+        hubs = {str(path.relative_to(ROOT)) for path in (ROOT / "src/store").rglob("*.zig")
+                if len(importing_tests(str(path), tests)) >= MYSQL_HUB_IMPORTERS}
+        self.assertEqual(hubs, {"src/store/Store.zig", "src/store/testing.zig", "src/store/tests.zig"})
+
+    def test_a_hub_alone_selects_no_slow_test_of_an_unrelated_module(self):
+        from select_tests import MYSQL_ALWAYS, STORE_MYSQL_TIMES, mysql_test_modules, mysql_test_names
+        times = json.loads((ROOT / STORE_MYSQL_TIMES).read_text(encoding="utf-8"))
+        aggregate = "store.tests.test_0"
+        inventory = [*times, aggregate]
+        slow = {name for name, seconds in times.items() if seconds >= 1}
+        hubs = {"src/store/Store.zig": "store.Store.", "src/store/testing.zig": "store.testing.",
+                "src/store/tests.zig": "store.tests.test"}
+        for path, own in hubs.items():
+            with self.subTest(path=path):
+                chosen = mysql_test_names(mysql_test_modules([path]), inventory)
+                related = (own, *MYSQL_ALWAYS)
+                self.assertEqual([name for name in chosen if name in slow and not name.startswith(related)], [])
+                self.assertTrue(any(not name.startswith(related) for name in slow))
+                self.assertTrue(any(name.startswith("store.tests.tool_set.") for name in chosen))
+                if path == "src/store/tests.zig":
+                    self.assertIn(aggregate, chosen)
+
 
 class StoreLiveMysqlLegTest(unittest.TestCase):
     def selection(self, path, contents=None):

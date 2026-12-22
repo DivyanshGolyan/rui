@@ -345,12 +345,12 @@ class PrMySqlMigrationTest(unittest.TestCase):
             with self.subTest(case=name):
                 base = selection(kind is ChangeKind.DOCUMENTATION)
                 source = dict(base, fast_targets=['test-logic', 'test-store'], mysql_migration=migration,
-                              mysql_tests=['store.mysql_dialect_check.', 'store.tests.tool_set.'])
+                              mysql_tests=['store.mysql_dialect_check.', '~store.tests.tool_set.'])
                 output = plan(source, event_name=event, draft=draft, promotion=promotion, change_kind=kind,
                               compile_only=name == 'compile only').outputs
                 self.assertIs(output['pr_mysql_migration'], expected)
                 self.assertEqual(output['pr_mysql_tests'],
-                                 'store.mysql_dialect_check. store.tests.tool_set.' if expected else '')
+                                 'store.mysql_dialect_check. ~store.tests.tool_set.' if expected else '')
         output = plan(selection(), event_name='pull_request', draft=False, promotion=False,
                       change_kind=ChangeKind.NORMAL).outputs
         self.assertIs(output['pr_mysql_migration'], False)
