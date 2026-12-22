@@ -239,7 +239,7 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None):
         dispatch.stop_host(host)
 
 
-def stop_held_case(host, endpoint, thread):
+def stop_held_case(host, endpoint):
     incoming_error = sys.exc_info()[1]
     errors = []
 
@@ -255,14 +255,7 @@ def stop_held_case(host, endpoint, thread):
 
     attempt(endpoint.release_first.set)
     attempt(stop)
-    attempt(endpoint.shutdown)
-    attempt(endpoint.server_close)
-
-    def join():
-        thread.join(timeout=5)
-        assert not thread.is_alive(), "held endpoint thread did not retire"
-
-    attempt(join)
+    attempt(endpoint.retire)
     if errors:
         for error in errors:
             try:
@@ -276,8 +269,7 @@ def stop_held_case(host, endpoint, thread):
 def held_population(root):
     capacity = 8
     endpoint = HeldEndpoint()
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
+    endpoint.start()
     store = root / "held-population-store"
     host = None
     try:
@@ -369,7 +361,7 @@ def held_population(root):
                           "held_host_cpu_seconds_in_3s": held_cpu, "held_fds": held_fds,
                           "completed_idle_fds": idle_fds}), flush=True)
     finally:
-        stop_held_case(host, endpoint, thread)
+        stop_held_case(host, endpoint)
 
 
 def held_streams(root, endpoint, after_progress=False):
@@ -829,11 +821,10 @@ def http1_https(root):
     tls.set_alpn_protocols(["http/1.1"])
     endpoint = dispatch.SuccessEndpoint([dispatch.sse_answer("http1-response", "http1-reasoning", "http1-answer", "over http/1.1")[0]])
     endpoint.socket = tls.wrap_socket(endpoint.socket, server_side=True)
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints = {endpoint: thread}
+    endpoints = [endpoint]
     processes = []
     try:
-        thread.start()
+        endpoint.start()
         store = root / "http1-store"
         host = dispatch.start_host(
             store, f"https://localhost:{endpoint.server_port}/responses",
@@ -864,12 +855,11 @@ def http1_gateway(root):
         dispatch.ResponseSpec(dispatch.sse_answer("gateway-streamed", "gateway-streamed-r", "gateway-streamed-m", "chunked over http/1.1")[0], {}, chunked=True),
     ])
     endpoint.h2c = False
-    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    endpoints = {endpoint: thread}
+    endpoints = [endpoint]
     processes = []
     diagnostics = None
     try:
-        thread.start()
+        endpoint.start()
         store = root / "http1-gateway-store"
         host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         processes.append(host)

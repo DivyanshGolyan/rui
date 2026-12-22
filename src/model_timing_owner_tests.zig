@@ -104,7 +104,7 @@ test "model resolution owner captures timings for success failure interruption s
                 transfer.allowance = null;
                 var sink: [1]u8 = undefined;
                 try reactor.client.prepare(&transfer.stream, .{
-                    .endpoint = reactor.endpoints.get(provider_route.nameOf(.codex)).?,
+                    .endpoint = try reactor.requestEndpoint(provider_route.nameOf(.codex), .@"openai-responses/2"),
                     .fields = &.{},
                     .body = .{ .bytes = "" },
                     .sink = .{ .buffer = &sink },
@@ -160,7 +160,7 @@ test "model resolution owner captures timings for success failure interruption s
                         transfer.headers = .{};
                         transfer.credential = null;
                         try reactor.client.prepare(&transfer.stream, .{
-                            .endpoint = reactor.endpoints.get(provider_route.nameOf(.codex)).?,
+                            .endpoint = try reactor.requestEndpoint(provider_route.nameOf(.codex), .@"openai-responses/2"),
                             .fields = &.{},
                             .body = .{ .bytes = "" },
                             .sink = .{ .buffer = &sink },

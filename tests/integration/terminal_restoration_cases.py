@@ -1021,8 +1021,7 @@ def consent_boundary_cases(state):
             fixture.sse_answer("consent-answer", "consent-reason", "consent-message",
                 "Allowed." if case == "allow" else "Denied.")[0],
         ])
-        thread = threading.Thread(target=endpoint.serve_forever)
-        thread.start()
+        endpoint.start()
         host = caller = None
         master, slave = open_pty()
         original = termios.tcgetattr(slave)
@@ -1086,7 +1085,7 @@ def consent_boundary_cases(state):
             dispose_all(
                 lambda: stop_process(caller, timeout=5) if caller is not None else None,
                 lambda: fixture.stop_host(host) if host is not None else None,
-                endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5),
+                endpoint.retire,
                 lambda: termios.tcflush(slave, termios.TCOFLUSH),
                 lambda: termios.tcflush(slave, termios.TCIFLUSH),
                 lambda: termios.tcsetattr(slave, termios.TCSANOW, original),
@@ -1119,8 +1118,7 @@ def fatal_reporting_cases(state):
         fixture.sse_answer("fatal-a", "fatal-ar", "fatal-am", "ACCEPTED-A")[0],
         fixture.sse_answer("fatal-b", "fatal-br", "fatal-bm", "COMMITTED-B")[0],
     ])
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = caller = proxy = None
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
@@ -1177,7 +1175,7 @@ def fatal_reporting_cases(state):
         dispose_all(
             lambda: proxy.close() if proxy is not None else None,
             lambda: fixture.stop_host(host) if host is not None else None,
-            endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5),
+            endpoint.retire,
         )
 
 
@@ -1195,8 +1193,7 @@ def decision_reporting_cases(state):
             fixture.sse_answer(f"{name}-a", f"{name}-r", f"{name}-m", f"SETTLED-{name}")[0],
         ])
     endpoint = fixture.SuccessEndpoint(responses)
-    thread = threading.Thread(target=endpoint.serve_forever)
-    thread.start()
+    endpoint.start()
     host = caller = proxy = None
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
@@ -1287,7 +1284,7 @@ def decision_reporting_cases(state):
     finally:
         dispose_all(
             lambda: fixture.stop_host(host) if host is not None else None,
-            endpoint.shutdown, endpoint.server_close, lambda: thread.join(timeout=5),
+            endpoint.retire,
         )
 
 
@@ -1419,8 +1416,7 @@ def host_diagnostic_cases(state, library):
             fixture.stop_host(seed)
         endpoint = fixture.SuccessEndpoint([
             fixture.sse_answer("ready-a", "ready-r", "ready-m", "READY-ANSWER")[0]])
-        server = threading.Thread(target=endpoint.serve_forever)
-        server.start()
+        endpoint.start()
         result = []
         env = {**os.environ,
             os_semantics.PRELOAD: str(library),
@@ -1470,12 +1466,12 @@ def host_diagnostic_cases(state, library):
                 if host is None and result and isinstance(result[0], tuple): host = result[0][0]
                 if host is not None: fixture.stop_host(host)
 
-            def join_server():
-                server.join(timeout=5)
-                assert not server.is_alive() and not starter.is_alive()
+            def retire_endpoint():
+                endpoint.retire()
+                assert not starter.is_alive()
 
             dispose_all(release.touch, lambda: starter.join(timeout=10), retire_started_host,
-                        endpoint.shutdown, endpoint.server_close, join_server)
+                        retire_endpoint)
     for kind in ("readiness-alias", "readiness-error"):
         root = state / kind
         root.mkdir(mode=0o700)
@@ -1530,8 +1526,7 @@ def host_diagnostic_cases(state, library):
             fixture.sse_answer(f"diagnostic-a-{index}", f"diagnostic-r-{index}", f"diagnostic-m-{index}", "ANSWER")[0]
             for index in range(count)
         ])
-        thread = threading.Thread(target=endpoint.serve_forever)
-        thread.start()
+        endpoint.start()
         read_fd, write_fd = os.pipe()
         reader = os.fdopen(read_fd, "rb", buffering=0)
         flags = fcntl.fcntl(write_fd, fcntl.F_GETFL)
@@ -1820,16 +1815,7 @@ def host_diagnostic_cases(state, library):
                 except Exception as error:
                     cleanup_errors.append(error)
                 try:
-                    endpoint.shutdown()
-                except Exception as error:
-                    cleanup_errors.append(error)
-                try:
-                    endpoint.server_close()
-                except Exception as error:
-                    cleanup_errors.append(error)
-                try:
-                    thread.join(timeout=5)
-                    assert not thread.is_alive()
+                    endpoint.retire()
                 except Exception as error:
                     cleanup_errors.append(error)
             if cleanup_errors:
