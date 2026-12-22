@@ -26,6 +26,11 @@ Find the breaking point, confirm it with each of the three seeds, and get the sc
 `confirm` starts at 90% of the count `find` last passed and grows by 5% until past the count it failed at.
 The score is the lowest count the three confirm runs passed.
 
+`--vcpus 4` runs `run`, `find`, `confirm` or `climb` on a second size, 4 vCPUs and 8 GiB of memory.
+The default, `--vcpus 2` with 4 GiB, is the main score.
+Memory is 2 GiB per vCPU and cannot be set on its own.
+Give each size its own `--out`; results of another size are refused.
+
 A finished run is read from `--out` and not run again, so the same command resumes after an interruption.
 When a confirm run fails its first level, the same `confirm` command runs that seed again from 25% lower.
 A run that ends invalid is run again, up to three more times.
@@ -58,19 +63,25 @@ or `--set codex=/opt/codex --set catalog=/opt/models.json`.
 
 | `--box` | Limit |
 | --- | --- |
-| `slurm` | The adapter is its own job step with one core (2 threads) and 4096 MiB. Run the command inside an allocation that has more of both. |
+| `slurm` | The adapter is its own job step with the size's CPUs and memory. |
 | `systemd` | The adapter is a transient scope with the same limits. Needs root. |
 | `none` | No limit. The result is marked unofficial. |
 
-A run is refused unless the cgroup around the adapter has 4 GiB of memory, no swap and both threads of one core.
-The load generator and the runner stay on the other CPUs. Two physical cores keep the generator within its limits at 5,000 agents, so three cores in all are enough.
+A run is refused unless the cgroup around the adapter has the size's memory, no swap and both threads of each of its cores.
+The load generator and the runner stay on the other CPUs, and need two physical cores to keep the generator within its limits at 5,000 agents.
+With `slurm`, the job must hold the adapter's step, those two cores and about 7 GiB for the runner and generator at 5,000 agents:
+
+| `--vcpus` | Adapter | Ask Slurm for |
+| --- | --- | --- |
+| `2` | 1 core (2 CPUs), 4 GiB | `-c 6 --mem=11G` |
+| `4` | 2 cores (4 CPUs), 8 GiB | `-c 8 --mem=15G` |
 
 ## What a run leaves
 
 Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.json` sits beside them.
 `run` writes into `--out` itself.
 
-- `result.json`: `format` (results of another format are refused), `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
+- `result.json`: `format` (results of another format are refused), `size`, `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
   against the plan, delay, settle delay, CPU per model call, memory, disk writes and pressure; then the measured limits,
   host and commit.
   [Rule 4](RULES.md#when-a-harness-breaks) says when a level fails on memory.

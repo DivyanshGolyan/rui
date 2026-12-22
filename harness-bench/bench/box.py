@@ -1,12 +1,12 @@
 import os
 import signal
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-MEMORY_BYTES = 4 << 30
-MEMORY_MIB = MEMORY_BYTES >> 20
-CPUS = 2
+THREADS_PER_CORE = 2
+MEMORY_PER_VCPU = 2 << 30
 KINDS = ('slurm', 'systemd', 'none')
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 CPU_ROOT = Path('/sys/devices/system/cpu')
@@ -16,11 +16,34 @@ class Refused(Exception):
     pass
 
 
+@dataclass(frozen=True)
+class Size:
+    vcpus: int
+
+    @property
+    def cores(self):
+        return self.vcpus // THREADS_PER_CORE
+
+    @property
+    def memory_bytes(self):
+        return self.vcpus * MEMORY_PER_VCPU
+
+    @property
+    def label(self):
+        return f'{self.vcpus}vcpu/{self.memory_bytes >> 30}GiB'
+
+    def record(self):
+        return {'vcpus': self.vcpus, 'memory_bytes': self.memory_bytes}
+
+
+SIZES = (Size(2), Size(4))
+
+
 class Limits(NamedTuple):
     memory_max: int | None
     swap_max: int | None
     cpus: tuple
-    siblings: tuple
+    cores: tuple
 
 
 def parse_cpus(text):
@@ -36,27 +59,31 @@ def siblings_of(cpu, cpu_root=CPU_ROOT):
     return parse_cpus((Path(cpu_root) / f'cpu{cpu}/topology/thread_siblings_list').read_text())
 
 
-def core_pair(allowed, siblings):
+def whole_cores(allowed, siblings, count):
+    chosen = set()
     for cpu in sorted(allowed, reverse=True):
-        pair = siblings(cpu)
-        if len(pair) == CPUS and set(pair) <= set(allowed):
-            return pair
-    raise Refused(f'no physical core with {CPUS} allowed threads among CPUs {sorted(allowed)}')
+        core = siblings(cpu)
+        if len(core) == THREADS_PER_CORE and set(core) <= set(allowed):
+            chosen.add(core)
+        if len(chosen) == count:
+            return tuple(sorted(thread for core in chosen for thread in core))
+    raise Refused(f'fewer than {count} physical cores with {THREADS_PER_CORE} allowed threads '
+                  f'among CPUs {sorted(allowed)}')
 
 
 def wrap(command, pidfile):
     return ['/bin/sh', '-c', 'echo $$ >"$0"; exec "$@"', str(pidfile), *command]
 
 
-def launch_command(kind, command, pidfile, cpus=(), unit=None):
+def launch_command(kind, size, command, pidfile, cpus=(), unit=None):
     wrapped = wrap(command, pidfile)
     if kind == 'none':
         return wrapped
     if kind == 'systemd':
-        return ['systemd-run', '--scope', '--quiet', f'--unit={unit}', '-p', f'MemoryMax={MEMORY_MIB}M',
+        return ['systemd-run', '--scope', '--quiet', f'--unit={unit}', '-p', f'MemoryMax={size.memory_bytes >> 20}M',
                 '-p', 'MemorySwapMax=0', '-p', f"AllowedCPUs={','.join(map(str, cpus))}", '--', *wrapped]
     if kind == 'slurm':
-        return ['srun', '--exact', '-N1', '-n1', f'-c{CPUS}', f'--mem={MEMORY_MIB}M', '--cpu-bind=cores',
+        return ['srun', '--exact', '-N1', '-n1', f'-c{size.vcpus}', f'--mem={size.memory_bytes >> 20}M', '--cpu-bind=cores',
                 '--kill-on-bad-exit', '--quiet', '--', *wrapped]
     raise ValueError(f'unknown box {kind!r}')
 
@@ -83,34 +110,36 @@ def lineage(group, root=CGROUP_ROOT):
         group = group.parent
 
 
-def limit_group(leaf, root=CGROUP_ROOT):
-    limited = [group for group in lineage(leaf, root) if read_value(group / 'memory.max') == MEMORY_BYTES]
+def limit_group(leaf, size, root=CGROUP_ROOT):
+    limited = [group for group in lineage(leaf, root) if read_value(group / 'memory.max') == size.memory_bytes]
     if not limited:
         found = {str(group): read_value(group / 'memory.max') for group in lineage(leaf, root)}
-        raise Refused(f'no cgroup around the adapter limits memory to {MEMORY_BYTES} bytes: {found}')
+        raise Refused(f'no cgroup around the adapter limits memory to {size.memory_bytes} bytes: {found}')
     return limited[-1]
 
 
-def read_limits(leaf, root=CGROUP_ROOT, cpu_root=CPU_ROOT, swaps=Path('/proc/swaps')):
-    group = limit_group(leaf, root)
+def read_limits(leaf, size, root=CGROUP_ROOT, cpu_root=CPU_ROOT, swaps=Path('/proc/swaps')):
+    group = limit_group(leaf, size, root)
     swap = read_value(group / 'memory.swap.max')
     if not (group / 'memory.swap.max').exists() and len(Path(swaps).read_text().splitlines()) <= 1:
         swap = 0
     cpusets = (path / 'cpuset.cpus.effective' for path in lineage(leaf, root))
     cpus = next((parse_cpus(path.read_text()) for path in cpusets if path.exists()), ())
-    siblings = siblings_of(cpus[0], cpu_root) if cpus else ()
-    return group, Limits(read_value(group / 'memory.max'), swap, cpus, siblings)
+    cores = tuple(sorted({siblings_of(cpu, cpu_root) for cpu in cpus}))
+    return group, Limits(read_value(group / 'memory.max'), swap, cpus, cores)
 
 
-def check_limits(limits):
+def check_limits(limits, size):
     wrong = []
-    if limits.memory_max != MEMORY_BYTES:
-        wrong.append(f'memory.max is {limits.memory_max}, not {MEMORY_BYTES}')
+    if limits.memory_max != size.memory_bytes:
+        wrong.append(f'memory.max is {limits.memory_max}, not {size.memory_bytes}')
     if limits.swap_max != 0:
         wrong.append(f'memory.swap.max is {limits.swap_max}, not 0')
-    if len(limits.cpus) != CPUS or limits.cpus != limits.siblings:
-        wrong.append(f'CPUs {list(limits.cpus)} are not the {CPUS} threads of one core '
-                     f'(siblings {list(limits.siblings)})')
+    whole = (len(limits.cores) == size.cores and all(len(core) == THREADS_PER_CORE for core in limits.cores)
+             and sorted(thread for core in limits.cores for thread in core) == list(limits.cpus))
+    if not whole:
+        wrong.append(f'CPUs {list(limits.cpus)} are not every thread of {size.cores} physical core(s) '
+                     f'(their cores {[list(core) for core in limits.cores]})')
     if wrong:
         raise Refused('; '.join(wrong))
 

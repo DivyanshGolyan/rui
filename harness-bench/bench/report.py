@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from bench import climb, run
+from bench import box, climb, run
 
 
 def results(directory):
@@ -22,62 +22,67 @@ def free_directory(parent, name):
     return path
 
 
-def held(directory, harness, box_kind):
+def size_of(result):
+    return box.Size(result['size']['vcpus'])
+
+
+def held(directory, harness, box_kind, size):
     done = results(directory)
-    other = {(one['harness'], one['box']['kind']) for one in done} - {(harness, box_kind)}
+    mine = (harness, box_kind, size.vcpus)
+    other = {(one['harness'], one['box']['kind'], one['size']['vcpus']) for one in done} - {mine}
     if other:
         raise run.UsageError(f'{directory} holds results of {sorted(other)}')
     return done
 
 
-def run_levels(harness, seed, levels, box_kind, directory, say=print, **options):
+def run_levels(harness, seed, levels, box_kind, size, directory, say=print, **options):
     name = run.load_manifest(harness)['name']
     out = free_directory(directory, seed)
-    result = run.run(harness, levels, seed, box_kind, out,
-                     say=lambda level: say(level_line(name, seed, level)), **options)
+    result = run.run(harness, levels, seed, box_kind, size, out,
+                     say=lambda level: say(level_line(name, size, seed, level)), **options)
     say(run_line(result))
     return result
 
 
-def climbed(harness, box_kind, directory, choose, once=False, say=print, **options):
+def climbed(harness, box_kind, size, directory, choose, once=False, say=print, **options):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     options['bin_dir'] = options.get('bin_dir') or directory / 'bin'
     name = run.load_manifest(harness)['name']
-    while move := choose(held(directory, name, box_kind)):
-        result = run_levels(harness, *move, box_kind, directory, say, **options)
+    while move := choose(held(directory, name, box_kind, size)):
+        result = run_levels(harness, *move, box_kind, size, directory, say, **options)
         never_ready = result['exited_before_ready'] and result['outcome'] == 'invalid'
         if once or never_ready:
             break
     done = results(directory)
-    score = {'harness': name, **climb.score(done), 'official': all(one['official'] for one in done)}
+    score = {'harness': name, 'size': size.record(), **climb.score(done), 'official': all(one['official'] for one in done)}
     (directory / 'score.json').write_text(json.dumps(score, indent=1) + '\n')
     return score
 
 
-def find(harness, box_kind, directory, start=climb.START, top=climb.MAX, **options):
+def find(harness, box_kind, size, directory, start=climb.START, top=climb.MAX, **options):
     def choose(done):
         levels = climb.next_find(done, start, top)
         return levels and (climb.FIND_SEED, levels)
-    return climbed(harness, box_kind, directory, choose, once=True, **options)
+    return climbed(harness, box_kind, size, directory, choose, once=True, **options)
 
 
-def confirm(harness, box_kind, directory, seed, **options):
+def confirm(harness, box_kind, size, directory, seed, **options):
     def choose(done):
         try:
             levels = climb.next_confirm(done, seed)
         except ValueError as error:
             raise run.UsageError(f'{directory}: {error}')
         return levels and (seed, levels)
-    return climbed(harness, box_kind, directory, choose, once=True, **options)
+    return climbed(harness, box_kind, size, directory, choose, once=True, **options)
 
 
-def climb_all(harness, box_kind, directory, start=climb.START, top=climb.MAX, **options):
-    return climbed(harness, box_kind, directory, lambda done: climb.next_run(done, start, top), **options)
+def climb_all(harness, box_kind, size, directory, start=climb.START, top=climb.MAX, **options):
+    return climbed(harness, box_kind, size, directory, lambda done: climb.next_run(done, start, top), **options)
 
 
-def level_line(harness, seed, level):
-    words = [f"{harness} seed={seed} level={level['level']} agents={level['agents']} {level['outcome'].upper()}"]
+def level_line(harness, size, seed, level):
+    words = [f"{harness} size={size.label} seed={seed} level={level['level']} agents={level['agents']} {level['outcome'].upper()}"]
     if level.get('share') is not None:
         words.append(f"calls={level['share']:.1%} of ideal")
     if delay := level.get('delay_s'):
@@ -94,7 +99,7 @@ def level_line(harness, seed, level):
 
 
 def run_line(result):
-    words = [f"{result['harness']} seed={result['seed']} {result['outcome'].upper()} passed={result['passed']}"]
+    words = [f"{result['harness']} size={size_of(result).label} seed={result['seed']} {result['outcome'].upper()} passed={result['passed']}"]
     if result['broke_at'] is not None:
         words.append(f"broke_at={result['broke_at']} rule={result['broke_rule']}")
     if result['reasons']:
@@ -114,15 +119,17 @@ def changes(sensitivity):
 def summary(directory):
     lines = []
     done = results(directory)
+    if len(sizes := {size_of(one) for one in done}) > 1:
+        raise run.UsageError(f'{directory} holds results of sizes {sorted(size.label for size in sizes)}')
     for result in done:
         for level in result['levels']:
-            lines.append(level_line(result['harness'], result['seed'], level))
+            lines.append(level_line(result['harness'], size_of(result), result['seed'], level))
             if sensitivity := level.get('sensitivity'):
                 lines.append(f'  {changes(sensitivity)}')
         lines.append(run_line(result))
     if done:
         score = climb.score(done)
-        lines.append(f"{done[0]['harness']} score={score['score']}" +
+        lines.append(f"{done[0]['harness']} size={size_of(done[0]).label} score={score['score']}" +
                      (f" broke_at={score['broke_at']} rule={score['broke_rule']}" if score['score'] is not None
                       else f" ({score['reason']})"))
     return lines
