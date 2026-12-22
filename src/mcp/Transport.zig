@@ -3,11 +3,10 @@ const http = @import("http");
 
 const Transport = @This();
 
-const connect_timeout_ns = 30 * std.time.ns_per_s;
-
 client: http.Client,
 
 pub const Options = struct {
+    connect_timeout_ns: u64 = 30 * std.time.ns_per_s,
     stream_capacity: u32 = 2 * http.max_endpoints,
     trust: http.Trust = .system,
     proxy: ?http.Proxy = null,
@@ -24,7 +23,7 @@ pub fn init(self: *Transport, allocator: std.mem.Allocator, io: std.Io, options:
     try self.client.init(allocator, io, .{
         .stream_capacity = options.stream_capacity,
         .inactivity_ns = std.math.maxInt(u64),
-        .connect_timeout_ns = connect_timeout_ns,
+        .connect_timeout_ns = options.connect_timeout_ns,
         .trust = options.trust,
         .proxy = options.proxy,
         .cleartext = .http1,

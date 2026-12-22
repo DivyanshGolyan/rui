@@ -11,7 +11,12 @@ pub const Reading = union(enum) {
     failed: u16,
 };
 
+pub fn authRefusal(status: u16) bool {
+    return status == 401 or status == 403;
+}
+
 pub fn reading(status: u16, content_type: ?[]const u8) Reading {
+    if (authRefusal(status)) return .{ .failed = status };
     const body = bodyOf(content_type);
     if (status == 200) {
         if (body) |found| return .{ .body = found };
@@ -49,7 +54,7 @@ pub const CallOutcome = union(enum) {
     waiting,
     result: CallResult,
     server_error: RpcError,
-    refused: struct { status: u16, body: []const u8 },
+    refused: struct { status: u16, body: []const u8, required_scope: ?[]const u8 = null },
     task: Task,
     task_lost: TaskLost,
 };
@@ -395,7 +400,7 @@ pub fn readCallAnswer(answer: Answer) CallOutcome {
 
 fn callAnswer(answer: Answer) CallOutcome {
     const refused: CallOutcome = .{ .refused = .{ .status = answer.status, .body = answer.bytes } };
-    if (answer.format == null) return refused;
+    if (authRefusal(answer.status) or answer.format == null) return refused;
     var fields: AnswerFields = .{ .bytes = answer.bytes };
     var reader: json.Reader = undefined;
     reader.read(answer.bytes, &fields) catch |err| {
@@ -415,7 +420,7 @@ fn callAnswer(answer: Answer) CallOutcome {
 pub fn readTaskAnswer(answer: Answer, task_id: []const u8) CallOutcome {
     std.debug.assert(answer.extent == .complete);
     const lost: CallOutcome = .{ .task_lost = .{ .unreadable = .{ .status = answer.status, .body = answer.bytes } } };
-    if (answer.format == null) return lost;
+    if (authRefusal(answer.status) or answer.format == null) return lost;
     var fields: AnswerFields = .{ .bytes = answer.bytes };
     var reader: json.Reader = undefined;
     reader.read(answer.bytes, &fields) catch return lost;
@@ -1077,4 +1082,17 @@ test "stdio frame ownership waits for a delimited top-level numeric ID" {
         .{ .bytes = "{\"id\":2,\"id\":3,", .owner = .other },
         .{ .bytes = "{\"method\":\"notifications/progress\",", .owner = .other },
     }) |case| try std.testing.expectEqualDeep(case.owner, frameOwner(case.bytes));
+}
+
+test "MCP challenge keeps the HTTP refusal regardless of the tools/call body" {
+    const rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
+    for ([_]u16{ 200, 400 }) |status| try std.testing.expect(readCallAnswer(.{ .bytes = rpc, .id = 1, .status = status }) == .server_error);
+    for ([_]u16{ 401, 403 }) |status| {
+        for ([_][]const u8{ "", rpc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}" }) |body| {
+            const outcome = readCallAnswer(.{ .id = 1, .status = status, .bytes = body });
+            try std.testing.expect(outcome == .refused);
+            try std.testing.expectEqual(status, outcome.refused.status);
+            try std.testing.expectEqualStrings(body, outcome.refused.body);
+        }
+    }
 }

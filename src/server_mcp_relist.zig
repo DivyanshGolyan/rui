@@ -566,7 +566,7 @@ pub const Relist = struct {
             .failed, .authentication_required, .sign_in_load => .failed,
         };
         if (refusal) |reason| {
-            if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, if (reason == .unauthorized) .unauthorized else .insufficient_scope);
+            if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, reason);
         }
         if (pending) |list| list.finish();
         self.rows[index].pending = null;

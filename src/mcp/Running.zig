@@ -272,11 +272,19 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
 }
 
 fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExtent) Step {
-    return self.finishAnswer(switch (extent) {
+    var ending: result_text.Ending = switch (extent) {
         .complete => .{ .outcome = if (self.task) |task| reply.readTaskAnswer(answer, task.task_id) else reply.readCallAnswer(answer) },
         .truncated => .{ .truncated = answer },
         .oversized => .{ .oversized = answer },
-    });
+    };
+    if (answer.status == 403 and self.channel == .http and ending == .outcome and ending.outcome == .refused) {
+        if (self.channel.http.current.stepUpScope()) |scope| {
+            const kept = self.request[0..scope.len];
+            @memcpy(kept, scope);
+            ending.outcome.refused.required_scope = kept;
+        }
+    }
+    return self.finishAnswer(ending);
 }
 
 fn finishAnswer(self: *Running, ending: result_text.Ending) Step {

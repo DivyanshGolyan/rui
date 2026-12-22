@@ -24,9 +24,14 @@ pub const Candidates = struct {
 
 /// RFC 9728 §3.1: when a 401 names no metadata address, it is under the
 /// resource's path, then at the root.
-pub fn resourceMetadataUrls(resource: []const u8) error{InvalidUrl}!Candidates {
+pub fn resourceMetadataUrls(resource: []const u8, advertised: ?[]const u8) error{ InvalidUrl, Unreachable }!Candidates {
     const parsed = try parse(resource);
     var found: Candidates = .{};
+    if (advertised) |url| {
+        try reachable(resource, url);
+        try found.add("{s}", .{url});
+        return found;
+    }
     const path = pathOf(parsed);
     if (path.len != 0) try found.add("{s}://{s}/.well-known/oauth-protected-resource{s}", .{ @tagName(parsed.scheme), parsed.authority, path });
     try found.add("{s}://{s}/.well-known/oauth-protected-resource", .{ @tagName(parsed.scheme), parsed.authority });
@@ -212,11 +217,11 @@ test "the resource's metadata is looked for under its path, then at its root" {
         .{ .resource = "https://mcp.example.test", .want = &.{"https://mcp.example.test/.well-known/oauth-protected-resource"} },
         .{ .resource = "http://127.0.0.1:3000/", .want = &.{"http://127.0.0.1:3000/.well-known/oauth-protected-resource"} },
     }) |case| {
-        const got = try resourceMetadataUrls(case.resource);
+        const got = try resourceMetadataUrls(case.resource, null);
         try std.testing.expectEqual(case.want.len, got.len);
         for (case.want, 0..) |want, index| try std.testing.expectEqualStrings(want, got.get(index));
     }
-    try std.testing.expectError(error.InvalidUrl, resourceMetadataUrls("mcp.example.test"));
+    try std.testing.expectError(error.InvalidUrl, resourceMetadataUrls("mcp.example.test", null));
 }
 
 test "an issuer's metadata is looked for in MCP's order, two places at the root and three under a path" {
@@ -330,6 +335,9 @@ test "first sign-in asks for the challenge's scope, else all the resource lists,
     var buffer: [64]u8 = undefined;
     const Case = struct { challenged: ?[]const u8, supported: ?[]const []const u8, want: []const u8 };
     for ([_]Case{
+        .{ .challenged = "files:read", .supported = &.{ "files:read", "files:write" }, .want = "files:read" },
+        .{ .challenged = "files:read files:write", .supported = &.{"files:read"}, .want = "files:read files:write" },
+        .{ .challenged = "files:read", .supported = null, .want = "files:read" },
         .{ .challenged = "files:write", .supported = &.{ "files:read", "repo" }, .want = "files:write" },
         .{ .challenged = null, .supported = &.{ "files:read", "repo" }, .want = "files:read repo" },
         .{ .challenged = null, .supported = null, .want = "" },

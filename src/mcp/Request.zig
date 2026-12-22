@@ -69,6 +69,11 @@ pub fn requestSent(self: *const Request) bool {
     return self.exchange.requestSent();
 }
 
+pub fn stepUpScope(self: *const Request) ?[]const u8 {
+    const challenge = self.challenge orelse return null;
+    return if (challenge.refusal == .insufficient_scope) challenge.scope else null;
+}
+
 pub fn answerEvidence(self: *const Request, extent: reply.Extent) reply.Answer {
     return switch (self.reading) {
         .head => unreachable,

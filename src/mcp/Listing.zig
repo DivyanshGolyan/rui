@@ -79,7 +79,7 @@ current: union(enum) {
     stdio: struct { connection: *Connection, ticket: Connection.Ticket = undefined },
 },
 page_open: bool,
-auth_refusal: ?enum { unauthorized, insufficient_scope } = null,
+auth_refusal: ?@import("auth_machine.zig").Refusal = null,
 cursors: std.StringHashMapUnmanaged(void) = .empty,
 left_out: u64,
 ttl_ms: ?u64,
@@ -190,7 +190,7 @@ pub fn advance(self: *Listing, now_ms: u64) !Outcome {
                 inline .failed, .interrupted => |failure| {
                     self.auth_refusal = switch (failure.status) {
                         401 => .unauthorized,
-                        403 => .insufficient_scope,
+                        403 => .{ .insufficient_scope = http.request.stepUpScope() },
                         else => null,
                     };
                     return .unavailable;
@@ -548,5 +548,22 @@ test "MCP tool names use decoded JSON strings for identity and byte limits" {
     }) |row| {
         var buffer: [tool_name.max_bytes]u8 = undefined;
         try std.testing.expectEqualDeep(row.name, listedName(row.written, &buffer));
+    }
+}
+
+test "MCP challenge keeps the HTTP refusal when tools/list returns a JSON-RPC error" {
+    const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"denied\"}}";
+    const Case = struct { status: u16, want: @FieldType(Listing, "auth_refusal") };
+    inline for ([_]Case{
+        .{ .status = 400, .want = null },
+        .{ .status = 401, .want = .unauthorized },
+        .{ .status = 403, .want = .{ .insufficient_scope = null } },
+    }) |case| {
+        var script: Script = .{ .reply = std.fmt.comptimePrint("HTTP/1.1 {d} Refused\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ case.status, body.len }) ++ body };
+        var room: TestRoom = .{};
+        defer room.catalog.deinit();
+        var listing: Listing = undefined;
+        try std.testing.expectEqual(Outcome.unavailable, try run(&script, room.storage(), &listing));
+        try std.testing.expectEqualDeep(case.want, listing.auth_refusal);
     }
 }

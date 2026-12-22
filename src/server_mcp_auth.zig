@@ -13,7 +13,7 @@ pub const Bearer = union(enum) {
     refused: auth_machine.Reason,
 };
 
-pub const Refusal = enum { unauthorized, insufficient_scope };
+pub const Refusal = auth_machine.Refusal;
 
 pub const SignIn = struct {
     path: Bounded(max_path_bytes) = .{},
@@ -62,6 +62,9 @@ pub const SignIn = struct {
             .unauthorized => .{ .unauthorized = generation },
             .insufficient_scope => .{ .insufficient_scope = generation },
         }, now_seconds);
+        if (refusal == .insufficient_scope and self.slot.generation == generation and self.slot.reason == .more_scope) {
+            if (refusal.insufficient_scope) |scope| try auth_file.saveScope(self.path.slice(), scratch, generation, scope);
+        }
     }
 
     pub fn refreshEnded(self: *SignIn, scratch: *auth_file.Scratch, ended: auth_machine.Ended, now_seconds: i64) !void {

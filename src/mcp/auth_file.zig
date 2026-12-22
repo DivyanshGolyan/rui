@@ -27,6 +27,30 @@ pub fn read(file_path: []const u8, scratch: *Scratch) !?*const Record {
     return &scratch.record;
 }
 
+fn scopePath(file_path: []const u8, buffer: []u8) ![]const u8 {
+    return std.fmt.bufPrint(buffer, "{s}.scope", .{file_path});
+}
+
+pub fn saveScope(file_path: []const u8, scratch: *Scratch, generation: u64, scope: []const u8) !void {
+    if (scope.len == 0 or scope.len > auth_record.max_scope_bytes) return error.InvalidScope;
+    for (scope) |byte| if (byte < 0x20 or byte > 0x7e or byte == '"' or byte == '\\') return error.InvalidScope;
+    var lock = try private_file.Locked.open(io, file_path, .shared, null);
+    defer lock.close();
+    defer scratch.record.wipe();
+    const current = try read(file_path, scratch) orelse return;
+    if (current.generation != generation or current.signedOut()) return;
+    var name: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    try private_file.publish(io, try scopePath(file_path, &name), try std.fmt.bufPrint(&scratch.encoded, "{d}\n{s}", .{ generation, scope }));
+}
+
+pub fn requiredScope(file_path: []const u8, generation: u64, buffer: []u8) !?[]const u8 {
+    var name: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const bytes = try private_file.read(io, try scopePath(file_path, &name), buffer) orelse return null;
+    const end = std.mem.indexOfScalar(u8, bytes, '\n') orelse return error.InvalidScope;
+    if (try std.fmt.parseInt(u64, bytes[0..end], 10) != generation) return null;
+    return bytes[end + 1 ..];
+}
+
 pub fn change(file_path: []const u8, scratch: *Scratch, expected_generation: u64, event: auth_record.Event, now_seconds: i64) !Publication {
     const Change = struct {
         scratch: *Scratch,

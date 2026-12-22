@@ -181,10 +181,13 @@ fn reportRefusal(active: *const Active, answer: @import("mcp/result_text.zig").E
     const generation = active.sign_in_generation orelse return;
     const outcome = if (answer.ended == .outcome) answer.ended.outcome else return;
     const refused = if (outcome == .refused) outcome.refused else return;
-    if (refused.status != 401) return;
     const server = active.target.?;
     const signed = if (server.transport == .http) server.transport.http.sign_in orelse return else return;
-    signed.refused(generation, .unauthorized);
+    switch (refused.status) {
+        401 => signed.refused(generation, .unauthorized),
+        403 => if (refused.required_scope) |scope| signed.refused(generation, .{ .insufficient_scope = scope }),
+        else => {},
+    }
 }
 
 fn finishAnswer(calls: *Calls, results: tool_result.Results, active: *Active, answer: result_text.Ended) ?action_attempt.Closing {
@@ -420,7 +423,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
     }
 }
 
-fn runDocsCall(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn, sent: []u8) ![]const u8 {
+pub fn runDocsCallForTesting(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn, sent: []u8) ![]const u8 {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
@@ -495,7 +498,7 @@ fn runDocsCall(reply: []const u8, token: []const u8, sign_in: ?*Server.SignedIn,
 test "MCP call of a prefixed tool sends the name its server listed" {
     const Script = @import("mcp/test_server.zig");
     var buffer: [4096]u8 = undefined;
-    const sent = try runDocsCall(Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"), "t", null, &buffer);
+    const sent = try runDocsCallForTesting(Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"), "t", null, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, sent, "\"name\":\"fetch_page\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, sent, "docs__fetch_page") == null);
 }
@@ -525,7 +528,7 @@ test "an MCP call carries the sign-in's token, and a 401 to it leaves the next c
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
 
     var buffer: [4096]u8 = undefined;
-    const sent = try runDocsCall("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "", &signed, &buffer);
+    const sent = try runDocsCallForTesting("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", "", &signed, &buffer);
     try std.testing.expect(std.mem.indexOf(u8, sent, "authorization: Bearer access.one") != null);
     try std.testing.expectEqual(@import("server_mcp_auth.zig").Bearer{ .refused = .refused }, try signed.state.load(scratch, 0));
 }
