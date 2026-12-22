@@ -68,13 +68,6 @@ pub const Wait = struct {
         self.deadline_ns = @min(self.deadline_ns, deadline_ns);
     }
 
-    pub fn isReady(self: *const Wait, fd: std.c.fd_t) bool {
-        for (self.fds[0..self.len]) |entry| {
-            if (entry.fd == fd) return entry.revents != 0;
-        }
-        unreachable;
-    }
-
     fn timeoutMs(self: *const Wait) c_int {
         const left = self.deadline_ns -| nowNs();
         const ms = std.math.divCeil(u64, left, std.time.ns_per_ms) catch unreachable;
@@ -108,21 +101,4 @@ test "a wake makes the descriptor readable until drained" {
     try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&poll, 1, 0));
     waker.drain();
     try std.testing.expectEqual(@as(c_int, 0), std.c.poll(&poll, 1, 0));
-}
-
-test "a wake identifies ready descriptors independently of registration order" {
-    var first = try init();
-    defer first.deinit();
-    var second = try init();
-    defer second.deinit();
-    var wait = first.waitUntil(0);
-    wait.add(second.read_fd, std.c.POLL.IN, 0);
-    second.wake();
-    try std.testing.expect(try wait.poll());
-    try std.testing.expect(!wait.isReady(first.read_fd));
-    try std.testing.expect(wait.isReady(second.read_fd));
-    first.wake();
-    try std.testing.expect(try wait.poll());
-    try std.testing.expect(wait.isReady(first.read_fd));
-    try std.testing.expect(wait.isReady(second.read_fd));
 }

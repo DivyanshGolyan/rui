@@ -512,6 +512,7 @@ pub const TestingStoreOptions = struct {
     lanes: u8 = 1,
 };
 
+pub const hostSchedule = mysql_testing.HostSchedule;
 pub const openLiveMysql = mysql_testing.openLive;
 pub const mysqlAvailable = mysql_testing.available;
 pub const LaneMessage = store_core.LaneMessage;

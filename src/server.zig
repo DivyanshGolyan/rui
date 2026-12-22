@@ -3438,7 +3438,8 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     var open = true;
                     defer if (open) listener.deinit(io);
                     var failure: ?start_report.Failure = null;
-                    const outcome = finishServing(&storage, &failure, intake.run(&listener, &open, &endpoint));
+                    const served: anyerror!void = if (intake.run(&listener, &open, &endpoint)) |_| {} else |err| err;
+                    const outcome = finishServing(&storage, &failure, served);
                     const fenced = mysql and (early or late);
                     try std.testing.expectError(if (fenced) error.StoreFenced else error.EffectAwareShutdown, outcome);
                     try std.testing.expectEqual(@as(usize, 0), Probe.used);

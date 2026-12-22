@@ -4116,3 +4116,18 @@ fn proveTerminal(kind: TerminalCase) !void {
     try job.loan.result;
     try std.testing.expect(reply == .accepted and !storage.isFenced());
 }
+
+pub const HostSchedule = struct {
+    pub const queueBash = action_set.queueSetBash;
+
+    pub fn open(storage: *Store, tmp: *std.testing.TmpDir) !void {
+        if (!try available()) return error.SkipZigTest;
+        try testing.openMysql(storage, tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        transition.Delay.watch(store_core.GroupCommit);
+    }
+
+    pub fn close(storage: *Store) void {
+        _ = transition.Delay.stop();
+        storage.close() catch unreachable;
+    }
+};
