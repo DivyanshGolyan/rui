@@ -77,7 +77,7 @@ def review_comment(verdict, reviewer, findings):
         heading, text = f"## {reviewer} review", findings.strip() if findings else "No findings."
     state = {"commit_sha": head, "has_unresolved_findings": not verdict["clean"],
              "fixed": verdict["fixed"], "base": verdict["base"]}
-    return f"{heading}\n{text}\n<!-- interim-review-state:v1 {json.dumps(state)} -->{REVIEW_FOOTER}"
+    return f"<!-- interim-review-state:v1 {json.dumps(state)} -->\n{heading}\n{text}{REVIEW_FOOTER}"
 
 
 PROXY_REFUSAL = "GraphQL is not available"
