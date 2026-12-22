@@ -607,7 +607,9 @@ fn normalizeEvent(stream: *Stream, scratch: *InterpretScratch, data: []const u8,
         .content_block_stop => return blockStop(stream, scan, out),
         .message_delta => {
             try messageDelta(stream, scan, data);
-            return false;
+            if (stream.next_index != 0 or stream.stop != .end_turn or stream.operation != .assistant_response) return false;
+            out.literal("{\"type\":\"text\"}");
+            return true;
         },
         .message_stop => return messageStop(stream, &scratch.tail, out),
         .@"error" => {
@@ -629,10 +631,16 @@ fn messageStart(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!v
     if (model.length > codec_abi.max_model_bytes) return reasonError(.provider_value_too_long);
     stream.id.set(rangeBytes(data, id));
     stream.model.set(rangeBytes(data, model));
-    stream.input = try scan.value(.message_input).optionalCount();
-    stream.cache_write = try scan.value(.message_cache_write).optionalCount();
-    stream.cache_read = try scan.value(.message_cache_read).optionalCount();
+    stream.input = countOr(try scan.value(.message_input).once(), null);
+    stream.cache_write = countOr(try scan.value(.message_cache_write).once(), 0);
+    stream.cache_read = countOr(try scan.value(.message_cache_read).once(), 0);
     stream.phase = next;
+}
+
+fn countOr(value: ?*const Member, previous: ?u64) ?u64 {
+    const member = value orelse return previous;
+    if (member.count == 0 or (member.count == 1 and member.literal == .null_value)) return previous;
+    return member.plainCount();
 }
 
 fn blockStart(stream: *Stream, scan: *const Scan, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
@@ -742,7 +750,10 @@ fn messageDelta(stream: *Stream, scan: *const Scan, data: []const u8) anyerror!v
         details.explanation = try detailCopy(Buffer(max_explanation_bytes), data, scan, .stop_details_explanation);
     }
     stream.stop = stop;
-    stream.output = try scan.value(.usage_output).optionalCount();
+    stream.input = countOr(scan.value(.usage_input), stream.input);
+    stream.cache_write = countOr(scan.value(.usage_cache_write), stream.cache_write);
+    stream.cache_read = countOr(scan.value(.usage_cache_read), stream.cache_read);
+    stream.output = countOr(try scan.value(.usage_output).once(), null);
     stream.details = details;
     stream.phase = next;
 }
@@ -1303,6 +1314,64 @@ test "MSG-17 the history opens once, at its start, and an instruction after it i
         step(.request_end, 0, no_strings),
     }, "{\"model\":\"m\",\"max_tokens\":1,\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\"}," ++
         "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"be brief\"}]}]}");
+}
+
+test "Messages usage takes the latest cumulative counts and defaults only optional cache counts" {
+    const counts = "{\"input_tokens\":10,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":3,\"output_tokens\":1}";
+    const output = "{\"output_tokens\":7}";
+    const cases = [_]struct { start: []const u8, delta: []const u8, want: ?codec_abi.Usage }{
+        .{ .start = "{\"input_tokens\":25,\"output_tokens\":1}", .delta = output, .want = .{ .uncached = 25, .cache_read = 0, .cache_write = 0, .output = 7 } },
+        .{ .start = counts, .delta = output, .want = .{ .uncached = 10, .cache_read = 3, .cache_write = 2, .output = 7 } },
+        .{ .start = counts, .delta = "{\"input_tokens\":12,\"cache_read_input_tokens\":5,\"output_tokens\":7}", .want = .{ .uncached = 12, .cache_read = 5, .cache_write = 2, .output = 7 } },
+        .{ .start = counts, .delta = "{\"input_tokens\":null,\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":4,\"output_tokens\":0}", .want = .{ .uncached = 10, .cache_read = 3, .cache_write = 4, .output = 0 } },
+        .{ .start = "{\"input_tokens\":1,\"cache_read_input_tokens\":2}", .delta = output, .want = .{ .uncached = 1, .cache_read = 2, .cache_write = 0, .output = 7 } },
+        .{ .start = "{\"input_tokens\":1,\"cache_creation_input_tokens\":2}", .delta = output, .want = .{ .uncached = 1, .cache_read = 0, .cache_write = 2, .output = 7 } },
+        .{ .start = counts, .delta = "{\"input_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":7}", .want = .{ .uncached = 0, .cache_read = 0, .cache_write = 0, .output = 7 } },
+        .{ .start = counts, .delta = "{\"input_tokens\":1,\"input_tokens\":2,\"output_tokens\":7}", .want = null },
+        .{ .start = "{}", .delta = output, .want = null },
+        .{ .start = counts, .delta = "{}", .want = null },
+        .{ .start = "{\"input_tokens\":1,\"cache_read_input_tokens\":-1}", .delta = output, .want = null },
+        .{ .start = counts, .delta = "{\"output_tokens\":7,\"cache_creation_input_tokens\":1.5}", .want = null },
+    };
+    for (cases) |case| {
+        var stream = begin(.assistant_response);
+        var scratch: InterpretScratch = .{};
+        var out: codec_abi.Normalized = .{};
+        var buf: [256]u8 = undefined;
+        normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_start\",\"message\":{{\"id\":\"i\",\"model\":\"m\",\"usage\":{s}}}}}", .{case.start}), &out);
+        normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{s}}}", .{case.delta}), &out);
+        normalize(&stream, &scratch, probes_at_0[5], &out);
+        const event = interpretEvent(&stream, &scratch, out.slice()[0].literal);
+        try std.testing.expectEqual(case.want, event.what.completed.usage.report.counts);
+    }
+}
+
+test "Messages empty turns yield one partless message only for a blockless end_turn" {
+    const p = probes_at_0;
+    const cases = [_]struct { operation: codec_abi.Operation = .assistant_response, blocks: []const []const u8, stop: []const u8, empty: bool }{
+        .{ .blocks = &.{}, .stop = "end_turn", .empty = true },
+        .{ .blocks = &.{ p[1], p[3] }, .stop = "end_turn", .empty = false },
+        .{ .operation = .compaction, .blocks = &.{}, .stop = "end_turn", .empty = false },
+        .{ .blocks = &.{}, .stop = "tool_use", .empty = false },
+        .{ .blocks = &.{}, .stop = "refusal", .empty = false },
+        .{ .blocks = &.{}, .stop = "max_tokens", .empty = false },
+    };
+    for (cases) |case| {
+        var stream = begin(case.operation);
+        var scratch: InterpretScratch = .{};
+        var out: codec_abi.Normalized = .{};
+        normalize(&stream, &scratch, p[0], &out);
+        for (case.blocks) |block| normalize(&stream, &scratch, block, &out);
+        var buf: [128]u8 = undefined;
+        normalize(&stream, &scratch, try std.fmt.bufPrint(&buf, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":2}}}}", .{case.stop}), &out);
+        try std.testing.expectEqual(case.empty, out.whole);
+        if (case.empty) {
+            const data = out.slice()[0].literal;
+            var event = interpretEvent(&stream, &scratch, data);
+            try std.testing.expectEqual(codec_abi.OutputKind.message, event.what.item.kind);
+            try std.testing.expect(nextMember(data, &event.what.item.members) == null);
+        }
+    }
 }
 
 test "CM-79 each stream event is accepted only in the phase that allows it, and any other names its order fault" {
