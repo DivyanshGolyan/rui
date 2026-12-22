@@ -3794,18 +3794,6 @@ pub const Store = struct {
         self.queue().runSet(set, Lane.driveSet);
     }
 
-    pub fn readHistoricalMessagePart(self: *Store, page: *RequestPage) !RequestPage.MessageProgress {
-        return self.queue().run(readHistoricalMessagePartHeld, self.bindTo(&page.binding.session), .{page});
-    }
-
-    fn readHistoricalMessagePartHeld(lane: *Lane, page: *RequestPage) !RequestPage.MessageProgress {
-        const entry = try enter(lane, .none);
-        defer entry.release();
-        var access: ReadAccess = .open(&entry);
-        defer access.deinit();
-        return entry.finish(Ordinary.none, historical_domain.messagePartFrom(&access, page));
-    }
-
     pub fn readPublicParts(self: *Store, reader: *@import("domain/public_parts.zig").Reader) !@import("domain/public_parts.zig").Progress {
         return self.queue().run(readPublicPartsHeld, self.bindToRef(reader.session.slice()), .{reader});
     }
@@ -4974,6 +4962,10 @@ pub const Lane = struct {
 
     pub fn noteSet(lane: *Lane, width: usize, wall_ns: u64) void {
         if (lane.engine == .mysql) lane.engine.mysql.noteSet(width, wall_ns);
+    }
+
+    pub fn noteContentRead(lane: *Lane, bytes: usize) void {
+        if (@import("builtin").is_test) _ = lane.host.testing_content_work.read.fetchAdd(bytes, .monotonic);
     }
 
     pub fn notePages(lane: *Lane, joined: usize, fallbacks: usize) void {
