@@ -9,6 +9,7 @@ const cli_value = @import("cli_value.zig");
 const connection = @import("connection.zig");
 const session_work = @import("session_work.zig");
 const content_value = @import("content_value.zig");
+const tool_presentation = @import("tool_presentation.zig");
 
 pub const session_list_page_size: usize = 8;
 pub const max_window_rows: usize = 40;
@@ -87,6 +88,31 @@ pub const Row = struct {
     work: session_work.Work,
     peers: Peers,
 };
+
+pub fn validLink(link: ?[]const u8, reference: []const u8) bool {
+    const other = link orelse return true;
+    return session_id.valid(other) and !std.mem.eql(u8, other, reference);
+}
+
+pub fn validSettings(workspace: []const u8, model: []const u8, label: ?[]const u8) bool {
+    if (workspace.len == 0 or model.len == 0) return false;
+    return if (label) |words| tool_presentation.validLabel(words) else true;
+}
+
+pub fn validArchivedRow(reference: []const u8, label: ?[]const u8) bool {
+    if (!session_id.valid(reference)) return false;
+    return if (label) |words| tool_presentation.validLabel(words) else true;
+}
+
+pub fn validRow(row: anytype, reference: []const u8, parent: ?[]const u8, creator: ?[]const u8, label: ?[]const u8, model: []const u8, workspace: []const u8) bool {
+    if (!session_id.valid(reference) or !validSettings(workspace, model, label)) return false;
+    if (!validLink(parent, reference) or !validLink(creator, reference)) return false;
+    if (row.state_change_at < row.created_at or row.subtree_state_change_at < row.state_change_at or row.descendant_needs_you_count > row.descendant_count) return false;
+    if ((row.archive_state == .active) != (row.archive_seq == null)) return false;
+    if ((row.work.turn == null) != (row.work.operation == null)) return false;
+    const first = row.first_message orelse return true;
+    return first.position <= row.end and (first.sender != null or row.peers.from_person_at != null);
+}
 
 pub const Snapshot = struct {
     read_version: change_ring.Token = .{ .instance = @splat(0), .generation = 0 },

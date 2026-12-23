@@ -746,7 +746,7 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
     "LEFT JOIN command work_stop ON work_stop.command_seq=CASE WHEN work_excluded.admission_id IS NOT NULL THEN (" ++ stopAfterSql("command_seq", work_session_ref, "work_excluded.admission_id") ++ ") END ";
 
 pub const work_rows_source = workRowsSource();
-fn workRowsSource() []const u8 {
+pub fn workRowsSource() []const u8 {
     return "SELECT work_session.session_ref AS work_ref," ++ workColumns() ++ " FROM session work_session " ++ work_joins ++
         "WHERE work_session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
 }

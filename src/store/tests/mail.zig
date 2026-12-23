@@ -2266,7 +2266,7 @@ test "store.mysql cross home overlapping lists release markers before a visitor 
     try std.testing.expect(!db.isFenced());
 }
 
-test "store.mysql cross home list of a damaged row fences the Store before the visitor starts" {
+test "store.mysql cross home list of a damaged row leaves that chat out and keeps the Store open" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     for ([_]bool{ false, true }) |archived| {
         var tmp = std.testing.tmpDir(.{});
@@ -2299,9 +2299,10 @@ test "store.mysql cross home list of a damaged row fences the Store before the v
                 while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
             };
         }
-        try std.testing.expectError(error.CorruptStore, listing.result);
-        try std.testing.expectEqual(0, listing.heads);
-        try std.testing.expect(db.isFenced());
+        try listing.result;
+        try std.testing.expectEqual(1, listing.heads);
+        try std.testing.expectEqual(0, listing.rows);
+        try std.testing.expect(!db.isFenced());
     }
 }
 

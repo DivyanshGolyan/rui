@@ -1708,7 +1708,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
                     var stepped: u64 = 0;
                     while (stepped < each.limit and try e.nextRow(statement)) : (stepped += 1) {
                         if (spills) rsql.startSpills(S.Row, row, visitor.spillRoom());
-                        try e.decodeRow(S.Row, statement, row, a.heads_read);
+                        e.decodeRow(S.Row, statement, row, a.heads_read) catch |err| {
+                            if (comptime @hasDecl(Visitor, "unreadable")) {
+                                if (err == error.CorruptStore) {
+                                    if (visitor.unreadable()) continue;
+                                    break;
+                                }
+                            }
+                            return err;
+                        };
                         if (!visitor.visit(row)) break;
                     }
                 }

@@ -2,6 +2,7 @@ const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
 const change_ring = @import("../../change_ring.zig");
+const session_list = @import("../../session_list.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
@@ -1451,8 +1452,8 @@ test "SL-3: Session list dates meaningful work transitions" {
             try answerTestTurn(&store, &tmp, session.slice(), "sl3-missing-first", &answer);
             try answerTestTurn(&store, &tmp, session.slice(), "sl3-missing-latest", &answer);
             try store_testing.exec(&store, "DELETE FROM conversation_entry WHERE source_admission_id=(SELECT first_admission_id FROM turn WHERE session_ref=?1 ORDER BY turn_id DESC LIMIT 1)", .{session.slice()});
-            var used = std.atomic.Value(u64).init(0);
-            try std.testing.expectError(error.CorruptStore, testingSessionList(&store, &tmp, .{}, &used, 5));
+            const listing = try TestingListing.read(&store, &tmp, .{});
+            try std.testing.expectEqual(@as(usize, 0), listing.count);
         }
     }.run);
 }
@@ -2077,6 +2078,30 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             var stop = try completeSessionStop("sl8-parent-stop", parent.slice());
             try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
             return parent;
+        }
+    }.run);
+}
+
+test "a session list keeps a healthy parent of a damaged child" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try configureTestSession(&storage, "damaged-parent");
+            var key: [32]u8 = undefined;
+            for (1..protocol.session_list_page_size) |index| _ = try configureTestSession(&storage, try std.fmt.bufPrint(&key, "damaged-filler-{d}", .{index}));
+            const child = try configureTestSession(&storage, "damaged-child");
+            try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try submitTestMessage(&storage, &tmp, "damaged-child-input", "damaged-child-message", child.slice(), "q");
+            _ = (try storage.admitModelAttempt(.message, .{})).?;
+            try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{child.slice()});
+            const listing = try TestingListing.read(&storage, &tmp, .{});
+            try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
+            try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
         }
     }.run);
 }
