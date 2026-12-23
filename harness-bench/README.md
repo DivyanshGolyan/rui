@@ -61,7 +61,9 @@ Give each setup its own `--out` and use the same setting for `find` and every `c
 
 ## The box
 
-Every harness gets 4 vCPUs (two physical cores) and 8 GiB of memory with no swap.
+The main table uses the default server with 4 vCPUs (two physical cores), 8 GiB of memory and no swap.
+A separate 32 GiB table uses the same CPUs and rules for every harness, including Rui.
+Use a separate `--out` and pass `--memory-gib 32` on every command for that table, including `score`.
 
 | `--box` | Limit |
 | --- | --- |
@@ -69,10 +71,10 @@ Every harness gets 4 vCPUs (two physical cores) and 8 GiB of memory with no swap
 | `systemd` | The adapter is a transient scope with the same limits. Needs root. |
 | `none` | No limit. The result is marked unofficial. |
 
-For a limited run the benchmark checks the adapter's cgroup for 8 GiB of memory, no swap and both threads of each of two physical cores.
+For a limited run the benchmark checks the adapter's cgroup for the requested memory limit, no swap and both threads of each of two physical cores.
 It refuses a run if any cgroup around the adapter limits memory further.
 The load generator and runner use the remaining CPUs outside the adapter's cgroup.
-At 5,000 agents they need two more physical cores and about 7 GiB, so ask Slurm for `-c 8 --mem=15G` in all.
+At 5,000 agents they need two more physical cores and about 7 GiB, so ask Slurm for `-c 8 --mem=15G` for the main table or `-c 8 --mem=39G` for the larger server.
 
 ## What a run leaves
 
@@ -87,7 +89,7 @@ Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.jso
 - `samples.ndjson`: memory, CPU and pressure once a second.
 - `adapter.log` and `loadgen.log`.
 
-Each level line shows the agent count, average CPU use out of 4 vCPUs and peak harness memory out of 8 GiB.
+Each level line shows the agent count, average CPU use out of 4 vCPUs and peak harness memory out of the selected limit.
 `counter_interval_s` is the time between counter samples. It can exceed the model call window (`window_s`) because the generator writes the ledger before the last sample.
 `vcpus_used` and `disk_write_bytes_per_s` divide CPU seconds and bytes written by `counter_interval_s`.
 `cpu_ms_per_call` divides CPU milliseconds per second by `calls_per_s`, the number of completed calls divided by `window_s`.
