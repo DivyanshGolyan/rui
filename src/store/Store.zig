@@ -2512,6 +2512,18 @@ pub const Store = struct {
         return self.queue().run(advancePartsPressureHeld, self.bindTo(read.owner()), .{read});
     }
 
+    pub fn advanceReportPressure(self: *Store, read: *model_admission_domain.PartsPressure.Read) !bool {
+        return self.queue().run(advanceReportPressureHeld, self.bindTo(read.owner()), .{read});
+    }
+
+    fn advanceReportPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
+        const entry = try enter(lane, .none);
+        defer entry.release();
+        var access: ReadAccess = .open(&entry);
+        defer access.deinit();
+        return entry.finishSessionRead(Ordinary.none, "session report pressure", read.step(&access));
+    }
+
     fn advancePartsPressureHeld(lane: *Lane, read: *model_admission_domain.PartsPressure.Read) !bool {
         const entry = try enter(lane, .none);
         defer entry.release();
@@ -3088,7 +3100,8 @@ pub const Store = struct {
     fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !transition.Routed(history_import_domain.SealAnswer) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        const facts = try entry.lookup(history_import_domain.SealFacts, import_id) orelse return .{ .done = .import_not_found };
+        const found = entry.lookupUnfinished(history_import_domain.SealFacts, import_id);
+        const facts = try entry.finishSessionRead(Ordinary.none, "history import seal", found) orelse return .{ .done = .import_not_found };
         if (!lane.homes(&facts.session.ref)) return .{ .routed = facts.session.ref };
         var seal: history_import_domain.Seal = .{ .input = .{ .import_id = import_id, .items = items, .facts = facts } };
         return .{ .done = try entry.finishRequest(history_import_domain.Seal.Ordinary, faults, "history import seal", transition.run(&entry, history_import_domain.Seal, &seal, faults)) };
@@ -5819,10 +5832,9 @@ pub const CorpusVisit = enum {
 
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
-        error.CorruptStore => true,
-        error.StoreFenced, error.InjectedCommitFailure, error.InjectedContentImportFailure => false,
+        error.CorruptStore, error.SessionDamaged => true,
         error.ContentNotFound, error.RangeOutOfBounds => !Ordinary.contains(Expected, err),
-        else => !Ordinary.contains(Expected, err) and !Ordinary.contains(EngineFailure, err),
+        else => false,
     };
 }
 
@@ -5839,6 +5851,10 @@ pub const Entry = struct {
     }
 
     pub fn lookup(self: *const Entry, comptime Query: type, input: Query.Input) !Query.Result {
+        return self.finish(Ordinary.none, self.lookupUnfinished(Query, input));
+    }
+
+    fn lookupUnfinished(self: *const Entry, comptime Query: type, input: Query.Input) !Query.Result {
         const Read = struct {
             pub const path: transition.Path = Query.path;
             pub const rounds = transition.rounds(.{ .lookup = .{.always} });
@@ -5856,7 +5872,7 @@ pub const Entry = struct {
             }
         };
         var read: Read = .{ .query = .{ .input = input } };
-        return self.finish(Ordinary.none, transition.run(self, Read, &read, .{}));
+        return transition.run(self, Read, &read, .{});
     }
 
     pub fn finish(self: Entry, comptime Expected: type, result: anytype) @TypeOf(result) {

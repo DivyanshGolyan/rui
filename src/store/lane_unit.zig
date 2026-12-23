@@ -20,7 +20,7 @@ fn Writing(comptime T: type) type {
         fn finish(w: *@This(), lane: *Lane, lost: bool) void {
             const answer = w.run.provenAnswer(lost);
             if (T.Result == void) return lane.finishLoan(&w.job.loan, answer);
-            w.job.reply = Store.noteControl(lane, answer catch .infrastructure_failure);
+            w.job.reply = Store.noteControl(lane, answer catch |err| Store.commandFailure(T.Result, err));
             lane.finishLoan(&w.job.loan, {});
         }
     };

@@ -70,7 +70,7 @@ pub const Pressure = struct {
 
     pub fn resolve(self: *Pressure, store: anytype, read: *PressureRead) !void {
         try self.prepare(read);
-        while (!try store.advancePartsPressure(read)) {}
+        while (!try store.advanceReportPressure(read)) {}
         self.complete(read);
     }
 
@@ -665,7 +665,7 @@ pub const CurrentPage = struct {
             return false;
         }
         loan.receiveAnswer() catch |err| {
-            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse error.CorruptStore;
+            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse err;
             return err;
         };
         const facts = &self.scratch.facts;
