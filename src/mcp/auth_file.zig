@@ -37,7 +37,7 @@ pub fn change(file_path: []const u8, scratch: *Scratch, expected_generation: u64
         fn edit(self: @This(), current: ?[]const u8) !?[]const u8 {
             try auth_record.parse(current orelse return error.NotSignedIn, &self.scratch.record);
             defer self.scratch.record.wipe();
-            if (!try auth_record.apply(&self.scratch.record, self.expected_generation, self.event, self.now_seconds)) return null;
+            try auth_record.apply(&self.scratch.record, self.expected_generation, self.event, self.now_seconds);
             return try auth_record.encode(&self.scratch.record, &self.scratch.encoded);
         }
     };

@@ -62,13 +62,6 @@ pub const SignIn = struct {
             .unauthorized => .{ .unauthorized = generation },
             .insufficient_scope => .{ .insufficient_scope = generation },
         }, now_seconds);
-        if (refusal != .insufficient_scope) return;
-        const scope = refusal.insufficient_scope orelse return;
-        const publication = auth_file.change(self.path.slice(), scratch, generation, .{ .scope_requested = scope }, now_seconds) catch |err| switch (err) {
-            error.NotSignedIn => return,
-            else => return err,
-        };
-        if (publication == .unconfirmed) return publication.unconfirmed;
     }
 
     pub fn refreshEnded(self: *SignIn, scratch: *auth_file.Scratch, ended: auth_machine.Ended, now_seconds: i64) !void {

@@ -207,8 +207,7 @@ pub const Server = struct {
 
         fn refused(context: *anyopaque, generation: u64, refusal: server_mcp_auth.Refusal) void {
             const self: *SignedIn = @ptrCast(@alignCast(context));
-            self.state.refused(self.scratch, generation, refusal, self.nowSeconds()) catch |err|
-                stderr.diagnostic("rui: could not update saved MCP sign-in after a refusal ({s})\n", .{@errorName(err)});
+            self.state.refused(self.scratch, generation, refusal, self.nowSeconds()) catch |err| diagnoseLoadFailure(err);
         }
 
         fn diagnoseLoadFailure(err: anyerror) void {

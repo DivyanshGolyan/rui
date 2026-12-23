@@ -70,8 +70,7 @@ pub fn authRefusal(self: *Request) ?@import("auth_machine.zig").Refusal {
     if (self.reading.failed == 401) return .unauthorized;
     if (self.reading.failed != 403) return null;
     const challenge = self.challenge orelse return null;
-    if (challenge.refusal != .insufficient_scope) return null;
-    return .{ .insufficient_scope = challenge.scope };
+    return if (challenge.refusal == .insufficient_scope) .insufficient_scope else null;
 }
 
 pub fn launched(self: *const Request) bool {

@@ -10,7 +10,7 @@ pub const Phase = enum {
     needs_sign_in,
 };
 
-pub const Refusal = union(enum) { unauthorized, insufficient_scope: ?[]const u8 };
+pub const Refusal = enum { unauthorized, insufficient_scope };
 
 pub const Reason = enum { none, refused, expired, more_scope };
 
