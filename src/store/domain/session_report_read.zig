@@ -665,7 +665,7 @@ pub const CurrentPage = struct {
             return false;
         }
         loan.receiveAnswer() catch |err| {
-            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse error.CorruptStore;
+            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse err;
             return err;
         };
         const facts = &self.scratch.facts;
