@@ -561,7 +561,7 @@ test "a refused Message leaves the configuration its Session already had" {
     }.run);
 }
 
-test "ADM-31 Message replay fences when stored content disagrees with the accepted input" {
+test "ADM-31 Message replay answers SessionDamaged without fencing when stored content disagrees with the accepted input" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { form, private, digest }{ .form, .private, .digest };
@@ -589,8 +589,8 @@ test "ADM-31 Message replay fences when stored content disagrees with the accept
                         content_id,
                     }),
                 }
-                try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .infrastructure_failure);
-                try std.testing.expect(storage.isFenced());
+                try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .session_damaged);
+                try std.testing.expect(!storage.isFenced());
             }
         }
     }.run);
@@ -1258,7 +1258,7 @@ test "INS-12 every public reader projects parts with their owner" {
     }.run);
 }
 
-test "background Action publication replay fences on compound content" {
+test "background Action publication replay damages its Session on compound content" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1298,8 +1298,8 @@ test "background Action publication replay fences on compound content" {
             const replay = try storage.publishActionValue(handle, key, payload);
             try std.testing.expect(replay == .accepted and replay.accepted.replayed);
             try store_testing.exec(&storage, "UPDATE action_value SET content_id=?1 WHERE action_id=?2 AND publication_key=?3", .{ content_id, action_id, key });
-            try std.testing.expectError(error.CorruptStore, storage.publishActionValue(handle, key, payload));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, storage.publishActionValue(handle, key, payload));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
@@ -1598,7 +1598,7 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
     }.run);
 }
 
-test "creation receipt rejects mismatched revision identity and malformed tool sets" {
+test "creation receipt answers SessionDamaged without fencing for a mismatched revision identity or malformed tool sets" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { revision_key, configured_missing, loaded_missing, configured_count, loaded_count, duplicate_name, configured_dangling, loaded_dangling, configured_ordinal, loaded_ordinal };
         fn run(case: *store_testing.Case) !void {
@@ -1661,11 +1661,11 @@ test "creation receipt rejects mismatched revision identity and malformed tool s
                     }
                     var failed_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
                     if (as_message) {
-                        try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &failed_receipt, .{}) == .infrastructure_failure);
+                        try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &failed_receipt, .{}) == .session_damaged);
                     } else {
-                        try std.testing.expect((try storage.configureInto(&create, &failed_receipt, .{})) == .infrastructure_failure);
+                        try std.testing.expect((try storage.configureInto(&create, &failed_receipt, .{})) == .session_damaged);
                     }
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expect(!storage.isFenced());
                 }
             }
         }
@@ -1890,11 +1890,11 @@ test "fresh creation rejects reused corrupt tool sets" {
                             try message.key.set("reuse-target");
                             message.text = try testingBytesContent(&tmp, "reuse-target-input", "initial");
                             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-                            try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &receipt, .{}) == .infrastructure_failure);
+                            try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &receipt, .{}) == .session_damaged);
                         } else {
-                            try std.testing.expect((try storage.configureInto(&create, &receipt, .{})) == .infrastructure_failure);
+                            try std.testing.expect((try storage.configureInto(&create, &receipt, .{})) == .session_damaged);
                         }
-                        try std.testing.expect(storage.isFenced());
+                        try std.testing.expect(!storage.isFenced());
                         try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
                         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM command WHERE command_key=?1", .{"reuse-target"}));
                     }

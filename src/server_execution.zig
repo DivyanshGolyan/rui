@@ -1867,7 +1867,7 @@ const Home = struct {
 
     fn promoted(outcome: @typeInfo(@FieldType(store_module.LaneUnit.Result, "promote")).error_union.payload) !void {
         switch (outcome) {
-            .infrastructure_failure, .conflict => return error.ActionPromotionFailed,
+            .infrastructure_failure, .session_damaged, .conflict => return error.ActionPromotionFailed,
             else => {},
         }
     }
@@ -3260,6 +3260,10 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     const command = messageDecline(action_id, session);
     switch (run.shared.store.declineForMessage(&command, run.shared.probes.storeFaults(.action_result))) {
         .accepted, .rejected, .conflict => return .admitted,
+        .session_damaged => {
+            run.shared.lifecycle.fenceDispatch("Message approval decline", error.CanonicalStoreFailure);
+            return .retry_later;
+        },
         .infrastructure_failure => {
             run.storeFailure("Message approval decline", error.CanonicalStoreFailure);
             return .retry_later;

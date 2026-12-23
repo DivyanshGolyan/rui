@@ -1290,7 +1290,7 @@ test "damaged content distinguishes a missing identity from a failed lookup" {
     }.run);
 }
 
-test "a content lookup's failed step answers CorruptStore, as on main" {
+test "a content lookup's failed step stops the Host" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1300,7 +1300,7 @@ test "a content lookup's failed step answers CorruptStore, as on main" {
             defer storage.close() catch unreachable;
             const attempt = try TestingAttempt.admit(&storage, &tmp);
             try store_testing.failReadsOf(&storage, "content");
-            try std.testing.expectError(error.CorruptStore, storage.openContent(storage.bind(), attempt.content));
+            try std.testing.expectError(error.StatementFailed, storage.openContent(storage.bind(), attempt.content));
             try std.testing.expect(storage.isFenced());
         }
     }.run);

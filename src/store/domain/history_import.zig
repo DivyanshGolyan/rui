@@ -121,7 +121,7 @@ fn SessionFacts() type {
         .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
             "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input," ++
             "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
-            "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
+            "FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
         .Args = struct { session: []const u8 },
         .Row = ImportSession,
         .cardinality = .optional,
@@ -168,6 +168,9 @@ pub const Begin = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn fromClient(_: *const Begin) bool {
+        return true;
+    }
     pub fn owner(t: *const Begin) transition.Owner {
         return transition.ownerOf(t.input.session);
     }
@@ -221,7 +224,7 @@ const seal_facts = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",import_next_ordinal AS next_ordinal,import_sealed_at IS NOT NULL AS sealed," ++
         "EXISTS(SELECT 1 FROM model_call c @index(model_call_import_ordinal) WHERE c.session_ref=session.session_ref AND c.import_ordinal=session.import_next_ordinal " ++
         "AND (c.resolved_at=0 OR EXISTS(SELECT 1 FROM action_operation o WHERE o.session_ref=c.session_ref AND o.parent_operation_id=c.operation_id AND o.resolution_code IS NULL))) AS item_unfinished " ++
-        "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1",
+        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE import_id=?1",
     .Args = struct { import_id: u64 },
     .Row = struct { session: rsql.SessionHead, next_ordinal: u64, sealed: bool, item_unfinished: bool },
     .cardinality = .optional,

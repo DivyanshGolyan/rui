@@ -189,6 +189,7 @@ pub const Client = struct {
         else
             client.advance(self, reply, prepared);
         result catch |err| switch (err) {
+            error.SessionDamaged => return self.refuseRead(reply, "client request", err),
             error.MultiLaneRequiresExistingSession => switch (prepared.request.*) {
                 .read_action, .read_action_call_id, .read_action_arguments => return self.actionError(reply, error.ActionNotFound),
                 else => return err,
@@ -567,7 +568,7 @@ pub const Replies = struct {
     noinline fn configureCapturedSkills(self: *Replies, command: *const wire_request.ConfigureCommand, preset: ?*const store_module.PresetDecision, receipt: ?*@import("creation_receipt.zig").Configuration) error{OutOfMemory}!store_module.ConfigureReply {
         var memory: std.heap.ArenaAllocator = .init(self.allocator);
         defer memory.deinit();
-        const reload_capture: ?store_module.CapturedSkill = if (command.reload_skills and !(self.store.commandExistsFor(command.key.slice(), command.session.slice()) catch return .infrastructure_failure))
+        const reload_capture: ?store_module.CapturedSkill = if (command.reload_skills and !(self.store.commandExistsFor(command.key.slice(), command.session.slice()) catch |err| return Replies.configureFailure(self, err)))
             @import("session_skills.zig").capture(memory.allocator(), self.allocator, self.io, self.store, command.session.slice(), &.{ .operation = .reload }, self.bash_home) catch |err| return Replies.configureFailure(self, err)
         else
             null;
@@ -599,7 +600,7 @@ pub const Replies = struct {
             if (self.live and !self.store.isFenced()) return try Answer.json(allocator, 503, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ protocol.ErrorType.host_unavailable, "multi_lane_dispatch_unavailable" });
             self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
         }
-        if (drop == .after_commit and result != .infrastructure_failure) return null;
+        if (drop == .after_commit and result != .infrastructure_failure and result != .session_damaged) return null;
         return try Answer.json(allocator, host_reply.httpStatus(result), @max(command_spec.spec(kind).Reply(protocol).max_bytes, protocol.max_control_error_response_bytes), .reserved, host_reply.renderMutationReply(kind), .{ subject, result });
     }
 
@@ -698,8 +699,14 @@ pub const Replies = struct {
         const count = try command.text.file.?.readPositionalAll(self.io, bytes, 0);
         if (count != bytes.len) return error.UnexpectedEndOfFile;
         if (request) |client| return client.submit(.{ .publish = .{ .handle = command.handle.slice(), .key = command.key.slice(), .bytes = bytes } });
-        const publisher: @import("action_publication.zig").Publisher = .{ .store = self.store, .lifecycle = self.lifecycle, .handle = command.handle.slice() };
-        return answerPublication(fd, publisher.publish(command.key.slice(), bytes));
+        const result = self.store.publishActionValueFrom(null, command.handle.slice(), command.key.slice(), bytes, .{}) catch |err| return self.publicationFailed(fd, err);
+        return answerPublication(fd, .from(result));
+    }
+
+    fn publicationFailed(self: *Replies, fd: *Reply, err: anyerror) !void {
+        if (err == error.SessionDamaged) return self.refuseRead(fd, "action value publication", err);
+        self.lifecycle.storeFailure(self.store, "action value publication", err);
+        return answerPublication(fd, .fenced);
     }
 
     fn answerPublication(fd: *Reply, published: @import("action_publication.zig").Published) !void {
@@ -935,7 +942,7 @@ pub const Replies = struct {
             },
             .skill_suggestions => |*command| {
                 if (live) |read| if (command.session) |*session| {
-                    const result = read.request.collect() catch |err| return refuseSuggestions(reply, self.skillReadError(err));
+                    const result = read.request.collect() catch |err| return self.refuseSuggestions(reply, self.skillReadError(err));
                     if (result == .start) return read.request.submitRead(.{ .skills = session.slice() });
                     return self.replySkillSuggestions(reply, command, result.skills);
                 };
@@ -1043,7 +1050,7 @@ pub const Replies = struct {
     noinline fn replySkillSuggestions(self: *Replies, fd: *Reply, command: *@FieldType(wire_request.Request, "skill_suggestions"), saved: ?*const store_module.Store.SkillsState) !void {
         const scope: @import("skill_suggestions.zig").Scope = if (command.session) |*session| .{ .session = session.slice() } else .{ .workspace = command.workspace.?.slice() };
         const prefix = command.prefix.slice();
-        var page = if (saved) |state| try skill_owner.selectSuggestions(self.allocator, state.catalog, prefix) else self.readSkillSuggestions(self.allocator, scope, prefix) catch |err| return refuseSuggestions(fd, err);
+        var page = if (saved) |state| try skill_owner.selectSuggestions(self.allocator, state.catalog, prefix) else self.readSkillSuggestions(self.allocator, scope, prefix) catch |err| return self.refuseSuggestions(fd, err);
         defer page.deinit(self.allocator);
         try replyJsonGrowing(fd, 200, protocol.skill_suggestions_reply.max_bytes, host_reply.renderSkillSuggestions, .{&page});
     }
@@ -1054,9 +1061,10 @@ pub const Replies = struct {
         return error.CanonicalStoreFailure;
     }
 
-    fn refuseSuggestions(fd: *Reply, err: anyerror) !void {
+    fn refuseSuggestions(self: *Replies, fd: *Reply, err: anyerror) !void {
         if (err == error.CanonicalStoreFailure) return refuse(fd, 500, .invocation_error, "canonical_store_failure");
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.SessionDamaged) return self.refuseRead(fd, "skill suggestions", err);
         return refuse(fd, 409, .activity_unavailable, if (err == error.SessionNotFound) "SessionNotFound" else "skills_unavailable");
     }
 
@@ -1156,10 +1164,7 @@ pub const Replies = struct {
             .read_action => self.actionError(reply, err),
             .read_action_arguments => self.actionContentError(reply, false, err),
             .read_action_call_id => self.actionContentError(reply, true, err),
-            .action_publish => {
-                self.lifecycle.fenceDispatch("action value publication", err);
-                return answerPublication(reply, .fenced);
-            },
+            .action_publish => return self.publicationFailed(reply, err),
             .app_call_result => if (err == error.StaleActionAttemptBinding) return self.answerAppResult(reply, false) else self.refuseRead(reply, "app call result", err),
             .app_call_claim => self.refuseRead(reply, "app call claim", err),
             .inspect_session => |*inspect| if (inspect.failed_response != null) self.failedResponseRefused(reply, err) else self.reportFailure(reply, err),
@@ -2219,7 +2224,7 @@ test "every accepted control is traced exactly once before reply handling" {
         covered.insert(kind);
         const Result = host_reply.MutationResult(kind);
         const rejected: Result = .{ .rejected = .{ .replayed = false, .code = .invalid_session_reference } };
-        for ([_]Result{ MutationWitness.accepted(kind), rejected, .conflict, .infrastructure_failure }) |initial| {
+        for ([_]Result{ MutationWitness.accepted(kind), rejected, .conflict, .session_damaged, .infrastructure_failure }) |initial| {
             for ([_]bool{ false, true }) |replayed| {
                 for ([_]bool{ false, true }) |drop| {
                     var descriptors: [2]c_int = undefined;
@@ -2260,12 +2265,13 @@ test "every accepted control is traced exactly once before reply handling" {
                     try Replies.answerControl(&replies, &reply, if (drop) .after_commit else .none, kind, MutationWitness.subject(kind), result, timing, key.slice());
                     try std.testing.expectEqual(@as(u64, if (accepted) 2 else 0), observation.shared.state.load(.acquire));
                     try std.testing.expect(probe.ordered);
-                    const dropped = drop and result != .infrastructure_failure;
+                    const dropped = drop and result != .infrastructure_failure and result != .session_damaged;
                     try std.testing.expectEqual(dropped, reply.body == .none);
                     try std.testing.expectEqual(!dropped, reply.timing != null);
                     const sent = try server_reply.sentWire(std.testing.io, std.testing.allocator, &reply);
                     defer std.testing.allocator.free(sent);
                     try std.testing.expectEqual(dropped, sent.len == 0);
+                    if (result == .session_damaged) try std.testing.expect(std.mem.indexOf(u8, server_reply.bodyOf(sent), "\"SessionDamaged\"") != null);
                     try std.testing.expectEqual(!dropped, probe.allocations != 0);
                     try std.testing.expectEqual(result != .infrastructure_failure, host.lifecycle.launchAllowed());
                     var bytes: [TestObservation.record_bytes]u8 = undefined;

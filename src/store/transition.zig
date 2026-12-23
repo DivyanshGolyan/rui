@@ -63,8 +63,8 @@ pub fn rounds(comptime spec: anytype) type {
             return switch (at) {
                 inline else => |tag| {
                     const round = @field(spec, @tagName(tag));
-                    if (round.len == 3) if (store_access.failedName(access, round[2])) |name| return name;
-                    return if (round.len >= 2) round[1] else null;
+                    if (round.len == 3) if (store_access.failedName(access, round[2])) |name| return if (name == error.StatementFailed) null else @errorCast(name);
+                    return if (round.len >= 2 and round[1] != error.CorruptStore) round[1] else null;
                 },
             };
         }
@@ -493,7 +493,7 @@ pub fn Run(comptime T: type) type {
     return struct {
         const Self = @This();
         pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
-        pub const Answer = (Error || error{StoreFenced} || if (T.commit == .none) error{SessionDamaged} else error{CanonicalRollbackFailed})!T.Result;
+        pub const Answer = (Error || error{ StoreFenced, SessionDamaged } || if (T.commit == .none) error{} else error{CanonicalRollbackFailed})!T.Result;
 
         const Window = struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 };
         const Waiting = union(enum) {
@@ -575,9 +575,10 @@ pub fn Run(comptime T: type) type {
             r.entry = entry;
         }
 
-        pub fn leave(r: *Self, result: Error!T.Result) (Error || error{CanonicalRollbackFailed})!T.Result {
+        pub fn leave(r: *Self, result: Error!T.Result) (Error || error{ CanonicalRollbackFailed, SessionDamaged })!T.Result {
             r.deinit();
-            const outcome = r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
+            const client = if (@hasDecl(T, "fromClient")) r.t.fromClient() else @hasDecl(T, "client_operation");
+            const outcome = if (client) r.entry.finishRequest(T.Ordinary, r.core.faults, @typeName(T), result) else r.entry.finishTransaction(T.Ordinary, r.core.faults, result);
             if (comptime @hasDecl(T, "deinit")) r.t.deinit();
             r.entry.release();
             return outcome;

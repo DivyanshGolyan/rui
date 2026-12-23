@@ -52,7 +52,7 @@ pub const Pressure = struct {
 
     pub fn resolve(self: *Pressure, store: anytype, read: *PressureRead) !void {
         try self.prepare(read);
-        while (!try store.advancePartsPressure(read)) {}
+        while (!try store.advanceReportPressure(read)) {}
         self.complete(read);
     }
 
@@ -656,7 +656,7 @@ pub const CurrentPage = struct {
         loan.receiveAnswer() catch |err| {
             if (err == error.StatementFailed and self.stage == .full) return loan.full.?.failure();
             if (err == error.StatementFailed and self.failed != null) return error.OperationReadFailed;
-            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse error.CorruptStore;
+            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse err;
             return err;
         };
         if (self.failed != null) return true;
@@ -927,9 +927,10 @@ test "Current page separates damaged stored rows from visitor failures" {
     damaged.permission_mode = 1;
     damaged.authorized = false;
     try std.testing.expect(!read.visit(&damaged));
-    try std.testing.expectEqual(error.SessionDamaged, watched.damage(read.failure.?).?);
+    try std.testing.expectEqual(error.CorruptStore, read.failure.?);
+    try std.testing.expect(!watched.failed);
     try std.testing.expectError(error.CorruptStore, opener.through(1));
-    try std.testing.expect(watched.damage(error.CorruptStore) == null);
+    try std.testing.expect(watched.failed);
 }
 
 test "Current collection streams more than one MiB of decoded permissions into report scratch" {

@@ -192,10 +192,11 @@ fn failed(self: *Self, err: anyerror) !Result {
     if (err == error.MultiLaneDispatchUnavailable) return err;
     switch (self.job) {
         .configure => {
+            if (err == error.SessionDamaged) return .{ .configure = .session_damaged };
             stderr.print("rui: Store configure transition failed: {s}\n", .{@errorName(err)});
             return if (err == error.OutOfMemory) err else .{ .configure = .infrastructure_failure };
         },
-        .message => return .{ .message = .infrastructure_failure },
+        .message => return .{ .message = if (err == error.SessionDamaged) .session_damaged else .infrastructure_failure },
         else => return err,
     }
 }

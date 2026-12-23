@@ -292,6 +292,9 @@ pub const SourceQuery = struct {
 
 pub const Save = struct {
     pub const client_operation = .catalog;
+    pub fn fromClient(_: *const Save) bool {
+        return false;
+    }
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .entries = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;

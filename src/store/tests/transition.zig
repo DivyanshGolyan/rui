@@ -60,7 +60,7 @@ test "a Run entered by hand commits what apply commits and releases its lane ent
             var by_hand_save: Save = .{ .input = .{ .entries = &by_hand, .etag = "\"hand\"" } };
             var entered: transition.Run(Save) = undefined;
             try entered.enter(lane, &by_hand_save, .{});
-            var outcome: (transition.Run(Save).Error || error{CanonicalRollbackFailed})!void = undefined;
+            var outcome: (transition.Run(Save).Error || error{ CanonicalRollbackFailed, SessionDamaged })!void = undefined;
             while (true) switch (entered.advance()) {
                 .pending => {
                     if (!entered.answered()) entered.awaitAnswer();
