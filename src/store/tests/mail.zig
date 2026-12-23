@@ -919,10 +919,10 @@ test "Session mail Message to self or crossed uses ordinary replies and settles 
     }.run);
 }
 
-test "Session mail Message answers occupied keys, failed skill and wrong birth without admission" {
+test "Session mail Message answers occupied keys, failed skill and unavailable recipients without admission" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
-            for ([_]enum { occupied, skill, replaced }{ .occupied, .skill, .replaced }) |reason| {
+            for ([_]enum { occupied, skill, replaced, missing_state }{ .occupied, .skill, .replaced, .missing_state }) |reason| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -939,6 +939,7 @@ test "Session mail Message answers occupied keys, failed skill and wrong birth w
                 const key = try std.fmt.bufPrint(&buffer, "rui.core/message_agent/{d}", .{binding.action_id});
                 switch (reason) {
                     .occupied => try testing.exec(&storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES(?1,2,?2,?3,1,'',0,0,1000000)", .{ key, two.slice(), testing.Blob{ .bytes = &digest("taken") } }),
+                    .missing_state => try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{two.slice()}),
                     .replaced => try testing.exec(&storage, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{two.slice()}),
                     .skill => {},
                 }
@@ -952,7 +953,7 @@ test "Session mail Message answers occupied keys, failed skill and wrong birth w
                 const expected = switch (reason) {
                     .occupied => "Rui could not send this Message: its command key is already taken. Nothing was sent.",
                     .skill => @as([120]u8, @splat('x')) ++ " Nothing was sent.",
-                    .replaced => try std.fmt.bufPrint(&text, "No Session {s} in this Store; nothing was sent.", .{two.slice()}),
+                    .replaced, .missing_state => try std.fmt.bufPrint(&text, "No Session {s} in this Store; nothing was sent.", .{two.slice()}),
                 };
                 try std.testing.expectEqual(1, try count(&storage, "SELECT count(*) FROM action_operation a JOIN content c ON c.content_id=a.resolution_content_id WHERE a.peer_outbox_id=?1 AND a.resolution_code='failed' AND c.digest=?2", .{ claim, testing.Blob{ .bytes = &digest(expected) } }));
                 try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM session_mail WHERE delivered IS NULL", .{}));
@@ -1139,6 +1140,38 @@ fn mailHomes(case: *testing.Case) !void {
     try std.testing.expectEqual(0, try undelivered(&storage));
     try std.testing.expectEqual(child_inbox, try inboxCount(&storage, child.slice()));
     try std.testing.expectEqual(parent_inbox, try inboxCount(&storage, parent.slice()));
+}
+
+test "opening skips missing Session state while delivering mail to other recipients" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            const missing = try testing.configureTestSession(&storage, "missing");
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const from = try fixtures.configurePeerSender(&storage, "sender");
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{
+                .{ .id = missing.slice(), .text = "one" },
+                .{ .id = healthy.slice(), .text = "two" },
+            });
+            try std.testing.expect(try storage.sendAgentMessage(first, missing.slice(), .{}) == .queued);
+            _ = try sendNext(&storage);
+            try std.testing.expectEqual(2, try undelivered(&storage));
+            try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
+            try storage.close();
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            try drainMail(&storage);
+            const next = try storage.admitModelAttempt(.tool_continuation, .{}) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(first.turn_id, next.permit.binding.turn_id);
+            try std.testing.expectEqual(0, try undelivered(&storage));
+            try std.testing.expectEqual(0, try count(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1", .{missing.slice()}));
+            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
 }
 
 test "L1 T07a mail between chats on different lanes is delivered once" {
@@ -2623,6 +2656,62 @@ test "store.mysql cross home creation protocol replays, rejects and resumes a sa
         try std.testing.expect(resumed == .accepted and resumed.accepted.replayed);
         try std.testing.expectEqual(3, try settledSessionCount(&db));
         try expectUndelivered(&db, 0);
+    }
+}
+
+test "store.mysql cross home retrying child creation answers with the original child when the parent has missing state" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for ([_]Kind{ .configure, .message }) |kind| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        var opened = true;
+        defer if (opened) db.close() catch unreachable;
+        const healthy = try testing.configureTestSession(&db, "healthy");
+        var creator: Creator = .{ .storage = &db, .kind = kind, .key = "lost-answer", .parent = try parentSession(&db), .arena = .init(std.testing.allocator) };
+        defer creator.deinit();
+        try creator.prepare(&tmp);
+        var configured: command_reply.ConfigureReply = undefined;
+        var messaged: command_reply.MessageReply = undefined;
+        var birth = if (kind == .configure) configureBirth(&db, &creator.configure_cmd, &configured) else birth_driver.clientBirth(&db, birth_commands.SubmitMessage, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = &creator.message_cmd, .committed = null, .initial_skills = null, .captured = null, .reply = &messaged, .receipt = null }, .{}).?;
+        var homes: Independent = .{};
+        homes.attach(&db);
+        {
+            defer homes.detach();
+            try std.testing.expect(try birth.enqueue(&db));
+            var index: usize = 0;
+            while (try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}) == 0) : (index += 1)
+                _ = try homes.drive(index % 2);
+            try std.testing.expect(!birth.loan.returned());
+        }
+        try std.testing.expectError(error.StoreFenced, birth.loan.result);
+        try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM session_mail WHERE delivered IS NULL AND kind='reply'", .{}));
+        try testing.handDelete(&db, "DELETE FROM session_state WHERE session_ref=?1", .{creator.parent.slice()});
+        try db.close();
+        opened = false;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        opened = true;
+        var first: Ref = .{};
+        for (0..2) |_| {
+            if (kind == .configure) {
+                const reply = try db.configure(&creator.configure_cmd, .{});
+                try std.testing.expect(reply == .accepted and reply.accepted.replayed);
+                if (first.len == 0) first = reply.accepted.session;
+                try std.testing.expectEqualStrings(first.slice(), reply.accepted.session.slice());
+            } else {
+                const reply = db.submitMessageWithModel(&creator.message_cmd, null, .{});
+                try std.testing.expect(reply == .accepted and reply.accepted.replayed);
+                if (first.len == 0) first = reply.accepted.session;
+                try std.testing.expectEqualStrings(first.slice(), reply.accepted.session.slice());
+            }
+        }
+        try std.testing.expectEqual(3, try settledSessionCount(&db));
+        try testing.drainPeerMail(&db);
+        try expectUndelivered(&db, 0);
+        try testing.submitTestMessage(&db, &tmp, "healthy-input", "healthy-message", healthy.slice(), "still works");
+        try std.testing.expect((try db.dispatchWork(false, .fromFree(1, true))).message);
+        try std.testing.expect(!db.isFenced());
     }
 }
 

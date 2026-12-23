@@ -4975,6 +4975,17 @@ test "a stop signal handler racing detach never writes to the closed or a reused
 
 const MutationWitness = server_replies.MutationWitness;
 
+test "a Message to a Session with missing state reports SessionDamaged to the client" {
+    const result: store_module.MessageReply = .session_damaged;
+    var response: protocol.ResponseBuffer = .{};
+    try response.render(host_reply.renderMessageReply, .{ MutationWitness.session, result });
+    const decoded = MutationWitness.reply.decodeMutationReply(.{ .status = host_reply.httpStatus(result), .body = response.slice() }, MutationWitness.session, MutationWitness.target(.message, false));
+    try std.testing.expectEqual(500, decoded.status);
+    try std.testing.expectError(error.HostInvocationFailed, decoded.answer);
+    try std.testing.expect(decoded.diagnostic.?.type.eql("observation_error"));
+    try std.testing.expect(decoded.diagnostic.?.code.eql("SessionDamaged"));
+}
+
 test "mutation decoder preserves base bytes and the entire command domain" {
     var version_probe = MutationWitness.Hash.init(.{});
     try std.testing.expectError(error.TestUnexpectedResult, MutationWitness.hashResponse(&version_probe, "{\"version\":\"" ++ protocol.other_wire_version ++ "\",\"type\":\"configuration_reply\"}"));
@@ -5004,11 +5015,7 @@ test "mutation decoder preserves base bytes and the entire command domain" {
                 }
                 var response: protocol.ResponseBuffer = .{};
                 try response.render(render, .{ MutationWitness.subject(kind), result });
-                const status: u16 = switch (result) {
-                    .accepted, .rejected => 200,
-                    .conflict => 409,
-                    .session_damaged, .infrastructure_failure => 500,
-                };
+                const status = host_reply.httpStatus(result);
                 try MutationWitness.hashResponse(&hash, response.slice());
                 hash.update("\x00");
                 for ([_]bool{ false, true }) |wrong_session| {
@@ -5331,11 +5338,7 @@ const ReplyDomainWitness = struct {
                     }
                     var response: protocol.ResponseBuffer = .{};
                     try response.render(render, .{ MutationWitness.subject(kind), result });
-                    const status: u16 = switch (result) {
-                        .accepted, .rejected => 200,
-                        .conflict => 409,
-                        .session_damaged, .infrastructure_failure => 500,
-                    };
+                    const status = host_reply.httpStatus(result);
                     try checkMutation(
                         &lines,
                         response.slice(),
