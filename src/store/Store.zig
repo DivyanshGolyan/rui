@@ -2355,7 +2355,10 @@ pub const Store = struct {
             if (preparation.kind != admission_kind) {
                 work.select.skip = owner;
             } else if (!(self.advanceModelAdmissionReads(preparation) catch |err| switch (err) {
-                error.SessionDamaged => return .{ .work = work },
+                error.SessionDamaged => {
+                    preparation.deinit();
+                    return .{ .work = work };
+                },
                 else => return err,
             })) {
                 work.select.target = owner;
