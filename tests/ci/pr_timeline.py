@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Inspect inline review history or report time spent on merged PRs (read-only GitHub REST).
+"""Inspect review history or report time spent on merged PRs (read-only GitHub REST).
 
   python3 tests/ci/pr_timeline.py --repeat-findings 1418
   python3 tests/ci/pr_timeline.py --since 2026-11-12 [--pr 1418] [--format json]
 
 --repeat-findings returns JSON for one open or merged PR. Each row links the
-first two inline threads on one path that refer to different original commits.
-Replies and comments without an original commit do not count. A shared path
-is a lead to investigate, never a review verdict.
+first two findings on one path that refer to different commits. Findings are
+inline threads and maintainers' posted interim reviews with unresolved findings,
+where the paths are those named in inline code. Replies and comments without an
+original commit do not count. A shared path is a lead to investigate, never a
+review verdict.
 
 Release source: published releases API, ordered by published_at, with REST
 compare proving that the release tag contains the merge commit (not merely a
@@ -67,6 +69,8 @@ STAGES = ("opened", "codex_requested", "codex_reviewed", "codex_clean", "ready",
 SUMMARY = re.compile(r"<!--\s*codex-review-state:v1\s+(.*?)\s*-->", re.S)
 INTERIM = re.compile(r"\A<!--\s*interim-review-state:v1\s+(.*?)\s*-->", re.S)
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
+CODE_SPAN = re.compile(r"`([^`\n]+)`")
+FILE_PATH = re.compile(r"(?:[\w.-]+/)+[\w.-]+\.[A-Za-z]\w*")
 
 
 def instant(value):
@@ -254,6 +258,23 @@ def activities(repo, ref, read_page=activity_page):
         yield from batch
 
 
+def posted_findings(comments, number):
+    for row in comments:
+        if row.get("author_association") not in MAINTAINERS:
+            continue
+        try:
+            state = marker_state(INTERIM, row, (), ("commit_sha", "has_unresolved_findings"))
+        except ValueError as error:
+            warning(f"PR #{number}: ignoring malformed interim marker in {row.get('html_url') or 'a comment'}: {error}")
+            continue
+        if state and state["has_unresolved_findings"] is True:
+            named = (word.partition(":")[0] for span in CODE_SPAN.findall(row["body"])
+                     for word in re.split(r"[\s,;]+", span))
+            for path in dict.fromkeys(filter(FILE_PATH.fullmatch, named)):
+                yield {"path": path, "original_commit_id": state["commit_sha"],
+                       "html_url": row["html_url"], "created_at": row["created_at"]}
+
+
 def repeat_findings(comments):
     first_by_path = {}
     pairs = {}
@@ -361,8 +382,11 @@ def main(argv=None, api=github):
         if args.repeat_findings is not None:
             if args.pr or args.format == "table" or args.repeat_findings < 1:
                 parser.error("--repeat-findings takes one positive PR number and returns JSON")
-            path = f"repos/{REPO}/pulls/{args.repeat_findings}/comments?sort=created&direction=asc"
-            print(json.dumps(repeat_findings(pages(api, path)), indent=2))
+            number = args.repeat_findings
+            inline = pages(api, f"repos/{REPO}/pulls/{number}/comments?sort=created&direction=asc")
+            posted = posted_findings(pages(api, f"repos/{REPO}/issues/{number}/comments?"), number)
+            findings = sorted([*inline, *posted], key=lambda finding: instant(finding["created_at"]))
+            print(json.dumps(repeat_findings(findings), indent=2))
             return 0
         since = args.since.isoformat()
         rows = collect(api, since, args.pr)
