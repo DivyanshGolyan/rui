@@ -148,6 +148,7 @@ def marker_state(pattern, row, path, fields):
 
 
 REASONS = "### Reasons"
+WITHOUT_PART = "### Without this part"
 
 
 def answer_reasons(body):
@@ -275,7 +276,8 @@ def posted_findings(comments, number):
             warning(f"PR #{number}: ignoring malformed interim marker in {row.get('html_url') or 'a comment'}: {error}")
             continue
         if state and state["has_unresolved_findings"] is True:
-            named = (word.partition(":")[0] for span in CODE_SPAN.findall(row["body"])
+            reviewed = row["body"].partition(f"\n{WITHOUT_PART}\n")[0]
+            named = (word.partition(":")[0] for span in CODE_SPAN.findall(reviewed)
                      for word in re.split(r"[\s,;]+", span))
             for path in dict.fromkeys(filter(FILE_PATH.fullmatch, named)):
                 yield {"path": path, "original_commit_id": state["commit_sha"],
@@ -293,6 +295,12 @@ def repeat_findings(comments):
         if path not in pairs and first["original_commit_id"] != comment["original_commit_id"]:
             pairs[path] = {"path": path, "first": first["html_url"], "second": comment["html_url"]}
     return list(pairs.values())
+
+
+def repeated_findings(api, repo, number):
+    inline = pages(api, f"repos/{repo}/pulls/{number}/comments?sort=created&direction=asc")
+    posted = posted_findings(pages(api, f"repos/{repo}/issues/{number}/comments?"), number)
+    return repeat_findings(sorted([*inline, *posted], key=lambda finding: instant(finding["created_at"])))
 
 
 def merged_prs(api, since, numbers):
@@ -389,11 +397,7 @@ def main(argv=None, api=github):
         if args.repeat_findings is not None:
             if args.pr or args.format == "table" or args.repeat_findings < 1:
                 parser.error("--repeat-findings takes one positive PR number and returns JSON")
-            number = args.repeat_findings
-            inline = pages(api, f"repos/{REPO}/pulls/{number}/comments?sort=created&direction=asc")
-            posted = posted_findings(pages(api, f"repos/{REPO}/issues/{number}/comments?"), number)
-            findings = sorted([*inline, *posted], key=lambda finding: instant(finding["created_at"]))
-            print(json.dumps(repeat_findings(findings), indent=2))
+            print(json.dumps(repeated_findings(api, REPO, args.repeat_findings), indent=2))
             return 0
         since = args.since.isoformat()
         rows = collect(api, since, args.pr)

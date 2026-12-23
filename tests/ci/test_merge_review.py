@@ -232,7 +232,8 @@ class CoverageTest(unittest.TestCase):
             return self.api(method, path, fields)
 
         args = argparse.Namespace(head=HEAD, base=BASE if kind == "clean" else None, reviewer="GPT-6.3 Astra",
-                                  fixed=kind == "fixed", findings=None, answered=answers, no_race=kind == "answered")
+                                  fixed=kind == "fixed", findings=None, answered=answers, no_race=kind == "answered",
+                                  without=None)
         pr = {"number": 7, "head": {"sha": HEAD}, "base": {"ref": "main", "sha": BASE}}
         code, message = open_pr.post_review(api, "owner/repo", pr, args, land=lambda *_: "ready")
         self.assertEqual((code == 0, bool(sent)), (accepted, accepted), message)

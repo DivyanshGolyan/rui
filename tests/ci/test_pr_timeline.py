@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import conflict_alert
+import open_pr
 import pr_timeline as timeline
 from report_issue import LABEL
 
@@ -462,6 +463,10 @@ class TimelineTest(unittest.TestCase):
                     "created_at": f"2026-12-22T0{number}:00:00Z",
                     "body": f"{prefix}<!-- interim-review-state:v1 {marker} -->\n## Review\n{text}"}
 
+        def posted_with_part(number, text, without):
+            verdict = {"head": "new", "clean": False, "fixed": False, "answered": False, "base": "base"}
+            return dict(review(number, ""), body=open_pr.review_comment(verdict, "Example", text, without))
+
         def inline(number, path, sha):
             return {"path": path, "original_commit_id": sha, "html_url": f"i{number}",
                     "created_at": f"2026-12-22T0{number}:00:00Z"}
@@ -491,6 +496,10 @@ class TimelineTest(unittest.TestCase):
              [pair("build.zig"), pair("README.md"), pair("CODING_STANDARDS.md")]),
             ("inline then posted", [again], [inline(1, "src/a.zig", "old")], [pair("src/a.zig", "i1")]),
             ("posted then inline", [first], [inline(2, "src/a.zig", "new")], [pair("src/a.zig", second="i2")]),
+            ("author only", [first, posted_with_part(2, "P2 `src/c.zig`", "Drop `src/a.zig`")], [], []),
+            ("before the author's part", [review(1, "`src/a.zig` `src/b.zig`"),
+                                          posted_with_part(2, "The `### Without this part` of `src/a.zig`",
+                                                           "Drop `src/b.zig`")], [], [pair("src/a.zig")]),
             ("malformed", [first, broken("{}")], [], []),
             ("malformed array", [first, broken('["commit_sha","has_unresolved_findings"]')], [], []),
             ("malformed answer", [first, answered], [], []),

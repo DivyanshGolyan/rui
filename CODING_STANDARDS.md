@@ -62,7 +62,7 @@ Identify duplicated authority, scattered policy and dependencies on private repr
 Justify affected state, layers, caches, queues and per-slot allocations by required behavior or demonstrated cost.
 
 Validate findings against the contract and owner.
-For each actionable finding, give code/location, scenario, consequence, correction, removable machinery, preserved guarantees and behavior/memory verification. **Simplify first:** lead the correction with the simpler design that removes the finding's whole class, such as deleting a copy, deriving a fact instead of syncing it, or giving a rule one owner; offer the smallest complete patch only when no such design exists, and say why.
+For each actionable finding, give code/location, scenario, consequence, correction, removable machinery, preserved guarantees and behavior/memory verification. **Simplify first:** lead the correction with the simpler design that removes the finding's whole class, such as removing a behavior the Goal can be met without, deleting a copy, deriving a fact instead of syncing it, or giving a rule one owner; offer the smallest complete patch only when no such design exists, and say why.
 Simple means unbraided, as in Rich Hickey's "Simple Made Easy": independent concerns kept independent, whatever the line count.
 Quantify relevant memory multipliers; distinguish estimates from measurements.
 Prefer simplicity, explainability and memory efficiency over implementation speed.
