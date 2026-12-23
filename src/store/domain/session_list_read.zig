@@ -72,7 +72,7 @@ pub const list_failures = .{
     .{ list_work_rows, error.TurnReadFailed },
     .{ archived_newest_page, error.SessionReadFailed },
     .{ archived_oldest_page, error.SessionReadFailed },
-} ++ report_domain.work_rows_failures;
+};
 
 fn runList(a: anytype) !void {
     return store_access.runNamed(a, list_failures, error.CorruptStore);
