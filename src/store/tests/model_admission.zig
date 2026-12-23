@@ -4137,7 +4137,6 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                // MySQL has no way to write past the ordinal's CHECK constraint.
                 if (damage != .detail and damage != .retry_detail and damage != .retry_state and storage.kind() == .mysql) continue;
                 var peers: [2]Session = undefined;
                 var first: [2]AttemptBinding = undefined;
