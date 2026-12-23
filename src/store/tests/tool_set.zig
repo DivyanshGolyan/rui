@@ -2905,6 +2905,37 @@ fn askDigest() [32]u8 {
 
 const claimed_text = "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL AND attempt_ordinal=1 AND sender_handle=?2";
 
+test "scoped lookups claim the supported offer on the requested lane" {
+    const scoped = @import("scoped_lookups.zig");
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var work: scoped.Work = .{};
+            for (scoped.sizes) |size| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                var buffer: [128]u8 = undefined;
+                const call = try appCall(&storage, &tmp, "scoped-offer", "bypass", two_app_tools, &buffer);
+                try scoped.otherLanes(&storage, size, call.root);
+                try store_testing.exec(&storage, "UPDATE action_operation SET app_wait_ms=1000,app_wait_until=1000 WHERE action_id>100000", .{});
+                const handle: [32]u8 = @splat('a');
+                var counter: store_testing.ReadWork = .{};
+                defer counter.cancel();
+                try counter.begin(case, &storage);
+                const claim = (try storage.claimAppCall(call.root, &.{askDigest()}, &handle, 1, .{})).?;
+                try work.check(try counter.finish());
+                try std.testing.expectEqualStrings(call.root, &claim.binding.session);
+                try std.testing.expectEqual(call.operation.turn_id, claim.binding.turn_id);
+                try std.testing.expectEqual(call.operation.operation_id, claim.binding.parent_operation_id);
+                try std.testing.expectEqual(call.action_id, claim.binding.action_id);
+                try std.testing.expectEqualStrings("ask", claim.name.slice());
+            }
+        }
+    }.run);
+}
+
 test "SH-193 the first claim of an offered app call wins, only for its record, and only its claimant's answer settles it" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

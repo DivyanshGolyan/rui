@@ -199,6 +199,10 @@ fn sessionStop(comptime action: []const u8, comptime operation: []const u8) rule
     return rules.of("source_stop.session_ref={action}.session_ref AND {selects}", .{ .action = action, .selects = stopSelects(action, operation) });
 }
 
+pub const active_turn_selected_sql = "((SELECT 1 FROM command source_stop @index(command_stop_turn) " ++
+    "WHERE source_stop.session_ref=active.session_ref AND source_stop.selected_turn_id IS NOT NULL " ++
+    "AND source_stop.selected_turn_id=active.turn_id LIMIT 1) IS NOT NULL)";
+
 pub fn sessionStopped(comptime session: rules.Expr, comptime selected: rules.Expr) rules.Expr {
     return sessionStoppedUsing(session, selected, "");
 }

@@ -2245,11 +2245,11 @@ pub const ResolveCoreCall = struct {
     }
 };
 
-const stop_target = rsql.Read(.{
+pub const stop_target = rsql.Read(.{
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",(SELECT coalesce(max(admission_id),0) FROM admission WHERE session_ref=?1) AS admission_cutoff," ++
         "(SELECT coalesce(max(action_id),0) FROM action_operation WHERE session_ref=?1) AS action_cutoff," ++
-        "(SELECT count(*) FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
-        "EXISTS(SELECT 1 FROM action_operation WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
+        "(SELECT count(*) FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
+        "EXISTS(SELECT 1 FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
         "session.birth_id," ++ child_domain.Children.countSql("session.session_ref", "session.birth_id") ++ " AS child_count " ++
         "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -2384,8 +2384,7 @@ const stop_selection = rsql.Read(.{
     .cardinality = .one,
 });
 
-const stop_interrupted = rsql.Read(.{
-    .plan_debt = .sqlite,
+pub const stop_interrupted = rsql.Read(.{
     .sql = "SELECT operation_id FROM model_call WHERE interrupted_by_command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct { operation_id: rsql.Positive },

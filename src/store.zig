@@ -205,6 +205,7 @@ test {
     _ = @import("store/mail_upgrade.zig");
     _ = @import("store/tests/mail_upgrade.zig");
     _ = @import("store/tests/lane_reads.zig");
+    _ = @import("store/tests/scoped_lookups.zig");
     _ = @import("store/tests/mcp.zig");
     _ = @import("store/tests/message.zig");
     _ = @import("store/tests/model_admission.zig");

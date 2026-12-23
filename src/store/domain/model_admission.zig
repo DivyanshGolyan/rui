@@ -171,7 +171,7 @@ pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
 }
 
 const continuation_ready_sql = "active.outcome_at=0 AND " ++ continues_sql ++
-    " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
+    " AND NOT " ++ action_domain.active_turn_selected_sql ++
     " AND NOT EXISTS(SELECT 1 FROM admission m " ++
     "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
 
