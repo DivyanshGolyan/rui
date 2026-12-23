@@ -41,6 +41,7 @@ To run chosen levels once:
 `--set key=value` names a harness's programs, for example `--set rui=/opt/rui/bin/rui`,
 or `--set codex=/opt/codex --set catalog=/opt/models.json`.
 `--bin-dir` is where the load generator and adapters are built; a program already there is used as it is.
+A load generator that writes another ledger version is refused; delete it so that it is rebuilt.
 `--state-root` holds each run's harness data and agent files. An official run refuses btrfs and tmpfs.
 
 ## Harnesses
@@ -82,14 +83,14 @@ Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.jso
 `run` writes into `--out` itself.
 
 - `result.json`: `format` and `size` (both must match to score or resume), `passed`, `broke_at`, `broke_rule` and the reasons, and for each level the verdict, sensitivity, calls
-  against the plan, delay, settle delay, CPU per model call, memory, disk writes and pressure. It also records the measured limits,
+  against the plan, delay of all steps and of tool calls, messages and finished turns apart, CPU per model call, memory, disk writes and pressure. It also records the measured limits,
   host and commit.
-  [Rule 4](RULES.md#when-a-harness-breaks) says when a level fails on memory.
+  [Rule 3](RULES.md#when-a-harness-breaks) says when a level fails on memory.
 - `ledger/`: every model call and turn, and each level's rows, from the load generator.
 - `samples.ndjson`: memory, CPU and pressure once a second.
 - `adapter.log` and `loadgen.log`.
 
-Each level line shows the agent count, then average CPU use and peak memory of the harness, the agents' commands and the client that sends it messages, each on its own.
+Each level line shows the agent count, the share of ideal model calls, the delay of its steps, then average CPU use and peak memory of the harness, the agents' commands and the client that sends it messages, each on its own.
 An `embedded` harness, such as the library Pi Durable, runs inside that client, so its line shows the two as `harness+client`.
 `counter_interval_s` is the time between counter samples. It can exceed the model call window (`window_s`) because the generator writes the ledger before the last sample.
 `vcpus_used`, `vcpus_by_group` and `disk_write_bytes_per_s` divide CPU seconds and bytes written by `counter_interval_s`.

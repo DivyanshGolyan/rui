@@ -338,7 +338,7 @@ def measure():
     agents = header['levels'][level]
     slow = attempt.get('delay_s', 0)
     rows = [{'agent': agent, 'turn': 0, 'call': 0, 'kind': 'shell', 'sleep_ns': 0, 'sent_ns': begin + NS,
-             'next_received_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
+             'next_ns': begin + NS + int(slow * NS)} for agent in range(agents)]
     name = f'levels/{level}-{tries}.ndjson'
     (out / name).write_text(''.join(json.dumps(row) + '\\n' for row in rows))
     health = {'verdict': 'valid', 'reasons': []}
@@ -348,7 +348,7 @@ def measure():
         calls=attempt.get('calls', 100), ideal_calls=100, rows=name, health=health)
 
 
-say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null')
+say(type='listening', url='https://127.0.0.1:1', ca_file='/dev/null', **script.get('listening', {'version': 2}))
 users = socket.socket(socket.AF_UNIX)
 level = tries = 0
 for line in sys.stdin:
@@ -420,6 +420,15 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual(len(said), len(result['levels']))
         return result
 
+    def test_a_generator_with_another_ledger_version_is_refused_before_the_harness_starts(self):
+        for name, listening in (('legacy', {}), ('older', {'version': 1})):
+            with self.subTest(name):
+                shutil.rmtree(self.root / 'out', ignore_errors=True)
+                with self.assertRaisesRegex(run.UsageError, f'{self.root}/bin/loadgen writes ledger version .*delete it'):
+                    self.played([OK], listening=listening)
+                self.assertFalse((self.root / 'out/adapter.log').exists())
+                self.assertFalse((self.root / 'out/result.json').exists())
+
     def test_every_level_passes_and_the_files_are_checked(self):
         result = self.played([OK, OK, OK])
         self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['files_checked']),
@@ -432,14 +441,10 @@ class LevelsTest(unittest.TestCase):
         self.assertFalse((self.root / 'out/state').exists())
 
     def test_the_first_failing_level_ends_the_run(self):
-        for change, rule in (({'calls': 50}, 'throughput'), ({'delay_s': 3}, 'delay')):
-            with self.subTest(rule=rule):
-                shutil.rmtree(self.root / 'out', ignore_errors=True)
-                result = self.played([OK, [change], OK])
-                self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
-                                 ('fail', 2, 3, rule))
-                self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']),
-                                 (2, True, 0))
+        result = self.played([OK, [{'delay_s': 3}], OK])
+        self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
+                         ('fail', 2, 3, 'delay'))
+        self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']), (2, True, 0))
 
     def test_a_late_generator_repeats_the_level_once(self):
         result = self.played([OK, [{'late': True}, {}]])
@@ -462,8 +467,8 @@ class LevelsTest(unittest.TestCase):
                 self.assertFalse(result['files_checked'])
 
     def test_a_harness_that_cannot_drain_has_unchecked_files(self):
-        result = self.played([OK, [{'calls': 1}]], stuck=True)
-        self.assertEqual((result['passed'], result['broke_rule'], result['files_checked']), (2, 'throughput', False))
+        result = self.played([OK, [{'delay_s': 3}]], stuck=True)
+        self.assertEqual((result['passed'], result['broke_rule'], result['files_checked']), (2, 'delay', False))
         self.assertIn('turns never ended', result['drain_error'])
         shutil.rmtree(self.root / 'out')
         result = self.played([OK, OK], stuck=True)
@@ -475,7 +480,7 @@ class LevelsTest(unittest.TestCase):
                          ('fail', 0, 'correct', True))
 
     def test_score_prints_recorded_server_use_even_when_no_call_completed(self):
-        self.played([OK, [{'calls': 0}]])
+        self.played([OK, [{'calls': 0, 'delay_s': 3}]])
         path = self.root / 'out/result.json'
         result = json.loads(path.read_text())
         self.assertEqual(result['size'], {'vcpus': 4, 'memory_bytes': 8 << 30})
