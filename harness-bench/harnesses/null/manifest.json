@@ -1,4 +1,5 @@
 {"name": "null",
+ "embedded": true,
  "profile": "../../loadgen/harness/null.json",
  "version_command": ["echo", "loadgen null"],
  "adapter": ["python3", "{harness}/adapter.py", "--loadgen", "{loadgen}"],

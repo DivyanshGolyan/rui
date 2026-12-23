@@ -1,4 +1,5 @@
 {"name": "opencode",
+ "embedded": false,
  "version_command": ["{opencode}", "--version"],
  "adapter": ["{adapter}", "--opencode", "{opencode}"],
  "build": [["go", "build", "-o", "{adapter}", "."], "."],
