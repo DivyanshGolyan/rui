@@ -43,6 +43,10 @@ pub fn Watched(comptime Visitor: type) type {
 
         const Child = @typeInfo(Visitor).pointer.child;
 
+        pub fn damage(w: *const @This(), err: anyerror) ?error{SessionDamaged} {
+            return if (!w.failed and store_core.sessionDamaged(err)) error.SessionDamaged else null;
+        }
+
         pub fn Result(comptime method: []const u8) type {
             return @typeInfo(@TypeOf(@field(Child, method))).@"fn".return_type.?;
         }
@@ -56,11 +60,32 @@ pub fn Watched(comptime Visitor: type) type {
     };
 }
 
+const PressureRead = model_admission_domain.PartsPressure.Read;
+
 pub const Pressure = struct {
-    read: ?*const model_admission_domain.PartsPressure.Read = null,
+    read: ?*const PressureRead = null,
     needed: ?model_admission_domain.PartsPressure.Coverage = null,
     needed_boundary: u64 = std.math.maxInt(i64),
     needed_rule: ?@import("../../model_binding.zig").ImageCostRule = null,
+
+    pub fn prepare(self: *Pressure, read: *PressureRead) !void {
+        read.initReport(self.needed orelse return error.CorruptStore, self.needed_boundary, self.needed_rule);
+    }
+
+    pub fn resolve(self: *Pressure, store: anytype, read: *PressureRead) !void {
+        try self.prepare(read);
+        while (!try store.advancePartsPressure(read)) {}
+        self.complete(read);
+    }
+
+    fn complete(self: *Pressure, read: *const PressureRead) void {
+        std.debug.assert(read.ready);
+        self.read = read;
+    }
+
+    pub fn hasRead(self: *const Pressure) bool {
+        return self.read != null;
+    }
 
     fn advance(self: *Pressure, read: *model_admission_domain.CompactionRead) !void {
         read.advance(self.read) catch |err| {
@@ -380,9 +405,26 @@ fn publicAvailable(content_id: u64, metadata: content_domain.content_field.Resul
 const CurrentScratch = struct { facts: CurrentFacts, tools: ToolNames };
 
 noinline fn readCurrent(a: *EdgeReadAccess, session_ref: []const u8, profile: cli_value.ReportProfile, current: *const CurrentConfiguration, watched: anytype, pressure: *Pressure) !void {
+    const scratch = a.lane.reportScratch(CurrentScratch);
+    initFacts(scratch, session_ref, current);
+    const facts = &scratch.facts;
+    try queueMetadata(a, session_ref, current, facts);
+    queueHead(a, facts);
+    try queueSources(a, session_ref, current, facts);
+    try runCurrentReads(a, session_ref, facts, pressure);
+    const counted = try facts.counts.judge();
+    const values = try valuesNow(a.lane.host.io, session_ref, current, facts, counted);
+    try watched.call("current", .{ profile, &values });
+    var lists: ListStream(@TypeOf(watched)) = undefined;
+    lists.queue(a, watched, listsFor(counted), session_ref);
+    try runCurrent(a);
+    try lists.finish();
+    try watched.call("end", .{});
+}
+
+fn initFacts(scratch: *CurrentScratch, session_ref: []const u8, current: *const CurrentConfiguration) void {
     const compacts = configuration_domain.compacts(current);
     const policy = model_capability.compactionPolicy(current.model.slice(), compacts, current.compaction_trigger, current.output_reservation);
-    const scratch = a.lane.reportScratch(CurrentScratch);
     const facts = &scratch.facts;
     facts.* = .{
         .counts = .{ .session = session_ref },
@@ -390,29 +432,20 @@ noinline fn readCurrent(a: *EdgeReadAccess, session_ref: []const u8, profile: cl
         .work = .{ .session = session_ref },
         .tools = &scratch.tools,
     };
-    try queueCurrent(a, session_ref, current, facts);
-    try runCurrentReads(a, session_ref, facts, pressure);
-    const counted = try facts.counts.judge();
-    const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.lane.host.io)) orelse return error.IntegerOutOfRange;
-    const values = try currentValues(session_ref, current, policy, facts, counted, now_ms);
-    try watched.call("current", .{ profile, &values });
-    const all = std.math.maxInt(u64);
-    try readLists(a, watched, .{
-        listOf(.recent_messages, recent_messages, recentRow, 10, true),
-        listOf(.unresolved_actions, unresolved_actions, unresolvedRow, all, counted.actions != 0),
-        listOf(.resolved_actions, resolved_actions, resolvedRow, all, counted.actions != 0),
-        listOf(.rejected_calls, rejected_calls, rejectedRow, all, counted.rejected != 0),
-        listOf(.actionable_permissions, actionable_permissions, actionableRow, all, counted.actions != 0),
-        listOf(.background_actions, background_actions, backgroundRow, all, counted.actions != 0),
-    }, .{ .session = session_ref });
-    try watched.call("end", .{});
+}
+
+fn valuesNow(io: std.Io, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts, counted: SessionCounts.Counted) !session_report.Current {
+    const compacts = configuration_domain.compacts(current);
+    const policy = model_capability.compactionPolicy(current.model.slice(), compacts, current.compaction_trigger, current.output_reservation);
+    const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(io)) orelse return error.IntegerOutOfRange;
+    return currentValues(session_ref, current, policy, facts, counted, now_ms);
 }
 
 fn contentIdsValid(current: *const CurrentConfiguration) bool {
     return current.instructions_id.? >= 0 and (current.output_schema_id orelse 1) >= 0 and (current.compaction_instructions_id orelse 1) >= 0 and (current.metadata_id orelse 1) >= 0;
 }
 
-fn queueCurrent(a: *EdgeReadAccess, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
+fn queueMetadata(a: anytype, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
     const instructions_id = current.instructions_id.?;
     if (!contentIdsValid(current)) return error.CorruptStore;
     const metadata = content_domain.content_field;
@@ -421,9 +454,15 @@ fn queueCurrent(a: *EdgeReadAccess, session_ref: []const u8, current: *const Cur
     if (current.compaction_instructions_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.compaction_instructions);
     if (current.metadata_id) |content_id| a.read(metadata, .{ .content_id = @intCast(content_id) }, &facts.metadata);
     a.read(archive_state, .{ .session = session_ref }, &facts.archive);
+}
+
+fn queueHead(a: anytype, facts: *CurrentFacts) void {
     facts.counts.queue(a);
     _ = facts.compaction.queue(a);
     _ = facts.work.queue(a);
+}
+
+fn queueSources(a: anytype, session_ref: []const u8, current: *const CurrentConfiguration, facts: *CurrentFacts) !void {
     a.read(report_domain.person_message, .{ .session = session_ref }, &facts.person);
     a.readInto(set_names, .{ .session = session_ref }, &facts.tools.row, &facts.tools_found);
     if (current.app_lane == null) return error.CorruptStore;
@@ -432,24 +471,34 @@ fn queueCurrent(a: *EdgeReadAccess, session_ref: []const u8, current: *const Cur
     a.readEach(selected_active, .{ .session = session_ref }, 1, &facts.active);
 }
 
-fn runCurrentReads(a: *EdgeReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
+fn queuePending(a: anytype, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
     const metadata = content_domain.content_field;
-    try runCurrent(a);
     try pressure.advance(&facts.compaction);
     try facts.work.advance();
 
     facts.counts.queuePending(a);
     if (facts.active.row == null) a.readEach(selected_queued, .{ .session = session_ref, .cutoff = facts.counts.stopCutoff() }, 1, &facts.queued);
     if (facts.work.outcome()) |found| if (found.content_id) |content_id| a.read(metadata, .{ .content_id = content_id }, &facts.outcome);
-    var work_more = facts.work.queue(a);
-    var compaction_more = facts.compaction.queue(a);
+}
+
+fn continueCurrent(a: anytype, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure, phase: enum { head, pending }) !bool {
+    if (phase == .head) {
+        try queuePending(a, session_ref, facts, pressure);
+    } else {
+        if (facts.work.stage != .done) try facts.work.advance();
+        if (facts.compaction.stage != .done) try pressure.advance(&facts.compaction);
+    }
+    const work = facts.work.queue(a);
+    const compaction = facts.compaction.queue(a);
+    return phase == .head or work or compaction;
+}
+
+fn runCurrentReads(a: *EdgeReadAccess, session_ref: []const u8, facts: *CurrentFacts, pressure: *Pressure) !void {
+    try runCurrent(a);
+    _ = try continueCurrent(a, session_ref, facts, pressure, .head);
     while (true) {
         try runCurrent(a);
-        if (work_more) try facts.work.advance();
-        if (compaction_more) try pressure.advance(&facts.compaction);
-        work_more = facts.work.queue(a);
-        compaction_more = facts.compaction.queue(a);
-        if (!work_more and !compaction_more) break;
+        if (!try continueCurrent(a, session_ref, facts, pressure, .pending)) break;
     }
 }
 
@@ -517,43 +566,196 @@ fn List(comptime list: session_report.List, comptime S: type, comptime values: f
     };
 }
 
-fn listOf(
-    comptime list: session_report.List,
-    comptime S: type,
-    comptime values: fn (*const S.Row) ValuesError!session_report.Row,
-    limit: u64,
-    read: bool,
-) List(list, S, values) {
-    return .{ .limit = limit, .read = read };
-}
+const current_lists = [_]type{
+    List(.recent_messages, recent_messages, recentRow),
+    List(.unresolved_actions, unresolved_actions, unresolvedRow),
+    List(.resolved_actions, resolved_actions, resolvedRow),
+    List(.rejected_calls, rejected_calls, rejectedRow),
+    List(.actionable_permissions, actionable_permissions, actionableRow),
+    List(.background_actions, background_actions, backgroundRow),
+};
 
-fn readLists(a: *EdgeReadAccess, watched: anytype, lists: anytype, args: struct { session: []const u8 }) !void {
-    const Watcher = @TypeOf(watched);
-    const Lists = @TypeOf(lists);
-    const count = @typeInfo(Lists).@"struct".field_types.len;
-    const tags = comptime tags: {
-        var tags: [count]session_report.List = undefined;
-        for (@typeInfo(Lists).@"struct".field_types, 0..) |L, index| tags[index] = L.tag;
-        break :tags tags;
+fn listsFor(counted: SessionCounts.Counted) @Tuple(&current_lists) {
+    var lists: @Tuple(&current_lists) = undefined;
+    inline for (current_lists, 0..) |L, i| lists[i] = .{
+        .limit = if (L.tag == .recent_messages) 10 else std.math.maxInt(u64),
+        .read = switch (L.tag) {
+            .recent_messages => true,
+            .rejected_calls => counted.rejected != 0,
+            else => counted.actions != 0,
+        },
     };
-    var opener: ListOpener(Watcher) = .{ .watched = watched, .lists = &tags };
-    var reads: ListReads(Watcher, Lists) = undefined;
-    inline for (0..count) |index| {
-        const L = @TypeOf(lists[index]);
-        reads[index] = .{ .opener = &opener, .index = index };
-        if (lists[index].read) a.readEach(L.Statement, .{ .session = args.session }, lists[index].limit, &reads[index]);
-    }
-    const ran = runCurrent(a);
-    inline for (0..count) |index| if (reads[index].failure) |err| return err;
-    try ran;
-    try opener.through(count);
+    return lists;
 }
 
-fn ListReads(comptime Watcher: type, comptime Lists: type) type {
-    const types = @typeInfo(Lists).@"struct".field_types;
-    var reads: [types.len]type = undefined;
-    for (types, 0..) |L, index| reads[index] = ListRead(L.Statement.Row, L.value, Watcher);
-    return @Tuple(&reads);
+const Stream = struct {
+    const Event = union(enum) { missing, current: *const session_report.Current, open: session_report.List, row: *const session_report.Row, end, tail };
+    context: *anyopaque,
+    send: *const fn (*anyopaque, Event) anyerror!void,
+    failed: bool = false,
+
+    fn init(visitor: anytype) Stream {
+        const Adapter = struct {
+            fn send(context: *anyopaque, event: Event) !void {
+                const target: @TypeOf(visitor) = @ptrCast(@alignCast(context));
+                switch (event) {
+                    .missing => try target.missing(.current),
+                    .current => |values| try target.current(.current, values),
+                    .open => |list| try target.open(list),
+                    .row => |value| try target.row(value),
+                    .end => try target.end(),
+                    .tail => try target.tail(),
+                }
+            }
+        };
+        return .{ .context = visitor, .send = Adapter.send };
+    }
+
+    fn Result(comptime _: []const u8) type {
+        return anyerror!void;
+    }
+
+    fn call(self: *Stream, comptime name: []const u8, args: anytype) anyerror!void {
+        self.send(self.context, @unionInit(Event, name, if (args.len == 0) {} else args[0])) catch |err| {
+            self.failed = true;
+            return err;
+        };
+    }
+};
+
+pub const CurrentPage = struct {
+    loan: store_core.LaneLoan = .{ .kind = .report },
+    session: []const u8,
+    current: CurrentConfiguration = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } },
+    found: store_access.Found = undefined,
+    scratch: CurrentScratch = undefined,
+    stream: Stream,
+    lists: ListStream(*Stream) = undefined,
+    pressure: Pressure = .{},
+    weighing: ?@import("../../os/pages.zig").Mapped(PressureRead) = null,
+    stage: Stage = .settings,
+    step: PressureRead.Step = .local,
+
+    const Stage = enum { settings, metadata, sources, head, pending, pressure, lists };
+
+    pub fn init(self: *CurrentPage, session: []const u8, visitor: anytype) void {
+        self.* = .{ .session = session, .stream = .init(visitor) };
+    }
+
+    pub fn deinit(self: *CurrentPage) void {
+        if (self.weighing) |mapped| {
+            mapped.value.deinit();
+            mapped.unmap();
+        }
+    }
+
+    pub fn visitorFailed(self: *const CurrentPage) bool {
+        return self.stream.failed;
+    }
+
+    pub fn start(self: *CurrentPage, a: anytype) void {
+        configuration_domain.readSaved(a, self.session, &self.current, &self.found);
+    }
+
+    pub fn receive(self: *CurrentPage, a: anytype, loan: anytype) !bool {
+        loan.receiveAnswer() catch |err| {
+            if (err == error.StatementFailed and self.stage != .settings) return store_access.failedName(a, current_failures) orelse error.CorruptStore;
+            return err;
+        };
+        const facts = &self.scratch.facts;
+        const current = &self.current;
+        switch (self.stage) {
+            .settings => {
+                if (!self.found.get()) {
+                    try self.stream.call("missing", .{});
+                    return true;
+                }
+                try current.checkForReport();
+                initFacts(&self.scratch, self.session, current);
+                try queueMetadata(a, self.session, current, facts);
+                self.stage = .metadata;
+            },
+            .metadata => {
+                try queueSources(a, self.session, current, facts);
+                self.stage = .sources;
+            },
+            .sources => {
+                queueHead(a, facts);
+                self.stage = .head;
+            },
+            .head, .pending => {
+                const more = continueCurrent(a, self.session, facts, &self.pressure, if (self.stage == .head) .head else .pending) catch |err| {
+                    if (err != error.PartsPressureRequired) return err;
+                    if (self.weighing == null) self.weighing = try @import("../../os/pages.zig").Mapped(PressureRead).map();
+                    try self.pressure.prepare(self.weighing.?.value);
+                    self.stage = try self.weigh(a, loan);
+                    return false;
+                };
+                if (more) {
+                    self.stage = .pending;
+                } else {
+                    const counted = try facts.counts.judge();
+                    const values = try valuesNow(a.lane.host.io, self.session, current, facts, counted);
+                    try self.stream.call("current", .{&values});
+                    self.lists.queue(a, &self.stream, listsFor(counted), self.session);
+                    self.stage = .lists;
+                }
+            },
+            .pressure => {
+                self.weighing.?.value.received(self.step);
+                self.stage = try self.weigh(a, loan);
+            },
+            .lists => {
+                try self.lists.finish();
+                try self.stream.call("end", .{});
+                try self.stream.call("tail", .{});
+                return true;
+            },
+        }
+        return false;
+    }
+
+    fn weigh(self: *CurrentPage, a: anytype, loan: anytype) !Stage {
+        const read = self.weighing.?.value;
+        while (!read.ready) {
+            self.step = try read.queueStep(loan);
+            if (self.step != .local) return .pressure;
+        }
+        self.pressure.complete(read);
+        self.start(a);
+        return .settings;
+    }
+};
+
+fn ListStream(comptime Watcher: type) type {
+    const tags = comptime blk: {
+        var result: [current_lists.len]session_report.List = undefined;
+        for (current_lists, 0..) |L, i| result[i] = L.tag;
+        break :blk result;
+    };
+    const Reads = comptime blk: {
+        var types: [current_lists.len]type = undefined;
+        for (current_lists, 0..) |L, i| types[i] = ListRead(L.Statement.Row, L.value, Watcher);
+        const result = types;
+        break :blk @Tuple(&result);
+    };
+    return struct {
+        opener: ListOpener(Watcher),
+        reads: Reads,
+
+        fn queue(self: *@This(), a: anytype, watched: Watcher, lists: @Tuple(&current_lists), session: []const u8) void {
+            self.opener = .{ .watched = watched, .lists = &tags };
+            inline for (current_lists, 0..) |L, i| {
+                self.reads[i] = .{ .opener = &self.opener, .index = i };
+                if (lists[i].read) a.readEach(L.Statement, .{ .session = session }, lists[i].limit, &self.reads[i]);
+            }
+        }
+
+        fn finish(self: *@This()) !void {
+            inline for (&self.reads) |*read| if (read.failure) |err| return err;
+            try self.opener.through(current_lists.len);
+        }
+    };
 }
 
 fn ListOpener(comptime Watcher: type) type {
@@ -698,3 +900,59 @@ fn presentedCode(code: []const u8) error{CorruptStore}!tool_presentation.ToolPre
 }
 
 const optional = rsql.Positive.optional;
+
+test "Current page separates damaged stored rows from visitor failures" {
+    const Visitor = struct {
+        pub fn open(_: *@This(), _: session_report.List) !void {
+            return error.CorruptStore;
+        }
+        pub fn row(_: *@This(), _: *const session_report.Row) !void {
+            unreachable;
+        }
+    };
+    var visitor: Visitor = .{};
+    var watched: Watched(*Visitor) = .{ .visitor = &visitor };
+    var opener: ListOpener(*Watched(*Visitor)) = .{ .watched = &watched, .lists = &.{.unresolved_actions} };
+    var read: ListRead(unresolved_actions.Row, unresolvedRow, *Watched(*Visitor)) = .{ .opener = &opener, .index = 0 };
+    var damaged: unresolved_actions.Row = undefined;
+    damaged.permission_mode = 1;
+    damaged.authorized = false;
+    try std.testing.expect(!read.visit(&damaged));
+    try std.testing.expectEqual(error.SessionDamaged, watched.damage(read.failure.?).?);
+    try std.testing.expectError(error.CorruptStore, opener.through(1));
+    try std.testing.expect(watched.damage(error.CorruptStore) == null);
+}
+
+test "Current collection streams more than one MiB of decoded permissions into report scratch" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [@import("../../protocol.zig").max_store_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(std.testing.io, &path);
+    var used = std.atomic.Value(u64).init(0);
+    var capture: report_domain.SessionReportCapture = .{ .io = std.testing.io, .writer = null, .budget = .{ .used = &used, .limit = 8 * 1024 * 1024 } };
+    try capture.create(path[0..length], 74, false);
+    defer capture.deinit();
+    const reply = try std.testing.allocator.create(@import("../../session_report_reply.zig").Reply(report_domain.SessionReportCapture));
+    defer std.testing.allocator.destroy(reply);
+    reply.init(&capture, .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 });
+    const count = 1024 * 1024 / @sizeOf(actionable_permissions.Row) + 1;
+    const Collection = struct {
+        fn readEach(_: @This(), comptime S: type, _: S.Args, _: u64, reader: anytype) void {
+            if (S == actionable_permissions) {
+                for (1..count + 1) |id| if (!reader.visit(&.{ .action_id = .of(id), .permission_revision = .of(1) })) break;
+            }
+        }
+    };
+    const page = try std.testing.allocator.create(CurrentPage);
+    defer std.testing.allocator.destroy(page);
+    page.init("aaaaaa", reply);
+    defer page.deinit();
+    var lists: @Tuple(&current_lists) = undefined;
+    inline for (&lists) |*list| list.* = .{ .limit = std.math.maxInt(u64), .read = true };
+    page.lists.queue(Collection{}, &page.stream, lists, page.session);
+    try std.testing.expectEqual(count, reply.rows.count);
+    try page.lists.finish();
+    var report = try capture.seal();
+    defer report.deinit();
+    try std.testing.expect(report.length > 1024 * 1024);
+}

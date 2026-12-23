@@ -237,7 +237,7 @@ class StreamHandler(socketserver.BaseRequestHandler):
                     request = json.loads(body)
                     text = next(
                         item["content"][0]["text"]
-                        for item in reversed(request["input"])
+                        for item in reversed(request["input"] if "input" in request else request["messages"])
                         if item.get("role") == "user"
                     )
                     with self.server.lock:
@@ -263,9 +263,13 @@ class StreamHandler(socketserver.BaseRequestHandler):
                         return
                     if self.server.script is not None:
                         payload = self.server.script(request, event.stream_id)
+                        status, content_type = "200", "text/event-stream"
+                        if isinstance(payload, tuple):
+                            status, payload = payload
+                            content_type = "application/json"
                         if payload is not None:
                             conn.send_headers(event.stream_id, [
-                                (":status", "200"), ("content-type", "text/event-stream"),
+                                (":status", status), ("content-type", content_type),
                                 ("content-length", str(len(payload))), *self.server.script_headers,
                             ])
                             outgoing_bodies[event.stream_id] = payload

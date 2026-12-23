@@ -95,7 +95,9 @@ pub const Manager = struct {
             if (request.operation == .get) {
                 try writer.writeAll(",\"tool_names\":[");
                 var names: ServerNames = .{ .server = key.slice(), .enabled = server.enabled.value, .writer = writer };
-                try self.store.visitSavedHostTools(arena, &names, ServerNames.emit);
+                if (self.store.lanes().len > 1) {
+                    if (names.enabled) for (try self.relist.publishedNames(arena, names.server)) |tool| try names.append(tool);
+                } else try self.store.visitSavedHostTools(arena, &names, ServerNames.emit);
                 try writer.writeAll("],\"config\":");
                 try hs.writeMcp(server, writer);
             }
@@ -240,8 +242,11 @@ const ServerNames = struct {
             .text, .digest => return,
         };
         if (!self.enabled or !std.mem.eql(u8, self.server, header.server)) return;
+        try self.append(header.name);
+    }
+    fn append(self: *ServerNames, name: []const u8) !void {
         if (!self.first) try self.writer.writeByte(',');
-        try std.json.Stringify.value(header.name, .{}, self.writer);
+        try std.json.Stringify.value(name, .{}, self.writer);
         self.first = false;
     }
 };

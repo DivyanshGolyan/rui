@@ -9,6 +9,8 @@ const Running = @import("mcp/Running.zig");
 const post = @import("mcp/post.zig");
 const result_text = @import("mcp/result_text.zig");
 const action_attempt = @import("action_attempt.zig");
+const management = @import("server_mcp_tools.zig");
+const Worker = management.Calls.Worker;
 const server_mcp_tasks = @import("server_mcp_tasks.zig");
 const server_mcp_result = @import("server_mcp_result.zig");
 const complete = server_mcp_result.complete;
@@ -35,8 +37,45 @@ pub const Active = struct {
     running: ?Running = null,
     profile: @import("tool_record.zig").Profile = undefined,
     target: ?*Server = null,
+    ticket: ?store.Ticket = null,
+    worker: ?*Worker = null,
+
+    fn open(self: *Active, io: std.Io) !bool {
+        const now = std.Io.Clock.Timestamp.now(io, .awake);
+        const launch = if (self.worker) |worker|
+            self.attempt.launchDurable(.effect, now, self.ticket, worker, startWorker)
+        else
+            self.attempt.launchDurable(.channel, now, self.ticket, .{ .active = self, .now = nowMs(io) }, begin);
+        switch (launch) {
+            .started => return true,
+            .handoff => |err| {
+                if (err != error.LaunchDeferred) return err;
+                self.attempt.wakeDispatch();
+                return false;
+            },
+            .authority => |err| return err,
+        }
+    }
+
+    fn startWorker(worker: *Worker) !void {
+        worker.start() catch return error.McpWorkerStartFailed;
+    }
+
+    fn begin(context: anytype) !void {
+        const active = context.active;
+        active.running.?.activate(context.now);
+    }
+
+    fn dispatch(self: *Active, now: u64, outcome: *Running.Step) !void {
+        try self.attempt.dispatch(.{ .running = &self.running.?, .now = now, .outcome = outcome }, struct {
+            fn send(context: anytype) !bool {
+                return context.running.dispatch(context.now, context.outcome);
+            }
+        }.send);
+    }
 
     fn freeLocal(self: *Active, allocator: std.mem.Allocator) void {
+        if (self.worker) |worker| worker.release();
         if (self.target) |server| server.release();
         allocator.destroy(self);
     }
@@ -122,6 +161,17 @@ pub const Calls = struct {
         while (index > 0) {
             index -= 1;
             const active = self.entries.items[index];
+            if (active.attempt.stage == .admitted) {
+                const started = active.open(results.io) catch |err| {
+                    preparationFailed(active, err);
+                    active.destroy(results);
+                    _ = self.entries.swapRemove(index);
+                    progress = true;
+                    continue;
+                };
+                if (!started) continue;
+                progress = true;
+            }
             const now = nowMs(results.io);
             const running = &active.running.?;
             var outcome: Running.Step = switch (active.attempt.stopped()) {
@@ -130,11 +180,10 @@ pub const Calls = struct {
                 .running => running.step(now, .observe),
             };
             if (outcome == .waiting and running.mayWrite()) {
-                active.attempt.dispatch(.{ .running = running, .now = now, .outcome = &outcome }, struct {
-                    fn send(context: anytype) !void {
-                        context.outcome.* = context.running.step(context.now, .write);
-                    }
-                }.send) catch |err| switch (result_fault.storeFailure(active.store.isFenced(), err)) {
+                active.dispatch(now, &outcome) catch |err| if (err == error.LaunchDeferred) {
+                    active.attempt.wakeDispatch();
+                    continue;
+                } else switch (result_fault.storeFailure(active.store.isFenced(), err)) {
                     .stopped => outcome = running.step(now, .stop),
                     .fence, .unproven, .unsettled => |failure| {
                         if (failure != .unsettled) _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP dispatch", .fault = .{ .store = err } } });
@@ -210,8 +259,11 @@ fn runningTask(answer: result_text.Ended) ?@import("mcp/reply.zig").Task {
 }
 
 fn settle(active: *Active, code: store.ActionResolutionCode, text: []const u8) void {
+    _ = active.attempt.settle(textResolution(code, text));
+}
+fn textResolution(code: store.ActionResolutionCode, text: []const u8) action_attempt.Resolution {
     const evidence: ?@import("diagnostic.zig").Evidence = if (code == .spawn_failed) .{ .primary = .{ .cause = .{ .tool = .prepare }, .effect = .excluded } } else null;
-    _ = active.attempt.settle(.{ .text = .{ .code = code, .text = text, .evidence = evidence } });
+    return .{ .text = .{ .code = code, .text = text, .evidence = evidence } };
 }
 
 fn preparationFailed(active: *Active, err: anyerror) void {
@@ -229,36 +281,54 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
     const arena = preparation.allocator();
     const input = try arena.create(store.ActionExecutionInput);
     try active.store.readActionExecutionInput(.mcp, active.attempt.binding, input);
-    active.profile = @import("tool_record.zig").Runner.mcp.resultProfile(input.runner.mcp.bash_offered);
-    const config = servers.find(input.runner.mcp.server.slice()) orelse return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, input.runner.mcp.server.slice()));
+    const bytes: store.LaneUnit.McpBytes = .{
+        .arena = arena,
+        .arguments = try readContent(active.store, input.session.slice(), arena, input.arguments),
+        .schema = if (input.runner.mcp.input_schema) |ref| try readContent(active.store, input.session.slice(), arena, ref) else null,
+        .metadata = if (input.runner.mcp.metadata) |ref| try readContent(active.store, input.session.slice(), arena, ref) else null,
+    };
+    switch (try prepared(results, servers, active, input, bytes)) {
+        .refused => |text| settle(active, .spawn_failed, text),
+        .ready => |ready| {
+            try prepareCall(results, active, arena, ready);
+            _ = try active.open(results.io);
+        },
+    }
+}
+
+const Prepared = union(enum) { refused: []const u8, ready: Running.Input };
+fn prepared(results: tool_result.Results, servers: Servers, active: *Active, input: *const store.ActionExecutionInput, bytes: store.LaneUnit.McpBytes) !Prepared {
+    const arena = bytes.arena;
+    const mcp = input.mcpCall();
+    active.profile = @import("tool_record.zig").Runner.mcp.resultProfile(mcp.bash_offered);
+    const config = servers.find(mcp.server) orelse return .{ .refused = try NotRun.text(.unavailable, arena, mcp.server) };
     active.target = config.pin();
-    const arguments = try readContent(active.store, input.session.slice(), arena, input.arguments);
+
     var turn: std.Io.Writer.Allocating = .init(arena);
     try protocol.writeShape(&turn.writer, .{protocol.Hole.decimal}, .{active.attempt.binding.turn_id});
     const call: post.Call = .{
-        .name = @import("tools.zig").remoteNameOf(input.runner.mcp.name.slice(), input.runner.mcp.remote_name.slice()),
-        .input_schema = if (input.runner.mcp.input_schema) |schema| try readContent(active.store, input.session.slice(), arena, schema) else @import("tool_record.zig").unavailable(.mcp, .input_schema),
-        .arguments = arguments,
+        .name = @import("tools.zig").remoteNameOf(mcp.name, mcp.remote_name),
+        .input_schema = bytes.schema orelse @import("tool_record.zig").unavailable(.mcp, .input_schema),
+        .arguments = bytes.arguments,
         .caller = .{
             .session_id = input.session.slice(),
-            .parent_session_id = if (input.runner.mcp.parent) |*parent| parent.slice() else null,
-            .root_session_id = input.runner.mcp.root.slice(),
+            .parent_session_id = mcp.parent,
+            .root_session_id = mcp.root,
             .turn_id = turn.written(),
-            .metadata = if (input.runner.mcp.metadata) |metadata| try readContent(active.store, input.session.slice(), arena, metadata) else null,
+            .metadata = bytes.metadata,
         },
     };
     const target: Running.Target = switch (config.link()) {
         .http => switch (config.httpTarget() orelse return error.ServerUnavailable) {
             .ready => |ready| .{ .http = ready },
-            .hold => return settle(active, .spawn_failed, try NotRun.text(.renewing, arena, config.name())),
-            .load_failed => |err| return settle(active, .spawn_failed, try NotRun.text(.{ .load_failed = err }, arena, config.name())),
-            .sign_in => |reason| return settle(active, .spawn_failed, try NotRun.text(.{ .sign_in = reason }, arena, config.name())),
+            .hold => return .{ .refused = try NotRun.text(.renewing, arena, config.name()) },
+            .load_failed => |err| return .{ .refused = try NotRun.text(.{ .load_failed = err }, arena, config.name()) },
+            .sign_in => |reason| return .{ .refused = try NotRun.text(.{ .sign_in = reason }, arena, config.name()) },
         },
         .connected => |connection| .{ .stdio = connection },
-        .probing, .unavailable => return settle(active, .spawn_failed, try NotRun.text(.unavailable, arena, config.name())),
+        .probing, .unavailable => return .{ .refused = try NotRun.text(.unavailable, arena, config.name()) },
     };
-    const now = std.Io.Clock.Timestamp.now(results.io, .awake);
-    const launch_result = active.attempt.launch(.channel, now, .{ .results = results, .active = active, .input = Running.Input{
+    return .{ .ready = .{
         .storage = .{ .io = results.io, .directory = results.retention.scratch_path, .budget = results.retention.sharedBudget(), .action = active.attempt.binding.action_id },
         .target = target,
         .client = server_settings.client,
@@ -266,20 +336,16 @@ noinline fn prepare(results: tool_result.Results, servers: Servers, active: *Act
         .id = 1,
         .server_name = config.name(),
         .timeout_ms = input.timeout_ms,
-    } }, begin);
-    switch (launch_result) {
-        .started => {},
-        .authority, .handoff => |err| return err,
-    }
+    } };
 }
 
-fn begin(context: anytype) !void {
-    context.active.running = @as(Running, undefined);
-    errdefer context.active.running = null;
-    try context.active.running.?.start(context.results.allocator, context.input, nowMs(context.results.io));
+fn prepareCall(results: tool_result.Results, active: *Active, arena: std.mem.Allocator, input: Running.Input) !void {
+    active.running = @as(Running, undefined);
+    errdefer active.running = null;
+    try active.running.?.prepare(results.allocator, arena, input, nowMs(results.io));
 }
 
-fn readContent(canonical: *store.Store, session: []const u8, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {
+fn readContent(canonical: *store.Store, session: []const u8, allocator: std.mem.Allocator, reference: store.ContentReference) ![]u8 {
     const bytes = try allocator.alloc(u8, std.math.cast(usize, reference.length) orelse return error.OutOfMemory);
     var reader: store.ContentReader = undefined;
     reader.openStream(try canonical.openContent(canonical.bindToRef(session), reference));
@@ -295,17 +361,407 @@ fn readContent(canonical: *store.Store, session: []const u8, allocator: std.mem.
 }
 
 fn settleStop(active: *Active, sent: bool) void {
+    _ = active.attempt.settle(stopResolution(sent));
+}
+fn stopResolution(sent: bool) action_attempt.Resolution {
     const text = @import("mcp_action_text.zig");
-    _ = active.attempt.settle(.{ .text = .{
+    return .{ .text = .{
         .code = if (sent) .indeterminate else .cancelled,
         .text = if (sent) text.stop_unknown else text.stop_not_sent,
         .evidence = .{ .primary = .{ .cause = .interrupted, .effect = if (sent) .possible else .excluded } },
-    } });
+    } };
 }
+
+pub const Pace = struct {
+    busy: bool,
+    wait_ms: u64,
+
+    pub fn plan(calls: bool, listing: bool, owner_idle: bool, wake_at: ?u64, now: u64) Pace {
+        const busy = calls or listing;
+        const poll_ms: u64 = if (busy) 25 else std.math.maxInt(u64);
+        if (owner_idle and !listing) {
+            if (wake_at) |at| return .{ .busy = busy, .wait_ms = @min(poll_ms, at -| now) };
+        }
+        return .{ .busy = busy, .wait_ms = poll_ms };
+    }
+};
+
+test "MCP drain tracks open transports and only wakes an available relist owner" {
+    const idle = Pace{ .busy = false, .wait_ms = std.math.maxInt(u64) };
+    const active = Pace{ .busy = true, .wait_ms = 25 };
+    try std.testing.expectEqual(idle, Pace.plan(false, false, false, 5, 10));
+    try std.testing.expectEqual(active, Pace.plan(false, true, true, 5, 10));
+    try std.testing.expectEqual(active, Pace.plan(true, false, true, null, 10));
+    try std.testing.expectEqual(Pace{ .busy = true, .wait_ms = 3 }, Pace.plan(true, false, true, 13, 10));
+    try std.testing.expectEqual(Pace{ .busy = false, .wait_ms = 0 }, Pace.plan(false, false, true, 5, 10));
+}
+
+pub const Discovery = server_mcp_tasks.Discovery;
+
+pub const Home = struct {
+    calls: Calls = .{},
+    worker: ?*Worker = null,
+    refusal: ?struct { call: store.ReadyAction, text: []const u8 } = null,
+    task_answer: result_text.Ended = undefined,
+    pending: ?struct { call: store.ReadyAction, limits: Calls.Limits, token: execution.CustodyToken } = null,
+    current: ?*Active = null,
+    arena: ?std.heap.ArenaAllocator = null,
+    input: *store.ActionExecutionInput = undefined,
+    bytes: store.LaneUnit.McpBytes = undefined,
+    result: ?*tool_result.Result = null,
+    hand: ?server_mcp_tasks.Handed = null,
+    key: @typeInfo(@TypeOf(Server.taskKey)).@"fn".return_type.? = undefined,
+    discovery: ?*Discovery = null,
+    task: ?*server_mcp_tasks.Held = null,
+    resolution: action_attempt.Resolution = undefined,
+
+    pub fn register(h: *Home, discovery: *Discovery) void {
+        if (discovery.register(&h.calls.tasks)) h.discovery = discovery;
+    }
+
+    pub fn discover(h: *Home, unit: *store.LaneUnit) !bool {
+        const scan = h.discovery orelse return false;
+        return scan.start(unit);
+    }
+
+    pub fn admit(h: *Home, parts: action_attempt.Parts, _: tool_result.Results, servers: Servers, call: store.ReadyAction) !void {
+        std.debug.assert(h.pending == null);
+        const token = parts.custody.reserve() orelse return;
+        h.pending = .{ .call = call, .limits = Calls.callLimits(parts, servers, call.server.slice()), .token = token };
+    }
+    pub fn manage(h: *Home, parts: action_attempt.Parts, results: tool_result.Results, manager: ?*@import("mcp_management.zig").Manager, input: *const store.CoreActionInput, arguments: ?[]const u8) !void {
+        const call: store.ReadyAction = .{ .session = input.binding.session, .action_id = input.binding.action_id, .runner = .core };
+        if (manager == null or arguments == null) {
+            h.refusal = .{ .call = call, .text = if (manager == null) "MCP management is unavailable on this Host." else "MCP arguments exceed the settings document size limit." };
+            return;
+        }
+        const token = parts.custody.reserve() orelse return;
+        errdefer parts.custody.releaseUnused(token) catch unreachable;
+        const worker = try Worker.create(results.allocator, manager.?, parts, input.tool == .list_mcp_servers, arguments.?.len);
+        @memcpy(worker.arguments, arguments.?);
+        h.worker = worker;
+        var own = parts;
+        own.background_after_ms = null;
+        h.pending = .{ .token = token, .limits = .{ .parts = own, .timeout_ms = 300_000 }, .call = call };
+    }
+    pub fn picked(h: *const Home) bool {
+        return h.pending != null or h.refusal != null;
+    }
+    pub fn contains(h: *const Home, action_id: u64) bool {
+        if (h.current) |active| if (active.attempt.binding.action_id == action_id) return true;
+        if (h.task) |held| if (held.binding.action_id == action_id) return true;
+        return h.calls.contains(action_id);
+    }
+
+    pub fn busy(h: *const Home) bool {
+        return h.picked() or h.current != null or h.calls.any() or h.calls.tasks.any();
+    }
+    pub fn shutdown(h: *Home, results: tool_result.Results) void {
+        if (h.worker) |worker| worker.release();
+        if (h.pending) |p| p.limits.parts.custody.releaseUnused(p.token) catch unreachable;
+        h.release(results, false);
+        h.calls.shutdown(results);
+    }
+    fn release(h: *Home, results: tool_result.Results, kept: bool) void {
+        if (h.result) |result| {
+            result.settleRetention(kept);
+            result.destroy();
+            h.result = null;
+        }
+        if (h.current) |active| active.destroy(results);
+        h.current = null;
+        h.hand = null;
+        if (h.arena) |*arena| arena.deinit();
+        h.arena = null;
+    }
+
+    pub fn start(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results) !bool {
+        if (h.refusal) |refusal| return u.submit(.{ .mcp_refuse = .{ .input = .{ .selected = refusal.call, .code = .spawn_failed, .text = refusal.text }, .faults = parts.probes.storeFaults(.action_result) } });
+        if (h.pending) |p| return u.submit(.{ .hosted_admit = .{ .selected = p.call, .timeout_ms = p.limits.timeout_ms, .faults = parts.probes.storeFaults(.attempt_admission) } });
+        var moved = false;
+        for (h.calls.entries.items, 0..) |active, i| {
+            if (active.attempt.stage == .admitted) {
+                const started = active.open(results.io) catch |err| {
+                    const resolution = switch (err) {
+                        error.SupersededByControl => stopResolution(false),
+                        error.McpWorkerStartFailed => textResolution(.failed, "Unable to start the MCP management worker."),
+                        else => return err,
+                    };
+                    h.current = h.calls.entries.swapRemove(i);
+                    try h.deliver(u, parts, active.attempt.binding, resolution);
+                    return true;
+                };
+                if (!started) continue;
+                moved = true;
+            }
+            if (active.worker) |worker| {
+                const resolution = worker.ready() orelse continue;
+                h.current = h.calls.entries.swapRemove(i);
+                try h.deliver(u, parts, active.attempt.binding, resolution);
+                return true;
+            }
+            const running = &active.running.?;
+            const now = nowMs(results.io);
+            var outcome = running.step(now, .observe);
+            if (outcome == .waiting and running.mayWrite()) {
+                active.dispatch(now, &outcome) catch |err| switch (err) {
+                    error.LaunchDeferred => {
+                        active.attempt.wakeDispatch();
+                        continue;
+                    },
+                    error.SupersededByControl => outcome = running.step(now, .stop),
+                    else => return err,
+                };
+            }
+            switch (outcome) {
+                .waiting => {},
+                .progress => moved = true,
+                .ended => |ended| {
+                    h.current = h.calls.entries.swapRemove(i);
+                    try h.end(u, parts, results, ended);
+                    return true;
+                },
+            }
+        }
+        return try h.serviceTasks(u, parts, results, null) or moved;
+    }
+
+    pub fn revoke(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, stopped: bool) !enum { absent, retired, settling } {
+        for (h.calls.entries.items, 0..) |active, i| {
+            if (!std.meta.eql(active.attempt.binding, binding)) continue;
+            if (active.attempt.stage == .began) {
+                return .retired;
+            }
+            _ = h.calls.entries.swapRemove(i);
+            if (!stopped) {
+                if (!parts.custody.claimTerminalDelivery(active.attempt.token)) return error.DuplicateTerminalDelivery;
+                active.destroy(results);
+                return .retired;
+            }
+            h.current = active;
+            if (active.attempt.stage == .admitted) {
+                try h.deliver(u, parts, binding, stopResolution(false));
+            } else {
+                try h.end(u, parts, results, active.running.?.step(nowMs(results.io), .stop).ended);
+            }
+            return .settling;
+        }
+        return .absent;
+    }
+
+    fn end(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, ended: Running.Ended) !void {
+        const active = h.current.?;
+        const binding = active.attempt.binding;
+        const answer = switch (ended) {
+            .stopped => |sent| return h.deliver(u, parts, binding, stopResolution(sent)),
+            .answer => |a| a,
+        };
+        reportRefusal(active, answer);
+        if (runningTask(answer)) |task| {
+            const hand: server_mcp_tasks.Handed = .{ .binding = binding, .target = active.target, .task = task };
+            if (task.status == .input_required) {
+                h.calls.tasks.cancel(results, hand);
+                return h.deliver(u, parts, binding, textResolution(.indeterminate, @import("mcp_action_text.zig").task_question));
+            }
+            h.key = active.target.?.taskKey();
+            const handle: store.ServerTaskHandle = .{ .server = &h.key, .task_id = task.id, .ttl_ms = task.ttl_ms, .poll_interval_ms = task.poll_interval_ms };
+            if (u.submit(.{ .mcp_hand = .{ .input = .{ .binding = binding, .handle = handle }, .faults = parts.probes.storeFaults(.action_result) } })) |started| {
+                std.debug.assert(started);
+                h.hand = hand;
+                return;
+            } else |err| if (err != error.InvalidActionTask) return err;
+        }
+        return h.answerResult(u, parts, results, binding, active.profile, answer);
+    }
+    pub fn settle(h: *Home, resolution: action_attempt.Resolution) void {
+        h.resolution = resolution;
+    }
+    fn answerResult(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, binding: store.ActionAttemptBinding, profile: @import("tool_record.zig").Profile, answer: result_text.Ended) !void {
+        h.result = try results.create(binding.action_id, profile);
+        server_mcp_result.materialize(h, h.result.?, answer);
+        try h.deliver(u, parts, binding, h.resolution);
+    }
+    fn deliver(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, binding: store.ActionAttemptBinding, resolution: action_attempt.Resolution) !void {
+        try resolution.submit(u, parts, binding, if (h.current) |active| active.attempt.token else null);
+    }
+    pub fn delivering(h: *const Home) bool {
+        return h.current != null or h.task != null;
+    }
+    pub fn finish(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, servers: Servers, done: store.LaneUnit.Result, draining: bool) !void {
+        switch (done) {
+            .mcp_refuse => |answer| {
+                h.refusal = null;
+                try answer;
+            },
+            .hosted_admit => |answer| {
+                const p = h.pending.?;
+                h.pending = null;
+                defer if (h.worker) |worker| {
+                    worker.release();
+                    h.worker = null;
+                };
+                const attempt = try action_attempt.attachSettled(p.limits.parts, p.token, if (h.worker != null) management.labels else labels, answer) orelse return;
+                const active = results.allocator.create(Active) catch |err| {
+                    parts.lifecycle.fenceDispatch(labels.admission, err);
+                    var orphan = attempt;
+                    orphan.close().finish();
+                    return err;
+                };
+                active.* = .{ .attempt = attempt, .store = parts.store, .worker = h.worker };
+                h.worker = null;
+                h.current = active;
+                if (draining) return;
+                const binding = attempt.binding;
+                active.ticket = try parts.store.durableTicketFor(&binding.session, false);
+                if (active.worker != null) {
+                    _ = try u.submit(.{ .hosted_check = binding });
+                    return;
+                }
+                h.arena = .init(results.allocator);
+                h.input = try h.arena.?.allocator().create(store.ActionExecutionInput);
+                h.bytes = .{ .arena = h.arena.?.allocator() };
+                _ = try u.submit(.{ .mcp_input = .{ .binding = attempt.binding, .out = h.input, .bytes = &h.bytes } });
+            },
+            .mcp_input => |answer| {
+                try answer;
+                if (draining) return;
+                if (h.task) |entry| return h.answerResult(u, parts, results, entry.binding, @import("tool_record.zig").Runner.mcp.resultProfile(h.input.runner.mcp.bash_offered), h.task_answer);
+                const active = h.current.?;
+                _ = try u.submit(.{ .hosted_check = active.attempt.binding });
+            },
+            .hosted_check => |answer| {
+                if (draining) return;
+                if (h.task != null) return h.checkedTask(u, parts, results, answer);
+                const active = h.current.?;
+                const binding = active.attempt.binding;
+                _ = answer catch |err| switch (err) {
+                    error.SupersededByControl => return h.deliver(u, parts, binding, stopResolution(false)),
+                    else => return err,
+                };
+                try h.calls.entries.ensureUnusedCapacity(results.allocator, 1);
+                if (active.worker == null) {
+                    switch (try prepared(results, servers, active, h.input, h.bytes)) {
+                        .refused => |text| return h.deliver(u, parts, binding, textResolution(.spawn_failed, text)),
+                        .ready => |input| prepareCall(results, active, h.bytes.arena, input) catch return h.deliver(u, parts, binding, textResolution(.spawn_failed, "Failed, not run: the Host could not prepare this MCP call.")),
+                    }
+                }
+                h.calls.entries.appendAssumeCapacity(active);
+                h.current = null;
+                h.release(results, false);
+            },
+            .mcp_hand => |answer| {
+                answer catch |err| {
+                    if (err != error.SupersededByControl or draining) return err;
+                    h.calls.tasks.cancel(results, h.hand.?);
+                    return h.deliver(u, parts, h.current.?.attempt.binding, stopResolution(true));
+                };
+                if (!parts.custody.claimTerminalDelivery(h.current.?.attempt.token)) return error.DuplicateTerminalDelivery;
+                if (!draining) try h.calls.tasks.handedOff(results, h.hand.?);
+                h.release(results, false);
+            },
+            .mcp_tasks => |answer| if (!draining) try h.discovery.?.distribute(results, servers, try answer),
+            .action => |a| {
+                const binding = if (h.current) |active| active.attempt.binding else h.task.?.binding;
+                std.debug.assert(std.meta.eql(binding, a.binding));
+                const saved = try a.result;
+                h.release(results, saved.kept);
+                if (h.task) |task| {
+                    if (task.want != .cancel) h.calls.tasks.remove(results, task);
+                    h.task = null;
+                }
+            },
+            else => unreachable,
+        }
+    }
+
+    fn checkedTask(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, answer: anyerror!store.MessageCutoff) !void {
+        const stopped = if (answer) |_| false else |err| switch (err) {
+            error.SupersededByControl => true,
+            else => return err,
+        };
+        const entry = h.task.?;
+        h.task = null;
+        _ = try h.serviceTasks(u, parts, results, .{ .entry = entry, .stopped = stopped });
+    }
+
+    fn serviceTasks(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, checked: ?server_mcp_tasks.Tasks.Checked) !bool {
+        switch (h.calls.tasks.poll(parts, results, checked)) {
+            .wait => return false,
+            .progress => {},
+            .check => |entry| {
+                h.task = entry;
+                return u.submit(.{ .hosted_check = entry.binding });
+            },
+            .failure => |failure| {
+                h.task = failure.entry;
+                try h.deliver(u, parts, failure.entry.binding, textResolution(.indeterminate, failure.body));
+            },
+            .answer => |answer| {
+                const entry = answer.entry;
+                h.task = entry;
+                h.task_answer = answer.result;
+                h.arena = .init(results.allocator);
+                h.input = try h.arena.?.allocator().create(store.ActionExecutionInput);
+                _ = try u.submit(.{ .mcp_input = .{ .binding = entry.binding, .out = h.input, .bytes = null } });
+            },
+        }
+        return true;
+    }
+};
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
+test "MCP management refuses unavailable service before reserving custody" {
+    var home: Home = .{};
+    var input: store.CoreActionInput = undefined;
+    input.binding = .{ .session = "abcdef".*, .turn_id = 3, .parent_operation_id = 5, .action_id = 7 };
+    try home.manage(undefined, undefined, null, &input, "{}");
+    try std.testing.expect(home.picked());
+    try std.testing.expect(home.pending == null and home.worker == null);
+    try std.testing.expectEqual(input.binding.action_id, home.refusal.?.call.action_id);
+    try std.testing.expectEqualStrings("MCP management is unavailable on this Host.", home.refusal.?.text);
+}
+
 test "MCP full output hints follow the frozen Bash offer despite later settings" {
+    try mcpOutput(.sqlite);
+}
+
+test "MCP full output on its MySQL home survives a parked sibling" {
+    if (store.compiled_lanes < 2) return error.SkipZigTest;
+    mcpOutput(.mysql) catch |err| return if (err == error.MysqlRequired) error.SkipZigTest else err;
+}
+
+fn stdioForTesting() !Servers {
+    const hs = @import("host_settings.zig");
+    const gpa = std.testing.allocator;
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    const script =
+        \\while IFS= read -r line; do
+        \\  id=${line#*\"id\":}; id=${id%%,*}
+        \\  case "$line" in
+        \\    *server/discover*) result='"result":{"resultType":"complete","supportedVersions":["VERSION"],"capabilities":{}}' ;;
+        \\    *tools/list*) result='"result":{"tools":[{"name":"fetch_page","inputSchema":{"type":"object"}}]}' ;;
+        \\    *tools/call*) result='"result":{"content":[{"type":"text","text":"from stdio"}]}' ;;
+        \\    *) result='"error":{"code":-32601,"message":"unsupported"}' ;;
+        \\  esac
+        \\  printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$result"
+        \\done
+    ;
+    var failure: @import("start_report.zig").Failure = undefined;
+    const checks: hs.Checks = .{ .preset = @import("host_settings_file.zig").checkPreset, .host_field = @import("host_headers.zig").reservedForConnection };
+    try hs.assign(settings, gpa, "tools.mcp.docs.stdio.command", "/bin/sh", checks, &failure);
+    const child = settings.tools.mcp.values[0].stdio.?;
+    const body = try std.mem.replaceOwned(u8, gpa, script, "VERSION", @import("mcp/message.zig").protocol_version);
+    defer gpa.free(body);
+    var args = [_][]u8{ @constCast("-c"), body };
+    child.args.entries = &args;
+    return Servers.init(gpa, std.testing.io, settings, "/", null);
+}
+
+fn mcpOutput(engine: store.testing.Engine) !void {
     var mcp_client: @import("mcp/Transport.zig") = undefined;
     try mcp_client.init(std.testing.allocator, std.testing.io, .{});
     defer mcp_client.deinit();
@@ -327,11 +783,16 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
     defer gpa.free(body);
     const reply = try std.fmt.allocPrint(gpa, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
     defer gpa.free(reply);
-    for ([_]bool{ false, true }) |bash_offered| {
+    const cases = [_]enum { basic, with_bash, unavailable, stdio }{ .basic, .with_bash, .unavailable, .stdio };
+    for (cases) |scenario| {
+        const refused = scenario == .unavailable;
+        const stdio = scenario == .stdio;
+        if ((refused or stdio) and engine != .mysql) continue;
+        const bash_offered = scenario == .with_bash;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: store.Store = undefined;
-        try store_testing.testingStoreWith(&.{ .engine = .sqlite }, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
+        try store_testing.testingStoreWith(&.{ .engine = engine }, &storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set, .lanes = if (engine == .mysql) store.compiled_lanes else 1 });
         defer storage.close() catch unreachable;
         var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
         const workspace = try store.testingCanonicalCwd(std.testing.io, &workspace_buffer);
@@ -339,7 +800,11 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         configure.configuration.tools = try .of(if (bash_offered) &.{ "bash", "fetch_page" } else &.{"fetch_page"});
         configure.configuration.permission_mode.state = .value;
         try configure.configuration.permission_mode.value.set("bypass");
-        const session = (try storage.configure(&configure, .{})).accepted.session;
+        const session = if (stdio) blk: {
+            const chosen = try store_testing.configureTestSessionHomedOn(&storage, 1, @intCast(storage.lanes().len), "stdio");
+            configure.session = chosen;
+            break :blk (try storage.configure(&configure, .{})).accepted.session;
+        } else (try storage.configure(&configure, .{})).accepted.session;
         try store_testing.submitTestMessage(&storage, &tmp, "task", "mcp-output-task", session.slice(), "fetch");
         const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         var update: wire_request.ConfigureCommand = .{ .session = session };
@@ -347,7 +812,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         update.configuration.tools = try .of(if (bash_offered) &.{"fetch_page"} else &.{ "bash", "fetch_page" });
         try std.testing.expect(try storage.configure(&update, .{}) == .accepted);
         try store.settleCallsForTesting(&storage, &tmp, model, "mcp-output-calls", &.{.{ .item_id = "item", .name = "fetch_page", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" }});
-        const selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
+        var selected: store.ReadyAction = undefined;
         var script: Script = .{ .reply = reply };
         try script.start();
         defer script.stop();
@@ -367,25 +832,119 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         const results: tool_result.Results = .{ .io = std.testing.io, .allocator = host.allocator, .retention = &retention };
         var execution_state: execution_owner.Execution = undefined;
         execution_state.init(&custody_records, null, &host_parts.lifecycle, &host.scratch_used, null);
-        var calls: Calls = .{};
-        defer calls.shutdown(results);
-        try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, results, host.mcp_servers, selected));
         const parts: action_attempt.Parts = .{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 };
-        const Drive = struct {
-            calls: *Calls,
-            parts: action_attempt.Parts,
-            results: tool_result.Results,
-            servers: Servers,
-            fn step(self: *@This()) !bool {
-                _ = self.calls.service(self.parts, self.results, self.servers);
-                return !self.calls.any();
+        if (engine == .mysql) {
+            var wake = try @import("DispatchWake.zig").init();
+            defer wake.deinit();
+            const unit = try gpa.create(store.LaneUnit);
+            defer gpa.destroy(unit);
+            const owner = storage.bindToRef(session.slice());
+            const sibling = &storage.lanes()[if (owner.index == 0) @as(usize, 1) else 0];
+            unit.* = .{ .lane = sibling };
+            {
+                unit.attach(wake.sender());
+                defer unit.detach();
+                defer unit.stop();
+                try std.testing.expect(try store_testing.pickHomeTool(unit) == null);
             }
-        };
-        var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
-        try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
-        try std.testing.expect(script.request_received.load(.acquire));
+            unit.* = .{ .lane = owner };
+            unit.attach(wake.sender());
+            defer {
+                unit.stop();
+                unit.detach();
+            }
+            var home: Home = .{};
+            const work = (try store_testing.pickHomeTool(unit)) orelse return error.MissingConnectorCall;
+            selected = work.mcp;
+            try std.testing.expectEqualSlices(u8, session.slice(), &selected.session);
+            const Relist = @import("server_mcp_relist.zig").Relist;
+            var child = if (stdio) try stdioForTesting() else Servers{};
+            defer if (stdio) child.deinit(gpa);
+            const servers: Servers = if (refused) .{} else if (stdio) child else host.mcp_servers;
+            var shared = try Relist.init(gpa, child.servers, 1);
+            defer shared.deinit();
+            defer home.shutdown(results);
+            const slow = try gpa.create(store.LaneUnit);
+            defer gpa.destroy(slow);
+            if (stdio) {
+                slow.* = .{ .lane = sibling };
+                slow.attach(wake.sender());
+                try std.testing.expect(try slow.submit(.{ .survey = .{ .paused = false, .capacity = .fromFree(1, true) } }));
+            }
+            defer if (stdio) {
+                while (!slow.advance()) slow.awaitForTesting();
+                slow.stop();
+                slow.detach();
+            };
+            try home.admit(parts, results, servers, selected);
+            const Drive = struct {
+                unit: *store.LaneUnit,
+                home: *Home,
+                parts: action_attempt.Parts,
+                results: tool_result.Results,
+                servers: Servers,
+                shared: ?*Relist,
+                proved: bool = false,
+                deferred: bool = false,
+                fn step(self: *@This()) !bool {
+                    if (self.shared) |registry| {
+                        _ = try registry.serviceShared(nowMs(self.results.io));
+                        if (self.servers.servers[0].link() != .connected) return false;
+                    }
+                    if (self.unit.idle() and !self.deferred and self.home.calls.entries.items.len != 0) {
+                        const active = self.home.calls.entries.items[0];
+                        try self.parts.lifecycle.tryLaunch();
+                        defer self.parts.lifecycle.endLaunch();
+                        try std.testing.expect(!try self.home.start(self.unit, self.parts, self.results));
+                        try std.testing.expect(self.home.calls.entries.items[0] == active and active.attempt.stage == .admitted);
+                        try std.testing.expect(self.home.arena == null and active.running != null);
+                        try std.testing.expectEqual(1, try self.home.calls.checkCustody(self.parts.custody));
+                        self.deferred = true;
+                        return false;
+                    }
+                    if (self.unit.idle()) _ = try self.home.start(self.unit, self.parts, self.results);
+                    if (!self.unit.idle() and self.unit.advance()) {
+                        const answer = self.unit.completion();
+                        if (answer == .action) {
+                            try std.testing.expect(!self.proved and self.home.delivering());
+                            try std.testing.expectEqual(self.servers.servers.len != 0, self.home.result != null);
+                            try std.testing.expectEqual(1, self.parts.custody.occupied());
+                            self.proved = true;
+                        }
+                        try self.home.finish(self.unit, self.parts, self.results, self.servers, answer, false);
+                    }
+                    return self.proved and !self.home.busy();
+                }
+            };
+            var drive: Drive = .{ .unit = unit, .home = &home, .parts = parts, .results = results, .servers = servers, .shared = if (stdio) &shared else null };
+            try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
+            try std.testing.expectEqual(!refused, drive.deferred);
+            if (stdio) try std.testing.expect(drive.proved and !slow.idle());
+        } else {
+            selected = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
+            var calls: Calls = .{};
+            defer calls.shutdown(results);
+            try std.testing.expectEqual(@import("execution_turn.zig").Admission.admitted, calls.admit(.{ .store = &storage, .lifecycle = host.lifecycle, .probes = host.probes, .custody = &execution_state.custody, .background_after_ms = 30_000 }, results, host.mcp_servers, selected));
+            const Drive = struct {
+                calls: *Calls,
+                parts: action_attempt.Parts,
+                results: tool_result.Results,
+                servers: Servers,
+                fn step(self: *@This()) !bool {
+                    _ = self.calls.service(self.parts, self.results, self.servers);
+                    return !self.calls.any();
+                }
+            };
+            var drive: Drive = .{ .calls = &calls, .parts = parts, .results = results, .servers = host.mcp_servers };
+            try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(10)), &drive, Drive.step);
+        }
+        try std.testing.expectEqual(!refused and !stdio, script.request_received.load(.acquire));
         try std.testing.expect(!storage.isFenced());
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+        if (refused) {
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND session_ref=?2 AND resolution_code='spawn_failed'", .{ selected.action_id, session.slice() }));
+            continue;
+        }
         const recycled = execution_state.custody.reserve().?;
         try execution_state.custody.releaseUnused(recycled);
         const report = try store.testingSessionReportWithProfile(&storage, &tmp, session.slice(), 128 * 1024, .full);
@@ -393,6 +952,10 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, report, .{});
         defer parsed.deinit();
         const result = parsed.value.object.get("full").?.object.get("actions").?.array.items[0].object.get("result").?.object.get("text").?.string;
+        if (stdio) {
+            try std.testing.expectEqualStrings("from stdio", result);
+            continue;
+        }
         const expected = if (bash_offered)
             try std.fmt.allocPrint(gpa, "{s}\n[1 more bytes not shown]\nFull output: {s}/mcp-output-{d}-1.tmp\n", .{ payload[0 .. payload.len - 1], root, selected.action_id })
         else

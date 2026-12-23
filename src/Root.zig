@@ -301,6 +301,14 @@ pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .open_settings);
 }
 
+pub fn openingFile(self: *const Self) bool {
+    return self.settings_page.openingFile();
+}
+
+pub fn editFile(self: *Self) void {
+    self.settings_page.editFile();
+}
+
 pub fn closeSettingsReference(self: *Self) void {
     self.settings_page.closeReference();
 }
@@ -765,9 +773,13 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             };
         },
         .init => {
-            try ctx.requestFocus(self.overview);
-            try self.overview.handleEvent(ctx, .init);
-            if (self.input.signInOpen()) try ctx.requestFocus(if (self.input.settingsOpen()) self.settings_page.widget() else self.sign_in.?);
+            if (self.input.settingsOpen()) {
+                try ctx.requestFocus(self.settings_page.widget());
+            } else {
+                try ctx.requestFocus(self.overview);
+                try self.overview.handleEvent(ctx, .init);
+                if (self.input.signInOpen()) try ctx.requestFocus(if (self.input.settingsOpen()) self.settings_page.widget() else self.sign_in.?);
+            }
             try ctx.tick(16, self.widget());
             ctx.redraw = true;
         },

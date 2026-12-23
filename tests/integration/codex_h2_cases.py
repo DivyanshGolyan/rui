@@ -431,14 +431,7 @@ def named_sign_in_connections_run():
                 retain_failure_state("named sign-in connection failure state", root)
 
 
-def named_key_connections_run():
-    root = pathlib.Path(tempfile.mkdtemp(prefix="rui-named-key.")).resolve()
-    private = root / "private"
-    private.mkdir(mode=0o700)
-    alpha_key = private / "alpha.key"
-    alpha_key.write_text(codex.OPENAI_KEY + "\n")
-    alpha_key.chmod(0o600)
-    beta_value = "sk-synthetic-beta-fixture-key"
+def gateway_tls(root):
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
         "-keyout", str(root / "key.pem"), "-out", str(root / "cert.pem"),
@@ -447,6 +440,18 @@ def named_key_connections_run():
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "cert.pem", root / "key.pem")
     tls.set_alpn_protocols(["h2"])
+    return tls
+
+
+def named_key_connections_run():
+    root = pathlib.Path(tempfile.mkdtemp(prefix="rui-named-key.")).resolve()
+    private = root / "private"
+    private.mkdir(mode=0o700)
+    alpha_key = private / "alpha.key"
+    alpha_key.write_text(codex.OPENAI_KEY + "\n")
+    alpha_key.chmod(0o600)
+    beta_value = "sk-synthetic-beta-fixture-key"
+    tls = gateway_tls(root)
     endpoint = h2_fixture.Endpoint(tls, 1, sse=True, eager_sse=True, named_answers=True)
     endpoint.max_streams = 1
     endpoint.models = b'{"data":[{"id":"custom-model"},{"id":"listed-only-model"}]}'

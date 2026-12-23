@@ -291,10 +291,12 @@ test "HST connections: SH-154 a sign-in connection seals only at the Adapter's e
     const device_ok = "{\"kind\":\"openai-device\",\"client_id\":\"app_x\",\"audience\":\"@BASE@\"}";
     const oauth_ok = "{\"kind\":\"oauth\",\"authorize_url\":\"https://auth.openai.com/oauth/authorize\",\"token_url\":\"https://auth.openai.com/oauth/token\",\"client_id\":\"client\",\"scopes\":\"openid chatgpt.tokens.use.direct\",\"required_scope\":\"chatgpt.tokens.use.direct\",\"audience\":\"@BASE@\",\"link\":[]}";
     const oauth_foreign = "{\"kind\":\"oauth\",\"authorize_url\":\"https://auth.example/authorize\",\"token_url\":\"https://auth.example/token\",\"client_id\":\"client\",\"scopes\":\"openid chatgpt.tokens.use.direct\",\"required_scope\":\"chatgpt.tokens.use.direct\",\"audience\":\"@BASE@\",\"link\":[]}";
-    const cases = [_]struct { credential: []const u8, dialect: []const u8, base: []const u8, list: []const u8, refused: ?[]const u8 }{
+    const cases = [_]struct { credential: []const u8, dialect: []const u8, base: []const u8, list: []const u8, extra: bool = false, refused: ?[]const u8 }{
+        .{ .credential = device_ok, .dialect = "openai-responses/2", .base = "https://chatgpt.com/backend-api/codex", .list = "catalog", .extra = true, .refused = "formats" },
         .{ .credential = device_ok, .dialect = "openai-responses/2", .base = "https://chatgpt.com/backend-api/codex", .list = "catalog", .refused = null },
         .{ .credential = device_ok, .dialect = "openai-responses/3", .base = "https://chatgpt.com/backend-api/codex", .list = "catalog", .refused = "credential" },
         .{ .credential = device_ok, .dialect = "openai-responses/2", .base = "https://chatgpt.com/backend-api/codex", .list = "openai", .refused = "models.list" },
+        .{ .credential = oauth_ok, .dialect = "openai-responses/3", .base = "https://api.openai.com/v1", .list = "chatgpt_plan", .extra = true, .refused = "formats" },
         .{ .credential = oauth_ok, .dialect = "openai-responses/3", .base = "https://api.openai.com/v1", .list = "chatgpt_plan", .refused = null },
         .{ .credential = oauth_ok, .dialect = "openai-responses/2", .base = "https://api.openai.com/v1", .list = "chatgpt_plan", .refused = "credential" },
         .{ .credential = oauth_ok, .dialect = "openai-responses/3", .base = "https://api.openai.com/v1", .list = "catalog", .refused = "models.list" },
@@ -304,7 +306,7 @@ test "HST connections: SH-154 a sign-in connection seals only at the Adapter's e
     for (cases) |case| {
         const credential = try std.mem.replaceOwned(u8, gpa, case.credential, "@BASE@", case.base);
         defer gpa.free(credential);
-        const entry = try std.fmt.allocPrint(gpa, "{{\"name\":\"work\",\"label\":\"Work\",\"base_url\":\"{s}\",\"credential\":{s},\"headers\":[],\"refusals\":[],\"formats\":[{{\"family\":\"responses\",\"dialect\":\"{s}\",\"web_search\":false}}],\"assign\":[],\"models\":{{\"list\":\"{s}\"}}}}", .{ case.base, credential, case.dialect, case.list });
+        const entry = try std.fmt.allocPrint(gpa, "{{\"name\":\"work\",\"label\":\"Work\",\"base_url\":\"{s}\",\"credential\":{s},\"headers\":[],\"refusals\":[],\"formats\":[{{\"family\":\"responses\",\"dialect\":\"{s}\",\"web_search\":false}}{s}],\"assign\":[],\"models\":{{\"list\":\"{s}\"}}}}", .{ case.base, credential, case.dialect, if (case.extra) ",{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}" else "", case.list });
         defer gpa.free(entry);
         const text = try connectionDocument(gpa, &.{entry});
         defer gpa.free(text);
@@ -355,7 +357,7 @@ test "HST connections: SH-154 seal refuses each shape this Rui version does not 
     const gpa = std.testing.allocator;
     const cases = [_]struct { from: []const u8, to: []const u8, field: []const u8, why: []const u8 }{
         .{ .from = "\"credential\":{\"kind\":\"key\",\"source\":{\"kind\":\"saved\"},\"placement\":\"bearer\"}", .to = "\"credential\":{\"kind\":\"openai-device\",\"client_id\":\"app_x\",\"audience\":\"https://alpha.example/v1\"}", .field = "credential", .why = "openai-responses/2 dialect" },
-        .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false},{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}]", .field = "formats", .why = "exactly one format" },
+        .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false},{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":true}]", .field = "formats", .why = "web search is served only with a responses format" },
         .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":true}]", .field = "formats", .why = "web search is served only with a responses format" },
         .{ .from = "\"headers\":[]", .to = "\"headers\":[{\"name\":\"x-t0\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t1\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t2\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t3\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}},{\"name\":\"x-t4\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}}]", .field = "headers", .why = "at most 4 extra headers" },
     };

@@ -73,6 +73,12 @@ pub const Style = struct {
     }
 };
 
+pub const Footer = struct {
+    pub const Place = struct { row: u16 = 0, col: u16 = 3 };
+    places: []const Place,
+    height: u16,
+};
+
 pub const Props = struct {
     title: []const u8 = "",
     subtitle: ?[]const u8 = null,
@@ -84,12 +90,17 @@ pub const Props = struct {
     bottom_gap: bool = false,
     unicode: bool = true,
     action_gap: u16 = 0,
+    footer: ?Footer = null,
     stacked_actions: bool = false,
     idle_actions: u8 = 0,
     apart_last_action: bool = false,
     overlay_choices: bool = false,
+    choice_divider: ?usize = null,
     reserve_rows: u16 = 0,
     status: ?[]const u8 = null,
+    status_spans: []const vaxis.Segment = &.{},
+    status_gap: u16 = 1,
+    min_status_height: u16 = 1,
     fields: []const Field = &.{},
     actions: []const []const u8 = &.{},
     custom_choice: ?CustomChoice = null,
@@ -292,6 +303,11 @@ fn eventFor(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event, only: ?usiz
     }
 }
 
+fn statusRows(self: *const Self) usize {
+    if (self.props.status == null and self.props.status_spans.len == 0) return 0;
+    return self.props.status_gap + @as(usize, self.status_height);
+}
+
 fn rowOf(self: *const Self, field: usize) usize {
     var row: usize = 0;
     for (self.props.fields[0..@min(field, self.props.fields.len)]) |before| row += @intFromBool(before.visible);
@@ -299,7 +315,7 @@ fn rowOf(self: *const Self, field: usize) usize {
     if (self.cursor.choice) |choice| if (field > choice.field and !self.props.overlay_choices) {
         row += choice.list.labels.len;
     };
-    if (field >= self.props.fields.len and self.props.status != null) row += 1 + self.status_height;
+    if (field >= self.props.fields.len) row += self.statusRows();
     if (self.props.custom_choice) |choice| if (field > choice.field) {
         row += self.custom_height;
     };
@@ -309,7 +325,7 @@ fn rowOf(self: *const Self, field: usize) usize {
 
 fn activeRow(self: *const Self) usize {
     if (self.props.custom_choice) |choice| return self.rowOf(choice.field) + @as(usize, if (choice.value_widget == null) 1 else 0);
-    if (self.cursor.choice) |choice| return self.rowOf(choice.field) + 1 + choice.selected;
+    if (self.cursor.choice) |choice| return self.rowOf(choice.field) + 1 + self.choiceOffset(choice.selected);
     return self.rowOf(@min(self.cursor.selected, (self.props.fields.len + self.props.actions.len) -| 1));
 }
 
@@ -336,19 +352,31 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     };
     var status_surface: ?vxfw.Surface = null;
     self.status_height = 1;
-    if (self.props.status) |text| if (RowInset.bounds(available.width).end > 3) {
-        const status = try ctx.arena.create(vxfw.Text);
-        status.* = .{ .text = try displayText(ctx.arena, text, self.props.unicode), .style = self.props.style.quiet, .width_basis = .parent };
-        status_surface = try status.draw(ctx.withConstraints(.{}, .{ .width = RowInset.bounds(available.width).end - 3, .height = @max(1, available_body) }));
-        self.status_height = @max(1, status_surface.?.size.height);
-    };
+    if (self.statusRows() != 0 and valueEnd(available.width) > 3) {
+        const area = ctx.withConstraints(.{}, .{ .width = valueEnd(available.width) - 3, .height = @max(1, available_body) });
+        if (self.props.status_spans.len != 0) {
+            const status: vxfw.RichText = .{ .text = self.props.status_spans, .base_style = self.props.style.ground, .width_basis = .parent };
+            status_surface = try status.draw(area);
+        } else {
+            const status = try ctx.arena.create(vxfw.Text);
+            status.* = .{ .text = try displayText(ctx.arena, self.props.status.?, self.props.unicode), .style = self.props.style.quiet, .width_basis = .parent };
+            status_surface = try status.draw(area);
+        }
+        self.status_height = @max(self.props.min_status_height, status_surface.?.size.height);
+    }
+    const footer = if (self.props.footer) |bar| if (available_body > bar.height) bar else null else null;
+    const bar_height = if (footer) |bar| bar.height else 0;
     var visible_fields: usize = 0;
     for (self.props.fields) |field| visible_fields += @intFromBool(field.visible);
-    var rows = visible_fields + self.custom_height + (if (self.props.actions.len > 0) (if (self.props.stacked_actions) self.props.actions.len else @as(usize, 1)) + self.props.action_gap else 0) + (if (self.props.status != null) 1 + @as(usize, self.status_height) else 0);
-    if (self.cursor.choice) |choice| rows = if (self.props.overlay_choices) @max(rows, self.rowOf(choice.field) + 2 + choice.list.labels.len) else rows + choice.list.labels.len;
+    var rows = visible_fields + self.custom_height + self.statusRows();
+    if (self.props.actions.len > 0) {
+        rows += self.props.action_gap;
+        if (footer == null) rows += if (self.props.stacked_actions) self.props.actions.len else 1;
+    }
+    if (self.cursor.choice) |choice| rows = if (self.props.overlay_choices) @max(rows, self.rowOf(choice.field) + 2 + self.choiceOffset(choice.list.labels.len)) else rows + choice.list.labels.len;
     var size = available;
-    size.height = @intCast(@min(available.height, @max(ctx.min.height, header + @max(rows, self.props.reserve_rows) + bottom_padding)));
-    self.body = .{ .top = header, .height = size.height -| header -| bottom_padding };
+    size.height = @intCast(@min(available.height, @max(ctx.min.height, header + @max(rows + bar_height, self.props.reserve_rows) + bottom_padding)));
+    self.body = .{ .top = header, .height = size.height -| header -| bottom_padding -| bar_height };
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.style.ground });
     if (size.width == 0 or size.height == 0) {
@@ -382,8 +410,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     for (self.props.fields, 0..) |field, index| {
         if (!field.visible) continue;
         if (self.visible(self.rowOf(index))) |row| {
-            const live = self.props.custom_choice == null and field.selectable;
-            const cell_style = if (live) self.look(self.cursor.choice == null and self.cursor.selected == index, .{ .row = row, .width = size.width }) else self.look(null, .{ .row = row, .width = size.width });
+            const live = self.props.custom_choice == null and self.cursor.choice == null and field.selectable;
+            const cell_style = if (live) self.look(self.cursor.selected == index, .{ .row = row, .width = size.width }) else self.look(null, .{ .row = row, .width = size.width });
             fillRow(surface, row, cell_style);
             const label_end = paintTo(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 3, row, if (field.quiet) quietOn(self.props.style.quiet, cell_style) else cell_style, @min(self.props.field_value_column, RowInset.bounds(size.width).end));
             try self.drawFieldValue(ctx, &surface, index, row, label_end, self.props.field_value_column, cell_style, &children, &targets);
@@ -408,8 +436,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     {
         var col: u16 = @min(3, size.width);
         for (self.props.actions, 0..) |action, at| {
-            const row = self.visible(self.rowOf(self.props.fields.len + at)) orelse continue;
-            if (self.props.stacked_actions) col = @min(3, size.width);
+            const row = if (footer) |bar| blk: {
+                col = @min(bar.places[at].col, size.width);
+                break :blk header + body_height + bar.places[at].row;
+            } else self.visible(self.rowOf(self.props.fields.len + at)) orelse continue;
+            if (footer == null and self.props.stacked_actions) col = @min(3, size.width);
             if (self.props.apart_last_action and !self.props.stacked_actions and at + 1 == self.props.actions.len) {
                 const own: u16 = @intCast(@min(try displayWidth(ctx, action, self.props.unicode), size.width));
                 col = @max(col, size.width -| RowInset.right -| own);
@@ -422,19 +453,19 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             } else {
                 const end = paint(ctx, surface, displayed, col, row, self.props.style.ground);
                 const rect: Hover.Rect = .{ .row = row, .col = start, .width = end - start };
-                col = paint(ctx, surface, displayed, start, row, if (self.props.custom_choice == null) self.controlLook(selected, rect) else self.props.style.ground);
+                col = paint(ctx, surface, displayed, start, row, if (self.props.custom_choice == null and self.cursor.choice == null) self.controlLook(selected, rect) else self.props.style.ground);
                 if (col > start) try targets.append(.{ .row = row, .start = start, .end = col, .index = self.props.fields.len + at });
             }
             col = @intCast(@min(@as(u32, col) + 5, size.width));
         }
     }
-    if (status_surface) |status| if (self.visible(self.rowOf(self.props.fields.len) - self.props.action_gap - self.status_height)) |top| {
+    if (status_surface) |status| {
+        const top = self.rowOf(self.props.fields.len) - self.props.action_gap - self.status_height;
         for (0..status.size.height) |line_at| {
-            const row = top + line_at;
-            if (row >= size.height) break;
+            const row = self.visible(top + line_at) orelse continue;
             for (0..@min(status.size.width, size.width -| 3)) |col| surface.writeCell(@intCast(3 + col), @intCast(row), status.readCell(@intCast(col), @intCast(line_at)));
         }
-    };
+    }
     if (self.props.overlay_choices) if (self.cursor.choice) |choice| {
         targets.clearRetainingCapacity();
         try self.drawFloatingList(ctx, surface, choice, &targets);
@@ -442,6 +473,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     try self.bindTargets(ctx.arena, targets.items);
     surface.children = children.items;
     return surface;
+}
+
+fn choiceOffset(self: *const Self, index: usize) usize {
+    return index + @as(usize, @intFromBool(index >= (self.props.choice_divider orelse return index)));
 }
 
 fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, choice: Cursor.Open, targets: *std.array_list.Managed(Target)) std.mem.Allocator.Error!void {
@@ -454,10 +489,12 @@ fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, c
     var edge = rule;
     edge.bg = self.props.style.ground.bg;
     const first = self.rowOf(choice.field) + 1;
+    if (self.props.choice_divider) |at| if (self.visible(first + at)) |row| {
+        for (left..right + 1) |col| surface.writeCell(@intCast(col), row, Rule.cell(self.props.unicode, if (col == left or col == right) .vertical else .horizontal, edge));
+    };
     for (choice.list.labels, 0..) |label, at| {
-        const row = self.visible(first + at) orelse continue;
-        const rect: Hover.Rect = .{ .row = row, .col = left, .width = right + 1 - left };
-        const cell_style = self.look(at == choice.selected, rect);
+        const row = self.visible(first + self.choiceOffset(at)) orelse continue;
+        const cell_style = self.look(at == choice.selected, .{ .row = row, .col = left, .width = right + 1 - left });
         for (left + 1..right) |col| surface.writeCell(@intCast(col), row, .{ .style = cell_style });
         surface.writeCell(left, row, Rule.cell(self.props.unicode, .vertical, edge));
         surface.writeCell(right, row, Rule.cell(self.props.unicode, .vertical, edge));
@@ -465,7 +502,7 @@ fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, c
         _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), text, row, cell_style, right);
         try targets.append(.{ .row = row, .start = left, .end = right + 1, .index = at, .choice = true });
     }
-    if (self.visible(first + choice.list.labels.len)) |row| {
+    if (self.visible(first + self.choiceOffset(choice.list.labels.len))) |row| {
         surface.writeCell(left, row, Rule.cell(self.props.unicode, .bottom_left, edge));
         for (left + 1..right) |col| surface.writeCell(@intCast(col), row, Rule.cell(self.props.unicode, .horizontal, edge));
         surface.writeCell(right, row, Rule.cell(self.props.unicode, .bottom_right, edge));
@@ -1502,6 +1539,24 @@ test "Panel KeyList fits measured columns and aligns values after the widest key
             }
         }
     }
+}
+
+test "Panel hover highlights a floating choice and leaves the selected one" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = .{};
+    var panel: Self = .{ .props = .{ .title = "Settings", .overlay_choices = true, .choice_divider = 1, .fields = &.{.{ .label = "Format", .value = "One" }}, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow, .style = .{ .ground = .{ .bg = .{ .index = 1 } }, .selection = .{ .bg = .{ .index = 2 } }, .hover = .{ .bg = .{ .index = 5 } } } } };
+    panel.openChoice(&.{ "One", "Two" }, 0);
+    const draw_ctx: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 46, .height = 12 }, .cell_size = .{} };
+    _ = try panel.widget().draw(draw_ctx);
+    const target = panel.targets[panel.targets.len - 1];
+    try std.testing.expect(target.choice and target.index == 1);
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(target.row), .col = @intCast(target.start + 2), .button = .none, .type = .motion, .mods = .{} } });
+    const shown = try panel.widget().draw(draw_ctx);
+    try std.testing.expectEqual(panel.style().hover.bg, shown.readCell(target.start + 2, target.row).style.bg);
+    try std.testing.expectEqual(panel.style().selection.bg, shown.readCell(target.start + 2, target.row - 2).style.bg);
 }
 
 test "Panel hover highlights fields choices and actions without changing keyboard state" {

@@ -101,18 +101,28 @@ pub const Publish = struct {
 
     input: Input,
     facts: facts.Result = undefined,
+    publication: ?Publication = null,
     imported: content.Import = undefined,
     key_buffer: [idempotency_key.max_bytes]u8 = undefined,
     reply: PublishResult = undefined,
 
+    pub fn atHome(input: Input) Publish {
+        return .{ .input = input, .publication = .{ .input = .{ .known = input.session, .handle = input.handle, .key = input.key, .bytes = input.bytes } } };
+    }
+
     pub fn step(t: *Publish, r: *transition.Round(Publish), ran: ?rounds.At) !transition.Next(Publish) {
         const at = ran orelse {
+            if (t.publication) |*lookup| lookup.queue(r);
             t.imported = .ofBytes(t.input.bytes, false);
             r.read(facts, .{ .handle = t.input.handle, .session = &t.input.session }, &t.facts);
             content.lookup(r, &t.imported);
             return .{ .round = .facts };
         };
         if (at == .fault) return error.InjectedCommitFailure;
+        if (t.publication) |*lookup| switch (try lookup.result()) {
+            .answered => |answer| return .{ .done = answer },
+            .publish => {},
+        };
         const found = if (t.facts) |*row| row else return .{ .done = .{ .refused = .unknown_handle } };
         if (found.stopped) return .{ .done = .{ .refused = .stopped } };
         if (found.resolved) return .{ .done = .{ .refused = .resolved } };

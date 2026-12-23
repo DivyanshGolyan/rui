@@ -2085,3 +2085,506 @@ test "mail seat: an owner-thread command answers without a blocking sync" {
         }
     }.run);
 }
+
+const Independent = struct {
+    const files: @import("../domain/mail_capture.zig").Files = .{ .directories = directories, .capture = capture };
+
+    fn directories(_: std.mem.Allocator, _: std.Io, _: []const u8) ![]const []const u8 {
+        return &.{};
+    }
+
+    fn capture(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, unseen: []const []const u8) !?skills_domain.MessageCapture {
+        try std.testing.expectEqual(0, unseen.len);
+        return null;
+    }
+
+    const Unit = @import("../lane_unit.zig").Unit;
+    units: [2]Unit = undefined,
+    loops: [2]mail_round.MailLoop = undefined,
+    wakes: [2]@import("../../DispatchWake.zig") = @splat(.{}),
+
+    fn attach(self: *Independent, db: *Store) void {
+        for (&self.units, db.lanes(), &self.wakes) |*unit, *lane, *wake| {
+            unit.* = .{ .lane = lane };
+            unit.attach(wake.sender());
+        }
+        for (&self.loops, db.lanes()) |*loop, *lane| {
+            loop.* = .init(db, lane, .{}, files);
+        }
+    }
+
+    fn detach(self: *Independent) void {
+        for (&self.units) |*unit| unit.stop();
+        for (&self.loops) |*loop| std.debug.assert(mail_round.MailLoop.drain(loop));
+        for (&self.units) |*unit| unit.detach();
+    }
+
+    fn drive(self: *Independent, index: usize) !bool {
+        const moved = try mail_round.MailLoop.advance(&self.loops[index]);
+        const unit = &self.units[index];
+        if (!unit.receive()) return moved;
+        while (!unit.idle()) {
+            if (unit.work == .mail) {
+                const hop_job = unit.work.mail;
+                try std.testing.expect(!hop_job.loan.returned());
+                if (hop_job.work == .receive) try std.testing.expect(unit.lane.homes(&hop_job.work.receive.t.input.keys[0].target));
+            }
+            if (!unit.advance()) unit.awaitForTesting();
+        }
+        return true;
+    }
+
+    fn sweep(self: *Independent) !bool {
+        const first = try self.drive(0);
+        return try self.drive(1) or first;
+    }
+};
+
+test "store.mysql cross home child creation returns after reverse proof and replays one birth" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    const parent = try parentSession(&db);
+    var homes: Independent = .{};
+    homes.attach(&db);
+    var created: u64 = 0;
+    {
+        defer homes.detach();
+        for (0..testing.homeDraws(2)) |i| {
+            var key: [32]u8 = undefined;
+            const cmd = try childCommand(try std.fmt.bufPrint(&key, "cross-child-{d}", .{i}), parent.slice());
+            var first: Ref = .{};
+            for ([_]bool{ false, true }) |replay| {
+                var reply: @import("../domain/configuration.zig").ConfigureReply = undefined;
+                var birth = configureBirth(&db, &cmd, &reply);
+                try std.testing.expect(try birth.enqueue(&db));
+                while (try homes.sweep()) {}
+                try std.testing.expect(birth.loan.returned());
+                try birth.loan.result;
+                try std.testing.expectEqual(replay, reply.accepted.replayed);
+                if (replay) try std.testing.expect(first.eql(reply.accepted.session.slice())) else first = reply.accepted.session;
+            }
+            created += 1;
+            if (db.bindToRef(first.slice()) != db.bindToRef(parent.slice())) break;
+        } else return error.NoRemoteChild;
+    }
+    try std.testing.expectEqual(created + 1, try settledSessionCount(&db));
+    try expectUndelivered(&db, 0);
+}
+
+test "store.mysql cross home peer post precedes receipt and repeated discovery delivers once" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    const one = try peerOnHome(&db, 0, 2, "peer-one");
+    const two = try testing.configureTestSessionHomedOn(&db, 1, 2, "peer-two");
+    const other = try testing.configureTestSessionHomedOn(&db, 1, 2, "other-peer");
+    const binding = try fixtures.proposeMessageAgent(&db, &tmp, one.slice(), two.slice(), "hello");
+    var job: mail_round.Hop = .{ .work = .{ .send = .{ .t = .{ .input = .{ .binding = binding, .target = two.slice(), .birth = try db.targetBirth(two.slice()), .message = "hello" } } } } };
+    var homes: Independent = .{};
+    homes.attach(&db);
+    {
+        defer homes.detach();
+        const posting = db.bindToRef(one.slice());
+        const receiving = db.bindToRef(two.slice());
+        const target = two.slice()[0..6].*;
+        try std.testing.expect(try posting.enqueue(&job.loan, one.slice(), .fixture));
+        try posting.orderRecovery(binding.session);
+        try std.testing.expect(!posting.recoveryTurn(binding.session));
+        while (try homes.drive(1)) {}
+        try std.testing.expect(!job.loan.returned());
+        try std.testing.expect(try homes.drive(0));
+        try std.testing.expect(job.loan.returned());
+        try job.loan.result;
+        try std.testing.expect((try job.work.send.run.answer) == .queued);
+        try std.testing.expect(posting.recoveryTurn(binding.session));
+        while (try homes.drive(1)) {}
+        try std.testing.expect(homes.loops[1].waiting and homes.loops[1].hop.loan.kind == .proof);
+        while (try homes.sweep()) {}
+        try std.testing.expect(!homes.loops[1].hop.loan.returned());
+        try receiving.orderRecovery(target);
+        posting.recovered(binding.session);
+        while (try homes.sweep()) {}
+        try std.testing.expect(receiving.recoveryTurn(target));
+        try std.testing.expect(homes.loops[1].hop.work == .prepare and !homes.loops[1].hop.loan.returned());
+
+        var probe: store_core.LaneLoan = .{ .kind = .proof };
+        try std.testing.expect(try receiving.enqueue(&probe, other.slice(), .fixture));
+        try std.testing.expect(try homes.drive(1));
+        try std.testing.expect(probe.returned() and !homes.loops[1].hop.loan.returned());
+        receiving.recovered(target);
+        while (try homes.sweep()) {}
+        db.peerCommitted();
+        while (try homes.sweep()) {}
+    }
+    try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM admission WHERE source_kind=2", .{}));
+    try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM action_operation WHERE peer_outbox_id IS NOT NULL AND resolution_code='succeeded'", .{}));
+    try expectUndelivered(&db, 0);
+}
+
+test "store.mysql cross home child result wakes its parent while another home is parked" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for ([_]u8{ 1, 0 }) |source| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        defer db.close() catch unreachable;
+        const parent = try peerOnHome(&db, 1, 2, "wake-parent");
+        const child = try testing.configureTestSessionHomedOn(&db, source, 2, "wake-child");
+        try testing.attach(&db, parent.slice(), child.slice());
+        try testing.answerTestTurn(&db, &tmp, child.slice(), "answer-task", &.{.{ .encoded = "answer", .decoded = "answer" }});
+        var homes: Independent = .{};
+        homes.attach(&db);
+        {
+            defer homes.detach();
+            while (try homes.drive(1)) {}
+            if (source == 0) {
+                try std.testing.expect(homes.loops[1].waiting and homes.loops[1].hop.loan.kind == .proof);
+                while (try homes.sweep()) {}
+            }
+        }
+        try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{parent.slice()}));
+        try expectUndelivered(&db, 0);
+    }
+}
+
+test "store.mysql cross home relay reaches its leaf once after losing receipt notification" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    const root = try testing.configureTestSessionHomedOn(&db, 0, 2, "root");
+    const relay = try testing.configureTestSessionHomedOn(&db, 1, 2, "relay");
+    const leaf = try testing.configureTestSessionHomedOn(&db, 0, 2, "leaf");
+    try testing.attach(&db, root.slice(), relay.slice());
+    try testing.attach(&db, relay.slice(), leaf.slice());
+    const stop = try fixtures.completeSessionStop("relay-stop", root.slice());
+    try std.testing.expect(db.stopSession(&stop, .{}) == .accepted);
+    var homes: Independent = .{};
+    homes.attach(&db);
+    {
+        defer homes.detach();
+        while (try homes.sweep()) {
+            if (homes.loops[1].waiting and homes.loops[1].hop.loan.kind == .mail and homes.loops[1].hop.work == .receive and homes.loops[1].hop.loan.returned()) break;
+        } else return error.NoReceipt;
+    }
+    try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{relay.slice()}));
+    homes.attach(&db);
+    {
+        defer homes.detach();
+        while (try homes.sweep()) {}
+    }
+    for ([_][]const u8{ relay.slice(), leaf.slice() }) |target| try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM command WHERE session_ref=?1 AND parent_caused=1", .{target}));
+    try expectUndelivered(&db, 0);
+}
+
+test "store.mysql cross home guarded peer delivery refuses a replaced birth or failed capture" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    const Failure = struct {
+        fn bind(_: std.mem.Allocator, _: std.Io, _: []const @import("../../skills.zig").Entry, _: []const []const u8) !?skills_domain.MessageCapture {
+            return .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = "capture unavailable" } } };
+        }
+    };
+    for ([_]bool{ true, false }) |replace| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        defer db.close() catch unreachable;
+        const one = try fixtures.configurePeerSender(&db, "peer-one");
+        const two = try testing.configureTestSessionHomedOn(&db, 1 - db.bindToRef(one.slice()).index, 2, "peer-two");
+        const binding = try fixtures.proposeMessageAgent(&db, &tmp, one.slice(), two.slice(), "hello");
+        try std.testing.expect((try db.postAgentMessage(binding, two.slice(), "hello", .{})) == .queued);
+        if (replace) try testing.exec(&db, "UPDATE session SET birth_id=birth_id+100 WHERE session_ref=?1", .{two.slice()});
+        var homes: Independent = .{};
+        homes.attach(&db);
+        {
+            defer homes.detach();
+            if (!replace) homes.loops[db.bindToRef(two.slice()).index].files.capture = Failure.bind;
+            while (try homes.sweep()) {}
+        }
+        try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{two.slice()}));
+        try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM action_operation WHERE peer_outbox_id IS NOT NULL AND resolution_code='failed'", .{}));
+        try expectUndelivered(&db, 0);
+    }
+}
+
+test "store.mysql cross home start_agent releases the parent only after the reverse receipt" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    const commands = @import("../domain/command.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    var creator: Creator = .{ .storage = &db, .kind = .start_agent, .key = "start-child", .arena = .init(std.testing.allocator) };
+    defer creator.deinit();
+    creator.parent = try parentSession(&db);
+    try creator.prepare(&tmp);
+    const start = creator.start;
+    var key: [128]u8 = undefined;
+    var buffer: [@import("../../tool_record.zig").HostToolSet.max_refusal_message_bytes]u8 = undefined;
+    var birth: mail_round.Birth = .{
+        .request = .{ .io = db.io, .parent = creator.binding.session, .key = commands.startAgentKey(&key, creator.binding.action_id), .source = .attached_agent, .digest = commands.startAgentDigest(&content_string.digest(start.task)) },
+        .faults = .{},
+        .command = .{ .agent = .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .binding = creator.binding, .caller = creator.parent.slice(), .task = start.task, .attached = start.attached, .configuration = &start.configuration, .committed = .{ .context = &creator, .call = Creator.onChild }, .initial_skills = null, .captured = null, .choice = null, .result_buffer = &buffer } },
+    };
+    var homes: Independent = .{};
+    homes.attach(&db);
+    {
+        defer homes.detach();
+        try std.testing.expect(try birth.enqueue(&db));
+        var reverse = false;
+        while (try homes.sweep()) {
+            if (creator.outcome.session.len != 0 and !birth.loan.returned()) reverse = true;
+        }
+        try std.testing.expect(reverse and birth.loan.returned());
+        try birth.loan.result;
+        try std.testing.expect(birth.agent.? == .started);
+    }
+    try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM admission WHERE session_ref=?1", .{creator.outcome.session.slice()}));
+    try expectUndelivered(&db, 0);
+}
+
+test "store.mysql cross home discovery reads one bounded page per pass and stays idle" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    const alphabet = @import("../../session_id.zig").alphabet;
+    var letters: [ready.credit + 1]mail.Letter = undefined;
+    var n: usize = 0;
+    for (0..alphabet.len * alphabet.len) |i| {
+        var remote = vacant;
+        remote.ref[4] = alphabet[i / alphabet.len];
+        remote.ref[5] = alphabet[i % alphabet.len];
+        if (db.homeOf(&remote.ref) != 1) continue;
+        letters[n] = owed(.{ .from = sender, .to = remote });
+        n += 1;
+        if (n == letters.len) break;
+    }
+    try std.testing.expectEqual(letters.len, n);
+    const writer = db.bindTo(&sender.ref);
+    _ = try post(writer, letters[0..ready.credit]);
+    _ = try post(writer, letters[ready.credit..]);
+    var homes: Independent = .{};
+    homes.attach(&db);
+    defer homes.detach();
+    const loop = &homes.loops[0];
+    var pages: usize = 0;
+    var rows: usize = 0;
+    var held: usize = 0;
+    while (try homes.drive(0)) {
+        if (!loop.waiting) continue;
+        try std.testing.expect(loop.hop.loan.returned());
+        try loop.hop.loan.result;
+        switch (loop.hop.work) {
+            .pairs => |*job| {
+                const page = try job.run.answer;
+                try std.testing.expect(page.len <= ready.credit);
+                pages += 1;
+                rows += page.len;
+            },
+            .held => held += 1,
+            else => return error.ForeignDelivery,
+        }
+    }
+    try std.testing.expectEqual(2, pages);
+    try std.testing.expectEqual(letters.len, rows);
+    try std.testing.expectEqual(1, held);
+    for (0..100) |_| try std.testing.expect(!try homes.drive(0));
+}
+
+const birth_driver = @import("../mail_pump.zig");
+const birth_commands = @import("../domain/command.zig");
+
+fn configureBirth(db: *Store, cmd: *const wire_request.ConfigureCommand, reply: *command_reply.ConfigureReply) mail_round.Birth {
+    return birth_driver.clientBirth(db, birth_commands.Configure, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = cmd, .preset = null, .initial_skills = null, .reload_capture = null, .allocator = std.testing.allocator, .committed = null, .reply = reply, .receipt = null }, .{}).?;
+}
+
+fn driveCreation(db: *Store, cmd: *const wire_request.ConfigureCommand, independent: bool) !command_reply.ConfigureReply {
+    if (!independent) return db.configure(cmd, .{});
+    var reply: command_reply.ConfigureReply = undefined;
+    var birth = configureBirth(db, cmd, &reply);
+    var homes: Independent = .{};
+    homes.attach(db);
+    defer homes.detach();
+    try std.testing.expect(try birth.enqueue(db));
+    while (try homes.sweep()) {}
+    try std.testing.expect(birth.loan.returned());
+    try birth.loan.result;
+    return reply;
+}
+
+test "store.mysql cross home creation protocol replays, rejects and resumes a saved post through either driver" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |independent| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        var opened = true;
+        defer if (opened) db.close() catch unreachable;
+        const parent = try parentSession(&db);
+        const cmd = try childCommand("new-child", parent.slice());
+        const first = try driveCreation(&db, &cmd, independent);
+        const again = try driveCreation(&db, &cmd, independent);
+        try std.testing.expect(!first.accepted.replayed and again.accepted.replayed);
+        try std.testing.expect(first.accepted.session.eql(again.accepted.session.slice()));
+        var rejected = try childCommand("rejected-child", parent.slice());
+        rejected.reload_skills = true;
+        for ([_]bool{ false, true }) |replay| {
+            const answer = try driveCreation(&db, &rejected, independent);
+            try std.testing.expect(answer == .rejected);
+            try std.testing.expectEqual(replay, answer.rejected.replayed);
+        }
+        const interrupted = try childCommand("interrupted-child", parent.slice());
+        var reply: command_reply.ConfigureReply = undefined;
+        var birth = configureBirth(&db, &interrupted, &reply);
+        var homes: Independent = .{};
+        homes.attach(&db);
+        {
+            defer homes.detach();
+            try std.testing.expect(try birth.enqueue(&db));
+            try std.testing.expect(try homes.drive(db.homeOf(&birth.request.parent)));
+            try std.testing.expect(!birth.loan.returned());
+        }
+        try std.testing.expectError(error.StoreFenced, birth.loan.result);
+        try expectUndelivered(&db, 1);
+        try db.close();
+        opened = false;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = if (independent) 2 else 1 });
+        opened = true;
+        const resumed = try driveCreation(&db, &interrupted, independent);
+        try std.testing.expect(resumed == .accepted and resumed.accepted.replayed);
+        try std.testing.expectEqual(3, try settledSessionCount(&db));
+        try expectUndelivered(&db, 0);
+    }
+}
+
+test "store.mysql cross home creation holds the key against Stop from selection through configure or Message reservation" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for ([_]Kind{ .configure, .message }) |kind| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var db: Store = undefined;
+        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+        defer db.close() catch unreachable;
+        const parent = try parentSession(&db);
+        const owner = db.bindToRef(parent.slice());
+        const other = try testing.configureTestSessionHomedOn(&db, 1 - owner.index, 2, "stop-on-other");
+        var creator: Creator = .{ .storage = &db, .kind = kind, .key = "one-claim", .parent = parent, .arena = .init(std.testing.allocator) };
+        defer creator.deinit();
+        try creator.prepare(&tmp);
+        var configure: command_reply.ConfigureReply = undefined;
+        var message: command_reply.MessageReply = undefined;
+        var birth = if (kind == .configure) configureBirth(&db, &creator.configure_cmd, &configure) else birth_driver.clientBirth(&db, birth_commands.SubmitMessage, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = &creator.message_cmd, .committed = null, .initial_skills = null, .captured = null, .reply = &message, .receipt = null }, .{}).?;
+        const stop = try fixtures.completeSessionStop(creator.key, other.slice());
+        var scratch: birth_commands.CancellationBatch = undefined;
+        var contender: store_core.Mutation(birth_commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
+        var homes: Independent = .{};
+        homes.attach(&db);
+        {
+            defer homes.detach();
+            try std.testing.expect(try birth.enqueue(&db));
+            const loop = &homes.loops[owner.index];
+            const unit = &homes.units[owner.index];
+            try std.testing.expect(try mail_round.MailLoop.advance(loop));
+            try std.testing.expect(unit.receive());
+            while (loop.hop.work == .select) {
+                try std.testing.expect(!unit.advance());
+                if (loop.hop.work == .select) unit.awaitForTesting();
+            }
+            const competing = db.bindToRef(other.slice());
+            try std.testing.expect(try competing.enqueue(&contender.loan, other.slice(), .fixture));
+            const started = homes.units[competing.index].receive();
+            while (!unit.idle()) if (!unit.advance()) {
+                unit.awaitForTesting();
+            };
+            try std.testing.expect(!started);
+            while (try homes.sweep()) {}
+            try std.testing.expect(birth.loan.returned() and contender.loan.returned());
+            try birth.loan.result;
+            try contender.loan.result;
+            try std.testing.expect(contender.reply == .conflict);
+            try std.testing.expect(if (kind == .configure) configure == .accepted else message == .accepted);
+        }
+        try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM command WHERE command_key=?1", .{creator.key}));
+        try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM birth_reservation WHERE request_id IS NOT NULL", .{}));
+        try expectUndelivered(&db, 0);
+    }
+}
+
+const Announced = struct {
+    child: Ref = .{},
+    calls: usize = 0,
+
+    fn callback(self: *Announced) Store.MessageCommitted {
+        return .{ .context = self, .call = record };
+    }
+
+    fn record(context: *anyopaque, admission: Store.MessageAdmission) void {
+        const self: *Announced = @ptrCast(@alignCast(context));
+        self.child.set(admission.session) catch unreachable;
+        self.calls += 1;
+    }
+};
+
+test "store.mysql cross home child creation is announced once at its installation proof before sender cleanup" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    const parent = try parentSession(&db);
+    const owner = db.bindToRef(parent.slice());
+    var homes: Independent = .{};
+    homes.attach(&db);
+    defer homes.detach();
+    for (0..testing.homeDraws(2)) |i| {
+        var key: [32]u8 = undefined;
+        var creator: Creator = .{ .storage = &db, .kind = .message, .key = try std.fmt.bufPrint(&key, "announced-child-{d}", .{i}), .parent = parent, .arena = .init(std.testing.allocator) };
+        defer creator.deinit();
+        try creator.prepare(&tmp);
+        var child: Ref = .{};
+        var announced: Announced = .{};
+        for ([_]bool{ false, true }) |replay| {
+            var answer: command_reply.MessageReply = undefined;
+            var birth = birth_driver.clientBirth(&db, birth_commands.SubmitMessage, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = &creator.message_cmd, .committed = announced.callback(), .initial_skills = null, .captured = null, .reply = &answer, .receipt = null }, .{}).?;
+            try std.testing.expect(try birth.enqueue(&db));
+            if (!replay) {
+                const loop = &homes.loops[owner.index];
+                while (try homes.sweep()) {
+                    if (!loop.waiting or !loop.hop.loan.returned() or loop.hop.work != .receive) continue;
+                    try loop.hop.loan.result;
+                    try std.testing.expect(!birth.loan.returned());
+                    try child.set(&loop.key.?.target);
+                    try std.testing.expectEqual(1, announced.calls);
+                    try std.testing.expect(child.eql(announced.child.slice()));
+                    break;
+                } else return error.NoInstallation;
+            }
+            while (try homes.sweep()) {}
+            try std.testing.expect(birth.loan.returned());
+            try birth.loan.result;
+            try std.testing.expectEqual(replay, answer.accepted.replayed);
+            try std.testing.expect(child.eql(answer.accepted.session.slice()));
+            try std.testing.expectEqual(1, announced.calls);
+            if (db.bindToRef(child.slice()) == owner) break;
+        }
+        if (db.bindToRef(child.slice()) != owner) return;
+    }
+    return error.NoRemoteChild;
+}

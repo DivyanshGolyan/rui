@@ -6,7 +6,7 @@ pub const Capture = enum(u8) { unknown = 0, inapplicable = 1, disabled = 2, empt
 pub const Cause = union(enum(u8)) {
     unknown: void = 1,
     credential: enum(u8) { unknown = 0, read = 1, lock = 2, validation = 3, renewal = 4, publication = 5, login_required = 6 } = 2,
-    codec: enum(u8) { unknown = 0, unsupported_feature = 1, unsupported_item = 2, web_search = 3 } = 3,
+    codec: enum(u8) { unknown = 0, unsupported_feature = 1, unsupported_item = 2, web_search = 3, incompatible_connection = 4, model_not_allowed = 5 } = 3,
     transport: enum(u8) { unknown = 0, timeout = 1, trust = 2, proxy = 3, connection = 4 } = 4,
     http: u16 = 5,
     tool: enum(u8) { unknown = 0, prepare = 1, spawn = 2, denied = 3, superseded = 4, capture = 5, disconnected = 6 } = 6,
@@ -106,6 +106,8 @@ test "diagnostic evidence keeps exchange effects separate from request delivery"
     const cases = [_]Evidence{
         .{ .primary = .{ .cause = .{ .credential = .publication }, .effect = .excluded }, .renewal = .{ .cause = .{ .http = 200 }, .effect = .answered }, .capture = .inapplicable },
         .{ .primary = .{ .cause = .{ .http = 401 }, .effect = .answered }, .renewal = .{ .cause = .{ .transport = .timeout }, .effect = .possible }, .cleanup = .{ .storage = .capacity }, .dropped = 3 },
+        .{ .primary = .{ .cause = .{ .codec = .incompatible_connection }, .effect = .excluded } },
+        .{ .primary = .{ .cause = .{ .codec = .model_not_allowed }, .effect = .excluded } },
         .{ .primary = .{ .cause = .{ .codec = .unsupported_item }, .effect = .excluded, .declaration = 0 } },
         .{ .primary = .{ .cause = .{ .provider = .quota }, .status = 429, .effect = .answered }, .capture = .partial },
         .{ .primary = .{ .cause = .{ .tool = .capture }, .effect = .committed }, .cleanup = .interrupted },

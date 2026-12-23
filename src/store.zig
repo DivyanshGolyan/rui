@@ -14,6 +14,7 @@ const store_test_fixtures = @import("store/tests.zig");
 
 pub const ModelCatalogSource = @import("store/domain/model_facts.zig").Source;
 pub const Store = store_core.Store;
+pub const MailLoop = @import("store/mail_round.zig").MailLoop;
 pub const LaneUnit = @import("store/lane_unit.zig").Unit;
 pub const QueueMeasurement = @import("store/queue.zig").Measurement;
 pub const Ticket = store_core.Ticket;
@@ -28,6 +29,9 @@ pub const CapturedSkill = @import("store/domain/skills.zig").Capture;
 pub const MessageCapture = @import("store/domain/skills.zig").MessageCapture;
 pub const MessageSkillFailure = @import("store/domain/skills.zig").MessageFailure;
 pub const BoundSkill = @import("store/domain/skills.zig").BoundSkill;
+pub const AgentsMdLatest = @import("store/domain/agents_md.zig").Latest;
+pub const ClientRequest = @import("store/client_request.zig");
+pub const ReachedAgentsMd = @import("store/domain/agents_md.zig").Reached;
 pub const AgentsMdCandidate = @import("store/domain/agents_md.zig").Candidate;
 pub const agentsMdDigest = @import("store/domain/agents_md.zig").directoryDigest;
 pub const InitialSkills = @import("store/domain/skills.zig").Initial;
@@ -38,6 +42,7 @@ pub const ActivityTool = reads_domain.ActivityTool;
 pub const AcceptedMessageQueue = reads_domain.AcceptedMessageQueue;
 pub const SessionObservation = reads_domain.SessionObservation;
 pub const ActionAttemptBinding = action_domain.ActionAttemptBinding;
+pub const server_task_page = @import("store/domain/action_task.zig").max_server_page;
 pub const ServerTask = @import("store/domain/action_task.zig").Open;
 pub const ServerTaskHandle = @import("store/domain/action_task.zig").Handle;
 pub const HistoryImport = @import("store/domain/history_import.zig");
@@ -163,6 +168,7 @@ pub const ValidatedOutput = model_settlement_domain.ValidatedOutput;
 pub const ImportedItem = model_settlement_domain.ImportedItem;
 
 test {
+    _ = @import("store/lane_unit.zig");
     _ = @import("store/Store.zig");
     _ = opening;
     _ = @import("store/domain/action.zig");
@@ -200,6 +206,7 @@ test {
     _ = @import("store/mail_upgrade.zig");
     _ = @import("store/tests/mail_upgrade.zig");
     _ = @import("store/tests/lane_reads.zig");
+    _ = @import("store/tests/scoped_lookups.zig");
     _ = @import("store/tests/mcp.zig");
     _ = @import("store/tests/message.zig");
     _ = @import("store/tests/model_admission.zig");

@@ -613,20 +613,6 @@ pub fn awaitAnswer(self: *Mysql) Failure!void {
     while (!try self.answered()) self.state.connection.awaitReadable() catch try self.settleFailure(self.lost());
 }
 
-pub const Settled = struct { lane: usize, failure: ?Failure };
-
-pub fn awaitAny(lanes: []const *Mysql) Settled {
-    std.debug.assert(lanes.len > 0 and lanes.len <= wire.Connection.max_awaited);
-    if (metrics.enabled) {
-        const io: std.Io = lanes[0].state.io;
-        const before: u64 = awakeNs(io);
-        const settled: Settled = awaitLanes(lanes);
-        lanes[0].state.counters.sets.waitedTogether(lanes.len, awakeNs(io) -| before);
-        return settled;
-    }
-    return awaitLanes(lanes);
-}
-
 pub fn awaitDispatch(lanes: []const *Mysql, wait: DispatchWake.Wait) void {
     var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
     for (lanes, connections[0..lanes.len]) |lane, *connection| {
@@ -635,18 +621,6 @@ pub fn awaitDispatch(lanes: []const *Mysql, wait: DispatchWake.Wait) void {
         if (connection.*.arrived() catch return) return;
     }
     wire.Connection.awaitAnyReadable(connections[0..lanes.len], wait) catch {};
-}
-
-fn awaitLanes(lanes: []const *Mysql) Settled {
-    var connections: [wire.Connection.max_awaited]*wire.Connection = undefined;
-    for (lanes, connections[0..lanes.len]) |lane, *connection| connection.* = &lane.state.connection;
-    while (true) {
-        for (lanes, 0..) |lane, index| {
-            const arrived = lane.answered() catch |err| return .{ .lane = index, .failure = err };
-            if (arrived) return .{ .lane = index, .failure = null };
-        }
-        wire.Connection.awaitAnyReadable(connections[0..lanes.len], null) catch {};
-    }
 }
 
 pub fn sendPass(self: *Mysql) Failure!void {
@@ -1199,24 +1173,6 @@ pub fn noteCohort(self: *Mysql, name: []const u8, members: usize, before: metric
     }
 }
 
-pub fn noteSet(self: *Mysql, width: usize, wall_ns: u64) void {
-    if (metrics.enabled) self.state.counters.sets.drove(width, wall_ns);
-}
-
-pub fn notePages(self: *Mysql, joined: usize, fallbacks: usize) void {
-    if (metrics.enabled) {
-        self.state.counters.sets.page_joined += joined;
-        self.state.counters.sets.page_fallbacks += fallbacks;
-    }
-}
-
-pub fn noteAdmissions(self: *Mysql, joined: usize, fallbacks: usize) void {
-    if (metrics.enabled) {
-        self.state.counters.sets.admit_joined += joined;
-        self.state.counters.sets.admit_fallbacks += fallbacks;
-    }
-}
-
 pub fn notePass(self: *Mysql, widths: std.enums.EnumArray(metrics.Width, usize)) void {
     if (metrics.enabled) self.state.counters.passed(widths);
 }
@@ -1550,7 +1506,7 @@ test "MySQL content query shape counts causes independently of wire sends" {
     try std.testing.expectEqual(@as(u64, 0), state.testing_shape.identity_passes);
 }
 
-test "MySQL awaitAny reports a lane already settled before it reads any other lane" {
+test "MySQL dispatch returns before reading a sibling when one pass has settled" {
     const settled = try createState(null, std.testing.io);
     defer destroyState(settled);
     const waiting = try createState(null, std.testing.io);
@@ -1559,7 +1515,7 @@ test "MySQL awaitAny reports a lane already settled before it reads any other la
     var first: Mysql = .{ .state = settled };
     var second: Mysql = .{ .state = waiting };
     const settled_lanes = [_]*Mysql{ &first, &second };
-    try std.testing.expectEqual(Settled{ .lane = 0, .failure = null }, awaitAny(&settled_lanes));
+    awaitDispatch(&settled_lanes, .{});
 }
 
 test {

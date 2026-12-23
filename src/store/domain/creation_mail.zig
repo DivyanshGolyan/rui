@@ -57,15 +57,27 @@ const Handles = struct {
     }
 };
 
+const core = @import("../Store.zig");
 pub const Hook = struct {
+    installation: ?struct { id: u64, callback: union(enum) { none, creation: core.Store.CreationCommitted, message: struct { callback: core.Store.MessageCommitted, from_peer: bool } } } = null,
+
     abort: bool = false,
     projection: ?*command_reply.CreationConfiguration = null,
     result: ?commands.CreationResult = null,
-    admission: ?u64 = null,
     state: *State = undefined,
 
+    pub fn announced(self: *const Hook, envelope: *const mail.Envelope) ?core.Announcement {
+        const installed = self.installation orelse return null;
+        if (envelope.kind != .create or installed.id != envelope.address.id or envelope.gone or self.abort) return null;
+        const target = &envelope.address.pair.to.ref;
+        return switch (installed.callback) {
+            .none => null,
+            .creation => |cb| .{ .creation = .{ .callback = cb, .session = target } },
+            .message => |m| .{ .message = .{ .callback = m.callback, .admission = .{ .session = target, .admission_id = self.state.installed.?, .from_peer = m.from_peer } } },
+        };
+    }
+
     pub fn committed(self: *Hook, count: usize) void {
-        self.admission = if (count == 0) null else self.state.installed;
         self.result = if (count == 0) null else self.state.result;
         const result = self.result orelse return;
         if (result == .configure or result == .message) {

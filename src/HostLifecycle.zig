@@ -190,13 +190,14 @@ test "a Host is confirmed only by the same identity and start time, and a refusa
 const check_worker = @import("connection_check_worker.zig");
 pub const DraftCheckOutcome = check_worker.Outcome;
 
-pub fn checkDraftConnection(init: std.process.Init, directory: []const u8, name: @import("connection.zig").Name, change: host_start.ConnectionChange, cancellation: *const client.Cancellation, failure: *start_report.Failure) !DraftCheckOutcome {
+pub fn checkDraftConnection(init: std.process.Init, directory: []const u8, name: @import("connection.zig").Name, change: host_start.ConnectionChange, find: bool, cancellation: *const client.Cancellation, failure: *start_report.Failure) !DraftCheckOutcome {
     try process.check(cancellation);
     var wiping: secret_value.WipingAllocator = .{ .backing = init.gpa };
     var memory: std.heap.ArenaAllocator = .init(wiping.allocator());
     defer memory.deinit();
-    const draft = try host_start.prepareDraftConnection(init, memory.allocator(), directory, name, change, failure);
+    var draft = try host_start.prepareDraftConnection(init, memory.allocator(), directory, name, change, failure);
     const scope = try proveDraftCheckContext(init, directory, draft.credential_env_name, cancellation);
+    draft.input.find = find;
     const outcome = try check_worker.launch(init, draft.input, &cancellation.stopped);
     try process.check(cancellation);
     if (!scope.stillSelected(init, directory)) return error.ConnectionCheckScopeChanged;
@@ -397,20 +398,20 @@ fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
     };
 }
 
-fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, context: process.Context) !ActivationOutcome {
+fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, checked: settings_handoff.Digest, context: process.Context) !ActivationOutcome {
     const until = nowNanos(init.io) + @import("HostStartupWait.zig").readiness_ns;
     const argv = try arguments(allocator, executable, plan.sources.request, .status);
     defer allocator.free(argv);
     while (nowNanos(init.io) < until) {
-        if (try verifyPass(init, allocator, plan, argv, version, context, until)) |outcome| return outcome;
+        if (try verifyPass(init, allocator, plan, argv, version, checked, context, until)) |outcome| return outcome;
         _ = try sleepToward(init.io, until);
     }
     return .{ .unconfirmed = .verifying };
 }
 
-fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, argv: []const []const u8, version: candidate.Version, context: process.Context, until: i96) !?ActivationOutcome {
+fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, argv: []const []const u8, version: candidate.Version, checked: settings_handoff.Digest, context: process.Context, until: i96) !?ActivationOutcome {
     const directory = plan.sources.request.dir;
-    var probe: activation.Probe = .{ .stopped = .{
+    var probe: activation.Probe = .{ .checked = checked, .stopped = .{
         .instance = plan.observed.facts.instance,
         .store = plan.observed.facts.store.slice(),
     } };
@@ -450,7 +451,10 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
             .own => probe.own = own: {
                 own = client.hostStatus(init.io, .{ .selected = directory }, null);
                 break :own switch (own) {
-                    .ready => |*ready| .{ .ready = .{ .instance = ready.instance, .store = ready.store.slice() } },
+                    .ready => |*ready| .{ .ready = .{
+                        .identity = .{ .instance = ready.instance, .store = ready.store.slice() },
+                        .settings_digest = ready.settings_digest,
+                    } },
                     .incompatible => .incompatible,
                     .fenced, .unavailable, .owned_unavailable, .access_failure => .unavailable,
                 };
@@ -566,7 +570,7 @@ const ActivationDriver = struct {
             },
             .verify => {
                 Progress.send(self.progress, .verifying);
-                facts.proof = try verify(self.init, self.private, plan, self.executable, self.version, self.context);
+                facts.proof = try verify(self.init, self.private, plan, self.executable, self.version, facts.check.?.ok, self.context);
             },
             .done => unreachable,
         }

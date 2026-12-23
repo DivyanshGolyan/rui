@@ -733,7 +733,7 @@ SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integra
                             "read-image-integration", "settings-integration",
                             "skills-integration", "bash-recovery-integration", "renderer-contracts-selftest",
                             "direct-pty", "direct-pty-controls", "input-equivalence", "screen-emulator",
-                            "peer-integration"})
+                            "peer-integration", "codex-h2-integration"})
 
 
 def setup_requirements(targets, *, compile_only=False):

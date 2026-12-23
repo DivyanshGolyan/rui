@@ -160,15 +160,15 @@ pub const ExpireOne = struct {
 
 const offered = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT action.action_id,action.app_wait_ms AS wait_ms,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms AS record_wait_ms," ++
+    .sql = "SELECT @ordered action.action_id,action.app_wait_ms AS wait_ms,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms AS record_wait_ms," ++
         "description.digest AS description,input_schema.digest AS input_schema " ++
-        "FROM action_operation action " ++
-        "JOIN session s ON s.session_ref=action.session_ref " ++
+        "FROM session s @sqlite_index(app_lane) CROSS JOIN action_operation action @index(action_operation_open) ON action.session_ref=s.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
         action.callOfferJoinsSql("operation") ++ "AND " ++ action.offered_name_sql ++ " AND tool.owner='app' " ++
         content.Field.join("description", "tool.description_content_id") ++ content.Field.join("input_schema", "tool.input_schema_content_id") ++
-        "WHERE s.app_lane=?1 AND action.app_wait_until>?2 AND " ++ action.ready_sql ++ " " ++
+        "WHERE s.app_lane=?1 " ++
+        "AND action.app_wait_until>?2 AND " ++ action.ready_sql ++ " " ++
         "ORDER BY action.action_id",
     .Args = struct { lane: []const u8, now_ms: u64 },
     .Row = struct {

@@ -58,11 +58,13 @@ pub const EffectTag = enum {
     }
 };
 
+const Ready = struct { instance: protocol.InstanceId, pid: c_int, settings_matched: bool };
+
 pub const Outcome = union(enum) {
     not_needed,
     superseded,
-    already_ready: struct { instance: protocol.InstanceId, pid: c_int },
-    ready: struct { instance: protocol.InstanceId, pid: c_int },
+    already_ready: Ready,
+    ready: Ready,
     client_incompatible: c_int,
     unsupported: Unsupported,
     replacement_observed,
@@ -134,14 +136,16 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
     for (wanted) |row| try std.testing.expectEqual(row.expected, startHandoverWanted(row.incompatible, row.frozen));
     const instance: protocol.InstanceId = @splat(7);
     const cause = try protocol.Bounded(64).from("TestCause");
-    const Row = struct { selected: Selected, step: StartStep };
+    const Row = struct { selected: Selected, step: StartStep, fresh: bool = false, matching: bool = false };
     const observation: Selected = .{ .failed = .of(.observation, error.OutOfMemory) };
     const selection: Selected = .{ .failed = .of(.selection, error.NoVerifiedRelease) };
     const rows = [_]Row{
-        .{ .selected = .{ .outcome = .not_needed }, .step = .attach },
+        .{ .selected = .{ .outcome = .not_needed }, .step = .attach, .fresh = true },
         .{ .selected = .{ .outcome = .superseded }, .step = .attach },
-        .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach },
-        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1 } } }, .step = .attach },
+        .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1, .settings_matched = false } } }, .step = .attach },
+        .{ .selected = .{ .outcome = .{ .already_ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .matching = true },
+        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1, .settings_matched = false } } }, .step = .attach },
+        .{ .selected = .{ .outcome = .{ .ready = .{ .instance = instance, .pid = 1, .settings_matched = true } } }, .step = .attach, .matching = true },
         .{ .selected = .{ .outcome = .{ .unsupported = .of(.not_start_eligible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .unsupported = .of(.inaccessible) } }, .step = .keep_incompatible },
         .{ .selected = .{ .outcome = .{ .target_unusable = .checking } }, .step = .keep_incompatible },
@@ -159,6 +163,10 @@ test "SH-132 an ordinary start hands over only an incompatible start and attache
     var seen: [std.meta.tags(std.meta.Tag(Outcome)).len]bool = @splat(false);
     for (rows) |row| {
         try std.testing.expectEqual(row.step, startStep(row.selected));
+        const attachment = row.selected.attachment();
+        try std.testing.expectEqual(row.fresh, attachment == .fresh);
+        try std.testing.expectEqual(row.matching, attachment == .instance);
+        if (row.matching) try std.testing.expectEqual(instance, attachment.instance);
         if (row.selected == .outcome) seen[@backingInt(std.meta.activeTag(row.selected.outcome))] = true;
     }
     for (seen) |covered| try std.testing.expect(covered);
@@ -194,7 +202,7 @@ pub fn eligibility(seen: Seen) Eligibility {
 
 pub const Reading = enum { unreadable, changed, same };
 
-pub const Running = @FieldType(Outcome, "already_ready");
+pub const Running = struct { instance: protocol.InstanceId, pid: c_int };
 
 pub const Same = struct { running: Running, settings: ?settings_handoff.Digest };
 
@@ -302,7 +310,7 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
     if (same) running = switch (facts.current orelse return .confirm_current) {
         .unreadable => return .{ .done = .{ .unconfirmed = .verifying } },
         .changed => return .{ .done = .replacement_observed },
-        .same => |value| if (value.settings == null) return .{ .done = .{ .already_ready = value.running } } else value,
+        .same => |value| if (value.settings == null) return .{ .done = .{ .already_ready = .{ .instance = value.running.instance, .pid = value.running.pid, .settings_matched = false } } } else value,
     };
     if (!(facts.sources orelse return .reconstruct_sources)) return .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
     const checked: settings_handoff.Digest = switch (facts.check orelse return .check_target) {
@@ -312,7 +320,7 @@ pub fn next(facts: Facts, cancelled: bool) Effect {
         .untyped, .bad_frame => return .{ .done = .{ .unsupported = .of(.target_capability) } },
         .ok => |digest| digest,
     };
-    if (running) |same_host| if (std.mem.eql(u8, &same_host.settings.?, &checked)) return .{ .done = .{ .already_ready = same_host.running } };
+    if (running) |same_host| if (std.mem.eql(u8, &same_host.settings.?, &checked)) return .{ .done = .{ .already_ready = .{ .instance = same_host.running.instance, .pid = same_host.running.pid, .settings_matched = true } } };
     if (cancelled and facts.before_stop == null) return .{ .done = .cancelled };
     switch (facts.before_stop orelse return .reobserve) {
         .unreadable => return .{ .done = .{ .unconfirmed = .stopping } },
@@ -350,6 +358,7 @@ pub const Identity = struct {
 
 pub const Probe = struct {
     stopped: Identity,
+    checked: settings_handoff.Digest,
     before: ?bool = null,
     status: ?union(enum) {
         unavailable,
@@ -358,7 +367,11 @@ pub const Probe = struct {
     } = null,
     after: ?bool = null,
     version: ?union(enum) { unknown, order: std.math.Order } = null,
-    own: ?union(enum) { unavailable, incompatible, ready: Identity } = null,
+    own: ?union(enum) {
+        unavailable,
+        incompatible,
+        ready: struct { identity: Identity, settings_digest: ?settings_handoff.Digest },
+    } = null,
     final: ?union(enum) { differs, same: c_int } = null,
 };
 
@@ -386,13 +399,19 @@ pub fn verdict(probe: Probe) Verdict {
     switch (own) {
         .unavailable => return .again,
         .incompatible => {},
-        .ready => |identity| if (!identity.eql(answered)) return .again,
+        .ready => |ready| if (!ready.identity.eql(answered)) return .again,
     }
     const pid = switch (probe.final orelse return .{ .read = .final }) {
         .differs => return .again,
         .same => |value| value,
     };
-    return .{ .done = if (own == .incompatible) .{ .client_incompatible = pid } else .{ .ready = .{ .instance = answered.instance, .pid = pid } } };
+    if (own == .incompatible) return .{ .done = .{ .client_incompatible = pid } };
+    const digest = own.ready.settings_digest;
+    return .{ .done = .{ .ready = .{
+        .instance = answered.instance,
+        .pid = pid,
+        .settings_matched = digest != null and std.mem.eql(u8, &digest.?, &probe.checked),
+    } } };
 }
 
 pub const Process = struct { pid: c_int, started: u64 };
@@ -467,7 +486,7 @@ pub fn words(outcome: Outcome) []const u8 {
     return switch (outcome) {
         .not_needed => "no longer running",
         .superseded => "newer build already running",
-        .already_ready => "already on selected build",
+        .already_ready => |running| if (running.settings_matched) "already on selected build" else "settings not verified",
         .ready => "restarted",
         .client_incompatible => "restarted; client incompatible",
         .unsupported => |held| switch (held.limitation) {
@@ -554,11 +573,20 @@ pub const EntryFailure = struct {
 pub const Selected = union(enum) {
     outcome: Outcome,
     failed: EntryFailure,
+
+    pub fn attachment(self: Selected) union(enum) { refused, fresh, instance: protocol.InstanceId } {
+        if (self == .failed) return .refused;
+        return switch (self.outcome) {
+            .ready, .already_ready => |host| if (host.settings_matched) .{ .instance = host.instance } else .refused,
+            .not_needed => .fresh,
+            else => .refused,
+        };
+    }
 };
 
 pub fn selectedWords(selected: Selected) []const u8 {
     return switch (selected) {
-        .outcome => |outcome| words(outcome),
+        .outcome => |outcome| if (outcome == .ready and !outcome.ready.settings_matched) "settings not verified" else words(outcome),
         .failed => |failure| switch (failure.stage) {
             .discovery => "sources unreadable",
             .observation => "observation failed",
@@ -643,8 +671,8 @@ const sh60 = struct {
     const rows = [_]Row{
         .{ .outcome = .not_needed, .category = .skipped, .guides = false, .safe = true },
         .{ .outcome = .superseded, .category = .skipped, .guides = false, .safe = true },
-        .{ .outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 42 } }, .category = .current, .guides = false, .safe = true },
-        .{ .outcome = .{ .ready = .{ .instance = @splat(2), .pid = 43 } }, .category = .restarted, .guides = false, .safe = true },
+        .{ .outcome = .{ .already_ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = false } }, .category = .current, .guides = false, .safe = true },
+        .{ .outcome = .{ .ready = .{ .instance = @splat(2), .pid = 43, .settings_matched = true } }, .category = .restarted, .guides = false, .safe = true },
         .{ .outcome = .{ .client_incompatible = 44 }, .category = .restarted, .guides = false, .safe = false },
         .{ .outcome = .{ .unsupported = .of(.inaccessible) }, .category = .skipped, .guides = true, .safe = true },
         .{ .outcome = .{ .unsupported = .of(.incompatible) }, .category = .skipped, .guides = true, .safe = true },
@@ -745,7 +773,7 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
         };
     }
 
-    const ready: Outcome = .{ .ready = .{ .instance = @splat(1), .pid = 42 } };
+    const ready: Outcome = .{ .ready = .{ .instance = @splat(1), .pid = 42, .settings_matched = true } };
     const unrelated: Line = .{ .place = .other, .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } };
     for ([_]@FieldType(Line, "place"){ .own, .unverified_store, .unlocated }) |place| {
         const concern: Line = .{ .place = place, .state = .{ .failed = sh60.entry_failure } };
@@ -792,7 +820,7 @@ test "SH-69 every outcome counts once and only the client's own Store decides it
             .{ .place = .own, .state = .{ .outcome = ready } },
             .{ .place = .own, .state = .{ .outcome = .{ .client_incompatible = 7 } } },
             .{ .place = .other, .state = .{ .outcome = .{ .unsupported = .of(.application_owned) } } },
-            .{ .place = .other, .state = .{ .outcome = .{ .already_ready = .{ .instance = @splat(3), .pid = 9 } } } },
+            .{ .place = .other, .state = .{ .outcome = .{ .already_ready = .{ .instance = @splat(3), .pid = 9, .settings_matched = false } } } },
         }, .restarted = 2, .current = 1, .skipped = 1, .guidance = .other_stores, .own = .{ .outcome = ready }, .safe = true },
         .{ .lines = &.{
             .{ .place = .own, .state = .{ .failed = sh60.entry_failure } },
@@ -934,7 +962,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                     if (same) running_same = switch (current orelse break :expected .confirm_current) {
                         .unreadable => break :expected .{ .done = .{ .unconfirmed = .verifying } },
                         .changed => break :expected .{ .done = .replacement_observed },
-                        .same => |value| if (value.settings == null) break :expected .{ .done = .{ .already_ready = value.running } } else value,
+                        .same => |value| if (value.settings == null) break :expected .{ .done = .{ .already_ready = .{ .instance = value.running.instance, .pid = value.running.pid, .settings_matched = false } } } else value,
                     };
                     if (!(sources orelse break :expected .reconstruct_sources)) break :expected .{ .done = .{ .unsupported = .of(.configuration_unavailable) } };
                     const checked_digest: settings_handoff.Digest = switch (check orelse break :expected .check_target) {
@@ -945,7 +973,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
                         .ok => |digest| digest,
                     };
                     if (running_same) |value| if (value.settings) |settings| {
-                        if (std.mem.eql(u8, &settings, &checked_digest)) break :expected .{ .done = .{ .already_ready = value.running } };
+                        if (std.mem.eql(u8, &settings, &checked_digest)) break :expected .{ .done = .{ .already_ready = .{ .instance = value.running.instance, .pid = value.running.pid, .settings_matched = true } } };
                     };
                     if (cancelled and before_stop == null) break :expected .{ .done = .cancelled };
                     switch (before_stop orelse break :expected .reobserve) {
@@ -990,7 +1018,7 @@ test "SH-24 a stop is asked for only after every check before it holds" {
 }
 
 test "SH-81 after the stop every ending names a stage" {
-    const proofs = [_]?Outcome{ null, .{ .ready = .{ .instance = fixture.running.instance, .pid = fixture.running.pid } }, .{ .client_incompatible = 9 }, .replacement_observed, .{ .unconfirmed = .verifying } };
+    const proofs = [_]?Outcome{ null, .{ .ready = .{ .instance = fixture.running.instance, .pid = fixture.running.pid, .settings_matched = true } }, .{ .client_incompatible = 9 }, .replacement_observed, .{ .unconfirmed = .verifying } };
     const starts = [_]?fixture.Start{ null, .unavailable, .{ .refused = fixture.refusal }, .untyped, .started };
     var count: usize = 0;
     for ([_]fixture.Stop{ .failed, .instance_changed, .done }) |stop| for (fixture.flags) |retired| for (starts) |start| for (proofs) |proof| {
@@ -1037,12 +1065,17 @@ test "SH-80 only complete proof makes a replacement ready" {
     const other_store: Identity = .{ .instance = replacement.instance, .store = "other-store" };
     const statuses = [_]?Status{ null, .unavailable, .unanswered, .{ .answered = replacement }, .{ .answered = old_instance }, .{ .answered = other_store } };
     const versions = [_]?Version{ null, .unknown, .{ .order = .lt }, .{ .order = .eq }, .{ .order = .gt } };
-    const owns = [_]?Own{ null, .unavailable, .incompatible, .{ .ready = replacement }, .{ .ready = old_instance }, .{ .ready = other_store } };
+    const matching: Own = .{ .ready = .{ .identity = replacement, .settings_digest = fixture.digest } };
+    var different = matching;
+    different.ready.settings_digest.?[31] ^= 1;
+    const missing: Own = .{ .ready = .{ .identity = replacement, .settings_digest = null } };
+    const previous: Own = .{ .ready = .{ .identity = old_instance, .settings_digest = fixture.digest } };
+    const owns = [_]?Own{ null, .unavailable, .incompatible, matching, different, missing, previous, .{ .ready = .{ .identity = other_store, .settings_digest = fixture.digest } } };
     const finals = [_]?Final{ null, .differs, .{ .same = 77 } };
     var proven: usize = 0;
     var count: usize = 0;
     for (fixture.flags) |before| for (statuses) |status| for (fixture.flags) |after| for (versions) |version| for (owns) |own| for (finals) |final| {
-        const probe: Probe = .{ .stopped = stopped, .before = before, .status = status, .after = after, .version = version, .own = own, .final = final };
+        const probe: Probe = .{ .stopped = stopped, .checked = fixture.digest, .before = before, .status = status, .after = after, .version = version, .own = own, .final = final };
         const expected: Verdict = expected: {
             if (!(before orelse break :expected .{ .read = .before })) break :expected .again;
             const answered = switch (status orelse break :expected .{ .read = .status }) {
@@ -1059,12 +1092,12 @@ test "SH-80 only complete proof makes a replacement ready" {
             const agrees = switch (o) {
                 .unavailable => false,
                 .incompatible => true,
-                .ready => |identity| identity.instance[0] == 2 and std.mem.eql(u8, identity.store, "database-wire-identity"),
+                .ready => |ready| ready.identity.instance[0] == 2 and std.mem.eql(u8, ready.identity.store, "database-wire-identity"),
             };
             if (!agrees) break :expected .again;
             const f = final orelse break :expected .{ .read = .final };
             if (f == .differs) break :expected .again;
-            break :expected .{ .done = if (o == .incompatible) .{ .client_incompatible = 77 } else .{ .ready = .{ .instance = replacement.instance, .pid = 77 } } };
+            break :expected .{ .done = if (o == .incompatible) .{ .client_incompatible = 77 } else .{ .ready = .{ .instance = replacement.instance, .pid = 77, .settings_matched = std.meta.eql(o, matching) } } };
         };
         const actual = verdict(probe);
         if (!std.meta.eql(expected, actual)) {
@@ -1074,21 +1107,24 @@ test "SH-80 only complete proof makes a replacement ready" {
         const complete = before == true and status != null and status.? == .answered and status.?.answered.instance[0] == 2 and
             std.mem.eql(u8, status.?.answered.store, stopped.store) and after == true and
             version != null and version.? == .order and version.?.order == .eq and own != null and
-            (own.? == .incompatible or (own.? == .ready and own.?.ready.instance[0] == 2 and std.mem.eql(u8, own.?.ready.store, stopped.store))) and
+            (own.? == .incompatible or (own.? == .ready and own.?.ready.identity.eql(replacement))) and
             final != null and final.? == .same;
         try std.testing.expectEqual(complete, actual == .done and (actual.done == .ready or actual.done == .client_incompatible));
         proven += @intFromBool(complete);
         count += 1;
     };
     try std.testing.expectEqual(3 * statuses.len * 3 * versions.len * owns.len * finals.len, count);
-    try std.testing.expectEqual(2, proven);
+    try std.testing.expectEqual(4, proven);
 
-    const proof: Probe = .{ .stopped = stopped, .before = true, .status = .{ .answered = replacement }, .after = true, .version = .{ .order = .eq }, .own = .{ .ready = replacement }, .final = .{ .same = 8 } };
-    try std.testing.expect(std.meta.eql(Verdict{ .done = .{ .ready = .{ .instance = replacement.instance, .pid = 8 } } }, verdict(proof)));
+    const proof: Probe = .{ .stopped = stopped, .checked = fixture.digest, .before = true, .status = .{ .answered = replacement }, .after = true, .version = .{ .order = .eq }, .own = matching, .final = .{ .same = 8 } };
+    try std.testing.expect(std.meta.eql(Verdict{ .done = .{ .ready = .{ .instance = replacement.instance, .pid = 8, .settings_matched = true } } }, verdict(proof)));
+    const unmatched: Verdict = .{ .done = .{ .ready = .{ .instance = replacement.instance, .pid = 8, .settings_matched = false } } };
     for ([_]struct { probe: Probe, expected: Verdict }{
         .{ .probe = with(proof, "own", .incompatible), .expected = .{ .done = .{ .client_incompatible = 8 } } },
         .{ .probe = with(proof, "own", .unavailable), .expected = .again },
-        .{ .probe = with(proof, "own", .{ .ready = old_instance }), .expected = .again },
+        .{ .probe = with(proof, "own", previous), .expected = .again },
+        .{ .probe = with(proof, "own", different), .expected = unmatched },
+        .{ .probe = with(proof, "own", missing), .expected = unmatched },
         .{ .probe = with(proof, "status", .{ .answered = old_instance }), .expected = .{ .done = .replacement_observed } },
         .{ .probe = with(proof, "status", .{ .answered = other_store }), .expected = .{ .done = .replacement_observed } },
         .{ .probe = with(proof, "version", .{ .order = .lt }), .expected = .{ .done = .replacement_observed } },

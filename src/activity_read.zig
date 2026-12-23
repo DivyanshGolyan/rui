@@ -58,6 +58,8 @@ pub const ActivityPage = struct {
 };
 
 pub const ActivitySearch = struct {
+    pub const searchable: ActivityPage.Kinds = .initMany(&.{ .admission, .user, .assistant, .call, .tool_result, .turn_ended, .received, .instruction, .skill, .agents_md, .hosted_call });
+
     store: Bounded(store_path.max_bytes) = .{},
     session: Bounded(session_id.max_reference_bytes) = .{},
     query: Bounded(256) = .{},

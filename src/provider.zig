@@ -530,6 +530,18 @@ pub const Reactor = struct {
     pub fn launch(self: *Reactor, transfer: *Transfer) void {
         self.mutex.lockUncancelable(self.io);
         defer self.unlockWaking();
+        self.launchLocked(transfer);
+    }
+
+    pub fn submit(self: *Reactor, transfer: *Transfer, context: anytype, comptime consume: anytype) !void {
+        if (!self.mutex.tryLock()) return error.LaunchDeferred;
+        defer self.unlockWaking();
+        if (self.stopping or self.failure != null) return error.HostDispatchSuppressed;
+        try consume(context);
+        self.launchLocked(transfer);
+    }
+
+    fn launchLocked(self: *Reactor, transfer: *Transfer) void {
         if (transfer.timing) |timing| timing.begin(std.Io.Clock.awake.now(self.io));
         self.client.launch(&transfer.stream);
     }
@@ -1043,9 +1055,9 @@ pub const Transfer = struct {
         };
     }
 
-    pub fn partialResponse(self: *const Transfer) struct { file: std.Io.File, length: u64 } {
+    pub fn capturedResponse(self: *const Transfer) struct { file: std.Io.File, length: u64 } {
         std.debug.assert(self.response_owned);
-        return .{ .file = self.response.file, .length = self.stream.responseLength() };
+        return .{ .file = self.response.file, .length = if (self.response.readonly == null) self.response.length else self.stream.responseLength() };
     }
 
     pub fn requestId(self: *const Transfer) []const u8 {
@@ -1063,12 +1075,16 @@ pub const Transfer = struct {
         };
     }
 
-    pub fn observedModel(self: *const Transfer) []const u8 {
-        return self.headers.observed.get(.model);
-    }
+    const ModelHeaders = struct {
+        openai: protocol.Bounded(protocol.max_model_bytes) = .{},
+        alternate: protocol.Bounded(protocol.max_model_bytes) = .{},
+    };
 
-    pub fn observedAlternateModel(self: *const Transfer) []const u8 {
-        return self.headers.observed.get(.alternate_model);
+    pub fn modelHeaders(self: *const Transfer) ModelHeaders {
+        var headers: ModelHeaders = .{};
+        headers.openai.set(self.headers.observed.get(.model)) catch unreachable;
+        headers.alternate.set(self.headers.observed.get(.alternate_model)) catch unreachable;
+        return headers;
     }
 
     pub fn hasStructuredOutput(self: *const Transfer) bool {

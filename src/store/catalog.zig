@@ -1168,7 +1168,12 @@ const written_tables = blk: {
     };
 };
 
-pub const indexes = written_indexes ++ blk: {
+pub const indexes = mysql_indexes ++ [_]Index{
+    .{ .name = "app_lane", .table = "session", .columns = &.{"app_lane"}, .where = "app_lane IS NOT NULL" },
+    .{ .name = "interrupted_by_command_key", .table = "model_call", .columns = &.{"interrupted_by_command_key"}, .where = "interrupted_by_command_key IS NOT NULL" },
+};
+
+pub const mysql_indexes = written_indexes ++ blk: {
     @setEvalBranchQuota(20_000);
     var stamps: [tables.len * stamp_columns.len]Index = undefined;
     for (tables, 0..) |table, at| {

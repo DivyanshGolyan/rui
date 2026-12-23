@@ -17,7 +17,7 @@ pub const Options = struct {
     client: message.Client,
 };
 
-pub const Ticket = struct { generation: u64, id: u64 };
+pub const Ticket = struct { generation: u64, id: u64, index: ?usize = null };
 pub const Call = struct { name: []const u8, arguments: []const u8, caller: message.Caller };
 pub const TaskRequest = struct { method: message.Task.Method, task_id: []const u8 };
 pub const Request = union(enum) { list: ?[]const u8, subscribe_tools, call: Call, task: TaskRequest };
@@ -82,25 +82,31 @@ const Frame = struct {
 const Exchange = struct {
     id: u64,
     kind: Kind,
-    wait: union(enum) { outgoing: Frame, awaiting, completed: Completion },
+    wait: union(enum) { prepared: Frame, outgoing: Frame, awaiting, completed: Completion },
     notices: Notices = .{},
     storage: ?AnswerCapture.Storage = null,
 
-    const Change = union(enum) { sent, lost: Failure, answered: OwnedReply };
+    const Change = union(enum) { activate, sent, lost: Failure, answered: OwnedReply };
 
     fn transition(self: *Exchange, change: Change) ?Frame {
         const previous = self.wait;
         const delivery: Delivery = switch (previous) {
             .completed => return null,
+            .prepared => .unsent,
             .awaiting => .possibly_sent,
             .outgoing => |frame| if (frame.offset == 0) .unsent else .possibly_sent,
         };
         self.wait = switch (change) {
+            .activate => .{ .outgoing = previous.prepared },
             .sent => .awaiting,
             .lost => |why| .{ .completed = .{ .lost = .{ .delivery = delivery, .reason = why } } },
             .answered => |answer| .{ .completed = .{ .reply = answer } },
         };
-        return if (previous == .outgoing) previous.outgoing else null;
+        return switch (previous) {
+            .prepared => |frame| if (change == .activate) null else frame,
+            .outgoing => |frame| frame,
+            else => null,
+        };
     }
 };
 
@@ -199,7 +205,7 @@ pub fn start(gpa: Allocator, options: Options, now_ms: u64) !*Connection {
     const frame = try self.encode(null, probe);
     errdefer self.release(frame.allocation, frame.budget);
     self.child = try .start(.{ .argv = options.argv, .envp = options.envp, .cwd = options.cwd }, now_ms);
-    _ = self.insert(&self.exchanges.items[0], .discover, frame);
+    self.activate(self.insert(0, .discover, frame));
     return self;
 }
 
@@ -207,7 +213,7 @@ pub fn deinit(self: *Connection) void {
     self.child.deinit();
     for (self.exchanges.items) |*slot| {
         if (slot.*) |*exchange| switch (exchange.wait) {
-            .outgoing => |frame| self.release(frame.allocation, frame.budget),
+            .prepared, .outgoing => |frame| self.release(frame.allocation, frame.budget),
             .completed => |*completion| switch (completion.*) {
                 .reply => |*owned| owned.deinit(),
                 .lost => {},
@@ -279,13 +285,24 @@ pub fn queue(self: *Connection, request: Request) !Ticket {
 }
 
 pub fn queueWithStorage(self: *Connection, request: Request, storage: ?AnswerCapture.Storage) !Ticket {
+    const ticket = try self.prepare(request, storage);
+    self.activate(ticket);
+    return ticket;
+}
+
+pub fn activate(self: *Connection, ticket: Ticket) void {
+    const slot = self.fromTicket(ticket) orelse return;
+    if (slot.*.?.wait == .prepared) _ = slot.*.?.transition(.activate);
+}
+
+pub fn prepare(self: *Connection, request: Request, storage: ?AnswerCapture.Storage) !Ticket {
     if (self.status != .ready or !self.child.acceptsWrites()) return error.ConnectionNotReady;
     if (self.next_id > max_request_id) return error.RequestIdsExhausted;
-    const slot = for (self.exchanges.items) |*entry| {
-        if (entry.* == null) break entry;
+    const slot = for (self.exchanges.items, 0..) |entry, index| {
+        if (entry == null) break index;
     } else grow: {
         try self.exchanges.append(self.gpa, null);
-        break :grow &self.exchanges.items[self.exchanges.items.len - 1];
+        break :grow self.exchanges.items.len - 1;
     };
     const id = self.next_id;
     const ticket = switch (request) {
@@ -306,7 +323,7 @@ pub fn queueWithStorage(self: *Connection, request: Request, storage: ?AnswerCap
             }));
         },
     };
-    slot.*.?.storage = storage;
+    self.exchanges.items[slot].?.storage = storage;
     return ticket;
 }
 
@@ -344,11 +361,11 @@ fn compactLine(bytes: []u8) usize {
     return out;
 }
 
-fn insert(self: *Connection, slot: *?Exchange, kind: Kind, frame: Frame) Ticket {
+fn insert(self: *Connection, slot: usize, kind: Kind, frame: Frame) Ticket {
     const id = self.next_id;
     self.next_id += 1;
-    slot.* = .{ .id = id, .kind = kind, .wait = .{ .outgoing = frame } };
-    return .{ .generation = self.generation, .id = id };
+    self.exchanges.items[slot] = .{ .id = id, .kind = kind, .wait = .{ .prepared = frame } };
+    return .{ .generation = self.generation, .id = id, .index = slot };
 }
 
 fn reserve(self: *Connection, count: usize, budget: ?ScratchBudget) ![]u8 {
@@ -376,7 +393,11 @@ fn slotFor(self: *Connection, id: u64) ?*?Exchange {
 }
 
 fn fromTicket(self: *Connection, ticket: Ticket) ?*?Exchange {
-    return if (ticket.generation == self.generation) self.slotFor(ticket.id) else null;
+    if (ticket.generation != self.generation) return null;
+    const index = ticket.index orelse return self.slotFor(ticket.id);
+    if (index >= self.exchanges.items.len) return null;
+    const slot = &self.exchanges.items[index];
+    return if (slot.* != null and slot.*.?.id == ticket.id) slot else null;
 }
 
 const Output = union(enum) { cancel, exchange: usize };
@@ -406,6 +427,7 @@ pub fn advanceCall(self: *Connection, ticket: Ticket, now_ms: u64) WriteProgress
     const exchange = &slot.*.?;
     if (exchange.kind != .call) return .ended;
     switch (exchange.wait) {
+        .prepared => return .blocked,
         .awaiting => return .sent,
         .completed => return .ended,
         .outgoing => {},
@@ -473,6 +495,7 @@ pub fn cancel(self: *Connection, ticket: Ticket, now_ms: u64) void {
     const exchange = &slot.*.?;
     switch (exchange.wait) {
         .completed => {},
+        .prepared => self.lose(exchange, .cancelled),
         .outgoing => |frame| {
             if (frame.offset == 0) self.lose(exchange, .cancelled) else self.retire(.partial_cancel, now_ms);
         },

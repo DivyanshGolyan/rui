@@ -75,47 +75,61 @@ pub const Posts = struct {
     }
 };
 
-const pairs = rsql.Read(.{
-    .sql = "SELECT target_ref,sender_ref FROM session_mail @index(session_mail_target) " ++
-        "WHERE delivered IS NULL AND target_ref>=?1 AND (target_ref>?1 OR sender_ref>?2) ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
-    .Args = struct { target: Ref, sender: Ref },
-    .Row = struct { target_ref: Ref, sender_ref: Ref },
-    .cardinality = .{ .at_most = width },
-});
+pub const Discover = Discovery(false);
+pub const DiscoverHome = Discovery(true);
 
-pub const Discover = struct {
-    pub const rounds = transition.rounds(.{ .page = .{.always} });
-    pub const round_budget = 1;
-    pub const commit: transition.Commit = .none;
-    pub const begin: ?rounds.At = null;
-    pub const Input = ?ready.Key;
-    pub const Result = struct { keys: [width]ready.Key = undefined, len: usize = 0, after: ?ready.Key = null };
-    pub const Ordinary = error{};
+fn Discovery(comptime directed: bool) type {
+    const columns = "target_ref,sender_ref,outbox_id" ++ (if (directed) ",kind" else "");
+    const pairs = rsql.Read(.{
+        .compound = true,
+        .loop_debt = true,
+        .sql = "WITH remaining AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
+            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 ORDER BY sender_ref,outbox_id LIMIT 16)," ++
+            "later AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
+            "WHERE delivered IS NULL AND target_ref>?1 ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
+            "page AS (SELECT " ++ columns ++ " FROM remaining UNION ALL SELECT " ++ columns ++ " FROM later) " ++
+            "SELECT target_ref,sender_ref" ++ (if (directed) ",kind" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
+        .Args = struct { target: Ref, sender: Ref },
+        .Row = if (directed) struct { target_ref: Ref, sender_ref: Ref, kind: mail.Kind } else struct { target_ref: Ref, sender_ref: Ref },
+        .cardinality = .{ .at_most = width },
+    });
 
-    input: Input,
-    rows: pairs.Result = .{},
+    return struct {
+        const Self = @This();
+        pub const rounds = transition.rounds(.{ .page = .{.always} });
+        pub const round_budget = 1;
+        pub const commit: transition.Commit = .none;
+        pub const begin: ?rounds.At = null;
+        pub const Input = ?ready.Key;
+        pub const Result = struct { keys: [width]ready.Key = undefined, creating: if (directed) [width]bool else void = undefined, len: usize = 0, after: ?ready.Key = null };
+        pub const Ordinary = error{};
 
-    pub fn step(self: *Discover, r: *transition.Round(Discover), ran: ?rounds.At) !transition.Next(Discover) {
-        if (ran == null) {
-            const cursor = self.input;
-            r.read(pairs, .{
-                .target = if (cursor) |key| refOf(key.target) else .{},
-                .sender = if (cursor) |key| refOf(key.sender) else .{},
-            }, &self.rows);
-            return .{ .round = .page };
+        input: Input,
+        rows: pairs.Result = .{},
+
+        pub fn step(self: *Self, r: *transition.Round(Self), ran: ?rounds.At) !transition.Next(Self) {
+            if (ran == null) {
+                const cursor = self.input;
+                r.read(pairs, .{
+                    .target = if (cursor) |key| refOf(key.target) else .{},
+                    .sender = if (cursor) |key| refOf(key.sender) else .{},
+                }, &self.rows);
+                return .{ .round = .page };
+            }
+            var result: Result = .{};
+            for (self.rows.slice()) |*row| {
+                if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) return error.CorruptStore;
+                const key: ready.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
+                if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
+                if (directed) result.creating[result.len] = row.kind == .create;
+                result.keys[result.len] = key;
+                result.len += 1;
+            }
+            if (self.rows.len == width) result.after = result.keys[result.len - 1];
+            return .{ .done = result };
         }
-        var result: Result = .{};
-        for (self.rows.slice()) |*row| {
-            if (!session_id.valid(row.target_ref.slice()) or !session_id.valid(row.sender_ref.slice())) return error.CorruptStore;
-            const key: ready.Key = .{ .sender = row.sender_ref.bytes, .target = row.target_ref.bytes };
-            if (result.len > 0 and std.meta.eql(result.keys[result.len - 1], key)) continue;
-            result.keys[result.len] = key;
-            result.len += 1;
-        }
-        if (self.rows.len == width) result.after = result.keys[result.len - 1];
-        return .{ .done = result };
-    }
-};
+    };
+}
 
 const heads = rsql.Read(.{
     .sql = "SELECT k.slot,m.sender_birth,m.target_birth,m.outbox_id,m.kind,m.inline_value," ++ content.Field.columns("c", "m.content_id") ++
@@ -203,10 +217,18 @@ fn verdictFor(row: *const heads.Row, envelope: Envelope) mail.Verdict {
 }
 
 pub fn preview(a: anytype, keys: []const ready.Key, work: *Scratch, out: []?Preview) !void {
+    queuePreview(a, keys, work);
+    try a.run();
+    try finishPreview(keys, work, out);
+}
+
+pub fn queuePreview(a: anytype, keys: []const ready.Key, work: *Scratch) void {
     work.* = .{};
     for (keys, 0..) |key, slot| work.keys.add(.{ .slot = slot, .sender = refOf(key.sender), .session = key.target });
     a.read(heads, work.keys.args(), &work.rows);
-    try a.run();
+}
+
+pub fn finishPreview(keys: []const ready.Key, work: *Scratch, out: []?Preview) !void {
     for (work.rows.slice()) |*row| {
         if (row.slot >= keys.len or out[row.slot] != null) return error.CorruptStore;
         const envelope = try Envelope.read(row, keys[row.slot]);
@@ -364,7 +386,10 @@ pub fn Receive(comptime Hook: type) type {
 
         pub fn announced(self: *const Self) ?@import("../Store.zig").Announcement {
             const work = self.input.scratch;
-            for (work.effects[0..work.count]) |*effect| if (effect.kind == .stop) return .control;
+            for (work.effects[0..work.count]) |*effect| {
+                if (effect.kind == .stop) return .control;
+                if (comptime @hasDecl(Hook, "announced")) return self.input.hook.announced(effect);
+            }
             return null;
         }
 
@@ -376,7 +401,7 @@ pub fn Receive(comptime Hook: type) type {
 }
 
 const mark_delivered = rsql.Write(.{
-    .sql = "UPDATE session_mail SET delivered=1 FROM @rows(?1) r WHERE session_mail.outbox_id=r.id AND session_mail.sender_ref=r.session AND session_mail.sender_birth=r.birth AND session_mail.target_ref=r.target AND session_mail.target_birth=r.target_birth AND session_mail.delivered IS NULL",
+    .sql = "UPDATE session_mail SET delivered=1 FROM @each(?1) r WHERE session_mail.outbox_id=r.id AND session_mail.sender_ref=r.session AND session_mail.sender_birth=r.birth AND session_mail.target_ref=r.target AND session_mail.target_birth=r.target_birth AND session_mail.delivered IS NULL",
     .Args = rsql.RowList(struct { session: Id, birth: u64, target: Ref, target_birth: u64, id: u64 }),
     .expect = .{ .at_most = width },
 });

@@ -19,7 +19,7 @@ const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig
 
 const test_hooks = @import("builtin").is_test or @import("build_options").test_pauses;
 
-const labels: action_attempt.Labels = .{
+pub const labels: action_attempt.Labels = .{
     .admission = "pull request watch admission",
     .custody = "pull request watch custody",
     .stop = "pull request watch stop",
@@ -36,11 +36,48 @@ pub const Limits = struct {
 
 const step_ms = 30_000;
 
+const Publication = struct {
+    const State = enum(u8) { idle, pending, closed };
+    state: std.atomic.Value(State) = .init(.idle),
+    done: std.Io.Event = .unset,
+    key: []const u8 = undefined,
+    bytes: []const u8 = undefined,
+    receipt: action_publication.Published = undefined,
+
+    fn submit(self: *Publication, worker: *Worker, key: []const u8, bytes: []const u8) action_publication.Published {
+        self.done.reset();
+        self.key = key;
+        self.bytes = bytes;
+        if (self.state.cmpxchgStrong(.idle, .pending, .release, .monotonic) != null) return .fenced;
+        worker.wake.wakeDispatch();
+        self.done.waitUncancelable(worker.io);
+        return self.receipt;
+    }
+
+    pub fn pending(self: *Publication) bool {
+        return self.state.load(.acquire) == .pending;
+    }
+
+    pub fn answer(self: *Publication, io: std.Io, receipt: action_publication.Published) void {
+        std.debug.assert(self.pending());
+        self.receipt = receipt;
+        self.state.store(.idle, .release);
+        self.done.set(io);
+    }
+
+    fn close(self: *Publication, io: std.Io) void {
+        if (self.state.swap(.closed, .acq_rel) == .pending) {
+            self.receipt = .fenced;
+            self.done.set(io);
+        }
+    }
+};
+
 const Worker = struct {
     io: std.Io,
     allocator: std.mem.Allocator = std.heap.page_allocator,
     wake: *server_host.Lifecycle,
-    publisher: action_publication.Publisher,
+    publisher: union(enum) { direct: action_publication.Publisher, home: *Publication },
     scratch: *retention.Queue,
     reports: u64 = 0,
     environment: ?*const std.process.Environ.Map,
@@ -104,7 +141,10 @@ const Worker = struct {
         const id = try std.fmt.bufPrint(&key, "change-{d}", .{self.reports + 1});
         while (!self.expired()) {
             if (self.cancel.load(.acquire)) return error.Cancelled;
-            const receipt = self.publisher.publish(id, bytes);
+            const receipt = switch (self.publisher) {
+                .direct => |publisher| publisher.publish(id, bytes),
+                .home => |loan| loan.submit(self, id, bytes),
+            };
             switch (receipt) {
                 .delivered, .held => {
                     self.reports += 1;
@@ -287,7 +327,9 @@ const Setup = struct {
     origin: if (test_hooks) ?[]const u8 else void,
 };
 
-const Active = struct {
+pub const Active = struct {
+    loan: Publication = .{},
+    failure_text: [128]u8 = undefined,
     attempt: action_attempt.Attempt = undefined,
     store: *store.Store = undefined,
     sender: @FieldType(store.ActionExecutionInput, "sender_handle") = undefined,
@@ -319,21 +361,40 @@ const Active = struct {
         try self.store.readActionExecutionInput(.github_pr_watch, self.attempt.binding, &input);
         self.sender = input.sender_handle;
         const arguments = try self.readArguments(&input);
+        try self.start(parts, results, setup, arguments, input.timeout_ms, null);
+    }
+
+    pub fn startLocal(self: *Active, results: tool_result.Results, calls: *const Calls, input: *const store.ActionExecutionInput, bytes: []const u8, ticket: store.Ticket) !?action_attempt.Resolution {
+        self.sender = input.sender_handle;
+        self.start(self.attempt.parts, results, calls.setup(), try .from(bytes), input.timeout_ms, ticket) catch |err| return if (err == error.LaunchDeferred) err else self.startFailure(err) orelse return err;
+        return null;
+    }
+
+    pub fn publish(self: *Active, unit: *store.LaneUnit) !bool {
+        if (!self.loan.pending()) return false;
+        return unit.submit(.{ .publish = .{ .session = self.attempt.binding.session, .handle = self.sender.slice(), .key = self.loan.key, .bytes = self.loan.bytes } });
+    }
+
+    pub fn published(self: *Active, io: std.Io, receipt: action_publication.Published) void {
+        self.loan.answer(io, receipt);
+    }
+
+    fn start(self: *Active, parts: action_attempt.Parts, results: tool_result.Results, setup: Setup, arguments: Bounded(arguments_api.max_bytes), timeout_ms: u64, ticket: ?store.Ticket) !void {
         const now = std.Io.Clock.Timestamp.now(results.io, .awake);
         self.worker = .{
             .io = results.io,
             .wake = parts.lifecycle,
             .scratch = results.retention,
-            .publisher = self.attempt.publisher(self.sender.slice()),
+            .publisher = if (ticket != null) .{ .home = &self.loan } else .{ .direct = self.attempt.publisher(self.sender.slice()) },
             .environment = setup.environment,
             .gh = setup.gh,
             .request = arguments,
             .seed = self.action(),
             .second_ms = setup.limits.second_ms,
-            .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(input.timeout_ms)), .clock = .awake }),
+            .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(timeout_ms)), .clock = .awake }),
             .origin = setup.origin,
         };
-        switch (self.attempt.launch(.effect, now, self, spawn)) {
+        switch (self.attempt.launchDurable(.effect, now, ticket, self, spawn)) {
             .started => {},
             .authority, .handoff => |err| return err,
         }
@@ -359,20 +420,15 @@ const Active = struct {
         return .from(bytes[0..length]);
     }
 
-    fn settleText(self: *Active, code: store.ActionResolutionCode, text: []const u8) void {
-        _ = self.attempt.settle(.{ .text = .{ .code = code, .text = text } });
-    }
+    pub const stopped: action_attempt.Resolution = .{ .text = .{ .code = .cancelled, .text = tool_record.Runner.github_pr_watch.stoppedText(false, "") } };
 
-    fn failStart(self: *Active, err: anyerror) void {
-        switch (result_fault.storeFailure(self.store.isFenced(), err)) {
-            .fence => _ = self.attempt.settle(.{ .fence = .{ .phase = "pull request watch start", .fault = .{ .store = err } } }),
-            .unsettled => {},
-            .stopped => self.settleText(.cancelled, tool_record.Runner.github_pr_watch.stoppedText(false, "")),
-            .unproven => {
-                var buffer: [128]u8 = undefined;
-                self.settleText(.failed, std.fmt.bufPrint(&buffer, "Pull request watch failed to start: {s}.", .{@errorName(err)}) catch unreachable);
-            },
-        }
+    fn startFailure(self: *Active, err: anyerror) ?action_attempt.Resolution {
+        return switch (result_fault.storeFailure(self.store.isFenced(), err)) {
+            .fence => .{ .fence = .{ .phase = "pull request watch start", .fault = .{ .store = err } } },
+            .unsettled => null,
+            .stopped => stopped,
+            .unproven => .{ .text = .{ .code = .failed, .text = std.fmt.bufPrint(&self.failure_text, "Pull request watch failed to start: {s}.", .{@errorName(err)}) catch unreachable } },
+        };
     }
 
     const Step = enum { running, settled, fenced };
@@ -383,35 +439,37 @@ const Active = struct {
                 self.worker.requestCancel();
                 return .fenced;
             },
-            .stopped => {
-                self.stopping = true;
-                self.worker.requestCancel();
-            },
+            .stopped => self.stop(),
             .running => {},
         };
+        _ = self.attempt.settle(self.finished() orelse return .running);
+        return .settled;
+    }
+
+    pub fn stop(self: *Active) void {
+        self.stopping = true;
+        self.cancel();
+    }
+
+    pub fn finished(self: *Active) ?action_attempt.Resolution {
         const ended = self.worker.state();
-        if (ended == .running) return .running;
-        if (self.stopping) {
-            self.settleText(.cancelled, tool_record.Runner.github_pr_watch.stoppedText(false, ""));
-            return .settled;
-        }
-        switch (ended) {
+        if (ended == .running) return null;
+        if (self.stopping) return stopped;
+        return switch (ended) {
             .running => unreachable,
-            .cancelled => return .running,
-            .finished => |finished| {
-                self.settleText(finished.code, finished.text);
-                return .settled;
-            },
-        }
+            .cancelled => null,
+            .finished => |end| .{ .text = .{ .code = end.code, .text = end.text } },
+        };
     }
 
     fn cancel(self: *Active) void {
         self.worker.requestCancel();
     }
 
-    fn destroy(self: *Active, results: tool_result.Results) void {
+    pub fn destroy(self: *Active, results: tool_result.Results) void {
         if (self.thread) |thread| {
             self.cancel();
+            self.loan.close(results.io);
             thread.join();
         }
         const closing = self.attempt.close();
@@ -434,6 +492,15 @@ pub const Calls = struct {
         };
     }
 
+    fn setup(self: *const Calls) Setup {
+        return .{
+            .environment = self.environment,
+            .gh = self.gh,
+            .limits = self.limits,
+            .origin = if (test_hooks) self.origin else {},
+        };
+    }
+
     pub fn any(self: *const Calls) bool {
         return self.tracked.any();
     }
@@ -448,13 +515,8 @@ pub const Calls = struct {
             .active => |active| active,
             .answer => |answer| return answer,
         };
-        active.begin(parts, results, .{
-            .environment = self.environment,
-            .gh = self.gh,
-            .limits = self.limits,
-            .origin = if (test_hooks) self.origin else {},
-        }) catch |err| {
-            active.failStart(err);
+        active.begin(parts, results, self.setup()) catch |err| {
+            if (active.startFailure(err)) |resolution| _ = active.attempt.settle(resolution);
             active.destroy(results);
             return .admitted;
         };
@@ -949,4 +1011,43 @@ test "GitHub Action releases scratch after a refused baseline without publicatio
     const parsed = try expectOutcome(result, "failed", "resource_exhausted");
     defer parsed.deinit();
     try std.testing.expectEqual(0, result.values.len);
+}
+
+test "hosted home returns each watch receipt and closes a pending publication on shutdown" {
+    if (!os.supported) return error.SkipZigTest;
+    const poll = @import("test_poll");
+    const io = std.testing.io;
+    var lifecycle: server_host.Lifecycle = .init(io, undefined, false, null, null);
+    var loan: Publication = .{};
+    var worker: Worker = .{
+        .io = io,
+        .wake = &lifecycle,
+        .scratch = undefined,
+        .publisher = .{ .home = &loan },
+        .environment = null,
+        .gh = "gh",
+        .request = .{},
+        .deadline = poll.after(io, .fromSeconds(10)),
+        .origin = null,
+    };
+    const Producer = struct {
+        fn publish(w: *Worker, answers: *[2]anyerror!bool) void {
+            for (answers) |*answer| answer.* = w.publish("change");
+        }
+    };
+    var answers: [2]anyerror!bool = undefined;
+    {
+        const thread = try signal_stack.spawn(.{}, Producer.publish, .{ &worker, &answers });
+        defer thread.join();
+        defer loan.close(io);
+        try poll.waitUntil(io, worker.deadline, &loan, Publication.pending);
+        try std.testing.expectEqualStrings("change-1", loan.key);
+        try std.testing.expectEqualStrings("change", loan.bytes);
+        loan.answer(io, .{ .held = .{ .action_id = 1, .ordinal = 1, .admission_id = null, .replayed = false } });
+        try poll.waitUntil(io, worker.deadline, &loan, Publication.pending);
+        try std.testing.expectEqualStrings("change-2", loan.key);
+    }
+    try std.testing.expect(try answers[0]);
+    try std.testing.expectError(error.Cancelled, answers[1]);
+    try std.testing.expectEqual(1, worker.reports);
 }

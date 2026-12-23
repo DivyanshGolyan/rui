@@ -281,9 +281,9 @@ test "SH-50 restart all reports every activation outcome and limitation with exi
     const identity = .{ .instance = @as([16]u8, @splat(1)), .pid = @as(c_int, 42) };
     const Case = struct { outcome: activation.Outcome, text: []const u8, result: Result };
     const cases = [_]Case{
-        .{ .outcome = .{ .ready = .{ .instance = identity.instance, .pid = identity.pid } }, .text = "restarted on 0.1.2", .result = .restarted },
+        .{ .outcome = .{ .ready = .{ .instance = identity.instance, .pid = identity.pid, .settings_matched = true } }, .text = "restarted on 0.1.2", .result = .restarted },
         .{ .outcome = .{ .client_incompatible = identity.pid }, .text = "restarted on 0.1.2; different Host protocol; inspect with the selected Rui client", .result = .restarted },
-        .{ .outcome = .{ .already_ready = .{ .instance = identity.instance, .pid = identity.pid } }, .text = "already on 0.1.2", .result = .current },
+        .{ .outcome = .{ .already_ready = .{ .instance = identity.instance, .pid = identity.pid, .settings_matched = false } }, .text = "already on 0.1.2", .result = .current },
         .{ .outcome = .superseded, .text = "left running: newer than 0.1.2; no downgrade", .result = .skipped },
         .{ .outcome = .not_needed, .text = "no longer running; no Host started", .result = .skipped },
         .{ .outcome = .replacement_observed, .text = "failed at verifying: a replacement Host was observed; inspect with its owning client, then retry", .result = .failed },
@@ -302,9 +302,9 @@ test "SH-50 restart all reports every activation outcome and limitation with exi
         covered.insert(std.meta.activeTag(case.outcome));
     }
     const without_version = [_]struct { outcome: activation.Outcome, text: []const u8, result: Result }{
-        .{ .outcome = .{ .ready = .{ .instance = identity.instance, .pid = identity.pid } }, .text = "restarted", .result = .restarted },
+        .{ .outcome = .{ .ready = .{ .instance = identity.instance, .pid = identity.pid, .settings_matched = true } }, .text = "restarted", .result = .restarted },
         .{ .outcome = .{ .client_incompatible = identity.pid }, .text = "restarted with a different Host protocol; inspect with the selected Rui client", .result = .restarted },
-        .{ .outcome = .{ .already_ready = .{ .instance = identity.instance, .pid = identity.pid } }, .text = "already on the selected build", .result = .current },
+        .{ .outcome = .{ .already_ready = .{ .instance = identity.instance, .pid = identity.pid, .settings_matched = false } }, .text = "already on the selected build", .result = .current },
         .{ .outcome = .superseded, .text = "left running: newer than the selected build; no downgrade", .result = .skipped },
     };
     for (without_version) |case| {

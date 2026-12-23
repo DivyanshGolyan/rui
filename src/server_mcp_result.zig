@@ -128,6 +128,10 @@ pub noinline fn complete(results: tool_result.Results, settler: anytype, profile
         return;
     };
     defer result.destroy();
+    materialize(settler, result, ended);
+}
+
+pub fn materialize(settler: anytype, result: *tool_result.Result, ended: result_text.Ended) void {
     const rendered = renderResult(result, ended);
     const code = switch (rendered) {
         .failed => |failure| {
