@@ -574,12 +574,11 @@ pub fn committed(self: *Self) bool {
 pub const FileEdit = struct {
     config: SettingsFile,
     name: connection.Name,
-    revision: ?host.SavedRevision,
 };
 
 pub fn fileEdit(self: *const Self) ?FileEdit {
     if (self.file != .opening) return null;
-    return .{ .config = self.backend.file.?, .name = self.file.opening, .revision = if (self.form.target()) |target| target.revision else null };
+    return .{ .config = self.backend.file.?, .name = self.file.opening };
 }
 
 pub fn showFile(self: *Self, notice: ?[]const u8) void {

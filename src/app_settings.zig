@@ -822,7 +822,6 @@ fn reloadFile(self: *Self, notice: ?[]const u8) void {
     self.updateConnections(.{ .saved = saved });
     for (saved.slice()) |item| {
         if (!item.name.eql(name)) continue;
-        if (edit.revision) |version| if (std.mem.eql(u8, &version, &item.revision)) return;
         var detail = host_settings.inspectSavedConnection(config.init, config.store, name, config.init.gpa, &failure) catch return self.unloadedFile("Could not reload the connection.");
         defer if (detail) |*read| read.deinit(config.init.gpa);
         self.closeConnectionEditor();
@@ -3138,6 +3137,40 @@ test "a saved draft whose settings file cannot be reloaded leaves its form, so i
         try std.testing.expectEqual(null, page.connection_editor);
         try std.testing.expectEqualStrings("Could not reload Host settings.", page.connection_notice.?);
     };
+}
+
+test "a reopened connection shows its file, even when the file returned to the first revision" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try tmp.dir.createDirPathOpen(std.testing.io, "host-dir", .{ .permissions = .fromMode(0o700) });
+    defer host.close(std.testing.io);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try host.realPath(std.testing.io, &buffer)];
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &env, .preopens = .empty };
+    var failure: Failure = undefined;
+    const name = connection.Name.parse("work").?;
+    _ = try host_settings.editSavedConnection(init, dir, name, .{ .add = .{ .label = "Work", .base_url = "http://localhost:8700/v1", .credential = .keyless } }, &failure);
+    const saved = (try host_settings.inspectSavedConnections(init, dir, &failure)).slice()[0];
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+    var page: Self = .{ .backend = backend };
+    page.openConnectionEditor(.{ .edit = .{
+        .target = .{ .name = name, .label = saved.label, .revision = saved.revision },
+        .base_url = try .from("http://localhost:8700/v1"),
+    } });
+    defer page.closeConnectionEditor();
+    const form = page.connection_editor.?;
+    form.backend.file = .{ .init = init, .home = dir, .store = dir, .clipboard = &.{} };
+    try std.testing.expectEqual(null, form.label.set("Draft", 5));
+    form.file = .{ .opening = name };
+    page.backend.?.edit_connections.?.file = form.backend.file;
+    page.reloadFile(null);
+    try std.testing.expectEqualStrings("Work", page.connection_editor.?.label.text());
 }
 
 test "a saved connection change restarts the Host so it is usable right away; anything else leaves the Host alone" {
