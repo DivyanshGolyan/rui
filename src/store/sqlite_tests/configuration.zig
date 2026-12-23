@@ -46,7 +46,7 @@ test "a fresh Store creates a Session with instructions, an output schema and th
 
 test "a request that finds its Session damaged answers SessionDamaged, saves nothing and leaves other Sessions working" {
     const sql = store_testing.sqlite_only;
-    const Kind = enum { stop, pin, retry, archive, configure, saved_key_replay, read, activity_read, history_import };
+    const Kind = enum { stop, pin, retry, archive, configure, saved_key_replay, read, activity_read, history_import, content_read, search_candidate };
     for (std.enums.values(Kind)) |kind| {
         errdefer std.debug.print("request {t}\n", .{kind});
         var tmp = std.testing.tmpDir(.{});
@@ -60,6 +60,11 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
         edit.configuration.label.state = .value;
         try edit.configuration.label.value.set("new");
         if (kind == .saved_key_replay) try std.testing.expect(try storage.configure(&edit, .{}) == .accepted);
+        if (kind == .search_candidate) {
+            try store_testing.submitTestMessage(&storage, &tmp, "searched", "searched", bad.slice(), "quartz");
+            while (try storage.catchUpCorpus()) {}
+            try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{bad.slice()});
+        }
         const table = if (kind == .saved_key_replay) "session_revision" else "session_state";
         try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_state WHERE session_ref=?1 AND ?2<>'session_revision'", .{ bad.slice(), table });
         try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_revision WHERE session_ref=?1 AND ?2='session_revision'", .{ bad.slice(), table });
@@ -76,12 +81,19 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
                 try std.testing.expectError(error.SessionDamaged, storage.activityPage(&.{ .session = bad, .kinds = .initOne(.turn_ended) }, &page));
             },
             .history_import => try std.testing.expectError(error.SessionDamaged, storage.beginHistoryImport(bad.slice(), .{ .system = "codex", .version = "1", .id = "x" }, 1, .{})),
+            .content_read => try std.testing.expectError(error.SessionDamaged, storage.openSessionContent(storage.bind(), .{ .digest = @splat(0), .length = 1 })),
+            .search_candidate => {
+                const out = try std.testing.allocator.create(@import("../../session_search.zig").Page);
+                defer std.testing.allocator.destroy(out);
+                try storage.searchSessions(&.{ .start = .{ .query = try .from("quartz"), .kinds = .initOne(.user) } }, out);
+                try std.testing.expect(out.status == .ready and out.count == 0);
+            },
         }
         try std.testing.expect(!storage.isFenced());
         try std.testing.expectEqual(commands, try sql.queryU64(&storage, "SELECT count(*) FROM command", .{}));
         try std.testing.expect(storage.stopSession(&.{ .session = good, .key = try .from("healthy") }, .{}) == .accepted);
         var unknown: wire_request.ConfigureCommand = .{};
-        try unknown.session.set("ffffffffffffffffffffffffffffffff");
+        try unknown.session.set("ffffff");
         try std.testing.expect(storage.stopSession(&.{ .session = unknown.session, .key = try .from("unknown") }, .{}).rejected.code == .unknown_session);
     }
 }

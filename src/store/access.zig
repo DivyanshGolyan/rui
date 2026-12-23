@@ -1232,6 +1232,7 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
 
         pub fn sendCommit(a: *Self, writes: *WritePass(Error), survey: *store_core.SurveyPass, follow: anytype) void {
             comptime std.debug.assert(transacts or mode == .single);
+            a.lane.database_failed = true;
             if (comptime @import("builtin").is_test) a.lane.host.testing_content_work.rounds += 1;
             if (comptime mode == .single) if (a.failure == null and a.queued != 1)
                 @panic("a single Access commits exactly one write");
@@ -1778,7 +1779,7 @@ pub fn runAs(a: anytype, comptime failed: anytype) (RunError(@TypeOf(a.*)) || @T
 pub fn runNamed(a: anytype, comptime named: anytype, comptime otherwise: anytype) (RunError(@TypeOf(a.*)) || NamedErrors(named) || @TypeOf(otherwise))!void {
     a.run() catch |err| {
         if (err != error.StatementFailed) return err;
-        a.lane.statement_failed = true;
+        a.lane.database_failed = true;
         return failedName(a, named) orelse otherwise;
     };
 }

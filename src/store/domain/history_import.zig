@@ -121,7 +121,7 @@ fn SessionFacts() type {
         .sql = "SELECT " ++ rsql.session_head_columns ++ "," ++
             "(EXISTS(SELECT 1 FROM admission a WHERE a.session_ref=s.session_ref) OR " ++ @import("session_obligation.zig").hasChildrenSql() ++ ") AS has_input," ++
             "(SELECT COALESCE(MAX(import_id),0)+1 FROM session) AS next_import_id " ++
-            "FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
+            "FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
         .Args = struct { session: []const u8 },
         .Row = ImportSession,
         .cardinality = .optional,

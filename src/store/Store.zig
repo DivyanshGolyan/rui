@@ -1731,10 +1731,7 @@ pub const Store = struct {
     pub const message_denial = "declined: a new message arrived; ask again if still needed";
 
     pub fn declineForMessage(self: *Store, command: *const command_input.PermissionDecisionCommand, faults: Faults) PermissionDecisionReply {
-        const reply = self.permissionDecision(command, message_denial, faults);
-        if (reply != .session_damaged) return reply;
-        _ = @errorName(fence(self, error.CorruptStore));
-        return .infrastructure_failure;
+        return self.permissionDecision(command, message_denial, faults);
     }
 
     fn permissionDecision(self: *Store, command: *const command_input.PermissionDecisionCommand, reason: ?[]const u8, faults: Faults) PermissionDecisionReply {
@@ -5002,7 +4999,7 @@ pub const Lane = struct {
         lane.unit = null;
     }
 
-    statement_failed: bool = false,
+    database_failed: bool = false,
     host: *Store,
     index: u8,
     count: u8 = 1,
@@ -5715,6 +5712,7 @@ pub const Entry = struct {
         const Result = @TypeOf(result);
         return result catch |err| {
             rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
+            if (faults.before_commit) self.lane.database_failed = true;
             return self.finishSessionRead(Expected, request, @as(Result, err));
         };
     }
@@ -5728,7 +5726,7 @@ pub const Entry = struct {
     pub fn finishSessionRead(self: Entry, comptime Expected: type, request: []const u8, result: anytype) SessionRead(@TypeOf(result)) {
         const Result = @TypeOf(result);
         if (result) |value| return value else |err| {
-            if (!self.lane.statement_failed and sessionDamaged(Expected, err)) {
+            if (!self.lane.database_failed and sessionDamaged(Expected, err)) {
                 stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ request, @errorName(err) });
                 return error.SessionDamaged;
             }
@@ -5805,7 +5803,7 @@ pub fn enter(lane: *Lane, trace: EntryTrace) error{StoreFenced}!Entry {
         break :borrowed off;
     } else std.debug.assert(self.queue().owned());
     lane.shard.touched = .{};
-    lane.statement_failed = false;
+    lane.database_failed = false;
     lane.ready.entering();
     if (@import("builtin").is_test) {
         lane.hand_edits.entering(lane.engine.totalChanges(), &lane.ready);

@@ -493,7 +493,7 @@ pub fn Run(comptime T: type) type {
     return struct {
         const Self = @This();
         pub const Error = ErrorsOf(T.step) || T.rounds.Error || store_access.Failure || GuardsOf(T) || Commits || Declines;
-        pub const Answer = (Error || error{StoreFenced} || if (T.commit == .none) error{SessionDamaged} else error{CanonicalRollbackFailed})!T.Result;
+        pub const Answer = (Error || error{ StoreFenced, SessionDamaged } || if (T.commit == .none) error{} else error{CanonicalRollbackFailed})!T.Result;
 
         const Window = struct { at: T.rounds.At, content_id: u64, offset: u64, destination: []u8 };
         const Waiting = union(enum) {

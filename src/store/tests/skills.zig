@@ -118,7 +118,7 @@ test "skills start_agent posts a frozen request and imports six distinct content
     }.run);
 }
 
-test "skills catalog provenance fences readSkills and reload, answers SessionDamaged to history and the full report without fencing, and a catalog or instruction a database team deleted reads as empty or unavailable" {
+test "skills catalog provenance damage answers SessionDamaged without fencing, and a catalog or instruction a database team deleted reads as empty or unavailable" {
     try store_testing.forEachEngine(struct {
         const skills = @import("../../skills.zig");
         const Corruption = enum { detached, private_metadata, private_instruction, deleted_metadata, deleted_instruction };
@@ -181,7 +181,7 @@ test "skills catalog provenance fences readSkills and reload, answers SessionDam
                 },
                 .private_metadata, .private_instruction => {
                     switch (consumer) {
-                        .skills => try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice())),
+                        .skills => try std.testing.expectError(error.SessionDamaged, storage.readSkills(arena.allocator(), session.slice())),
                         .history => {
                             try std.testing.expectError(error.SessionDamaged, scan(&storage, binding));
                             try std.testing.expect(!storage.isFenced());
@@ -189,14 +189,11 @@ test "skills catalog provenance fences readSkills and reload, answers SessionDam
                         .full_report => {
                             try std.testing.expectError(error.SessionDamaged, testingSessionReportWithProfile(&storage, &tmp, session.slice(), 1024 * 1024, .full));
                             try std.testing.expect(!storage.isFenced());
-                            try std.testing.expectError(error.CorruptStore, storage.readSkills(arena.allocator(), session.slice()));
+                            try std.testing.expectError(error.SessionDamaged, storage.readSkills(arena.allocator(), session.slice()));
                         },
-                        .reload => try std.testing.expect(try reload(&storage, &arena, session) != .accepted),
+                        .reload => try std.testing.expect(try reload(&storage, &arena, session) == .session_damaged),
                     }
-                    if (consumer != .history) {
-                        try std.testing.expect(storage.isFenced());
-                        try std.testing.expectError(error.StoreFenced, storage.readSkills(arena.allocator(), session.slice()));
-                    }
+                    try std.testing.expect(!storage.isFenced());
                 },
                 .deleted_metadata, .deleted_instruction => {
                     const metadata_gone = corruption == .deleted_metadata;

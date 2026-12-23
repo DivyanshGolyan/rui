@@ -660,7 +660,7 @@ pub const CurrentPage = struct {
     pub fn receive(self: *CurrentPage, a: anytype, loan: anytype) !bool {
         loan.receiveAnswer() catch |err| {
             if (err != error.StatementFailed or self.stage == .settings) return err;
-            a.lane.statement_failed = true;
+            a.lane.database_failed = true;
             return store_access.failedName(a, current_failures) orelse error.CorruptStore;
         };
         const facts = &self.scratch.facts;
