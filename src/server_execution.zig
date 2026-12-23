@@ -2123,7 +2123,7 @@ const NativeTurn = struct {
         const shared = self.run.shared;
         switch (shared.store.backgroundAction(.{ .live_action = .{ .session = binding.session, .action_id = binding.action_id } }, shared.probes.storeFaults(.action_result))) {
             .accepted, .rejected => return true,
-            .conflict => shared.lifecycle.fenceDispatch(phase, error.ActionPromotionFailed),
+            .conflict, .session_damaged => shared.lifecycle.fenceDispatch(phase, error.ActionPromotionFailed),
             .infrastructure_failure => self.run.storeFailure(phase, error.CanonicalStoreFailure),
         }
         return false;
