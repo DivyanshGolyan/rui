@@ -89,12 +89,13 @@ Each run has its own directory, `<seed>-<number>`, under `--out`, and `score.jso
 - `samples.ndjson`: memory, CPU and pressure once a second.
 - `adapter.log` and `loadgen.log`.
 
-Each level line shows the agent count, average CPU use out of 4 vCPUs and peak harness memory out of the selected limit.
+Each level line shows the agent count, then average CPU use and peak memory of the harness, the agents' commands and the client that sends it messages, each on its own.
+An `embedded` harness, such as the library Pi Durable, runs inside that client, so its line shows the two as `harness+client`.
 `counter_interval_s` is the time between counter samples. It can exceed the model call window (`window_s`) because the generator writes the ledger before the last sample.
-`vcpus_used` and `disk_write_bytes_per_s` divide CPU seconds and bytes written by `counter_interval_s`.
+`vcpus_used`, `vcpus_by_group` and `disk_write_bytes_per_s` divide CPU seconds and bytes written by `counter_interval_s`.
 `cpu_ms_per_call` divides CPU milliseconds per second by `calls_per_s`, the number of completed calls divided by `window_s`.
 With no completed calls, CPU use still appears and CPU time per call is `null`.
-`memory.harness_bytes` includes the adapter and excludes agent commands and the file cache.
+`memory.harness_bytes` excludes the adapter, agent commands and the file cache. For an `embedded` harness it includes the adapter.
 When the cgroup has no `io.stat`, disk writes are `null` and the line omits the rate.
 
 A level that fails ends the run. A generator that was late has the level measured once more.
@@ -121,6 +122,7 @@ Make `harnesses/<name>/` with:
 | Key | Value |
 | --- | --- |
 | `name` | The harness name. |
+| `embedded` | `true` if the harness runs inside the adapter's process, `false` if it runs in its own. It decides which memory is the harness's. |
 | `version_command` | Command that prints the harness's version. |
 | `adapter` | Command that starts the adapter. `--config FILE` is added to it. |
 | `build` | `[command, directory]` that builds the adapter into `{adapter}`, or `null`. |

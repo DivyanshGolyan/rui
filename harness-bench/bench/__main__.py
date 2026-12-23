@@ -77,9 +77,10 @@ def main(argv=None):
         options = dict(settings=dict(args.set), state_root=args.state_root, bin_dir=args.bin_dir, keep=args.keep,
                        timing=times, size=args.size)
         if args.command == 'run':
-            name = run.load_manifest(args.harness, options['settings'])['name']
+            manifest = run.load_manifest(args.harness, options['settings'])
             result = run.run(args.harness, args.levels, args.seed, args.box, args.out,
-                             say=lambda level: print(report.level_line(name, args.seed, level, args.size), flush=True),
+                             say=lambda level: print(report.level_line(
+                                 manifest['name'], args.seed, level, args.size, manifest['embedded']), flush=True),
                              **options)
             print(report.run_line(result, args.size))
             return {'pass': 0, 'fail': 1, 'invalid': 3}[result['outcome']]

@@ -63,8 +63,10 @@ Results therefore show every level, and say whether the order changes at 95% and
 For every harness we publish its score, the first rule it broke, version, settings and how it saves conversations.
 For each agent count we publish the raw records, added delay, CPU time per model call, memory per agent and the following measures of server use.
 
-- Average CPU use out of 4 vCPUs, including the agents' commands.
-- Peak memory used by the harness and adapter out of the server’s memory limit, excluding the agents' commands and the files Linux caches. A page that several processes share is counted once.
+- Average CPU use of the harness alone, then of the agents' commands and of our adapter, out of 4 vCPUs.
+- Peak memory of the harness alone, then of the commands and of our adapter, out of the server's memory limit. The files Linux caches are left out, and a page that several processes share is counted once.
+- A harness that is a library runs inside our adapter, so its numbers include the adapter and say so.
+- The model stand-in runs on other CPUs with its own memory, so none of these numbers include it.
 - Disk writes in bytes per second when the operating system reports them for the harness's cgroup.
 
 Crash and power-loss safety are described from each harness's documentation and marked as not tested.
