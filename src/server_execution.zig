@@ -1320,7 +1320,7 @@ const Home = struct {
     fn pace(home: *const Home, busy: bool, can_start: bool, now_ns: u64) server_mcp.Pace {
         const relist = home.relist;
         const listing = if (relist) |owner| owner.listing() else false;
-        return server_mcp.Pace.plan(busy, listing, can_start and home.link.unit.idle(), if (relist) |owner| owner.wakeAt() else null, now_ns / std.time.ns_per_ms);
+        return server_mcp.Pace.plan(busy, listing, can_start and home.link.unit.lane.available(), if (relist) |owner| owner.wakeAt() else null, now_ns / std.time.ns_per_ms);
     }
 
     fn pickCore(home: *Home, native: *NativeTurn) !bool {
@@ -1782,7 +1782,7 @@ fn drainHomes(native: *NativeTurn, homes: []Home) void {
                     run.shared.lifecycle.fenceDispatch("lane shutdown", err);
                 };
             }
-            while (unit.idle()) {
+            while (sweep.canFinish(unit)) {
                 const decision = unit.drainFailure() catch |err| {
                     run.shared.lifecycle.fenceDispatch("terminal shutdown", err);
                     break;
@@ -1931,7 +1931,7 @@ fn dispatchHomes(native: *NativeTurn, homes: []Home, schedule: anytype) !void {
             const home = &active[index];
             if (native.executionEnding() or lifecycle.stopping()) return;
             if (run.shared.store.isFenced()) return error.StoreFenced;
-            if (home.link.unit.idle()) {
+            if (home.link.unit.lane.available()) {
                 const before = run.slots.freeSlots();
                 sweep.note(try home.start(native, deadline.observed));
                 credit.spent(index, active.len, before, run.slots.freeSlots());

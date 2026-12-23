@@ -2,7 +2,6 @@ const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
 const content_value = @import("../../content_value.zig");
-const access = @import("../access.zig");
 const rsql = @import("../rsql.zig");
 const content = @import("content.zig");
 const parts = @import("content_parts.zig");
@@ -41,65 +40,99 @@ comptime {
     if (@sizeOf(Reader) > 512 or @sizeOf(Progress) > 512) @compileError("public part traversal must keep Host stack storage bounded");
 }
 
-pub fn step(a: anytype, reader: *Reader) !Progress {
-    switch (reader.phase) {
-        .resolve => {
-            reader.value = try resolve(a, reader.session.slice(), reader.owner);
-            reader.cursor.?.value.init(reader.value);
-            reader.phase = .parts;
-            return .pending;
-        },
-        .parts => return switch (try reader.cursor.?.value.step(a)) {
-            .raw => .pending,
-            .rows => blk: {
-                try access.runAs(a, error.CorruptStore);
-                break :blk .pending;
-            },
-            .certified => .{ .certified = .{ .identity = reader.value.reference.parts, .owner = reader.owner } },
-            .part => |part| .{ .part = .{ .ordinal = part.ordinal, .kind = part.kind, .reference = part.reference } },
-            .done => blk: {
-                reader.deinit();
-                break :blk .done;
-            },
-        },
-        .done => return .done,
+pub const Reading = struct {
+    session: []const u8,
+    owner: content_value.Owner,
+    target: union(enum) {
+        list: struct { reader: *Reader, progress: Progress = .pending },
+        part: struct { ordinal: u32, start: u64, stored: content.StoredContent = undefined },
+    },
+    admission: message.Result = null,
+    action: action_read.metadata.Result = null,
+    selected: part_row.Result = null,
+    queued: bool = false,
+
+    pub fn restart(self: *Reading) void {
+        if (self.target == .list and self.target.list.reader.phase == .parts)
+            self.target.list.reader.cursor.?.value.pending = .none;
     }
-}
 
-pub fn openPart(a: anytype, session: []const u8, owner: content_value.Owner, ordinal: u32, start: u64) !content.ContentLocation {
-    const value = try resolve(a, session, owner);
-    var selected: part_row.Result = null;
-    a.read(part_row, .{ .content_id = value.content_id, .ordinal = ordinal }, &selected);
-    try access.runAs(a, error.CorruptStore);
-    const row = selected orelse return error.ContentNotFound;
-    const part = switch (try content.Field.of(row, "part")) {
-        .present => |present| present,
-        .unavailable => return error.ContentNotFound,
-    };
-    if (part.metadata.private or try input_parts.Form.decode(part.metadata.form) != .bytes) return error.CorruptStore;
-    if (start > part.metadata.byte_length) return error.RangeOutOfBounds;
-    return .{ .lane = a.lane, .content_id = @intCast(part.content_id), .reference = .{ .length = part.metadata.byte_length, .digest = part.metadata.digest } };
-}
+    pub fn step(self: *Reading, r: anytype, first: bool) !enum { rows, raw, done } {
+        if (self.target == .list) {
+            const list = &self.target.list;
+            const reader = list.reader;
+            switch (reader.phase) {
+                .done => {
+                    list.progress = .done;
+                    return .done;
+                },
+                .parts => {
+                    if (first) list.progress = switch (try reader.cursor.?.value.step(r)) {
+                        .raw => return .raw,
+                        .rows => return .rows,
+                        .certified => .{ .certified = .{ .identity = reader.value.reference.parts, .owner = reader.owner } },
+                        .part => |part| .{ .part = .{ .ordinal = part.ordinal, .kind = part.kind, .reference = part.reference } },
+                        .done => blk: {
+                            reader.deinit();
+                            break :blk .done;
+                        },
+                    };
+                    return .done;
+                },
+                .resolve => {},
+            }
+        }
+        if (first) {
+            self.queued = false;
+            if (self.owner.id() == 0 or self.owner.id() > std.math.maxInt(i64)) return error.ContentNotFound;
+            switch (self.owner) {
+                .message => |id| r.read(message, .{ .session = self.session, .admission = id }, &self.admission),
+                .action => |id| r.read(action_read.metadata, .{ .session = self.session, .action_id = id }, &self.action),
+            }
+            return .rows;
+        }
+        const value = try self.resolve();
+        switch (self.target) {
+            .list => |list| {
+                list.reader.value = value;
+                list.reader.cursor.?.value.init(value);
+                list.reader.phase = .parts;
+            },
+            .part => |*target| {
+                if (!self.queued) {
+                    r.read(part_row, .{ .content_id = value.content_id, .ordinal = target.ordinal }, &self.selected);
+                    self.queued = true;
+                    return .rows;
+                }
+                const row = self.selected orelse return error.ContentNotFound;
+                const part = switch (try content.Field.of(row, "part")) {
+                    .present => |present| present,
+                    .unavailable => return error.ContentNotFound,
+                };
+                if (part.metadata.private or try input_parts.Form.decode(part.metadata.form) != .bytes) return error.CorruptStore;
+                if (target.start > part.metadata.byte_length) return error.RangeOutOfBounds;
+                target.stored = .{ .content_id = part.content_id, .reference = .{ .length = part.metadata.byte_length, .digest = part.metadata.digest } };
+            },
+        }
+        return .done;
+    }
 
-fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content.Value {
-    if (owner.id() == 0 or owner.id() > std.math.maxInt(i64)) return error.ContentNotFound;
-    const value = switch (owner) {
-        .message => |admission| blk: {
-            var row: message.Result = null;
-            a.read(message, .{ .session = session, .admission = admission }, &row);
-            try access.runAs(a, error.CorruptStore);
-            const found = row orelse return error.ContentNotFound;
-            if (!found.consistent) return error.CorruptStore;
-            break :blk switch (try content.Field.of(found, "message")) {
-                .present => |present| if (present.metadata.private) return error.CorruptStore else try present.value(),
-                .unavailable => return error.ContentNotFound,
-            };
-        },
-        .action => |action| try (try action_read.readPublicResolution(a, session, action)).value() orelse return error.ContentNotFound,
-    };
-    if (value.reference == .bytes) return error.ContentIsText;
-    return value;
-}
+    fn resolve(self: *Reading) !content.Value {
+        const value = switch (self.owner) {
+            .message => blk: {
+                const found = self.admission orelse return error.ContentNotFound;
+                if (!found.consistent) return error.CorruptStore;
+                break :blk switch (try content.Field.of(found, "message")) {
+                    .present => |present| if (present.metadata.private) return error.CorruptStore else try present.value(),
+                    .unavailable => return error.ContentNotFound,
+                };
+            },
+            .action => try (try action_read.resolution(self.action orelse return error.ContentNotFound) orelse return error.ContentNotFound).value() orelse return error.ContentNotFound,
+        };
+        if (value.reference == .bytes) return error.ContentIsText;
+        return value;
+    }
+};
 
 const message = rsql.Read(.{
     .loop_debt = true,
