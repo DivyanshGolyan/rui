@@ -3113,12 +3113,12 @@ pub const InterruptModel = struct {
 };
 
 const permission_target_session = rsql.Read(.{
-    .sql = "SELECT f.source_ref AS source,a.session_ref AS action_session FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+    .sql = "SELECT f.source_ref AS source,a.session_ref AS action_session,s_state.next_position FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "LEFT JOIN action_operation a ON a.action_id=?2 " ++
         "LEFT JOIN session_inbox f @index(session_inbox_source) ON f.target_ref=s.session_ref AND f.kind='approval' AND f.source_id=?2 " ++
         "WHERE s.session_ref=?1",
     .Args = struct { session: []const u8, action: u64 },
-    .Row = struct { source: ?Bounded(session_id.bytes), action_session: ?Bounded(session_id.bytes) },
+    .Row = struct { source: ?Bounded(session_id.bytes), action_session: ?Bounded(session_id.bytes), next_position: u64 },
     .cardinality = .optional,
 });
 
@@ -3139,7 +3139,7 @@ pub fn queuePermissionTarget(a: anytype, command: *const command_input.Permissio
 
 const decision_action = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_at=0 OR a.background_position IS NOT NULL) AS turn_open,a.parent_operation_id,t.turn_id " ++
-        "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+        "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "JOIN model_call operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1 AND a.session_ref=?2",
     .Args = struct { action_id: u64, session: []const u8 },
     .Row = struct { session: rsql.SessionHead, authorized: bool, background: bool, stopped: bool, unresolved: bool, turn_open: bool, parent_operation_id: rsql.Positive, turn_id: rsql.Positive },
