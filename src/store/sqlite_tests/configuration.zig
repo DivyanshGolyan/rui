@@ -98,6 +98,23 @@ test "a request that finds its Session damaged answers SessionDamaged, saves not
     }
 }
 
+test "a read whose statement the database interrupts stops the Host" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSession(&storage, "victim");
+    c.sqlite3_progress_handler(storage.sqliteDatabase(), 1, struct {
+        fn interrupt(_: ?*anyopaque) callconv(.c) c_int {
+            return 1;
+        }
+    }.interrupt, null);
+    defer c.sqlite3_progress_handler(storage.sqliteDatabase(), 0, null, null);
+    if (storage.inspectSessionForTesting(session.slice())) |_| return error.TestUnexpectedResult else |err| try std.testing.expect(err != error.SessionDamaged);
+    try std.testing.expect(storage.isFenced());
+}
+
 test "a command whose write the database refuses stops the Host" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
