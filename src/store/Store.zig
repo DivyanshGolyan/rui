@@ -3866,6 +3866,14 @@ pub const Store = struct {
         }
     }
 
+    pub fn leaveDamaged(self: *Store, session: change_ring.Id, operation: []const u8) !void {
+        return self.queue().run(leaveDamagedHeld, self.bindTo(&session), .{ session, operation });
+    }
+
+    fn leaveDamagedHeld(lane: *Lane, session: change_ring.Id, operation: []const u8) !void {
+        lane.dropDamaged(session, error.SessionDamaged, operation);
+    }
+
     pub fn modelOperationKind(self: *Store, binding: AttemptBinding) !ModelOperationKind {
         return model_settlement_domain.checkAttempt(self, binding);
     }
@@ -4121,7 +4129,7 @@ pub const Store = struct {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
         var settlement: model_settlement_domain.SettleFailure = .{ .input = .{ .entry = &entry, .floor = lane.reportScratch(@import("domain/history_floor.zig").FloorSearch), .prepared = prepared, .io = self.io, .binding = binding, .failure = &failure, .disposition = &disposition } };
-        entry.finishTransaction(model_settlement_domain.SettleFailure.Ordinary, faults, transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
+        entry.finishRequest(model_settlement_domain.SettleFailure.Ordinary, faults, "model failure save", transition.run(&entry, model_settlement_domain.SettleFailure, &settlement, faults)) catch |err| {
             if (err == error.FloorPreparationRequired) return false;
             return err;
         };

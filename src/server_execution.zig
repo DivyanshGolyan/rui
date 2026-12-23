@@ -3201,7 +3201,8 @@ noinline fn runMessageDecline(run: *Run, action_id: u64, session: []const u8) ex
     switch (run.shared.store.declineForMessage(&command, run.shared.probes.storeFaults(.action_result))) {
         .accepted, .rejected, .conflict => return .admitted,
         .session_damaged => {
-            run.shared.lifecycle.fenceDispatch("Message approval decline", error.CanonicalStoreFailure);
+            run.shared.store.leaveDamaged(session[0..@sizeOf(change_ring.Id)].*, "Message approval decline") catch |err|
+                run.storeFailure("Message approval decline", err);
             return .retry_later;
         },
         .infrastructure_failure => {
@@ -5345,6 +5346,7 @@ fn settlementFailed(run: *Run, entry: *SettleEntry, err: anyerror) ModelOutcome 
         .superseded => run.shared.probes.traceOperation("model_settlement_superseded", entry.owner.binding),
         .contradictory => rejectContradictoryOutput(run, rejected, answered, err, settling.http_status),
         .ask_again => saveImmediateFailure(run, entry.owner.binding, answered.rejection("summary_called_tool", "the summary called a tool", .empty).withEvidence(answered.outputEvidence(.{ .provider = .unsupported_output }, settling.http_status, .inapplicable)), .{ .retryable = .{ .waits_ms = run.settings.limits.retry_waits_ms } }),
+        .damaged => saveImmediateFailure(run, entry.owner.binding, .{ .uncorrelated = model_adapter.preparationFailureCode(err) }, .ordinary),
         .fence => run.storeFailure("model output import", err),
     }
     return if (failure.provesModel()) .served else .none;
@@ -8783,9 +8785,10 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             try std.testing.expect(retained == null);
         }
     };
-    for ([_]enum { codec_declined, ordered_limit, damaged }{ .codec_declined, .ordered_limit, .damaged }) |case| {
+    const Case = enum { codec_declined, ordered_limit, damaged, damaged_content, damaged_save, unreadable };
+    for (std.enums.values(Case)) |case| {
         const ordered_limit = case == .ordered_limit;
-        const damaged = case == .damaged;
+        const damaged = case == .damaged or case == .damaged_content;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -8866,6 +8869,13 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             "UPDATE content SET private=1 WHERE content_id=(SELECT instructions_content_id FROM session_revision WHERE session_ref=?1)",
             .{configured.accepted.session.slice()},
         );
+        if (case == .damaged_content) try store_module.testing.exec(
+            &storage,
+            "UPDATE content SET private=0,payload=zeroblob(byte_length) WHERE content_id IN (SELECT content_id FROM conversation_entry WHERE session_ref=?1)",
+            .{configured.accepted.session.slice()},
+        );
+        if (case == .damaged_save) try store_module.testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{configured.accepted.session.slice()});
+        if (case == .unreadable) try store_module.testing.failReadsOf(&storage, "conversation_entry");
 
         var paths: platform.Paths = .{};
         try paths.scratch.set(root);
@@ -8930,12 +8940,31 @@ test "an encode failure or a damaged Session history settles unanswered and rele
             try std.testing.expect(advanceModelPreparation(&run, if (ordered_limit) &counted.reactor else null, 0, &preparation, .{ .fixed = &preparation.request }, &listings, 64, 4));
             scratch_written = scratch_written or host.scratch_used.load(.acquire) != 0;
         }
-        if (!damaged) try std.testing.expect(advances > 1 and scratch_written);
+        if (!damaged and case != .damaged_save and case != .unreadable) try std.testing.expect(advances > 1 and scratch_written);
         try std.testing.expect(retained == null);
         try std.testing.expect(!preparation.state.active and !preparation.page.active);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), execution_state.custody.occupied());
+        if (case == .unreadable) {
+            try std.testing.expect(storage.isFenced() and !host.lifecycle.launchAllowed());
+            continue;
+        }
         try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+        if (case == .damaged_content or case == .damaged_save) {
+            try std.testing.expectEqual(@as(u64, if (case == .damaged_content) 1 else 0), try store_module.testing.queryU64(
+                &storage,
+                "SELECT count(*) FROM model_call WHERE session_ref=?1 AND resolution_code='session_damaged' AND retry_due_at_ms IS NULL",
+                .{configured.accepted.session.slice()},
+            ));
+            const healthy = try store_module.testing.configureTestSession(&storage, "healthy-config");
+            try store_module.testingSubmitMessage(&storage, &tmp, "healthy-message", "healthy-key", healthy.slice(), "world");
+            var next = (try storage.admitNextModelAttempt(.{})).?;
+            const other = try next.permit.consume();
+            try std.testing.expectEqualStrings(healthy.slice(), &other.session);
+            try storage.settleModelAttemptFailure(other, .{ .uncorrelated = "provider_codec_failed" }, .ordinary, .{});
+            try std.testing.expect(!storage.isFenced() and host.lifecycle.launchAllowed());
+            continue;
+        }
         var page: @import("activity_facts.zig").Page = undefined;
         try storage.activityPage(&.{ .session = configured.accepted.session, .kinds = .initOne(.turn_ended) }, &page);
         const expected_offer: ?u64 = if (ordered_limit) null else binding.turn_id;

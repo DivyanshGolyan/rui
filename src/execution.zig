@@ -215,6 +215,7 @@ pub const SettlementFailure = enum {
     superseded,
     contradictory,
     ask_again,
+    damaged,
     fence,
 
     pub fn of(err: anyerror) SettlementFailure {
@@ -222,6 +223,7 @@ pub const SettlementFailure = enum {
             error.SupersededByControl => .superseded,
             error.InvalidProviderEnvelope => .contradictory,
             error.SummaryCalledTool => .ask_again,
+            error.SessionDamaged => .damaged,
             else => .fence,
         };
     }
@@ -235,6 +237,7 @@ test "a settlement failure names what the shell does and whether the output prov
     try std.testing.expectEqual(SettlementFailure.superseded, SettlementFailure.of(error.SupersededByControl));
     try std.testing.expectEqual(SettlementFailure.contradictory, SettlementFailure.of(error.InvalidProviderEnvelope));
     try std.testing.expectEqual(SettlementFailure.ask_again, SettlementFailure.of(error.SummaryCalledTool));
+    try std.testing.expectEqual(SettlementFailure.damaged, SettlementFailure.of(error.SessionDamaged));
     try std.testing.expectEqual(SettlementFailure.fence, SettlementFailure.of(error.OutOfMemory));
     try std.testing.expect(SettlementFailure.superseded.provesModel());
     try std.testing.expect(SettlementFailure.ask_again.provesModel());
