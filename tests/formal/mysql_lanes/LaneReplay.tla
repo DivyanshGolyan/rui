@@ -2,7 +2,7 @@
 EXTENDS Naturals
 
 (* Refine LaneRecovery.Settle for one two-member group. Each cut gets a new
-   serial. Only a saved member renews the replacement budget. *)
+   serial. Bound time to one window advance to keep the serial space finite. *)
 CONSTANTS BreakHolder, BreakReload, BreakPrefix, BreakDiscard, BreakDrain, BreakProof
 VARIABLES r, stopping
 vars == <<r, stopping>>
@@ -11,7 +11,7 @@ Init ==
     /\ stopping = FALSE
     /\ r = [phase |-> "commit", ticket |-> 1, durable |-> 0, discarded |-> {},
             uncertain |-> FALSE, seq |-> 0, saved |-> 0, consumed |-> 0, returned |-> 0,
-            attempt |-> 0, holder |-> 0, expected |-> 0]
+            attempt |-> 0, elapsed |-> FALSE, holder |-> 0, expected |-> 0]
 
 Done == r.phase \in {"done", "fenced"}
 NeedsProof == r.phase \in {"commit", "ack"} \/ r.uncertain
@@ -23,12 +23,18 @@ Finish(reason) ==
 
 Publish ==
     r' = [r EXCEPT !.uncertain = FALSE, !.saved = Target, !.consumed = Target, !.returned = Target,
-                   !.durable = r.ticket, !.attempt = 0, !.phase = IF Target = 2 THEN "done" ELSE "next"]
+                   !.durable = r.ticket, !.phase = IF Target = 2 THEN "done" ELSE "next"]
 
 (* An unanswered COMMIT may land before exclusive access returns. *)
 LoseCommit ==
     \E result \in {r.saved, Target} :
         r' = [r EXCEPT !.phase = "away", !.uncertain = TRUE, !.seq = result]
+
+WindowPasses ==
+    /\ r.phase = "away" /\ ~r.elapsed
+    /\ UNCHANGED stopping
+    /\ \E remaining \in 0..(r.attempt - 1) :
+        r' = [r EXCEPT !.elapsed = TRUE, !.attempt = remaining]
 
 Reconnect ==
     IF r.attempt = 3 THEN Finish("fenced")
@@ -72,7 +78,7 @@ LostSocket ==
     /\ IF BreakReload /\ r.phase \in {"reloadSend", "reloadRead"} THEN Finish("fenced")
        ELSE r' = [r EXCEPT !.phase = "away"]
 
-Next == Step \/ LostSocket \/ (~stopping /\ stopping' = TRUE /\ UNCHANGED r) \/ (Done /\ UNCHANGED vars)
+Next == Step \/ WindowPasses \/ LostSocket \/ (~stopping /\ stopping' = TRUE /\ UNCHANGED r) \/ (Done /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Step)
 
 KnownHolder == r.phase = "inspect" => r.holder = r.expected
@@ -83,6 +89,6 @@ TicketFinal == [][(Durable(r) \subseteq Durable(r')) /\ (r.discarded \subseteq r
 ProofBeforeDone == r.phase = "done" => ~r.uncertain /\ r.saved = r.seq
 RetryReload == [][(r.phase \in {"reloadSend", "reloadRead"} /\ ~stopping) => r'.phase # "fenced"]_vars
 StopSafe == [][(stopping /\ ~NeedsProof) => r'.phase \notin {"send", "commit"} \/ r' = r]_vars
-BoundedReplay == [][(r.saved = r'.saved) => r.attempt <= r'.attempt]_vars
+BoundedReplay == [][WindowPasses \/ r.attempt <= r'.attempt]_vars
 Drain == stopping ~> Done
 =============================================================================

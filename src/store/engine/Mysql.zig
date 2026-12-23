@@ -76,8 +76,7 @@ pub const State = struct {
     login: ?Login = null,
     target: ?wire.Connection.Login = null,
     recovery: ?Recovery = null,
-    recovery_attempts: u8 = 0,
-    read_confirmed: bool = false,
+    recent: Attempts = @splat(null),
     sending: ?struct { deadline: u64, interest: wire.Connection.Progress = .writable } = null,
     connection_id: u64 = 0,
     generation: u64 = 0,
@@ -93,6 +92,7 @@ pub const State = struct {
     replaced: bool = false,
     // MySQL: a transaction holds the undo log and row locks of everything it wrote until COMMIT.
     group_bytes: u64 = 0,
+    testing_elapsed_ns: if (is_test) u64 else void = if (is_test) 0 else {},
     testing_drop_armed: if (is_test) bool else void = if (is_test) false else {},
     testing_pause_reload: if (is_test) bool else void = if (is_test) false else {},
     testing_drop: if (is_test) enum { none, before_commit, after_commit, after_commit_answer, next_pass } else void = if (is_test) .none else {},
@@ -184,6 +184,27 @@ const Login = struct {
 };
 
 pub const reconnect_attempts = 3;
+const Attempts = [reconnect_attempts]?u64;
+const window_ns = 60 * std.time.ns_per_s;
+
+fn nextAttempt(recent: Attempts, now: u64) ?Attempts {
+    if (recent[0]) |oldest| if (now -| oldest < window_ns) return null;
+    return recent[1..].* ++ [1]?u64{now};
+}
+
+test "lane recovery limits starts in a rolling minute" {
+    var recent: Attempts = @splat(null);
+    for ([_]struct { u64, bool }{
+        .{ 0, true },              .{ 1, true },             .{ 1, true },             .{ window_ns - 1, false },
+        .{ window_ns, true },      .{ window_ns, false },    .{ window_ns + 1, true }, .{ window_ns + 1, true },
+        .{ window_ns + 1, false }, .{ 3 * window_ns, true },
+    }) |case| {
+        const decision = nextAttempt(recent, case[0]);
+        try std.testing.expectEqual(case[1], decision != null);
+        if (decision) |times| recent = times;
+    }
+}
+
 pub const ContentSink = content.ContentSink;
 pub const insert_chunk = rsql.Write(.{
     .sql = "INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(?1,?2,?3)",
@@ -726,6 +747,7 @@ fn sendMessage(self: *Mysql) Failure!void {
     if (is_test and (self.state.testing_drop == .next_pass or ((self.state.commit_result != 0 or self.state.inline_commit != .none) and
         (self.state.testing_drop == .before_commit or (self.state.testing_drop_armed and self.state.armed)))))
     {
+        if (self.state.testing_drop_armed and self.state.armed) self.state.testing_elapsed_ns += window_ns;
         self.state.testing_drop = .none;
         self.state.connection.disconnect();
     }
@@ -817,16 +839,11 @@ pub fn drain(self: *Mysql) Failure!void {
 fn awakeNs(io: std.Io) u64 {
     return @intCast(std.Io.Clock.awake.now(io).toNanoseconds());
 }
-fn confirmedWork(self: *Mysql) void {
-    self.state.recovery_attempts = 0;
-}
-
 fn committed(self: *Mysql) void {
     const s = self.state;
     s.committing = false;
     if (track_groups) s.group.committed(if (is_test) &s.testing_metrics else s.counters, if (metrics.enabled) awakeNs(s.io) else 0);
     s.commit_stood = true;
-    self.confirmedWork();
     s.endTransaction();
     s.commit_seq += 1;
     s.armed = false;
@@ -857,7 +874,6 @@ pub fn finishPass(self: *Mysql) Failure!void {
     };
     if (self.state.tail == .lost) try self.settleLostTail() else try self.check();
     if (prior) |err| return err;
-    if (self.state.entries_ended != 0 and !self.inTransaction() and !self.needsRecovery()) self.state.read_confirmed = true;
 }
 pub fn discardBatch(self: *Mysql) Failure!void {
     if (self.state.long_query) self.finishPass() catch |err| {
@@ -1305,6 +1321,7 @@ fn reclaimRequest(s: *State) mysql_open.Reclaim {
 const Recovery = struct {
     const Target = mysql_commit.Target;
     target: Target,
+    attempts: u8 = 0,
     phase: enum { backoff, login, send, answer, release, discard, reload } = .backoff,
     deadline: u64 = 0,
     interest: wire.Connection.Progress = .done,
@@ -1316,16 +1333,12 @@ const Recovery = struct {
         r.deadline = DispatchWake.afterMs(conn.deadline_ms);
     }
 
-    fn exhausted(attempts: u8) bool {
-        return attempts >= reconnect_attempts;
-    }
-
-    fn retry(r: *Recovery, attempts: u8, err: anyerror) error{OwnershipLost}!void {
+    fn retry(r: *Recovery, err: anyerror) error{OwnershipLost}!void {
         switch (err) {
             error.ConnectionLost, error.StoreConnectionLost, error.DeadlineExceeded, error.ConnectFailed => {},
             else => return error.OwnershipLost,
         }
-        if (exhausted(attempts)) return error.OwnershipLost;
+        if (r.attempts >= reconnect_attempts) return error.OwnershipLost;
         r.deadline = DispatchWake.afterMs(1000);
     }
 
@@ -1345,8 +1358,9 @@ const Recovery = struct {
         while (true) switch (r.phase) {
             .backoff => {
                 if (DispatchWake.nowNs() < r.deadline) return null;
-                if (exhausted(s.recovery_attempts)) return error.StoreConnectionLost;
-                s.recovery_attempts += 1;
+                const now = awakeNs(s.io) + if (is_test) s.testing_elapsed_ns else 0;
+                s.recent = nextAttempt(s.recent, now) orelse return error.ReconnectLimit;
+                r.attempts += 1;
                 if (comptime @TypeOf(lane) == void) {
                     if (s.target) |old| old.deinit();
                     s.target = null;
@@ -1447,7 +1461,6 @@ pub fn beginRecovery(self: *Mysql, target: Recovery.Target) void {
     std.debug.assert(s.recovery == null);
     s.connection.disconnect();
     s.sending = null;
-    s.read_confirmed = false;
     s.recovery = .{ .target = target };
 }
 
@@ -1456,14 +1469,15 @@ pub const Proof = mysql_commit.Proof;
 test "lane recovery retries only transport loss and preserves the proof target" {
     for (std.enums.values(Recovery.Target)) |target| {
         for ([_]anyerror{ error.ConnectionLost, error.DeadlineExceeded, error.StoreConnectionLost, error.ConnectFailed }) |failure| {
-            var r: Recovery = .{ .target = target };
-            try r.retry(reconnect_attempts - 1, failure);
-            try std.testing.expect(r.phase == .backoff and r.target == target);
-            try std.testing.expectError(error.OwnershipLost, r.retry(reconnect_attempts, failure));
+            var r: Recovery = .{ .target = target, .attempts = 2 };
+            try r.retry(failure);
+            try std.testing.expect(r.phase == .backoff and r.target == target and r.attempts == 2);
+            r.attempts += 1;
+            try std.testing.expectError(error.OwnershipLost, r.retry(failure));
         }
         for ([_]anyerror{ error.CorruptStore, error.StatementFailed, error.LoginRefused, error.ProtocolViolation, error.StoreLocked, error.OutOfMemory, error.PredecessorPending }) |failure| {
             var r: Recovery = .{ .target = target };
-            try std.testing.expectError(error.OwnershipLost, r.retry(0, failure));
+            try std.testing.expectError(error.OwnershipLost, r.retry(failure));
         }
     }
 }
@@ -1493,22 +1507,19 @@ test "lane recovery keeps the attempt budget across reload send and answer loss 
     const lane = try std.testing.allocator.create(Store.Lane);
     defer std.testing.allocator.destroy(lane);
     for ([_]bool{ true, false }) |sending| {
-        state.recovery = .{ .target = .discarded, .phase = .reload };
-        state.recovery_attempts = 2;
+        state.recovery = .{ .target = .discarded, .phase = .reload, .attempts = 2 };
         if (sending) state.sending = .{ .deadline = DispatchWake.afterMs(1000) };
         try std.testing.expectEqual(null, try db.stepRecovery(lane, false));
         try std.testing.expect(state.recovery.?.phase == .backoff);
-        try std.testing.expectEqual(2, state.recovery_attempts);
+        try std.testing.expectEqual(2, state.recovery.?.attempts);
         try std.testing.expectEqual(Recovery.Target.discarded, state.recovery.?.target);
         try std.testing.expectEqual(null, state.sending);
         try std.testing.expectEqual(Proof.abandoned, (try db.stepRecovery(lane, true)).?);
         try std.testing.expect(!db.needsRecovery());
     }
-    state.recovery = .{ .target = .discarded, .phase = .reload };
-    state.recovery_attempts = 1;
+    state.recovery = .{ .target = .discarded, .phase = .reload, .attempts = 1 };
     try std.testing.expectEqual(Proof.abandoned, (try db.stepRecovery(lane, true)).?);
-    state.recovery = .{ .target = .discarded, .phase = .reload };
-    state.recovery_attempts = reconnect_attempts;
+    state.recovery = .{ .target = .discarded, .phase = .reload, .attempts = reconnect_attempts };
     try std.testing.expectError(error.OwnershipLost, db.stepRecovery(lane, false));
     try std.testing.expect(!db.needsRecovery());
 }
@@ -1523,12 +1534,11 @@ test "lane shutdown keeps a proved commit and bounds an unanswered commit" {
     defer std.testing.allocator.destroy(lane);
     db.beginRecovery(.stood);
     try std.testing.expectEqual(Proof.saved, (try db.stepRecovery(lane, true)).?);
-    state.recovery = .{ .target = .sent, .phase = .answer };
-    state.recovery_attempts = reconnect_attempts - 1;
+    state.recovery = .{ .target = .sent, .phase = .answer, .attempts = reconnect_attempts - 1 };
     try std.testing.expectEqual(null, try db.stepRecovery(lane, true));
     try std.testing.expect(state.recovery.?.target == .sent);
     state.recovery.?.phase = .answer;
-    state.recovery_attempts += 1;
+    state.recovery.?.attempts += 1;
     try std.testing.expectError(error.OwnershipLost, db.stepRecovery(lane, true));
     try std.testing.expectEqual(error.CommitOutcomeUnknown, state.failure.?);
 }
@@ -1539,7 +1549,7 @@ pub fn stepRecovery(self: *Mysql, lane: anytype, stopping: bool) Failure!?Proof 
     const proof = (r.advance(self, lane, stopping) catch |err| {
         s.connection.disconnect();
         s.sending = null;
-        r.retry(s.recovery_attempts, err) catch |terminal| {
+        r.retry(err) catch |terminal| {
             s.failure = if (r.target == .sent and err != error.OwnershipLost) error.CommitOutcomeUnknown else terminal;
             s.recovery = null;
             return terminal;
@@ -1576,11 +1586,7 @@ pub fn inWriteTransaction(self: *const Mysql) bool {
 pub fn totalChanges(self: *const Mysql) i64 {
     return self.state.changes;
 }
-pub fn releaseEntry(self: *Mysql) void {
-    const s = self.state;
-    if (s.read_confirmed and s.failure == null and !self.inTransaction() and !self.needsRecovery()) self.confirmedWork();
-    s.read_confirmed = false;
-}
+pub fn releaseEntry(_: *Mysql) void {}
 pub fn awaitRaw(self: *Mysql) Failure!void {
     const start = if (metrics.enabled) awakeNs(self.state.io) else 0;
     defer if (metrics.enabled) self.state.counters.synchronous(.raw, awakeNs(self.state.io) -| start);
@@ -1602,7 +1608,6 @@ pub fn rawAnswered(self: *Mysql) Failure!bool {
 
 pub fn receiveRaw(self: *Mysql, offset: u64, destination: []u8) Failure!void {
     content.receiveRaw(&self.state.connection, offset, destination, self.contentObserver()) catch |err| return self.rawLost(err);
-    if (destination.len != 0) self.state.read_confirmed = true;
 }
 
 fn rawLost(self: *Mysql, err: Failure) Failure {
