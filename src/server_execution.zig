@@ -2809,7 +2809,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     var record = try auth_record.testing("access.one", "refresh-one", 0, try std.fmt.bufPrint(&endpoint, "http://127.0.0.1:{d}/token", .{token_server.port}));
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
     const first = servers[0].httpTarget().?.ready;
-    signed.refused(first.generation.?, .unauthorized);
+    first.auth.?.report(.unauthorized);
     try std.testing.expectEqual(server_mcp_settings.Server.HttpTarget.hold, servers[0].httpTarget().?);
 
     var worker: AuthWorker = .{ .io = io };
@@ -2823,7 +2823,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
     try std.testing.expect(!serviceSignIns(&run, false));
     try std.testing.expect(serviceSignIns(&run, true));
     try std.testing.expect(!worker.requestMcp(.{ .servers = &other }));
-    try std.testing.expectEqual(first.generation, waiting.state.takeRefresh());
+    try std.testing.expectEqual(first.auth.?.generation, waiting.state.takeRefresh());
     const thread = try std.Thread.spawn(.{}, AuthWorker.run, .{&worker});
     defer worker.stop(thread);
     const Drive = struct {
@@ -2831,7 +2831,7 @@ test "a refused MCP sign-in is refreshed on the auth worker and the next request
         fn step(self: *@This()) !bool {
             _ = serviceSignIns(self.run, true);
             const target = self.run.settings.mcp_servers.servers[0].httpTarget().?;
-            return target == .ready and std.mem.eql(u8, target.ready.server.bearer_token, "access.two");
+            return target == .ready and std.mem.eql(u8, target.ready.bearer_token, "access.two");
         }
     };
     var drive: Drive = .{ .run = &run };

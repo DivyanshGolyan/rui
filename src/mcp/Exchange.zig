@@ -9,7 +9,7 @@ const Exchange = @This();
 
 pub const sink_bytes = http.read_allowance_bytes + http.read_buffer_bytes;
 const max_content_type_bytes = 128;
-const authenticate_bytes = 4096;
+const authenticate_bytes = http.max_field_block_bytes;
 
 pub const Error = http.DriveError || error{
     LocalFailure,

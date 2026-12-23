@@ -13,7 +13,7 @@ pub const Bearer = union(enum) {
     refused: auth_machine.Reason,
 };
 
-pub const Refusal = enum { unauthorized, insufficient_scope };
+pub const Refusal = auth_machine.Refusal;
 
 pub const SignIn = struct {
     path: Bounded(max_path_bytes) = .{},

@@ -22,6 +22,8 @@ pub const Call = struct {
     caller: Caller,
 };
 
+pub const rui: Client = .{ .name = "rui", .version = @import("../wire_version.zig").wire_version };
+
 pub fn writeList(writer: *std.Io.Writer, bearer_token: []const u8, client: Client, id: u64, cursor: ?[]const u8) Error!Request {
     const body: message.List = .{ .client = client, .id = id, .cursor = cursor };
     return finish(writer, try writeHead(writer, bearer_token, "tools/list", null), body);
