@@ -281,7 +281,7 @@ const open_retry_sql = "o.resolved_at=0 AND " ++ rules.render(store_schema.retry
 
 pub const retry_admission_page_rows: usize = 101;
 const retry_admission_select_text = std.fmt.comptimePrint(
-    "SELECT o.operation_id,o.retry_due_at_ms,o.session_ref " ++
+    "SELECT o.operation_id,o.retry_due_at_ms,o.session_ref AS session " ++
         "FROM model_call o @index(model_call_retry) JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
         "WHERE " ++ open_retry_sql ++ " " ++
         "AND o.retry_due_at_ms<=?1 AND o.operation_id>?2 AND " ++ admitsSql("o.session_ref", "s.provider") ++
@@ -989,7 +989,7 @@ const keyed_waiting_sql = "queued.admission_id AS waiting_id," ++
     "CASE WHEN queued.admission_id IS NULL THEN 0 WHEN next_input.admission_id IS NULL THEN 1 ELSE (SELECT count(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_count," ++
     "CASE WHEN queued.retry_turn_id IS NOT NULL THEN queued.admission_id WHEN next_input.admission_id IS NOT NULL THEN (SELECT min(m.admission_id)" ++ waiting_from_sql ++ " AND m.retry_turn_id IS NOT NULL) END AS first_retry," ++
     "next_input.admission_id AS waiting_second," ++
-    "(SELECT coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=m.admission_id AND k.session_ref=m.session_ref)),0)" ++ waiting_from_sql ++ ") AS waiting_skills";
+    "(SELECT coalesce(sum((SELECT count(*) FROM context_capture captured WHERE captured.admission_id=m.admission_id AND captured.session_ref=m.session_ref)),0)" ++ waiting_from_sql ++ ") AS waiting_skills";
 
 const AdmissionRead = rsql.Read(.{
     .loop_debt = true,

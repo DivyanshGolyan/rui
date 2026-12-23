@@ -343,7 +343,7 @@ pub const ReadySet = struct {
         return &set.slots.items[set.sessions.items[at].slot].row;
     }
 
-    pub fn held(set: *const ReadySet, session: Id) ?Readiness {
+    pub fn heldRow(set: *const ReadySet, session: Id) ?Readiness {
         const retrying_at = lowerId(set.retrying_ids.slice(), session);
         const retrying_held = retrying_at < set.retrying_ids.len and std.mem.eql(u8, &set.retrying_ids.items[retrying_at], &session);
         const wait: ?Waiting = for (set.retries.slice()) |waiting| {

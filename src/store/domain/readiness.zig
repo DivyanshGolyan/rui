@@ -513,7 +513,7 @@ pub const Ready = struct {
     }
 
     pub fn leaveOut(ready: *Ready, session: change_ring.Id) void {
-        ready.left.put(allocator, session, ready.set.held(session)) catch return ready.distrust();
+        ready.left.put(allocator, session, ready.set.heldRow(session)) catch return ready.distrust();
         ready.set.apply(allocator, session, null) catch return ready.distrust();
     }
 
