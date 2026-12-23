@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -256,7 +257,7 @@ class PrepushTest(unittest.TestCase):
         self.assertIn(" python3 -B tests/ci/deep_modules_allowance.py\n", policy)
 
     def test_default_feedback_builds_zig_only_for_a_deep_modules_input(self):
-        lint = ["zig", "build", "deep-modules", "--summary", "line"]
+        lint = prepush.deep_modules_check(shutil.which("zig"), [])
         cases = {
             "src/store.zig": True,
             "src/store/rsql.zig": True,
@@ -269,7 +270,6 @@ class PrepushTest(unittest.TestCase):
             "tests/integration/activity_integration.py": False,
             "docs/example.md": False,
         }
-        patch.object(prepush.shutil, "which", return_value="zig").start()
         for path, runs in cases.items():
             for mode in ("default", "quick", "full"):
                 with self.subTest(path=path, mode=mode):
@@ -279,10 +279,11 @@ class PrepushTest(unittest.TestCase):
                     self.assertEqual(commands.get("deep-modules"), lint if runs else None)
                     builds = [command for _, command in planned
                               if isinstance(command, list) and command[:2] == ["zig", "build"]]
+                    built = runs and not isinstance(lint, prepush.Skipped)
                     if mode != "full":
-                        self.assertEqual(builds, [lint] if runs else [])
+                        self.assertEqual(builds, [lint] if built else [])
                     else:
-                        self.assertEqual(sum("deep-modules" in command for command in builds), int(runs))
+                        self.assertEqual(sum("deep-modules" in command for command in builds), int(built))
 
     def test_deep_modules_is_skipped_without_zig_or_a_local_copy_of_each_pinned_package(self):
         self.file("build.zig.zon", """.{
@@ -303,10 +304,10 @@ class PrepushTest(unittest.TestCase):
                                ("global/p/far-1.tar.gz",), ["near"]),
         }
         for name, (environ, files, missing) in cases.items():
-            with self.subTest(name), patch.object(prepush.Path, "home", return_value=home):
+            with self.subTest(name):
                 for path in files:
                     self.file(path)
-                self.assertEqual(prepush.missing_packages(environ), missing)
+                self.assertEqual(prepush.missing_packages({"HOME": str(home), **environ}), missing)
                 for path in files:
                     (self.root / path).unlink()
                     if path.endswith(("/build.zig", "/x")):

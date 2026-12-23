@@ -483,7 +483,7 @@ def missing_packages(environ):
     manifest = ROOT / "build.zig.zon"
     entries = dependency_entries(manifest.read_text() if manifest.is_file() else "") or {}
     local = ROOT / (environ.get("ZIG_LOCAL_PKG_DIR") or "zig-pkg")
-    cache_home = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    cache_home = Path(environ.get("XDG_CACHE_HOME") or Path(environ.get("HOME", "~")) / ".cache")
     cache = ROOT / (environ.get("ZIG_GLOBAL_CACHE_DIR") or cache_home / "zig")
     hashes = {name: fields["hash"].strip('"') for name, fields in entries.items()
               if "hash" in fields and fields.get("lazy") != "true"}
