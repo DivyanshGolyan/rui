@@ -422,7 +422,7 @@ fn releaseStall(io: std.Io, stall: *syncer.Syncer.Stall) void {
     stall.open.set(io);
 }
 
-const Probe = enum { read, settle };
+const Probe = enum { catalog, read, settle };
 
 fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, arena: std.mem.Allocator, probe: Probe) !void {
     var stall: syncer.Syncer.Stall = .{};
@@ -440,17 +440,24 @@ fn expectStalledProbe(case: *store_testing.Case, storage: *Store, count: u8, are
     defer if (sqlite_engine) {
         storage.syncerForTesting().testing_stall = null;
     };
-    const deferral = storage.queue().deferOnThisThread();
-    const prefix = switch (probe) {
-        .read => "unowned-read",
-        .settle => "unowned-settle",
+    const before = storage.commitGeneration();
+    const session = deferred: {
+        const deferral = storage.queue().deferOnThisThread();
+        defer deferral.end();
+        const home = if (probe == .catalog) storage.bind().index else count - 1;
+        break :deferred try store_testing.configureTestSessionHomedOn(storage, home, count, switch (probe) {
+            .catalog => "unowned-catalog",
+            .read => "unowned-read",
+            .settle => "unowned-settle",
+        });
     };
-    _ = try store_testing.configureTestSessionHomedOn(storage, count - 1, count, prefix);
-    deferral.end();
     switch (probe) {
-        .read => _ = try storage.readModelCatalog(arena, .{ .providers = &.{"openai"} }),
+        .catalog => _ = try storage.readModelCatalog(arena, .{ .providers = &.{"openai"} }),
+        .read => _ = try storage.inspectSessionForTesting(session.slice()),
         .settle => try storage.settle(),
     }
+    try std.testing.expect(storage.settledGeneration() > before);
+    try std.testing.expectEqual(storage.commitGeneration(), storage.settledGeneration());
 }
 
 test "unowned writes, reads and settle wait for their syncs off the queue" {
@@ -467,6 +474,7 @@ test "unowned writes, reads and settle wait for their syncs off the queue" {
             defer arena.deinit();
             _ = try storage.readModelCatalog(arena.allocator(), .{ .providers = &.{"openai"} });
             try storage.settle();
+            try expectStalledProbe(case, &storage, count, arena.allocator(), .catalog);
             try expectStalledProbe(case, &storage, count, arena.allocator(), .read);
             try expectStalledProbe(case, &storage, count, arena.allocator(), .settle);
             try std.testing.expect(!storage.queue().owned());
