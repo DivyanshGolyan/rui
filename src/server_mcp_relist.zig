@@ -602,13 +602,9 @@ pub const Relist = struct {
 
     fn startList(self: *Relist, index: usize, now_ms: u64) error{ AuthenticationRequired, SignInLoadFailed }!?*offered.Pending {
         const server = self.servers.entries[index];
-        server.listing_generation = null;
         const target: Listing.Target = switch (server.link()) {
             .http => switch (server.httpTarget() orelse return null) {
-                .ready => |ready| ready: {
-                    server.listing_generation = ready.generation;
-                    break :ready .{ .http = ready.server };
-                },
+                .ready => |ready| .{ .http = ready },
                 .hold => return null,
                 .load_failed => |err| {
                     stderr.diagnostic("rui: MCP server {s} could not load its saved sign-in ({s}); keeping its saved tools\n", .{ server.name(), @errorName(err) });
@@ -625,7 +621,6 @@ pub const Relist = struct {
     fn settle(self: *Relist, index: usize, result: Result, now_ms: u64) void {
         const server = self.servers.entries[index];
         const pending = self.rows[index].pending;
-        const refusal = if (pending) |list| list.listing.auth_refusal else null;
         const outcome: relist.Outcome = switch (result) {
             .listed => listed: {
                 if (self.rows[index].slot.last == .failed) self.rows[index].listen.reset(self.allocator, .reprobe);
@@ -638,15 +633,13 @@ pub const Relist = struct {
             },
             .failed, .authentication_required, .sign_in_load => .failed,
         };
-        if (refusal) |reason| {
-            if (server.listing_generation) |generation| server.transport.http.sign_in.?.refused(generation, if (reason == .unauthorized) .unauthorized else .insufficient_scope);
-        }
+        const refused = if (pending) |list| list.needsAuthentication() else false;
         if (pending) |list| list.finish();
         self.rows[index].pending = null;
         self.rows[index].slot.end(outcome, now_ms);
         self.lock();
         defer self.unlock();
-        self.rows[index].view.result = if (refusal != null) .authentication_required else result;
+        self.rows[index].view.result = if (refused) .authentication_required else result;
         self.publishViewLocked(index);
     }
 

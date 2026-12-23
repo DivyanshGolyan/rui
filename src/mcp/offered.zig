@@ -243,6 +243,10 @@ pub const Pending = struct {
         return self.listing.ttlMs();
     }
 
+    pub fn needsAuthentication(self: *Pending) bool {
+        return self.listing.needsAuthentication();
+    }
+
     pub fn httpClient(self: *const Pending) ?*Transport {
         return self.listing.httpClient();
     }
