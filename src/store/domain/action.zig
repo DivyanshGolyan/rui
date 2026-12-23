@@ -1933,7 +1933,18 @@ pub const McpInput = struct {
     pub const begin: ?rounds.At = null;
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.action_attempt;
-    pub const Bytes = struct { arena: std.mem.Allocator, arguments: []u8 = &.{}, schema: ?[]u8 = null, metadata: ?[]u8 = null, window: content_domain.ContentWindow = undefined };
+    pub const Bytes = struct {
+        arena: std.mem.Allocator,
+        arguments: []u8 = &.{},
+        schema: ?[]u8 = null,
+        metadata: ?[]u8 = null,
+        window: content_domain.ContentWindow = undefined,
+
+        fn buffer(bytes: *Bytes, previous: ?[]u8, reference: ContentReference) ![]u8 {
+            if (previous) |dest| if (dest.len == reference.length) return dest;
+            return bytes.arena.alloc(u8, @intCast(reference.length));
+        }
+    };
     facts: McpFacts,
     bytes: ?*Bytes = null,
     field: usize = 0,
@@ -1949,9 +1960,9 @@ pub const McpInput = struct {
         const out = t.facts.out;
         const specific = &out.runner.mcp;
         if (t.bytes) |bytes| {
-            bytes.arguments = try bytes.arena.alloc(u8, @intCast(out.arguments.length));
-            if (specific.input_schema) |schema| bytes.schema = try bytes.arena.alloc(u8, @intCast(schema.length));
-            if (specific.metadata) |meta| bytes.metadata = try bytes.arena.alloc(u8, @intCast(meta.length));
+            bytes.arguments = try bytes.buffer(bytes.arguments, out.arguments);
+            bytes.schema = if (specific.input_schema) |schema| try bytes.buffer(bytes.schema, schema) else null;
+            bytes.metadata = if (specific.metadata) |meta| try bytes.buffer(bytes.metadata, meta) else null;
             return t.nextWindow(r, bytes, false);
         }
         return .{ .done = {} };
@@ -1985,6 +1996,31 @@ pub const McpInput = struct {
         return .{ .done = {} };
     }
 };
+
+test "MCP input restarts reuse all three content buffers" {
+    var storage: [1024]u8 = undefined;
+    var room = std.heap.FixedBufferAllocator.init(&storage);
+    var bytes: McpInput.Bytes = .{ .arena = room.allocator() };
+    var out: ActionExecutionInput = undefined;
+    out.arguments = .{ .length = 23, .digest = @splat(0) };
+    out.runner = .{ .mcp = undefined };
+    out.runner.mcp.input_schema = .{ .length = 41, .digest = @splat(0) };
+    out.runner.mcp.metadata = .{ .length = 17, .digest = @splat(0) };
+    var baseline: ?usize = null;
+    for (0..4) |_| {
+        var input: McpInput = .{ .facts = .{ .binding = undefined, .out = &out, .ancestry = null }, .bytes = &bytes };
+        input.facts.proposal.arguments_content_id = 1;
+        var run: transition.Run(McpInput) = undefined;
+        run.core.raw = .{};
+        var round: transition.Round(McpInput) = .{ .core = &run.core };
+        try std.testing.expectEqual(McpInput.rounds.At.window, (try input.step(&round, .ancestor)).round);
+        try std.testing.expectEqual(23, run.core.raw.destination.?.len);
+        try std.testing.expectEqual(41, bytes.schema.?.len);
+        try std.testing.expectEqual(17, bytes.metadata.?.len);
+        if (baseline) |used| try std.testing.expectEqual(used, room.end_index);
+        baseline = room.end_index;
+    }
+}
 
 test "a pick misses only when the ready set picked it and its read found nothing" {
     const found: ?u8 = 1;

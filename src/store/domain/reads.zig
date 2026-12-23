@@ -1186,6 +1186,11 @@ pub const ActivityQuery = struct {
     previews: ?[]Preview = null,
     next_preview: usize = 0,
 
+    pub fn restart(t: *ActivityQuery) void {
+        t.deinit();
+        t.* = .{ .io = t.io, .item_reads = t.item_reads, .request = t.request, .page = t.page, .scratch = t.scratch, .previews = t.previews };
+    }
+
     pub fn deinit(t: *ActivityQuery) void {
         t.scan.deinit();
         if (t.details) |details| std.heap.page_allocator.destroy(details);
