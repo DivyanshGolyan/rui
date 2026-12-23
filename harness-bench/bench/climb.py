@@ -46,7 +46,7 @@ def hold_state(results, top):
     holds = [result for result in results
              if result['hold'] and result['seed'] in SEEDS and len(result['levels_planned']) == 1]
     done = [result for result in holds if result['outcome'] != 'invalid']
-    wrong = next((result for result in done if result['files_wrong']), None)
+    wrong = next((result for result in [find, *done] if result['files_wrong']), None)
     failed = [result for result in done if result['outcome'] == 'fail']
     lowest = wrong or min(failed, key=lambda result: result['levels_planned'][0], default=None)
     ceiling = lowest and lowest['levels_planned'][0]

@@ -83,7 +83,9 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	json.Unmarshal(last.Content, &content)
 	call, wanted := [2]string{}, false
 	if last.Role == "user" && len(body.Tools) > 0 && len(content) > 0 {
-		call, wanted = calls[content[0].Text]
+		kind, folder, _ := strings.Cut(content[0].Text, " ")
+		call, wanted = calls[kind]
+		call[1] = strings.Replace(call[1], "notes.txt", folder+"/notes.txt", 1)
 	}
 	if wanted {
 		item = map[string]any{"type": "function_call", "id": id + "-c", "status": "completed",
@@ -212,7 +214,7 @@ func TestAgentsAgainstServer(t *testing.T) {
 	}
 	for turn, text := range turns {
 		for i := range agents {
-			send(request{Type: "submit", Agent: i, Turn: turn, Text: text})
+			send(request{Type: "submit", Agent: i, Turn: turn, Text: fmt.Sprintf("%s agent-%d", text, i)})
 		}
 		state := map[int]string{}
 		for range 2 * agents {
@@ -285,44 +287,34 @@ func TestVersionRunsInTheStateDir(t *testing.T) {
 
 func TestSessionDirectories(t *testing.T) {
 	const work = "/work & files"
-	for _, c := range []struct {
-		name   string
-		shared bool
-		dirs   []string
-	}{
-		{"per agent", false, []string{work + "/agent-0", work + "/agent-1"}},
-		{"shared", true, []string{work, work}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			requests := make(chan string, 4)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				requests <- r.URL.Path + " " + r.URL.Query().Get("directory")
-				if r.URL.Path == "/session" {
-					fmt.Fprintf(w, `{"id":"s%d"}`, len(requests))
-				}
-			}))
-			defer server.Close()
-			a := newAdapter(work, server.URL, "p", c.shared)
-			a.attach(io.Discard)
-			for agent := range c.dirs {
-				if err := a.open(agent); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for agent, dir := range c.dirs {
-				if got := <-requests; got != "/session "+dir {
-					t.Errorf("agent %d opened %q, want %q", agent, got, dir)
-				}
-				if err := a.prompt(a.agents[agent], request{Agent: agent}); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for agent, dir := range c.dirs {
-				if got, want := <-requests, fmt.Sprintf("/session/s%d/prompt_async %s", agent+1, dir); got != want {
-					t.Errorf("prompt %q, want %q", got, want)
-				}
-			}
-		})
+	const agents = 2
+	requests := make(chan string, 2*agents)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL.Path + " " + r.URL.Query().Get("directory")
+		if r.URL.Path == "/session" {
+			fmt.Fprintf(w, `{"id":"s%d"}`, len(requests))
+		}
+	}))
+	defer server.Close()
+	a := newAdapter(work, server.URL, "p")
+	a.attach(io.Discard)
+	for agent := range agents {
+		if err := a.open(agent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for agent := range agents {
+		if got := <-requests; got != "/session "+work {
+			t.Errorf("agent %d opened %q, want %q", agent, got, work)
+		}
+		if err := a.prompt(a.agents[agent], request{Agent: agent}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for agent := range agents {
+		if got, want := <-requests, fmt.Sprintf("/session/s%d/prompt_async %s", agent+1, work); got != want {
+			t.Errorf("prompt %q, want %q", got, want)
+		}
 	}
 }
 
@@ -353,7 +345,7 @@ func TestEvents(t *testing.T) {
 			}))
 			defer server.Close()
 			var users strings.Builder
-			a := newAdapter("/work", server.URL, "p", false)
+			a := newAdapter("/work", server.URL, "p")
 			a.attach(&users)
 			s := &session{id: "s", agent: 3, turn: 2, running: true}
 			a.sessions["s"], a.agents[3] = s, s

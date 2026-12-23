@@ -4,12 +4,9 @@
  "adapter": ["{adapter}", "--opencode", "{opencode}"],
  "build": [["go", "build", "-o", "{adapter}", "."], "."],
  "defaults": {"opencode": "opencode"},
- "shared_project": {
-  "shell": "{\"command\":${command},\"workdir\":${agent_dir}}",
-  "read": "{\"filePath\":\"${agent_dir|raw}/${path|raw}\"}",
-  "edit": "{\"filePath\":\"${agent_dir|raw}/${path|raw}\",\"oldString\":${old},\"newString\":${new}}"},
  "persistence": "The OpenCode server saves sessions, messages and parts in an SQLite database under its data directory on local disk.",
  "settings": [
+  {"setting": "all sessions opened in one project directory, each agent's files in its own agent-N folder", "why": "The server loads a project instance for every directory it is given, so one project holds more agents."},
   {"setting": "permission allow", "why": "Commands run without approval or sandbox, as the rules require."},
   {"setting": "custom provider with npm @ai-sdk/openai and baseURL", "why": "The bundled provider package speaks the OpenAI Responses API to the fake model."},
   {"setting": "autoupdate false, share disabled, OPENCODE_DISABLE_AUTOUPDATE, OPENCODE_DISABLE_MODELS_FETCH", "why": "No request leaves the machine."},

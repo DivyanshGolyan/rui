@@ -35,7 +35,7 @@ Commands run on the same server without a sandbox. Each harness runs with its ma
 
 Short levels only find where to start.
 One run keeps adding agents until a level fails.
-At each level the new agents get their history, everything settles for 20 seconds, and then at least 40 seconds and 500 model calls are measured.
+At each level the new agents get their history, everything settles for 20 seconds, and then measuring lasts at least 40 seconds and until 500 model calls, for at most 300 seconds.
 The load never stops between levels.
 
 Then a harness must keep up for 15 minutes.

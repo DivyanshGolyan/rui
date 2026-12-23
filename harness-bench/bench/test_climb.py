@@ -103,6 +103,9 @@ class ClimbTest(unittest.TestCase):
         results = [found(225, 338), wrong]
         self.assertIsNone(climb.next_hold(results))
         self.assertEqual((climb.score(results)['score'], climb.score(results)['broke_rule']), (0, 'correct'))
+        results = [result(FIND_SEED, [100], 'fail', 0, 100, 'correct', False, wrong=True)]
+        self.assertIsNone(climb.next_run(results))
+        self.assertEqual((climb.score(results)['score'], climb.score(results)['broke_rule']), (0, 'correct'))
 
     def test_only_single_level_holds_decide_the_score(self):
         results = [found(225, 338), result(A, [500], 'pass', 500, hold=False), result(A, [100, 500], 'pass', 500)]

@@ -49,7 +49,7 @@ class Invalid(Exception):
     pass
 
 
-def load_manifest(name, settings=None):
+def load_manifest(name):
     directory = Path(name).resolve() if os.sep in name else ROOT / 'harnesses' / name
     path = directory / 'manifest.json'
     if not path.is_file():
@@ -59,30 +59,11 @@ def load_manifest(name, settings=None):
     manifest['directory'] = directory
     if not isinstance(manifest.get('embedded'), bool):
         raise UsageError(f'the {name} manifest needs "embedded": true or false')
-    shared = (settings or {}).get('shared_project', '0')
-    if shared not in ('0', '1'):
-        raise UsageError('shared_project must be 0 or 1')
-    if shared == '1':
-        if 'shared_project' not in manifest:
-            raise UsageError(f'{name} does not support shared_project')
-        manifest['name'] += '-shared'
-        manifest['adapter'].append('--shared-project')
-        manifest['settings'].append({'setting': 'shared_project=1', 'why': 'All sessions use one project directory.'})
-    else:
-        manifest.pop('shared_project', None)
     return manifest
 
 
-def profile_args(manifest, out, work):
+def profile_args(manifest, work):
     path = (manifest['directory'] / manifest.get('profile', 'harness.json')).resolve()
-    if 'shared_project' not in manifest:
-        return ['--harness', str(path)]
-    profile = json.loads(path.read_text())
-    profile['name'] = manifest['name']
-    for kind, arguments in manifest['shared_project'].items():
-        profile['tools'][kind]['arguments'] = arguments
-    path = out / 'harness.json'
-    path.write_text(json.dumps(profile, indent=1) + '\n')
     return ['--harness', str(path), '--work-dir', str(work)]
 
 
@@ -621,7 +602,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         header, rows = workload.plan(levels, seed, **{**measured, **(timing or {})})
     except ValueError as error:
         raise UsageError(str(error))
-    manifest = load_manifest(harness, settings)
+    manifest = load_manifest(harness)
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     bin_dir = Path(bin_dir).resolve() if bin_dir else out / 'bin'
@@ -644,7 +625,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
     root = Path(tempfile.mkdtemp(prefix='run-', dir=state_root))
     for name in ('work', 'state', 'home'):
         (root / name).mkdir()
-    values['profile_args'] = profile_args(manifest, out, root / 'work')
+    values['profile_args'] = profile_args(manifest, root / 'work')
     env = environment(root / 'home')
     version = version_of(manifest, values, env)
     (out / 'plan').mkdir()

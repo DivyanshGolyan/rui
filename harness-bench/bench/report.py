@@ -28,7 +28,7 @@ def free_directory(parent, name):
 
 
 def run_levels(harness, seed, levels, box_kind, directory, say=print, size=box.DEFAULT_SIZE, **options):
-    manifest = run.load_manifest(harness, options.get('settings'))
+    manifest = run.load_manifest(harness)
     out = free_directory(directory, seed)
     result = run.run(harness, levels, seed, box_kind, out,
                      say=lambda level: say(level_line(manifest['name'], seed, level, size, manifest['embedded'])),
@@ -41,7 +41,7 @@ def climbed(harness, box_kind, directory, choose, top, once=False, say=print, si
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     options['bin_dir'] = options.get('bin_dir') or directory / 'bin'
-    name = run.load_manifest(harness, options.get('settings'))['name']
+    name = run.load_manifest(harness)['name']
     mine = (name, box_kind)
     while move := choose(results(directory, mine, size)):
         seed, levels, hold = move

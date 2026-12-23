@@ -78,7 +78,7 @@ def main(argv=None):
         options = dict(settings=dict(args.set), state_root=args.state_root, bin_dir=args.bin_dir, keep=args.keep,
                        timing=times, size=args.size)
         if args.command == 'run':
-            manifest = run.load_manifest(args.harness, options['settings'])
+            manifest = run.load_manifest(args.harness)
             result = run.run(args.harness, args.levels, args.seed, args.box, args.out, hold=args.hold,
                              say=lambda level: print(report.level_line(
                                  manifest['name'], args.seed, level, args.size, manifest['embedded']), flush=True),
@@ -94,7 +94,7 @@ def main(argv=None):
             score = report.hold(args.harness, args.box, args.out, args.max, say=say, **options)
             ran = report.results(args.out, size=args.size)[before:]
             if not ran:
-                say('nothing left to hold')
+                say(score['reason'] if score['score'] is None else 'nothing left to hold')
             finished = ran[-1]['outcome'] != 'invalid' if ran else score['score'] is not None
         else:
             score = report.climb_all(args.harness, args.box, args.out, args.start, args.max, say=say, **options)

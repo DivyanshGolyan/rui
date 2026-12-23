@@ -14,7 +14,9 @@ Get it with one command:
 
     python3 -m bench climb --harness rui --box slurm --out /data/rui
 
-`climb` is many runs. `find` and `hold` also run alone, so that each fits a one-hour job:
+`climb` is many runs.
+A hold takes about 20 minutes, plus loading the agents' history first.
+`find` and `hold` also run alone, so they can be separate jobs:
 
     python3 -m bench find --harness rui --box slurm --out /data/rui
     python3 -m bench hold --harness rui --box slurm --out /data/rui
@@ -23,7 +25,8 @@ Get it with one command:
 `find` uses seed `round-1-find`, adds agents in one run with short levels and grows by half from `--start` (100) to `--max` (5000).
 It only says where to start.
 `hold` does the next hold, one per call: one run at one agent count, measured for 15 minutes.
-Call it until it says `nothing left to hold`.
+Call it until it says `nothing left to hold`, which means there is a score.
+If holds of one count were invalid too often, it says so instead and there is no score.
 The holds use seeds `round-1-a` and `round-1-b`.
 The first hold is at the count `find` last passed, or three quarters of the count it failed at if it passed none.
 Seed `round-1-a` goes up or down by a factor of 1.2, then between the best count held and the lowest count failed until they are within 10%.
@@ -43,7 +46,7 @@ Add `--hold` to measure each level for 15 minutes.
 
 `run` exits 0 when every level passes, 1 when one fails, 3 when the run is invalid and 2 on a usage error.
 `find` and `hold` exit 0 when their run finished, pass or fail, and 3 when it has not.
-`hold` also exits 0 when nothing is left to hold.
+`hold` also exits 0 when nothing is left to hold, and 3 when it gave up on invalid holds.
 `climb` exits 0 when it has a score and 3 when it has none.
 
 `--set key=value` names a harness's programs, for example `--set rui=/opt/rui/bin/rui`,
@@ -63,9 +66,6 @@ A load generator that writes another ledger version is refused; delete it so tha
 | `pi-durable` | Node 22 with npm; the adapter installs the locked packages |
 | `claude-agent-sdk` | Node 22 with npm; the adapter installs the locked packages, Claude Code included |
 | `null` | none; it answers at once, and shows what the bench itself costs |
-
-OpenCode is scored with `--set shared_project=1` (`opencode-shared`): one project for all agents, each in its own `agent-N` folder.
-Use the same setting for `find` and every `hold`.
 
 ## The box
 
@@ -119,6 +119,7 @@ Make `harnesses/<name>/` with:
 
 1. An adapter that follows [PROTOCOL.md](PROTOCOL.md).
 2. `harness.json`: the tool names and argument forms the fake model uses for this harness, and what a successful tool result contains. Copy [harnesses/rui/harness.json](harnesses/rui/harness.json).
+   In arguments, `${agent_dir}` expands to the absolute agent directory as a JSON string. Use `${agent_dir|raw}` inside a quoted path.
    `wire` is `openai-responses` or `anthropic-messages`. `route` is the path of the model call, by default
    `/responses` or `/v1/messages`; a query string is allowed. `model_url` ends with the route.
    `aux` lists calls the harness makes on its own ([timing contract](loadgen/contract.md#8-auxiliary-calls)), for example
@@ -139,7 +140,6 @@ Make `harnesses/<name>/` with:
 | `persistence` | How the harness saves conversations. |
 | `settings` | `{"setting": ..., "why": ...}` for every setting that differs from the default. |
 | `profile` | Path to the tool file, if it is not `harness.json`. |
-| `shared_project` | Optional argument templates by tool kind for an adapter that accepts `--shared-project`. `${agent_dir}` expands to the absolute agent directory as a JSON string. Use `${agent_dir|raw}` inside a quoted path. |
 
 `{adapter}`, `{loadgen}`, `{harness}` (this directory) and any `--set` key are filled into the commands and `harness_programs`.
 `harnesses/null` is the load generator's own stand-in and checks the benchmark itself.
