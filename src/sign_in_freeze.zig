@@ -98,7 +98,7 @@ pub fn freezeForm(setup: core.State.Setup, input: FormInput) FormDecision {
     };
     if (key.len == 0) return .{ .ready = .{ .setup = .reuse, .provider = "openai", .model = model } };
     const change: connection_form.ConnectionChange = if (custom)
-        .{ .add = .{ .label = "Custom", .base_url = input.base, .credential = .{ .pasted_key = key }, .dialect = .@"openai-responses/2" } }
+        .{ .add = .{ .label = "Custom", .base_url = input.base, .credential = .{ .pasted_key = key }, .formats = .single(.@"openai-responses/2") } }
     else if (input.openai.revision) |revision|
         .{ .edit = .{ .expected = revision, .patch = .{ .credential = .{ .pasted_key = key } } } }
     else
@@ -186,7 +186,7 @@ test "Sign-in freezes a reusable source or the exact named change admitted by th
         .{ .openai = .{ .name = null }, .expected = .{ .ready = .{ .model = model, .setup = .{ .save = .{ .change = .{ .standard_openai = key } } } } } },
         .{ .openai = saved, .expected = .{ .ready = .{ .model = model, .setup = .{ .save = .{ .name = name, .change = .{ .edit = .{ .expected = revision, .patch = .{ .credential = .{ .pasted_key = key } } } } } } } } },
         .{ .destination = .custom, .url = "http://custom.example", .expected = .{ .invalid = .{ .field = .base, .issue = "Use an HTTPS base URL without credentials, query or fragment." } } },
-        .{ .destination = .custom, .expected = .{ .ready = .{ .model = model, .setup = .{ .save = .{ .change = .{ .add = .{ .label = "Custom", .base_url = base, .credential = .{ .pasted_key = key }, .dialect = .@"openai-responses/2" } } } } } } },
+        .{ .destination = .custom, .expected = .{ .ready = .{ .model = model, .setup = .{ .save = .{ .change = .{ .add = .{ .label = "Custom", .base_url = base, .credential = .{ .pasted_key = key }, .formats = .single(.@"openai-responses/2") } } } } } } },
         .{ .destination = .anthropic, .expected = .{ .ready = .{ .model = null, .set_default = true, .setup = .{ .save = .{ .change = .{ .anthropic = key } } } } } },
     }) |case| {
         const state: core.State = .{ .destination = case.destination };

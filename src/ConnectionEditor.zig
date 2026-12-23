@@ -146,14 +146,19 @@ pub fn observed(self: *Self, result: @import("connection_check_frame.zig").Resul
     self.applyResults(result) catch self.checked("Could not apply the connection test.");
 }
 
+fn applyForm(self: *Self, next: form_core.State) !void {
+    if (next.rules.ptr != self.form.rules.ptr or next.rules.len != self.form.rules.len) try self.loadPatterns(next.rules);
+    const rules = self.form.rules;
+    self.form = next;
+    self.form.rules = rules;
+}
+
 fn applyResults(self: *Self, result: @import("connection_check_frame.zig").Result) !void {
     var scratch: std.heap.ArenaAllocator = .init(self.gpa);
     defer scratch.deinit();
     var next = self.form;
     try next.observe(scratch.allocator(), result);
-    if (next.rules.ptr != self.form.rules.ptr or next.rules.len != self.form.rules.len) try self.loadPatterns(next.rules);
-    self.form.check = next.check;
-    self.form.format = next.format;
+    try self.applyForm(next);
     self.drawn_actions = null;
     self.panel.place(Row.count(&self.form) + self.actionIndex(if (form_core.Check.canFind(&self.form)) .find else .save));
 }
@@ -352,7 +357,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
         const row = Row.atIndex(&self.form, index);
         if (row == .add) return self.pickFormat(index, 0);
         if (row == .field and row.field != .format) return;
-        if (self.form.format != null) self.panel.openChoice(row.choices(), Row.selected(&self.form, row));
+        if (self.form.fallback != null) self.panel.openChoice(row.choices(), Row.selected(&self.form, row));
     }
 }
 
@@ -361,8 +366,7 @@ fn pickFormat(self: *Self, at: usize, choice: usize) !void {
     defer scratch.deinit();
     var next = self.form;
     const focus = try next.pick(scratch.allocator(), at, choice);
-    if (next.rules.len != self.form.rules.len) try self.loadPatterns(next.rules);
-    self.form.format = next.format;
+    try self.applyForm(next);
     self.updateCheck(.invalidate);
     self.issue = null;
     self.failure = null;
@@ -454,8 +458,8 @@ fn perform(self: *Self, action: Submission) !void {
             .label = label,
             .base_url = url,
             .credential = credential.?,
-            .rules = formats.rules,
-            .dialect = formats.dialect.?,
+            .formats = formats.?,
+            .list = self.form.list,
             .catalog_provider = if (provider.len != 0) provider else null,
         } },
         .edit => |saved| .{ .edit = .{ .expected = saved.target.revision, .patch = .{
@@ -463,8 +467,7 @@ fn perform(self: *Self, action: Submission) !void {
             .base_url = if (saved.base_url.eql(url)) null else url,
             .catalog_provider = if (saved.catalog_provider.eql(provider)) .keep else if (provider.len == 0) .clear else .{ .set = provider },
             .credential = credential,
-            .rules = formats.rules,
-            .dialect = formats.dialect,
+            .formats = formats,
         } } },
         .remove => |target| .{ .remove = target.revision },
     };
@@ -474,7 +477,7 @@ fn perform(self: *Self, action: Submission) !void {
     switch (action) {
         .check, .find => {
             const start_check = self.backend.check orelse return;
-            const request = Request.forCheck(self.gpa, name, change, action == .find or (self.form.format != null and self.form.rules.len == 0)) catch {
+            const request = Request.forCheck(self.gpa, name, change, action == .find or (self.form.fallback != null and self.form.rules.len == 0)) catch {
                 self.updateCheck(.failed_to_submit);
                 return;
             };
@@ -523,10 +526,10 @@ fn freeName(backend: Backend, name: connection.Name) bool {
 
 fn requestPreview(self: *const Self, ctx: vxfw.DrawContext) std.mem.Allocator.Error!?[]const u8 {
     if (self.form.rules.len != 0) return null;
-    const family = (self.form.format orelse return null).family();
+    const family = self.form.fallback orelse return null;
     const path = switch (self.form.screen) {
         .add => family.defaultPath(),
-        .edit => |*saved| if (saved.request_paths.getPtrConst(family)) |custom| custom.slice() else family.defaultPath(),
+        .edit => |*saved| if (saved.endpoints.getPtrConst(family)) |endpoint| endpoint.path.slice() else family.defaultPath(),
         .anthropic, .remove => return null,
     };
     const keyless = switch (self.form.authentication) {
@@ -698,8 +701,8 @@ const Status = struct {
         const style = self.look.style;
         if (observation.found) {
             var out: std.Io.Writer.Allocating = .init(a);
-            for (form.rules) |rule| try out.writer.print("{s} uses {s}. ", .{ rule.pattern, RequestFormat.of(rule.dialect).label() });
-            try out.writer.print("{s} models use {s}.", .{ if (form.rules.len == 0) "All" else "Other", form.format.?.label() });
+            for (form.rules) |rule| try out.writer.print("{s} uses {s}. ", .{ rule.pattern, form.dialects.formatFor(rule.family).label() });
+            try out.writer.print("{s} models use {s}.", .{ if (form.rules.len == 0) "All" else "Other", form.dialects.formatFor(form.fallback.?).label() });
             try self.add(out.written(), style.ground);
         }
         if (result.listing != .available) {
@@ -782,11 +785,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 .url => if (preset) .{ .label = "Destination", .value = @import("provider_name.zig").anthropic_host, .selectable = false } else .{ .label = "Base URL", .value = self.url.text(), .visible = !removing },
                 .authentication => .{ .label = "Authentication", .value = Authentication.labels[@backingInt(self.form.authentication)], .visible = configurable },
                 .source => .{ .label = source_label orelse "Key source", .value = "", .visible = !removing, .selectable = source_label != null, .quiet = source_label == null },
-                .format => .{ .label = "Request format", .value = if (self.form.rules.len != 0) "By model" else if (self.form.format) |format| format.label() else "", .visible = configurable },
+                .format => .{ .label = "Request format", .value = if (self.form.rules.len != 0) "By model" else if (self.form.fallback) |family| self.form.dialects.formatFor(family).label() else "", .visible = configurable },
                 .catalog_provider => .{ .label = "Model catalog", .value = self.catalog_provider.text(), .visible = configurable },
             },
-            .rule => |i| .{ .label = self.form.rules[i].pattern, .value = RequestFormat.of(self.form.rules[i].dialect).label() },
-            .other => .{ .label = "Other models", .value = self.form.format.?.label() },
+            .rule => |i| .{ .label = self.form.rules[i].pattern, .value = self.form.dialects.formatFor(self.form.rules[i].family).label() },
+            .other => .{ .label = "Other models", .value = self.form.dialects.formatFor(self.form.fallback.?).label() },
             .add => .{ .label = "Add rule", .value = "" },
         };
         if (self.form.submitted) row.selectable = false;
@@ -988,7 +991,7 @@ test "Connection editor adds each Host credential mode from a visible form, and 
     };
     for (cases) |case| {
         const url = if (case.credential == .keyless) "http://localhost:8700/v1" else "https://gateway.example/v1";
-        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = case.credential, .dialect = .@"open-responses/1" } } };
+        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = case.credential } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         _ = try drive.frame(46, 30);
@@ -1024,18 +1027,18 @@ test "Connection editor adds each Host credential mode from a visible form, and 
 
 test "Connection editor saves the request format it shows: Open Responses for a new endpoint unless the person picks another" {
     for (std.enums.values(RequestFormat)) |picked| {
-        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = "http://localhost:8700/v1", .credential = .keyless, .dialect = picked.dialect() } } };
+        var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = "http://localhost:8700/v1", .credential = .keyless, .formats = .single(picked.dialect()), .list = if (picked == .anthropic_messages) .anthropic else .openai } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         _ = try drive.frame(46, 30);
         try drive.paste("Gateway");
         try drive.key(vaxis.Key.tab);
         try drive.paste("http://localhost:8700/v1");
-        try std.testing.expectEqual(@as(?RequestFormat, .open_responses), drive.editor.form.format);
+        try std.testing.expectEqual(@as(?RequestFormat, .open_responses), drive.editor.form.dialects.formatFor(drive.editor.form.fallback.?));
         if (picked != .open_responses) {
             try drive.row("Open Responses");
             try drive.row(RequestFormat.labels[@backingInt(picked)]);
-            try std.testing.expectEqual(@as(?RequestFormat, picked), drive.editor.form.format);
+            try std.testing.expectEqual(@as(?RequestFormat, picked), drive.editor.form.dialects.formatFor(drive.editor.form.fallback.?));
         }
         try drive.row("Save connection");
         try std.testing.expectEqual(@as(usize, 1), fixture.submitted);
@@ -1048,7 +1051,6 @@ test "Connection editor saves, keeps, replaces and clears an optional models.dev
         .label = "Gateway",
         .base_url = base_url,
         .credential = .keyless,
-        .dialect = .@"open-responses/1",
         .catalog_provider = "wafer.ai",
     } } };
     var add = try TestDriver.init(.add, &add_fixture);
@@ -1089,13 +1091,13 @@ test "Connection editor saves, keeps, replaces and clears an optional models.dev
 
 test "Connection editor changes a saved connection's request format only when picked, and a new pick needs a new Test" {
     const target = try testTarget();
-    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .dialect = .@"open-responses/1", .rules = &.{} } } } };
-    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1"), .dialect = .@"openai-responses/3" } }, &fixture);
+    var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .formats = .{} } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1"), .endpoints = .init(.{ .responses = .{ .path = try .from("/responses"), .dialect = .@"openai-responses/3" } }) } }, &fixture);
     defer drive.deinit();
     drive.editor.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
     _ = try drive.frame(46, 30);
-    try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.format);
-    try std.testing.expectEqual(@as(?connection.Codec, null), drive.editor.form.changes().dialect);
+    try std.testing.expectEqual(@as(?RequestFormat, .openai_responses), drive.editor.form.dialects.formatFor(drive.editor.form.fallback.?));
+    try std.testing.expectEqual(null, drive.editor.form.changes());
     try drive.row("OpenAI Responses");
     try drive.row("Open Responses");
     try drive.row("Test connection");
@@ -1115,8 +1117,8 @@ test "Connection editor shows saved exact and wildcard patterns and saves unrela
     const target = try testTarget();
     var fixture: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .catalog_provider = .{ .set = "example" } } } } };
     var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example/v1"), .rules = &.{
-        .{ .pattern = "exact", .dialect = .@"anthropic-messages/1", .assignment = 0 },
-        .{ .pattern = "group-*", .dialect = .@"anthropic-messages/1", .assignment = 0 },
+        .{ .pattern = "exact", .family = .messages, .assignment = 0 },
+        .{ .pattern = "group-*", .family = .messages, .assignment = 0 },
     } } }, &fixture);
     defer drive.deinit();
     for ([_][]const u8{ "By model", "exact", "group-*", "Other models", "Add rule" }) |label| try std.testing.expect(try drive.previewDraws(90, label));
@@ -1142,7 +1144,7 @@ test "Connection editor previews the default or preserved request path while the
     var saved = try TestDriver.init(.{ .edit = .{
         .target = try testTarget(),
         .base_url = try .from("https://gateway.example/v1"),
-        .request_paths = .init(.{ .responses = try .from("/custom/respond") }),
+        .endpoints = .init(.{ .responses = .{ .path = try .from("/custom/respond"), .dialect = .@"open-responses/1" } }),
     } }, &fixture);
     defer saved.deinit();
     try std.testing.expect(try saved.previewDraws(46, "https://gateway.example/v1/custom/respond"));
@@ -1155,12 +1157,12 @@ test "Connection editor previews the default or preserved request path while the
 
 test "Connection preview uses the saved path when switching from By model to one family" {
     const target = try testTarget();
-    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .dialect = .@"anthropic-messages/1", .rules = &.{} } } } };
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .formats = .{ .fallback = .messages } } } } };
     var drive = try TestDriver.init(.{ .edit = .{
         .target = target,
         .base_url = try .from("https://gateway.example/v1"),
-        .request_paths = .init(.{ .responses = try .from("/custom/respond"), .messages = try .from("/custom/send") }),
-        .rules = &.{.{ .pattern = "group-*", .dialect = .@"anthropic-messages/1" }},
+        .endpoints = .init(.{ .responses = .{ .path = try .from("/custom/respond"), .dialect = .@"open-responses/1" }, .messages = .{ .path = try .from("/custom/send"), .dialect = .@"anthropic-messages/1" } }),
+        .rules = &.{.{ .pattern = "group-*", .family = .messages }},
     } }, &backend);
     defer drive.deinit();
     try drive.row("By model");
@@ -1441,7 +1443,7 @@ test "Connection editor saves a new connection under a free name made from its N
         .{ .label = "OpenAI", .taken = &.{"openai"}, .want = "openai-2" },
         .{ .label = "42", .want = null },
     }) |case| {
-        var fixture: TestBackend = .{ .want_name = case.want orelse "", .taken = case.taken, .want = .{ .add = .{ .label = case.label, .base_url = "http://localhost:8700/v1", .credential = .keyless, .dialect = .@"open-responses/1" } } };
+        var fixture: TestBackend = .{ .want_name = case.want orelse "", .taken = case.taken, .want = .{ .add = .{ .label = case.label, .base_url = "http://localhost:8700/v1", .credential = .keyless } } };
         var drive = try TestDriver.init(.add, &fixture);
         defer drive.deinit();
         const first = try drive.frame(46, 30);
@@ -1601,7 +1603,7 @@ test "Connection rule rows validate, scroll and remove through the drawn picker"
 test "Connection editor keeps a catalog paste on its row when Find formats answers late" {
     const target = try testTarget();
     var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
-    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "*", .dialect = .@"open-responses/1" }} } }, &backend);
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "*", .family = .responses }} } }, &backend);
     defer drive.deinit();
     const page = drive.editor;
     page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
@@ -1619,7 +1621,7 @@ test "Connection editor keeps a catalog paste on its row when Find formats answe
     try drive.send(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
     try drive.send(.paste_end);
     try std.testing.expectEqual(1, backend.cancelled_checks);
-    try std.testing.expectEqual(null, page.form.changes().rules);
+    try std.testing.expectEqual(null, page.form.changes());
     try std.testing.expectEqualStrings("x", page.catalog_provider.text());
 }
 
@@ -1627,7 +1629,7 @@ test "Connection rule failure keeps the draft until Find formats and a successfu
     const frame = @import("connection_check_frame.zig");
     const target = try testTarget();
     var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
-    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "group-*", .dialect = .@"anthropic-messages/1" }} } }, &backend);
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "group-*", .family = .messages }} } }, &backend);
     defer drive.deinit();
     const page = drive.editor;
     page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
@@ -1638,20 +1640,20 @@ test "Connection rule failure keeps the draft until Find formats and a successfu
     result.append(.{ .model = try .from("group-a"), .codec = .@"anthropic-messages/1", .answer = .{ .rejected = .{ .status = 404, .report = .{} } } });
     page.observed(result);
     try std.testing.expectEqual(size, (try drive.frame(40, 26)).size);
-    try std.testing.expectEqual(null, page.form.changes().rules);
+    try std.testing.expectEqual(null, page.form.changes());
     try drive.row("Find formats");
     try std.testing.expect(page.form.check == .finding);
     result.requests[0].codec = .@"open-responses/1";
     result.requests[0].answer = .accepted;
     page.observed(result);
-    try std.testing.expectEqual(1, page.form.changes().rules.?.len);
+    try std.testing.expectEqual(1, page.form.changes().?.rules.len);
     try std.testing.expect(try drive.previewDraws(46, "group-* uses Open Responses."));
     try std.testing.expectEqual(2, backend.checks);
 }
 
 test "Settings file validates and saves an unsaved draft before opening the default Store" {
     const url = "http://localhost:8700/v1";
-    var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = .keyless, .dialect = .@"open-responses/1" } } };
+    var fixture: TestBackend = .{ .want_name = "gateway", .want = .{ .add = .{ .label = "Gateway", .base_url = url, .credential = .keyless } } };
     var drive = try TestDriver.init(.add, &fixture);
     defer drive.deinit();
     var env: std.process.Environ.Map = .init(std.testing.allocator);
@@ -1695,7 +1697,7 @@ test "Settings file validates and saves an unsaved draft before opening the defa
 
 test "Connection results keep action positions, shorten long names and paint only failures in the failure role" {
     var backend: TestBackend = .{ .want = undefined };
-    var drive = try TestDriver.init(.{ .edit = .{ .target = try testTarget(), .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "long-*", .dialect = .@"anthropic-messages/1" }} } }, &backend);
+    var drive = try TestDriver.init(.{ .edit = .{ .target = try testTarget(), .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "long-*", .family = .messages }} } }, &backend);
     defer drive.deinit();
     const page = drive.editor;
     page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
@@ -1742,7 +1744,7 @@ test "Find formats takes focus after the fixed actions without moving any of the
         const page = drive.editor;
         page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
         page.backend.file = .{ .init = undefined, .store = "/tmp/example", .home = "/tmp", .clipboard = &.{} };
-        try page.loadPatterns(&.{.{ .pattern = "group-*", .dialect = .@"anthropic-messages/1" }});
+        try page.loadPatterns(&.{.{ .pattern = "group-*", .family = .messages }});
         var result: check_frame.Result = .{ .listing = .available };
         result.append(.{ .model = try .from("group-x"), .codec = .@"anthropic-messages/1", .answer = .no_answer });
         for ([_]enum { idle, testing, failed }{ .idle, .testing, .failed }) |phase| {

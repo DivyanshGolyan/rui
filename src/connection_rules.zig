@@ -41,11 +41,49 @@ pub const RequestFormat = enum {
     }
 };
 
+pub const Dialects = struct {
+    by_family: std.enums.EnumArray(connection.Family, connection.Codec) = blk: {
+        var table: std.enums.EnumArray(connection.Family, connection.Codec) = .initUndefined();
+        for (std.enums.values(connection.Family)) |family| table.set(family, RequestFormat.first(family).dialect());
+        break :blk table;
+    },
+
+    pub fn record(self: *Dialects, codec: connection.Codec) void {
+        self.by_family.set(connection.codecFamily(codec), codec);
+    }
+
+    pub fn get(self: Dialects, family: connection.Family) connection.Codec {
+        return self.by_family.get(family);
+    }
+
+    pub fn formatFor(self: Dialects, family: connection.Family) RequestFormat {
+        return RequestFormat.of(self.get(family));
+    }
+};
+
+pub const Formats = struct {
+    fallback: connection.Family = .responses,
+    dialects: Dialects = .{},
+    rules: []const Rule = &.{},
+
+    pub fn single(codec: connection.Codec) Formats {
+        var formats: Formats = .{ .fallback = connection.codecFamily(codec) };
+        formats.dialects.record(codec);
+        return formats;
+    }
+
+    pub fn copy(self: Formats, a: std.mem.Allocator) !Formats {
+        var result = self;
+        result.rules = try Rule.copy(a, self.rules);
+        return result;
+    }
+};
+
 const group_separators = "-:/";
 
 pub const Rule = struct {
     pattern: []const u8,
-    dialect: connection.Codec,
+    family: connection.Family,
     assignment: ?usize = null,
 
     pub fn group(id: []const u8) []const u8 {

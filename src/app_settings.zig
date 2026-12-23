@@ -741,10 +741,10 @@ fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) voi
             self.openConnectionEditor(.{ .edit = .{
                 .target = request.target,
                 .base_url = base_url,
-                .request_paths = detail.request_paths,
+                .endpoints = detail.endpoints,
                 .catalog_provider = detail.catalog_provider,
                 .keyless = detail.credential == .keyless,
-                .dialect = detail.dialect,
+                .fallback = detail.fallback,
                 .rules = detail.rules,
             } });
         },
@@ -2682,7 +2682,6 @@ test "Connections Settings actions use the drawn saved revision across a refresh
         .name = saved.name,
         .label = saved.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .dialect = .@"open-responses/1",
         .revision = saved.revision,
         .credential = .keyless,
     } } } });
@@ -2697,7 +2696,6 @@ test "Connections Settings actions use the drawn saved revision across a refresh
         .name = connection.Name.parse("other").?,
         .label = saved.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .dialect = null,
         .revision = saved.revision,
         .credential = .keyless,
     } } } });
@@ -2709,7 +2707,6 @@ test "Connections Settings actions use the drawn saved revision across a refresh
         .name = saved.name,
         .label = saved.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .dialect = .@"open-responses/1",
         .revision = saved.revision,
         .credential = .keyless,
     } } } });
@@ -2842,7 +2839,6 @@ test "Esc closes only Settings' top page and goes back exactly one level from ev
         .name = edge.name,
         .label = edge.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .dialect = .@"open-responses/1",
         .revision = edge.revision,
         .credential = .keyless,
     } } } });
