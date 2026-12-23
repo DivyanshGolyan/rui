@@ -2,8 +2,7 @@
 
 How many coding agents can one small server run before they start waiting on the harness instead of the model?
 
-These rules are fixed before any harness is compared.
-A rule changes only between rounds, and a changed rule means every harness runs again.
+Every harness is measured with the same rules, and results made with different rules are never compared.
 
 This benchmark is written and run by the author of [Rui](https://github.com/DivyanshGolyan/rui), one of the harnesses in it.
 That is why the rules, code, settings and raw results are all public, and why every maintainer sees their results before they are published.
@@ -34,9 +33,15 @@ Commands run on the same server without a sandbox. Each harness runs with its ma
 
 ## When a harness breaks
 
-One run keeps adding agents until the harness breaks.
-At each level the new agents get their history, everything settles for 20 seconds, and then at least 40 seconds and 500 model calls are measured.
+Short levels only find where to start.
+One run keeps adding agents until a level fails.
+At each level the new agents get their history, everything settles for 20 seconds, and then measuring lasts at least 40 seconds and until 500 model calls, for at most 300 seconds.
 The load never stops between levels.
+
+Then a harness must keep up for 15 minutes.
+A hold is one run at one agent count, measured for 15 minutes after the same 20 seconds of settling.
+Some harnesses keep up for a minute and then slow down or run out of memory, and work that runs all day must not do that.
+
 A level passes when all of these hold:
 
 1. Every model call, tool call and turn completes correctly.
@@ -48,16 +53,13 @@ The generator must stay on time too. If more than 1 in 100 of its replies ran ov
 Claims about delays of a few milliseconds use only levels where the generator stayed within 5 milliseconds.
 Late levels are published with the rest, marked as late.
 
-The run ends at the first level that fails.
-A first run grows by half at each level to find the breaking point.
-Three more runs with three different seeds start below that point and grow by 5%.
-The score is the highest number of agents that all three passed.
+A level or hold passes or fails on everything measured in it.
+The score is the most agents held for 15 minutes in two runs with different seeds, found to within 10%.
+A run with wrong files scores zero.
 
 99 in 100 and one second are choices, not facts about users.
 Results therefore show every level, and say whether the order changes at half a second or two seconds.
-The first runs also required 97% of the model calls that the plan allows when a harness adds no delay at all.
-That rule was dropped on 23 December 2026, before anything was published, because a harness misses calls when its steps start late, and new messages and finished turns were added to the delay rule so that no lateness escapes it.
-The share of those calls is still published.
+We also publish the share of model calls a harness made, out of those the plan allows when a harness adds no delay at all.
 
 ## What is published
 
