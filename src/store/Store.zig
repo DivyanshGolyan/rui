@@ -274,6 +274,7 @@ pub const Store = struct {
     instance: [16]u8 = undefined,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
     testing_report_uses: if (@import("builtin").is_test) u8 else void = if (@import("builtin").is_test) 0 else {},
+    testing_standing_checks: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
     testing_head_oracle: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) true else {},
 
     pub fn servedSet(self: *Store) *provider_route.Served {
@@ -4980,7 +4981,8 @@ const Inbox = struct {
     recovery: ready_set.RecoveryOrder = .{},
     active: ?*LaneLoan = null,
     births: std.DoublyLinkedList = .{},
-    checked: ?struct { generation: u64, staged: u64 } = null,
+    cut: struct { generation: u64 = 0, staged: u64 = 0 } = .{},
+    scan: bool = false,
     protected: std.AutoHashMapUnmanaged(Authority, ?Launch) = .empty,
     marked: std.atomic.Value(bool) = .init(false),
 
@@ -5285,13 +5287,13 @@ pub const Lane = struct {
             _ = @errorName(fence(lane.host, error.StoreFenced));
             return;
         };
-        const launch = Lane.provenLaunch(saved, ticket);
+        var launch = Lane.provenLaunch(saved, ticket);
         lane.inbox.mutex.lockUncancelable(lane.host.io);
         defer lane.inbox.mutex.unlock(lane.host.io);
         const entry = lane.inbox.protected.getPtr(.{ .session = launch.binding.session() }).?;
         std.debug.assert(entry.* == null);
+        lane.admitStanding(&launch);
         entry.* = launch;
-        lane.inbox.checked = null;
     }
 
     fn handedOff(lane: *Lane, launch: *Launch, event: Launch.Event) void {
@@ -5342,8 +5344,9 @@ pub const Lane = struct {
         std.debug.assert(removed);
         if (successor) |launch| {
             std.debug.assert(std.meta.eql(binding.session(), launch.binding.session()));
-            lane.inbox.protected.putAssumeCapacityNoClobber(.{ .session = binding.session() }, launch);
-            lane.inbox.checked = null;
+            var next = launch;
+            lane.admitStanding(&next);
+            lane.inbox.protected.putAssumeCapacityNoClobber(.{ .session = binding.session() }, next);
         }
     }
 
@@ -5417,7 +5420,8 @@ pub const Lane = struct {
         inbox.stopping = false;
         inbox.protected.deinit(std.heap.page_allocator);
         inbox.protected = .empty;
-        inbox.checked = null;
+        inbox.cut = .{};
+        inbox.scan = false;
         lane.ready.orderAdmissions(null);
         inbox.recovery.deinit(std.heap.page_allocator);
         if (lane.engine == .mysql) lane.engine.mysql.state.independent = null;
@@ -5814,7 +5818,24 @@ pub const Lane = struct {
     }
 
     fn standingCurrent(lane: *Lane, launch: *const Launch) bool {
-        return !launch.recheck and lane.watchHolds(launch.watch, &.{ .control, .message });
+        if (@import("builtin").is_test) lane.host.testing_standing_checks += 1;
+        if (launch.recheck) return false;
+        var watch = launch.watch;
+        watch.generation = @max(watch.generation, lane.inbox.cut.generation);
+        watch.staged = @max(watch.staged, lane.inbox.cut.staged);
+        return lane.watchHolds(watch, &.{ .control, .message });
+    }
+
+    fn admitStanding(lane: *Lane, launch: *Launch) void {
+        if (lane.watchHolds(launch.watch, &.{ .control, .message })) return;
+        launch.recheck = true;
+        lane.inbox.scan = true;
+    }
+
+    fn changedSince(lane: *Lane, generation: u64, staged: u64) bool {
+        const changes = lane.host.lockChanges();
+        defer lane.host.unlockChanges();
+        return lane.outbox.addressedAfter(staged) or changes.addressedSince(generation, if (lane.unit == null) &lane.shard.touched else null, staged);
     }
 
     pub fn canPrepareBash(lane: *Lane, binding: ActionAttemptBinding) bool {
@@ -5841,7 +5862,7 @@ pub const Lane = struct {
 
     fn invalidateStanding(lane: *Lane) void {
         if (lane.unit == null) return;
-        lane.inbox.checked = null;
+        lane.inbox.scan = true;
         var permits = lane.inbox.protected.valueIterator();
         while (permits.next()) |entry| if (entry.*) |*launch| {
             launch.recheck = true;
@@ -5850,21 +5871,25 @@ pub const Lane = struct {
 
     pub fn changedLaunch(lane: *Lane) ?Launch {
         std.debug.assert(lane.available());
+        const inbox = &lane.inbox;
         const generation = lane.host.recordedGeneration();
-        if (lane.inbox.checked) |cut| if (cut.generation == generation and cut.staged == lane.staged) return null;
-        var permits = lane.inbox.protected.valueIterator();
-        while (permits.next()) |entry| {
-            const launch = if (entry.*) |*saved| saved else continue;
-            if (!lane.standingCurrent(launch)) {
+        if (!inbox.scan) {
+            if (inbox.cut.generation == generation and inbox.cut.staged == lane.staged) return null;
+            inbox.scan = lane.changedSince(inbox.cut.generation, inbox.cut.staged);
+        }
+        if (inbox.scan) {
+            var permits = inbox.protected.valueIterator();
+            while (permits.next()) |entry| {
+                const launch = if (entry.*) |*saved| saved else continue;
+                if (lane.standingCurrent(launch)) continue;
                 var check = launch.*;
                 check.watch.generation = generation;
                 check.watch.staged = lane.staged;
                 return check;
             }
-            launch.watch.generation = generation;
-            launch.watch.staged = lane.staged;
         }
-        lane.inbox.checked = .{ .generation = generation, .staged = lane.staged };
+        inbox.cut = .{ .generation = generation, .staged = lane.staged };
+        inbox.scan = false;
         return null;
     }
 
@@ -6904,6 +6929,92 @@ test "damaged content distinguishes missing stored bytes from engine failures" {
         try std.testing.expectEqual(case.resolved, sessionDamaged(Ordinary.none, case.err));
         try std.testing.expectEqual(case.lookup, sessionDamaged(Ordinary.content, case.err));
     }
+}
+
+test "standing launches are walked only for a message or a control, and each one a held Session receives is found" {
+    const fixtures = @import("testing.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try fixtures.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const lane = storage.bind();
+    lane.shard.touched = .{};
+    defer {
+        lane.inbox.protected.deinit(std.heap.page_allocator);
+        lane.inbox.protected = .empty;
+    }
+    const held = [_]change_ring.Id{ "held00".*, "held01".*, "held02".*, "held03".* };
+    const unrelated: change_ring.Id = "other0".*;
+    const Arrival = enum { staged, recorded, forgotten, before_authorize, before_successor };
+    const Sent = enum { message, control };
+    const arrive = struct {
+        fn run(store: *Store, on: *Lane, session: *const change_ring.Id, kind: ?Sent, where: Arrival) void {
+            var touched: change_ring.Touched = .{};
+            touched.touch(session, 1);
+            if (kind) |marked| touched.mark(session, .{ .messaged = marked == .message, .controlled = marked == .control });
+            if (where == .staged) {
+                on.staged += 1;
+                on.outbox.stage(&touched, on.staged);
+                return;
+            }
+            const changes = store.lockChanges();
+            defer store.unlockChanges();
+            changes.record(changes.newest + 1, &touched, null);
+            if (where == .forgotten) changes.forget(changes.newest);
+        }
+    }.run;
+    const bindingOf = struct {
+        fn run(session: change_ring.Id) attempt.ActionAttemptBinding {
+            return .{ .session = session, .turn_id = 1, .parent_operation_id = 1, .action_id = 1 };
+        }
+    }.run;
+    const authorizeHeld = struct {
+        fn run(on: *Lane, session: change_ring.Id, watch_generation: u64) !void {
+            try on.inbox.protected.put(std.heap.page_allocator, .{ .session = session }, null);
+            on.authorize(.{
+                .permit = .{ .binding = bindingOf(session) },
+                .watch = @as(?attempt.Watch, .{ .session = session, .generation = watch_generation, .staged = on.staged }),
+            });
+        }
+    }.run;
+    for (held) |session| try authorizeHeld(lane, session, lane.host.recordedGeneration());
+    try std.testing.expect(lane.changedLaunch() == null);
+    for (0..3) |_| {
+        arrive(&storage, lane, &unrelated, null, .recorded);
+        arrive(&storage, lane, &held[0], null, .staged);
+        const before = storage.testing_standing_checks;
+        try std.testing.expect(lane.changedLaunch() == null);
+        try std.testing.expectEqual(before, storage.testing_standing_checks);
+        try std.testing.expectEqual(storage.recordedGeneration(), lane.inbox.cut.generation);
+        try std.testing.expectEqual(lane.staged, lane.inbox.cut.staged);
+        lane.outbox.discard();
+    }
+    for ([_]Arrival{ .staged, .recorded, .forgotten, .before_authorize, .before_successor }) |where| for ([_]Sent{ .message, .control }) |kind| {
+        errdefer std.debug.print("{t} {t}\n", .{ kind, where });
+        const session = held[2];
+        const watched = storage.recordedGeneration();
+        const late = where == .before_authorize or where == .before_successor;
+        if (where == .before_authorize) lane.finishAttempt(.of(bindingOf(session)), null);
+        arrive(&storage, lane, &session, kind, if (late) .recorded else where);
+        if (where == .before_authorize) {
+            try std.testing.expect(lane.changedLaunch() == null);
+            try authorizeHeld(lane, session, watched);
+        }
+        if (where == .before_successor) {
+            while (lane.changedLaunch()) |check| lane.checkedLaunch(check);
+            lane.finishAttempt(.of(bindingOf(session)), .{ .binding = .of(bindingOf(session)), .watch = .{ .session = session, .generation = watched, .staged = lane.staged }, .ticket = Store.requestTicket(lane, true).? });
+        }
+        var found: usize = 0;
+        while (lane.changedLaunch()) |check| : (found += 1) {
+            try std.testing.expect(found < held.len);
+            if (where != .forgotten) try std.testing.expectEqual(session, check.binding.session());
+            if (where == .staged) lane.outbox.discard();
+            lane.checkedLaunch(check);
+        }
+        try std.testing.expectEqual(@as(usize, if (where == .forgotten) held.len else 1), found);
+        try std.testing.expect(!lane.inbox.scan);
+    };
 }
 
 test "only the last recovered lane releases the launch veto" {
