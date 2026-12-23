@@ -8,6 +8,7 @@ const action_domain = @import("../domain/action.zig");
 const historical_domain = @import("../domain/historical.zig");
 const model_admission_domain = @import("../domain/model_admission.zig");
 const model_settlement_domain = @import("../domain/model_settlement.zig");
+const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const change_ring = @import("../../change_ring.zig");
 const ready_set = @import("../../ready_set.zig");
@@ -4136,6 +4137,8 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
+                // MySQL has no way to write past the ordinal's CHECK constraint.
+                if (damage == .retry_ordinal and storage.kind() == .mysql) continue;
                 var peers: [2]Session = undefined;
                 var first: [2]AttemptBinding = undefined;
                 try ModelOracle.seed(&storage, &tmp, &peers, &first);
@@ -4152,7 +4155,11 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 _ = try storage.dispatchWork(false, .fromFree(2, true));
                 switch (damage) {
                     .detail, .retry_detail => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()}),
-                    .retry_ordinal => try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL", .{peers[bad].slice()}),
+                    .retry_ordinal => {
+                        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
+                        try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL", .{peers[bad].slice()});
+                        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
+                    },
                     .retry_state => try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{peers[bad].slice()}),
                 }
                 storage.testingLane().hand_edits.left(store_testing.engineOf(storage.testingLane()).totalChanges());
@@ -4615,7 +4622,7 @@ test "store.mysql unit admission reselects only the failed lane on loss before C
     var preparation: model_admission_domain.AdmissionPreparation = .{};
     defer preparation.deinit();
     var retry: Store.ModelAdmissions = .{ .out = out[1..] };
-    try std.testing.expectEqual(1, try admitUnit(storage.bindTo(&two.ids[1]), .{}, &preparation, &retry));
+    try std.testing.expectEqual(1, try admitUnit(storage.bindTo(&two.ids[1]), .message, .{}, &preparation, &retry));
     try std.testing.expectEqualDeep(two.ids[1], retry.items()[0].session);
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call", .{}));
 }

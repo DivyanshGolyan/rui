@@ -2188,8 +2188,7 @@ pub const AdmitModel = struct {
             var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
-                .failed => |raised| {
-                    const err = if (raised == error.ProjectionFailed) error.CorruptStore else raised;
+                .failed => |err| {
                     if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
                         lane.dropDamaged(inputs[i].session, err, "AdmitModel");
                         stale.damaged[stale.damaged_len] = inputs[i].session;
