@@ -1783,8 +1783,8 @@ pub fn runNamed(a: anytype, comptime named: anytype, comptime otherwise: anytype
     };
 }
 
-pub fn failedName(a: anytype, comptime named: anytype) ?NamedErrors(named) {
-    inline for (named) |pair| if (a.failedOn(pair[0])) return pair[1];
+pub fn failedName(a: anytype, comptime named: anytype) ?(NamedErrors(named) || error{StatementFailed}) {
+    inline for (named) |pair| if (a.failedOn(pair[0])) return if (pair[1] == error.CorruptStore) error.StatementFailed else pair[1];
     return null;
 }
 

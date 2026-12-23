@@ -171,6 +171,29 @@ test "a read whose statement the database interrupts stops the Host" {
     try std.testing.expect(storage.isFenced());
 }
 
+test "a public part whose read the database refuses stops the Host" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSession(&storage, "refused");
+    try store_testing.failReadsOf(&storage, "admission");
+    try std.testing.expectError(error.StatementFailed, storage.openPublicPart(session.slice(), .{ .message = 1 }, 0, 0));
+    try std.testing.expect(storage.isFenced());
+}
+
+test "damage found while saving the model catalog stops the Host, since no Session owns it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    try store_testing.withoutForeignKeys(&storage, "DELETE FROM store", .{});
+    try std.testing.expectError(error.CorruptStore, storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = 1, .efforts = .{}, .provider = "openai" }}, null, null));
+    try std.testing.expect(storage.isFenced());
+}
+
 test "a command whose write the database refuses stops the Host" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

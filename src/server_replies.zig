@@ -216,10 +216,7 @@ pub const Client = struct {
                 .read_action => return replies.actionError(reply, err),
                 .read_action_arguments, .read_action_call_id => return replies.actionContentError(reply, prepared.request.* == .read_action_call_id, err),
 
-                .action_publish => {
-                    replies.lifecycle.storeFailure(replies.store, "action value publication", err);
-                    return Replies.answerPublication(reply, .fenced);
-                },
+                .action_publish => return replies.publicationFailed(reply, err),
                 .app_call_result => if (err == error.StaleActionAttemptBinding) return replies.answerAppResult(reply, false) else return replies.refuseRead(reply, "app call result", err),
                 .app_call_claim => return replies.refuseRead(reply, "app call claim", err),
                 .inspect_session => |*inspect| {
@@ -707,8 +704,14 @@ pub const Replies = struct {
         const count = try command.text.file.?.readPositionalAll(self.io, bytes, 0);
         if (count != bytes.len) return error.UnexpectedEndOfFile;
         if (request) |client| return client.submit(.{ .publish = .{ .handle = command.handle.slice(), .key = command.key.slice(), .bytes = bytes } });
-        const publisher: @import("action_publication.zig").Publisher = .{ .store = self.store, .lifecycle = self.lifecycle, .handle = command.handle.slice() };
-        return answerPublication(fd, publisher.publish(command.key.slice(), bytes));
+        const result = self.store.publishActionValueFrom(null, command.handle.slice(), command.key.slice(), bytes, .{}) catch |err| return self.publicationFailed(fd, err);
+        return answerPublication(fd, .from(result));
+    }
+
+    fn publicationFailed(self: *Replies, fd: *Reply, err: anyerror) !void {
+        if (err == error.SessionDamaged) return self.refuseRead(fd, "action value publication", err);
+        self.lifecycle.storeFailure(self.store, "action value publication", err);
+        return answerPublication(fd, .fenced);
     }
 
     fn answerPublication(fd: *Reply, published: @import("action_publication.zig").Published) !void {

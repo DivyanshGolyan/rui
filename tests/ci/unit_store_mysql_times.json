@@ -808,7 +808,7 @@
   "store.tests.message.test.a Message with require_model follows the Session's archive state and provider service": 0.898505,
   "store.tests.message.test.a creating Message with require_model creates nothing without a model": 0.227552,
   "store.tests.message.test.a peer Message is recorded with the sender Session of the Action that delivered it": 0.829221,
-  "store.tests.message.test.background Action publication replay fences on compound content": 0.670204,
+  "store.tests.message.test.background Action publication replay damages its Session on compound content": 0.670204,
   "store.tests.message.test.caller owned creation receipt survives later Store operations and failed commit": 0.817228,
   "store.tests.message.test.creating Message replay reads independently of Session history in rounds": 1.519223,
   "store.tests.message.test.creating captured Messages reuse matching configuration content": 1.142532,

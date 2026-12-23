@@ -1894,13 +1894,13 @@ pub const Store = struct {
     fn publishActionValueHeld(lane: *Lane, session: ?change_ring.Id, handle: []const u8, key: []const u8, payload: []const u8, faults: Faults) !transition.Routed(action_value.Result) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        const publication = try entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload });
+        const publication = try entry.finishSessionRead(Ordinary.none, "Action value publication", entry.lookup(action_value.Publication, .{ .known = session, .handle = handle, .key = key, .bytes = payload }));
         var publish: action_value.Publish = .{ .input = switch (publication) {
             .answered => |result| return .{ .done = result },
             .publish => |input| input,
         } };
         if (!lane.homes(&publish.input.session)) return .{ .routed = publish.input.session };
-        return .{ .done = try entry.finishTransaction(action_value.Publish.Ordinary, faults, transition.run(&entry, action_value.Publish, &publish, faults)) };
+        return .{ .done = try entry.finishRequest(action_value.Publish.Ordinary, faults, "Action value publication", transition.run(&entry, action_value.Publish, &publish, faults)) };
     }
 
     pub fn backgroundAction(self: *Store, source: action_control_domain.Control.Source, faults: Faults) @import("../action_control.zig").Reply {
@@ -3177,7 +3177,7 @@ pub const Store = struct {
     fn sealHistoryImportHeld(lane: *Lane, import_id: u64, items: u64, faults: Faults) !transition.Routed(history_import_domain.SealAnswer) {
         const entry = try enter(lane, .fromControl(faults.control_trace));
         defer entry.release();
-        const found = entry.lookupUnfinished(history_import_domain.SealFacts, import_id);
+        const found = entry.lookup(history_import_domain.SealFacts, import_id);
         const facts = try entry.finishSessionRead(Ordinary.none, "history import seal", found) orelse return .{ .done = .import_not_found };
         if (!lane.homes(&facts.session.ref)) return .{ .routed = facts.session.ref };
         var seal: history_import_domain.Seal = .{ .input = .{ .import_id = import_id, .items = items, .facts = facts } };
@@ -3333,7 +3333,7 @@ pub const Store = struct {
         defer entry.release();
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, app_call_steps.heldBy(&access, handle));
+        return entry.finishSessionRead(Ordinary.none, "app call lookup", app_call_steps.heldBy(&access, handle));
     }
 
     fn ScanAnswer(comptime held: anytype) type {
@@ -4681,6 +4681,10 @@ pub const LaneRead = struct {
                         else => unreachable,
                     }
                     return .{ .round = .facts };
+                } else switch (t.job.query) {
+                    .held_call => |*lookup| _ = try lookup.result(),
+                    .publication => |*lookup| _ = try lookup.forHome(),
+                    else => {},
                 },
                 .catalog => |read| if (try read.next(r)) return .{ .round = .catalog },
                 .observe => |read| if (try read.step(t.db.io, r)) return .{ .round = .observe },
@@ -6180,10 +6184,6 @@ pub const Entry = struct {
     }
 
     pub fn lookup(self: *const Entry, comptime Query: type, input: Query.Input) !Query.Result {
-        return self.finish(Ordinary.none, self.lookupUnfinished(Query, input));
-    }
-
-    fn lookupUnfinished(self: *const Entry, comptime Query: type, input: Query.Input) !Query.Result {
         const Read = struct {
             pub const path: transition.Path = Query.path;
             pub const rounds = transition.rounds(.{ .lookup = .{.always} });
