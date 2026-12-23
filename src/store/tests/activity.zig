@@ -1538,7 +1538,10 @@ test "a compaction-only Activity page skips ordinary assistant messages" {
                 try stats.apply(&storage);
                 const tables = try Stats.ActivityTables.hold(&storage, if (stats == .stale) .history else .none);
                 defer tables.release();
-                if (engine.engine == .mysql) try Stats.ActivityTables.warmMetadata(&storage);
+                switch (engine.engine) {
+                    .sqlite => _ = try store_core.activityPageForTesting(&storage, request),
+                    .mysql => try Stats.ActivityTables.warmMetadata(&storage),
+                }
                 var work: store_testing.ReadWork = .{};
                 try work.begin(engine, &storage);
                 defer work.cancel();
