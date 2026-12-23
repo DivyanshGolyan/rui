@@ -1745,7 +1745,7 @@ pub const Store = struct {
             var cancel_batch: command_domain.CancellationBatch = undefined;
             var job: Mutation(command_domain.StopSession) = .{ .input = .ofStop(command, &cancel_batch), .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionStopReply, err)) return job.reply;
         }
         return self.queue().write(stopSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
@@ -1782,7 +1782,7 @@ pub const Store = struct {
             var cancel_batch: command_domain.CancellationBatch = undefined;
             var job: Mutation(command_domain.ArchiveSession) = .{ .input = .{ .command = command, .scratch = &cancel_batch }, .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionArchiveReply, err)) return job.reply;
         }
         return self.queue().write(archiveSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
@@ -1801,7 +1801,7 @@ pub const Store = struct {
         if (self.lanes().len > 1) {
             var job: Mutation(command_domain.InterruptModel) = .{ .input = .{ .command = command }, .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(ModelInterruptionReply, err)) return job.reply;
         }
         return self.queue().write(interruptModelHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
@@ -1838,7 +1838,7 @@ pub const Store = struct {
                 if (err != error.PermissionRedirect) return commandFailure(PermissionDecisionReply, err);
                 const target = job.input.ownerRef();
                 var redirected: Mutation(command_domain.DecidePermission) = .{ .input = job.input, .faults = faults };
-                if (self.bindToRef(target).post(&redirected.loan, target, .direct) catch false) return redirected.reply;
+                if (self.bindToRef(target).post(&redirected.loan, target, .direct) catch |redirect_err| return commandFailure(PermissionDecisionReply, redirect_err)) return redirected.reply;
                 return .infrastructure_failure;
             }) return job.reply;
         }
