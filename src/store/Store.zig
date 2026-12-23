@@ -160,6 +160,7 @@ pub const Store = struct {
     mail: struct {
         configure: *const fn (*Store, command_domain.Configure.Input, Faults) anyerror!void,
         submit_message: *const fn (*Store, MessageDispatch, command_domain.SubmitMessage.Input, Faults) anyerror!void,
+        send: *const fn (*Lane, command_domain.SendAgentMessage.Input, Faults) anyerror!?command_domain.SendResult,
         start_agent: *const fn (*Store, command_domain.StartAgent.Input, Faults) anyerror!?AgentStart,
         poll: *const fn (*Store, ?Binder, ?*const skills_domain.MessageCapture, Faults) anyerror!bool,
         finish_parked: *const fn (*Store) anyerror!void,
@@ -804,6 +805,7 @@ pub const Store = struct {
 
     pub fn peerCommitted(self: *Store) void {
         self.mailState().notice_pending.store(true, .release);
+        if (self.lanes().len > 1) for (self.lanes()) |*lane| lane.noticeMail();
         self.notifyDispatch(null);
     }
 
@@ -1334,6 +1336,10 @@ pub const Store = struct {
     };
 
     pub fn creationHint(self: *Store, key: []const u8, parent: []const u8, workspace: *Bounded(workspace_path.max_bytes)) !bool {
+        if (self.lanes().len > 1) {
+            var job: LaneRead = .{ .query = .{ .hint = .{ .key = key, .parent = parent, .row = .{ .replay = false, .workspace = workspace } } } };
+            if (try self.bindToRef(parent).post(&job.loan, parent, .direct)) return job.query.hint.row.replay;
+        }
         return self.queue().run(commandExistsHeld, self.bindToRef(parent), .{ key, parent, workspace });
     }
 
@@ -3262,10 +3268,17 @@ pub const Store = struct {
 
     pub fn postAgentMessage(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, faults: Faults) !command_domain.SendResult {
         const birth = try self.targetBirth(target);
-        return self.queue().write(sendAgentMessageHeld, self.bindTo(&binding.session), .{ binding, target, birth, text, faults });
+        const lane = self.bindTo(&binding.session);
+        if (self.lanes().len > 1) if (try self.mail.send(lane, .{ .binding = binding, .target = target, .birth = birth, .message = text }, faults)) |result| return result;
+        return self.queue().write(sendAgentMessageHeld, lane, .{ binding, target, birth, text, faults });
     }
 
     pub fn targetBirth(self: *Store, target: []const u8) !?u64 {
+        if (!session_id.valid(target)) return null;
+        if (self.lanes().len > 1) {
+            var job: LaneRead = .{ .query = .{ .birth = .{ .target = target } } };
+            if (try self.bindToRef(target).post(&job.loan, target, .direct)) return if (job.query.birth.answer) |found| found.birth_id else null;
+        }
         return self.queue().run(targetBirthHeld, self.bindToRef(target), .{target});
     }
 
@@ -3292,6 +3305,10 @@ pub const Store = struct {
     pub const ModelConnectionChoice = command_domain.ModelConnectionChoice;
 
     pub fn modelConnectionChoice(self: *Store, parent: []const u8, model: []const u8) !?@import("../connection.zig").Name {
+        if (self.lanes().len > 1) {
+            var job: LaneRead = .{ .query = .{ .choice = .{ .session = parent, .model = model } } };
+            if (try self.bindToRef(parent).post(&job.loan, parent, .direct)) return if (job.query.choice.answer) |found| found.provider else null;
+        }
         return self.queue().run(modelConnectionChoiceHeld, self.bindToRef(parent), .{ parent, model });
     }
 
@@ -4241,6 +4258,9 @@ pub const LaneRead = struct {
 
     loan: LaneLoan = .{ .kind = .read },
     query: union(enum) {
+        hint: struct { key: []const u8, parent: []const u8, row: configuration_domain.creation_hint.Row, found: store_access.Found = .missing },
+        choice: struct { session: []const u8, model: []const u8, answer: command_domain.model_connection_choice.Result = null },
+        birth: struct { target: []const u8, answer: command_domain.session_birth.Result = null },
         exists: struct { key: []const u8, saved: command_domain.saved_command.Result = undefined },
         permission: struct { command: *const command_input.PermissionDecisionCommand, target: command_domain.PermissionTarget = null },
         inspect: *reads_domain.Inspection,
@@ -4274,6 +4294,21 @@ pub const LaneRead = struct {
 
         pub fn step(t: *Query, r: *transition.Round(Query), ran: ?rounds.At) !transition.Next(Query) {
             switch (t.job.query) {
+                .choice => |*job| if (ran == null) {
+                    r.read(command_domain.model_connection_choice, .{ .session = job.session, .model = job.model }, &job.answer);
+                    return .{ .round = .facts };
+                },
+                .birth => |*job| if (ran == null) {
+                    r.read(command_domain.session_birth, .{ .session = job.target }, &job.answer);
+                    return .{ .round = .facts };
+                },
+                .hint => |*job| {
+                    if (ran == null) {
+                        r.readInto(configuration_domain.creation_hint, .{ .key = job.key, .parent = job.parent }, &job.row, &job.found);
+                        return .{ .round = .facts };
+                    }
+                    if (!job.found.get()) return error.CorruptStore;
+                },
                 .exists => |*job| if (ran == null) {
                     command_domain.lookupCommand(r, job.key, &job.saved);
                     return .{ .round = .facts };
@@ -4439,10 +4474,12 @@ pub const LaneLoan = struct {
         preflight,
         report,
         read,
+        mail,
+        proof,
 
         fn mutates(kind: Operation) bool {
             return switch (kind) {
-                .preflight, .report, .read => false,
+                .preflight, .report, .read, .proof => false,
                 else => true,
             };
         }
@@ -4463,11 +4500,13 @@ pub const LaneLoan = struct {
     const Order = union(enum) {
         session: change_ring.Id,
         root: []const u8,
+        discovery,
 
         fn of(client: *const LaneLoan, session: []const u8) !Order {
             if (session.len == change_ring.id_bytes) return .{ .session = session[0..change_ring.id_bytes].* };
             if (session.len != 0) return error.MultiLaneRequiresExistingSession;
             if (client.command_key) |key| return .{ .root = key(client) };
+            if (client.kind == .mail) return .discovery;
             if (client.kind != .read) return error.MultiLaneRequiresExistingSession;
             const read: *const LaneRead = @fieldParentPtr("loan", client);
             return switch (read.query) {
@@ -4479,6 +4518,7 @@ pub const LaneLoan = struct {
         fn same(a: Order, b: Order) bool {
             return switch (a) {
                 .session => |id| b == .session and std.meta.eql(id, b.session),
+                .discovery => b == .discovery,
                 .root => |key| b == .root and std.mem.eql(u8, key, b.root),
             };
         }
@@ -4497,11 +4537,16 @@ pub const LaneLoan = struct {
         return false;
     }
 
+    pub fn wait(client: *LaneLoan, io: std.Io) !void {
+        client.done.waitUncancelable(io);
+        return client.result;
+    }
+
     pub fn returned(client: *const LaneLoan) bool {
         return client.done.isSet();
     }
 
-    fn finish(client: *LaneLoan, io: std.Io, result: anyerror!void) void {
+    pub fn finish(client: *LaneLoan, io: std.Io, result: anyerror!void) void {
         std.debug.assert(!client.returned());
         const wake = client.wake;
         client.result = result;
@@ -4532,6 +4577,7 @@ const Inbox = struct {
     sequence: u64 = 0,
     recovery: ready_set.RecoveryOrder = .{},
     active: ?*LaneLoan = null,
+    births: std.DoublyLinkedList = .{},
     checked: ?struct { generation: u64, staged: u64 } = null,
     protected: std.AutoHashMapUnmanaged(Authority, ?Launch) = .empty,
 
@@ -4554,6 +4600,46 @@ const Inbox = struct {
 };
 
 pub const Lane = struct {
+    pub fn noticeMail(lane: *Lane) void {
+        lane.mail_notice.store(true, .release);
+    }
+
+    pub fn takeMailNotice(lane: *Lane) bool {
+        return lane.mail_notice.swap(false, .acquire);
+    }
+
+    pub fn notifyMail(context: *anyopaque) void {
+        const lane: *Lane = @ptrCast(@alignCast(context));
+        const inbox = &lane.inbox;
+        inbox.mutex.lockUncancelable(lane.host.io);
+        defer inbox.mutex.unlock(lane.host.io);
+        if (inbox.wake) |wake| wake.signal();
+    }
+
+    pub fn queueBirth(lane: *Lane, node: *std.DoublyLinkedList.Node) !bool {
+        const inbox = &lane.inbox;
+        inbox.mutex.lockUncancelable(lane.host.io);
+        defer inbox.mutex.unlock(lane.host.io);
+        if (inbox.stopping or lane.host.isFenced()) return error.StoreFenced;
+        const wake = inbox.wake orelse return false;
+        inbox.births.append(node);
+        wake.signal();
+        return true;
+    }
+
+    pub fn nextBirth(lane: *Lane) ?*std.DoublyLinkedList.Node {
+        const inbox = &lane.inbox;
+        inbox.mutex.lockUncancelable(lane.host.io);
+        defer inbox.mutex.unlock(lane.host.io);
+        return inbox.births.popFirst();
+    }
+
+    pub fn ownsCurrentThread(lane: *Lane) bool {
+        lane.inbox.mutex.lockUncancelable(lane.host.io);
+        defer lane.inbox.mutex.unlock(lane.host.io);
+        return lane.inbox.owner == std.Thread.getCurrentId();
+    }
+
     pub const Phase = enum { idle, survey, preflight, arguments, running, held, closing };
     pub fn acceptsClients(lane: *Lane) bool {
         const inbox = &lane.inbox;
@@ -4801,12 +4887,11 @@ pub const Lane = struct {
 
     pub fn post(lane: *Lane, client: *LaneLoan, session: []const u8, dispatch: Store.MessageDispatch) !bool {
         if (!try lane.enqueue(client, session, .{ .client = dispatch })) return false;
-        client.done.waitUncancelable(lane.host.io);
-        try client.result;
+        try client.wait(lane.host.io);
         return true;
     }
 
-    pub fn enqueue(lane: *Lane, client: *LaneLoan, session: []const u8, origin: union(enum) { client: Store.MessageDispatch, fixture }) !bool {
+    pub fn enqueue(lane: *Lane, client: *LaneLoan, session: []const u8, origin: union(enum) { client: Store.MessageDispatch, fixture, internal }) !bool {
         const inbox = &lane.inbox;
         const io = lane.host.io;
         inbox.mutex.lockUncancelable(io);
@@ -4817,7 +4902,7 @@ pub const Lane = struct {
             return false;
         };
         if (inbox.stopping or lane.host.isFenced()) return error.MultiLaneDispatchUnavailable;
-        if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
+        if (origin == .fixture) std.debug.assert(@import("builtin").is_test) else if (origin == .client and inbox.owner == std.Thread.getCurrentId()) return error.RecursiveLaneRequest;
         client.order = try LaneLoan.Order.of(client, session);
         if (client.order == .session) std.debug.assert(lane.homes(&client.order.session));
         inbox.sequence += 1;
@@ -4838,6 +4923,7 @@ pub const Lane = struct {
         lane.engine.mysql.state.independent = &lane.host.fenced;
         lane.unit = phase;
         lane.ready.orderAdmissions(&inbox.recovery);
+        lane.noticeMail();
         inbox.owner = std.Thread.getCurrentId();
         inbox.wake = wake;
         inbox.stopping = false;
@@ -4879,6 +4965,7 @@ pub const Lane = struct {
     staged: u64 = 0,
     unit: ?*const Phase = null,
     inbox: Inbox = .{},
+    mail_notice: std.atomic.Value(bool) = .init(true),
 
     fn offline(context: *anyopaque) bool {
         return fromContext(context).unit == null;

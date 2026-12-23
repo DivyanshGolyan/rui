@@ -13,12 +13,12 @@ const claims = @import("domain/birth_claim.zig");
 const Capture = @import("domain/skills.zig").MessageCapture;
 const Reader = @import("domain/reads.zig").EdgeReadAccess;
 const Id = @import("../change_ring.zig").Id;
-const alloc = std.heap.c_allocator;
 const Binder = Store.Binder;
 
 pub const driver: @FieldType(Store, "mail") = .{
     .configure = Producer(commands.Configure).submit,
     .submit_message = submitMessage,
+    .send = mail_round.Hop.send,
     .start_agent = Producer(commands.StartAgent).submit,
     .poll = poll,
     .finish_parked = mail_round.finishParked,
@@ -45,12 +45,6 @@ fn pollBody(db: *Store, bind: ?Binder, prepared: ?*const Capture, faults: core.F
     if (!start and idle and !pairs.queued) return ran;
     var round: mail_round.Round = .{ .start = start, .discovers = start or !idle, .bind = bind, .prepared = prepared, .faults = faults };
     return (try mail_round.advance(db, &round, park)) or ran;
-}
-
-fn soleKeys(pass: *const ready.Pass) []const ready.Key {
-    if (pass.count != 1) return &.{};
-    for (&pass.by_lane) |*cohort| if (cohort.len != 0) return cohort.slice();
-    return &.{};
 }
 
 const Submission = struct {
@@ -112,28 +106,24 @@ fn startAgentHeld(lane: *Lane, input: commands.StartAgent.Input, faults: core.Fa
     return transition.apply(lane, commands.StartAgent, forHost(lane.host, input), faults);
 }
 
+fn makeBirth(db: *Store, comptime T: type, pending: Submission, input: T.Input, faults: core.Faults) mail_round.Birth {
+    return .{ .request = .{ .io = db.io, .parent = pending.parent, .key = pending.key, .digest = pending.digest, .source = pending.source }, .faults = faults, .command = if (T == commands.StartAgent) .{ .agent = forHost(db, input) } else if (T == commands.Configure) .{ .configure = forHost(db, input) } else .{ .message = forHost(db, input) } };
+}
+
+pub fn clientBirth(db: *Store, comptime T: type, input: T.Input, faults: core.Faults) ?mail_round.Birth {
+    var buffer: [128]u8 = undefined;
+    return makeBirth(db, T, submissionFor(T, input, &buffer) orelse return null, input, faults);
+}
+
 fn Producer(comptime T: type) type {
     return struct {
         const job = if (T == commands.Configure) configureHeld else if (T == commands.SubmitMessage) submitMessageWithModelHeld else startAgentHeld;
-        const Outcome = union(enum) { immediate: T.Result, joined: protocol.Address, posted: protocol.Address };
-
-        fn reserve(lane: *Lane, pending: Submission, input: T.Input, plan: *?commands.CreatePlan, faults: core.Faults) !Outcome {
-            if (plan.* == null) {
-                switch (try Submission.selectBirthHeld(lane, pending)) {
-                    .existing_command => return .{ .immediate = try job(lane, input, faults) },
-                    .conflict, .aborted => {
-                        if (T == commands.StartAgent) return error.StaleActionAttemptBinding;
-                        input.reply.* = .conflict;
-                        return .{ .immediate = {} };
-                    },
-                    .join => |address| return .{ .joined = address },
-                    .fresh => |choice| plan.* = .{ .selected = choice, .offer = choice.offer },
-                }
-            }
-            var value = input;
-            value.plan = &plan.*.?;
-            const immediate = try job(lane, value, faults);
-            return if (plan.*.?.posted) |address| .{ .posted = address } else .{ .immediate = immediate };
+        fn reserve(lane: *Lane, pending: Submission, birth: *mail_round.Birth) !?commands.AgentStart {
+            if (birth.state == .selection) try birth.step(.{ .selected = try Submission.selectBirthHeld(lane, pending) });
+            if (birth.state != .reservation) return null;
+            const input = if (T == commands.StartAgent) birth.command.agent else if (T == commands.Configure) birth.command.configure else birth.command.message;
+            const result = try job(lane, input, birth.faults);
+            return if (T == commands.StartAgent) result else null;
         }
 
         fn destination(db: *Store, input: T.Input, pending: ?Submission) !*Lane {
@@ -159,53 +149,22 @@ fn Producer(comptime T: type) type {
                 if (try lane.post(&client.loan, input.command.session.slice(), dispatch)) return;
             }
             const pending = submission orelse return db.queue().write(job, lane, .{ input, faults });
-            const seat = &db.mailState().seat;
-            const observed = !db.queue().defers();
-            return mail_seat.serve(seat, db.io, .{ .context = db, .run = announce }, drive, .{ db, lane, pending, input, faults, observed });
+            var birth = makeBirth(db, T, pending, input, faults);
+            if (db.lanes().len == 1 or !try birth.submit(db)) {
+                const seat = &db.mailState().seat;
+                try mail_seat.serve(seat, db.io, .{ .context = db, .run = announce }, drive, .{ db, lane, pending, &birth, !db.queue().defers() });
+            }
+            if (T == commands.StartAgent) return birth.agent;
         }
 
-        fn drive(db: *Store, lane: *Lane, pending: Submission, input: T.Input, faults: core.Faults, observed: bool) !T.Result {
-            var plan: ?commands.CreatePlan = null;
-            const outcome = try db.queue().write(reserve, lane, .{ pending, input, &plan, faults });
-            const fresh = outcome == .posted;
-            const address = switch (outcome) {
-                .immediate => |answer| {
-                    if (observed) try db.settle();
-                    return answer;
-                },
-                .joined, .posted => |address| address,
-            };
-            try db.settle();
-            var directed: ready.Ready = .init(@intCast(db.lanes().len));
-            defer directed.deinit(alloc);
-            const forward = ready.Key.of(address.pair);
-            const reverse = ready.Key.of(address.pair.reversed());
-            try directed.notice(alloc, forward);
-            while (true) {
-                const pass = directed.poll();
-                const keys = soleKeys(&pass);
-                if (keys.len != 1) return error.CorruptStore;
-                const key = keys[0];
-                var work: mail_round.Work = .{ .create = .{ .projection = if (T != commands.StartAgent) input.receipt else null } };
-                try mail_round.deliverWaiting(db, &work, keys, .{});
-                const sent = std.meta.eql(key, forward);
-                if (work.headBlocked() or (work.count == 0 and (!sent or fresh))) return error.CorruptStore;
-                if (sent and (work.count == 0 or work.headMatches(address.id))) {
-                    if (fresh) if (input.committed) |callback| {
-                        if (T == commands.Configure) callback.call(callback.context, &key.target) else callback.call(callback.context, .{ .session = &key.target, .admission_id = work.create.admission orelse return error.CorruptStore, .from_peer = T == commands.StartAgent });
-                    };
-                    directed.finish(key, .empty);
-                    try directed.notice(alloc, reverse);
-                    continue;
-                }
-                directed.finish(key, .cleaned);
-                const result = work.create.result orelse continue;
-                if (T == commands.StartAgent) return result.agent;
-                if (T == commands.Configure) {
-                    input.reply.* = .{ .accepted = result.configure };
-                } else input.reply.* = .{ .accepted = result.message };
-                input.reply.accepted.replayed = !fresh;
-                return;
+        fn drive(db: *Store, lane: *Lane, pending: Submission, birth: *mail_round.Birth, observed: bool) !void {
+            const reserved = try db.queue().write(reserve, lane, .{ pending, birth });
+            if (birth.state == .reservation) try birth.step(.{ .reserved = reserved });
+            if (observed or birth.next() != null) try db.settle();
+            while (birth.next()) |key| {
+                var work: mail_round.Work = .{ .create = birth.hook() };
+                try mail_round.deliverWaiting(db, &work, &.{key}, .{});
+                try birth.step(.{ .delivered = try work.delivered() });
             }
         }
     };

@@ -1047,6 +1047,7 @@ fn canGroup(occupied: usize, free: usize, used: u64, limit: u64) bool {
 }
 
 const Home = struct {
+    mail: ?store_module.MailLoop = null,
     link: LaneLink,
     loans: [store_module.LaneUnit.Group.capacity]SettlementLoan = undefined,
     scratch: *LaneScratch,
@@ -1410,7 +1411,13 @@ fn drainHomes(native: *NativeTurn, homes: []Home) void {
                 sweep.pending(unit);
             }
         }
-        if (!sweep.busy()) break;
+        var drained = !sweep.busy();
+        if (drained) for (homes) |*home| {
+            if (home.mail) |*mail| {
+                if (store_module.MailLoop.drain(mail)) home.mail = null else drained = false;
+            }
+        };
+        if (drained) break;
         sweep.wait(run.shared.lifecycle, 1000);
     }
     for (homes) |*home| {
@@ -1442,7 +1449,10 @@ fn serveHomes(native: *NativeTurn, owned: []store_module.Store.WaitingLane, sche
         links[i] = &home.link;
     }
     run.homes = links[0..homes.len];
-    for (homes) |*home| home.link.unit.attach(lifecycle.dispatchSender());
+    for (homes) |*home| {
+        home.link.unit.attach(lifecycle.dispatchSender());
+        home.mail = store_module.MailLoop.init(run.shared.store, home.link.unit.lane, run.shared.probes.storeFaults(.action_result), session_skills.mail_files);
+    }
     lifecycle.finishHomeStartup();
     defer drainHomes(native, homes);
     dispatchHomes(native, homes, schedule) catch |err| {
@@ -1511,6 +1521,7 @@ fn dispatchHomes(native: *NativeTurn, homes: []Home, schedule: anytype) !void {
         for (0..active.len) |offset| {
             const home = &active[(first + offset) % active.len];
             try home.advanceUnit(native, &sweep);
+            sweep.note(try store_module.MailLoop.advance(&home.mail.?));
         }
         if (run.shared.store.isFenced()) return error.StoreFenced;
         sweep.note(native.advanceDurableLaunches());

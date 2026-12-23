@@ -190,6 +190,10 @@ pub const Reading = struct {
         return .{ .read = decoded };
     }
 
+    pub fn workspacePath(reading: *const Reading) []const u8 {
+        return reading.row.workspace.slice();
+    }
+
     pub fn deinit(reading: *Reading) void {
         std.heap.c_allocator.free(reading.bytes);
         reading.bytes = &.{};

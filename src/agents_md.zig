@@ -133,7 +133,7 @@ pub const Unshown = struct {
             _ = self.discovery.reset(.free_all);
         };
         const scratch = self.discovery.allocator();
-        const directories = try withFiles(scratch, io, try governingDirectories(scratch, io, paths));
+        const directories = try directoriesWithFiles(scratch, io, paths);
         if (directories.len == 0) return null;
         const digests = try scratch.alloc([32]u8, directories.len);
         for (directories, digests) |directory, *digest| digest.* = store.agentsMdDigest(directory);
@@ -202,6 +202,10 @@ fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8)
     return directories.items;
 }
 
+pub fn directoriesWithFiles(arena: Allocator, io: std.Io, paths: []const []const u8) ![]const []const u8 {
+    return withFiles(arena, io, try governingDirectories(arena, io, paths));
+}
+
 fn withFiles(arena: Allocator, io: std.Io, directories: []const []const u8) ![]const []const u8 {
     var kept: std.ArrayList([]const u8) = .empty;
     for (directories) |directory| {
@@ -221,7 +225,7 @@ fn holdsFile(io: std.Io, directory: []const u8) !bool {
     return true;
 }
 
-fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
+pub fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
     return readSelected(arena, io, directories, null, limits);
 }
 

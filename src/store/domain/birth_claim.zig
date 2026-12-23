@@ -32,30 +32,71 @@ pub const Selection = union(enum) {
     existing_command,
 };
 
+const transition = @import("../transition.zig");
+
+pub const Select = struct {
+    pub const path: transition.Path = .edge;
+    pub const rounds = transition.rounds(.{ .claim = .{.always}, .candidate = .{.paged} });
+    pub const round_budget = 1;
+    pub const commit: transition.Commit = .none;
+    pub const begin: ?rounds.At = null;
+    pub const Result = Selection;
+    pub const Ordinary = error{};
+    pub const Input = struct { io: std.Io, parent: Id, key: []const u8, source: creation.Source, digest: [32]u8 };
+    input: Input,
+    saved: lookup.Result = null,
+    facts: namespace.Row = undefined,
+    ref: Id = undefined,
+    taken: creation.reference_taken.Row = undefined,
+    stale: pending.Row = undefined,
+
+    pub fn owner(self: *const Select) transition.Owner {
+        return .{ .session = self.input.parent };
+    }
+
+    pub fn step(self: *Select, r: *transition.Round(Select), ran: ?rounds.At) !transition.Next(Select) {
+        return if (try self.queue(r, ran)) |at| .{ .round = at } else .{ .done = self.result() };
+    }
+
+    fn queue(self: *Select, a: anytype, ran: ?rounds.At) !?rounds.At {
+        if (ran == null) {
+            a.read(lookup, .{ .key = self.input.key }, &self.saved);
+            a.read(namespace, .{ .session = &self.input.parent, .key = self.input.key }, &self.facts);
+            return .claim;
+        }
+        if (self.saved != null or self.facts.occupied or (ran == .candidate and !self.taken.taken and !self.stale.taken)) return null;
+        try creation.newReference(self.input.io, &self.ref);
+        const args: creation.reference_taken.Args = .{ .reference = try .from(&self.ref) };
+        a.read(creation.reference_taken, args, &self.taken);
+        a.read(pending, args, &self.stale);
+        return .candidate;
+    }
+
+    fn result(self: *const Select) Selection {
+        const facts = self.facts;
+        const sender = self.input.parent;
+        const source = self.input.source;
+        const digest = self.input.digest;
+        const saved = self.saved;
+        const from: mail.Birth = .{ .ref = sender, .id = rsql.Positive.optional(facts.sender_birth) orelse 0 };
+        if (saved) |row| {
+            if (!row.sender_ref.eql(&sender) or row.sender_birth.get() != from.id or row.source != source or !std.mem.eql(u8, &row.input_digest, &digest)) return .conflict;
+            const id = row.request_id orelse return if (facts.occupied) .existing_command else .aborted;
+            return .{ .join = .{ .id = id.get(), .pair = .{ .from = from, .to = .{ .ref = row.target_ref.bytes, .id = row.birth_id.get() } } } };
+        }
+        if (facts.occupied) return .existing_command;
+        return .{ .fresh = .{ .sender = from, .candidate = self.ref, .offer = if (facts.app_lane) |lane| .{ .lane = lane.bytes, .set_id = rsql.Positive.optional(facts.app_tool_set_id) } else null } };
+    }
+};
+
 pub fn select(a: anytype, io: std.Io, sender: Id, key: []const u8, source: creation.Source, digest: [32]u8) !Selection {
-    var saved: lookup.Result = null;
-    var facts: namespace.Row = undefined;
-    a.read(lookup, .{ .key = key }, &saved);
-    a.read(namespace, .{ .session = &sender, .key = key }, &facts);
-    try a.run();
-    const from: mail.Birth = .{ .ref = sender, .id = rsql.Positive.optional(facts.sender_birth) orelse 0 };
-    if (saved) |row| {
-        if (!row.sender_ref.eql(&sender) or row.sender_birth.get() != from.id or row.source != source or !std.mem.eql(u8, &row.input_digest, &digest)) return .conflict;
-        const id = row.request_id orelse return if (facts.occupied) .existing_command else .aborted;
-        return .{ .join = .{ .id = id.get(), .pair = .{ .from = from, .to = .{ .ref = row.target_ref.bytes, .id = row.birth_id.get() } } } };
-    }
-    if (facts.occupied) return .existing_command;
-    while (true) {
-        var ref: Id = undefined;
-        try creation.newReference(io, &ref);
-        var taken: creation.reference_taken.Row = undefined;
-        var stale: pending.Row = undefined;
-        const args: creation.reference_taken.Args = .{ .reference = try .from(&ref) };
-        a.read(creation.reference_taken, args, &taken);
-        a.read(pending, args, &stale);
+    var query: Select = .{ .input = .{ .io = io, .parent = sender, .key = key, .source = source, .digest = digest } };
+    var ran: ?Select.rounds.At = null;
+    while (try query.queue(a, ran)) |at| {
         try a.run();
-        if (!taken.taken and !stale.taken) return .{ .fresh = .{ .sender = from, .candidate = ref, .offer = if (facts.app_lane) |lane| .{ .lane = lane.bytes, .set_id = rsql.Positive.optional(facts.app_tool_set_id) } else null } };
+        ran = at;
     }
+    return query.result();
 }
 
 const Fields = struct {
