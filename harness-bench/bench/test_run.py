@@ -600,7 +600,8 @@ class LevelsTest(unittest.TestCase):
             ('a hold that finished', ['hold'], saved, [passed], 0, unfinished),
             ('holds given up', ['hold'], saved + [(first, 'invalid', 0)] * (climb.RETRIES + 1), [], 3,
              f'\n4 holds of 100 agents with seed {first} were invalid\n'),
-            ('a score', ['hold'], [(climb.FIND_SEED, 'fail', 0), (first, 'fail', 0)], [], 0, '\nnothing left to hold\n'),
+            ('a score', ['hold'], [(climb.FIND_SEED, 'fail', 0), (first, 'fail', 0), (climb.SEEDS[1], 'fail', 0)], [], 0,
+             '\nnothing left to hold\n'),
         )
         for name, command, before, runs, expected, line in cases:
             with self.subTest(name), mock.patch.object(run, 'run', played), \
