@@ -332,6 +332,7 @@ fn runOperationRead(a: anytype) !void {
 }
 
 pub const ClaimAuthRefresh = struct {
+    pub const answers_damaged = true;
     pub const rounds = transition.rounds(.{ .facts = .{ .always, error.OperationReadFailed } });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
