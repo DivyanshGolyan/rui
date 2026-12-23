@@ -992,13 +992,20 @@ pub fn sendRollback(self: *Mysql, which: engine.Control) Failure!bool {
     if (s.independent != null) {
         s.connection.batch().writeAll("ROLLBACK") catch return error.BindFailed;
         try self.sendBatch();
-    } else s.connection.query("ROLLBACK") catch return self.lost();
+    } else s.connection.query("ROLLBACK") catch |err| {
+        Store.printRollbackFailure(err, self.lastError());
+        return self.lost();
+    };
     return true;
 }
 
 pub fn receiveRollback(self: *Mysql, which: engine.Control) Failure!void {
     const s = self.state;
-    _ = self.stepWrite() catch |err| return if (which == .rollback_to) self.lost() else err;
+    _ = self.stepWrite() catch |err| {
+        if (which != .rollback_to) return err;
+        Store.printRollbackFailure(err, self.lastError());
+        return self.lost();
+    };
     s.endTransaction();
     if (which == .rollback_to) {
         s.rerunnable = false;
