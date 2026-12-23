@@ -1895,7 +1895,7 @@ fn effortPlan(facts: *const SelectedRow) effort_facts.Plan {
         .revision = facts.effort_source_revision.get(),
         .effort = configuration_domain.effectiveReasoningEffort(facts),
         .override = facts.reasoning_effort,
-        .reports_update = facts.codec == .@"openai-responses/2",
+        .reports_update = codecs.carriesEffort(facts.codec),
     });
 }
 
