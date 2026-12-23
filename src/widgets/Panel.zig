@@ -494,7 +494,7 @@ fn drawFloatingList(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, c
     };
     for (choice.list.labels, 0..) |label, at| {
         const row = self.visible(first + self.choiceOffset(at)) orelse continue;
-        const cell_style = if (at == choice.selected) self.props.style.selection else self.props.style.ground;
+        const cell_style = self.look(at == choice.selected, .{ .row = row, .col = left, .width = right + 1 - left });
         for (left + 1..right) |col| surface.writeCell(@intCast(col), row, .{ .style = cell_style });
         surface.writeCell(left, row, Rule.cell(self.props.unicode, .vertical, edge));
         surface.writeCell(right, row, Rule.cell(self.props.unicode, .vertical, edge));
@@ -1539,6 +1539,24 @@ test "Panel KeyList fits measured columns and aligns values after the widest key
             }
         }
     }
+}
+
+test "Panel hover highlights a floating choice and leaves the selected one" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: Fixture = .{};
+    var panel: Self = .{ .props = .{ .title = "Settings", .overlay_choices = true, .choice_divider = 1, .fields = &.{.{ .label = "Format", .value = "One" }}, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow, .style = .{ .ground = .{ .bg = .{ .index = 1 } }, .selection = .{ .bg = .{ .index = 2 } }, .hover = .{ .bg = .{ .index = 5 } } } } };
+    panel.openChoice(&.{ "One", "Two" }, 0);
+    const draw_ctx: vxfw.DrawContext = .{ .arena = a, .cell_arena = a, .min = .{}, .max = .{ .width = 46, .height = 12 }, .cell_size = .{} };
+    _ = try panel.widget().draw(draw_ctx);
+    const target = panel.targets[panel.targets.len - 1];
+    try std.testing.expect(target.choice and target.index == 1);
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = a, .cmds = .empty };
+    try panel.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(target.row), .col = @intCast(target.start + 2), .button = .none, .type = .motion, .mods = .{} } });
+    const shown = try panel.widget().draw(draw_ctx);
+    try std.testing.expectEqual(panel.style().hover.bg, shown.readCell(target.start + 2, target.row).style.bg);
+    try std.testing.expectEqual(panel.style().selection.bg, shown.readCell(target.start + 2, target.row - 2).style.bg);
 }
 
 test "Panel hover highlights fields choices and actions without changing keyboard state" {
