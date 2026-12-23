@@ -1366,7 +1366,6 @@ test "SL-3: Session list dates meaningful work transitions" {
             try store_testing.exec(&store, "DELETE FROM conversation_entry WHERE source_admission_id=(SELECT first_admission_id FROM turn WHERE session_ref=?1 ORDER BY turn_id DESC LIMIT 1)", .{session.slice()});
             const listing = try TestingListing.read(&store, &tmp, .{});
             try std.testing.expectEqual(@as(usize, 0), listing.count);
-            try std.testing.expect(store.isDamaged(session.slice()[0..change_ring.id_bytes].*));
         }
     }.run);
 }
@@ -2094,7 +2093,6 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
         try std.testing.expectEqual(shown < total, more);
     }
     try std.testing.expectEqual(total, shown);
-    for (&listed, 0..) |*id, index| try std.testing.expectEqual(DamagedListing.broken(index), storage.isDamaged(id.*));
     try std.testing.expect(!storage.isFenced());
     if (!listing.archived()) try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-message", &listed[0], "still here");
 }
@@ -2108,7 +2106,7 @@ test "a session list leaves out chats whose rows are damaged and keeps order and
     }.run);
 }
 
-test "a session list sets aside a damaged child of a healthy chat, not the parent" {
+test "a session list keeps a healthy parent of a damaged child" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             if (case.rerun) return;
@@ -2128,8 +2126,6 @@ test "a session list sets aside a damaged child of a healthy chat, not the paren
             const listing = try TestingListing.read(&storage, &tmp, .{});
             try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
             try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
-            try std.testing.expect(storage.isDamaged(child.slice()[0..change_ring.id_bytes].*));
-            try std.testing.expect(!storage.isDamaged(parent.slice()[0..change_ring.id_bytes].*));
         }
     }.run);
 }

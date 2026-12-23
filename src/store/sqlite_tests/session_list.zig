@@ -351,7 +351,7 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         var storage: Store = undefined;
         try testingStore(&storage, &tmp, std.testing.io);
         defer storage.close() catch unreachable;
-        const first = try configureTestSession(&storage, "render-order-first");
+        _ = try configureTestSession(&storage, "render-order-first");
         const second = try configureTestSession(&storage, "render-order-second");
         try submitTestMessage(&storage, &tmp, "render-order-input", "render-order-message", second.slice(), "q");
         _ = (try storage.admitNextModelAttempt(.{})).?;
@@ -368,7 +368,6 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         defer fault.disarm(storage.sqliteDatabase());
         try std.testing.expectError(error.SessionReadFailed, testingSessionList(&storage, &tmp, .{}, &used, 5));
         try std.testing.expect(fault.failed > 0);
-        for ([_][]const u8{ first.slice(), second.slice() }) |session| try std.testing.expect(!storage.isDamaged(session[0..protocol.session_id_bytes].*));
     }
 }
 
@@ -878,7 +877,7 @@ test "the creator subtree plans its descendants' work as keyed searches" {
     try std.testing.expectEqual(@as(usize, 3), temp_sorts);
 }
 
-test "a session list sets aside a child with a malformed timestamp, not its healthy parent on an earlier page" {
+test "a session list leaves out a child with a malformed timestamp, not its healthy parent on an earlier page" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
@@ -895,8 +894,6 @@ test "a session list sets aside a child with a malformed timestamp, not its heal
     const listing = try TestingListing.read(&storage, &tmp, .{});
     try std.testing.expectEqual(protocol.session_list_page_size, listing.count);
     try std.testing.expectEqualStrings(parent.slice(), &listing.references[0]);
-    try std.testing.expect(storage.isDamaged(child.slice()[0..change_ring.id_bytes].*));
-    try std.testing.expect(!storage.isDamaged(parent.slice()[0..change_ring.id_bytes].*));
 }
 
 test "an archived Session list leaves out a chat stopped at time zero in both paging directions" {
@@ -931,6 +928,5 @@ test "an archived Session list leaves out a chat stopped at time zero in both pa
         try std.testing.expectEqualStrings(ids[0].slice(), page.rows[1].reference.slice());
         try std.testing.expect(!page.more_above and !page.more_below);
     }
-    try std.testing.expect(storage.isDamaged(ids[1].slice()[0..change_ring.id_bytes].*));
     try std.testing.expect(!storage.isFenced());
 }

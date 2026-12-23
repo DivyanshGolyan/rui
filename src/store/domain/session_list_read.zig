@@ -72,7 +72,8 @@ pub const list_failures = .{
     .{ list_rows, error.SessionReadFailed },
     .{ changed_ancestors, error.SessionReadFailed },
     .{ descendant_work, error.SessionReadFailed },
-} ++ report_domain.work_rows_failures;
+    .{ list_work_rows, error.TurnReadFailed },
+};
 
 fn runList(a: anytype) !void {
     return store_access.runNamed(a, list_failures, error.CorruptStore);
@@ -135,13 +136,13 @@ const workspace_list_page = rsql.Read(.{
 
 const workspace_key = configuration_domain.workspace_key;
 
-const Candidates = struct {
+const LiveCandidates = struct {
     refs: [list_limit]change_ring.Id = undefined,
     seqs: [list_limit]u64 = undefined,
     count: usize = 0,
     failure: ?error{CorruptStore} = null,
 
-    pub fn visit(self: *Candidates, row: *const ListPage.Row) bool {
+    pub fn visit(self: *LiveCandidates, row: *const ListPage.Row) bool {
         if (self.count == list_limit) return false;
         const ref = row.session_ref.slice();
         if (ref.len != change_ring.id_bytes) {
@@ -155,40 +156,31 @@ const Candidates = struct {
     }
 };
 
-const CandidateLists = struct {
-    active: Candidates = .{},
-    turn: Candidates = .{},
-    action: Candidates = .{},
+const LivePages = struct {
+    active: LiveCandidates = .{},
+    turn: LiveCandidates = .{},
+    action: LiveCandidates = .{},
 };
 
-fn mergeCandidates(queried: *const CandidateLists, page: *ListPage, host: anytype) !bool {
-    if (queried.active.failure) |err| return err;
-    if (queried.turn.failure) |err| return err;
-    if (queried.action.failure) |err| return err;
-    const lists = [_]*const Candidates{ &queried.active, &queried.turn, &queried.action };
+fn mergeLive(live: *const LivePages, page: *ListPage) !void {
+    if (live.active.failure) |err| return err;
+    if (live.turn.failure) |err| return err;
+    if (live.action.failure) |err| return err;
+    const lists = [_]*const LiveCandidates{ &live.active, &live.turn, &live.action };
     var cursor = [_]usize{ 0, 0, 0 };
     while (true) {
         var chosen: ?usize = null;
         for (lists, 0..) |list, index| {
-            if (cursor[index] == list.count) {
-                if (list.count == list_limit) return page.skipped;
-                continue;
-            }
+            if (cursor[index] == list.count) continue;
             if (chosen == null or list.seqs[cursor[index]] < lists[chosen.?].seqs[cursor[chosen.?]]) chosen = index;
         }
-        const index = chosen orelse return false;
+        const index = chosen orelse break;
         const seq = lists[index].seqs[cursor[index]];
-        const id = lists[index].refs[cursor[index]];
-        if (seq != page.seen) {
-            if (host.isDamaged(id)) {
-                page.skipped = true;
-            } else {
-                const slot = page.nextSlot(seq) orelse return false;
-                slot.* = id;
-                page.last = seq;
-                page.count += 1;
-            }
-            page.seen = seq;
+        if (!(page.count > 0 and seq == page.last)) {
+            const slot = page.nextSlot(seq) orelse break;
+            slot.* = lists[index].refs[cursor[index]];
+            page.last = seq;
+            page.count += 1;
         }
         cursor[index] += 1;
     }
@@ -200,9 +192,8 @@ const ListPage = struct {
     refs: [session_list.session_list_page_size]change_ring.Id = undefined,
     count: usize = 0,
     last: u64 = 0,
-    seen: u64 = 0,
-    skipped: bool = false,
     more: bool = false,
+    failure: ?error{CorruptStore} = null,
     maximum: reads_domain.First(list_ceiling.Row) = .{},
 
     fn nextSlot(page: *ListPage, seq: u64) ?*change_ring.Id {
@@ -212,25 +203,37 @@ const ListPage = struct {
         page.more = true;
         return null;
     }
+
+    pub fn visit(page: *ListPage, row: *const Row) bool {
+        const slot = page.nextSlot(row.created_seq.get()) orelse return false;
+        const ref = row.session_ref.slice();
+        if (ref.len != change_ring.id_bytes) {
+            page.failure = error.CorruptStore;
+            return false;
+        }
+        slot.* = ref[0..change_ring.id_bytes].*;
+        page.last = row.created_seq.get();
+        page.count += 1;
+        return true;
+    }
 };
 
 test "the first list page ignores later publications before deciding whether there is another page" {
     const width = session_list.session_list_page_size;
-    const Undamaged = struct {
-        fn isDamaged(_: @This(), _: change_ring.Id) bool {
-            return false;
-        }
-    };
     var page: ListPage = .{ .maximum = .{ .row = .{ .ceiling = width } } };
-    var queried: CandidateLists = .{};
+    var merged = page;
+    var live: LivePages = .{};
     for (1..width + 2) |seq| {
         const row: ListPage.Row = .{ .created_seq = .of(seq), .session_ref = try .from("d8mv7p") };
-        try std.testing.expect(queried.active.visit(&row));
+        try std.testing.expectEqual(seq <= width, page.visit(&row));
+        try std.testing.expect(live.active.visit(&row));
     }
-    try std.testing.expect(!try mergeCandidates(&queried, &page, Undamaged{}));
-    try std.testing.expectEqual(width, page.count);
-    try std.testing.expectEqual(width, page.last);
-    try std.testing.expect(!page.more);
+    try mergeLive(&live, &merged);
+    for ([_]*const ListPage{ &page, &merged }) |result| {
+        try std.testing.expectEqual(width, result.count);
+        try std.testing.expectEqual(width, result.last);
+        try std.testing.expect(!result.more);
+    }
 }
 
 const retry_crossings = rsql.Read(.{
@@ -304,11 +307,13 @@ test "retry crossings publish a commit only when a Session crossed its deadline"
 }
 
 fn Wide(comptime Row: type) type {
+    @setEvalBranchQuota(20_000);
     const info = @typeInfo(Row).@"struct";
     var types: [info.field_names.len]type = undefined;
     for (info.field_types, &types) |Field, *wide| wide.* = switch (Field) {
-        rsql.Positive, u64 => i64,
-        ?rsql.Positive, ?u64 => ?i64,
+        rsql.Positive, u64, bool => i64,
+        ?rsql.Positive, ?u64, ?bool => ?i64,
+        connection.Name => Bounded(@typeInfo(@FieldType(connection.Name, "bytes")).array.len),
         else => Field,
     };
     const attrs: [info.field_names.len]std.lang.Type.Struct.FieldAttributes = @splat(.{});
@@ -316,22 +321,24 @@ fn Wide(comptime Row: type) type {
 }
 
 fn narrow(wide: anytype, out: anytype) error{CorruptStore}!void {
+    @setEvalBranchQuota(20_000);
     const info = @typeInfo(@TypeOf(out.*)).@"struct";
     inline for (info.field_names, info.field_types) |name, Field| {
-        const value = @field(wide, name);
-        @field(out, name) = switch (Field) {
-            rsql.Positive => try narrowPositive(value),
-            ?rsql.Positive => if (value) |found| try narrowPositive(found) else null,
-            u64 => std.math.cast(u64, value) orelse return error.CorruptStore,
-            ?u64 => if (value) |found| std.math.cast(u64, found) orelse return error.CorruptStore else null,
-            else => value,
-        };
+        @field(out, name) = try narrowValue(Field, @field(wide, name));
     }
 }
 
-fn narrowPositive(value: i64) error{CorruptStore}!rsql.Positive {
-    if (value <= 0) return error.CorruptStore;
-    return .of(@intCast(value));
+fn narrowValue(comptime Field: type, value: anytype) error{CorruptStore}!Field {
+    return switch (Field) {
+        rsql.Positive => if (value > 0) .of(@intCast(value)) else error.CorruptStore,
+        u64 => std.math.cast(u64, value) orelse error.CorruptStore,
+        bool => if (value == 0 or value == 1) value == 1 else error.CorruptStore,
+        ?rsql.Positive => if (value) |found| try narrowValue(rsql.Positive, found) else null,
+        ?u64 => if (value) |found| try narrowValue(u64, found) else null,
+        ?bool => if (value) |found| try narrowValue(bool, found) else null,
+        connection.Name => connection.Name.parse(value.slice()) orelse error.CorruptStore,
+        else => value,
+    };
 }
 
 const archived_page_capacity = session_list.max_window_rows + 1;
@@ -404,16 +411,11 @@ const ArchivedPage = struct {
         page.failure = null;
     }
 
-    fn leaveOutDamaged(page: *ArchivedPage, a: anytype, from: usize) !void {
+    fn leaveOutUnreadable(page: *ArchivedPage, from: usize) void {
         var kept = from;
         for (page.rows[from..page.count]) |*row| {
-            const id = row.session_ref.slice()[0..change_ring.id_bytes].*;
-            if (a.lane.host.isDamaged(id)) continue;
             var checked: ArchivedRow = undefined;
-            checkArchivedRow(row, &checked) catch |err| {
-                try a.lane.host.setAside(id, err, list_operation);
-                continue;
-            };
+            checkArchivedRow(row, &checked) catch continue;
             page.rows[kept] = row.*;
             kept += 1;
         }
@@ -433,7 +435,7 @@ const ArchivedPage = struct {
             if (page.failure) |err| return err;
             const fetched = page.count - kept;
             if (fetched != 0) key = std.math.cast(u64, page.rows[page.count - 1].archive_seq) orelse 0;
-            try page.leaveOutDamaged(a, kept);
+            page.leaveOutUnreadable(kept);
             if (fetched < wanted or page.count > size) break;
         }
         const beyond = page.count > size;
@@ -515,10 +517,10 @@ fn readArchivedWindow(a: anytype, window: session_list.ArchivedWindow, generatio
 pub const Scratch = struct {
     archived: ArchivedPage = .{},
     page: ListPage = .{},
-    queried: CandidateLists = .{},
+    live: LivePages = .{},
     changed: [change_ring.capacity]change_ring.Id = undefined,
     list_rows: ListRows = .{},
-    work_rows: report_domain.WorkRows = .{},
+    work_rows: ListWorks = .{},
     subtree: SubtreeFold = .{},
 };
 
@@ -532,36 +534,41 @@ pub fn readSessionList(a: anytype, request: *const session_list.ListSessions, sc
     }
 }
 
-fn selectSessions(a: anytype, request: *const session_list.ListSessions, page: *ListPage, queried: *CandidateLists) !void {
+fn selectSessions(a: anytype, request: *const session_list.ListSessions, after: u64, page: *ListPage, live: *LivePages) !void {
     const bound: u64 = if (request.after == 0) std.math.maxInt(i64) else request.ceiling;
-    page.* = .{};
-    if (request.after == 0) a.readEach(list_ceiling, .{}, 1, &page.maximum) else page.maximum.row = .{ .ceiling = bound };
-    const live_tab = request.workspace == null and request.archive == .active;
-    var after = request.after;
-    while (true) {
-        queried.* = .{};
-        if (request.workspace) |*workspace|
-            a.readEach(workspace_list_page, .{ .after = after, .ceiling = bound, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, &queried.active)
-        else if (live_tab) {
-            a.readEach(live_active_page, .{ .after = after, .ceiling = bound }, list_limit, &queried.active);
-            a.readEach(live_turn_page, .{ .after = after, .ceiling = bound }, list_limit, &queried.turn);
-            a.readEach(live_action_page, .{ .after = after, .ceiling = bound }, list_limit, &queried.action);
-        } else a.readEach(list_page, .{ .after = after, .ceiling = bound, .archive = request.archive }, list_limit, &queried.active);
-        try store_access.runAs(a, error.SessionReadFailed);
-        if (!try mergeCandidates(queried, page, a.lane.host)) return;
-        after = page.seen;
+    live.* = .{};
+    page.more = false;
+    if (page.maximum.row == null) {
+        if (request.after == 0) a.readEach(list_ceiling, .{}, 1, &page.maximum) else page.maximum.row = .{ .ceiling = bound };
     }
+    const live_tab = request.workspace == null and request.archive == .active;
+    if (request.workspace) |*workspace|
+        a.readEach(workspace_list_page, .{ .after = after, .ceiling = bound, .digest = store_core.workspaceDigest(workspace.slice()), .workspace = workspace.slice(), .archive = request.archive }, list_limit, page)
+    else if (live_tab) {
+        a.readEach(live_active_page, .{ .after = after, .ceiling = bound }, list_limit, &live.active);
+        a.readEach(live_turn_page, .{ .after = after, .ceiling = bound }, list_limit, &live.turn);
+        a.readEach(live_action_page, .{ .after = after, .ceiling = bound }, list_limit, &live.action);
+    } else a.readEach(list_page, .{ .after = after, .ceiling = bound, .archive = request.archive }, list_limit, page);
+    try store_access.runAs(a, error.SessionReadFailed);
+    if (live_tab) try mergeLive(live, page);
+    if (page.failure) |err| return err;
 }
 
 fn readAllSessions(a: anytype, request: *const session_list.ListSessions, generation: u64, scratch: *Scratch, visitor: anytype) !void {
     const page = &scratch.page;
+    page.* = .{};
     const now = try readNow(a);
+    var after = request.after;
+    var kept: usize = 0;
     while (true) {
-        try selectSessions(a, request, page, &scratch.queried);
-        if (try loadHealthyRows(a, request, scratch, page.refs[0..page.count], now)) break;
+        try selectSessions(a, request, after, page, &scratch.live);
+        after = page.last;
+        page.count = try loadRows(a, request, scratch, page.refs[0..page.count], kept, now);
+        kept = page.count;
+        if (!page.more or page.count == page.refs.len) break;
     }
     const ceiling = (page.maximum.row orelse return error.SessionReadFailed).ceiling;
-    try writeRows(a, scratch, page.count, now, visitor);
+    try writeRows(a, scratch, page.refs[0..page.count], now, visitor);
     var token: [change_ring.Token.max_bytes]u8 = undefined;
     const since = (change_ring.Token{ .instance = a.lane.host.instance, .generation = generation }).format(&token);
     try visitor.tail(if (page.more)
@@ -613,7 +620,6 @@ fn changedAncestorArgs(seeds: []const change_ring.Id, workspace: ?[]const u8, ar
 }
 
 const ChangedCandidates = struct {
-    host: *const store_core.Store,
     refs: [session_list.session_list_page_size + 1]change_ring.Id = undefined,
     count: usize = 0,
     after: ?*const change_ring.Id,
@@ -621,7 +627,6 @@ const ChangedCandidates = struct {
 
     fn add(self: *ChangedCandidates, ref: *const change_ring.Id) void {
         if (self.after) |after| if (std.mem.order(u8, ref, after) != .gt) return;
-        if (self.host.isDamaged(ref.*)) return;
         var at: usize = 0;
         while (at < self.count and std.mem.order(u8, &self.refs[at], ref) == .lt) : (at += 1) {}
         if (at < self.count and std.mem.eql(u8, &self.refs[at], ref)) return;
@@ -654,7 +659,8 @@ fn readChangedSessions(a: anytype, request: *const session_list.ListSessions, si
         workspace = if (key) |row| row.workspace_key.get() else 0;
     }
     const self = a.lane.host;
-    const after: ?*const change_ring.Id = if (request.changed) |*changed| &changed.after_reference else null;
+    var cursor: change_ring.Id = undefined;
+    var after: ?*const change_ring.Id = if (request.changed) |*changed| &changed.after_reference else null;
     const seeds = seeds: {
         const changes = self.lockChanges();
         defer self.unlockChanges();
@@ -662,9 +668,11 @@ fn readChangedSessions(a: anytype, request: *const session_list.ListSessions, si
     } orelse return readAllSessions(a, request, generation, scratch, visitor);
     const scope: ?[]const u8 = if (request.workspace) |*workspace_scope| workspace_scope.slice() else null;
     const now = try readNow(a);
-    var candidates: ChangedCandidates = undefined;
-    while (true) {
-        candidates = .{ .host = self, .after = after };
+    const refs = &scratch.page.refs;
+    var kept: usize = 0;
+    var more = true;
+    while (more and kept < refs.len) {
+        var candidates: ChangedCandidates = .{ .after = after };
         var first: usize = 0;
         while (first < seeds.len) : (first += session_list.session_list_page_size) {
             const batch = seeds[first..@min(seeds.len, first + session_list.session_list_page_size)];
@@ -673,15 +681,21 @@ fn readChangedSessions(a: anytype, request: *const session_list.ListSessions, si
         }
         if (seeds.len != 0) try runList(a);
         if (candidates.failure) |err| return err;
-        if (try loadHealthyRows(a, request, scratch, candidates.refs[0..@min(candidates.count, session_list.session_list_page_size)], now)) break;
+        const taken = @min(candidates.count, refs.len - kept);
+        more = candidates.count > taken;
+        @memcpy(refs[kept..][0..taken], candidates.refs[0..taken]);
+        if (taken != 0) {
+            cursor = candidates.refs[taken - 1];
+            after = &cursor;
+        }
+        kept = try loadRows(a, request, scratch, refs[0 .. kept + taken], kept, now);
     }
-    const changed = candidates.refs[0..candidates.count];
-    const count = @min(changed.len, session_list.session_list_page_size);
-    try writeRows(a, scratch, count, now, visitor);
+    const changed = refs[0..kept];
+    try writeRows(a, scratch, changed, now, visitor);
     var token: [change_ring.Token.max_bytes]u8 = undefined;
     const next = (change_ring.Token{ .instance = self.instance, .generation = through }).format(&token);
-    try visitor.tail(if (changed.len > count)
-        .{ .changed = .{ .since = next, .through = through, .after_reference = &changed[count - 1] } }
+    try visitor.tail(if (more)
+        .{ .changed = .{ .since = next, .through = through, .after_reference = &changed[kept - 1] } }
     else
         .{ .last = .{ .delta = .changed, .since = next } });
 }
@@ -769,15 +783,13 @@ const Rollup = struct {
 };
 
 const SubtreeFold = struct {
-    damaged: ?change_ring.Id = null,
-    cycle: bool = false,
     decoded: descendant_work.Row = undefined,
     narrowed: DescendantRow = undefined,
     work: WorkRead = undefined,
     roots: []const change_ring.Id = &.{},
     totals: []Rollup = &.{},
     now_ms: u64 = 0,
-    failure: ?error{ CorruptStore, ActionReadFailed } = null,
+    failure: ?error{CorruptStore} = null,
 
     pub fn visit(self: *SubtreeFold, row: *const descendant_work.Row) bool {
         self.fold(row) catch |err| {
@@ -787,39 +799,27 @@ const SubtreeFold = struct {
         return true;
     }
 
-    fn fold(self: *SubtreeFold, row: *const descendant_work.Row) error{ CorruptStore, ActionReadFailed }!void {
-        if (row.cycle) self.cycle = true;
-        if (row.origin.slice().len != change_ring.id_bytes or row.session_ref.slice().len != change_ring.id_bytes or row.cycle) return error.CorruptStore;
-        const member = row.session_ref.slice()[0..change_ring.id_bytes].*;
-        errdefer self.damaged = member;
+    fn fold(self: *SubtreeFold, row: *const descendant_work.Row) error{CorruptStore}!void {
+        if (row.origin.slice().len != change_ring.id_bytes or row.session_ref.slice().len != change_ring.id_bytes or row.cycle != 0) return error.CorruptStore;
         var index: usize = 0;
         while (index < self.roots.len and !std.mem.eql(u8, row.origin.slice(), &self.roots[index])) : (index += 1) {}
         if (index == self.roots.len) return error.CorruptStore;
+        self.count(row, &self.totals[index]) catch {};
+    }
+
+    fn count(self: *SubtreeFold, row: *const descendant_work.Row, total: *Rollup) !void {
         const narrowed = &self.narrowed;
         try narrow(row, narrowed);
         self.work = .{ .session = row.session_ref.slice() };
         try self.work.decode(narrowed);
         const work = try self.work.work(narrowed.created_at.get(), self.now_ms);
-        const total = &self.totals[index];
-        total.subtree_state_change_at = @max(total.subtree_state_change_at, try stateChangeAt(.of(narrowed), &self.work, work));
-        total.descendant_count = std.math.add(u64, total.descendant_count, 1) catch return error.CorruptStore;
-        if (session_work.standing(work.state, work.actions.decide != null) == .needs_you) total.descendant_needs_you_count = std.math.add(u64, total.descendant_needs_you_count, 1) catch return error.CorruptStore;
+        const changed_at = try stateChangeAt(.of(narrowed), &self.work, work);
+        const members = std.math.add(u64, total.descendant_count, 1) catch return error.CorruptStore;
+        total.subtree_state_change_at = @max(total.subtree_state_change_at, changed_at);
+        total.descendant_count = members;
+        if (session_work.standing(work.state, work.actions.decide != null) == .needs_you) total.descendant_needs_you_count += 1;
     }
 };
-
-fn HealthyMembers(comptime Access: type) type {
-    return struct {
-        a: *const Access,
-        subtree: *SubtreeFold,
-        decoded: *descendant_work.Row,
-
-        pub fn visit(self: *@This(), row: *const descendant_work.Row) bool {
-            const ref = row.session_ref.slice();
-            if (ref.len == change_ring.id_bytes and self.a.lane.host.isDamaged(ref[0..change_ring.id_bytes].*)) return true;
-            return self.subtree.visit(row);
-        }
-    };
-}
 
 const settings_columns = "session.session_ref,session.archive_seq,session.parent_ref,session.creator_ref,session.workspace,session.provider,session.model," ++ tool_set.currentNamesSql("session", false) ++ " AS tools,session.permission_mode,session.label,session.created_at,session.revision,coalesce((SELECT state.next_position FROM session_state state WHERE state.session_ref=session.session_ref),(SELECT max(entry.session_position) FROM conversation_entry entry WHERE entry.session_ref=session.session_ref)+1,1) AS next_position," ++
     archive_membership.stateSql("session") ++ " AS archive_state," ++
@@ -835,7 +835,7 @@ pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.firs
 pub const list_rows = rsql.Read(.{
     .sql = page_slots.statement(list_rows_source),
     .Args = page_slots.Args,
-    .Row = ListRow,
+    .Row = Wide(ListRow),
     .cardinality = .each,
 });
 
@@ -878,27 +878,58 @@ const ListScratch = struct {
 };
 
 const ListRows = struct {
-    decoded: ListRow = undefined,
+    decoded: list_rows.Row = undefined,
     rows: [session_list.session_list_page_size]ListRow = undefined,
+    into: []ListRow = &.{},
     slots: page_slots.PageSlots(error{CorruptStore}) = .{},
+    readable: [session_list.session_list_page_size]bool = undefined,
 
-    fn queue(rows: *ListRows, a: anytype, references: []const change_ring.Id) error{CorruptStore}!void {
+    fn queue(rows: *ListRows, a: anytype, references: []const change_ring.Id, from: usize) error{CorruptStore}!void {
+        rows.into = rows.rows[from..];
+        rows.readable = @splat(false);
         try rows.slots.bind(null, references);
         if (rows.slots.args()) |args| a.readEach(list_rows, args, std.math.maxInt(u64), rows);
     }
 
-    pub fn visit(rows: *ListRows, row: *const ListRow) bool {
-        return rows.slots.keep(rows.take(row));
+    pub fn visit(rows: *ListRows, row: *const list_rows.Row) bool {
+        const slot = rows.slots.slotOf(row.session_ref.slice()) catch |err| return rows.slots.keep(err);
+        const kept = &rows.into[slot];
+        rows.readable[slot] = if (narrow(row, kept)) true else |_| false;
+        if (rows.readable[slot]) kept.label = saved_label.labelWords(kept.label);
+        return true;
+    }
+};
+
+const list_work_rows = rsql.Read(.{
+    .sql = page_slots.statement(report_domain.work_rows_source),
+    .Args = page_slots.Args,
+    .Row = Wide(report_domain.work_rows.Row),
+    .cardinality = .each,
+});
+
+const ListWorks = struct {
+    decoded: list_work_rows.Row = undefined,
+    narrowed: report_domain.work_rows.Row = undefined,
+    reads: []WorkRead = &.{},
+    slots: page_slots.PageSlots(error{CorruptStore}) = .{},
+    readable: [session_list.session_list_page_size]bool = undefined,
+
+    fn queue(rows: *ListWorks, a: anytype, reads: []WorkRead) error{CorruptStore}!void {
+        rows.reads = reads;
+        rows.readable = @splat(false);
+        try rows.slots.bind("session", reads);
+        if (rows.slots.args()) |args| a.readEach(list_work_rows, args, std.math.maxInt(u64), rows);
     }
 
-    fn take(rows: *ListRows, row: *const ListRow) error{CorruptStore}!void {
-        const kept = &rows.rows[try rows.slots.slotOf(row.session_ref.slice())];
-        kept.* = row.*;
-        kept.label = saved_label.labelWords(kept.label);
+    pub fn visit(rows: *ListWorks, row: *const list_work_rows.Row) bool {
+        const slot = rows.slots.slotOf(row.work_ref.slice()) catch |err| return rows.slots.keep(err);
+        rows.readable[slot] = if (rows.take(row, &rows.reads[slot])) true else |_| false;
+        return true;
     }
 
-    fn finish(rows: *const ListRows) error{CorruptStore}!void {
-        return rows.slots.finish();
+    fn take(rows: *ListWorks, row: *const list_work_rows.Row, work: *WorkRead) !void {
+        try narrow(row, &rows.narrowed);
+        try work.decode(&rows.narrowed);
     }
 };
 
@@ -906,80 +937,55 @@ fn readNow(a: anytype) !u64 {
     return std.math.cast(u64, try store_core.readUnixMilliseconds(a.lane.host.io)) orelse error.IntegerOutOfRange;
 }
 
-fn loadHealthyRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, references: []const change_ring.Id, now: u64) !bool {
+noinline fn loadRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, references: []change_ring.Id, from: usize, now: u64) !usize {
     const list = a.lane.reportScratch(ListScratch);
-    const fault = try loadRows(a, request, scratch, list, references, now) orelse return true;
-    try setAsideDamaged(a, request, scratch, list, references, now, fault);
-    return false;
-}
-
-fn writeRows(a: anytype, scratch: *Scratch, count: usize, now: u64, visitor: anytype) !void {
-    const list = a.lane.reportScratch(ListScratch);
-    try visitor.head();
-    try readRowSettings(a, list.shown[0..count], scratch.list_rows.rows[0..count], list.rollups[0..count], now, visitor);
-}
-
-const Fault = struct { cause: anyerror, member: ?change_ring.Id = null };
-
-noinline fn loadRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, list: *ListScratch, references: []const change_ring.Id, now: u64) !?Fault {
-    const works = list.works[0..references.len];
-    const rollups = list.rollups[0..references.len];
+    const batch = references[from..];
+    const works = list.works[from..references.len];
+    const rollups = list.rollups[from..references.len];
     @memset(rollups, .{});
     const subtree = &scratch.subtree;
-    subtree.damaged = null;
-    subtree.cycle = false;
-    subtree.roots = references;
+    subtree.roots = batch;
     subtree.totals = rollups;
     subtree.now_ms = now;
     subtree.failure = null;
-    var members: HealthyMembers(@TypeOf(a.*)) = .{ .a = a, .subtree = subtree, .decoded = &subtree.decoded };
-    if (references.len != 0) {
-        const args = try subtreeArgs(request, references);
-        a.readEach(descendant_work, args, std.math.maxInt(u64), &members);
+    if (batch.len != 0) {
+        const args = try subtreeArgs(request, batch);
+        a.readEach(descendant_work, args, std.math.maxInt(u64), subtree);
     }
-    for (references, works) |*reference, *work| work.* = .{ .session = reference };
+    for (batch, works) |*reference, *work| work.* = .{ .session = reference };
     try scratch.work_rows.queue(a, works);
-    try scratch.list_rows.queue(a, references);
-    runList(a) catch |err| {
-        if (!store_core.sessionDamaged(error{}, err)) return err;
-        a.failure = null;
-        a.failed_sql = null;
-        return .{ .cause = err };
-    };
-    checkRows(scratch, list, references, now) catch |err| {
-        if (subtree.cycle) return err;
-        return .{ .cause = err, .member = subtree.damaged };
-    };
-    return null;
+    try scratch.list_rows.queue(a, batch, from);
+    try runList(a);
+    if (scratch.work_rows.slots.failure) |err| return err;
+    if (subtree.failure) |err| return err;
+    if (scratch.list_rows.slots.failure) |err| return err;
+    var kept = from;
+    for (from..references.len) |at| {
+        if (!scratch.list_rows.readable[at - from] or !scratch.work_rows.readable[at - from]) continue;
+        if (!readable(list, &references[at], &scratch.list_rows.rows[at], references.len, at, now)) continue;
+        references[kept] = references[at];
+        list.works[kept] = list.works[at];
+        list.rollups[kept] = list.rollups[at];
+        scratch.list_rows.rows[kept] = scratch.list_rows.rows[at];
+        kept += 1;
+    }
+    return kept;
 }
 
-fn checkRows(scratch: *Scratch, list: *ListScratch, references: []const change_ring.Id, now: u64) !void {
-    try scratch.work_rows.finish();
-    if (scratch.subtree.failure) |err| return err;
-    try scratch.list_rows.finish();
+noinline fn readable(list: *ListScratch, reference: *const change_ring.Id, row: *ListRow, count: usize, at: usize, now: u64) bool {
+    list.shown[at] = .{ .reference = reference, .work = &list.works[at] };
+    var sorted: [tool_name.max_tools][]const u8 = undefined;
+    _ = rowValues(list.shown[0..count], list.rollups[0..count], at, now, row, &sorted) catch return false;
+    return true;
+}
+
+fn writeRows(a: anytype, scratch: *Scratch, references: []const change_ring.Id, now: u64, visitor: anytype) !void {
+    const list = a.lane.reportScratch(ListScratch);
     const shown = list.shown[0..references.len];
     for (references, list.works[0..references.len], shown) |*reference, *work, *row| row.* = .{ .reference = reference, .work = work };
-    for (scratch.list_rows.rows[0..references.len], 0..) |*row, index| {
-        var sorted: [tool_name.max_tools][]const u8 = undefined;
-        _ = try rowValues(shown, list.rollups[0..references.len], index, now, row, &sorted);
-    }
+    try visitor.head();
+    try readRowSettings(a, shown, scratch.list_rows.rows[0..references.len], list.rollups[0..references.len], now, visitor);
 }
-
-noinline fn setAsideDamaged(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, list: *ListScratch, references: []const change_ring.Id, now: u64, found: Fault) !void {
-    var fault = found;
-    var suspects = references;
-    while (fault.member == null and suspects.len > 1) {
-        const half = suspects[0 .. suspects.len / 2];
-        if (try loadRows(a, request, scratch, list, half, now)) |within| {
-            fault = within;
-            suspects = half;
-        } else suspects = suspects[half.len..];
-    }
-    if (fault.member == null) fault = try loadRows(a, request, scratch, list, suspects, now) orelse return error.CorruptStore;
-    try a.lane.host.setAside(fault.member orelse suspects[0], fault.cause, list_operation);
-}
-
-const list_operation = "readSessionList";
 
 const ShownRow = struct { reference: *const change_ring.Id, work: *const WorkRead };
 
