@@ -6110,7 +6110,7 @@ pub const Entry = struct {
         comptime assertSmallResult(@TypeOf(result));
         return result catch |err| {
             rollbackAfterError(self.lane, faults) catch |rollback_err| {
-                stderr.print("rui: Store rollback failed: {s} after {s}\n", .{ @errorName(rollback_err), @errorName(err) });
+                rollbackHides(err);
                 return self.lane.classify(rollback_err);
             };
             if (Ordinary.contains(Expected, err)) return err;
@@ -6328,6 +6328,10 @@ pub const BatchExecutor = struct {
 
     pub fn resetSecond(executor: *BatchExecutor) void {
         executor.lane.shard.transaction.second = 0;
+    }
+
+    pub fn rollbackFailed(_: *BatchExecutor, err: anyerror) void {
+        stderr.print("rui: Store rollback failed: {s}\n", .{@errorName(err)});
     }
 
     pub fn sendRollback(executor: *BatchExecutor, which: write_batch.Control) !bool {
@@ -7340,6 +7344,11 @@ pub const IdentityMarks = rsql.Write(.{
     },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
+
+pub fn rollbackHides(cause: anyerror) void {
+    if (cause == error.CanonicalRollbackFailed) return;
+    stderr.print("rui: Store work before the failed rollback ended with: {s}\n", .{@errorName(cause)});
+}
 
 pub fn rollbackAfterError(lane: *Lane, faults: Faults) !void {
     var executor: BatchExecutor = .{ .lane = lane };
