@@ -841,7 +841,7 @@ func TestLevelSnapshot(t *testing.T) {
 		owed        string
 	}
 	look := func(begin, end int64) (out []got) {
-		rows, _ := l.snapshot(begin, end)
+		rows, _, _ := l.snapshot(begin, end)
 		for _, r := range rows {
 			out = append(out, got{r.Agent, r.Call, r.SentNs, r.NextReceivedNs, r.Owed})
 		}
@@ -859,5 +859,60 @@ func TestLevelSnapshot(t *testing.T) {
 	want = []got{{2, 0, 130, 0, "request"}, {3, 0, 250, 0, ""}, {3, 0, 270, 0, ""}}
 	if rows := look(200, 300); !slices.Equal(rows, want) {
 		t.Errorf("next window %+v, want %+v", rows, want)
+	}
+}
+
+func TestLevelSnapshotMessages(t *testing.T) {
+	const begin, end = 100, 200
+	cases := []struct {
+		name                     string
+		history                  bool
+		due, submitted, received int64
+		want                     []messageRow
+	}{
+		{"answered in the window", false, 110, 112, 150, []messageRow{{Kind: "message", SentNs: 112, NextReceivedNs: 150}}},
+		{"sent before it, answered in it", false, 50, 52, 150, []messageRow{{Kind: "message", SentNs: 52, NextReceivedNs: 150}}},
+		{"answered before it", false, 50, 52, 90, nil},
+		{"waiting at its end", false, 110, 112, 0, []messageRow{{Kind: "message", SentNs: 112}}},
+		{"answered after its end", false, 110, 112, 250, []messageRow{{Kind: "message", SentNs: 112}}},
+		{"not yet accepted", false, 110, 0, 0, []messageRow{{Kind: "message", SentNs: 110}}},
+		{"submitted after its end", false, 190, 210, 0, nil},
+		{"history", true, 110, 112, 150, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			l := newLevelRun(1)
+			u := &userRow{DueNs: c.due, SubmittedNs: c.submitted, History: c.history}
+			if c.submitted != 0 {
+				u.ReadyNs = c.due
+			}
+			l.submitted(u)
+			if c.received != 0 {
+				l.received(&callRow{}, c.received)
+			}
+			if _, got, _ := l.snapshot(begin, end); !slices.Equal(got, c.want) {
+				t.Errorf("messages %+v, want %+v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestLevelSnapshotKeepsAWaitingMessage(t *testing.T) {
+	l := newLevelRun(1)
+	l.submitted(&userRow{DueNs: 10, ReadyNs: 10, SubmittedNs: 12})
+	for _, step := range []struct {
+		begin, end, received int64
+		want                 []messageRow
+	}{
+		{100, 200, 0, []messageRow{{Kind: "message", SentNs: 12}}},
+		{200, 300, 250, []messageRow{{Kind: "message", SentNs: 12, NextReceivedNs: 250}}},
+		{300, 400, 0, nil},
+	} {
+		if step.received != 0 {
+			l.received(&callRow{}, step.received)
+		}
+		if _, got, users := l.snapshot(step.begin, step.end); !slices.Equal(got, step.want) || len(users) != 0 {
+			t.Errorf("window from %d: messages %+v, users %+v, want %+v and none", step.begin, got, users, step.want)
+		}
 	}
 }

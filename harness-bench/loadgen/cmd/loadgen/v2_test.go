@@ -119,7 +119,15 @@ func expectLevel(t *testing.T, s *session, level, repeat int) measuredLevel {
 func checkWindow(t *testing.T, m msg, rows []windowRow) {
 	t.Helper()
 	begin, end, sent := m.num("begin_ns"), m.num("end_ns"), int64(0)
+	messages := 0
 	for _, r := range rows {
+		if r.Kind != nil && *r.Kind == "message" {
+			messages++
+			if r.SentNs == 0 || r.SentNs >= end || r.NextReceivedNs >= end || (r.NextReceivedNs != 0 && r.NextReceivedNs < max(begin, r.SentNs)) {
+				t.Errorf("message row outside its window: %+v", r)
+			}
+			continue
+		}
 		if r.ReceivedNs >= end || r.SentNs >= end || r.NextReceivedNs >= end {
 			t.Errorf("row past end_ns: %+v", r)
 		}
@@ -136,6 +144,9 @@ func checkWindow(t *testing.T, m msg, rows []windowRow) {
 		if r.Owed != owed {
 			t.Errorf("row owes %q, want %q: %+v", r.Owed, owed, r)
 		}
+	}
+	if messages == 0 {
+		t.Errorf("no message rows in %v", m)
 	}
 	if m.num("calls") != sent || sent < minCalls {
 		t.Errorf("measured %d calls, rows have %d sent in the window", m.num("calls"), sent)

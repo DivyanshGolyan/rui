@@ -329,7 +329,7 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			row := &userRow{Agent: e.Agent, Turn: e.Turn, DueNs: e.DueNs, History: e.History}
 			d.userRows = append(d.userRows, row)
 			if d.lv != nil {
-				d.lv.users = append(d.lv.users, row)
+				d.lv.submitted(row)
 			}
 			d.byTurn[[2]int{e.Agent, e.Turn}] = row
 			d.client.Submit(e.Agent, e.Turn, e.Text, func(o users.Outcome) {

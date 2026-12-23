@@ -54,6 +54,7 @@ type userRow struct {
 	AcceptedNs  int64 `json:"accepted_ns"`
 	SettledNs   int64 `json:"settled_ns,omitempty"`
 	History     bool  `json:"history,omitempty"`
+	calledNs    int64
 }
 
 type parameters struct {

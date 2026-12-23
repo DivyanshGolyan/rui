@@ -430,14 +430,10 @@ class LevelsTest(unittest.TestCase):
         self.assertFalse((self.root / 'out/state').exists())
 
     def test_the_first_failing_level_ends_the_run(self):
-        for change, rule in (({'calls': 50}, 'throughput'), ({'delay_s': 3}, 'delay')):
-            with self.subTest(rule=rule):
-                shutil.rmtree(self.root / 'out', ignore_errors=True)
-                result = self.played([OK, [change], OK])
-                self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
-                                 ('fail', 2, 3, rule))
-                self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']),
-                                 (2, True, 0))
+        result = self.played([OK, [{'delay_s': 3}], OK])
+        self.assertEqual((result['outcome'], result['passed'], result['broke_at'], result['broke_rule']),
+                         ('fail', 2, 3, 'delay'))
+        self.assertEqual((len(result['levels']), result['files_checked'], result['adapter_exit']), (2, True, 0))
 
     def test_a_late_generator_repeats_the_level_once(self):
         result = self.played([OK, [{'late': True}, {}]])
@@ -460,8 +456,8 @@ class LevelsTest(unittest.TestCase):
                 self.assertFalse(result['files_checked'])
 
     def test_a_harness_that_cannot_drain_has_unchecked_files(self):
-        result = self.played([OK, [{'calls': 1}]], stuck=True)
-        self.assertEqual((result['passed'], result['broke_rule'], result['files_checked']), (2, 'throughput', False))
+        result = self.played([OK, [{'delay_s': 3}]], stuck=True)
+        self.assertEqual((result['passed'], result['broke_rule'], result['files_checked']), (2, 'delay', False))
         self.assertIn('turns never ended', result['drain_error'])
         shutil.rmtree(self.root / 'out')
         result = self.played([OK, OK], stuck=True)
@@ -473,7 +469,7 @@ class LevelsTest(unittest.TestCase):
                          ('fail', 0, 'correct', True))
 
     def test_score_prints_recorded_server_use_even_when_no_call_completed(self):
-        self.played([OK, [{'calls': 0}]])
+        self.played([OK, [{'calls': 0, 'delay_s': 3}]])
         path = self.root / 'out/result.json'
         result = json.loads(path.read_text())
         self.assertEqual(result['size'], {'vcpus': 4, 'memory_bytes': 8 << 30})
