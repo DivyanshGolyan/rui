@@ -564,9 +564,10 @@ pub const SubmitMessage = struct {
         if (command.configuration) |*configuration| {
             try configuration_domain.prepareConfiguration(r, "", configuration, t.creation, t.input.tools, t.input.plan != null);
         } else {
-            readTarget(r, command.session.slice(), &t.target);
+            t.target = null;
             if (t.input.import_step) |own| own.queueNext(r, command.session.slice(), &t.import_next);
             if (session_id.valid(command.session.slice())) {
+                r.read(target_session, .{ .session = command.session.slice(), .headed = true }, &t.target);
                 try t.selection.lookup(r, command.session.slice());
             }
             if (t.input.parts_saving == null) content_domain.lookup(r, &message.text);
