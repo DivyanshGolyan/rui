@@ -1488,6 +1488,7 @@ fn checkerKeyFor(comptime slots: usize, comptime stamps: []const []const u8) []c
         .stamps = stamps,
         .connection_bytes = connection.max_name_bytes,
         .provider_bytes = statement_inputs.max_provider_bytes,
+        .forced_uniques = statement_inputs.mysql_forced_uniques,
     })});
 }
 
@@ -2319,16 +2320,6 @@ fn isIndexHint(name: []const u8) bool {
     return std.mem.eql(u8, name, "index") or std.mem.eql(u8, name, "sqlite_index") or std.mem.eql(u8, name, "mysql_unique");
 }
 
-fn inlineUnique(table: []const u8, column: []const u8) bool {
-    for (schema.tables) |candidate| {
-        if (!std.mem.eql(u8, candidate.name, table)) continue;
-        for (candidate.uniques) |key| {
-            if (std.mem.eql(u8, key[0], column)) return true;
-        }
-    }
-    return false;
-}
-
 fn indexHintRefusal(comptime hint: []const u8, comptime name: []const u8) ?[]const u8 {
     if (!schema.hasIndex(name)) return "rsql: no index named " ++ name;
     if (!schema.sqliteHasIndex(name)) return "rsql: @" ++ hint ++ " cannot name " ++ name ++ "; SQLite does not create it";
@@ -2644,7 +2635,7 @@ const Parser = struct {
         const named = try p.name();
         try p.expectSymbol(")");
         if (std.mem.eql(u8, hint, "@mysql_unique")) {
-            if (defined or !inlineUnique(written, named)) return p.refuseWith("rsql: @mysql_unique needs a UNIQUE beginning with " ++ written ++ "." ++ named);
+            if (defined or !statement_inputs.mysqlCanForceUnique(written, named)) return p.refuseWith("rsql: @mysql_unique names a key in schema.mysql_forced_uniques, and " ++ written ++ "." ++ named ++ " is not one");
             return named;
         }
         if (defined or !isIndexOf(written, named)) return p.refuseWith("rsql: " ++ hint ++ " names an index of its own table, and " ++ written ++ " has no index " ++ named);
@@ -5674,7 +5665,7 @@ test "MySQL unique hints use the owning table's inline key and leave SQLite to c
     });
     try std.testing.expectEqualStrings("SELECT created_seq FROM session FORCE INDEX (created_seq) WHERE created_seq>? ORDER BY created_seq LIMIT 9", comptime Range.mysql.prepared());
     try std.testing.expectEqualStrings("SELECT created_seq FROM session  WHERE created_seq>?1 ORDER BY created_seq LIMIT 9", Range.sql);
-    try std.testing.expectEqualStrings("rsql: @mysql_unique needs a UNIQUE beginning with session.workspace", comptime statementError(.read, "SELECT created_seq FROM session @mysql_unique(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
+    try std.testing.expectEqualStrings("rsql: @mysql_unique names a key in schema.mysql_forced_uniques, and session.workspace is not one", comptime statementError(.read, "SELECT created_seq FROM session @mysql_unique(workspace) WHERE created_seq>?1", Range.Args, Range.Row).?);
 }
 
 test "index hints require the right engine and owning table, including Page arms" {
