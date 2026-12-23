@@ -14,7 +14,7 @@ const auth_file = @import("mcp/auth_file.zig");
 const server_mcp_auth = @import("server_mcp_auth.zig");
 
 pub const Client = post.Client;
-pub const client: Client = .{ .name = "rui", .version = protocol.wire_version };
+pub const client = post.rui;
 pub const pollfds_per_child = 3;
 pub const spawn_transient_fds = 4;
 
@@ -117,7 +117,6 @@ pub const Server = struct {
     fallback: ?*Server = null,
     next_retired: ?*Server = null,
     dynamic: bool = false,
-    listing_generation: ?u64 = null,
 
     label: protocol.Bounded(hs.max_mcp_name_bytes) = .{},
     timeout_ms: u64 = default_timeout_ms,
@@ -206,7 +205,8 @@ pub const Server = struct {
             return @intCast(@divTrunc(std.Io.Clock.Timestamp.now(self.io, .real).raw.nanoseconds, std.time.ns_per_s));
         }
 
-        pub fn refused(self: *SignedIn, generation: u64, refusal: server_mcp_auth.Refusal) void {
+        fn refused(context: *anyopaque, generation: u64, refusal: server_mcp_auth.Refusal) void {
+            const self: *SignedIn = @ptrCast(@alignCast(context));
             self.state.refused(self.scratch, generation, refusal, self.nowSeconds()) catch |err| diagnoseLoadFailure(err);
         }
 
@@ -216,7 +216,7 @@ pub const Server = struct {
     };
 
     pub const HttpTarget = union(enum) {
-        ready: struct { server: Transport.Server, generation: ?u64 = null },
+        ready: Transport.Server,
         hold,
         sign_in: @import("mcp/auth_machine.zig").Reason,
         load_failed: anyerror,
@@ -238,14 +238,15 @@ pub const Server = struct {
             .bearer_token = connection.token.slice(),
             .label = self.name(),
         };
-        const signed = connection.sign_in orelse return .{ .ready = .{ .server = server } };
+        const signed = connection.sign_in orelse return .{ .ready = server };
         const now = signed.nowSeconds();
         const bearer = signed.state.load(signed.scratch, now) catch |err| return .{ .load_failed = err };
         return switch (bearer) {
-            .none => .{ .ready = .{ .server = server } },
+            .none => .{ .ready = server },
             .token => |token| ready: {
                 server.bearer_token = token.bytes;
-                break :ready .{ .ready = .{ .server = server, .generation = token.generation } };
+                server.auth = .{ .sign_in = signed, .generation = token.generation, .refused = SignedIn.refused };
+                break :ready .{ .ready = server };
             },
             .hold => .hold,
             .refused => |reason| .{ .sign_in = reason },
@@ -254,7 +255,7 @@ pub const Server = struct {
 
     pub fn sendable(self: *const Server) ?Transport.Server {
         const target = self.httpTarget() orelse return null;
-        return if (target == .ready) target.ready.server else null;
+        return if (target == .ready) target.ready else null;
     }
 
     pub fn attach(self: *Server, transport: *Transport) http.EndpointError!void {
@@ -753,8 +754,8 @@ fn checkSignInFile(failure: ?anyerror) !void {
     server.transport.http.sign_in = &signed;
 
     const before = server.httpTarget().?.ready;
-    try std.testing.expectEqualStrings("", before.server.bearer_token);
-    try std.testing.expectEqual(@as(?u64, null), before.generation);
+    try std.testing.expectEqualStrings("", before.bearer_token);
+    try std.testing.expect(before.auth == null);
 
     var record: auth_record.Record = .{ .generation = 0 };
     try record.resource.set("https://mcp.example.test/mcp");
@@ -765,7 +766,7 @@ fn checkSignInFile(failure: ?anyerror) !void {
     if (failure) |expected| {
         const path = signed.state.path.slice();
         for ([_]bool{ false, true }) |prior| {
-            if (prior) try std.testing.expectEqualStrings("access.one", server.httpTarget().?.ready.server.bearer_token);
+            if (prior) try std.testing.expectEqualStrings("access.one", server.httpTarget().?.ready.bearer_token);
             try auth_file.writeMalformedForTesting(path);
             if (expected == error.InsecureCredentialFile) {
                 const file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{});
@@ -779,18 +780,18 @@ fn checkSignInFile(failure: ?anyerror) !void {
             try std.Io.Dir.deleteFileAbsolute(std.testing.io, path);
             if (prior) {
                 try record.access_token.set("access.two");
-            } else try std.testing.expectEqualStrings("", server.httpTarget().?.ready.server.bearer_token);
+            } else try std.testing.expectEqualStrings("", server.httpTarget().?.ready.bearer_token);
             _ = try auth_file.signIn(path, scratch, &record);
         }
-        try std.testing.expectEqualStrings("access.two", server.httpTarget().?.ready.server.bearer_token);
+        try std.testing.expectEqualStrings("access.two", server.httpTarget().?.ready.bearer_token);
         return;
     }
     _ = try auth_file.signIn(signed.state.path.slice(), scratch, &record);
     const after = server.httpTarget().?.ready;
-    try std.testing.expectEqualStrings("access.one", after.server.bearer_token);
-    try std.testing.expectEqual(@as(?u64, 1), after.generation);
+    try std.testing.expectEqualStrings("access.one", after.bearer_token);
+    try std.testing.expectEqual(1, after.auth.?.generation);
 
-    signed.refused(after.generation.?, .unauthorized);
+    after.auth.?.report(.unauthorized);
     try std.testing.expectEqual(Server.HttpTarget{ .sign_in = .refused }, server.httpTarget().?);
     try std.testing.expectEqual(@as(?Transport.Server, null), server.sendable());
 }

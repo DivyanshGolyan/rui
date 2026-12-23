@@ -242,9 +242,9 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
     const cause: Cause = if (trigger == .stop) .stop else if (now_ms >= self.deadline_ms) .timeout else .arrival;
     switch (self.channel) {
         .http => |*http| {
-            if (cause == .timeout and self.task == null) {
-                const prefix = http.current.interrupted(error.Timeout) catch return self.finishReply(http.answerPrefix(), .oversized);
-                if (prefix) |evidence| return self.finishReply(evidence, .truncated);
+            if (cause == .timeout) {
+                const prefix = http.current.interrupted(error.Timeout) catch http.answerPrefix();
+                if (prefix) |evidence| return self.interrupted(evidence, cause);
             }
             if (cause != .arrival) return self.deliveryLoss(cause, http.requestSent(), error.ConnectionLost);
             const may_send = trigger == .write or self.task != null;
@@ -254,10 +254,7 @@ pub fn step(self: *Running, now_ms: u64, trigger: Trigger) Step {
             else
                 self.deliveryLoss(.arrival, http.requestSent(), err);
             const evidence = answer orelse return .waiting;
-            if (evidence.interruption) |err| {
-                if (self.task != null) return self.deliveryLoss(.arrival, http.requestSent(), err);
-                return self.finishReply(evidence, .truncated);
-            }
+            if (evidence.interruption != null) return self.interrupted(evidence, cause);
             return self.finishReply(evidence, .complete);
         },
         .stdio => |stream| {
@@ -299,12 +296,21 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
     return if (written == .ended) written.ended.answer else null;
 }
 
+fn interrupted(self: *Running, answer: reply.Answer, cause: Cause) Step {
+    if (self.task != null and !reply.accessDenied(answer.status))
+        return self.deliveryLoss(cause, self.channel.http.requestSent(), answer.interruption orelse error.AnswerTooLarge);
+    return self.finishReply(answer, if (answer.interruption != null) .truncated else .oversized);
+}
+
 fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExtent) Step {
-    return self.finishAnswer(switch (extent) {
-        .complete => .{ .outcome = if (self.task) |task| reply.readTaskAnswer(answer, task.task_id) else reply.readCallAnswer(answer) },
+    const ending: result_text.Ending = if (self.task) |task|
+        .{ .outcome = reply.readTaskAnswer(answer, task.task_id) }
+    else switch (extent) {
+        .complete => .{ .outcome = reply.readCallAnswer(answer) },
         .truncated => .{ .truncated = answer },
         .oversized => .{ .oversized = answer },
-    });
+    };
+    return self.finishAnswer(ending);
 }
 
 fn finishAnswer(self: *Running, ending: result_text.Ending) Step {
@@ -705,12 +711,15 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
     const transport = try testTransport();
     defer freeTransport(transport);
     const body = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[]}}";
-    for ([_]bool{ true, false }) |deadline| {
+    for ([_]enum { call, poll, short }{ .call, .poll, .short }) |case| {
+        const deadline = case != .short;
         var script: Script = .{ .reply = if (deadline) "HTTP/1.1 403 Forbidden\r\nContent-Length: 99\r\n\r\n" else "HTTP/1.1 502 Bad Gateway\r\nContent-Type: application/json\r\nContent-Length: 99\r\n\r\n" ++ body, .gate_request = if (deadline) 1 else 0 };
         try script.start();
         defer script.stop();
         var running: Running = undefined;
-        try running.start(std.testing.allocator, testInput(transport, script.port), 0);
+        var input = testInput(transport, script.port);
+        if (case == .poll) input.request = .{ .task = .{ .method = .get, .task_id = "t" } };
+        try running.start(std.testing.allocator, input, 0);
         defer running.deinit();
         if (deadline) {
             try waitForSend(&running, &script);
@@ -720,10 +729,13 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
                 if (running.channel.http.current.received != 0) break;
                 transport.wait(10);
             } else return error.NoHead;
-            const ended = running.poll(running.deadlineMs()).?.ended;
-            try std.testing.expectEqual(result_text.Code.failed, result_text.classify(ended));
-            try std.testing.expectEqual(403, ended.truncated.status);
-            try std.testing.expectEqual(error.Timeout, ended.truncated.interruption.?);
+            const answer = running.poll(running.deadlineMs()).?;
+            const ended = answer.ended;
+            try std.testing.expectEqual(if (case == .poll) result_text.Code.indeterminate else result_text.Code.failed, result_text.classify(ended));
+            const partial = if (case == .poll) ended.outcome.task_lost.refused else ended.truncated;
+            try std.testing.expectEqual(.cut, partial.extent);
+            try std.testing.expectEqual(403, partial.status);
+            try std.testing.expectEqual(error.Timeout, partial.interruption.?);
         } else {
             const ended = (try drive(&running)).ended;
             try std.testing.expect(ended == .truncated);
@@ -732,6 +744,57 @@ test "Running interrupted HTTP answers preserve deadline refusal and short frami
             try std.testing.expectEqualStrings(body, ended.truncated.bytes);
             try std.testing.expectEqual(.cut, ended.truncated.extent);
             try std.testing.expectEqual(result_text.Code.succeeded, result_text.classify(ended));
+        }
+    }
+}
+
+test "Running settles an oversized task poll with its prefix and retries one that times out unless refused" {
+    const transport = try testTransport();
+    defer freeTransport(transport);
+    const task =
+        \\{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","taskId":"t","status":"working","ttlMs":null}}
+    ;
+    const padding: [window_bytes + 1 - task.len]u8 = @splat(' ');
+    const body = task ++ padding;
+    const poll_next = @import("../mcp_task_poll.zig");
+    const Case = struct { status: u16, stall: bool };
+    inline for ([_]Case{
+        .{ .status = 403, .stall = true },
+        .{ .status = 200, .stall = true },
+        .{ .status = 200, .stall = false },
+    }) |case| {
+        const header = std.fmt.comptimePrint("HTTP/1.1 {d} Test\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n", .{ case.status, body.len + @as(usize, @intFromBool(case.stall)) });
+        var script: Script = .{ .reply = header ++ body, .gate_request = @intFromBool(case.stall) };
+        try script.start();
+        defer script.stop();
+        var used: std.atomic.Value(u64) = .init(0);
+        var input = testInput(transport, script.port);
+        input.request = .{ .task = .{ .method = .get, .task_id = "t" } };
+        input.storage = .{ .io = std.testing.io, .directory = "", .action = 1, .budget = .{ .used = &used, .limit = window_bytes } };
+        var running: Running = undefined;
+        try running.start(std.testing.allocator, input, 0);
+        defer running.deinit();
+        const ended = if (case.stall) stalled: {
+            try waitForSend(&running, &script);
+            try std.testing.expect(script.sendGated(script.reply));
+            for (0..1000) |_| {
+                try std.testing.expectEqual(null, running.poll(1));
+                if (running.capture.?.progress().received == body.len) break;
+                transport.wait(10);
+            } else return error.NoBody;
+            break :stalled running.poll(running.deadlineMs()).?.ended;
+        } else (try drive(&running)).ended;
+        try std.testing.expectEqual(result_text.Code.indeterminate, result_text.classify(ended));
+        if (case.status == 403) {
+            const refusal = ended.outcome.task_lost.refused;
+            try std.testing.expectEqual(case.status, refusal.status);
+            try std.testing.expectEqual(.cut, refusal.extent);
+        } else if (case.stall) {
+            try std.testing.expect(ended == .timed_out);
+            try std.testing.expectEqual(.retry, poll_next.after(.poll, ended, null));
+        } else {
+            try std.testing.expect(std.mem.startsWith(u8, ended.outcome.task_lost.oversized.bytes, task));
+            try std.testing.expectEqual(.settle, poll_next.after(.poll, ended, null));
         }
     }
 }
