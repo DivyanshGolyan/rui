@@ -4263,7 +4263,7 @@ test "dispatch work read leaves a damaged Session out and still offers another S
             "UPDATE model_output_item SET field_metadata=x'00' WHERE session_ref=?1 AND item_kind=3",
             "UPDATE turn SET operation_id=operation_id+999999 WHERE session_ref=?1",
             "UPDATE turn SET turn_id=turn_id+999999 WHERE session_ref=?1",
-            "UPDATE session SET provider=CAST(x'ff' AS CHAR) WHERE session_ref=?1",
+            "UPDATE session SET provider=x'ff' WHERE session_ref=?1",
             "UPDATE content SET digest=x'00' WHERE content_id IN (SELECT arguments_content_id FROM model_output_item WHERE session_ref=?1)",
         };
 

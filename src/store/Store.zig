@@ -6734,10 +6734,7 @@ pub const SurveyPass = struct {
         if (!pass.surveyed) return;
         if (@import("builtin").is_test) if (pass.oracle_fits_tail)
             pass.oracle.expectConsistent(&pass.queued) catch |err| std.debug.panic("the idle statements disagree with the ready set's facts: {s}", .{@errorName(err)});
-        if (ready.trusted()) pass.lane.destination().settle(&pass.queued, self.servedSet()) catch |err| {
-            @as(anyerror!void, pass.lane.classify(err)) catch {};
-            return;
-        };
+        if (ready.trusted()) pass.lane.destination().settle(&pass.queued, self.servedSet());
         const answered = Store.readyKept(pass.lane, kept.asked == .paused, kept.capacity);
         if (pass.oracle_fits_tail and ready.trusted()) {
             if (@import("builtin").is_test)
