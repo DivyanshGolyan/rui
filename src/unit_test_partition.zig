@@ -42,6 +42,7 @@ pub fn exclusive(name: []const u8) bool {
         "store.mysql_testing.test.store.mysql obligation reconciliation reads stay flat in completed Turn history",
         "store.engine_contract.test.SH-2 a COMMIT whose answer was lost is saved once or not at all, and the caller is told which",
         "store.tests.session_list.test.SL-1: Session list rolls up eligible descendants beyond the page",
+        "store.tests.activity.test.a compaction-only Activity page skips ordinary assistant messages",
         "store.tests.activity.test.a forward one-row page of a person's Messages costs the same steps past 10 or 10,000 tool groups, in rounds",
         "store.tests.activity.test.an Activity page keeps its rounds and bounds its work as history grows",
         "store.tests.activity.test.grouped Activity batch work stays bounded when one publication has many ordinals",
@@ -49,6 +50,12 @@ pub fn exclusive(name: []const u8) bool {
         "store.tests.mail.test.Session mail discovery and head lookup stay flat behind ten thousand delivered addresses",
         "store.tests.model_admission.test.model admission work for pressure and effort stays within the history budget",
         "store.tests.model_admission.test.model admission work stays bounded for one and sixteen Sessions with covered history",
+        "store.tests.scoped_lookups.test.scoped lookups for continuation and head selection stay bounded with and without stops",
+        "store.tests.scoped_lookups.test.scoped lookups count cancellable actions only in the stopped Session",
+        "store.tests.scoped_lookups.test.scoped lookups poll one app lane behind ordinary actions and other waiting lanes",
+        "store.tests.scoped_lookups.test.scoped lookups replay a Stop with and without an interruption among other Sessions' calls",
+        "store.tests.scoped_lookups.test.scoped lookups resume after a mail pair and acknowledge only its matching receipt",
+        "store.tests.tool_set.test.scoped lookups claim the supported offer on the requested lane",
     };
     for (isolated) |test_name| if (std.mem.eql(u8, name, test_name)) return true;
     const prefix = "store.mysql_testing.test.";

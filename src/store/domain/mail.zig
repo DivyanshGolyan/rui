@@ -79,9 +79,16 @@ pub const Discover = Discovery(false);
 pub const DiscoverHome = Discovery(true);
 
 fn Discovery(comptime directed: bool) type {
+    const columns = "target_ref,sender_ref,outbox_id" ++ (if (directed) ",kind" else "");
     const pairs = rsql.Read(.{
-        .sql = "SELECT target_ref,sender_ref" ++ (if (directed) ",kind" else "") ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref>=?1 AND (target_ref>?1 OR sender_ref>?2) ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
+        .compound = true,
+        .loop_debt = true,
+        .sql = "WITH remaining AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
+            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 ORDER BY sender_ref,outbox_id LIMIT 16)," ++
+            "later AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
+            "WHERE delivered IS NULL AND target_ref>?1 ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
+            "page AS (SELECT " ++ columns ++ " FROM remaining UNION ALL SELECT " ++ columns ++ " FROM later) " ++
+            "SELECT target_ref,sender_ref" ++ (if (directed) ",kind" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
         .Args = struct { target: Ref, sender: Ref },
         .Row = if (directed) struct { target_ref: Ref, sender_ref: Ref, kind: mail.Kind } else struct { target_ref: Ref, sender_ref: Ref },
         .cardinality = .{ .at_most = width },
@@ -394,7 +401,7 @@ pub fn Receive(comptime Hook: type) type {
 }
 
 const mark_delivered = rsql.Write(.{
-    .sql = "UPDATE session_mail SET delivered=1 FROM @rows(?1) r WHERE session_mail.outbox_id=r.id AND session_mail.sender_ref=r.session AND session_mail.sender_birth=r.birth AND session_mail.target_ref=r.target AND session_mail.target_birth=r.target_birth AND session_mail.delivered IS NULL",
+    .sql = "UPDATE session_mail SET delivered=1 FROM @each(?1) r WHERE session_mail.outbox_id=r.id AND session_mail.sender_ref=r.session AND session_mail.sender_birth=r.birth AND session_mail.target_ref=r.target AND session_mail.target_birth=r.target_birth AND session_mail.delivered IS NULL",
     .Args = rsql.RowList(struct { session: Id, birth: u64, target: Ref, target_birth: u64, id: u64 }),
     .expect = .{ .at_most = width },
 });

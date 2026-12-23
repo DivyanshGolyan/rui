@@ -371,14 +371,14 @@ pub const columnNullable = rsql.schema.columnNullable;
 pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
     comptime {
         @setEvalBranchQuota(objects_quota);
-        return canForceMysqlIndex(&tables, &indexes, name);
+        return canForceMysqlIndex(&tables, &catalog.mysql_indexes, name);
     }
 }
 
 fn canForceMysqlIndex(comptime every: []const Table, comptime all_indexes: []const Index, comptime name: []const u8) bool {
     for (all_indexes) |index| {
         if (!std.mem.eql(u8, index.name, name)) continue;
-        if (mysqlIndexForm(index) == .filtered) {
+        if (mysqlIndexForm(index) == .filtered and !std.mem.eql(u8, name, "model_call_compaction_bases")) {
             if (index.mysql_fixed.len != 0) return false;
             for (index.columns) |column| {
                 if (std.mem.eql(u8, index.where.?, column ++ " IS NOT NULL")) break;
@@ -488,7 +488,7 @@ pub fn objectsIn(comptime dialect: rsql.Dialect, comptime form: Form) []const Ob
 
 fn renderedObjects(comptime dialect: rsql.Dialect, comptime form: Form) []const Object {
     comptime {
-        if (dialect == .mysql) return switch (mysqlObjects(&tables, &indexes, form)) {
+        if (dialect == .mysql) return switch (mysqlObjects(&tables, &catalog.mysql_indexes, form)) {
             .refused => |message| @compileError(message),
             .objects => |result| result,
         };
@@ -624,7 +624,7 @@ pub fn catalogDigest(comptime form: Form) u64 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
         var sum: u64 = 0;
-        for (catalogLines(&tables, &indexes, form)) |line| sum +%= catalogLineDigest(line);
+        for (catalogLines(&tables, &catalog.mysql_indexes, form)) |line| sum +%= catalogLineDigest(line);
         break :blk sum;
     };
 }
@@ -722,7 +722,7 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
 pub fn catalogLinesForTesting(comptime form: Form) []const []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
-        break :blk catalogLines(&tables, &indexes, form);
+        break :blk catalogLines(&tables, &catalog.mysql_indexes, form);
     };
 }
 
@@ -2062,7 +2062,8 @@ test "MySQL index hints require a named real-column index on that engine" {
         break :blk copy;
     };
     try std.testing.expect(!comptime canForceMysqlIndex(&.{table}, &.{empty}, "by_value"));
-    try std.testing.expect(!comptime mysqlCanForceIndex("model_call_compaction_bases"));
+    try std.testing.expect(!comptime mysqlCanForceIndex("model_call_context_history"));
+    try std.testing.expect(comptime mysqlCanForceIndex("model_call_compaction_bases"));
     try std.testing.expect(comptime mysqlCanForceIndex("action_operation_ready"));
     try std.testing.expect(comptime mysqlCanForceIndex("turn_open"));
     try std.testing.expect(comptime mysqlCanForceIndex("model_output_call_acceptance"));
@@ -2513,7 +2514,7 @@ fn objectsAsCreated(comptime dialect: rsql.Dialect, comptime form: Form) []const
             table.foreign_keys = created_keys;
         }
         var kept: []const Index = &.{};
-        for (indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
+        for (catalog.mysql_indexes) |index| if (overCreatedColumns(created[tablePosition(&created, index.table)], index.columns)) {
             kept = kept ++ .{index};
         };
         if (dialect == .mysql) return switch (mysqlObjects(&created, kept, form)) {

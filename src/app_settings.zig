@@ -88,6 +88,7 @@ pub const ConnectionUpdate = union(enum) {
 };
 
 pub const ConnectionBackend = struct {
+    file: ?ConnectionEditor.SettingsFile = null,
     allocator: std.mem.Allocator,
     detail: *const fn (*anyopaque, DetailRequest) anyerror!void,
     submit: *const fn (*anyopaque, *connection_edit_job.Request) anyerror!void,
@@ -125,7 +126,7 @@ connection_notice: ?[]const u8 = null,
 connection_editor: ?*ConnectionEditor = null,
 connection_info: ?ConnectionInfo = null,
 local_sign_out: LocalSignOut = .idle,
-check_words: [max_check_words]u8 = undefined,
+
 requests: settings_requests.Requests = .{},
 refresh_state: connections_refresh.State = .{},
 reference_list: Panel.KeyList = .{},
@@ -159,11 +160,11 @@ pub fn edgeLabels(self: *const Self) @import("Dialog.zig").Edges {
     return if (self.shown.connectionsOpen() and self.drawn.live != 0) .{ .title = edges.title, .leave = "tab · esc" } else edges;
 }
 
-pub const Page = enum { rows, choosing, keys, connections, mcp, editor, connection, sign_out };
+pub const Page = enum { rows, choosing, keys, connections, mcp, editor, settings_file, connection, sign_out };
 
 pub fn shownPage(self: *const Self) Page {
     if (self.shown.open == .mcp) return .mcp;
-    if (self.connection_editor != null) return .editor;
+    if (self.connection_editor) |editor| return if (editor.file == .hidden) .editor else .settings_file;
     if (self.connection_info) |*info| return if (info.confirm_sign_out != null) .sign_out else .connection;
     if (self.shown.connectionsOpen()) return .connections;
     if (self.shown.referenceOpen()) return .keys;
@@ -178,7 +179,7 @@ pub fn back(self: *Self) void {
         .mcp => if (!self.mcp.back()) self.closeReference(),
         .connection => self.connection_info = null,
         .sign_out => self.connection_info.?.confirm_sign_out = null,
-        .editor => {
+        .editor, .settings_file => {
             self.connection_editor.?.back();
             if (self.requests.close_editor) self.closeConnectionEditor();
         },
@@ -740,10 +741,11 @@ fn connectionDetail(self: *Self, request: DetailRequest, result: DetailRead) voi
             self.openConnectionEditor(.{ .edit = .{
                 .target = request.target,
                 .base_url = base_url,
-                .request_path = detail.request_path,
+                .endpoints = detail.endpoints,
                 .catalog_provider = detail.catalog_provider,
                 .keyless = detail.credential == .keyless,
-                .dialect = detail.dialect,
+                .fallback = detail.fallback,
+                .rules = detail.rules,
             } });
         },
     }
@@ -777,6 +779,7 @@ fn connectionEdited(self: *Self, kind: std.meta.Tag(host_settings.ConnectionChan
         .answered => |answer| if (kind == .add and (answer == .conflict or answer == .reserved)) .init(.settings_invalid, self.connection_notice.?) else null,
         .unconfirmed => null,
     };
+    if (result == .answered and (result.answered == .committed or result.answered == .unchanged) and form.committed()) return;
     if (refusal) |failure| form.reject(failure) else self.closeConnectionEditor();
 }
 
@@ -788,14 +791,75 @@ fn openConnectionEditor(self: *Self, screen: @import("connection_form.zig").Scre
     self.connection_editor = ConnectionEditor.create(edit.allocator, screen, .{
         .context = self,
         .submit = submitConnection,
+        .file = edit.file,
         .cancel = cancelConnection,
         .free = freeConnectionName,
         .check = if (edit.check != null) .{ .submit = submitConnectionCheck, .cancel = cancelConnectionCheck } else null,
-    }, .{ .style = keys_panel.panel(caps).style, .unicode = caps.unicode }) catch {
+    }, .{ .style = keys_panel.panel(caps).style, .failure = widget_style.of(caps, .{ .colour = .failure }), .unicode = caps.unicode }) catch {
         self.connection_notice = "Could not open the connection editor.";
         return;
     };
     self.connection_notice = null;
+}
+
+pub fn openingFile(self: *const Self) bool {
+    const form = self.connection_editor orelse return false;
+    return form.fileEdit() != null;
+}
+
+pub fn editFile(self: *Self) void {
+    const config = self.connection_editor.?.fileEdit().?.config;
+    const before = settingsDigest(config);
+    self.fileEdited(before, runEditor(config) catch "Could not open the settings editor.");
+}
+
+fn fileEdited(self: *Self, before: ?u64, notice: ?[]const u8) void {
+    const after = settingsDigest(self.connection_editor.?.fileEdit().?.config);
+    self.reloadFile(notice);
+    if (before == null or before != after) self.askRestart();
+}
+
+fn settingsDigest(config: ConnectionEditor.SettingsFile) ?u64 {
+    const gpa = config.init.gpa;
+    const path = host_settings.savedPath(config.init, gpa, config.store) catch return null;
+    defer gpa.free(path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(config.init.io, path, gpa, .unlimited) catch return null;
+    defer @import("secret_value.zig").wipeAndFree(gpa, bytes, .of(u8), @returnAddress());
+    return std.hash.Wyhash.hash(0, bytes);
+}
+
+fn reloadFile(self: *Self, notice: ?[]const u8) void {
+    const form = self.connection_editor.?;
+    const edit = form.fileEdit().?;
+    const config = edit.config;
+    const name = edit.name;
+    form.showFile(notice);
+    var failure: Failure = undefined;
+    const saved = host_settings.inspectSavedConnections(config.init, config.store, &failure) catch return self.unloadedFile("Could not reload Host settings.");
+    self.updateConnections(.{ .saved = saved });
+    for (saved.slice()) |item| {
+        if (!item.name.eql(name)) continue;
+        var detail = host_settings.inspectSavedConnection(config.init, config.store, name, config.init.gpa, &failure) catch return self.unloadedFile("Could not reload the connection.");
+        defer if (detail) |*read| read.deinit(config.init.gpa);
+        self.closeConnectionEditor();
+        self.connectionDetail(.{ .ticket = 0, .target = .{ .name = item.name, .label = item.label, .revision = item.revision } }, .{ .found = detail });
+        if (self.connection_editor) |fresh| fresh.showFile(notice);
+        return;
+    }
+    self.unloadedFile("Connection removed from Host settings.");
+}
+
+fn unloadedFile(self: *Self, words: []const u8) void {
+    self.closeConnectionEditor();
+    self.connection_notice = words;
+}
+
+fn runEditor(config: ConnectionEditor.SettingsFile) !?[]const u8 {
+    const io = config.init.io;
+    const executable = try @import("self_executable.zig").path(io);
+    var child = try std.process.spawn(io, .{ .argv = &.{ executable, "host", "settings", "--edit", "--store", config.store } });
+    defer child.kill(io);
+    return if ((try child.wait(io)).success()) null else "The settings editor exited with an error.";
 }
 
 fn freeConnectionName(raw: *anyopaque, name: connection.Name) bool {
@@ -838,13 +902,17 @@ fn connectionDraftChecked(self: *Self, ticket: u64, result: anyerror!DraftCheckO
     if (self.requests.check != ticket) return false;
     self.requests.check = null;
     const form = self.connection_editor orelse return false;
-    form.checked(draftCheckWords(result, &self.check_words));
+    if (result) |answer| {
+        if (answer == .observed and answer.observed.count != 0) {
+            form.observed(answer.observed);
+            return true;
+        }
+    } else |_| {}
+    form.checked(draftCheckWords(result));
     return true;
 }
 
-const max_check_words = 192 + @import("outcome_code.zig").max_report_bytes;
-
-fn draftCheckWords(result: anyerror!DraftCheckOutcome, out: *[max_check_words]u8) ?[]const u8 {
+fn draftCheckWords(result: anyerror!DraftCheckOutcome) ?[]const u8 {
     const answer = result catch |err| return switch (err) {
         error.Cancelled => null,
         error.UnsupportedConnectionCheckScope, error.UnsupportedHostConfiguration => "Test needs a local Host with matching launch settings.",
@@ -859,29 +927,7 @@ fn draftCheckWords(result: anyerror!DraftCheckOutcome, out: *[max_check_words]u8
         .credential_unavailable => return "Could not obtain a key from the selected source.",
         .observed => |observed| observed,
     };
-    const listing: []const u8 = switch (observed.listing) {
-        .available => "Model list available.",
-        .empty => "No usable model IDs. Enter a model ID manually.",
-        .unlisted => "No model list to check. Enter a model ID manually.",
-        .failed => |cause| switch (cause) {
-            .none, .unreadable => "Could not read the model list. Enter a model ID manually.",
-            .no_answer => "No answer from the model list address.",
-            .unauthorized => "Model list request rejected (401 or 403).",
-            .not_found => "Model list address returned 404. Enter a model ID manually.",
-            .refused => "Provider refused the model list request.",
-        },
-    };
-    var report: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
-    const request = observed.request orelse return listing;
-    const codec = @tagName(request.codec);
-    return switch (request.answer) {
-        .accepted => std.fmt.bufPrint(out, "{s} {s} test request accepted.", .{ listing, codec }) catch unreachable,
-        .no_answer => std.fmt.bufPrint(out, "{s} No answer to the {s} test request.", .{ listing, codec }) catch unreachable,
-        .rejected => |rejected| rejected: {
-            const line = rejected.report.joined(&report);
-            break :rejected std.fmt.bufPrint(out, "{s} Provider refused the {s} test request (HTTP {d}){s}{s}", .{ listing, codec, rejected.status, if (line.len == 0) "." else ": ", line }) catch unreachable;
-        },
-    };
+    return @import("connection_form.zig").Check.listingWords(observed.listing);
 }
 
 fn cancelConnection(raw: *anyopaque) void {
@@ -1137,6 +1183,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         return;
     }
     if (input == .tick) {
+        if (self.openingFile()) {
+            ctx.quit = true;
+            return;
+        }
         if (self.shown.open == .mcp) self.mcp.refreshDue(ctx, self.clock());
         if (self.fetched.changed) {
             self.fetched.changed = false;
@@ -2650,8 +2700,6 @@ test "Connections Settings actions use the drawn saved revision across a refresh
         .name = saved.name,
         .label = saved.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .request_path = try .from(connection.Family.responses.defaultPath()),
-        .dialect = .@"open-responses/1",
         .revision = saved.revision,
         .credential = .keyless,
     } } } });
@@ -2666,8 +2714,6 @@ test "Connections Settings actions use the drawn saved revision across a refresh
         .name = connection.Name.parse("other").?,
         .label = saved.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .request_path = null,
-        .dialect = null,
         .revision = saved.revision,
         .credential = .keyless,
     } } } });
@@ -2679,8 +2725,6 @@ test "Connections Settings actions use the drawn saved revision across a refresh
         .name = saved.name,
         .label = saved.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .request_path = try .from(connection.Family.responses.defaultPath()),
-        .dialect = .@"open-responses/1",
         .revision = saved.revision,
         .credential = .keyless,
     } } } });
@@ -2813,13 +2857,18 @@ test "Esc closes only Settings' top page and goes back exactly one level from ev
         .name = edge.name,
         .label = edge.label.slice(),
         .base_url = "http://localhost:8700/v1",
-        .request_path = try .from(connection.Family.responses.defaultPath()),
-        .dialect = .@"open-responses/1",
         .revision = edge.revision,
         .credential = .keyless,
     } } } });
     const editor = page.connection_editor.?;
     try std.testing.expectEqualStrings("Edit connection", page.edgeLabels().title);
+    const form_size = (try page.widget().draw(frame)).size;
+    editor.file_path = "/tmp/example/host.json";
+    editor.command = "rui host settings --edit --store /tmp/example";
+    editor.file.step(.{ .show = null });
+    try std.testing.expectEqual(Page.settings_file, page.shownPage());
+    try std.testing.expect((try page.widget().draw(frame)).size.height < form_size.height);
+    try Walk.back(&page, &events, &left, .editor);
     _ = try page.widget().draw(frame);
     editor.panel.place(editor.fields.len + editor.panel.props.actions.len - 1);
     try press(&page, &events, vaxis.Key.enter);
@@ -3062,25 +3111,91 @@ test "Connection draft Test settlement preserves the current form ticket" {
     try std.testing.expectEqual(@as(?u64, null), page.requests.check);
 }
 
-test "Connection draft Test words name the listing, the codec and what the provider said" {
-    var out: [max_check_words]u8 = undefined;
-    const refusal = @import("failure_report.zig").Report.ofMessage("`input[3]` did not match any supported type");
-    const cases = [_]struct { result: anyerror!DraftCheckOutcome, words: ?[]const u8 }{
-        .{ .result = error.Cancelled, .words = null },
-        .{ .result = .invalid, .words = "Review the connection settings and try again." },
-        .{ .result = .{ .observed = .{ .listing = .unlisted } }, .words = "No model list to check. Enter a model ID manually." },
-        .{ .result = .{ .observed = .{ .listing = .{ .failed = .unauthorized } } }, .words = "Model list request rejected (401 or 403)." },
-        .{ .result = .{ .observed = .{ .listing = .available, .request = .{ .codec = .@"anthropic-messages/1", .answer = .accepted } } }, .words = "Model list available. anthropic-messages/1 test request accepted." },
-        .{ .result = .{ .observed = .{ .listing = .{ .failed = .not_found }, .request = .{ .codec = .@"open-responses/1", .answer = .no_answer } } }, .words = "Model list address returned 404. Enter a model ID manually. No answer to the open-responses/1 test request." },
-        .{ .result = .{ .observed = .{ .listing = .available, .request = .{ .codec = .@"open-responses/1", .answer = .{ .rejected = .{ .status = 401, .report = .{} } } } } }, .words = "Model list available. Provider refused the open-responses/1 test request (HTTP 401)." },
-        .{
-            .result = .{ .observed = .{ .listing = .available, .request = .{ .codec = .@"open-responses/1", .answer = .{ .rejected = .{ .status = 400, .report = refusal } } } } },
-            .words = "Model list available. Provider refused the open-responses/1 test request (HTTP 400): `input[3]` did not match any supported type",
-        },
+test "Connection draft Test reports unavailable listings and setup failures" {
+    try std.testing.expectEqual(null, draftCheckWords(error.Cancelled));
+    try std.testing.expectEqualStrings("Review the connection settings and try again.", draftCheckWords(.invalid).?);
+    try std.testing.expectEqualStrings("No model list to check. Enter a model ID manually.", draftCheckWords(.{ .observed = .{ .listing = .unlisted } }).?);
+    try std.testing.expectEqualStrings("Model list request rejected (401 or 403).", draftCheckWords(.{ .observed = .{ .listing = .{ .failed = .unauthorized } } }).?);
+}
+
+test "a saved draft whose settings file cannot be reloaded leaves its form, so it cannot be added twice" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try tmp.dir.createDirPathOpen(std.testing.io, "host-dir", .{ .permissions = .fromMode(0o700) });
+    defer host.close(std.testing.io);
+    try host.writeFile(std.testing.io, .{ .sub_path = "host.json", .data = "{" });
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try host.realPath(std.testing.io, &buffer)];
+    const name = connection.Name.parse("work").?;
+    for ([_][]const u8{ dir, "" }) |store| for ([_]@import("connection_form.zig").Screen{ .add, .{ .edit = .{
+        .target = .{ .name = name, .label = try .from("Work"), .revision = @splat(1) },
+        .base_url = try .from("https://gateway.example"),
+    } } }) |screen| {
+        var fixture: Fixture = .{};
+        var backend = fixture.backend();
+        backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+        var page: Self = .{ .backend = backend };
+        page.openConnectionEditor(screen);
+        defer page.closeConnectionEditor();
+        const form = page.connection_editor.?;
+        form.backend.file = .{
+            .init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &env, .preopens = .empty },
+            .named = true,
+            .store = store,
+            .clipboard = &.{},
+        };
+        form.file = .{ .opening = name };
+        page.reloadFile(null);
+        try std.testing.expect(!page.openingFile());
+        try std.testing.expectEqual(null, page.connection_editor);
+        try std.testing.expectEqualStrings("Could not reload Host settings.", page.connection_notice.?);
     };
-    for (cases) |case| {
-        const words = draftCheckWords(case.result, &out);
-        if (case.words) |expected| try std.testing.expectEqualStrings(expected, words.?) else try std.testing.expectEqual(@as(?[]const u8, null), words);
+}
+
+test "a reopened connection shows its file, even when the file returned to the first revision" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var host = try tmp.dir.createDirPathOpen(std.testing.io, "host-dir", .{ .permissions = .fromMode(0o700) });
+    defer host.close(std.testing.io);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try host.realPath(std.testing.io, &buffer)];
+    const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &env, .preopens = .empty };
+    var failure: Failure = undefined;
+    const name = connection.Name.parse("work").?;
+    _ = try host_settings.editSavedConnection(init, dir, name, .{ .add = .{ .label = "Work", .base_url = "http://localhost:8700/v1", .credential = .keyless } }, &failure);
+    const saved = (try host_settings.inspectSavedConnections(init, dir, &failure)).slice()[0];
+    var fixture: Fixture = .{};
+    var backend = fixture.backend();
+    backend.edit_connections = .{ .allocator = std.testing.allocator, .detail = Fixture.requestDetail, .submit = Fixture.removeConnection };
+    var page: Self = .{ .backend = backend };
+    page.openConnectionEditor(.{ .edit = .{
+        .target = .{ .name = name, .label = saved.label, .revision = saved.revision },
+        .base_url = try .from("http://localhost:8700/v1"),
+    } });
+    defer page.closeConnectionEditor();
+    const form = page.connection_editor.?;
+    form.backend.file = .{ .init = init, .named = true, .store = dir, .clipboard = &.{} };
+    try std.testing.expectEqual(null, form.label.set("Draft", 5));
+    form.file = .{ .opening = name };
+    page.backend.?.edit_connections.?.file = form.backend.file;
+    page.reloadFile(null);
+    try std.testing.expectEqualStrings("Work", page.connection_editor.?.label.text());
+    for ([_]bool{ false, true }) |edited| {
+        page.connection_editor.?.file = .{ .opening = name };
+        const before = settingsDigest(page.connection_editor.?.backend.file.?);
+        const current = (try host_settings.inspectSavedConnections(init, dir, &failure)).slice()[0];
+        if (edited) _ = try host_settings.editSavedConnection(init, dir, name, .{ .edit = .{ .expected = current.revision, .patch = .{ .label = "By hand" } } }, &failure);
+        page.fileEdited(before, null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(edited)), fixture.restarts);
+        try std.testing.expectEqualStrings(if (edited) "By hand" else "Work", page.connection_editor.?.label.text());
     }
 }
 

@@ -339,7 +339,7 @@ pub fn rawExec(storage: *Store, sql: []const u8) !void {
     try run(sql);
 }
 
-const history_tables = .{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command" };
+const history_tables = .{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command", "session_mail" };
 
 pub fn historyStatistics(storage: *Store, comptime freeze: bool) !void {
     mutex.lockUncancelable(std.testing.io);
@@ -1720,7 +1720,7 @@ test "store.mysql live admission checks the index plan domain without pinning un
     inline for (.{
         .{ "content", "digest" },
         .{ "session_revision", "instructions_content_id" },
-        .{ "model_call", "model_call_compaction_bases" },
+        .{ "model_call", "model_call_context_history" },
     }) |key| {
         try Alter.refuses(name, &tmp, key[0], "ALTER INDEX " ++ key[1] ++ " INVISIBLE", "ALTER INDEX " ++ key[1] ++ " VISIBLE", &epoch);
         try Alter.index(name, key[0], "RENAME INDEX " ++ key[1] ++ " TO renamed_probe");

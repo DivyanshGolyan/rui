@@ -255,10 +255,11 @@ fn activitySources(comptime range: ActivityRange, comptime kinds: []const u8, co
             "WHERE session_ref=?1 AND item_kind=5 AND " ++ on(10) ++ " AND " ++ range("session_position", "0") ++
             " UNION ALL SELECT approval_position,1,CASE WHEN parent_operation_id>0 THEN 12 END,action_id FROM action_operation @index(action_operation_approval) " ++
             "WHERE session_ref=?1 AND approval_position IS NOT NULL AND " ++ on(12) ++ " AND " ++ range("approval_position", "1") ++
-            " UNION ALL SELECT summary.session_position,0,CASE WHEN summary.attempt_ordinal>0 THEN 14 END,summary.operation_id FROM model_output_item summary @index(model_output_kind_history) " ++
-            "WHERE summary.session_ref=?1 AND summary.item_kind=2 AND " ++ on(14) ++ " AND " ++ range("summary.session_position", "0") ++
-            " AND (SELECT 1 FROM model_call o WHERE o.operation_id=summary.operation_id AND o.session_ref=summary.session_ref AND o.purpose=1 AND " ++
-            store_schema.resolutionIs("o.resolution_code", .compacted) ++ " AND " ++ compaction_writer.hostWroteSql("o", null) ++ ")=1" ++ order,
+            " UNION ALL SELECT summary.session_position,0,14,o.operation_id FROM model_call o @index(model_call_compaction_bases) " ++
+            "LEFT JOIN model_output_item summary @index(model_output_compaction_anchor) ON summary.operation_id=o.operation_id AND summary.item_kind=2 " ++
+            "AND summary.session_ref=o.session_ref AND " ++ range("summary.session_position", "0") ++ " " ++
+            "WHERE o.session_ref=?1 AND @in_index(o, model_call_compaction_bases) AND " ++ on(14) ++ " AND " ++ compaction_writer.hostWroteSql("o", null) ++
+            " AND @same(summary.operation_id,o.operation_id)" ++ order,
         "SELECT position,ordinal,kind,id FROM setting_changes" ++
             " UNION ALL SELECT session_position,0,CASE WHEN attempt_ordinal>0 THEN 14 END,operation_id FROM model_output_item @index(model_output_kind_history) " ++
             "WHERE session_ref=?1 AND item_kind=4 AND " ++ on(14) ++ " AND " ++ range("session_position", "0") ++

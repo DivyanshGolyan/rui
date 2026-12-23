@@ -942,6 +942,15 @@ pub fn AccessOn(comptime path: Path, comptime mode: Mode, comptime Guards: type)
         }
 
         pub fn write(a: *Self, comptime S: type, args: S.Args) void {
+            if (comptime @hasDecl(S, "Batch")) {
+                const list = args.buffer;
+                if (a.lane.engine.batches()) {
+                    for (list.rows.slice()) |row| list.encoded.add(row);
+                    return a.write(S.Batch, list.encoded.args());
+                }
+                for (list.rows.slice()) |*row| a.queueWrite(S.Batch, row, .{ .none = {} }, .unnamed);
+                return;
+            }
             if (S.expect == .counted) @compileError("rsql: a .counted write states its rows through writeCount: " ++ S.sql);
             a.queueWrite(S, &args, .{ .none = {} }, .unnamed);
         }

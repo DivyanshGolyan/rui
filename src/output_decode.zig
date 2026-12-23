@@ -55,10 +55,11 @@ pub noinline fn classify(decode: *Decode, codec: protocol.Codec, io: std.Io, bod
     return verdict.response;
 }
 
-pub fn errorReport(codec: protocol.Codec, scratch: *codecs.ClassifyScratch, bytes: []const u8, report: *failure_report.Report) void {
+pub fn errorReport(codec: protocol.Codec, scratch: *codecs.ClassifyScratch, bytes: []const u8, report: *failure_report.Report) ?codec_abi.Refusal {
     var found: codec_abi.ErrorBody = undefined;
     codecs.classify(codec, scratch, bytes, &found);
     readReport(report, bytes, found.report);
+    return found.refusal;
 }
 
 fn readReport(report: *failure_report.Report, bytes: []const u8, ranges: anytype) void {

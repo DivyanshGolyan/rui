@@ -3368,4 +3368,11 @@ pub const steps = [_]Step{
             "ALTER TABLE tool_record MODIFY remote_name VARBINARY(128) NOT NULL",
         },
     },
+    .{
+        .sqlite = &.{
+            "CREATE INDEX app_lane ON session(app_lane) WHERE app_lane IS NOT NULL",
+            "CREATE INDEX interrupted_by_command_key ON model_call(interrupted_by_command_key) WHERE interrupted_by_command_key IS NOT NULL",
+        },
+        .mysql = &.{},
+    },
 };
