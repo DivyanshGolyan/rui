@@ -360,13 +360,11 @@ test "reclaim remembers the possible lock owner across a lost GET_LOCK reply" {
     try request.inspectHolder(2);
     try std.testing.expect(request.round == .verify);
     try std.testing.expectError(error.StoreLocked, request.inspectHolder(4));
-    var checks: usize = 0;
-    var waited: u32 = 0;
-    while (request.inspectHolder(2)) |_| : (checks += 1) {
-        waited += request.releaseWait().?;
-    } else |failure| try std.testing.expectEqual(error.PredecessorPending, failure);
-    try std.testing.expectEqual(9, checks);
-    try std.testing.expectEqual(release_limit_ms, waited);
+    for ([_]u32{ 4, 4, 8, 16, 32, 64, 128, 256, 512 }) |delay| {
+        try request.inspectHolder(2);
+        try std.testing.expectEqual(delay, request.releaseWait());
+    }
+    try std.testing.expectError(error.PredecessorPending, request.inspectHolder(2));
     try std.testing.expectEqual(2, predecessor);
     try request.inspectHolder(null);
     try std.testing.expectEqual(3, predecessor);
