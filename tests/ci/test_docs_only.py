@@ -64,6 +64,7 @@ class DocumentationTest(unittest.TestCase):
                      '.claude/skills/verify-rui/features/README.md',
                      '.claude/skills/verify-rui/features/frames.md',
                      '.claude/skills/verify-rui/features/chat.md',
+                     '.claude/skills/verify-rui/SKILL.md', '.claude/skills/verify-example/SKILL.md',
                      '.claude/skills/verify-rui/scripts/frames.json',
                      'research/.gitignore', 'research/.probe/notes.md', 'researcher/notes.txt'):
             with self.subTest(path=path):
