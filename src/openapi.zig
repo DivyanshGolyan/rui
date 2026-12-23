@@ -622,7 +622,8 @@ const McpCommand = struct {
         return d.anyOf(&.{
             try d.record(.{ .operation = try d.constant("list") }, &.{}),
             try d.record(.{ .operation = try d.constant("reload"), .name = name }, &.{"name"}),
-            try d.record(.{ .operation = try d.enumeration(enum { get, enable, disable, remove, sign_in, sign_out }, false), .name = name }, &.{}),
+            try d.record(.{ .operation = try d.enumeration(enum { get, enable, disable, remove, sign_out }, false), .name = name }, &.{}),
+            try d.record(.{ .operation = try d.constant("sign_in"), .name = name, .scope = try d.wireSchema([]const u8) }, &.{"scope"}),
             try d.record(.{ .operation = try d.enumeration(enum { add, update }, false), .name = name, .config = try d.ref("McpServerConfig") }, &.{}),
         });
     }

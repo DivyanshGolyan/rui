@@ -1481,9 +1481,9 @@ fn manageMcp(init: std.process.Init, command: mcp_commands.Command, parsed: *con
     const gpa = arena.allocator();
     const config = try mcp_commands.configuration(init.io, gpa, command, parsed.positional_tail, parsed.all("arg"), parsed.get("config-file"));
     var body: std.Io.Writer.Allocating = .init(gpa);
-    try mcp_commands.writeCommand(&body.writer, command, parsed.positional, config);
+    try mcp_commands.writeCommand(&body.writer, command, parsed.positional, config, parsed.get("scope"));
     const reply = @import("mcp_client.zig").request(init.io, wiping.allocator(), selected, body.written()) catch |err| switch (err) {
-        error.HostAbsent => return offlineMcp(init, selected, command, parsed.positional, config),
+        error.HostAbsent => return offlineMcp(init, selected, command, parsed.positional, config, parsed.get("scope")),
         else => return err,
     };
     defer wiping.allocator().free(reply);
@@ -1499,7 +1499,7 @@ fn manageMcp(init: std.process.Init, command: mcp_commands.Command, parsed: *con
     }
 }
 
-fn offlineMcp(init: std.process.Init, selected: []const u8, command: mcp_commands.Command, server: ?[]const u8, config: ?[]const u8) !void {
+fn offlineMcp(init: std.process.Init, selected: []const u8, command: mcp_commands.Command, server: ?[]const u8, config: ?[]const u8, scope: ?[]const u8) !void {
     var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     switch (command) {
         .add, .update, .enable, .disable, .remove => {
@@ -1523,7 +1523,7 @@ fn offlineMcp(init: std.process.Init, selected: []const u8, command: mcp_command
     if (command == .sign_out) return mcp_commands.signOut(init, selected, name, directory);
     var interrupt = LoginInterrupt.init();
     defer interrupt.deinit();
-    mcp_commands.signIn(init, selected, name, directory, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {
+    mcp_commands.signIn(init, selected, name, scope, directory, .{ .fd = std.Io.File.stdin().handle, .read = readStdin }, loginInterrupted) catch |err| {
         if (err != error.LoginInterrupted) return err;
         stderr.diagnostic("\nrui mcp sign-in: Sign-in cancelled. Nothing was saved.\n", .{});
         recordExit(.unclassified);
