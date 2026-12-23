@@ -1312,6 +1312,7 @@ pub fn resolveAttempt(r: anytype, binding: ActionAttemptBinding, session: rsql.S
 }
 
 pub const SettleAttempt = struct {
+    pub const client_operation = .app_settle;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -1503,11 +1504,13 @@ pub fn endHeld(r: anytype, final_input: *sourced_input.Final, action_id: u64, fo
 const UncertainChoice = struct {
     page: *RecoveryPage,
     active: ActiveOperationFilter,
+    home: ?@import("../../store_slice.zig").Home = null,
     open: ?app_call.OpenLine = null,
     chosen: ?u64 = null,
 
     pub fn visit(choice: *UncertainChoice, row: *const HeldRow) bool {
         if (!choice.page.accepts(row.session.bytes, row.action_id.get())) return true;
+        if (choice.home) |target| if (!target.owns(&row.session.bytes)) return true;
         if (choice.active.excludes(&row.session.bytes, row.action_id.get())) return true;
         if (choice.open) |open| {
             const handle = row.sender_handle orelse return true;
@@ -1519,13 +1522,14 @@ const UncertainChoice = struct {
 };
 
 pub const RecoverUncertain = struct {
+    pub const client_operation = .app_cutoff;
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
     pub const scans_sessions: transition.Scan = .routed;
     pub const begin: ?rounds.At = .facts;
     pub const Scope = union(enum) { host: app_call.Range, closed: Closed };
-    pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine };
+    pub const Closed = struct { instance: app_call.Range, open: app_call.OpenLine, home: ?@import("../../store_slice.zig").Home = null };
     pub const Input = struct { active: ActiveOperationFilter, scope: Scope, page: *RecoveryPage };
     pub const Result = transition.Routed(bool);
     pub const Ordinary = store_core.Ordinary.none;
@@ -1549,6 +1553,7 @@ pub const RecoverUncertain = struct {
             switch (t.input.scope) {
                 .host => |*live| r.readEach(uncertain_actions, .{ .live_low = &live.low, .live_high = &live.high, .after = page.after, .limit = limit }, limit, &t.choice),
                 .closed => |*closed| {
+                    t.choice.home = closed.home;
                     t.choice.open = closed.open;
                     r.readEach(line_claims, .{ .low = &closed.instance.low, .high = &closed.instance.high, .after = page.after, .limit = limit }, limit, &t.choice);
                 },

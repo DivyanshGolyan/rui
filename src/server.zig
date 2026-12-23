@@ -414,11 +414,6 @@ const Intake = struct {
         fn headerComplete(self: *Exchange, rest: []const u8) !bool {
             self.header = try HeaderReader.parseFields(self.header_bytes.items, self.route.?);
             if (self.route == .unsupported_control) return error.UnsupportedControl;
-            if (!self.owner.replies.supportsGeneralRequests()) switch (self.route.?) {
-                .message, .configure, .session_stop, .session_archive, .model_interruption, .permission_decision, .inspect, .host_info, .host_pause, .host_stop => {},
-                .observe, .read_result, .read_action, .read_action_call_id, .read_action_arguments, .list_sessions, .session_search, .diagnostics, .activity_page, .activity_search, .activity_content, .public_parts, .public_part_content, .skill_suggestions, .model_list, .tools_status, .line => {},
-                else => return error.UnsupportedMultiLaneRequest,
-            };
             if (self.route == .line) {
                 try self.owner.upgradeLine(self, rest);
                 return false;
@@ -5657,6 +5652,21 @@ const LaneMessageTest = struct {
         try std.testing.expect(!self.replies.store.isFenced() and self.replies.lifecycle.launchAllowed());
     }
 
+    fn refuseClaim(self: *LaneMessageTest, session: Session) !void {
+        self.request.* = .{ .app_call_claim = .{ .line = 1, .claim = 1, .served_len = 1 } };
+        try self.request.app_call_claim.lane.set(session.slice());
+        try self.request.app_call_claim.store.set(self.replies.lease.paths.store_identity.slice());
+        var offer = try SessionEnvironments.Offer.init(std.testing.allocator, 0);
+        defer offer.deinit(std.testing.allocator);
+        self.reply.init(std.testing.io, std.testing.allocator, null);
+        defer self.reply.deinit();
+        try prepareTest(self.replies, &self.reply, .{ .route = .app_call_claim, .content_length = 0 }, self.request, &offer, null);
+        const wire = try server_reply.sentWire(std.testing.io, std.testing.allocator, &self.reply);
+        defer std.testing.allocator.free(wire);
+        try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.1 503 "));
+        try std.testing.expect(std.mem.indexOf(u8, wire, "multi_lane_dispatch_unavailable") != null);
+    }
+
     fn run() !void {
         const io = std.testing.io;
         var tmp = std.testing.tmpDir(.{});
@@ -5709,9 +5719,10 @@ const LaneMessageTest = struct {
             };
             parts.lifecycle.finishHomeStartup();
             if (storage.lanes().len == units.len) try parts.lifecycle.awaitHomes(&storage);
-            try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
+            try client.send(&units[0], a, "skill", "use /demo", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
+            try client.refuseClaim(a);
             (try tmp.dir.createFile(io, "AGENTS.md", .{})).close(io);
-            try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 501 ", "multi_lane_message_capture_unsupported");
+            try client.send(&units[0], a, "governing", "plain", .none, .submission, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
             try tmp.dir.deleteFile(io, "AGENTS.md");
             for ([_]Window{ .submission, .preflight }, [_][]const u8{ "late-reserve", "early-reserve" }, [_][]const u8{ "first", "second" }) |window, key, sibling| {
                 try client.send(&units[0], a, key, "hello", .reserve, window, "HTTP/1.1 200 ", "\"status\":\"accepted\"");
@@ -5730,7 +5741,8 @@ const LaneMessageTest = struct {
         try store_module.testing.hostSchedule.open(&storage, &tmp);
         is_open = true;
         try std.testing.expect(try storage.commandExistsFor("fourth", b.slice()));
-        for ([_][]const u8{ "skill", "governing", "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
+        for ([_][]const u8{ "skill", "governing" }) |key| try std.testing.expect(try storage.commandExistsFor(key, a.slice()));
+        for ([_][]const u8{ "late-stop", "early-stop", "detached" }) |key| try std.testing.expect(!try storage.commandExistsFor(key, a.slice()));
     }
 };
 

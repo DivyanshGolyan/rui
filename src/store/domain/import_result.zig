@@ -46,6 +46,7 @@ const open_call = rsql.Read(.{
 });
 
 pub const ResolveImported = struct {
+    pub const client_operation = .import_resolve;
     pub const path: transition.Path = .edge;
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .parts = .{.paged} });
     pub const round_budget = 2;
