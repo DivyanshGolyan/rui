@@ -884,7 +884,7 @@ pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     if (compare_rows) try expectSameResults(comptime rowQueries(history_sql), comptime rowQueries(history_fresh_sql));
 }
 
-test "format 182 exported drops restore a short group limit and retain descending and invisible keys" {
+test "format 184 exported drops restore a short group limit and retain descending and invisible keys" {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -901,7 +901,7 @@ test "format 182 exported drops restore a short group limit and retain descendin
         "ADD INDEX a_renamed_index_for_conversation_content(content_id)");
     try setup("SET @original_limit=@@SESSION.group_concat_max_len, SESSION group_concat_max_len=256");
     defer restore("SET SESSION group_concat_max_len=@original_limit");
-    try load(fresh_database_sql, comptime schema.mysqlMigration(182), false);
+    try load(fresh_database_sql, comptime schema.mysqlMigration(184), false);
     try expectSameResults(&.{"SELECT @@SESSION.group_concat_max_len"}, &.{"SELECT 256"});
     try setup("ALTER TABLE turn DROP INDEX reverse_probe, DROP INDEX hidden_probe");
     try expectCatalog(fresh_database_sql, .plain);

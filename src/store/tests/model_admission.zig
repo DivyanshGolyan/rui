@@ -1348,9 +1348,22 @@ test "picked tool continuation waits only for surviving input after the stop cut
                 try std.testing.expect((try agreedSelection(&storage, .tool_continuation, &id)) == null);
                 try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1 AND command_key=?2", .{ session.slice(), key });
             }
-            const continued = (try agreedSelection(&storage, .tool_continuation, &id)).?;
-            try std.testing.expectEqual(turn.turn_id, continued.turn_id.?.get());
-            try std.testing.expectEqual(@as(u64, 0), continued.selected);
+            var previous: u64 = 1;
+            var first: u64 = 0;
+            for ([_]u64{ 1, 32, 512 }) |count| {
+                if (count > previous) try shared_fixtures.addEarlierStops(&storage, session.slice(), previous, count, 0);
+                previous = count;
+                var work: store_testing.ReadWork = .{};
+                try work.begin(case, &storage);
+                defer work.cancel();
+                const continued = (try agreedSelection(&storage, .tool_continuation, &id)).?;
+                const units = try work.finish();
+                if (count == 1) first = units;
+                errdefer std.debug.print("{d} stops used {d} reads, first used {d}\n", .{ count, units, first });
+                try std.testing.expect(units > 0 and units <= first + 32);
+                try std.testing.expectEqual(turn.turn_id, continued.turn_id.?.get());
+                try std.testing.expectEqual(@as(u64, 0), continued.selected);
+            }
         }
     }.run);
 }
@@ -2529,9 +2542,19 @@ test "model admission rebuilds pending instructions and captures on reopen and p
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const capture: @import("../domain/agents_md.zig").Candidate = .{ .directory = "/repo", .text = "project instructions" };
-            try store_testing.submitTestMessageBound(&storage, &tmp, "pending-first", "pending-first", session.slice(), "first", .{ .agents_md = &.{capture} });
+            try store_testing.submitTestMessageBound(&storage, &tmp, "pending-first", "pending-first", session.slice(), "first", .{
+                .agents_md = &.{capture},
+                .skills = &.{ .{ .name = "demo", .bytes = "demo body" }, .{ .name = "other", .bytes = "other body" } },
+            });
             try store_testing.submitTestMessageBound(&storage, &tmp, "pending-second", "pending-second", session.slice(), "second", .{ .agents_md = &.{capture} });
+            const position = try store_testing.queryU64(&storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()});
+            const ordinal = try store_testing.queryU64(&storage, "SELECT coalesce(max(entry_ordinal),0)+1 FROM conversation_entry WHERE session_ref=?1", .{session.slice()});
             const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const entries = [_][]const u8{ capture.text, "first", "demo body", "other body", "second", "new instructions" };
+            for (entries, 0..) |bytes, index| {
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
+                    "WHERE e.session_ref=?1 AND e.session_position=?2 AND e.entry_ordinal=?3 AND c.digest=?4", .{ session.slice(), position + index, ordinal + index, store_testing.Blob{ .bytes = &@import("../../content_string.zig").digest(bytes) } }));
+            }
             try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
             try submitTestMessage(&storage, &tmp, "pending-third", "pending-third", session.slice(), "third");
             try std.testing.expect((try storage.admitNextModelAttempt(.{})) != null);
@@ -3137,31 +3160,229 @@ test "model admission work stays bounded for one and sixteen Sessions with cover
 fn MeasuredWrite(comptime S: type) type {
     return struct {
         const Self = @This();
-        pub const Guards = error{};
+        pub const Guards = model_admission_domain.AdmitModel.Guards;
         rows: S.Args.Buffer = .{},
+        expected: u64,
 
         pub fn step(self: *Self, r: anytype, _: u32) !shared_fixtures.TestingAsk {
-            r.writeCount(S, self.rows.args(), self.rows.count);
+            r.writeCount(S, self.rows.args(), self.expected);
             return .commit;
         }
 
-        fn write(lane: *store_core.Lane, self: *Self, session: change_ring.Id) !void {
+        fn write(lane: *store_core.Lane, self: *Self) !void {
             const entry = try store_core.enter(lane, .none);
             defer entry.release();
-            try shared_fixtures.touchForTesting(lane.host, &session);
+            var sessions = self.rows.args().sessions();
+            while (sessions.next()) |session| try shared_fixtures.touchForTesting(lane.host, &session);
             return entry.finish(store_core.Ordinary.none, shared_fixtures.TestingScript(Self).run(&entry, self));
         }
 
         fn measure(case: *const store_testing.Case, storage: *Store, row: S.Args.Row) !u64 {
-            var self: Self = .{};
-            self.rows.add(row);
+            return measureCount(case, storage, row, 1);
+        }
+
+        fn measureCount(case: *const store_testing.Case, storage: *Store, row: S.Args.Row, expected: u64) !u64 {
+            return measureRows(case, storage, &.{row}, expected);
+        }
+
+        fn measureRows(case: *const store_testing.Case, storage: *Store, rows: []const S.Args.Row, expected: u64) !u64 {
+            var self: Self = .{ .expected = expected };
+            for (rows) |row| self.rows.add(row);
             var work: store_testing.ReadWork = .{};
             try work.begin(case, storage);
             defer work.cancel();
-            try storage.queue().write(write, storage.testingLane(), .{ &self, row.session });
+            try storage.queue().write(write, storage.testingLane(), .{&self});
             return work.finish();
         }
     };
+}
+
+const projection_sequence = "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1) ";
+
+fn seedProjectionRows(storage: *Store, session: []const u8, turn: u64, first: u64, count: u64) !void {
+    try store_testing.withoutForeignKeys(storage, "INSERT INTO admission(admission_id,session_ref,command_key,turn_id,content_id,admission_position,admitted_at,source_kind) " ++ projection_sequence ++
+        "SELECT ?2+i-1,?3,?2+i,?4,instructions_content_id,100+i,1,1 FROM seq JOIN session s ON s.session_ref=?3", .{ count, first, session, turn });
+    try store_testing.withoutForeignKeys(storage, "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,codec_options,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,compaction_trigger) " ++ projection_sequence ++
+        "SELECT session_ref,i+1,?2+i,workspace,provider,codec,codec_options,model,instructions_content_id,1,tool_set_id,permission_mode,compaction_trigger FROM seq JOIN session_revision r ON r.session_ref=?3 AND r.revision=1", .{ count, first, session });
+    try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,directory,directory_digest,content_id,recorded_at) " ++ projection_sequence ++
+        "SELECT ?2,i,'agents_md','/repo',zeroblob(32),instructions_content_id,1 FROM seq JOIN session s ON s.session_ref=?2", .{ count, session });
+}
+
+test "model projection work grows with new entries and ignores another Session's batch" {
+    try store_testing.forEachEngine(struct {
+        const Probe = model_admission_domain.Probe;
+        const Costs = struct { messages: u64, instructions: u64, captures: u64 };
+        const Batch = struct { session: change_ring.Id, turn: u64, first: u64, count: u64 };
+
+        fn run(case: *store_testing.Case) !void {
+            const flat: store_testing.WorkBound = switch (case.engine) {
+                .sqlite => .{ .ceiling = 4000, .allowance = 256 },
+                .mysql => .{ .ceiling = 500, .allowance = 128 },
+            };
+            const per_entry: u64 = if (case.engine == .sqlite) 512 else 64;
+            var baseline: Costs = undefined;
+            for ([_]u64{ 1, 32, 512 }) |n| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const fixed = try seed(&storage, &tmp, "fixed", 1000, 1);
+                const growing = try seed(&storage, &tmp, "growing", 2000, n);
+                const stats = store_testing.HistoryStats.analyzed;
+                try stats.apply(&storage);
+                storage.testing_head_oracle = false;
+                const batch = try project(case, &storage, growing);
+                const single = try project(case, &storage, fixed);
+                if (n == 1) baseline = single;
+                const linear: store_testing.WorkBound = .{ .ceiling = flat.ceiling + per_entry * n, .allowance = flat.allowance + per_entry * n };
+                inline for (@typeInfo(Costs).@"struct".field_names) |name| {
+                    try flat.check(case, stats, name, @field(baseline, name), @field(single, name));
+                    try linear.check(case, stats, name, @field(baseline, name), @field(batch, name));
+                }
+            }
+        }
+
+        fn seed(storage: *Store, tmp: *std.testing.TmpDir, comptime key: []const u8, first: u64, count: u64) !Batch {
+            const session = try configureTestSession(storage, key ++ "-config");
+            try submitTestMessage(storage, tmp, key, key, session.slice(), "start");
+            const initial = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try seedProjectionRows(storage, session.slice(), initial.turn_id, first, count);
+            return .{ .session = session.slice()[0..change_ring.id_bytes].*, .turn = initial.turn_id, .first = first, .count = count };
+        }
+
+        fn project(case: *store_testing.Case, storage: *Store, batch: Batch) !Costs {
+            const n = batch.count;
+            const messages = try MeasuredWrite(Probe.messages).measureCount(case, storage, .{ .session = batch.session, .turn_id = batch.turn, .position_base = 1000, .first_admission = batch.first }, n);
+            const instructions = try MeasuredWrite(Probe.instructions).measureCount(case, storage, .{ .session = batch.session, .turn_id = batch.turn, .position_base = 1000 + n, .revision = n + 1 }, n);
+            const captures = try MeasuredWrite(Probe.captures).measureCount(case, storage, .{ .session = batch.session, .turn_id = batch.turn, .position_base = 1000 + 2 * n }, n);
+            return .{ .messages = messages, .instructions = instructions, .captures = captures };
+        }
+    }.run);
+}
+
+test "model projection partitions one write across Sessions with prior turns and uneven skills" {
+    try store_testing.forEachEngine(struct {
+        const Probe = model_admission_domain.Probe;
+        const Costs = struct { messages: u64, skills: u64, instructions: u64, captures: u64 };
+        const Batch = struct {
+            session: change_ring.Id,
+            turn: u64,
+            first: u64,
+            count: u64,
+            ordinal: u64,
+            position: u64,
+
+            fn prepare(storage: *Store, tmp: *std.testing.TmpDir, comptime key: []const u8, first: u64, count: u64, previous: usize) !Batch {
+                const session = try configureTestSession(storage, key ++ "-config");
+                for (0..previous) |i| {
+                    var buffer: [64]u8 = undefined;
+                    const name = try std.fmt.bufPrint(&buffer, "{s}-{d}", .{ key, i });
+                    try submitTestMessage(storage, tmp, name, name, session.slice(), "earlier");
+                    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try shared_fixtures.settleMessagesForTesting(storage, tmp, binding, 1, false, null);
+                }
+                try submitTestMessage(storage, tmp, key, key, session.slice(), "current");
+                const current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                return .{
+                    .session = session.slice()[0..change_ring.id_bytes].*,
+                    .turn = current.turn_id,
+                    .first = first,
+                    .count = count,
+                    .ordinal = try store_testing.queryU64(storage, "SELECT max(entry_ordinal) FROM conversation_entry WHERE session_ref=?1", .{session.slice()}),
+                    .position = try store_testing.queryU64(storage, "SELECT next_position FROM session_state WHERE session_ref=?1", .{session.slice()}),
+                };
+            }
+
+            const skill_sequence = projection_sequence ++ ", skills(p) AS (SELECT 1 UNION ALL SELECT 2) ";
+
+            fn seed(batch: Batch, storage: *Store) !void {
+                try seedProjectionRows(storage, &batch.session, batch.turn, batch.first, batch.count);
+                try store_testing.exec(storage, "INSERT INTO context_capture(session_ref,sequence,kind,admission_id,position,name,content_id,recorded_at) " ++ skill_sequence ++
+                    "SELECT ?2,?1+i+p-1,'skill',?3+i-1,p,CASE p WHEN 1 THEN 'first' ELSE 'second' END,instructions_content_id,1 " ++
+                    "FROM seq CROSS JOIN skills JOIN session s ON s.session_ref=?2 WHERE i%2=1", .{ batch.count, &batch.session, batch.first });
+            }
+
+            fn skillCount(batch: Batch) u64 {
+                return 2 * ((batch.count + 1) / 2);
+            }
+
+            fn instructionOffset(batch: Batch) u64 {
+                return 2 * batch.count + batch.skillCount();
+            }
+
+            fn verify(batch: Batch, storage: *Store) !void {
+                inline for (.{
+                    .{ "source_capture_sequence=i", "i-1", 0, 5 },
+                    .{ "source_admission_id=?7+i-1", "2*i-1-i%2", batch.count, 1 },
+                    .{ "source_revision=i+1", "i-1", batch.instructionOffset(), 2 },
+                }) |check| {
+                    const sql = projection_sequence ++ "SELECT count(*) FROM seq JOIN conversation_entry e ON e.session_ref=?2 AND e.turn_id=?3 AND e.entry_kind=?4 " ++
+                        "AND e.entry_ordinal=?5+" ++ check[1] ++ " AND e.session_position=?6+" ++ check[1] ++ " AND e." ++ check[0];
+                    const args = .{ batch.count, &batch.session, batch.turn, @as(u64, check[3]), batch.ordinal + 1 + check[2], batch.position + check[2] };
+                    try std.testing.expectEqual(batch.count, try store_testing.queryU64(storage, sql, if (check[3] == 1) args ++ .{batch.first} else args));
+                }
+                const skills = try store_testing.queryU64(storage, skill_sequence ++
+                    "SELECT count(*) FROM seq CROSS JOIN skills JOIN conversation_entry e " ++
+                    "ON e.session_ref=?2 AND e.turn_id=?3 AND e.entry_kind=4 AND e.source_skill_admission_id=?4+i-1 AND e.source_skill_position=p " ++
+                    "AND e.entry_ordinal=?5+2*(i-1)+p AND e.session_position=?6+2*(i-1)+p WHERE i%2=1", .{
+                    batch.count, &batch.session, batch.turn, batch.first, batch.ordinal + 1 + batch.count, batch.position + batch.count,
+                });
+                try std.testing.expectEqual(batch.skillCount(), skills);
+            }
+        };
+
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(store_testing.HistoryStats)) |stats| {
+                var baseline: Costs = undefined;
+                for ([_]u64{ 1, 32, 512 }) |n| {
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var storage: Store = undefined;
+                    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    const a = try Batch.prepare(&storage, &tmp, "fixed", 1000, 3, 2);
+                    const b = try Batch.prepare(&storage, &tmp, "growing", 2000, n, 1);
+                    try std.testing.expect(a.ordinal != b.ordinal and a.position != b.position);
+                    try store_testing.HistoryStats.beforeSeed(&storage);
+                    defer store_testing.HistoryStats.restore(&storage);
+                    try a.seed(&storage);
+                    try b.seed(&storage);
+                    try stats.apply(&storage);
+                    storage.testing_head_oracle = false;
+                    const total = a.count + b.count;
+                    const costs: Costs = .{
+                        .captures = try MeasuredWrite(Probe.captures).measureRows(case, &storage, &.{
+                            .{ .session = a.session, .turn_id = a.turn, .position_base = a.position },
+                            .{ .session = b.session, .turn_id = b.turn, .position_base = b.position },
+                        }, total),
+                        .messages = try MeasuredWrite(Probe.messages).measureRows(case, &storage, &.{
+                            .{ .session = a.session, .turn_id = a.turn, .position_base = a.position + a.count, .first_admission = a.first },
+                            .{ .session = b.session, .turn_id = b.turn, .position_base = b.position + b.count, .first_admission = b.first },
+                        }, total),
+                        .skills = try MeasuredWrite(Probe.skills).measureRows(case, &storage, &.{
+                            .{ .session = a.session, .turn_id = a.turn, .first_admission = a.first },
+                            .{ .session = b.session, .turn_id = b.turn, .first_admission = b.first },
+                        }, a.skillCount() + b.skillCount()),
+                        .instructions = try MeasuredWrite(Probe.instructions).measureRows(case, &storage, &.{
+                            .{ .session = a.session, .turn_id = a.turn, .position_base = a.position + a.instructionOffset(), .revision = a.count + 1 },
+                            .{ .session = b.session, .turn_id = b.turn, .position_base = b.position + b.instructionOffset(), .revision = b.count + 1 },
+                        }, total),
+                    };
+                    try a.verify(&storage);
+                    try b.verify(&storage);
+                    if (n == 1) baseline = costs;
+                    const bound: store_testing.WorkBound = switch (case.engine) {
+                        .sqlite => .{ .ceiling = 6000 + 512 * total, .allowance = 512 * n },
+                        .mysql => .{ .ceiling = 1000 + 64 * total, .allowance = 64 * n },
+                    };
+                    inline for (@typeInfo(Costs).@"struct".field_names) |name| {
+                        try bound.check(case, stats, "batch " ++ name, @field(baseline, name), @field(costs, name));
+                    }
+                }
+            }
+        }
+    }.run);
 }
 
 test "model admission work for pressure and effort stays within the history budget" {
@@ -4308,13 +4529,13 @@ test "store.mysql cohort write binds each lane's pending admissions through the 
     const Bind = model_admission_domain.bind_admissions;
     var bytes: [Bind.Args.bufferBytes(2)]u8 = undefined;
     var rows: Bind.Args.Slice = .init(&bytes);
-    rows.add(.{ .turn_id = 1, .session = two.ids[0], .cutoff = 1 });
-    rows.add(.{ .turn_id = 1, .session = same_lane.slice()[0..change_ring.id_bytes].*, .cutoff = 1 });
+    rows.add(.{ .turn_id = 1, .first_admission = 1, .session = two.ids[0], .cutoff = 1 });
+    rows.add(.{ .turn_id = 1, .first_admission = 1, .session = same_lane.slice()[0..change_ring.id_bytes].*, .cutoff = 1 });
     var buffer: [16384]u8 = undefined;
     const plan = try @import("../mysql_testing.zig").planStatement(&storage, Bind, .{rows.args().rows}, &buffer);
     errdefer std.debug.print("MySQL plan for the cohort bind:\n{s}", .{plan});
-    try std.testing.expect(std.mem.indexOf(u8, plan, "Index lookup on admission using admission_session_order (session_ref=batch.`session`") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plan, "scan on admission") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plan, "Index range scan on admission") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plan, "Table scan on admission") == null);
 }
 
 test "store.mysql registered unit admission keeps only proven Session reservations" {
@@ -4392,4 +4613,103 @@ test "store.mysql registered unit admission keeps only proven Session reservatio
         }
         for (completed.saved) |answer| try std.testing.expectEqual(!lost, lane.authorized(answer.permit.binding));
     }
+}
+
+test "one or two survivors after stopped admissions take bounded selection, import and binding work" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for (std.enums.values(store_testing.HistoryStats)) |stats| {
+                for ([_]usize{ 1, 2 }) |survivors| {
+                    errdefer std.debug.print("survivors {d}\n", .{survivors});
+                    const small = try measure(case, stats, 1, survivors);
+                    for ([_]usize{ 32, 512 }) |n| {
+                        const large = try measure(case, stats, n, survivors);
+                        const bound: store_testing.WorkBound = switch (case.engine) {
+                            .sqlite => .{ .ceiling = 3_500, .allowance = 640 },
+                            .mysql => .{ .ceiling = 448, .allowance = 256 },
+                        };
+                        for (small, large, [_][]const u8{ "selection", "kept", "opening", "binding", "readiness" }) |a, b, name| try bound.check(case, stats, name, a, b);
+                    }
+                }
+            }
+        }
+
+        fn measure(case: *store_testing.Case, stats: store_testing.HistoryStats, n: usize, survivors: usize) ![5]u64 {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "prefix-config");
+            const id = session.slice()[0..change_ring.id_bytes].*;
+            try submitTestMessage(&storage, &tmp, "initial", "initial", &id, "initial");
+            const initial = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try shared_fixtures.settleMessagesForTesting(&storage, &tmp, initial, 1, false, null);
+            try store_testing.HistoryStats.beforeSeed(&storage);
+            defer store_testing.HistoryStats.restore(&storage);
+            if (n > 1) {
+                try store_testing.withoutForeignKeys(&storage, "INSERT INTO admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_kind) " ++
+                    "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1) " ++
+                    "SELECT i+1,?2,i+2,content_id,102+i,1,1 FROM seq JOIN admission a ON a.admission_id=1", .{ n - 1, &id });
+            }
+            try store_testing.reloadIdentities(&storage);
+            try submitTestMessage(&storage, &tmp, "last", "last", &id, "discard");
+            var stop = try completeSessionStop("prefix-stop", &id);
+            try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+            try submitTestMessage(&storage, &tmp, "survivor", "survivor", &id, "survivor");
+            if (survivors == 2) try submitTestMessage(&storage, &tmp, "second", "second", &id, "alsohere");
+            const peer = try configureTestSession(&storage, "peer-config");
+            try submitTestMessage(&storage, &tmp, "peer", "peer", peer.slice(), "peer");
+            try stats.apply(&storage);
+            const survivor = try store_testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key='survivor'", .{});
+            const last = if (survivors == 2) try store_testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key='second'", .{}) else survivor;
+            var costs: [5]u64 = undefined;
+            var work: store_testing.ReadWork = .{};
+            defer work.cancel();
+            var ready: [1]?ready_set.Readiness = undefined;
+            try work.begin(case, &storage);
+            try agreedReadiness(&storage, &.{id}, &ready);
+            costs[4] = try work.finish();
+            try std.testing.expectEqual(survivor, ready[0].?.message.?);
+            try work.begin(case, &storage);
+            const selection = (try agreedSelection(&storage, .message, &id)).?;
+            costs[0] = try work.finish();
+            try std.testing.expectEqual(survivor, selection.first_admission.get());
+            try std.testing.expectEqual(last, selection.cutoff.get());
+            try std.testing.expectEqual(survivors, selection.selected);
+            try std.testing.expectEqual(8 * survivors, selection.message_bytes);
+            {
+                const entry = try store_core.enter(storage.testingLane(), .none);
+                defer entry.release();
+                var reader: reads_domain.ReadAccess = .open(&entry);
+                defer reader.deinit();
+                const kept = @import("../domain/import_open.zig").kept_item;
+                var covered: kept.Result = undefined;
+                try work.begin(case, &storage);
+                reader.read(kept, .{ .session = &id, .first_kept = 1, .key = "peer" }, &covered);
+                try reader.run();
+                costs[1] = try work.finish();
+                try std.testing.expectEqual(survivors, covered.covered);
+                try std.testing.expectEqual(last, covered.cutoff.?.get());
+                try std.testing.expectEqual(8 * survivors, covered.message_bytes);
+                const opening = model_admission_domain.imported_opening;
+                var facts: opening.Result = undefined;
+                try work.begin(case, &storage);
+                reader.read(opening, .{ .session = &id, .tool_set_id = 1 }, &facts);
+                try reader.run();
+                costs[2] = try work.finish();
+                try std.testing.expectEqual(survivors, facts.?.queued);
+                try std.testing.expectEqual(survivor, facts.?.first_queued.?.get());
+                try std.testing.expectEqual(last, facts.?.last_queued.?.get());
+                try std.testing.expectEqual(8 * survivors, facts.?.message_bytes);
+            }
+            storage.testing_head_oracle = false;
+            costs[3] = try MeasuredWrite(model_admission_domain.bind_admissions).measureCount(case, &storage, .{ .session = id, .turn_id = initial.turn_id, .first_admission = survivor, .cutoff = last }, survivors);
+            try std.testing.expectEqual(initial.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE admission_id=?1", .{survivor}));
+            try std.testing.expectEqual(n, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{&id}));
+            try std.testing.expectEqual(initial.turn_id, try store_testing.queryU64(&storage, "SELECT turn_id FROM admission WHERE admission_id=?1", .{last}));
+            try std.testing.expectEqual(1, try store_testing.queryU64(&storage, "SELECT count(*) FROM admission WHERE session_ref=?1 AND turn_id IS NULL", .{peer.slice()}));
+            return costs;
+        }
+    }.run);
 }

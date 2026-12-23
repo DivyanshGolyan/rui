@@ -1,3 +1,6 @@
+const std = @import("std");
+const codecs = @import("../../codecs.zig");
+const Codec = @import("../../provider_name.zig").Codec;
 const replay_wire = @import("replay_wire.zig");
 const compaction_writer = @import("compaction_writer.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
@@ -51,14 +54,25 @@ pub fn beforeSql(comptime session: []const u8, comptime boundary: []const u8, co
     return beforeWithBaseSql(session, boundary, request, own_floor, first_effort, compaction_writer.newestBaseSql(session, boundary));
 }
 
+fn carriesEffortSql(comptime codec: []const u8) []const u8 {
+    comptime var list: []const u8 = "";
+    inline for (std.meta.tags(Codec)) |tag| {
+        if (comptime codecs.carriesEffort(tag)) list = list ++ (if (list.len == 0) "" else ",") ++ "'" ++ @tagName(tag) ++ "'";
+    }
+    return codec ++ " IN (" ++ list ++ ")";
+}
+
 fn beforeWithBaseSql(comptime session: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side, comptime own_floor: []const u8, comptime first_effort: []const u8, comptime base: []const u8) []const u8 {
-    const same = compaction_writer.replaysSql("effort_base", replay_wire.revisionSide("effort_base_model"), request);
-    const floor = replay_recipe.Recipe.floorSql(same, "effort_base.history_floor", own_floor);
-    const anchor = replay_recipe.Recipe.anchorSql(same, "(SELECT min(anchor.session_position) FROM model_output_item anchor @index(model_output_compaction_anchor) WHERE anchor.operation_id=effort_base.operation_id AND anchor.session_ref=" ++ session ++ " AND anchor.session_position>effort_base.admission_position AND anchor.item_kind=" ++ compaction_writer.itemKindSql("effort_base", null) ++ ")");
-    return "(SELECT CASE WHEN retained.operation_id IS NOT NULL THEN " ++ effectiveSql("retained") ++ " WHEN first_effort.operation_id IS NOT NULL THEN first_effort.reasoning_effort ELSE " ++ first_effort ++ " END FROM session effort_seed " ++
+    const replay = compaction_writer.Replay("effort_base", "effort_base_model", boundary, request);
+    const floor = replay_recipe.Recipe.floorSql(replay.compatible, "effort_base.history_floor", own_floor);
+    const anchor = replay_recipe.Recipe.anchorSql(replay.compatible, "anchor.session_position");
+    const retained = "(SELECT " ++ effectiveSql("earlier") ++ onBindingSql("earlier", session, request) ++ " AND earlier.admission_position<" ++ boundary ++
+        " AND earlier.admission_position>=max(" ++ floor ++ "+1," ++ anchor ++ ") AND " ++ effectiveSql("earlier") ++ " IS NOT NULL ORDER BY earlier.session_ref DESC,earlier.admission_position DESC LIMIT 1)";
+    return "(SELECT CASE WHEN NOT " ++ carriesEffortSql(request.codec) ++ " AND (" ++ replay.returned_effort ++ ") IS NULL THEN " ++ first_effort ++
+        " ELSE coalesce(" ++ retained ++ "," ++ replay.returned_effort ++ ",CASE WHEN first_effort.operation_id IS NOT NULL THEN first_effort.reasoning_effort ELSE " ++ first_effort ++ " END) END FROM session effort_seed " ++
         "LEFT JOIN model_call effort_base ON effort_base.operation_id=" ++ base ++ " AND effort_base.session_ref=" ++ session ++ " " ++
         "LEFT JOIN session_revision effort_base_model ON effort_base_model.session_ref=effort_base.session_ref AND effort_base_model.revision=effort_base.settings_revision " ++
-        "LEFT JOIN model_call retained ON retained.operation_id=(SELECT earlier.operation_id" ++ onBindingSql("earlier", session, request) ++ " AND earlier.admission_position<" ++ boundary ++ " AND earlier.admission_position>=max(" ++ floor ++ "+1," ++ anchor ++ ") ORDER BY earlier.session_ref DESC,earlier.admission_position DESC LIMIT 1) AND retained.session_ref=" ++ session ++ " " ++
+        replay.joins ++
         "LEFT JOIN model_call first_effort ON first_effort.operation_id=(SELECT first.operation_id" ++ onBindingSql("first", session, request) ++ " AND first.admission_position<" ++ boundary ++ first_order ++ ") AND first_effort.session_ref=" ++ session ++ " WHERE effort_seed.session_ref=" ++ session ++ ")";
 }
 
@@ -78,7 +92,7 @@ pub fn Derived(comptime revision: []const u8, comptime boundary: []const u8, com
         }
 
         fn updateSql(comptime base: []const u8) []const u8 {
-            return "(" ++ revision ++ ".codec='openai-responses/2' AND " ++ effort ++ " IS NOT NULL AND NOT @same(" ++ effort ++ "," ++ beforeWithBaseSql(session, boundary, request, own_floor, effort, base) ++ "))";
+            return "(" ++ effort ++ " IS NOT NULL AND NOT @same(" ++ effort ++ "," ++ beforeWithBaseSql(session, boundary, request, own_floor, effort, base) ++ "))";
         }
     };
 }

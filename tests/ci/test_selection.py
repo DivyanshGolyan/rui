@@ -604,6 +604,13 @@ class SelectionTest(unittest.TestCase):
                     skips = select([path], phase, AVAILABLE)["policy_skips"]
                     self.assertFalse(any(unit.startswith("test_verify_rui_map") for unit in skips))
 
+    def test_skill_name_check_is_never_skipped(self):
+        for path in (".claude/skills/verify-mysql-ownership/SKILL.md", "src/store/Store.zig"):
+            for phase in ("development", "review"):
+                with self.subTest(path=path, phase=phase):
+                    skips = select([path], phase, AVAILABLE)["policy_skips"]
+                    self.assertFalse(any(unit.startswith("test_skill_names") for unit in skips))
+
     def test_live_mysql_case_detection_ignores_forwarding_and_provisioning(self):
         for source in (
             'import live_engines\nsocket = env.get(live_engines.MYSQL_SOCKET)',

@@ -303,6 +303,72 @@ fn appendTextParts(capture: *InputCapture, texts: []const []const u8) !void {
     }
 }
 
+test "an attempted Action skips earlier stops and reports the earliest selecting command" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const peer = try store_testing.configureTestSession(&storage, "stop-peer-config");
+            const fixed = try admitTestBash(&storage, &tmp, peer.slice(), "stop-peer");
+            const session = try store_testing.configureTestSession(&storage, "stop-order-config");
+            const action = try admitTestBash(&storage, &tmp, session.slice(), "stop-order");
+            try submitTestMessage(&storage, &tmp, "after-launch", "after-launch", session.slice(), "next");
+            var previous: u64 = 0;
+            var first: u64 = 0;
+            const select = "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,selected_turn_id,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
+                "SELECT ?1,3,session_ref,zeroblob(32),1,'accepted',0,0,?2,session_ref,CASE WHEN ?3=1 THEN turn_id END,0,?4,1,0 FROM turn WHERE session_ref=?5";
+            var first_direct: u64 = 0;
+            var first_hit: [2]u64 = undefined;
+            for ([_]u64{ 1, 32, 512 }) |count| {
+                try shared_fixtures.addEarlierStops(&storage, session.slice(), previous, count, action.action_id - 1);
+                previous = count;
+                var work: store_testing.ReadWork = .{};
+                try work.begin(case, &storage);
+                defer work.cancel();
+                try std.testing.expect(try storage.actionSupersededByStop(fixed) == null);
+                try std.testing.expect(try storage.actionSupersededByStop(action) == null);
+                try std.testing.expect(try storage.messageAfterActionLaunch(action, 0));
+                const units = try work.finish();
+                if (count == 1) first = units;
+                errdefer std.debug.print("{d} stops used {d} reads, first used {d}\n", .{ count, units, first });
+                try std.testing.expect(units > 0 and units <= first + 16);
+                try store_testing.exec(&storage, "INSERT INTO action_stop(stop_key,source_action_id,target_action_id) VALUES('direct',?1,?2)", .{ fixed.action_id, action.action_id });
+                var direct: store_testing.ReadWork = .{};
+                try direct.begin(case, &storage);
+                defer direct.cancel();
+                try std.testing.expectEqualStrings("rui.core/action-stop", (try storage.actionSupersededByStop(action)).?.command_key.slice());
+                const direct_units = try direct.finish();
+                if (count == 1) first_direct = direct_units;
+                try std.testing.expect(direct_units > 0 and direct_units <= first_direct + 16);
+                try store_testing.exec(&storage, "DELETE FROM action_stop WHERE stop_key='direct'", .{});
+                for ([_][]const u8{ "turn", "cutoff" }, 0..) |earliest, order| {
+                    const turn_first = order == 0;
+                    try store_testing.exec(&storage, select, .{ "turn", @as(u64, if (turn_first) 1001001 else 1001002), 1, action.action_id - @intFromBool(turn_first), session.slice() });
+                    try std.testing.expectEqualStrings("turn", (try storage.actionSupersededByStop(action)).?.command_key.slice());
+                    try std.testing.expect(!try storage.messageAfterActionLaunch(action, 0));
+                    try store_testing.exec(&storage, select, .{ "cutoff", @as(u64, if (turn_first) 1001002 else 1001001), 0, action.action_id, session.slice() });
+                    try store_testing.exec(&storage, select, .{ "later", 1001003, 0, action.action_id + 1, session.slice() });
+                    var hit: store_testing.ReadWork = .{};
+                    try hit.begin(case, &storage);
+                    defer hit.cancel();
+                    try std.testing.expect(try storage.actionSupersededByStop(fixed) == null);
+                    try std.testing.expectEqualStrings(earliest, (try storage.actionSupersededByStop(action)).?.command_key.slice());
+                    const reads = try hit.finish();
+                    if (count == 1) first_hit[order] = reads;
+                    errdefer std.debug.print("{s} first after {d} stops used {d} reads, first used {d}\n", .{ earliest, count, reads, first_hit[order] });
+                    try std.testing.expect(reads > 0 and reads <= first_hit[order] + 16);
+                    try store_testing.exec(&storage, "DELETE FROM command WHERE command_key='turn'", .{});
+                    try std.testing.expectEqualStrings("cutoff", (try storage.actionSupersededByStop(action)).?.command_key.slice());
+                    try store_testing.exec(&storage, "DELETE FROM command WHERE command_key IN ('cutoff','later')", .{});
+                }
+            }
+        }
+    }.run);
+}
+
 test "stopped action attempt through transition keeps the caller's saving and stores the stop text" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

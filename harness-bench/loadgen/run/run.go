@@ -62,6 +62,7 @@ func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	say(stdout, stderr, listeningMsg{
 		Type:          "listening",
+		Version:       ledgerVersion,
 		URL:           d.url,
 		CAFile:        d.caFile,
 		PlanDigest:    d.plan.Digest,

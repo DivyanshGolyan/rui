@@ -1,3 +1,4 @@
+const ReplayEffort = @import("../../codec_abi.zig").ReplayEffort;
 const compaction_writer = @import("compaction_writer.zig");
 const connection = @import("../../connection.zig");
 const replay_recipe = @import("../../replay_recipe.zig");
@@ -173,6 +174,7 @@ pub const Declaration = struct {
 };
 
 pub const HistoricalOutput = struct {
+    returned_effort: ?ReplayEffort = null,
     kind: OutputItemKind,
     phase: output_format.NeutralPhase,
     omit_reasoning_text: bool,
@@ -209,6 +211,7 @@ pub const RequestPage = struct {
     outputs_validated: bool = false,
     output_frontier: ?u64 = null,
     selected_base: u64 = 0,
+    settings_update: ?struct { position: u64, effort: ?ReplayEffort } = null,
     floor: Floor = .{},
     anchor: ?u64 = null,
     output_boundary: u64 = 0,
@@ -500,13 +503,19 @@ pub const RequestPage = struct {
 
     pub fn replayOutput(self: *RequestPage, entry: *const HistoricalEntry, request: replay_binding.Binding) !?HistoricalOutput {
         var output = try self.openOutput(entry.position);
-        const use: replay_binding.Use = if (self.anchor == entry.position) .selected_base else .history;
+        const use: replay_binding.Use = if (self.output_parts.?.operation_id == self.selected_base) .selected_base else .history;
         const producer = entry.producerBinding() orelse return error.CorruptStore;
         const replay = replay_binding.decide(output.kind, producer, request, use);
-        if (replay == .omit or (output.kind == .reasoning and output.bag == null)) {
+        const missing = switch (output.kind) {
+            .configuration_update => output.bag == null or self.settings_update == null or self.settings_update.?.position != entry.position,
+            .reasoning => output.bag == null,
+            else => false,
+        };
+        if (replay == .omit or missing) {
             self.output_parts = null;
             return null;
         }
+        if (output.kind == .configuration_update) output.returned_effort = self.settings_update.?.effort;
         self.output_parts.?.replay = replay;
         if (replay == .neutral) output.bag = null;
         return output;
@@ -1416,19 +1425,15 @@ const saved_base_sql = "(SELECT saved.operation_id FROM model_call saved @index(
 const selected_base_sql = "CASE WHEN state.context_base_position=0 THEN NULL " ++
     "ELSE coalesce(" ++ saved_base_sql ++ "," ++ compaction_writer.newestBaseSql("o.session_ref", "o.admission_position") ++ ") END";
 
-const anchor_sql = "(SELECT CASE WHEN count(*)=1 AND count(bag.content_id)=1 THEN min(anchor.session_position) END " ++
-    "FROM model_output_item anchor @index(model_output_compaction_anchor) " ++
-    content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)") ++
-    "WHERE anchor.operation_id=base.operation_id AND anchor.item_kind=" ++ compaction_writer.itemKindSql("base", null) ++ ")";
-
-const selected_floor_sql = replay_recipe.Recipe.floorSql(compaction_writer.replaysSql("base", replay_wire.revisionSide("base_revision"), replay_wire.revisionSide("r")), "base.history_floor", "o.history_floor");
+const replay_base = compaction_writer.Replay("base", "base_revision", "o.admission_position", replay_wire.revisionSide("r"));
+const selected_floor_sql = replay_recipe.Recipe.floorSql(replay_base.compatible, "base.history_floor", "o.history_floor");
 const first_message_sql = "CASE WHEN coalesce(o.history_floor,base.history_floor) IS NULL THEN 0 ELSE coalesce((SELECT min(first.session_position) " ++
     "FROM conversation_entry first @index(conversation_entry_activity_assistant) WHERE first.session_ref=o.session_ref AND first.entry_kind=1),0) END";
 
 fn boundaryColumns(comptime compound: []const u8) []const u8 {
     return "o.admission_position,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
         "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", null) ++ " AS base_host," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++
-        "CASE WHEN base.operation_id IS NOT NULL THEN " ++ anchor_sql ++ " END AS anchor_position," ++
+        replay_base.columns ++
         first_message_sql ++ " AS first_message," ++ compound ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("o.tool_set_id", previousToolSetSql("o.session_ref", "o.admission_position", "0")) ++ ") AS declares_after_previous," ++
         "EXISTS(SELECT 1 FROM " ++ declared_members_from ++ " WHERE " ++ declaredMembersWhere("o.tool_set_id", previousToolSetSql("o.session_ref", "0", "0")) ++ ") AS declares_alone," ++
@@ -1446,23 +1451,22 @@ const compound_inputs_sql = "(" ++
     "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<o.admission_position AND " ++ content_domain.Field.isParts(rules.render(tool_fulfillment.content("called", "action"))) ++ "))";
 const compound_oracle_sql = if (@import("builtin").is_test) compound_inputs_sql else "0";
 
-const boundary_joins = "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++ base_revision_join;
-const base_revision_join = "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision ";
+const boundary_joins = "LEFT JOIN model_call base ON base.operation_id=" ++ selected_base_sql ++ " " ++ base_replay_joins;
+const base_replay_joins = "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
+    replay_base.joins;
 
 const base_oracle_sql = if (@import("builtin").is_test) "CASE WHEN state.context_base_position=0 THEN NULL ELSE " ++ saved_base_sql ++ " END" else "NULL";
 
 const stored_boundary_columns = "o.admission_position,state.context_base_position AS stored_base," ++ base_oracle_sql ++ " AS oracle_base,base.operation_id,coalesce(base.admission_position,0) AS frontier," ++
     "o.history_floor AS own_floor,base.history_floor AS base_floor," ++ compaction_writer.hostWroteSql("base", "base_revision") ++ " AS base_host," ++
-    replay_wire.operationBindingAsSql("base_revision", "base") ++ ",CASE WHEN bag.content_id IS NOT NULL THEN anchor.session_position END AS anchor_position," ++
+    replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ replay_base.columns ++
     first_message_sql ++ " AS first_message," ++ compound_oracle_sql ++ " AS compound_inputs,state.first_parts_position AS first_parts," ++
     previousToolSetSql("o.session_ref", "o.admission_position", "0") ++ " AS previous_tool_set," ++
     tool_set.declarableCountSql("tool_set") ++ " AS declarable," ++
     "(SELECT max(previous.admission_position) FROM model_call previous WHERE previous.session_ref=o.session_ref AND previous.admission_position<o.admission_position) AS previous_position ";
 
 const stored_boundary_joins = "LEFT JOIN model_call base ON base.operation_id=state.context_base_operation AND base.admission_position<o.admission_position AND base.purpose=1 AND " ++
-    store_schema.resolutionIs("base.resolution_code", .compacted) ++ " " ++ base_revision_join ++
-    "LEFT JOIN model_output_item anchor @index(model_output_compaction_anchor) ON anchor.operation_id=base.operation_id AND anchor.item_kind=" ++
-    compaction_writer.itemKindSql("base", "base_revision") ++ " " ++ content_domain.Field.join("bag", "coalesce(anchor.extras_content_id,anchor.message_content_id)");
+    store_schema.resolutionIs("base.resolution_code", .compacted) ++ " " ++ base_replay_joins;
 
 const StoredBoundary = struct {
     admission_position: rsql.Positive,
@@ -1477,6 +1481,8 @@ const StoredBoundary = struct {
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
     anchor_position: ?rsql.Positive,
+    update_position: ?rsql.Positive,
+    returned_effort: ?ReplayEffort,
     first_message: u64,
     compound_inputs: bool,
     first_parts: ?u64,
@@ -1513,6 +1519,8 @@ const Boundary = struct {
     base_codec: ?provider_name.Codec,
     base_model: ?Bounded(model_capability.max_model_bytes),
     anchor_position: ?rsql.Positive,
+    update_position: ?rsql.Positive,
+    returned_effort: ?ReplayEffort,
     first_message: u64,
     compound_inputs: bool,
     first_parts: ?u64,
@@ -1571,6 +1579,7 @@ fn keepOutputBoundary(view: *RequestPage, row: anytype, request: replay_binding.
         view.output_frontier = 0;
         view.anchor = null;
     }
+    view.settings_update = if (row.update_position) |position| .{ .position = position.get(), .effort = row.returned_effort } else null;
     view.outputs_validated = true;
     const base_floor: u64 = if (compatible) (if (row.base_floor) |floor| floor.get() else 0) else 0;
     const own_floor: u64 = if (row.own_floor) |floor| floor.get() else 0;
@@ -1739,13 +1748,13 @@ fn entriesSql(comptime paging: Paging) []const u8 {
             "page_calls AS (SELECT earlier.session_ref,earlier.settings_revision,earlier.admission_position,earlier.tool_set_id," ++
             "earlier.operation_id,earlier.effort_source_revision,earlier.previous_reasoning_effort,earlier.reasoning_effort," ++ previous ++ " AS previous_tool_set " ++
             page_calls_from ++ call_where ++ page_calls_revision ++ "ORDER BY earlier.admission_position " ++ page_limit ++ ")," ++
-            "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
-            "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ",
+            "page_results AS (SELECT " ++ result_keys ++ "FROM page_entries CROSS JOIN model_call current ON current.operation_id=?1 " ++
+            "CROSS JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++ result_keys_where ++ ") ",
     };
     const entries = switch (paging) {
         .scan => entry_from ++ entry_columns_joins ++ entry_where,
-        .seek => "FROM page_entries JOIN model_call current ON current.operation_id=?1 " ++
-            "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++
+        .seek => "FROM page_entries CROSS JOIN model_call current ON current.operation_id=?1 " ++
+            "CROSS JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_entries.page_position " ++
             "LEFT JOIN model_call owner ON owner.operation_id=e.source_operation_id " ++ entry_columns_joins,
     };
     const calls = switch (paging) {
@@ -1777,8 +1786,8 @@ const result_rows_sql = std.fmt.comptimePrint("SELECT page_result.result_positio
     ",NULL,NULL,NULL,item.item_kind," ++ served_consistent_sql ++ nullColumns(7) ++ "," ++ pageBytesSql("content", "bytes") ++ ",source.operation_id,NULL,item.source_item_ordinal" ++
     nullColumns(6 + 6 * 2) ++ "," ++ content_domain.Field.columns("call_id", "tool_call.call_id_content_id") ++ "," ++ pageBytesSql("call_id", "call_id_bytes") ++ nullColumns(6 * 3) ++
     ",tool_call.call_ordinal,source.output_item_count,action.action_id IS NULL " ++
-    "FROM page_results page_result JOIN model_call current ON current.operation_id=?1 " ++
-    "JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_result.result_position " ++
+    "FROM page_results page_result CROSS JOIN model_call current ON current.operation_id=?1 " ++
+    "CROSS JOIN conversation_entry e ON e.session_ref=current.session_ref AND e.session_position=page_result.result_position " ++
     "JOIN model_call source ON source.operation_id=e.source_operation_id " ++
     "JOIN conversation_entry item @index(conversation_entry_item) ON item.source_operation_id=source.operation_id AND item.source_item_ordinal=page_result.result_ordinal " ++
     groupResultJoins("content");
@@ -2747,7 +2756,7 @@ fn partFits(item: OutputItemKind, array: output_format.PartArray, kind: output_f
             .content => kind == .opaque_block or kind == .reasoning_text,
             .none => false,
         },
-        .function_call, .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output => false,
+        .function_call, .compaction, .web_search_call, .reasoning_deadline, .current_time_reminder, .clock_call, .clock_call_output, .configuration_update => false,
     };
 }
 

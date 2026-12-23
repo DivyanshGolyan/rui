@@ -1,4 +1,5 @@
 {"name": "claude-agent-sdk",
+ "embedded": false,
  "version_command": ["{adapter}", "--version"],
  "adapter": ["{adapter}", "--mode", "{mode}"],
  "build": [["sh", "build.sh", "{adapter}", "{harness}"], "."],

@@ -6,8 +6,9 @@ committed diff against --base; deleted paths still select their owning checks.
 File tools and tests read the working tree; unstaged and untracked-only edits
 do not select checks. GitHub CI owns review-phase acceptance.
 
-Default and --quick run the same cheap feedback and compile no Zig (PR CI does);
-a red CI check they would re-run as a Zig build is skipped. --full is an opt-in diagnostic
+Default and --quick run the same cheap feedback. Their one Zig build is
+`zig build deep-modules`, for an edit to an input of that lint, skipped without zig or
+a local copy of each pinned package; PR CI compiles the rest, so a red CI check they would re-run as a Zig build is skipped. --full is an opt-in diagnostic
 that adds the CI policy suite, the core-boundary and generation builds, development builds, cross-compilation, all-unit compilation and
 reachable live MySQL checks. UID-global Upgrade stays hosted.
 Generation runs only for the emitter's input closure or generated wire inputs.
@@ -47,7 +48,7 @@ from caller_errors import inventory_path
 import fixture_user
 from platform_boundary import SCANNED as PLATFORM_SCANNED
 import fixture_reach
-from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, matches, select, tree_graph
+from select_tests import ACCEPTANCE_INPUTS, CLIENT_LOCALITY_INPUTS, COMMENT_LINT_INPUTS, DEEP_MODULES_ALLOWANCE_INPUTS, LIVE_MYSQL_DIALECT_TARGETS, LOOP_DEBT_INPUTS, MIXED_WORKLOAD_IMPORTS, TRUSTED_MAIN, changed_paths, deep_modules_input, dependency_entries, matches, select, tree_graph
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "integration"))
 import live_engines
@@ -64,6 +65,7 @@ SOURCE_POLICY = (
     (LOOP_DEBT_INPUTS, (("test_loop_debt.py", "*"),)),
     ((".claude/skills/verify-rui/scripts/frames.json", ".claude/skills/verify-rui/features/*.md"),
      (("test_verify_rui_map.py", "*"),)),
+    ((".claude/skills/verify-*.md", "src/*", "tests/formal/*"), (("test_skill_names.py", "*"),)),
     (("tests/integration/settings_fixture.py",), (("test_settings_fixture.py", "*"),)),
     (MIXED_WORKLOAD_IMPORTS, (("test_mixed_workload.py", "*"),)),
     (("tests/ci/historical_upgrade_artifact.py",), (("test_historical_upgrade_artifact.py", "*"),)),
@@ -84,6 +86,30 @@ SOURCE_POLICY = (
     (("src/store/*.zig", "src/store.zig"), (("test_store_engine_boundary.py", "*"),
                                           ("test_store_conformance.py", "*"))),
     (("tests/ci/caller_errors.py",), (("test_store_engine_boundary.py", "*"),)),
+    (("src/*.zig",), (("test_host_start_locality.py", "*"),
+                      ("test_harness_contracts.py", "TemporaryDirectoryTest"))),
+    (("src/*.zig", "build.zig", "build/*.zig", "tests/ci/build_files.py", "tests/ci/select_tests.py"),
+     (("test_prepush.py", "PrepushTest.test_full_runs_a_live_need_only_through_its_own_root_and_skips_every_other"),
+      ("test_selection.py", "SelectionTest.test_bash_lifecycle_values_keep_portable_checks"),
+      ("test_selection.py", "SelectionTest.test_every_functional_core_selects_the_boundary_check"),
+      ("test_selection.py", "SelectionTest.test_native_conformance_dependencies_keep_live_mysql"),
+      ("test_selection.py", "SelectionTest.test_registered_cores_reach_only_unit_roots_unless_a_fixture_names_them"),
+      ("test_selection.py", "SelectionTest.test_store_code_imports_no_protocol"),
+      ("test_selection.py", "SelectionTest.test_store_tests_reach_no_client_reply_decoder"),
+      ("test_selection.py", "SelectionTest.test_store_tests_reach_no_store_caller"),
+      ("test_selection.py", "SelectionTest.test_unit_roots_follow_store_imports"))),
+    (("tests/ci/*.py",),
+     (("test_selection.py", "SelectionTest.test_ci_test_methods_cannot_silently_replace_another_check"),)),
+    (("tests/ci/*.py", "tests/integration/*.py", ".claude/skills/verify-rui/scripts/verify-rui"),
+     (("test_selection.py", "SelectionTest.test_each_policy_self_check_is_selected_by_every_module_it_imports"),)),
+    (("tests/integration/*.py", "tests/integration/*.sh"),
+     (("test_harness_contracts.py", "ChildInputTest.test_no_fixture_closes_a_child_stdin_itself"),)),
+    (("tests/integration/*.py", "tests/integration/*.sh", "tests/qualification/*.py", "research/*.py",
+      "build.zig", "build/*.zig"),
+     (("test_harness_contracts.py", "FixtureImportTest.test_no_fixture_module_imports_another"),)),
+    (("tests/integration/*.py", "tests/integration/*.sh",
+      "tests/qualification/direct-pty/*.py", "tests/qualification/direct-pty/*.sh"),
+     (("test_harness_contracts.py", "FixtureEntryTest.test_every_fixture_entry_refuses_root_before_it_starts"),)),
     ((*SCHEMA_SOURCES, "tests/integration/host_process.py"),(("test_store_schema_fixtures.py", "*"),)),
     (("build.zig.zon", "src/http/http.zig", "tests/integration/*.py",
       "tests/integration/*.sh", "tests/qualification/*.py", "tests/qualification/*.sh"),
@@ -455,11 +481,31 @@ def loadgen_check(go_path):
     return Skipped("go is not on PATH: PR CI runs it")
 
 
+def missing_packages(environ):
+    manifest = ROOT / "build.zig.zon"
+    entries = dependency_entries(manifest.read_text() if manifest.is_file() else "") or {}
+    local = ROOT / (environ.get("ZIG_LOCAL_PKG_DIR") or "zig-pkg")
+    cache_home = Path(environ.get("XDG_CACHE_HOME") or Path(environ.get("HOME", "~")) / ".cache")
+    cache = ROOT / (environ.get("ZIG_GLOBAL_CACHE_DIR") or cache_home / "zig")
+    hashes = {name: fields["hash"].strip('"') for name, fields in entries.items()
+              if "hash" in fields and fields.get("lazy") != "true"}
+    return [name for name, digest in hashes.items()
+            if not (local / digest).is_dir() and not (cache / "p" / f"{digest}.tar.gz").is_file()]
+
+
+def deep_modules_check(zig_path, missing):
+    if not zig_path:
+        return Skipped("zig is not on PATH: PR CI runs it")
+    if missing:
+        return Skipped(f"no local copy of {', '.join(missing)} (`bash src/fetch_dependencies.sh` fetches): PR CI runs it")
+    return ["zig", "build", "deep-modules", "--summary", "line"]
+
+
 def harness_bench_check():
     return [sys.executable, "-B", "-m", "unittest", "discover", "-s", "harness-bench/bench", "-t", "harness-bench"]
 
 
-def checks(paths, available, base, mode="default", mysql=False, reach=None):
+def checks(paths, available, base, mode="default", mysql=False, reach=None, which=shutil.which):
     paths = sorted(set(paths))
     if not paths:
         return
@@ -469,9 +515,14 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
     targets = [target for target in development["targets"]
                if target not in development["server_targets"] and target != "upgrade-integration"]
     yield "whitespace", [sys.executable, "-B", "tests/ci/prepush.py", "--fix-whitespace", base]
+    zig_path = which("zig")
     zig = [path for path in existing if path.endswith(".zig")]
     if zig:
-        yield "zig fmt", ["zig", "fmt", "--check", "--ast-check", *zig]
+        yield "zig fmt", ["zig", "fmt", "--check", "--ast-check", *zig] if zig_path else Skipped(
+            "zig is not on PATH: PR CI runs it on build.zig, build, src and tests/ci/deep_modules")
+    deep_modules = any(deep_modules_input(path) for path in paths)
+    if deep_modules:
+        yield "deep-modules", deep_modules_check(zig_path, missing_packages(os.environ))
     if TRUSTED_MAIN in paths or any(inventory_path(path) for path in paths):
         yield "caller errors", [sys.executable, "-B", "tests/ci/caller_errors.py"]
     if any(path.endswith(".zig")
@@ -531,6 +582,8 @@ def checks(paths, available, base, mode="default", mysql=False, reach=None):
         yield "hosted acceptance", Skipped(reason)
     if mode != "full":
         return
+    if deep_modules:
+        targets = [target for target in targets if target != "deep-modules"]
     if targets:
         yield "development selection", ["zig", "build", *targets, "--summary", "line"]
     zig_inputs = [path for path in paths if path.endswith((".zig", ".zon"))]

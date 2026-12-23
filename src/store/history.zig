@@ -488,17 +488,17 @@ test "the store row keeps each single-row table's facts from the format before i
     }.run);
 }
 
-test "format 182 resumes index removal after a partial run with generated names" {
+test "format 184 resumes index removal after a partial run with generated names" {
     if (!try mysql_testing.available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = 182 });
+    var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = 184 });
     defer built.deinit();
     try built.exec("ALTER TABLE turn RENAME INDEX first_admission_id TO `other``name`");
-    const step = schema.migrations[182 - schema.migration_baseline];
+    const step = schema.migrations[184 - schema.migration_baseline];
     for (step.mysql[0 .. step.mysql.len / 2]) |statement| try built.exec(statement);
-    try std.testing.expectEqual(182, try built.storedFormat());
-    try built.exec(comptime schema.mysqlMigration(182));
+    try std.testing.expectEqual(184, try built.storedFormat());
+    try built.exec(comptime schema.mysqlMigration(184));
     try built.upgrade();
     try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
 }
