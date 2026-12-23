@@ -315,6 +315,7 @@ pub const Importer = struct {
             .metadata = metadata.file,
             .item_count = validated.item_count,
             .call_count = validated.call_count,
+            .returned_effort = validated.returned_effort,
             .answer_item_ordinal = validated.answer_item_ordinal,
             .answer_length = validated.answer_length,
             .answer_digest = validated.answer_digest,

@@ -4,15 +4,15 @@ from pathlib import Path
 from bench import box, climb, run
 
 
-def results(directory, expected=None):
+def results(directory, expected=None, size=box.DEFAULT_SIZE):
     paths = sorted(Path(directory).rglob('result.json'), key=lambda path: path.stat().st_mtime_ns)
     found = []
     for path in paths:
         result = json.loads(path.read_text())
         if result.get('format') != run.RESULT_FORMAT:
             raise run.UsageError(f'{path} was written by another version of the benchmark; use a fresh --out')
-        if result.get('size') != box.SIZE:
-            raise run.UsageError(f'{path} does not match the server size {box.SIZE_LABEL}; use a fresh --out')
+        if result.get('size') != size.record:
+            raise run.UsageError(f'{path} does not match the server size {size.label}; use a fresh --out')
         found.append(result)
     held = {(one['harness'], one['box']['kind']) for one in found}
     if len(held | ({expected} - {None})) > 1:
@@ -27,28 +27,29 @@ def free_directory(parent, name):
     return path
 
 
-def run_levels(harness, seed, levels, box_kind, directory, say=print, **options):
-    name = run.load_manifest(harness, options.get('settings'))['name']
+def run_levels(harness, seed, levels, box_kind, directory, say=print, size=box.DEFAULT_SIZE, **options):
+    manifest = run.load_manifest(harness, options.get('settings'))
     out = free_directory(directory, seed)
     result = run.run(harness, levels, seed, box_kind, out,
-                     say=lambda level: say(level_line(name, seed, level)), **options)
-    say(run_line(result))
+                     say=lambda level: say(level_line(manifest['name'], seed, level, size, manifest['embedded'])),
+                     size=size, **options)
+    say(run_line(result, size))
     return result
 
 
-def climbed(harness, box_kind, directory, choose, once=False, say=print, **options):
+def climbed(harness, box_kind, directory, choose, once=False, say=print, size=box.DEFAULT_SIZE, **options):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     options['bin_dir'] = options.get('bin_dir') or directory / 'bin'
     name = run.load_manifest(harness, options.get('settings'))['name']
     mine = (name, box_kind)
-    while move := choose(results(directory, mine)):
-        result = run_levels(harness, *move, box_kind, directory, say, **options)
+    while move := choose(results(directory, mine, size)):
+        result = run_levels(harness, *move, box_kind, directory, say, size, **options)
         never_ready = result['exited_before_ready'] and result['outcome'] == 'invalid'
         if once or never_ready:
             break
-    done = results(directory, mine)
-    score = {'harness': name, 'size': box.SIZE, **climb.score(done), 'official': all(one['official'] for one in done)}
+    done = results(directory, mine, size)
+    score = {'harness': name, 'size': size.record, **climb.score(done), 'official': all(one['official'] for one in done)}
     (directory / 'score.json').write_text(json.dumps(score, indent=1) + '\n')
     return score
 
@@ -74,19 +75,35 @@ def climb_all(harness, box_kind, directory, start=climb.START, top=climb.MAX, **
     return climbed(harness, box_kind, directory, lambda done: climb.next_run(done, start, top), **options)
 
 
-def level_line(harness, seed, level):
-    words = [f"{harness} size={box.SIZE_LABEL} seed={seed} level={level['level']} agents={level['agents']} {level['outcome'].upper()}"]
+def shown_share(calls, ideal):
+    return f'{calls * 1000 // ideal / 10:.1f}%'
+
+
+def use_by_part(level, size, embedded):
+    memory, cpu = level.get('memory'), level.get('vcpus_by_group')
+    if not memory:
+        return []
+    held = {name: group['peak_bytes'] for name, group in memory['own_bytes_by_group'].items()}
+    commands = ('commands', ('commands',), held['commands'])
+    if embedded:
+        parts = (('harness+client', ('adapter', 'harness'), memory['harness_bytes']), commands)
+    else:
+        parts = (('harness', ('harness',), memory['harness_bytes']), commands, ('client', ('adapter',), held['adapter']))
+    words = [f"{label}_cpu={sum(cpu[name] for name in names):.3f}/{box.VCPUS}vCPUs"
+             for label, names, _ in parts] if cpu else []
+    return words + [f"{label}_memory={peak / (1 << 20):.0f}MiB/{size.memory_gib}GiB" for label, _, peak in parts]
+
+
+def level_line(harness, seed, level, size, embedded):
+    words = [f"{harness} size={size.label} seed={seed} level={level['level']} agents={level['agents']} {level['outcome'].upper()}"]
     if level.get('share') is not None:
-        words.append(f"calls={level['share']:.1%} of ideal")
+        words.append(f"calls={shown_share(level['calls'], level['ideal_calls'])} of ideal")
     if delay := level.get('delay_s'):
         words.append('delay_p50/p95/p99=' + '/'.join(f"{delay[q] * 1000:.0f}" for q in ('p50', 'p95', 'p99')) + 'ms')
-    if level.get('vcpus_used') is not None:
-        words.append(f"cpu={level['vcpus_used']:.3f}/{box.VCPUS}vCPUs")
+    words += use_by_part(level, size, embedded)
     if cpu := level.get('cpu_ms_per_call'):
-        words.append(f"cpu_per_call={cpu['total']:.1f}ms")
+        words.append(f"total_cpu_per_call={cpu['total']:.1f}ms")
     if memory := level.get('memory'):
-        words.append(f"harness={memory['harness_bytes'] / (1 << 30):.3f}/{box.MEMORY_BYTES >> 30}GiB")
-        words.append(f"commands={memory['own_bytes_by_group']['commands']['peak_bytes'] / (1 << 20):.0f}MiB")
         words.append(f"total_with_file_cache={memory['peak_bytes'] / (1 << 20):.0f}MiB")
     if level.get('disk_write_bytes_per_s') is not None:
         words.append(f"disk_writes={level['disk_write_bytes_per_s']:.0f}B/s")
@@ -95,8 +112,8 @@ def level_line(harness, seed, level):
     return ' '.join(words)
 
 
-def run_line(result):
-    words = [f"{result['harness']} size={box.SIZE_LABEL} seed={result['seed']} {result['outcome'].upper()} passed={result['passed']}"]
+def run_line(result, size):
+    words = [f"{result['harness']} size={size.label} seed={result['seed']} {result['outcome'].upper()} passed={result['passed']}"]
     if result['broke_at'] is not None:
         words.append(f"broke_at={result['broke_at']} rule={result['broke_rule']}")
     if result['reasons']:
@@ -113,18 +130,18 @@ def changes(sensitivity):
                     for rule, by_value in sensitivity.items() for value, passed in by_value.items())
 
 
-def summary(directory):
+def summary(directory, size=box.DEFAULT_SIZE):
     lines = []
-    done = results(directory)
+    done = results(directory, size=size)
     for result in done:
         for level in result['levels']:
-            lines.append(level_line(result['harness'], result['seed'], level))
+            lines.append(level_line(result['harness'], result['seed'], level, size, result['embedded']))
             if sensitivity := level.get('sensitivity'):
                 lines.append(f'  {changes(sensitivity)}')
-        lines.append(run_line(result))
+        lines.append(run_line(result, size))
     if done:
         score = climb.score(done)
-        lines.append(f"{done[0]['harness']} size={box.SIZE_LABEL} score={score['score']}" +
+        lines.append(f"{done[0]['harness']} size={size.label} score={score['score']}" +
                      (f" broke_at={score['broke_at']} rule={score['broke_rule']}" if score['score'] is not None
                       else f" ({score['reason']})"))
     return lines

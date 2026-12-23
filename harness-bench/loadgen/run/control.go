@@ -45,6 +45,7 @@ func readControl(r io.Reader, post func(any) bool) {
 type (
 	listeningMsg struct {
 		Type          string `json:"type"`
+		Version       int    `json:"version"`
 		URL           string `json:"url"`
 		CAFile        string `json:"ca_file"`
 		PlanDigest    string `json:"plan_digest"`

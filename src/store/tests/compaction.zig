@@ -162,6 +162,29 @@ test "compaction overflow admits a new Operation without losing applied input" {
     }.run);
 }
 
+test "compaction fixture keeps only the last anchor and its adjacent effort" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |superseded| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const session = try configureTestSession(&storage, "config");
+                try submitTestMessage(&storage, &tmp, "one", "one", session.slice(), "original");
+                const first = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try storage.settleModelAttemptFailure(first, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
+                const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try std.testing.expectError(error.UnsupportedProviderOutput, settleCompactionForTesting(&storage, &tmp, compact, &.{ .compaction, .message, .configuration_update }));
+                try settleCompactionForTesting(&storage, &tmp, compact, if (superseded) &.{ .compaction, .configuration_update, .compaction } else &.{ .compaction, .configuration_update });
+                try std.testing.expectEqual(@as(u64, if (superseded) 1 else 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
+                try std.testing.expectEqual(@as(u64, @intFromBool(!superseded)), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE returned_effort='high'", .{}));
+            }
+        }
+    }.run);
+}
+
 test "compaction success retains host inputs and ordered anchor suffix across reopen" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -177,9 +200,8 @@ test "compaction success retains host inputs and ordered anchor suffix across re
             const compact = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             try submitTestMessage(&storage, &tmp, "compact-arrival", "arrival", session.slice(), "later");
             try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, compact, &.{.message}));
-            try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, compact, &.{ .compaction, .function_call }));
-            try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, compact, &.{ .compaction, .compaction }));
-            try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, compact, &.{ .compaction, .web_search_call }));
+            try std.testing.expectError(error.UnsupportedProviderOutput, settleCompactionForTesting(&storage, &tmp, compact, &.{ .compaction, .function_call }));
+            try std.testing.expectError(error.UnsupportedProviderOutput, settleCompactionForTesting(&storage, &tmp, compact, &.{ .compaction, .web_search_call }));
             try std.testing.expect(!storage.isFenced());
             try settleCompactionForTesting(&storage, &tmp, compact, &.{ .reasoning, .compaction, .reasoning_deadline, .current_time_reminder, .reasoning, .message });
             const rows: protocol.ActivityPage.Kinds = .initMany(&.{ .user, .assistant, .tool_result, .hosted_call });
@@ -1064,7 +1086,7 @@ test "a compacted row carries a Host summary that opens, reads unavailable once 
             try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(host));
             try std.testing.expectError(error.SummaryCalledTool, settleCompactionForTesting(&storage, &tmp, host, &.{ .message, .function_call }));
             try std.testing.expectError(error.SummaryCalledTool, settleCompactionForTesting(&storage, &tmp, host, &.{.web_search_call}));
-            try std.testing.expectError(error.InvalidProviderEnvelope, settleCompactionForTesting(&storage, &tmp, host, &.{ .compaction, .function_call }));
+            try std.testing.expectError(error.UnsupportedProviderOutput, settleCompactionForTesting(&storage, &tmp, host, &.{ .compaction, .function_call }));
             try storage.settleModelAttemptFailure(host, .{ .uncorrelated = "summary_called_tool" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
             try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
             const asked_again = (try admitRetryForTesting(&storage)).?.permit.binding;

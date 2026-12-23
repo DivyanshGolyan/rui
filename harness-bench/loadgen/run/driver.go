@@ -160,6 +160,9 @@ func (d *driver) handle(e any) {
 		now := e.s.At
 		if row := d.byTurn[[2]int{e.s.Agent, e.s.Turn}]; row != nil && e.s.Err == "" {
 			row.SettledNs = now
+			if d.lv != nil {
+				d.lv.settled(e.s.Agent, e.s.Turn, now)
+			}
 		}
 		d.apply(d.mach.Step(core.Settled{Agent: e.s.Agent, Turn: e.s.Turn, Now: now, Err: e.s.Err}), nil)
 	case failEvent:
@@ -329,7 +332,7 @@ func (d *driver) apply(effs []core.Effect, answer chan core.Reply) {
 			row := &userRow{Agent: e.Agent, Turn: e.Turn, DueNs: e.DueNs, History: e.History}
 			d.userRows = append(d.userRows, row)
 			if d.lv != nil {
-				d.lv.users = append(d.lv.users, row)
+				d.lv.submitted(row)
 			}
 			d.byTurn[[2]int{e.Agent, e.Turn}] = row
 			d.client.Submit(e.Agent, e.Turn, e.Text, func(o users.Outcome) {
@@ -479,7 +482,7 @@ func (d *driver) finish(status string, fo *failedOut, h *healthOut) error {
 		d.sampler.finish()
 	}
 	rf := runFile{
-		Version:       1,
+		Version:       ledgerVersion,
 		Status:        status,
 		PlanDigest:    d.plan.Digest,
 		HarnessDigest: d.prof.Digest,

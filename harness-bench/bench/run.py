@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from bench import box, sample, verdict, workload
-from bench.ledger import NS, distribution
+from bench.ledger import NS
 from bench.plan import write_plan
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +32,8 @@ EXIT_S = 150
 SETTLE_EXIT_S = 10
 STOP_S = 10
 LOG_TAIL_LINES = 20
-RESULT_FORMAT = 4
+RESULT_FORMAT = 7
+LEDGER_VERSION = 2
 PR_SET_CHILD_SUBREAPER = 36
 
 
@@ -56,6 +57,8 @@ def load_manifest(name, settings=None):
         raise UsageError(f'unknown harness {name!r}; known: {", ".join(known)}')
     manifest = json.loads(path.read_text())
     manifest['directory'] = directory
+    if not isinstance(manifest.get('embedded'), bool):
+        raise UsageError(f'the {name} manifest needs "embedded": true or false')
     shared = (settings or {}).get('shared_project', '0')
     if shared not in ('0', '1'):
         raise UsageError('shared_project must be 0 or 1')
@@ -238,7 +241,8 @@ def kill_leftovers(before):
 
 
 class Run:
-    def __init__(self, box_kind, root, out, header, values, env, say, programs=()):
+    def __init__(self, box_kind, root, out, header, values, env, say, programs=(), size=box.DEFAULT_SIZE, embedded=False):
+        self.size, self.embedded = size, embedded
         self.kind, self.root, self.out, self.say = box_kind, root, out, say
         self.programs = programs
         self.header, self.values, self.env = header, values, env
@@ -322,7 +326,11 @@ class Run:
         self.loadgen = Child('loadgen', [
             self.values['loadgen'], 'run', '--plan', str(self.out / 'plan'), *self.values['profile_args'],
             '--out', str(self.out / 'ledger'), '--cpus', str(count)], self.events, self.out / 'loadgen.log', self.root)
-        return self.expect('listening', LISTEN_S)
+        listening = self.expect('listening', LISTEN_S)
+        if listening.get('version') != LEDGER_VERSION:
+            raise UsageError(f"{self.values['loadgen']} writes ledger version {listening.get('version')}, "
+                             f'not {LEDGER_VERSION}; delete it so that it is rebuilt')
+        return listening
 
     def start_adapter(self, listening, argv):
         self.socket_dir = tempfile.mkdtemp(prefix='hb-', dir='/tmp')
@@ -336,7 +344,8 @@ class Run:
         if self.kind == 'systemd':
             cpus = box.whole_cores(self.allowed, box.siblings_of)
             self.unit = f'harness-bench-{os.getpid()}-{time.monotonic_ns()}.scope'
-        command = box.launch_command(self.kind, [*argv, '--config', str(config)], self.pidfile, cpus, self.unit)
+        command = box.launch_command(self.kind, [*argv, '--config', str(config)], self.pidfile,
+                                     cpus, self.unit, self.size)
         self.adapter = Child('adapter', command, self.events, self.out / 'adapter.log', self.root,
                              self.env, watch_exit=True)
         self.expect('ready', READY_S)
@@ -346,8 +355,8 @@ class Run:
         adapter = int(self.pidfile.read_text())
         if self.kind != 'none':
             leaf = box.cgroup_of(Path(f'/proc/{adapter}/cgroup').read_text())
-            group, self.limits = box.read_limits(leaf)
-            box.check_limits(self.limits)
+            group, self.limits = box.read_limits(leaf, size=self.size)
+            box.check_limits(self.limits, self.size)
             if {os.getpid(), self.loadgen.proc.pid} & set(box.members(group)):
                 raise box.Refused(f'{group} holds the runner or the load generator as well as the adapter')
             self.group = group
@@ -406,7 +415,7 @@ class Run:
     def judged(self, measured, rows, begin, end):
         current = self.current
         memory = self.memory()
-        judgement = verdict.judge(measured, rows, memory)
+        judgement = verdict.judge(measured, rows, memory, size=self.size)
         return {'level': current['level'], 'agents': current['agents'], **judgement, 'memory': memory,
                 **level_rates(measured, begin, end), 'pressure': pressure_of(begin, end),
                 'begin_ns': measured['begin_ns'], 'end_ns': measured['end_ns'], 'health': measured.get('health')}
@@ -416,7 +425,7 @@ class Run:
         since = [row for row in list(self.sampler.rows) if row['t_ns'] >= current['started_ns']]
         before = (current['start'] or {}).get('memory_peak', 0)
         kills = self.sampler.oom_kills - current['kills_before']
-        return memory_of(since, current['agents'], kills, before)
+        return memory_of(since, current['agents'], self.embedded, kills, before)
 
     def add(self, entry):
         self.levels.append(entry)
@@ -536,14 +545,7 @@ def wrong_files(work, expected):
     return wrong
 
 
-def settle_delays_s(level, calls, users):
-    sent = {(row['agent'], row['turn']): row['sent_ns'] for row in calls
-            if row['kind'] is None and 'sent_ns' in row and level['begin_ns'] <= row['sent_ns'] < level['end_ns']}
-    return [(row['settled_ns'] - sent[row['agent'], row['turn']]) / NS for row in users
-            if 'settled_ns' in row and (row['agent'], row['turn']) in sent]
-
-
-def memory_of(rows, agents, oom_kills, peak_before=0):
+def memory_of(rows, agents, embedded, oom_kills, peak_before=0):
     sampled = max((row.get('memory_current', 0) for row in rows), default=0)
     peak = max((row.get('memory_peak', 0) for row in rows), default=0)
     peak = peak if peak > peak_before else sampled
@@ -551,8 +553,8 @@ def memory_of(rows, agents, oom_kills, peak_before=0):
     by_group = {name: {'peak_bytes': max((row['own_bytes_by_group'][name] for row in rows), default=0),
                        'current_bytes': last.get('own_bytes_by_group', {}).get(name, 0)} for name in sample.GROUPS}
     own = max((sum(row['own_bytes_by_group'].values()) for row in rows), default=0)
-    harness = max((row['own_bytes_by_group']['adapter'] + row['own_bytes_by_group']['harness'] for row in rows),
-                  default=0)
+    holding = ('adapter', 'harness') if embedded else ('harness',)
+    harness = max((sum(row['own_bytes_by_group'][name] for name in holding) for row in rows), default=0)
     return {'peak_bytes': peak, 'current_bytes': last.get('memory_current', 0), 'own_bytes': own,
             'harness_bytes': harness, 'per_agent_bytes': harness // agents, 'own_bytes_by_group': by_group,
             'oom_kills': oom_kills}
@@ -579,7 +581,7 @@ def level_rates(measured, begin, end):
     calls_per_s = measured['calls'] / window_s if window_s > 0 else None
     interval_s = (end['t_ns'] - begin['t_ns']) / NS if begin and end else None
     writes = growth(begin, end, 'io_write_bytes')
-    vcpus = per_call = writes_per_s = None
+    cpu = vcpus = per_call = writes_per_s = None
     if interval_s is not None and interval_s > 0:
         cpu = {name: (end['cpu_s'][name] - begin['cpu_s'][name]) / interval_s for name in sample.GROUPS}
         vcpus = sum(cpu.values())
@@ -588,7 +590,7 @@ def level_rates(measured, begin, end):
         if writes is not None:
             writes_per_s = writes / interval_s
     return {'window_s': window_s, 'calls_per_s': calls_per_s, 'counter_interval_s': interval_s,
-            'vcpus_used': vcpus, 'cpu_ms_per_call': per_call,
+            'vcpus_used': vcpus, 'vcpus_by_group': cpu, 'cpu_ms_per_call': per_call,
             'disk_write_bytes': writes, 'disk_write_bytes_per_s': writes_per_s}
 
 
@@ -608,7 +610,7 @@ def concluded(levels, wrong, planned):
 
 
 def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bin_dir=None, keep=False,
-        timing=None, say=lambda level: None):
+        timing=None, say=lambda level: None, size=box.DEFAULT_SIZE):
     if box_kind not in box.KINDS:
         raise UsageError(f'unknown box {box_kind!r}')
     if box_kind == 'systemd' and os.geteuid() != 0:
@@ -654,7 +656,8 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
 
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     before = own_descendants()
-    session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values))
+    session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values), size,
+                  manifest['embedded'])
     drain_fault = None
     try:
         try:
@@ -675,15 +678,12 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
 
     ledger = out / 'ledger'
     record = json.loads((ledger / 'run.json').read_text()) if (ledger / 'run.json').exists() else {}
-    calls, users = read_ndjson(ledger / 'calls.ndjson'), read_ndjson(ledger / 'users.ndjson')
+    calls = read_ndjson(ledger / 'calls.ndjson')
     reached = session.levels
     after_close(reached, drain_fault, session.oom_kills())
     for one in reached:
         if one['outcome'] == 'fail' and session.adapter_code and not one['reasons'][0].startswith('adapter'):
             one['reasons'].append(f'adapter exited with code {session.adapter_code}')
-        if 'begin_ns' in one:
-            settles = settle_delays_s(one, calls, users)
-            one['settle_delay_s'] = distribution(settles) if settles else None
     checked = record.get('status') == 'ok'
     wrong = []
     if checked:
@@ -691,6 +691,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         wrong = wrong_files(root / 'work', workload.final_files(seed, opened, edits, calls))
     result = {
         'format': RESULT_FORMAT, 'harness': manifest['name'], 'version': version, 'seed': seed, 'levels_planned': header['levels'],
+        'embedded': manifest['embedded'],
         'official': not unofficial, 'unofficial_reasons': unofficial,
         **concluded(reached, wrong, header['levels']),
         'exited_before_ready': session.exited_before_ready,
@@ -698,7 +699,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         'settle_s': header['settle_ns'] / NS, 'window_s': header['window_ns'] / NS,
         'min_calls': header['min_calls'], 'max_window_s': header['max_window_ns'] / NS,
         'process_groups': sample.RULE,
-        'size': box.SIZE,
+        'size': size.record,
         'box': {'kind': box_kind, 'cpus': list(session.limits.cpus) if session.limits else None,
                 'memory_max': session.limits.memory_max if session.limits else None,
                 'swap_max': session.limits.swap_max if session.limits else None,

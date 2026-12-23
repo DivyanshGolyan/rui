@@ -508,7 +508,7 @@ const EffortCarryRead = struct {
     }
 };
 
-test "admitted effort carry agrees with replay recipe across the owner domain" {
+test "admitted effort follows the replay recipe across specified and unspecified effort choices" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Recipe = @import("../../replay_recipe.zig").Recipe;
@@ -544,11 +544,12 @@ test "admitted effort carry agrees with replay recipe across the owner domain" {
                 try store_testing.exec(&storage, "INSERT INTO model_call(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,output_reservation,reasoning_effort,attempt_ordinal,resolution_code,resolved_at,tool_set_id,context_window) SELECT 93,turn_id,session_ref,1,input_cutoff,25,0,NULL,1,'failed',1,tool_set_id,context_window FROM model_call WHERE session_ref=?1 AND admission_position=2", .{session.slice()});
                 try store_testing.exec(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,phase,extras_content_id,part_count) SELECT 90,0,session_ref,11,4,1,item_id_digest,0,0,extras_content_id,0 FROM model_output_item WHERE session_ref=?1 AND item_ordinal=0 LIMIT 1", .{session.slice()});
                 try store_testing.exec(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,phase,extras_content_id,part_count) SELECT 91,0,session_ref,21,4,1,item_id_digest,0,0,extras_content_id,0 FROM model_output_item WHERE operation_id=90 AND session_ref=?1", .{session.slice()});
+                try store_testing.exec(&storage, "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,phase,extras_content_id,part_count) SELECT 90,1,session_ref,12,10,1,?2,0,0,extras_content_id,0 FROM model_output_item WHERE operation_id=90 AND session_ref=?1", .{ session.slice(), store_testing.Blob{ .bytes = &protocol.contentDigest("update") } });
                 const entries = [_]Entry{ .{ .position = 2, .model = "unlisted-A", .effort = top }, .{ .position = 10, .model = "unlisted-A", .effort = .high }, .{ .position = 20, .model = "unlisted-B", .effort = .xhigh }, .{ .position = 22, .model = "unlisted-A", .effort = .none }, .{ .position = 25, .model = "unlisted-A", .effort = null } };
-                for (0..3) |profile| {
-                    try store_testing.exec(&storage, "UPDATE model_call SET resolution_code=CASE WHEN (?1>=1 AND operation_id=90) OR (?1=2 AND operation_id=91) THEN 'compacted' ELSE 'failed' END WHERE operation_id IN (90,91)", .{profile});
-                    for ([_][]const u8{ "unlisted-A", "unlisted-B" }) |model| for ([_]u64{ 2, 9, 10, 11, 20, 21, 22, 23, 25, 26, 30 }) |boundary| for ([_]?u64{ null, 0, 10, 11, 20, 22, 25, 40 }) |own_floor| {
-                        const candidate: ?@import("../../replay_recipe.zig").Base = if (profile == 2 and boundary > 20) .{ .position = 20, .floor = 20, .binding = .{ .wire = wire, .model = "unlisted-B" }, .writer = .provider } else if (profile >= 1 and boundary > 10) .{ .position = 10, .floor = 10, .binding = .{ .wire = wire, .model = "unlisted-A" }, .writer = .provider } else null;
+                for (0..4) |profile| {
+                    try store_testing.exec(&storage, "UPDATE model_call SET returned_effort=CASE WHEN ?1>=2 AND operation_id=90 THEN 'max' END,resolution_code=CASE WHEN (?1>=1 AND operation_id=90) OR (?1=3 AND operation_id=91) THEN 'compacted' ELSE 'failed' END WHERE operation_id IN (90,91)", .{profile});
+                    for ([_][]const u8{ "unlisted-A", "unlisted-B" }) |model| for ([_]u64{ 2, 9, 10, 11, 12, 13, 20, 21, 22, 23, 25, 26, 30 }) |boundary| for ([_]?u64{ null, 0, 10, 11, 20, 22, 25, 40 }) |own_floor| {
+                        const candidate: ?@import("../../replay_recipe.zig").Base = if (profile == 3 and boundary > 20) .{ .position = 20, .floor = 20, .binding = .{ .wire = wire, .model = "unlisted-B" }, .writer = .provider } else if (profile >= 1 and boundary > 10) .{ .position = 10, .floor = 10, .binding = .{ .wire = wire, .model = "unlisted-A" }, .writer = .provider } else null;
                         const recipe = Recipe.select(.{ .wire = wire, .model = model }, candidate, own_floor orelse 0);
                         const anchor: u64 = if (recipe.frontier == 0) 0 else recipe.frontier + 1;
                         var expected: ?protocol.ReasoningEffort = .medium;
@@ -558,15 +559,10 @@ test "admitted effort carry agrees with replay recipe across the owner domain" {
                                 break;
                             }
                         }
-                        var declined = false;
+                        if (profile >= 2 and recipe.frontier == 10 and boundary > 12) expected = .max;
                         for (entries) |item| if (item.position < boundary and item.position > recipe.floor and item.position >= anchor and std.mem.eql(u8, item.model, model)) {
-                            if (item.effort == null and expected != null) {
-                                declined = true;
-                                break;
-                            }
-                            expected = item.effort;
+                            if (item.effort) |effort| expected = effort;
                         };
-                        if (declined) continue;
                         try std.testing.expectEqual(expected, try EffortCarryRead.read(&storage, .{ .session = session.slice(), .boundary = boundary, .provider = connection.Name.parse("codex").?, .codec = provider_name.Provider.codex.facts().codec, .model = model, .floor = own_floor, .first = .medium }));
                     };
                 }
