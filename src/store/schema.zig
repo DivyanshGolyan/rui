@@ -2360,7 +2360,10 @@ fn withoutDroppedColumns(allocator: std.mem.Allocator, statement: []const u8, en
     errdefer kept.deinit(allocator);
     var lines = std.mem.splitScalar(u8, statement, '\n');
     var first = true;
+    const inline_keys = engine == .mysql and later.len > 0 and later[0].from <= 182;
     while (lines.next()) |line| {
+        if (inline_keys and std.mem.startsWith(u8, line, " KEY(")) continue;
+        if (inline_keys and std.mem.startsWith(u8, line, ") ENGINE=") and std.mem.endsWith(u8, kept.items, ",")) _ = kept.pop();
         if (!droppedAfter(later, engine, table, line)) {
             if (!first) try kept.append(allocator, '\n');
             if (try modifiedAfter(allocator, later, engine, table, line)) |definition| {
@@ -2514,7 +2517,7 @@ fn overCreatedColumns(comptime table: Table, comptime columns: []const []const u
     }
 }
 
-pub const drop_import_ordinal_for_testing: []const u8 = "DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
+const drop_later_indexes_for_testing = "DROP INDEX tool_record_id;DROP INDEX model_call_import_ordinal;ALTER TABLE model_call DROP COLUMN import_ordinal;";
 
 pub const unstamp_for_testing = blk: {
     @setEvalBranchQuota(objects_quota);
@@ -2668,7 +2671,7 @@ test "schema 107 migration preserves the SQLite Store's CHECK form" {
         try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
         const database = raw.?;
         try bootstrapIn(database, root, form);
-        try sqlite.exec(database, drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ drop_later_tables_for_testing ++ "DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
+        try sqlite.exec(database, drop_later_indexes_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ drop_later_tables_for_testing ++ "DROP TABLE app_call;DROP TABLE history_import_turn;" ++ unfold_output_items_for_testing ++ "DROP TABLE session_compaction_instructions;DROP TABLE history_import;DROP TABLE action_task;DROP TABLE corpus_fts;DROP TABLE corpus_checkpoint;DROP TABLE corpus_publication;" ++
             "PRAGMA user_version=106;UPDATE store_meta SET meta_value='106' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
         try validateObjects(database, form, true);
@@ -2691,7 +2694,7 @@ test "the imported owner step keeps every tool record and lets a strict SQLite S
         try bootstrapIn(database, root, form);
         try sqlite.exec(database, "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(1,zeroblob(32),0,0,x'');" ++
             "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) VALUES(7,'deploy','','app','','safe',2,60000,1,1);" ++
-            drop_import_ordinal_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
+            drop_later_indexes_for_testing ++ unstamp_for_testing ++ "DROP TABLE session_model_choice;DROP TABLE session_state;ALTER TABLE session ADD COLUMN next_position INTEGER NOT NULL DEFAULT 1;ALTER TABLE session ADD COLUMN prefix_seal BLOB;ALTER TABLE tool_set DROP COLUMN detail;ALTER TABLE model_call DROP COLUMN starting_effort;ALTER TABLE turn ADD COLUMN continuation_operation_id INTEGER;" ++ unfold_lane_for_testing ++ unfold_link_for_testing ++ unfold_action_for_testing ++ unfold_model_call_for_testing ++ unfold_session_for_testing ++ unfold_admission_for_testing ++ unfold_command_for_testing ++ unfold_store_row_for_testing ++ unfold_output_items_for_testing ++
             "CREATE INDEX model_output_reasoning_history ON model_output_item(session_ref,session_position) WHERE item_kind=1;" ++ drop_later_tables_for_testing ++ "DROP TABLE history_import_turn;" ++
             "PRAGMA user_version=112;UPDATE store_meta SET meta_value='112' WHERE meta_key='format'");
         try openExisting(std.testing.io, database, root, null, null);
