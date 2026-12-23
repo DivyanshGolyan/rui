@@ -7943,7 +7943,7 @@ test "canonical ordered Action Resolution counts images with Message parts at th
     }
 }
 
-test "canonical ordered Action Resolution cancellation releases readers and reopened corruption fences" {
+test "canonical ordered Action Resolution cancellation releases readers and reopened corruption answers SessionDamaged" {
     for ([_][]const u8{ image_test_png, @embedFile("testing/fixtures/input-baseline.jpg") }) |image| {
         inline for ([_]u32{ 0, 1 }) |ordinal| {
             var setup: PreparationTestSetup = undefined;
@@ -7984,8 +7984,8 @@ test "canonical ordered Action Resolution cancellation releases readers and reop
                 "(SELECT resolution_content_id FROM action_operation) AND ordinal=" ++ std.fmt.comptimePrint("{d}", .{ordinal}));
             prep.page.open(binding);
             try prep.init(std.testing.io, setup.root, .{ .used = &used, .limit = 1024 * 1024 }, protocol.servedBuiltIns(.endpoint), null, .{}, &retained);
-            try std.testing.expectError(error.CorruptStore, drainLivePreparation(&prep, &setup.storage, 7, 3, 1 << 16));
-            try std.testing.expect(setup.storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, drainLivePreparation(&prep, &setup.storage, 7, 3, 1 << 16));
+            try std.testing.expect(!setup.storage.isFenced());
             prep.cancel();
             try std.testing.expect(prep.page.message_cursor == null);
             try std.testing.expectEqual(@as(usize, 0), prep.page.outstandingReaders());
