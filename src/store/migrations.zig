@@ -3471,4 +3471,14 @@ pub const steps = [_]Step{
             "SET @rui_drop=NULL,@rui_drop_gcml=NULL",
         },
     },
+    .{
+        .sqlite = &.{"DROP INDEX IF EXISTS model_output_history"},
+        .mysql = &.{
+            "SET @rui_drop=(SELECT IF(COUNT(*)=0,'DO 0','ALTER TABLE model_output_item DROP INDEX model_output_history, ALGORITHM=INPLACE, LOCK=NONE') FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='model_output_item' AND INDEX_NAME='model_output_history')",
+            "PREPARE rui_drop FROM @rui_drop",
+            "EXECUTE rui_drop",
+            "DEALLOCATE PREPARE rui_drop",
+            "SET @rui_drop=NULL",
+        },
+    },
 };

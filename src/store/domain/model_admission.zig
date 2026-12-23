@@ -546,7 +546,7 @@ fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const 
     return "NOT EXISTS(SELECT 1 FROM base " ++
         "WHERE NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
         "AND e.entry_kind IN (1,2,4,5) AND e.session_position>base.admission_position AND e.session_position<" ++ boundary ++ ") " ++
-        "AND NOT EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
+        "AND NOT EXISTS(SELECT 1 FROM model_output_item item @mysql_unique(session_ref) " ++
         "CROSS JOIN model_call suffix ON suffix.operation_id=item.operation_id " ++
         "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
         "AND item.session_position>base.admission_position AND item.session_position<" ++ boundary ++ "))";

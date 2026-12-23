@@ -4714,7 +4714,7 @@ test "an entry's key names each table its text or rendering names, and no other"
 }
 
 test "an index marker depends on its owner even when the SQL names only the index" {
-    inline for (.{ "@in_index(m,model_output_call_acceptance)", "@index(model_output_history)", "@sqlite_index(model_output_call_acceptance)" }) |marker_text| {
+    inline for (.{ "@in_index(m,model_output_call_acceptance)", "@index(model_output_kind_history)", "@sqlite_index(model_output_call_acceptance)" }) |marker_text| {
         const key = comptime keyOf(&.{marker_text}, &.{});
         const hint = comptime !std.mem.startsWith(u8, marker_text, "@in_index(");
         try std.testing.expectEqual(@as(usize, if (hint) 2 else 1), key.tables.len);

@@ -1423,6 +1423,39 @@ test "MySQL indexes every table's stamp columns and SQLite indexes none" {
     };
 }
 
+test "no declared index repeats another index or key of its table on either engine" {
+    @setEvalBranchQuota(objects_quota);
+    inline for (.{ rsql.Dialect.sqlite, rsql.Dialect.mysql }) |dialect| {
+        inline for (indexes, 0..) |index, at| {
+            if (dialect == .mysql or comptime onSqlite(index)) {
+                const columns = comptime if (dialect == .mysql) mysqlIndexColumns(index) else index.columns;
+                const table = comptime tables[tablePosition(&tables, index.table)];
+                if (index.where == null or dialect == .mysql) {
+                    for ([_][]const []const u8{table.primary_key} ++ table.uniques) |key| {
+                        if (!index.unique or columns.len == key.len) try std.testing.expect(!leads(columns, key));
+                    }
+                }
+                inline for (indexes, 0..) |other, other_at| {
+                    if (at != other_at and comptime std.mem.eql(u8, index.table, other.table) and (dialect == .mysql or onSqlite(other))) {
+                        const other_columns = comptime if (dialect == .mysql) mysqlIndexColumns(other) else other.columns;
+                        const same_rows = dialect == .mysql or other.where == null and index.where == null or
+                            other.where != null and index.where != null and std.mem.eql(u8, other.where.?, index.where.?);
+                        if (same_rows and (!index.unique or other.unique and columns.len == other_columns.len)) {
+                            try std.testing.expect(!leads(columns, other_columns));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn leads(columns: []const []const u8, key: []const []const u8) bool {
+    if (columns.len > key.len) return false;
+    for (columns, key[0..columns.len]) |column, part| if (!std.mem.eql(u8, column, part)) return false;
+    return true;
+}
+
 test "fresh MySQL schemas use ordinary indexes for history and report pages" {
     inline for (.{ Form.strict, Form.plain }) |form| {
         const mysql_ddl = comptime ddlIn(.mysql, form);
