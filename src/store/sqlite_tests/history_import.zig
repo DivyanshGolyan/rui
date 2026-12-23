@@ -603,8 +603,11 @@ fn toolResultsResolveImportedCalls(case: *store_testing.Case) !void {
     };
     const s = session.slice();
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
+    try std.testing.expectEqual(history_import.SealAnswer.item_unfinished, try storage.sealHistoryImport(id, 1, .{}));
+    try std.testing.expectEqual(history_import.SealAnswer{ .count_mismatch = .{ .landed = 1 } }, try storage.sealHistoryImport(id, 2, .{}));
     try fixtures.settleImportedCallsForTesting(&storage, &tmp, opened, "import-result-calls", &calls, importedItem(s, id, 1, 0));
     try std.testing.expectEqual(@as(u64, 1), try landedCount(&storage, s));
+    try std.testing.expectEqual(history_import.SealAnswer.item_unfinished, try storage.sealHistoryImport(id, 1, .{}));
 
     try std.testing.expectEqual(import_result.Answer{ .refused = .not_next }, try resolve(&storage, s, id, 2, "call-2", .{ .failed = .{ .text = "no such file" } }));
     try std.testing.expectEqual(import_result.Answer{ .refused = .unknown_call }, try resolve(&storage, s, id, 1, "call-9", .{ .succeeded = .{ .text = "notes" } }));
