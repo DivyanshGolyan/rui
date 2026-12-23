@@ -38,21 +38,24 @@ class BoxTest(unittest.TestCase):
                                   capture_output=True, text=True, timeout=30)
             self.assertEqual(pidfile.read_text(), proc.stdout)
 
-    def test_the_box_asks_for_two_whole_cores_and_eight_gib(self):
-        slurm = box.launch_command('slurm', ['adapter'], '/p')
-        self.assertIn('-c4', slurm)
-        self.assertIn('--mem=8192M', slurm)
-        self.assertIn('--cpu-bind=cores', slurm)
-        systemd = box.launch_command('systemd', ['adapter'], '/p', (0, 1, 2, 3), 'u.scope')
-        self.assertIn('MemoryMax=8192M', systemd)
-        self.assertIn('MemorySwapMax=0', systemd)
-        self.assertIn('AllowedCPUs=0,1,2,3', systemd)
+    def test_the_box_asks_for_two_whole_cores_and_the_selected_memory(self):
+        for options, mib in (({}, 8192), ({'size': box.Size(32)}, 32768)):
+            with self.subTest(mib=mib):
+                slurm = box.launch_command('slurm', ['adapter'], '/p', **options)
+                self.assertIn('-c4', slurm)
+                self.assertIn(f'--mem={mib}M', slurm)
+                self.assertIn('--cpu-bind=cores', slurm)
+                systemd = box.launch_command('systemd', ['adapter'], '/p', (0, 1, 2, 3), 'u.scope', **options)
+                self.assertIn(f'MemoryMax={mib}M', systemd)
+                self.assertIn('MemorySwapMax=0', systemd)
+                self.assertIn('AllowedCPUs=0,1,2,3', systemd)
 
     def test_limits_are_read_from_the_outermost_group_that_holds_the_size(self):
         cpus, cores = (0, 1, 2, 3), ((0, 2), (1, 3))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            memory = str(box.MEMORY_BYTES)
+            size = box.Size(10)
+            memory = str(size.memory_bytes)
             tree(root, {
                 'cg/job/memory.max': str(32 << 30),
                 'cg/job/step/user/memory.max': memory,
@@ -61,17 +64,20 @@ class BoxTest(unittest.TestCase):
                 'cg/job/step/user/task/memory.max': memory,
                 **{f'cpu/cpu{cpu}/topology/thread_siblings_list': ','.join(map(str, PAIR[cpu])) for cpu in cpus}})
             leaf = box.cgroup_of('1:cpu:/x\n0::/job/step/user/task\n', root / 'cg')
-            group, limits = box.read_limits(leaf, root / 'cg', root / 'cpu')
+            group, limits = box.read_limits(leaf, root / 'cg', root / 'cpu', size=size)
             self.assertEqual(group, root / 'cg/job/step/user')
-            self.assertEqual(limits, box.Limits(box.MEMORY_BYTES, 0, cpus, cores))
-            box.check_limits(limits)
+            self.assertEqual(limits, box.Limits(size.memory_bytes, 0, cpus, cores))
+            box.check_limits(limits, size)
+            with self.assertRaisesRegex(box.Refused, 'memory.max'):
+                box.check_limits(limits)
             tree(root, {'cg/job/step/user/memory.max': 'max', 'cg/job/step/user/task/memory.max': 'max'})
             with self.assertRaisesRegex(box.Refused, 'limits memory'):
-                box.read_limits(leaf, root / 'cg', root / 'cpu')
+                box.read_limits(leaf, root / 'cg', root / 'cpu', size=size)
 
     def test_no_group_around_the_adapter_may_limit_memory_below_the_size(self):
         names = ('', 'job', 'job/step', 'job/step/user', 'job/step/user/task')
-        exact, less, more = box.MEMORY_BYTES, box.MEMORY_BYTES - 1, 2 * box.MEMORY_BYTES
+        exact = box.DEFAULT_SIZE.memory_bytes
+        less, more = exact - 1, 2 * exact
         for case, limits, outermost in (
                 ('equal at every level', (None, exact, exact, exact, exact), 'job'),
                 ('unlimited around', (None, None, None, exact, None), 'job/step/user'),

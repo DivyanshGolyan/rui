@@ -1,4 +1,5 @@
 {"name": "rui",
+ "embedded": false,
  "version_command": ["{rui}", "--version"],
  "adapter": ["{adapter}", "--rui", "{rui}"],
  "build": [["go", "build", "-o", "{adapter}", "."], "."],

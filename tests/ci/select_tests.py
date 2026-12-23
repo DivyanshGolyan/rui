@@ -960,6 +960,10 @@ def documentation(path):
     return path.endswith(".md") or path.startswith(("docs/", "research/"))
 
 
+def deep_modules_input(path):
+    return not documentation(path) and any(fnmatch.fnmatchcase(path, pattern) for pattern in DEEP_MODULES)
+
+
 TOOLING_PATHS = (".agents/*", ".claude/*", ".gitignore", ".gitattributes")
 
 
@@ -1014,7 +1018,7 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
         if documentation(path):
             reasons.add("Documentation: references and diff whitespace, no runtime change")
             shortcut = True
-        if not documentation(path) and any(fnmatch.fnmatchcase(path, pattern) for pattern in DEEP_MODULES):
+        if deep_modules_input(path):
             targets.add("deep-modules")
             reasons.add("Module architecture: the deep-modules lint reads the production sources (tests/ci/deep_modules)")
         if any(fnmatch.fnmatchcase(path, pattern) for pattern in DEEP_MODULES_TEST):

@@ -31,17 +31,24 @@ pub const migrations = numbered: {
     var numbered: [migration_steps.steps.len]Migration = undefined;
     for (migration_steps.steps, &numbered, migration_baseline..) |step, *migration, from| {
         var plain: []const [:0]const u8 = &.{};
-        for (step.sqlite) |statement| plain = plain ++ .{if (from < first_formed_step) statement else plainStatement(statement)};
-        migration.* = .{ .from = from, .sqlite = step.sqlite, .sqlite_plain = if (step.sqlite_strict_only) &.{} else plain, .mysql = step.mysql };
+        for (step.sqlite) |statement| {
+            if (step.sqlite_strict_only and !addsColumn(statement)) continue;
+            plain = plain ++ .{if (from < first_formed_step) statement else plainStatement(statement)};
+        }
+        migration.* = .{ .from = from, .sqlite = step.sqlite, .sqlite_plain = plain, .mysql = step.mysql };
     }
     const result = numbered;
     break :numbered result;
 };
 
+fn addsColumn(comptime statement: []const u8) bool {
+    return std.mem.startsWith(u8, statement, "ALTER TABLE ") and std.mem.indexOf(u8, statement, " ADD COLUMN ") != null;
+}
+
 fn plainStatement(comptime statement: [:0]const u8) [:0]const u8 {
     comptime {
         @setEvalBranchQuota(200 * statement.len + 10_000);
-        if (std.mem.startsWith(u8, statement, "ALTER TABLE ") and std.mem.indexOf(u8, statement, " ADD COLUMN ") != null)
+        if (addsColumn(statement))
             return std.fmt.comptimePrint("{s}", .{withoutConstraints(statement)});
         if (!std.mem.startsWith(u8, statement, "CREATE TABLE ")) return statement;
         const open = std.mem.indexOfScalar(u8, statement, '(').?;
@@ -378,7 +385,12 @@ pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
 fn canForceMysqlIndex(comptime every: []const Table, comptime all_indexes: []const Index, comptime name: []const u8) bool {
     for (all_indexes) |index| {
         if (!std.mem.eql(u8, index.name, name)) continue;
-        if (mysqlIndexForm(index)) |form| if (form != .plain_unique) return false;
+        if (mysqlIndexForm(index) == .filtered and !std.mem.eql(u8, name, "model_call_compaction_bases")) {
+            if (index.mysql_fixed.len != 0) return false;
+            for (index.columns) |column| {
+                if (std.mem.eql(u8, index.where.?, column ++ " IS NOT NULL")) break;
+            } else return false;
+        }
         for (every) |table| {
             if (!std.mem.eql(u8, table.name, index.table)) continue;
             if (!table.engines.on(.mysql)) return false;
@@ -1554,9 +1566,9 @@ const rebuilt_tables = [_]struct { name: []const u8, step: u32 }{
     .{ .name = "turn", .step = 141 },
     .{ .name = "session", .step = 173 },
     .{ .name = "session_revision", .step = 154 },
-    .{ .name = "conversation_entry", .step = 151 },
+    .{ .name = "conversation_entry", .step = 182 },
     .{ .name = "model_call", .step = 154 },
-    .{ .name = "model_output_item", .step = 151 },
+    .{ .name = "model_output_item", .step = 182 },
     .{ .name = "model_output_part", .step = 120 },
     .{ .name = "action_operation", .step = 157 },
     .{ .name = "session_inbox", .step = 176 },
@@ -2057,9 +2069,11 @@ test "MySQL index hints require a named real-column index on that engine" {
         break :blk copy;
     };
     try std.testing.expect(!comptime canForceMysqlIndex(&.{table}, &.{empty}, "by_value"));
-    try std.testing.expect(!comptime mysqlCanForceIndex("model_call_compaction_bases"));
+    try std.testing.expect(!comptime mysqlCanForceIndex("model_call_context_history"));
+    try std.testing.expect(comptime mysqlCanForceIndex("model_call_compaction_bases"));
     try std.testing.expect(comptime mysqlCanForceIndex("action_operation_ready"));
     try std.testing.expect(comptime mysqlCanForceIndex("turn_open"));
+    try std.testing.expect(comptime mysqlCanForceIndex("model_output_call_acceptance"));
     try std.testing.expect(!comptime mysqlCanForceIndex("absent"));
     inline for (.{ "session_revision_instructions", "session_revision_output_schema" }) |name| {
         try std.testing.expect(comptime hasIndex(name));

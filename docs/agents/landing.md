@@ -60,7 +60,8 @@ PRs sharing source, API or operational ownership stack on that dependency, inclu
 Documentation-only overlap needs no stacking. The owner of the second PR to land fixes any contradiction in the shared sections, without waiting for the other owner.
 Keep sole-writer worktrees and actual source/API dependency order; a textual non-conflict does not establish semantic independence.
 Write the first versions of a stack in parallel, then land it from the front; only its front PR takes `origin/main`.
-Only the front PR gets repeated fixes, reviews and full CI.
+Each PR in a stack gets one review as soon as it is written; only the front PR gets repeated fixes, reviews and full CI.
+Once the front's review is clean and it is in its final CI run, the next PR may start its full CI (Divyansh, 2026-12-23); if the front then changes, that run is wasted and repeats.
 Carry a change into later PRs early only when it changes something they build on, such as an interface or a shared design, and has settled. Carry it once, without retesting the stack.
 Everything else waits until that PR reaches the front. There it takes in `main` only on a conflict, as [above](#publish-and-merge), or when the parent check below fails. When a PR lands, GitHub deletes its branch and retargets the next PR to `main`.
 Before landing the child, check that its head includes each merged parent’s final head (`git merge-base --is-ancestor PARENT_HEAD CHILD_HEAD`). Otherwise merge the missing head into it, or `origin/main` on a conflict, and wait for the new head’s CI. A squash gives `main` new commits, so a clean merge can still undo a parent’s last fix.
@@ -69,7 +70,7 @@ After retargeting, follow [Review evidence](#review-evidence). Green admission o
 ## CI failures
 
 Diagnose failures through [rui-ci-triage](../../.claude/skills/rui-ci-triage/SKILL.md).
-The pre-push hook re-runs the last CI red, except a red that is a Zig build, which PR CI re-runs (`prepush.py --full` runs it locally). Checks get stricter by tier: pre-push compiles no Zig, PR CI runs the selected suites, Promote runs everything.
+The pre-push hook re-runs the last CI red, except a red that is a Zig build, which PR CI re-runs (`prepush.py --full` runs it locally). Checks get stricter by tier: pre-push's one Zig build is `zig build deep-modules`, for an edit to that lint's inputs; PR CI runs the selected suites, Promote runs everything.
 A red whose failing file or fixture is outside the PR's diff is first reproduced on `main`, unless an open `main-red` issue or a recent run already answers it; when `main` itself is red, it gets one fix owner, and the PR's owner is not asked to fix it.
 
 `main` is red while an open `main-red` issue says so. PR CI runs as usual while it is red: a PR that a red target fails reads that issue rather than fixing it.
