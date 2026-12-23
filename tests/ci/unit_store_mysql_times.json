@@ -673,7 +673,7 @@
   "store.tests.compaction.test.bounded compound admission invalidates revised and stopped work and releases cancelled Cursor storage": 2.680213,
   "store.tests.compaction.test.built-in instructions contribute to unanchored pressure but not eligible usage": 11.610491,
   "store.tests.compaction.test.canonical compound pressure classification cannot overflow a near i64 byte limit": 1.029116,
-  "store.tests.compaction.test.canonical compound pressure fences a missing complete index before a pending image can select compaction": 1.573017,
+  "store.tests.compaction.test.canonical compound pressure leaves out a chat missing its complete index before a pending image can select compaction": 1.573017,
   "store.tests.compaction.test.compaction does not repeat a soft trigger after a failed assistant with unchanged source": 1.53913,
   "store.tests.compaction.test.compaction exact threshold zero reservation and integer usage fallback": 8.51448,
   "store.tests.compaction.test.compaction failed and unresolved candidates preserve the accepted base": 1.817993,
