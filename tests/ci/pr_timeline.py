@@ -148,6 +148,7 @@ def marker_state(pattern, row, path, fields):
 
 
 REASONS = "### Reasons"
+WITHOUT_PART = "### Without this part"
 
 
 def answer_reasons(body):
@@ -275,7 +276,8 @@ def posted_findings(comments, number):
             warning(f"PR #{number}: ignoring malformed interim marker in {row.get('html_url') or 'a comment'}: {error}")
             continue
         if state and state["has_unresolved_findings"] is True:
-            named = (word.partition(":")[0] for span in CODE_SPAN.findall(row["body"])
+            reviewed = row["body"].partition(f"\n{WITHOUT_PART}\n")[0]
+            named = (word.partition(":")[0] for span in CODE_SPAN.findall(reviewed)
                      for word in re.split(r"[\s,;]+", span))
             for path in dict.fromkeys(filter(FILE_PATH.fullmatch, named)):
                 yield {"path": path, "original_commit_id": state["commit_sha"],

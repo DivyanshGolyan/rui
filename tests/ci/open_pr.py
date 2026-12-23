@@ -32,7 +32,7 @@ from conflict_alert import gh, github, pages
 from land_reviewed import missing_parents
 from merge_review import NEXT_STEP, READ_ERRORS, full_id, pull_context, record, reviewer_refusal, unresolved
 from pr_overlap import branch_changes, origin_repo, overlaps, report
-from pr_timeline import REASONS, repeated_findings
+from pr_timeline import REASONS, WITHOUT_PART, repeated_findings
 from pr_shape import CLOSING, ready_refusal as shape_ready_refusal, screens_required, visible_lines
 
 REVIEW_LIMIT = 2
@@ -82,7 +82,7 @@ def review_comment(verdict, reviewer, text, without=None):
     else:
         heading, text = f"## {reviewer} review", text or "No findings."
     if without:
-        text = f"{text}\n\n### Without this part\n{without}"
+        text = f"{text}\n\n{WITHOUT_PART}\n{without}"
     state = {"commit_sha": head, "has_unresolved_findings": unresolved(verdict),
              "fixed": verdict["fixed"], "base": verdict["base"]}
     if verdict["answered"]:
