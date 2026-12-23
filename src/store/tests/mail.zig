@@ -1141,6 +1141,37 @@ fn mailHomes(case: *testing.Case) !void {
     try std.testing.expectEqual(parent_inbox, try inboxCount(&storage, parent.slice()));
 }
 
+test "opening skips missing Session state while delivering mail to other recipients" {
+    try testing.forEachEngine(struct {
+        fn run(case: *testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            const missing = try testing.configureTestSession(&storage, "missing");
+            const healthy = try testing.configureTestSession(&storage, "healthy");
+            const from = try fixtures.configurePeerSender(&storage, "sender");
+            const first = try fixtures.proposeMessageAgentCalls(&storage, &tmp, from.slice(), &.{
+                .{ .id = missing.slice(), .text = "one" },
+                .{ .id = healthy.slice(), .text = "two" },
+            });
+            try std.testing.expect(try storage.sendAgentMessage(first, missing.slice(), .{}) == .queued);
+            _ = try sendNext(&storage);
+            try std.testing.expectEqual(2, try undelivered(&storage));
+            try testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{missing.slice()});
+            try storage.close();
+            try testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            for (0..8) |_| {
+                if (!try storage.pollCapturedForTesting(null, .{})) break;
+            } else return error.TestUnexpectedResult;
+            try std.testing.expectEqual(1, try undelivered(&storage));
+            try std.testing.expectEqual(1, (try storage.inspectSessionForTesting(healthy.slice())).pending_messages);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
 test "L1 T07a mail between chats on different lanes is delivered once" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {

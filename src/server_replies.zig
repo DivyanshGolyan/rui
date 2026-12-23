@@ -481,6 +481,7 @@ pub const Replies = struct {
         const prepared = skill_owner.prepareHostMessage(memory.allocator(), self.allocator, self.io, self.store, command, self.bash_home, loan) catch |err| switch (err) {
             error.MultiLaneDispatchUnavailable => return error.MultiLaneDispatchUnavailable,
             error.UnsupportedMultiLaneCapture => return error.UnsupportedMultiLaneCapture,
+            error.SessionDamaged => return .session_damaged,
             else => return command_reply.preparationFailed(store_module.MessageReply, self.store.isFenced(), err),
         };
         const initial_skills = prepared.initial;

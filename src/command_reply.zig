@@ -63,6 +63,7 @@ pub const RejectedMessage = struct {
 pub const MessageReply = union(enum) {
     accepted: AcceptedMessage,
     rejected: RejectedMessage,
+    session_damaged,
     conflict,
     infrastructure_failure,
 };

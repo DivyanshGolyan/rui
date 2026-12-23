@@ -464,7 +464,7 @@ fn MessageDeclinedAction(comptime scope: []const u8, comptime Args: type) type {
         .sql = "SELECT action.action_id,s.session_ref AS session " ++
             "FROM action_operation action JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
-            "WHERE " ++ scope ++ declined_sql ++ " ORDER BY action.action_id LIMIT 1",
+            "JOIN session_state state ON state.session_ref=s.session_ref WHERE " ++ scope ++ declined_sql ++ " ORDER BY action.action_id LIMIT 1",
         .Args = Args,
         .Row = DeclinedRow,
         .cardinality = .optional,
@@ -1401,7 +1401,7 @@ const uncertain_actions = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.action_id,action.sender_handle,action.session_ref AS session FROM action_operation action @index(action_operation_ready) " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.resolved_at=0 AND action." ++ action_attempted_sql ++
+        "JOIN session_state state ON state.session_ref=action.session_ref WHERE action.resolved_at=0 AND action." ++ action_attempted_sql ++
         " AND NOT (action.sender_handle IS NOT NULL AND action.sender_handle>=?1 AND action.sender_handle<?2 AND " ++ builtinCallSql(.app) ++ ")" ++
         " AND action.task_handed_at IS NULL AND action.action_id>?3 ORDER BY action.action_id LIMIT ?4",
     .Args = struct { live_low: []const u8, live_high: []const u8, after: u64, limit: u64 },
@@ -1415,7 +1415,7 @@ const line_claims = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT action.action_id,action.sender_handle,action.session_ref AS session FROM action_operation action " ++
         "JOIN model_call operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
+        "JOIN session_state state ON state.session_ref=action.session_ref WHERE action.sender_handle>=?1 AND action.sender_handle<?2 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql ++
         " AND " ++ builtinCallSql(.app) ++ " AND action.action_id>?3 ORDER BY action.action_id LIMIT ?4",
     .Args = struct { low: []const u8, high: []const u8, after: u64, limit: u64 },
     .Row = HeldRow,

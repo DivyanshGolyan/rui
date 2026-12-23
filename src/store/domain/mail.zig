@@ -80,13 +80,15 @@ pub const DiscoverHome = Discovery(true);
 
 fn Discovery(comptime directed: bool) type {
     const columns = "target_ref,sender_ref,outbox_id" ++ (if (directed) ",kind" else "");
+    const available = "NOT EXISTS(SELECT 1 FROM session s LEFT JOIN session_state state ON state.session_ref=s.session_ref " ++
+        "WHERE s.session_ref=session_mail.target_ref AND s.birth_id=session_mail.target_birth AND state.session_ref IS NULL)";
     const pairs = rsql.Read(.{
         .compound = true,
         .loop_debt = true,
         .sql = "WITH remaining AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 ORDER BY sender_ref,outbox_id LIMIT 16)," ++
+            "WHERE delivered IS NULL AND target_ref=?1 AND sender_ref>?2 AND " ++ available ++ " ORDER BY sender_ref,outbox_id LIMIT 16)," ++
             "later AS (SELECT " ++ columns ++ " FROM session_mail @index(session_mail_target) " ++
-            "WHERE delivered IS NULL AND target_ref>?1 ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
+            "WHERE delivered IS NULL AND target_ref>?1 AND " ++ available ++ " ORDER BY target_ref,sender_ref,outbox_id LIMIT 16)," ++
             "page AS (SELECT " ++ columns ++ " FROM remaining UNION ALL SELECT " ++ columns ++ " FROM later) " ++
             "SELECT target_ref,sender_ref" ++ (if (directed) ",kind" else "") ++ " FROM page ORDER BY target_ref,sender_ref,outbox_id LIMIT 16",
         .Args = struct { target: Ref, sender: Ref },

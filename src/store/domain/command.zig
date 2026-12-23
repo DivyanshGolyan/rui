@@ -593,6 +593,7 @@ pub const SubmitMessage = struct {
             },
         }
         const session = command.session.slice();
+        if (t.target == null and t.selection.found.get()) return t.done(.session_damaged);
         const target: ?message_admission.Target = if (t.target) |*found| target: {
             t.head = found.session;
             break :target .{
@@ -877,6 +878,13 @@ fn reachTarget(target: []const u8, key: []const u8, receiver: ?*const target_ses
 }
 
 pub const SendResult = union(enum) { stopped, failed, queued: protocol.Address };
+
+pub const state_present = rsql.Read(.{
+    .sql = "SELECT 1 AS present FROM session_state WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { present: u64 },
+    .cardinality = .optional,
+});
 
 pub const session_birth = rsql.Read(.{
     .sql = "SELECT birth_id FROM session WHERE session_ref=?1",

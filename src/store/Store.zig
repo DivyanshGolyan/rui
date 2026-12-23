@@ -1302,7 +1302,9 @@ pub const Store = struct {
         defer entry.release();
         var access: EdgeAccess(.read, Ordinary.none) = .open(&entry);
         defer access.deinit();
-        return entry.finish(Ordinary.none, read.run(&access));
+        read.queue(&access);
+        try entry.finish(Ordinary.none, access.run());
+        return read.answer();
     }
 
     pub const PreflightRead = struct {
@@ -1311,11 +1313,13 @@ pub const Store = struct {
         session: []const u8,
         saved: command_domain.saved_command.Result = undefined,
         row: agents_md_domain.workspace.Row,
+        state: command_domain.state_present.Result = null,
         found: store_access.Found = .missing,
         answered: bool = false,
 
         pub fn queue(read: *PreflightRead, a: anytype) void {
             command_domain.lookupCommand(a, read.key, &read.saved);
+            a.read(command_domain.state_present, .{ .session = read.session }, &read.state);
             a.readInto(agents_md_domain.workspace, .{ .session = read.session }, &read.row, &read.found);
         }
 
@@ -1323,15 +1327,11 @@ pub const Store = struct {
             read.answered = true;
         }
 
-        fn run(read: *PreflightRead, a: anytype) !MessagePreflight {
-            read.queue(a);
-            try a.run();
-            return read.answer();
-        }
-
-        pub fn answer(read: *const PreflightRead) MessagePreflight {
+        pub fn answer(read: *const PreflightRead) error{SessionDamaged}!MessagePreflight {
             if (read.saved != null) return .replay;
-            return if (read.found.get()) .fresh else .session_gone;
+            if (!read.found.get()) return .session_gone;
+            if (read.state == null) return error.SessionDamaged;
+            return .fresh;
         }
     };
 
