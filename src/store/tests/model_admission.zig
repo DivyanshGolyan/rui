@@ -4127,10 +4127,10 @@ test "L1 T01 retry routes take each home's due call once" {
 
 test "model admission returns exactly the healthy sibling saved by the final run in either order" {
     try store_testing.forEachEngine(struct {
-        const Damage = enum { detail, retry_detail, retry_ordinal, retry_state };
+        const Damage = enum { detail, retry_detail, retry_ordinal, retry_negative, retry_position, retry_state };
 
         fn run(case: *store_testing.Case) !void {
-            for ([_]Damage{ .detail, .retry_detail, .retry_ordinal, .retry_state }) |damage| for (0..2) |bad| for ([_]usize{ 1, 2 }) |capacity| for ([_]bool{ false, true }) |cold| {
+            for (std.enums.values(Damage)) |damage| for (0..2) |bad| for ([_]usize{ 1, 2 }) |capacity| for ([_]bool{ false, true }) |cold| {
                 const retry = damage != .detail;
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -4138,7 +4138,7 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 // MySQL has no way to write past the ordinal's CHECK constraint.
-                if (damage == .retry_ordinal and storage.kind() == .mysql) continue;
+                if (damage != .detail and damage != .retry_detail and damage != .retry_state and storage.kind() == .mysql) continue;
                 var peers: [2]Session = undefined;
                 var first: [2]AttemptBinding = undefined;
                 try ModelOracle.seed(&storage, &tmp, &peers, &first);
@@ -4155,9 +4155,13 @@ test "model admission returns exactly the healthy sibling saved by the final run
                 _ = try storage.dispatchWork(false, .fromFree(2, true));
                 switch (damage) {
                     .detail, .retry_detail => try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{peers[bad].slice()}),
-                    .retry_ordinal => {
+                    .retry_ordinal, .retry_negative, .retry_position => {
                         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");
-                        try store_testing.handDelete(&storage, "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL", .{peers[bad].slice()});
+                        try store_testing.handDelete(&storage, switch (damage) {
+                            .retry_ordinal => "UPDATE model_call SET attempt_ordinal=0 WHERE session_ref=?1 AND resolution_code IS NULL",
+                            .retry_negative => "UPDATE model_call SET attempt_ordinal=-1 WHERE session_ref=?1 AND resolution_code IS NULL",
+                            else => "UPDATE session_state SET next_position=0 WHERE session_ref=?1",
+                        }, .{peers[bad].slice()});
                         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
                     },
                     .retry_state => try store_testing.handDelete(&storage, "DELETE FROM session_state WHERE session_ref=?1", .{peers[bad].slice()}),
@@ -4200,6 +4204,58 @@ test "model admission returns exactly the healthy sibling saved by the final run
             };
         }
     }.run);
+}
+
+test "a queued message whose captured skill is gone leaves only its chat out" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch {};
+            const broken = try store_testing.configureTestSessionHomedOn(&storage, 0, 1, "lost-capture");
+            const healthy = try store_testing.configureTestSessionHomedOn(&storage, 0, 1, "kept-capture");
+            try store_testing.submitTestMessageBound(&storage, &tmp, "lost", "lost", broken.slice(), "next", .{ .skills = &.{.{ .name = "skill-a", .bytes = "a skill" }} });
+            try submitTestMessage(&storage, &tmp, "kept", "kept", healthy.slice(), "next");
+            try store_testing.handDelete(&storage, "DELETE FROM context_capture WHERE session_ref=?1", .{broken.slice()});
+            const admitted = (try storage.admitNextModelAttempt(.{})).?;
+            try std.testing.expectEqualStrings(healthy.slice(), &admitted.permit.binding.session);
+            try std.testing.expect(try storage.admitNextModelAttempt(.{}) == null);
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+test "store.mysql a damaged retry leaves the healthy one on either connection" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for (0..2) |bad| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try store_testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch {};
+        var peers: [2]change_ring.Id = undefined;
+        var operations: [2]u64 = undefined;
+        const chats = [2]Session{ try configurePendingSession(&storage, &tmp, 0, "retry-lane-a"), try configurePendingSession(&storage, &tmp, 1, "retry-lane-b") };
+        for (0..2) |_| {
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const side: usize = if (std.mem.eql(u8, &binding.session, chats[0].slice())) 0 else 1;
+            peers[side] = binding.session[0..change_ring.id_bytes].*;
+            operations[side] = binding.operation_id;
+            try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "retry" }, .{ .retryable = .{ .waits_ms = .{ 60_000, 60_000, 60_000 } } }, .{});
+        }
+        try store_testing.exec(&storage, "UPDATE model_call SET retry_due_at_ms=1 WHERE resolution_code IS NULL", .{});
+        try store_testing.handDelete(&storage, "UPDATE session_state SET detail='invalid' WHERE session_ref=?1", .{chats[bad].slice()});
+        for (storage.lanes()) |*lane| {
+            lane.hand_edits.left(store_testing.engineOf(lane).totalChanges());
+            lane.ready.distrust();
+        }
+        var out: [2]model_admission_domain.AttemptAdmission = undefined;
+        try std.testing.expectEqual(@as(usize, 1), try storage.admitRetries(ActiveOperationFilter.empty(), .{}, null, &out));
+        try std.testing.expectEqual(operations[1 - bad], out[0].permit.binding.operation_id);
+        try std.testing.expect(!storage.isFenced());
+    }
 }
 
 test "damaged rows drop only their chat from admission on every path" {
