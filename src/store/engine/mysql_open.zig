@@ -173,6 +173,7 @@ pub const Reclaim = struct {
     predecessor: *u64,
     candidate: u64 = undefined,
     round: enum { inspect, exclude, verify, acquire } = .inspect,
+    waited_ms: u32 = 0,
 
     pub fn write(self: Reclaim, conn: *wire.Connection) !void {
         if (self.round == .inspect) conn.useSettings(session_settings);
@@ -240,7 +241,7 @@ pub const Reclaim = struct {
             self.round = switch (self.round) {
                 .inspect => .exclude,
                 .exclude => .verify,
-                .verify => return error.PredecessorPending,
+                .verify => if (self.waited_ms < release_limit_ms) .verify else return error.PredecessorPending,
                 .acquire => unreachable,
             };
         } else {
@@ -249,10 +250,16 @@ pub const Reclaim = struct {
         }
     }
 
-    pub fn releaseWait(self: Reclaim) ?u32 {
-        return if (self.round == .verify) 1000 else null;
+    pub fn releaseWait(self: *Reclaim) ?u32 {
+        if (self.round != .verify) return null;
+        const delay = std.math.clamp(self.waited_ms, first_release_check_ms, release_limit_ms - self.waited_ms);
+        self.waited_ms += delay;
+        return delay;
     }
 };
+
+const first_release_check_ms = 4;
+const release_limit_ms = 1024;
 
 const reclaim_lock_wait_s = 10;
 
@@ -353,7 +360,13 @@ test "reclaim remembers the possible lock owner across a lost GET_LOCK reply" {
     try request.inspectHolder(2);
     try std.testing.expect(request.round == .verify);
     try std.testing.expectError(error.StoreLocked, request.inspectHolder(4));
-    try std.testing.expectError(error.PredecessorPending, request.inspectHolder(2));
+    var checks: usize = 0;
+    var waited: u32 = 0;
+    while (request.inspectHolder(2)) |_| : (checks += 1) {
+        waited += request.releaseWait().?;
+    } else |failure| try std.testing.expectEqual(error.PredecessorPending, failure);
+    try std.testing.expectEqual(9, checks);
+    try std.testing.expectEqual(release_limit_ms, waited);
     try std.testing.expectEqual(2, predecessor);
     try request.inspectHolder(null);
     try std.testing.expectEqual(3, predecessor);
