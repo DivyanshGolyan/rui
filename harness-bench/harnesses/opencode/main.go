@@ -24,7 +24,6 @@ func run(args []string, stdout io.Writer) error {
 	flags := flag.NewFlagSet("opencode-adapter", flag.ContinueOnError)
 	configPath := flags.String("config", "", "adapter config file")
 	binary := flags.String("opencode", "opencode", "opencode binary")
-	shared := flags.Bool("shared-project", false, "open all sessions in the work directory")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -38,7 +37,7 @@ func run(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	err = serve(c, s, stdout, *shared)
+	err = serve(c, s, stdout)
 	err = errors.Join(err, s.stop())
 	if err != nil {
 		return fmt.Errorf("%w\nlast opencode stderr (%s):\n%s", err, filepath.Base(s.log), s.lastWords())
@@ -46,8 +45,8 @@ func run(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func serve(c config, s *server, stdout io.Writer, shared bool) error {
-	a := newAdapter(c.WorkDir, s.url, s.password, shared)
+func serve(c config, s *server, stdout io.Writer) error {
+	a := newAdapter(c.WorkDir, s.url, s.password)
 	events, err := a.subscribe()
 	if err != nil {
 		return err

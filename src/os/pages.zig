@@ -4,6 +4,7 @@ const std = @import("std");
 /// ReleaseSafe fills new memory with 0xAA.
 pub fn mapZeroed(comptime T: type, count: usize) ![]T {
     if (count == 0) return &.{};
+    if (@import("builtin").is_test) maps_for_testing += 1;
     const bytes = try std.posix.mmap(
         null,
         try std.math.mul(usize, @sizeOf(T), count),
@@ -14,6 +15,8 @@ pub fn mapZeroed(comptime T: type, count: usize) ![]T {
     );
     return @as([*]T, @ptrCast(@alignCast(bytes.ptr)))[0..count];
 }
+
+pub threadlocal var maps_for_testing: usize = 0;
 
 pub fn unmapZeroed(items: anytype) void {
     if (items.len == 0) return;

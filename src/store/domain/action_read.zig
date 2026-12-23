@@ -64,7 +64,7 @@ const ValueRows = struct {
 
 const transition = @import("../transition.zig");
 
-const Steps = transition.rounds(.{ .facts = .{.always}, .value = .{.raw}, .resolution = .{.raw} });
+pub const Steps = transition.rounds(.{ .facts = .{.always}, .value = .{.raw}, .resolution = .{.raw} });
 
 pub const Query = struct {
     pub const rounds = Steps;
@@ -99,7 +99,12 @@ pub const Page = struct {
         return .{ .request = request, .out = out, .values = rows };
     }
 
-    fn advance(q: *Page, a: anytype, ran: ?Steps.At) !?Steps.At {
+    pub fn restart(q: *Page) void {
+        q.values.* = .{};
+        q.selected = null;
+    }
+
+    pub fn advance(q: *Page, a: anytype, ran: ?Steps.At) !?Steps.At {
         const request = q.request;
         const out = q.out;
         const page = &out.values;
@@ -231,12 +236,7 @@ pub fn savedResolution(selected: metadata.Result) !?SavedResolution {
     return try resolution(row) orelse error.CorruptStore;
 }
 
-pub fn readPublicResolution(a: anytype, session: []const u8, action_id: u64) !SavedResolution {
-    const row = try readMetadata(a, session, action_id) orelse return error.ContentNotFound;
-    return try resolution(row) orelse error.ContentNotFound;
-}
-
-fn resolution(row: metadata.Row) !?SavedResolution {
+pub fn resolution(row: metadata.Row) !?SavedResolution {
     const position = row.acceptance_position orelse {
         if (row.resolution_code != null or row.final_ref != null) return error.CorruptStore;
         return null;

@@ -18,6 +18,7 @@ fn Writing(comptime T: type) type {
         run: transition.Run(T),
 
         fn finish(w: *@This(), lane: *Lane, lost: bool) void {
+            if (operation == .catalog) lane.releaseBulkMemory(.saved);
             const answer = w.run.provenAnswer(lost);
             if (T.Result == void) return lane.finishLoan(&w.job.loan, answer);
             w.job.reply = Store.noteControl(lane, answer catch |err| Store.commandFailure(T.Result, err));
@@ -27,6 +28,7 @@ fn Writing(comptime T: type) type {
 }
 
 const Mutation = union(enum) {
+    catalog: Writing(@import("domain/model_facts.zig").Save),
     message: Writing(commands.SubmitMessage),
     configure: Writing(commands.Configure),
     stop: Writing(commands.StopSession),
@@ -620,6 +622,7 @@ pub const Unit = struct {
         mail: *@import("mail_round.zig").Hop,
         proof,
         mutation: Mutation,
+        activity_page: struct { job: *core.LaneRead, scratch: reads.ActivityQuery.Scratch, t: reads.ActivityQuery, run: transition.Run(reads.ActivityQuery) },
         read: struct { t: core.LaneRead.Query, run: transition.Run(core.LaneRead.Query) },
         bash: Bash,
         arguments: Arguments,
@@ -1026,7 +1029,7 @@ pub const Unit = struct {
             .survey => |*s| .{ .survey = s.result },
             .standing => |*s| .{ .standing = .{ .check = s.t.check, .result = s.run.answer } },
             .promote => |*p| .{ .promote = p.run.provenAnswer(u.lost()) },
-            .mail, .proof, .preflight, .mutation, .read => .client,
+            .mail, .proof, .preflight, .mutation, .activity_page, .read => .client,
             .model, .action => u.retained.members()[0].result(),
             .arguments => |*a| .{ .arguments = .{ .reader = a.source, .start = a.start, .length = a.into.len, .result = a.result } },
             .prepare => |*q| .{ .preparation = q.run.answer },
@@ -1078,7 +1081,7 @@ pub const Unit = struct {
     }
 
     pub fn retryDeadline(u: *Unit, ms: u64) ?u64 {
-        if (!u.idle() or !u.lane.current()) return null;
+        if (!u.lane.available() or !u.lane.current()) return null;
         return u.lane.nextAdmittedRetry(ms);
     }
 
@@ -1155,15 +1158,30 @@ pub const Unit = struct {
                 u.work.mail = hop;
                 u.startMail(hop);
             },
-            .proof => {
+            .marker, .proof => {
                 u.select(.proof);
                 lane.finishLoan(caller, {});
             },
 
-            .read => {
+            .snapshot, .read => {
+                const job: *core.LaneRead = @fieldParentPtr("loan", caller);
+                if (job.query == .corpus) {
+                    u.select(.proof);
+                    return lane.finishLoan(caller, lane.corpus(job));
+                }
+                if (job.query == .activity_page) {
+                    u.select(.activity_page);
+                    const page = &u.work.activity_page;
+                    page.job = job;
+                    page.t = lane.activityQuery(job, &page.scratch) orelse {
+                        u.select(.proof);
+                        return lane.finishLoan(caller, {});
+                    };
+                    return u.running(page.run.beginUnit(lane, &page.t, .{}));
+                }
                 u.select(.read);
                 const query = &u.work.read;
-                query.t = .{ .job = @fieldParentPtr("loan", caller) };
+                query.t = .{ .db = lane.host, .lane = lane, .job = job };
                 u.running(query.run.beginUnit(lane, &query.t, .{}));
             },
             inline else => |kind| u.beginMutation(kind, caller),
@@ -1411,7 +1429,7 @@ pub const Unit = struct {
     fn afterRun(u: *Unit) enum { continue_mail, read, save } {
         return switch (u.work) {
             .mail => |hop| if (hop.writes()) .save else if (hop.continueLoan()) .continue_mail else .read,
-            .page, .query, .standing, .read, .prepare, .pick_core, .catalog, .skill_context, .transcript, .parts, .action_read, .mcp_input, .hosted_check, .mcp_tasks => .read,
+            .page, .query, .standing, .activity_page, .read, .prepare, .pick_core, .catalog, .skill_context, .transcript, .parts, .action_read, .mcp_input, .hosted_check, .mcp_tasks => .read,
             else => .save,
         };
     }
@@ -1473,6 +1491,7 @@ pub const Unit = struct {
         if (u.phase == .running) {
             if (u.began and !u.poll(.advance)) return false;
             u.finishRun();
+            if (u.work == .activity_page) u.work.activity_page.t.deinit();
             const settled = u.retained.len != 0 and u.retained.answered(&u.work, lane);
             const extend = settled and u.mayExtend(may_hold);
             if (lane.needsRecovery()) return u.reclaim();
@@ -1486,7 +1505,15 @@ pub const Unit = struct {
                     u.enterPhase(.idle);
                     switch (u.work) {
                         .mail => |hop| hop.finish(lane, false),
-                        .read => |*q| lane.finishLoan(&q.t.job.loan, q.run.answer),
+                        .activity_page => |*q| lane.finishPage(q.job, q.run.answer),
+                        .read => |*q| {
+                            if (q.t.continues(q.run.answer)) {
+                                u.startLoan(&q.t.job.loan);
+                                return false;
+                            }
+                            lane.finishLoan(&q.t.job.loan, q.run.answer);
+                        },
+
                         else => {},
                     }
                     return true;
@@ -1531,6 +1558,7 @@ pub const Unit = struct {
         switch (u.work) {
             .survey => |*s| s.release(),
             .preflight => |*pre| lane.finishLoan(pre.caller, error.StoreFenced),
+            .activity_page => |*q| lane.finishLoan(&q.job.loan, error.StoreFenced),
             .read => |*q| lane.finishLoan(&q.t.job.loan, error.StoreFenced),
             .retry => |*r| r.result = error.StoreFenced,
             else => {},
@@ -1587,7 +1615,11 @@ pub const Unit = struct {
                 u.running(job.run.beginUnit(lane, &job.t, .{}));
             },
             .preflight => |*pre| u.startLoan(pre.caller),
-            .read => |*q| u.startLoan(&q.t.job.loan),
+            .activity_page => |*q| u.startLoan(&q.job.loan),
+            .read => |*q| {
+                q.t.job.restart();
+                u.startLoan(&q.t.job.loan);
+            },
             .mutation => |*mutation| switch (mutation.*) {
                 inline else => |*w| u.beginMutation(@TypeOf(w.*).operation, &w.job.loan),
             },

@@ -692,7 +692,7 @@ fn containsNoActiveOperation(_: *const anyopaque, _: u64) bool {
     return false;
 }
 
-const action_call_position = rsql.Read(.{
+pub const action_call_position = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT tool_call.session_position AS position FROM action_operation action JOIN model_output_item tool_call " ++
         "ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++
@@ -707,7 +707,11 @@ pub fn actionContent(a: anytype, session_ref: []const u8, action_id: u64, field:
     a.read(action_call_position, .{ .action_id = action_id, .session = session_ref }, &found);
     try a.run();
     const position = (found orelse return error.ActionNotFound).position.get();
-    const reference = (try reads_domain.proposal(a, session_ref, position)).fields[@backingInt(field)] orelse return error.ContentNotFound;
+    return proposalContent(try reads_domain.proposal(a, session_ref, position), field);
+}
+
+pub fn proposalContent(metadata: @import("../../activity_read.zig").ProposalMetadata, field: tool_proposal.Field) !ContentReference {
+    const reference = metadata.fields[@backingInt(field)] orelse return error.ContentNotFound;
     return .{ .length = reference.length, .digest = reference.digest };
 }
 
