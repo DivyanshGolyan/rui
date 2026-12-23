@@ -2557,13 +2557,20 @@ pub const Store = struct {
         try entry.lane.destination().settle(&queued, entry.lane.host.servedSet());
     }
 
-    fn refreshStaleModels(entry: *const Entry, stale: *const model_admission_domain.AdmitModel.Stale) !void {
+    fn refreshStaleModels(entry: *const Entry, stale: *model_admission_domain.AdmitModel.Stale) !void {
         const ready = &entry.lane.ready;
         if (!ready.trusted() or stale.len == 0) return;
         var reader = ReadAccess.open(entry);
         defer reader.deinit();
         errdefer ready.distrust();
-        for (stale.sessions[0..stale.len], 0..) |session, i| try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
+        for (stale.sessions[0..stale.len], 0..) |session, i| {
+            if (!stale.stopped.isSet(i) and try model_admission_domain.stateMissing(&reader, &session)) {
+                try entry.lane.host.setAside(session, error.CorruptStore, "AdmitModel");
+                stale.aside = true;
+                continue;
+            }
+            try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
+        }
     }
 
     fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {

@@ -4008,13 +4008,17 @@ test "model admission sets aside the Session whose rows are gone and admits the 
             defer mapped.value.deinit();
             var out: [3]ModelOracle.Admission = undefined;
             var admitted: usize = 0;
-            var passes: usize = 0;
-            while ((try storage.dispatchWork(false, .fromFree(peers.len, true))).message) : (passes += 1) {
-                try std.testing.expect(passes < 2 * all.len);
+            var bad_admitted: usize = 0;
+            for (0..2 * all.len) |_| {
                 const count = try storage.admitModels(.message, .{}, null, mapped.value, &out);
-                for (out[0..count]) |answer| try std.testing.expect(!std.mem.eql(u8, &answer.session, session));
-                admitted += count;
+                for (out[0..count]) |answer| {
+                    if (std.mem.eql(u8, &answer.session, session)) bad_admitted += 1 else admitted += 1;
+                }
             }
+            std.debug.print("outcome {t} {t}: healthy={d} bad={d} damaged={}\n", .{ missing, bad, admitted, bad_admitted, storage.isDamaged(session[0..change_ring.id_bytes].*) });
+            try std.testing.expect(!storage.isFenced());
+            try std.testing.expect(!(try storage.dispatchWork(false, .fromFree(peers.len, true))).message);
+            try std.testing.expectEqual(0, bad_admitted);
             try std.testing.expectEqual(peers.len - 1, admitted);
             try std.testing.expectEqual(0, try storage.admitModels(.message, .{}, null, mapped.value, &out));
             try std.testing.expect(!storage.isFenced());

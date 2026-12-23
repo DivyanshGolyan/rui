@@ -211,6 +211,20 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
+const state_present = rsql.Read(.{
+    .sql = "SELECT 1 AS present FROM session_state WHERE session_ref=?1",
+    .Args = PickedSession,
+    .Row = struct { present: u64 },
+    .cardinality = .optional,
+});
+
+pub fn stateMissing(reader: anytype, session: *const change_ring.Id) !bool {
+    var found: state_present.Result = null;
+    reader.read(state_present, .{ .session = session }, &found);
+    try reader.run();
+    return found == null;
+}
+
 fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
     const head = heads.committed(&context.head.ref) orelse return error.CorruptStore;
