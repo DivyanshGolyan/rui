@@ -190,6 +190,12 @@ pub fn admitRetryForTesting(storage: *Store) !?AttemptAdmission {
     return storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null);
 }
 
+pub fn addEarlierStops(storage: *Store, session: []const u8, previous: u64, count: u64, cutoff: u64) !void {
+    try store_testing.exec(storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
+        "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) " ++
+        "SELECT value+1000000,3,?2,zeroblob(32),1,'accepted',0,0,value+1000000,?2,0,?3,1,0 FROM sequence WHERE value>?4", .{ count, session, cutoff, previous });
+}
+
 pub fn completeSessionStop(key: []const u8, session_ref: []const u8) !protocol.SessionStopCommand {
     var command: protocol.SessionStopCommand = .{};
     try command.key.set(key);
