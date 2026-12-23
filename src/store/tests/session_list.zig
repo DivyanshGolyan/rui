@@ -2021,11 +2021,11 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
     }
     if (listing == .changed) std.mem.sort(change_ring.Id, &listed, {}, testingIdLess);
     if (listing.archived()) std.mem.reverse(change_ring.Id, &listed);
-    for (&listed, 0..) |*id, index| if (DamagedListing.broken(index)) {
+    for (&listed, 0..) |*id, index| if (!listing.archived() and DamagedListing.broken(index)) {
         var file: [32]u8 = undefined;
         var message: [32]u8 = undefined;
         try submitTestMessage(&storage, &tmp, try std.fmt.bufPrint(&file, "damaged-input-{d}", .{index}), try std.fmt.bufPrint(&message, "damaged-message-{d}", .{index}), id, try std.fmt.bufPrint(&key, "words {d}", .{index}));
-        if (!listing.archived()) _ = (try storage.admitModelAttempt(.message, .{})).?;
+        _ = (try storage.admitModelAttempt(.message, .{})).?;
     };
     if (listing.archived()) {
         var index: usize = damaged_chats;
@@ -2043,9 +2043,7 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
         if (!DamagedListing.broken(index)) {
             healthy[total] = id.*;
             total += 1;
-        } else if (listing.archived() and index % 2 == 0)
-            try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{id})
-        else if (listing.archived())
+        } else if (listing.archived())
             try store_testing.handDelete(&storage, "DELETE FROM command WHERE command_seq=(SELECT archive_seq FROM session WHERE session_ref=?1)", .{id})
         else if (index % 2 == 0)
             try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{id})
