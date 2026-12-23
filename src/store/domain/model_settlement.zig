@@ -247,7 +247,7 @@ const attempt_facts = rsql.Read(.{
         "CASE WHEN ?2 THEN " ++ open_call_sql ++ " ELSE 0 END AS turn_open," ++
         "s.created_seq,s.birth_id,CASE WHEN ?3 THEN " ++ child_domain.Children.countSql("s.session_ref", "s.birth_id") ++ " ELSE 0 END AS child_count," ++
         "CASE WHEN ?4 AND " ++ operation_effort.refusalEligibleSql("o") ++ " THEN o.effort_source_revision END AS refusable_revision " ++
-        "FROM model_call o JOIN session s ON s.session_ref=o.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1 AND o.session_ref=?5",
+        "FROM model_call o LEFT JOIN session s ON s.session_ref=o.session_ref LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE o.operation_id=?1 AND o.session_ref=?5",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false, refusal: bool = false, session: []const u8 },
     .Row = struct {
         turn_id: i64,

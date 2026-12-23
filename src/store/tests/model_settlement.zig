@@ -1386,3 +1386,29 @@ test "a one-lane model write finishes before a waiting client succeeds or fails"
     };
     try store_testing.forEachEngine(Jobs.run);
 }
+
+test "a failure save for a Session whose rows are missing damages only that Session" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            inline for (.{ "session_state", "session" }) |table| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const damaged = try configureTestSession(&storage, "damaged-config");
+                try submitTestMessage(&storage, &tmp, "damaged-message", "damaged-key", damaged.slice(), "hello");
+                const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                const healthy = try configureTestSession(&storage, "healthy-config");
+                try submitTestMessage(&storage, &tmp, "healthy-message", "healthy-key", healthy.slice(), "world");
+                try store_testing.handDelete(&storage, "DELETE FROM " ++ table ++ " WHERE session_ref=?1", .{damaged.slice()});
+
+                try std.testing.expectError(error.SessionDamaged, storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_codec_failed" }, .ordinary, .{}));
+                try std.testing.expect(!storage.isFenced());
+                const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try std.testing.expectEqualStrings(healthy.slice(), &next.session);
+                try storage.settleModelAttemptFailure(next, .{ .uncorrelated = "provider_codec_failed" }, .ordinary, .{});
+            }
+        }
+    }.run);
+}
