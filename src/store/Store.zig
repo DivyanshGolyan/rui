@@ -846,7 +846,9 @@ pub const Store = struct {
 
     fn readToolWindow(self: *Store, id: u64, start: usize, into: []u8) !void {
         var job: LaneRead = .{ .query = .{ .raw = .{ .id = id, .start = start, .into = into } } };
-        if (try self.bind().post(&job.loan, "", .direct)) return;
+        const posted = self.bind().post(&job.loan, "", .direct) catch |err|
+            return if (err == error.SessionDamaged) fence(self, error.CorruptStore) else err;
+        if (posted) return;
         try self.queue().run(readHostToolSetTextHeld, self.bind(), .{ id, start, into });
     }
 
@@ -1743,7 +1745,7 @@ pub const Store = struct {
             var cancel_batch: command_domain.CancellationBatch = undefined;
             var job: Mutation(command_domain.StopSession) = .{ .input = .ofStop(command, &cancel_batch), .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionStopReply, err)) return job.reply;
         }
         return self.queue().write(stopSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
@@ -1780,7 +1782,7 @@ pub const Store = struct {
             var cancel_batch: command_domain.CancellationBatch = undefined;
             var job: Mutation(command_domain.ArchiveSession) = .{ .input = .{ .command = command, .scratch = &cancel_batch }, .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(SessionArchiveReply, err)) return job.reply;
         }
         return self.queue().write(archiveSessionHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
@@ -1799,7 +1801,7 @@ pub const Store = struct {
         if (self.lanes().len > 1) {
             var job: Mutation(command_domain.InterruptModel) = .{ .input = .{ .command = command }, .faults = faults };
             const session = command.session.slice();
-            if (self.bindToRef(session).post(&job.loan, session, .direct) catch return .infrastructure_failure) return job.reply;
+            if (self.bindToRef(session).post(&job.loan, session, .direct) catch |err| return commandFailure(ModelInterruptionReply, err)) return job.reply;
         }
         return self.queue().write(interruptModelHeld, self.bindTo(command.session.bytes[0..session_id.bytes]), .{ command, faults });
     }
@@ -1836,7 +1838,7 @@ pub const Store = struct {
                 if (err != error.PermissionRedirect) return commandFailure(PermissionDecisionReply, err);
                 const target = job.input.ownerRef();
                 var redirected: Mutation(command_domain.DecidePermission) = .{ .input = job.input, .faults = faults };
-                if (self.bindToRef(target).post(&redirected.loan, target, .direct) catch false) return redirected.reply;
+                if (self.bindToRef(target).post(&redirected.loan, target, .direct) catch |redirect_err| return commandFailure(PermissionDecisionReply, redirect_err)) return redirected.reply;
                 return .infrastructure_failure;
             }) return job.reply;
         }
@@ -4559,7 +4561,7 @@ pub const LaneRead = struct {
 
         pub fn storeWideDamage(t: *const Query) bool {
             return switch (t.job.query) {
-                .list, .raw, .tool_head, .records, .prefixes => true,
+                .list, .tool_head, .records, .prefixes => true,
                 else => false,
             };
         }
@@ -5196,7 +5198,10 @@ pub const Lane = struct {
     }
 
     pub fn readContentWindow(lane: *Lane, window: *content_domain.ContentWindow, start: u64, into: []u8, witness: ?content_domain.DigestWitness) !void {
-        window.readHeld(lane, start, into) catch |err| return if (err == error.CorruptStore) fence(lane.host, err) else err;
+        window.readHeld(lane, start, into) catch |err| return switch (window.consumer) {
+            .host => if (err == error.CorruptStore or err == error.SessionDamaged) fence(lane.host, error.CorruptStore) else err,
+            .reply => if (sessionDamaged(Ordinary.none, err)) error.SessionDamaged else err,
+        };
         if (witness) |check| check.verify(start, into) catch |err| return fence(lane.host, err);
     }
 
@@ -6046,7 +6051,7 @@ pub const CorpusVisit = enum {
 pub fn sessionDamaged(comptime Expected: type, err: anyerror) bool {
     return switch (err) {
         error.CorruptStore, error.SessionDamaged => true,
-        error.ContentNotFound, error.RangeOutOfBounds => !Ordinary.contains(Expected, err),
+        error.ContentNotFound, error.RangeOutOfBounds, error.ContentIsParts => !Ordinary.contains(Expected, err),
         else => false,
     };
 }
