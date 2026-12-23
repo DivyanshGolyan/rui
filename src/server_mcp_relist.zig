@@ -658,9 +658,10 @@ pub const Relist = struct {
     fn compose(self: *Relist, named: bool, base: ?*const tools.HostToolSet, landed: ?usize) !Publication {
         var scratch = std.heap.ArenaAllocator.init(self.allocator);
         errdefer scratch.deinit();
+        const arena = scratch.allocator();
         const view: Backing.View = if (self.current) |old| try old.view() else .{};
         errdefer view.deinit();
-        const sources = try scratch.allocator().alloc(offered.Source, self.servers.len);
+        const sources = try arena.alloc(offered.Source, self.servers.len);
         for (self.servers.slice(), sources, 0..) |server, *source, index| {
             const row = &self.rows[index];
             const pending = if (row.held or landed == index) row.pending else null;

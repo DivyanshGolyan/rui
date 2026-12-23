@@ -4110,13 +4110,6 @@ fn admitNewAttempt(
         lanes.settle(run, batch.items(), preparation, .retire);
         return .retry_later;
     };
-    if (run.execution.relist) |owner| {
-        for (batch.items()) |*admission| {
-            if (!admission.opened_turn) continue;
-            owner.access(server_mcp_settings.nowMs(run.shared.io));
-            break;
-        }
-    }
     if (faults.admission_timing) |sample| for (admissions[0..admitted]) |*admission| run.shared.probes.traceAdmission(admission.permit.binding, sample.*);
     lanes.settle(run, batch.items(), preparation, .prepare);
     if (admitted == 0) return if (pending.pending()) .progress else .no_work;
@@ -4151,6 +4144,11 @@ const AdmissionLanes = struct {
     fn settle(lanes: *const AdmissionLanes, run: *Run, admissions: []store_module.AttemptAdmission, preparation: *model_adapter.Preparation, disposition: Disposition) void {
         run.slots.giveBack(lanes.tokens[admissions.len..lanes.width]);
         for (admissions, lanes.tokens[0..admissions.len]) |*admission, token| _ = beginAdmittedAttempt(run, token, admission, preparation, disposition);
+        if (disposition == .retire) return;
+        const owner = run.execution.relist orelse return;
+        for (admissions) |*admission| {
+            if (admission.opened_turn) return owner.access(server_mcp_settings.nowMs(run.shared.io));
+        }
     }
 
     fn idle(lanes: *const AdmissionLanes, run: *Run) execution_turn.Admission {
@@ -9336,7 +9334,7 @@ fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, io: std
     return session;
 }
 
-test "MCP list freshness refreshes on turn opening and fences only on Store failure" {
+test "MCP list freshness follows new turns on every lane and fences only on Store failure" {
     const Dispatch = struct {
         var ms: u64 = undefined;
 
@@ -9357,7 +9355,7 @@ test "MCP list freshness refreshes on turn opening and fences only on Store fail
             const slot = startedModel(run, lane_zero) orelse return error.ExpectedModel;
             const binding = slot.model_preparing.binding;
             preparation.cancel();
-            run.slots.release(slot, &run.shared);
+            run.release(slot);
             return binding;
         }
     };
@@ -9390,8 +9388,7 @@ test "MCP list freshness refreshes on turn opening and fences only on Store fail
     run.shared.io.vtable = &vtable;
     host.execution.relist = &owner;
     run.scratch_budget = host.budget();
-    var memos: [3]model_adapter.HistoryMemos.Entry = undefined;
-    run.history_memos = .of(&memos, "");
+    run.history_memos = try .reserve(run.slots.capacity(), host.path());
     defer run.history_memos.deinit(io);
     try owner.startup(io, storage, null, null);
     Dispatch.ms = server_mcp_settings.nowMs(io);
@@ -9456,11 +9453,20 @@ test "MCP list freshness refreshes on turn opening and fences only on Store fail
             try std.testing.expect(try testing.hasHostTool(storage, "gamma"));
         }
     }
+    run.release(oldestLaneModel(run, lane_zero).?);
     Dispatch.ms += std.time.ms_per_min;
-    owner.access(Dispatch.ms);
+    run.lane_count = 2;
+    const other = try testing.configureTestSessionHomedOn(storage, 1, run.lane_count, "ttl-lane");
+    try testing.submitTestMessage(storage, &host.tmp, "lane", "lane", other.slice(), "open");
+    var saved = [_]store_module.AttemptAdmission{(try storage.admitModelAttempt(.message, .{})).?};
+    const scratch = laneScratch(host.work.value, 1, false).?;
+    defer host.work.value.closeLanes(io);
+    const lanes = AdmissionLanes.reserveWidth(run, saved.len);
+    lanes.settle(run, &saved, &scratch.model_preparation, .prepare);
     testing.failCommits(storage, true);
     defer testing.failCommits(storage, false);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), run, Dispatch.finished);
+    try std.testing.expectEqual(5, server.script.requests.load(.acquire));
     try std.testing.expect(!run.shared.lifecycle.launchAllowed());
 }
 
