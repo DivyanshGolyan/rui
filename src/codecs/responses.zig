@@ -1171,7 +1171,7 @@ const Judge = struct {
                     if (self.depth != 0 and self.frames[self.depth - 1].key == .effort) {
                         const word = reader.text() orelse "";
                         if (!self.client_clock or !std.mem.eql(u8, word, "disabled"))
-                            value.effort = std.meta.stringToEnum(codec_abi.ReplayEffort, word) orelse .other;
+                            value.effort = replayed(effortAtTop(std.meta.stringToEnum(codec_abi.Effort, word))) orelse .other;
                     }
                 }
                 self.accept(value);

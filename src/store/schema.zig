@@ -32,7 +32,7 @@ pub const migrations = numbered: {
     for (migration_steps.steps, &numbered, migration_baseline..) |step, *migration, from| {
         var plain: []const [:0]const u8 = &.{};
         for (step.sqlite) |statement| {
-            if (step.sqlite_strict_only and !addsColumn(statement)) break;
+            if (step.sqlite_strict_only and !addsColumn(statement)) continue;
             plain = plain ++ .{if (from < first_formed_step) statement else plainStatement(statement)};
         }
         migration.* = .{ .from = from, .sqlite = step.sqlite, .sqlite_plain = plain, .mysql = step.mysql };

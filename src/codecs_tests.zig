@@ -440,7 +440,7 @@ test "additive typed image pieces stay bounded over the new value domain" {
                     .image_message_close,
                     .image_tool_close,
                 }) |item| {
-                    var encoder: responses.Encoder = .{ .carry = .{ .version = version, .input = if (comma) .comma else .first }, .input_part_comma = comma };
+                    var encoder: responses.Encoder = .{ .carry = .{ .version = version, .input = .{ .state = if (comma) .comma else .first } }, .input_part_comma = comma };
                     var pieces: codec_abi.Pieces = .{ .len = 0 };
                     const header: codec_abi.ItemHeader = .{ .item = item, .handles = 0b1 };
                     try encoder.encodeItem(&header, &pieces);
