@@ -525,9 +525,9 @@ test "historical accepted output a database team deleted or edited reads without
             .{ .sql = "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=1", .breaks = .anchor },
             .{ .sql = "DELETE FROM model_output_item WHERE operation_id=?1 AND item_ordinal=0" },
             .{ .sql = "UPDATE model_output_item SET item_ordinal=8 WHERE operation_id=?1 AND item_ordinal=1" },
-            .{ .sql = "UPDATE model_output_item SET session_ref='f0re1g' WHERE operation_id=?1" },
+            .{ .sql = "UPDATE model_output_item SET session_ref='f0re1g' WHERE operation_id=?1", .breaks = .anchor },
             .{ .sql = "UPDATE model_output_item SET attempt_ordinal=99 WHERE operation_id=?1", .breaks = .attempt },
-            .{ .sql = "UPDATE model_output_item SET session_position=session_position+1000 WHERE operation_id=?1" },
+            .{ .sql = "UPDATE model_output_item SET session_position=session_position+1000 WHERE operation_id=?1", .breaks = .anchor },
         }) |mutation| {
             const sql = mutation.sql;
             for ([_]bool{ false, true }) |context_read| {
@@ -583,6 +583,7 @@ test "historical accepted output a database team deleted or edited reads without
                     var position: u64 = 0;
                     while (view.nextEntry(position) catch |err| break :walked err) |entry| position = entry.position;
                 };
+                errdefer std.debug.print("{t} context {}: {s}\n", .{ scenario, context_read, sql });
                 const damaged = switch (mutation.breaks) {
                     .nothing => false,
                     .anchor => scenario == .base,

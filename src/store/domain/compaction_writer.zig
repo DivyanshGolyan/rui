@@ -1,6 +1,7 @@
 const std = @import("std");
 const codecs = @import("../../codecs.zig");
 const provider_name = @import("../../provider_name.zig");
+const Field = @import("content.zig").Field;
 const replay_wire = @import("replay_wire.zig");
 const store_schema = @import("../schema.zig");
 
@@ -39,12 +40,8 @@ pub fn hostWroteSql(comptime base: []const u8, comptime joined_revision: ?[]cons
     return "(" ++ base ++ ".import_ordinal IS NOT NULL OR " ++ compacts ++ ")";
 }
 
-pub fn replaysSql(comptime base: []const u8, comptime producer: replay_wire.Side, comptime request: replay_wire.Side) []const u8 {
-    return "(" ++ hostWroteSql(base, null) ++ " OR " ++ replay_wire.sameBindingSql(producer, request) ++ ")";
-}
-
 pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
-    return "(SELECT selected.operation_id FROM model_call selected @sqlite_index(model_call_compaction_bases) " ++
+    return "(SELECT selected.operation_id FROM model_call selected @index(model_call_compaction_bases) " ++
         "WHERE selected.session_ref=" ++ session ++ " AND selected.purpose=1 AND " ++
         store_schema.resolutionIs("selected.resolution_code", .compacted) ++ " AND selected.admission_position<" ++ boundary ++
         " ORDER BY selected.admission_position DESC LIMIT 1)";
@@ -52,6 +49,24 @@ pub fn newestBaseSql(comptime session: []const u8, comptime boundary: []const u8
 
 pub fn itemKindSql(comptime base: []const u8, comptime joined_revision: ?[]const u8) []const u8 {
     return "CASE WHEN " ++ hostWroteSql(base, joined_revision) ++ " THEN 2 ELSE 4 END";
+}
+
+pub fn Replay(comptime base: []const u8, comptime revision: []const u8, comptime boundary: []const u8, comptime request: replay_wire.Side) type {
+    const same_binding = replay_wire.sameBindingSql(replay_wire.revisionSide(revision), request);
+    return struct {
+        pub const compatible = "(" ++ hostWroteSql(base, revision) ++ " OR " ++ same_binding ++ ")";
+        pub const returned_effort = "CASE WHEN settings_bag.byte_length>0 THEN " ++ base ++ ".returned_effort END";
+        pub const columns = "anchor.session_position AS anchor_position,settings_entry.session_position AS update_position," ++ returned_effort ++ " AS returned_effort,";
+        pub const joins = "LEFT JOIN conversation_entry anchor @index(conversation_entry_item) ON anchor.source_operation_id=" ++ base ++ ".operation_id AND anchor.session_ref=" ++ base ++ ".session_ref " ++
+            "AND anchor.source_item_ordinal=(SELECT CASE WHEN count(*)=1 THEN min(candidate.item_ordinal) END FROM model_output_item candidate @index(model_output_compaction_anchor) " ++
+            "WHERE candidate.operation_id=" ++ base ++ ".operation_id AND candidate.item_kind=" ++ itemKindSql(base, revision) ++ ") " ++
+            "AND anchor.session_position>" ++ base ++ ".admission_position AND anchor.session_position<" ++ boundary ++ " " ++
+            "AND " ++ Field.stored("coalesce(anchor.item_extras_content_id,anchor.content_id)") ++ " " ++
+            "LEFT JOIN conversation_entry settings_entry @index(conversation_entry_item) ON settings_entry.source_operation_id=anchor.source_operation_id " ++
+            "AND settings_entry.source_item_ordinal=anchor.source_item_ordinal+1 AND anchor.item_kind=4 AND settings_entry.item_kind=10 AND " ++ same_binding ++ " " ++
+            "AND settings_entry.session_ref=anchor.session_ref AND settings_entry.session_position>anchor.session_position AND settings_entry.session_position<" ++ boundary ++ " " ++
+            Field.join("settings_bag", "settings_entry.item_extras_content_id");
+    };
 }
 
 test "one rule says the Host writes a Session's compactions, and an import wrote the Operations it opened" {

@@ -1,4 +1,5 @@
 {"name": "codex",
+ "embedded": false,
  "version_command": ["{codex}", "--version"],
  "adapter": ["{adapter}", "--codex", "{codex}", "--catalog", "{catalog}"],
  "build": [["go", "build", "-o", "{adapter}", "."], "."],

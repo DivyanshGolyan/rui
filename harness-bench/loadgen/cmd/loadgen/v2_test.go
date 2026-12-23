@@ -89,8 +89,8 @@ type measuredLevel struct {
 
 type windowRow struct {
 	callRow
-	NextReceivedNs int64  `json:"next_received_ns"`
-	Owed           string `json:"owed"`
+	NextNs int64  `json:"next_ns"`
+	Owed   string `json:"owed"`
 }
 
 func expectLevel(t *testing.T, s *session, level, repeat int) measuredLevel {
@@ -119,8 +119,16 @@ func expectLevel(t *testing.T, s *session, level, repeat int) measuredLevel {
 func checkWindow(t *testing.T, m msg, rows []windowRow) {
 	t.Helper()
 	begin, end, sent := m.num("begin_ns"), m.num("end_ns"), int64(0)
+	messages := 0
 	for _, r := range rows {
-		if r.ReceivedNs >= end || r.SentNs >= end || r.NextReceivedNs >= end {
+		if r.Kind != nil && *r.Kind == "message" {
+			messages++
+			if r.SentNs == 0 || r.SentNs >= end || r.NextNs >= end || (r.NextNs != 0 && r.NextNs < max(begin, r.SentNs)) {
+				t.Errorf("message row outside its window: %+v", r)
+			}
+			continue
+		}
+		if r.ReceivedNs >= end || r.SentNs >= end || r.NextNs >= end {
 			t.Errorf("row past end_ns: %+v", r)
 		}
 		if r.SentNs >= begin {
@@ -130,12 +138,18 @@ func checkWindow(t *testing.T, m msg, rows []windowRow) {
 		switch {
 		case r.SentNs == 0:
 			owed = "reply"
-		case r.Kind != nil && r.NextReceivedNs == 0:
+		case r.NextNs != 0:
+		case r.Kind == nil:
+			owed = "settled"
+		default:
 			owed = "request"
 		}
 		if r.Owed != owed {
 			t.Errorf("row owes %q, want %q: %+v", r.Owed, owed, r)
 		}
+	}
+	if messages == 0 {
+		t.Errorf("no message rows in %v", m)
 	}
 	if m.num("calls") != sent || sent < minCalls {
 		t.Errorf("measured %d calls, rows have %d sent in the window", m.num("calls"), sent)

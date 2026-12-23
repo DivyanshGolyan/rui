@@ -4315,7 +4315,7 @@ test "SH-90 a statement renders the same SQLite and MySQL text whatever its piec
         .expect = .{ .at_most = 1 },
     });
     const Indexed = Read(.{
-        .sql = "SELECT operation_id FROM model_call @sqlite_index(model_call_compaction_bases) WHERE operation_id>?1",
+        .sql = "SELECT operation_id FROM model_call @sqlite_index(model_call_context_history) WHERE operation_id>?1",
         .Args = struct { after: u64 },
         .Row = struct { operation_id: Positive },
         .cardinality = .optional,
@@ -4342,7 +4342,7 @@ test "SH-90 a statement renders the same SQLite and MySQL text whatever its piec
             .sqlite = Indexed.sql,
             .mysql = comptime Indexed.mysql.prepared(),
             .slots = Indexed.mysql.slots,
-            .want_sqlite = "SELECT operation_id FROM model_call INDEXED BY model_call_compaction_bases WHERE operation_id>?1",
+            .want_sqlite = "SELECT operation_id FROM model_call INDEXED BY model_call_context_history WHERE operation_id>?1",
             .want_mysql = "SELECT operation_id FROM model_call  WHERE operation_id>?",
             .want_slots = &.{.{ .argument = 0 }},
         },
@@ -5560,7 +5560,7 @@ test "@index forces only named real-column MySQL indexes, after the table or ali
         .{ "SELECT revision FROM session_revision @index(session_revision_instructions) WHERE session_ref=?1 AND instructions_content_id=?2", "SELECT revision FROM session_revision FORCE INDEX (session_revision_instructions) WHERE session_ref=? AND instructions_content_id=?" },
         .{ "SELECT r.revision FROM session_revision r @index(session_revision_output_schema) WHERE r.session_ref=?1 AND r.output_schema_content_id=?2", "SELECT r.revision FROM session_revision r FORCE INDEX (session_revision_output_schema) WHERE r.session_ref=? AND r.output_schema_content_id=?" },
         .{ "SELECT m.admission_id FROM admission AS m @index(admission_session_order) WHERE m.session_ref=?1 AND m.turn_id>?2", "SELECT m.admission_id FROM admission AS m FORCE INDEX (admission_session_order) WHERE m.session_ref=? AND m.turn_id>?" },
-        .{ "SELECT b.operation_id FROM model_call b @sqlite_index(model_call_compaction_bases) WHERE b.operation_id>?1 AND b.attempt_at<=?2", "SELECT b.operation_id FROM model_call b  WHERE b.operation_id>? AND b.attempt_at<=?" },
+        .{ "SELECT b.operation_id FROM model_call b @sqlite_index(model_call_context_history) WHERE b.operation_id>?1 AND b.attempt_at<=?2", "SELECT b.operation_id FROM model_call b  WHERE b.operation_id>? AND b.attempt_at<=?" },
         .{ "SELECT t.turn_id FROM turn t @index(turn_open) WHERE t.outcome_at=0 AND t.session_ref=?1 AND t.turn_id>?2", "SELECT t.turn_id FROM turn t FORCE INDEX (turn_open) WHERE t.outcome_at=0 AND t.session_ref=? AND t.turn_id>?" },
     }) |case| {
         const actual = comptime mysqlRendering(case[0]).rendered;
@@ -5571,7 +5571,7 @@ test "@index forces only named real-column MySQL indexes, after the table or ali
 
 test "index hints require the right engine and owning table, including Page arms" {
     inline for (.{
-        .{ "index", "model_call_compaction_bases", "sqlite_index" },
+        .{ "index", "model_call_context_history", "sqlite_index" },
         .{ "sqlite_index", "model_call_admission", "index" },
     }) |case| {
         const marker_text = "@" ++ case[0] ++ "(" ++ case[1] ++ ")";
@@ -5588,8 +5588,8 @@ test "index hints require the right engine and owning table, including Page arms
         }).?);
     }
     try std.testing.expectEqualStrings(
-        "rsql: @sqlite_index names an index of its own table, and turn has no index model_call_compaction_bases",
-        comptime statementError(.read, "SELECT turn_id FROM turn @sqlite_index(model_call_compaction_bases) WHERE turn_id=?1", struct { id: u64 }, struct { turn_id: u64 }).?,
+        "rsql: @sqlite_index names an index of its own table, and turn has no index model_call_context_history",
+        comptime statementError(.read, "SELECT turn_id FROM turn @sqlite_index(model_call_context_history) WHERE turn_id=?1", struct { id: u64 }, struct { turn_id: u64 }).?,
     );
 }
 
@@ -5606,8 +5606,8 @@ test "@in_index states the partial index predicate on both engines" {
         comptime render(.sqlite, "SELECT b.operation_id FROM model_call b WHERE @in_index(b, model_call_compaction_bases)"),
     );
     try std.testing.expectEqualStrings(
-        "SELECT b.session_ref FROM model_call b  WHERE (b.purpose=1 AND b.resolution_code='compacted')",
-        comptime mysqlRendering("SELECT b.session_ref FROM model_call b @sqlite_index(model_call_compaction_bases) WHERE @in_index(b, model_call_compaction_bases)").rendered.prepared(),
+        "SELECT b.session_ref FROM model_call b FORCE INDEX (model_call_compaction_bases) WHERE (b.purpose=1 AND b.resolution_code='compacted')",
+        comptime mysqlRendering("SELECT b.session_ref FROM model_call b @index(model_call_compaction_bases) WHERE @in_index(b, model_call_compaction_bases)").rendered.prepared(),
     );
     try std.testing.expectEqualStrings(
         "SELECT a.action_id FROM action_operation a WHERE (a.sender_handle IS NOT NULL)",
