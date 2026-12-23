@@ -790,7 +790,10 @@ pub fn Run(comptime T: type) type {
 
         fn resumeAbandon(r: *Self) Progress(Error!T.Result) {
             if (r.waiting == .abandon) r.waiting.on(.received);
-            if (r.cleanup.advance() catch |err| return r.complete(err)) {
+            if (r.cleanup.advance() catch |err| {
+                if (r.outcome) |_| {} else |cause| store_core.rollbackHides(cause);
+                return r.complete(err);
+            }) {
                 r.waiting.on(.abandon);
                 r.delay.hold();
                 return .pending;
@@ -1414,6 +1417,7 @@ pub fn Plan(comptime T: type) type {
 
             fn resumeAbandon(r: *Resumable) ?(Error!Selection) {
                 if (r.cleanup.advance() catch |abandoned| {
+                    store_core.rollbackHides(r.reason);
                     r.endAttempt();
                     return abandoned;
                 }) {

@@ -6148,7 +6148,10 @@ pub const Entry = struct {
     pub fn finishRequest(self: Entry, comptime Expected: type, faults: Faults, request: []const u8, result: anytype) Transaction(@TypeOf(result)) {
         const Result = @TypeOf(result);
         return result catch |err| {
-            rollbackAfterError(self.lane, faults) catch |rollback_err| return self.lane.classify(rollback_err);
+            rollbackAfterError(self.lane, faults) catch |rollback_err| {
+                rollbackHides(err);
+                return self.lane.classify(rollback_err);
+            };
             return self.finishSessionRead(Expected, request, @as(Result, err));
         };
     }

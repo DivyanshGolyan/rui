@@ -998,7 +998,7 @@ pub fn sendRollback(self: *Mysql, which: engine.Control) Failure!bool {
 
 pub fn receiveRollback(self: *Mysql, which: engine.Control) Failure!void {
     const s = self.state;
-    _ = self.stepWrite() catch return if (which == .rollback_to) self.lost() else error.CanonicalRollbackFailed;
+    _ = self.stepWrite() catch |err| return if (which == .rollback_to) self.lost() else err;
     s.endTransaction();
     if (which == .rollback_to) {
         s.rerunnable = false;

@@ -1999,7 +1999,7 @@ test "Store failure diagnostics retain stage and error without changing replies 
             const count = try output.readPositional(std.testing.io, &.{&bytes}, 0);
             const expected = if (suppressed) "" else switch (stage) {
                 .configure => "rui: Store configure transition failed: InjectedCommitFailure\n",
-                .rollback => "rui: Store rollback failed: InjectedRollbackFailure\nrui: Store rollback failed: BatchAlreadyLost\nrui: Store batch commit failed: CanonicalRollbackFailed\nrui: Store configure transition failed: CanonicalRollbackFailed\n",
+                .rollback => "rui: Store rollback failed: InjectedRollbackFailure\nrui: Store work before the failed rollback ended with: InjectedCommitFailure\nrui: Store rollback failed: BatchAlreadyLost\nrui: Store batch commit failed: CanonicalRollbackFailed\nrui: Store configure transition failed: CanonicalRollbackFailed\n",
                 .batch => "rui: Store batch commit failed: CanonicalRollbackFailed\n",
             };
             try std.testing.expectEqualStrings(expected, bytes[0..count]);
