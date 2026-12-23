@@ -12068,7 +12068,7 @@ fn coreContinuation(loss: TranscriptLoss, engine: *const store_module.testing.Ca
         .{ .name = "read_transcript", .peer = .intact },
         .{ .name = "read_transcript", .peer = .damaged, .expected = "failed" },
     }) |case| {
-        if (loss != .normal and !case.peer) continue;
+        if (loss != .normal and case.peer != .intact) continue;
         errdefer std.debug.print("failed tool {s} {s}\n", .{ case.name, case.args });
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
