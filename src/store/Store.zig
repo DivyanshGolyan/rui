@@ -2253,14 +2253,14 @@ pub const Store = struct {
         const session = preparation.owner();
         self.readModelAdmission(preparation) catch |err| {
             if (err != error.SessionDamaged) return err;
-            try self.queue().run(leaveDamagedHeld, self.bindTo(&session), .{session});
+            try self.queue().run(leaveOutHeld, self.bindTo(&session), .{session});
             preparation.deinit();
         };
         return true;
     }
 
-    fn leaveDamagedHeld(lane: *Lane, session: change_ring.Id) error{}!void {
-        lane.leaveDamaged(session);
+    fn leaveOutHeld(lane: *Lane, session: change_ring.Id) error{}!void {
+        lane.leaveOut(session);
     }
 
     fn readModelAdmission(self: *Store, preparation: *model_admission_domain.AdmissionPreparation) !void {
@@ -2423,7 +2423,7 @@ pub const Store = struct {
             const owner = preparation.owner();
             if (preparation.kind != admission_kind) {
                 work.select.skip = owner;
-            } else if (!(try self.advanceModelAdmissionReads(preparation))) {
+            } else if (!try self.advanceModelAdmissionReads(preparation)) {
                 work.select.target = owner;
             } else {
                 if (width == 1) return .done;
@@ -2600,7 +2600,7 @@ pub const Store = struct {
             if (stale.damaged_len != 0) {
                 if (cold) {
                     try refreshSelection(entry);
-                    for (stale.damaged[0..stale.damaged_len]) |session| ready.forget(session);
+                    for (stale.damaged[0..stale.damaged_len]) |session| entry.lane.leaveOut(session);
                 }
                 if (preparation.pending()) for (stale.damaged[0..stale.damaged_len]) |session| {
                     if (std.mem.eql(u8, &session, &preparation.owner())) {
@@ -2637,9 +2637,7 @@ pub const Store = struct {
         var reader = ReadAccess.open(entry);
         defer reader.deinit();
         errdefer ready.distrust();
-        for (stale.sessions[0..stale.len], 0..) |session, i| {
-            try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
-        }
+        for (stale.sessions[0..stale.len], 0..) |session, i| try entry.lane.destination().refreshModel(&reader, session, stale.stopped.isSet(i), entry.lane.host.servedSet());
     }
 
     fn refreshStale(entry: *const Entry, session: change_ring.Id) !void {
@@ -3692,15 +3690,11 @@ pub const Store = struct {
                 }
                 break :surveyed picked[0..kept];
             };
+            if (sessions.len == 0) return batch.len;
             var inputs: [transition.cohort_max]T.Input = undefined;
-            var count: usize = 0;
-            for (sessions) |due| {
-                inputs[count] = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
-                count += 1;
-            }
-            if (count == 0) return batch.len;
+            for (sessions, inputs[0..sessions.len]) |due, *input| input.* = .{ .id = due.operation, .session = due.session, .now_ms = now_ms };
             var answers: [transition.cohort_max]Group.Answer = undefined;
-            const selected = try Group.run(entry, inputs[0..count], &answers, .{
+            const selected = try Group.run(entry, inputs[0..sessions.len], &answers, .{
                 .faults = faults,
                 .credit = width,
                 .before_commit = if (faults.attempt_before_commit) error.InjectedAttemptCommitFailure else null,
@@ -3723,13 +3717,10 @@ pub const Store = struct {
             }
             if (failure) |err| return err;
             if (left_len == 0) return batch.len;
-            if (cold) try refreshSelection(entry);
-            var gone: model_admission_domain.AdmitModel.Stale = .{};
-            for (left[0..left_len]) |session| {
-                gone.sessions[gone.len] = session;
-                gone.len += 1;
+            if (cold) {
+                try refreshSelection(entry);
+                for (left[0..left_len]) |session| entry.lane.leaveOut(session);
             }
-            try refreshStaleModels(entry, &gone);
             if (batch.len != route.base or !entry.lane.current()) return batch.len;
         }
     }
@@ -5269,11 +5260,11 @@ pub const Lane = struct {
     }
 
     pub fn dropDamaged(lane: *Lane, session: change_ring.Id, cause: anyerror, operation: []const u8) void {
-        stderr.print("rui: {s} answered SessionDamaged: {s}\n", .{ operation, @errorName(cause) });
-        lane.leaveDamaged(session);
+        stderr.print("rui: {s} left out a damaged Session: {s}\n", .{ operation, @errorName(cause) });
+        lane.leaveOut(session);
     }
 
-    pub fn leaveDamaged(lane: *Lane, session: change_ring.Id) void {
+    pub fn leaveOut(lane: *Lane, session: change_ring.Id) void {
         lane.ready.forget(session);
         if (@import("builtin").is_test) lane.ready.dropped = true;
     }
@@ -5284,7 +5275,10 @@ pub const Lane = struct {
         switch (verdict) {
             .committed => |admission| return .{ .admitted = admission },
             .declined => return .none,
-            .gone => return .left,
+            .gone => {
+                lane.leaveOut(session);
+                return .left;
+            },
             .deferred => unreachable,
             .failed => |err| {
                 if (err == error.SetCountMiss) return .none;

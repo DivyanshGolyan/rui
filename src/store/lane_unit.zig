@@ -367,11 +367,7 @@ const Retry = struct {
         if (selected.slice().len == 0) return 0;
         switch (try retry.entry.lane.retryAnswer(retry.input[0].session, retry.answer[0].verdict)) {
             .admitted => |saved| retry.saved[0] = saved,
-            .none => return 0,
-            .left => {
-                retry.entry.lane.ready.distrust();
-                return 0;
-            },
+            .none, .left => return 0,
         }
         return 1;
     }
@@ -967,7 +963,7 @@ pub const Unit = struct {
         result catch |err| {
             if (!core.sessionDamaged(core.Ordinary.none, err)) return err;
             const session = prep.owner();
-            if (err == error.SessionDamaged) u.lane.leaveDamaged(session) else u.lane.dropDamaged(session, err, "AdmitModel");
+            u.lane.dropDamaged(session, err, "AdmitModel");
             prep.deinit();
         };
     }
