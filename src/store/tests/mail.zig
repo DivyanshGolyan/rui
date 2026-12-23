@@ -2086,6 +2086,9 @@ test "mail seat: an owner-thread command answers without a blocking sync" {
     }.run);
 }
 
+const MailDrop = @TypeOf(@as(@import("../engine/Mysql.zig").State, undefined).testing_drop);
+const commit_losses = [_]MailDrop{ .before_commit, .after_commit };
+
 const Independent = struct {
     const files: @import("../domain/mail_capture.zig").Files = .{ .directories = directories, .capture = capture };
 
@@ -2134,6 +2137,23 @@ const Independent = struct {
         return true;
     }
 
+    fn loseCommit(self: *Independent, unit: *Unit, drop: MailDrop, sibling_session: []const u8) !void {
+        const loan = &unit.work.mail.loan;
+        const state = engineOf(unit.lane).mysql.state;
+        state.testing_drop = drop;
+        while (unit.phase != .reclaiming) {
+            try std.testing.expect(!unit.advance());
+            if (unit.phase != .reclaiming) unit.awaitForTesting();
+        }
+        try std.testing.expectEqual(.none, state.testing_drop);
+        const sibling = &self.units[1 - unit.lane.index];
+        var probe: store_core.LaneLoan = .{ .kind = .proof };
+        try std.testing.expect(try sibling.lane.enqueue(&probe, sibling_session, .fixture));
+        try std.testing.expect(sibling.receive());
+        try std.testing.expect(probe.returned() and !loan.returned());
+        try probe.result;
+    }
+
     fn sweep(self: *Independent) !bool {
         const first = try self.drive(0);
         return try self.drive(1) or first;
@@ -2177,6 +2197,15 @@ test "store.mysql cross home child creation returns after reverse proof and repl
 
 test "store.mysql cross home peer post precedes receipt and repeated discovery delivers once" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    try peerReceipt(.none);
+}
+
+test "store.mysql cross home mail receipt recovers commit loss while its sibling progresses" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for (commit_losses) |drop| try peerReceipt(drop);
+}
+
+fn peerReceipt(drop: MailDrop) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var db: Store = undefined;
@@ -2219,6 +2248,18 @@ test "store.mysql cross home peer post precedes receipt and repeated discovery d
         try std.testing.expect(try homes.drive(1));
         try std.testing.expect(probe.returned() and !homes.loops[1].hop.loan.returned());
         receiving.recovered(target);
+        if (drop != .none) {
+            const unit = &homes.units[1];
+            try std.testing.expect(unit.receive());
+            try homes.loseCommit(unit, drop, one.slice());
+            while (!unit.idle()) if (!unit.advance()) {
+                unit.awaitForTesting();
+            };
+            const receipt = &homes.loops[1].hop;
+            try std.testing.expect(receipt.loan.returned() and receipt.work == .receive);
+            try receipt.loan.result;
+            try std.testing.expect((try receipt.work.receive.run.answer)[0] == .delivered);
+        }
         while (try homes.sweep()) {}
         db.peerCommitted();
         while (try homes.sweep()) {}
@@ -2475,55 +2516,68 @@ test "store.mysql cross home creation protocol replays, rejects and resumes a sa
 
 test "store.mysql cross home creation holds the key against Stop from selection through configure or Message reservation" {
     if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
+    for ([_]Kind{ .configure, .message }) |kind| try creationClaim(kind, .none);
+}
+
+test "store.mysql cross home child creation retains its key through commit loss and releases it after recovery" {
+    if (store_core.compiled_lanes < 2 or !try @import("../mysql_testing.zig").available()) return error.SkipZigTest;
     for ([_]Kind{ .configure, .message }) |kind| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var db: Store = undefined;
-        try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
-        defer db.close() catch unreachable;
-        const parent = try parentSession(&db);
-        const owner = db.bindToRef(parent.slice());
-        const other = try testing.configureTestSessionHomedOn(&db, 1 - owner.index, 2, "stop-on-other");
-        var creator: Creator = .{ .storage = &db, .kind = kind, .key = "one-claim", .parent = parent, .arena = .init(std.testing.allocator) };
-        defer creator.deinit();
-        try creator.prepare(&tmp);
-        var configure: command_reply.ConfigureReply = undefined;
-        var message: command_reply.MessageReply = undefined;
-        var birth = if (kind == .configure) configureBirth(&db, &creator.configure_cmd, &configure) else birth_driver.clientBirth(&db, birth_commands.SubmitMessage, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = &creator.message_cmd, .committed = null, .initial_skills = null, .captured = null, .reply = &message, .receipt = null }, .{}).?;
-        const stop = try fixtures.completeSessionStop(creator.key, other.slice());
-        var scratch: birth_commands.CancellationBatch = undefined;
-        var contender: store_core.Mutation(birth_commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
-        var homes: Independent = .{};
-        homes.attach(&db);
-        {
-            defer homes.detach();
-            try std.testing.expect(try birth.enqueue(&db));
-            const loop = &homes.loops[owner.index];
-            const unit = &homes.units[owner.index];
-            try std.testing.expect(try mail_round.MailLoop.advance(loop));
-            try std.testing.expect(unit.receive());
-            while (loop.hop.work == .select) {
-                try std.testing.expect(!unit.advance());
-                if (loop.hop.work == .select) unit.awaitForTesting();
-            }
-            const competing = db.bindToRef(other.slice());
-            try std.testing.expect(try competing.enqueue(&contender.loan, other.slice(), .fixture));
-            const started = homes.units[competing.index].receive();
-            while (!unit.idle()) if (!unit.advance()) {
-                unit.awaitForTesting();
-            };
-            try std.testing.expect(!started);
-            while (try homes.sweep()) {}
-            try std.testing.expect(birth.loan.returned() and contender.loan.returned());
-            try birth.loan.result;
-            try contender.loan.result;
-            try std.testing.expect(contender.reply == .conflict);
-            try std.testing.expect(if (kind == .configure) configure == .accepted else message == .accepted);
-        }
-        try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM command WHERE command_key=?1", .{creator.key}));
-        try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM birth_reservation WHERE request_id IS NOT NULL", .{}));
-        try expectUndelivered(&db, 0);
+        for (commit_losses) |drop| try creationClaim(kind, drop);
     }
+}
+
+fn creationClaim(kind: Kind, drop: MailDrop) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var db: Store = undefined;
+    try testing.openMysql(&db, &tmp, std.testing.io, .{ .lanes = 2 });
+    defer db.close() catch unreachable;
+    const parent = try parentSession(&db);
+    const owner = db.bindToRef(parent.slice());
+    const other = try testing.configureTestSessionHomedOn(&db, 1 - owner.index, 2, "stop-on-other");
+    var creator: Creator = .{ .storage = &db, .kind = kind, .key = "one-claim", .parent = parent, .arena = .init(std.testing.allocator) };
+    defer creator.deinit();
+    try creator.prepare(&tmp);
+    var configure: command_reply.ConfigureReply = undefined;
+    var message: command_reply.MessageReply = undefined;
+    var birth = if (kind == .configure) configureBirth(&db, &creator.configure_cmd, &configure) else birth_driver.clientBirth(&db, birth_commands.SubmitMessage, .{ .io = db.io, .served = db.servedSet(), .tools = db.hostTools(), .command = &creator.message_cmd, .committed = null, .initial_skills = null, .captured = null, .reply = &message, .receipt = null }, .{}).?;
+    const stop = try fixtures.completeSessionStop(creator.key, other.slice());
+    var scratch: birth_commands.CancellationBatch = undefined;
+    var contender: store_core.Mutation(birth_commands.StopSession) = .{ .input = .ofStop(&stop, &scratch), .faults = .{} };
+    var homes: Independent = .{};
+    homes.attach(&db);
+    {
+        defer homes.detach();
+        try std.testing.expect(try birth.enqueue(&db));
+        const loop = &homes.loops[owner.index];
+        const unit = &homes.units[owner.index];
+        try std.testing.expect(try mail_round.MailLoop.advance(loop));
+        try std.testing.expect(unit.receive());
+        while (loop.hop.work == .select) {
+            try std.testing.expect(!unit.advance());
+            if (loop.hop.work == .select) unit.awaitForTesting();
+        }
+        if (drop != .none) try homes.loseCommit(unit, drop, other.slice());
+        const competing = db.bindToRef(other.slice());
+        try std.testing.expect(try competing.enqueue(&contender.loan, other.slice(), .fixture));
+        const started = homes.units[competing.index].receive();
+        while (!unit.idle()) if (!unit.advance()) {
+            unit.awaitForTesting();
+        };
+        try std.testing.expect(!started);
+        try std.testing.expect(loop.hop.loan.returned());
+        try loop.hop.loan.result;
+        while (try homes.sweep()) {}
+        try std.testing.expect(birth.loan.returned() and contender.loan.returned());
+        try birth.loan.result;
+        try contender.loan.result;
+        try std.testing.expect(contender.reply == .conflict);
+        try std.testing.expect(if (kind == .configure) configure == .accepted else message == .accepted);
+        try std.testing.expect(!(if (kind == .configure) configure.accepted.replayed else message.accepted.replayed));
+    }
+    try std.testing.expectEqual(1, try count(&db, "SELECT count(*) FROM command WHERE command_key=?1", .{creator.key}));
+    try std.testing.expectEqual(0, try count(&db, "SELECT count(*) FROM birth_reservation WHERE request_id IS NOT NULL", .{}));
+    try expectUndelivered(&db, 0);
 }
 
 const Announced = struct {

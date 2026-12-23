@@ -314,16 +314,8 @@ fn expectListStepFailure(sql: [:0]const u8, expected: anyerror, comptime work: e
     try std.testing.expect(storage.isFenced());
 }
 
-test "a live list page whose active page read fails answers main's SessionReadFailed" {
-    try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "WHERE archive_seq IS NULL AND created_seq>?1"), error.SessionReadFailed, .queued);
-}
-
-test "a live list page whose turn candidate page read fails answers main's SessionReadFailed" {
-    try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "IN (SELECT t.session_ref FROM turn t"), error.SessionReadFailed, .queued);
-}
-
-test "a live list page whose action candidate page read fails answers main's SessionReadFailed" {
-    try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "IN (SELECT a.session_ref FROM action_operation a"), error.SessionReadFailed, .queued);
+test "an active list page whose creation range read fails answers SessionReadFailed" {
+    try expectListStepFailure(session_list_read_domain.list_page.sql, error.SessionReadFailed, .queued);
 }
 
 test "a list row whose work statement fails answers TurnReadFailed" {

@@ -164,11 +164,18 @@ pub fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []c
         "WHERE tool_call.operation_id=" ++ action ++ ".parent_operation_id AND tool_call.call_ordinal=" ++ action ++ ".call_ordinal AND " ++ offered_name_sql;
 }
 
-fn messageDeclinesApproval(comptime action: []const u8, comptime index: ?[]const u8) rules.Expr {
-    return rules.of("EXISTS(SELECT 1 FROM admission m @index({index}) WHERE m.session_ref={action}.session_ref AND {message} AND m.admission_position>{action}.approval_position)", .{
-        .index = index,
+fn latestMessagePosition(comptime action: []const u8, comptime kind: @import("../../source_kind.zig").SourceKind) rules.Expr {
+    return rules.of("coalesce((SELECT m.admission_position FROM admission m @index(admission_activity) WHERE m.session_ref={action}.session_ref AND m.source_kind={kind} ORDER BY m.session_ref DESC,m.source_kind DESC,m.admission_position DESC LIMIT 1),0)", .{
         .action = action,
-        .message = sourced_input.message("m"),
+        .kind = @backingInt(kind),
+    });
+}
+
+fn messageDeclinesApproval(comptime action: []const u8) rules.Expr {
+    return rules.of("({action}.approval_position IS NOT NULL AND ({person}>{action}.approval_position OR {peer}>{action}.approval_position))", .{
+        .action = action,
+        .person = latestMessagePosition(action, .person),
+        .peer = latestMessagePosition(action, .peer),
     });
 }
 
@@ -176,17 +183,15 @@ pub fn externalDecisionEligible(comptime action: []const u8, comptime turn: []co
     return rules.of("{action}.authorized=0 AND {action}.resolved_at=0 AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {declines}", .{
         .action = action,
         .turn = turn,
-        .declines = messageDeclinesApproval(action, "admission_position"),
+        .declines = messageDeclinesApproval(action),
     });
 }
 
 test "approval rules render the text the approval statements were built from" {
+    const latest = "coalesce((SELECT m.admission_position FROM admission m @index(admission_activity) WHERE m.session_ref=a.session_ref AND m.source_kind=";
+    const after = " ORDER BY m.session_ref DESC,m.source_kind DESC,m.admission_position DESC LIMIT 1),0)>a.approval_position";
     try std.testing.expectEqualStrings(
-        "EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=action.session_ref AND m.source_kind IN (1,2) AND m.admission_position>action.approval_position)",
-        comptime rules.render(messageDeclinesApproval("action", null)),
-    );
-    try std.testing.expectEqualStrings(
-        "a.authorized=0 AND a.resolved_at=0 AND (t.outcome_code IS NULL OR a.background_position IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM admission m @index(admission_position) WHERE m.session_ref=a.session_ref AND m.source_kind IN (1,2) AND m.admission_position>a.approval_position)",
+        "a.authorized=0 AND a.resolved_at=0 AND (t.outcome_code IS NULL OR a.background_position IS NOT NULL) AND NOT (a.approval_position IS NOT NULL AND (" ++ latest ++ "1" ++ after ++ " OR " ++ latest ++ "2" ++ after ++ "))",
         comptime rules.render(externalDecisionEligible("a", "t")),
     );
 }
@@ -206,7 +211,7 @@ pub fn directStop(comptime action: []const u8) rules.Expr {
         "EXISTS(SELECT 1 FROM command direct_command @index(command_action) WHERE direct_command.action_id={action}.action_id AND direct_command.kind=9 AND direct_command.accepted=1 AND direct_command.resolution_position IS NULL))", .{ .action = action });
 }
 
-fn selectedBySessionStop(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
+pub fn selectedBySessionStop(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
     return rules.of("({cutoff} OR {turn})", .{
         .cutoff = cutoffStopped(action),
         .turn = turnStopped(rules.of("{action}.session_ref", .{ .action = action }), rules.of("{operation}.turn_id", .{ .operation = operation })),
@@ -445,9 +450,9 @@ pub fn readyDeclineSql(comptime session: []const u8) []const u8 {
         "JOIN turn active ON active.turn_id=operation.turn_id WHERE action.session_ref=" ++ session ++ " AND " ++ declined_sql ++ ")";
 }
 
-const declined_sql = "action.resolved_at=0 AND action.authorized=0 AND action.approval_position IS NOT NULL " ++
+const declined_sql = "action.resolved_at=0 AND action.authorized=0 " ++
     "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
-    "AND " ++ rules.render(messageDeclinesApproval("action", null));
+    "AND " ++ rules.render(messageDeclinesApproval("action"));
 
 fn MessageDeclinedAction(comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
@@ -1645,7 +1650,7 @@ const retired_action = rsql.Read(.{
     .sql = ready_facts_sql ++ "NULL AS timeout_override_ms " ++ ready_facts_from_sql ++
         "JOIN model_output_item tool_call ON tool_call.operation_id=action.parent_operation_id AND tool_call.call_ordinal=action.call_ordinal " ++ callOfferJoinsSql("operation") ++
         "WHERE action.action_id>?1 AND action.authorized=?2 AND " ++ action_read.unstarted("action") ++ " AND " ++ rules.render(eligible("action", "operation", "active")) ++
-        " AND (action.authorized=1 OR NOT " ++ rules.render(messageDeclinesApproval("action", "admission_position")) ++ ")" ++
+        " AND (action.authorized=1 OR NOT " ++ rules.render(messageDeclinesApproval("action")) ++ ")" ++
         " AND " ++ frozen_name_sql ++ " AND " ++ retired_sql ++ " ORDER BY action.action_id LIMIT 1",
     .Args = RetireOne.Input,
     .Row = ReadyFacts,
@@ -1933,7 +1938,18 @@ pub const McpInput = struct {
     pub const begin: ?rounds.At = null;
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.action_attempt;
-    pub const Bytes = struct { arena: std.mem.Allocator, arguments: []u8 = &.{}, schema: ?[]u8 = null, metadata: ?[]u8 = null, window: content_domain.ContentWindow = undefined };
+    pub const Bytes = struct {
+        arena: std.mem.Allocator,
+        arguments: []u8 = &.{},
+        schema: ?[]u8 = null,
+        metadata: ?[]u8 = null,
+        window: content_domain.ContentWindow = undefined,
+
+        fn buffer(bytes: *Bytes, previous: ?[]u8, reference: ContentReference) ![]u8 {
+            if (previous) |dest| if (dest.len == reference.length) return dest;
+            return bytes.arena.alloc(u8, @intCast(reference.length));
+        }
+    };
     facts: McpFacts,
     bytes: ?*Bytes = null,
     field: usize = 0,
@@ -1949,9 +1965,9 @@ pub const McpInput = struct {
         const out = t.facts.out;
         const specific = &out.runner.mcp;
         if (t.bytes) |bytes| {
-            bytes.arguments = try bytes.arena.alloc(u8, @intCast(out.arguments.length));
-            if (specific.input_schema) |schema| bytes.schema = try bytes.arena.alloc(u8, @intCast(schema.length));
-            if (specific.metadata) |meta| bytes.metadata = try bytes.arena.alloc(u8, @intCast(meta.length));
+            bytes.arguments = try bytes.buffer(bytes.arguments, out.arguments);
+            bytes.schema = if (specific.input_schema) |schema| try bytes.buffer(bytes.schema, schema) else null;
+            bytes.metadata = if (specific.metadata) |meta| try bytes.buffer(bytes.metadata, meta) else null;
             return t.nextWindow(r, bytes, false);
         }
         return .{ .done = {} };
@@ -1985,6 +2001,31 @@ pub const McpInput = struct {
         return .{ .done = {} };
     }
 };
+
+test "MCP input restarts reuse all three content buffers" {
+    var storage: [1024]u8 = undefined;
+    var room = std.heap.FixedBufferAllocator.init(&storage);
+    var bytes: McpInput.Bytes = .{ .arena = room.allocator() };
+    var out: ActionExecutionInput = undefined;
+    out.arguments = .{ .length = 23, .digest = @splat(0) };
+    out.runner = .{ .mcp = undefined };
+    out.runner.mcp.input_schema = .{ .length = 41, .digest = @splat(0) };
+    out.runner.mcp.metadata = .{ .length = 17, .digest = @splat(0) };
+    var baseline: ?usize = null;
+    for (0..4) |_| {
+        var input: McpInput = .{ .facts = .{ .binding = undefined, .out = &out, .ancestry = null }, .bytes = &bytes };
+        input.facts.proposal.arguments_content_id = 1;
+        var run: transition.Run(McpInput) = undefined;
+        run.core.raw = .{};
+        var round: transition.Round(McpInput) = .{ .core = &run.core };
+        try std.testing.expectEqual(McpInput.rounds.At.window, (try input.step(&round, .ancestor)).round);
+        try std.testing.expectEqual(23, run.core.raw.destination.?.len);
+        try std.testing.expectEqual(41, bytes.schema.?.len);
+        try std.testing.expectEqual(17, bytes.metadata.?.len);
+        if (baseline) |used| try std.testing.expectEqual(used, room.end_index);
+        baseline = room.end_index;
+    }
+}
 
 test "a pick misses only when the ready set picked it and its read found nothing" {
     const found: ?u8 = 1;

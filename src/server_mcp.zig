@@ -49,8 +49,7 @@ pub const Active = struct {
         switch (launch) {
             .started => return true,
             .handoff => |err| {
-                if (err != error.LaunchDeferred) return err;
-                self.attempt.wakeDispatch();
+                if (!self.attempt.retryLaunch(err)) return err;
                 return false;
             },
             .authority => |err| return err,
@@ -180,8 +179,7 @@ pub const Calls = struct {
                 .running => running.step(now, .observe),
             };
             if (outcome == .waiting and running.mayWrite()) {
-                active.dispatch(now, &outcome) catch |err| if (err == error.LaunchDeferred) {
-                    active.attempt.wakeDispatch();
+                active.dispatch(now, &outcome) catch |err| if (active.attempt.retryLaunch(err)) {
                     continue;
                 } else switch (result_fault.storeFailure(active.store.isFenced(), err)) {
                     .stopped => outcome = running.step(now, .stop),
@@ -504,11 +502,7 @@ pub const Home = struct {
             const now = nowMs(results.io);
             var outcome = running.step(now, .observe);
             if (outcome == .waiting and running.mayWrite()) {
-                active.dispatch(now, &outcome) catch |err| switch (err) {
-                    error.LaunchDeferred => {
-                        active.attempt.wakeDispatch();
-                        continue;
-                    },
+                active.dispatch(now, &outcome) catch |err| if (active.attempt.retryLaunch(err)) continue else switch (err) {
                     error.SupersededByControl => outcome = running.step(now, .stop),
                     else => return err,
                 };
@@ -684,7 +678,7 @@ pub const Home = struct {
     }
 
     fn serviceTasks(h: *Home, u: *store.LaneUnit, parts: action_attempt.Parts, results: tool_result.Results, checked: ?server_mcp_tasks.Tasks.Checked) !bool {
-        switch (h.calls.tasks.poll(parts, results, checked)) {
+        switch (h.calls.tasks.poll(parts, results, checked, parts.lifecycle.launchAllowed())) {
             .wait => return false,
             .progress => {},
             .check => |entry| {
@@ -887,7 +881,7 @@ fn mcpOutput(engine: store.testing.Engine) !void {
                 deferred: bool = false,
                 fn step(self: *@This()) !bool {
                     if (self.shared) |registry| {
-                        _ = try registry.serviceShared(nowMs(self.results.io));
+                        _ = try registry.serviceShared(nowMs(self.results.io), true);
                         if (self.servers.servers[0].link() != .connected) return false;
                     }
                     if (self.unit.idle() and !self.deferred and self.home.calls.entries.items.len != 0) {

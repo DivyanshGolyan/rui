@@ -31,6 +31,11 @@ pub fn Reply(comptime Capture: type) type {
             reply.* = .{ .capture = capture, .execution = execution };
         }
 
+        pub fn restartCurrent(reply: *@This()) !void {
+            try reply.capture.rewind();
+            reply.init(reply.capture, reply.execution);
+        }
+
         pub fn missing(reply: *@This(), profile: cli_value.ReportProfile) !void {
             try reply.envelope(profile);
             try reply.capture.append(missing_text);
