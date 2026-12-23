@@ -344,7 +344,7 @@ pub fn historyStatistics(storage: *Store, comptime freeze: bool) !void {
     defer mutex.unlock(std.testing.io);
     try use(storage);
     const options = if (freeze) " STATS_PERSISTENT=1, STATS_AUTO_RECALC=0" else " STATS_PERSISTENT=DEFAULT, STATS_AUTO_RECALC=DEFAULT";
-    inline for (.{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command" }) |table| try run("ALTER TABLE " ++ table ++ options);
+    inline for (.{ "model_call", "model_output_item", "admission", "turn", "conversation_entry", "command", "session_mail" }) |table| try run("ALTER TABLE " ++ table ++ options);
 }
 
 pub fn reopenPublications(storage: *Store) !void {

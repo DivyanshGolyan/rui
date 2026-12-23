@@ -738,6 +738,8 @@ const StatementRow = struct {
 };
 
 pub const Probe = if (@import("builtin").is_test) struct {
+    pub const statement_query = readiness;
+
     ids: [batch]change_ring.Id = undefined,
     found: [batch]Found = undefined,
     plain: Batch = undefined,
