@@ -37,18 +37,21 @@ PEER = ("Proof", "Causal", "OnlyActivity", "Once", "PairOrder", "OrdinaryInput")
 HOST_LINK = HERE / "host_link" / "HostLink.tla"
 COHORT = HERE / "cohort_group" / "CohortGroup.tla"
 RECOVERY = HERE / "mysql_lanes" / "LaneRecovery.tla"
+REPLAY = RECOVERY.with_name("LaneReplay.tla")
 LANES = HERE / "mysql_lanes" / "MysqlLanes.tla"
 DELIVERY = ("DeliveredAtMostOnce", "ResolvedOnce", "CreditsHeld")
 SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "NoGapInSavedWork", "OnlyLatestOwnerWrites")
 
 RECOVERY_RULES = (
     "LaunchAfterProof", "ToolAfterProof", "ReplyAfterProof", "AcknowledgedSaved", "PermitOnce",
-    "CurrentAtLaunch", "NoAmbiguousReplay", "KeepLiveWork", "AllLossesCovered", "GroupLimit",
+    "CurrentAtLaunch", "NoAmbiguousReplay", "KeepLiveWork", "FreshTicket", "AllLossesCovered", "GroupLimit",
 )
 
 CHECKS = (
     ("mysql lanes, independent recovery", RECOVERY, "Recovery.cfg", RECOVERY_RULES, ()),
     ("mysql lanes, full group", RECOVERY, "FullGroup.cfg", RECOVERY_RULES, ()),
+    ("mysql lanes, replay suffix", REPLAY, "Replay.cfg",
+     ("KnownHolder", "PrefixSettled", "ReplayUnsaved", "ProofBeforeDone"), ()),
     ("mysql ownership, exact lock", OWNERSHIP, "ExactLock.cfg",
      SAFETY + ("NotSavedMeansNotSaved", "RefusedMeansNotSaved", "RerunOnlyUnsaved"), ()),
     ("mysql ownership, advisory lock", OWNERSHIP, "AdvisoryLock.cfg",
@@ -57,8 +60,9 @@ CHECKS = (
      DELIVERY + ("StopWins",), ()),
     *((f"Session delivery, {case}", SESSION, case + ".cfg", PEER + DELIVERY + ("StopWins",), ())
       for case in ("Local", "Relay", "Siblings", "Twice", "Close", "Orphan", "Import", "Archive")),
-    ("background delivery, app calls", BACKGROUND, "AppCalls.cfg",
-     DELIVERY + ("StopWins", "ClaimedOnce", "NoLiveCutOff"), ()),
+    *((f"background delivery, {case}", BACKGROUND, config,
+       DELIVERY + ("StopWins", "ClaimedOnce", "NoLiveCutOff"), ())
+      for case, config in (("app calls", "AppCalls.cfg"), ("an app call unsafe to replay", "UnsafeApp.cfg"))),
     ("host link, every change read", HOST_LINK, "HostLink.cfg",
      ("TypeOK", "NoStrandedRead", "NoForgottenChange"), ()),
     ("host link, every change read after catching up", HOST_LINK, "HostLinkCaughtUp.cfg",
@@ -74,6 +78,10 @@ CHECKS = (
 )
 
 MUTATIONS = (
+    (RECOVERY, "SeekSiblingProof", "Recovery.cfg", "SiblingProof"),
+    (RECOVERY, "BreakTicket", "Recovery.cfg", "FreshTicket"),
+    (RECOVERY, "BreakFence", "FullGroup.cfg", "AllLossesCovered"),
+    (RECOVERY, "BreakWake", "Recovery.cfg", "AllLossesCovered"),
     (RECOVERY, "BreakLaunch", "Recovery.cfg", "LaunchAfterProof"),
     (RECOVERY, "BreakTool", "Recovery.cfg", "ToolAfterProof"),
     (RECOVERY, "BreakReply", "Recovery.cfg", "ReplyAfterProof"),
@@ -87,6 +95,12 @@ MUTATIONS = (
     (RECOVERY, "BreakHandoff", "Recovery.cfg", "StartAllowed"),
     (RECOVERY, "BreakLimit", "FullGroup.cfg", "GroupLimit"),
     (RECOVERY, "BreakProgress", "Recovery.cfg", "a temporal property"),
+    (REPLAY, "BreakHolder", "Replay.cfg", "KnownHolder"),
+    (REPLAY, "BreakPrefix", "Replay.cfg", "PrefixSettled"),
+    (REPLAY, "BreakReload", "Replay.cfg", "RetryReload"),
+    (REPLAY, "BreakDiscard", "Replay.cfg", "TicketFinal"),
+    (REPLAY, "BreakProof", "Replay.cfg", "ProofBeforeDone"),
+    (REPLAY, "BreakDrain", "Replay.cfg", "StopSafe"),
     (OWNERSHIP, "BreakFenceEpoch", "AdvisoryLock.cfg", "OnlyLatestOwnerWrites"),
     (OWNERSHIP, "BreakLockWait", "ExactLock.cfg", "RerunOnlyUnsaved"),
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
@@ -102,9 +116,11 @@ MUTATIONS = (
     (SESSION, "BreakQuiet", "Close.cfg", "OnlyActivity"),
     (SESSION, "BreakWake", "Close.cfg", "OrdinaryInput"),
     (SESSION, "BreakProof", "Archive.cfg", "Proof"),
+    (SESSION, "BreakCustody", "Archive.cfg", "a temporal property"),
     (BACKGROUND, "BreakResolvedGuard", "Pr1550.cfg", "ResolvedOnce"),
     (BACKGROUND, "BreakClaimOnce", "AppCalls.cfg", "ClaimedOnce"),
     (BACKGROUND, "BreakOpenLineCheck", "AppCalls.cfg", "NoLiveCutOff"),
+    (BACKGROUND, "BreakReplaySafe", "UnsafeApp.cfg", "ClaimedOnce"),
     (HOST_LINK, "BreakForgetDuringRead", "HostLinkCaughtUp.cfg", "NoForgottenChange"),
     (HOST_LINK, "BreakSupersedeOnChanged", "HostLinkCaughtUp.cfg", "a temporal property"),
     (HOST_LINK, "BreakStoreReprobe", "HostLinkCaughtUp.cfg", "a temporal property"),

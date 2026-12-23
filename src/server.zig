@@ -1254,7 +1254,7 @@ fn serveOpened(
     defer for (intake_wake) |fd| {
         _ = std.c.close(fd);
     };
-    var lifecycle: server_host.Lifecycle = .initServing(io, lease, settings.execution.paused.value, intake_wake, storage.redoFlag());
+    var lifecycle: server_host.Lifecycle = .initServing(io, lease, settings.execution.paused.value, intake_wake, storage.launchGate());
     var probes: server_host.Probes = .init(io, hooks);
     var execution_state: execution_owner.Execution = undefined;
     var allowance_diagnostic: server_host.AllowanceDiagnostic = .{};
@@ -3399,7 +3399,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
         var used: usize = 0;
 
         fn delete(userdata: ?*anyopaque, dir: std.Io.Dir, path: []const u8) std.Io.Dir.DeleteFileError!void {
-            if (fence_on_delete) storage.fenced.store(true, .release);
+            if (fence_on_delete) store_module.fenceForTesting(storage, error.StoreFenced);
             return std.testing.io.vtable.dirDeleteFile(userdata, dir, path);
         }
 
@@ -3432,7 +3432,7 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     var storage: store_module.Store = undefined;
                     try storage.initKindForTesting(io, if (mysql) .mysql else .sqlite);
                     defer storage.deinitKindForTesting();
-                    storage.fenced.store(early, .release);
+                    if (early) store_module.fenceForTesting(&storage, error.StoreFenced);
                     Probe.storage = &storage;
                     Probe.fence_on_delete = late;
                     Probe.used = 0;

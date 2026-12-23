@@ -163,45 +163,103 @@ pub fn closeOwned(conn: *wire.Connection) void {
     conn.close();
 }
 
-pub const Reclaimed = struct { epoch: u64, commit_seq: u64, connection_id: u64 };
+const Owner = @import("mysql_commit.zig").Owner;
 
-pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2 * schema.store_id_bytes]u8, lane: Lane, epoch: u64, old_connection_id: u64) !Reclaimed {
-    errdefer {
-        releaseLock(conn);
-        conn.disconnect();
-    }
-    conn.useSettings(session_settings);
-    var w = conn.batch();
-    try w.writeAll(facts_sql ++ ";SELECT IS_USED_LOCK(");
-    try lockName(w, database, lane);
-    try w.writeAll(");SELECT epoch,store_id FROM store WHERE slot=1");
-    try conn.sendBatch();
-    const facts = try one(FactsRow, conn);
-    const holder = try one(struct { id: ?u64 }, conn);
-    const before = try one(struct { epoch: u64, store_id: Bounded(2 * schema.store_id_bytes) }, conn);
-    if (!facts.database.eql(database) or !std.mem.eql(u8, before.store_id.slice(), store_id)) return error.WrongStoreIdentity;
-    if (refusal(&facts)) |failure| return failure;
-    if (before.epoch != epoch) return error.OwnershipLost;
-    if (holder.id) |session| {
-        if (session != old_connection_id) return error.StoreLocked;
-        try conn.batch().print("KILL {d}", .{old_connection_id});
-        try conn.sendBatch();
-        switch (try conn.next()) {
-            .ok, .err => {},
-            else => return error.ProtocolViolation,
+pub const Reclaim = struct {
+    database: []const u8,
+    store_id: *const [2 * schema.store_id_bytes]u8,
+    lane: Lane,
+    epoch: u64,
+    predecessor: *u64,
+    candidate: u64 = undefined,
+    round: enum { inspect, exclude, verify, acquire } = .inspect,
+    waited_ms: u32 = 0,
+
+    pub fn write(self: Reclaim, conn: *wire.Connection) !void {
+        if (self.round == .inspect) conn.useSettings(session_settings);
+        const w = conn.batch();
+        switch (self.round) {
+            .inspect => {
+                try w.writeAll(facts_sql ++ ";SELECT IS_USED_LOCK(");
+                try lockName(w, self.database, self.lane);
+                try w.writeAll(");SELECT epoch,store_id FROM store WHERE slot=1");
+            },
+            .exclude, .verify => {
+                if (self.round == .exclude) try w.print("KILL {d};", .{self.predecessor.*});
+                try w.writeAll("SELECT IS_USED_LOCK(");
+                try lockName(w, self.database, self.lane);
+                try w.writeByte(')');
+            },
+            .acquire => {
+                try w.writeAll("SELECT GET_LOCK(");
+                try lockName(w, self.database, self.lane);
+                try w.print(",{d});SELECT s.store_id,s.epoch,l.commit_seq FROM store s JOIN store_lane l ON l.lane={d} WHERE s.slot=1", .{ reclaim_lock_wait_s, self.lane });
+            },
         }
     }
-    w = conn.batch();
-    try w.writeAll("SELECT @@max_allowed_packet,CONNECTION_ID(),GET_LOCK(");
-    try lockName(w, database, lane);
-    try w.print(",{d});" ++ lane_owner_sql ++ "{d} WHERE s.slot=1", .{ reclaim_lock_wait_s, lane });
-    try conn.sendBatch();
-    const lock = try one(struct { max_allowed_packet: u64, connection_id: u64, acquired: ?u64 }, conn);
-    const owner = try one(struct { epoch: u64, commit_seq: u64 }, conn);
-    if (policy.lockRefusal(lock.acquired)) |failure| return failure;
-    conn.limitBatch(lock.max_allowed_packet);
-    return .{ .epoch = owner.epoch, .commit_seq = owner.commit_seq, .connection_id = lock.connection_id };
-}
+
+    pub fn receive(self: *Reclaim, conn: *wire.Connection) !?Owner {
+        switch (self.round) {
+            .inspect => {
+                const facts = try one(FactsRow, conn);
+                const holder = try one(struct { id: ?u64 }, conn);
+                const before = try one(struct { epoch: u64, store_id: Bounded(2 * schema.store_id_bytes) }, conn);
+                if (!facts.database.eql(self.database) or !before.store_id.eql(self.store_id)) return error.WrongStoreIdentity;
+                if (refusal(&facts)) |failure| return failure;
+                if (before.epoch != self.epoch) return error.OwnershipLost;
+                conn.limitBatch(facts.max_allowed_packet);
+                self.candidate = facts.connection_id;
+                try self.inspectHolder(holder.id);
+            },
+            .exclude, .verify => {
+                if (self.round == .exclude) switch (try conn.next()) {
+                    .ok => {},
+                    .err => |err| {
+                        if (err.code != 1094) return serverError(err.code);
+                        try self.inspectHolder(self.predecessor.*);
+                        return null;
+                    },
+                    else => return error.ProtocolViolation,
+                };
+                const holder = try one(struct { id: ?u64 }, conn);
+                try self.inspectHolder(holder.id);
+            },
+            .acquire => {
+                const lock = try one(struct { acquired: ?u64 }, conn);
+                const owner = try one(struct { store_id: Bounded(2 * schema.store_id_bytes), epoch: u64, commit_seq: u64 }, conn);
+                if (policy.lockRefusal(lock.acquired)) |failure| return failure;
+                if (!owner.store_id.eql(self.store_id)) return error.WrongStoreIdentity;
+                return .{ .epoch = owner.epoch, .commit_seq = owner.commit_seq };
+            },
+        }
+        return null;
+    }
+
+    fn inspectHolder(self: *Reclaim, holder: ?u64) !void {
+        if (holder) |session| {
+            if (session != self.predecessor.*) return error.StoreLocked;
+            self.round = switch (self.round) {
+                .inspect => .exclude,
+                .exclude => .verify,
+                .verify => if (self.waited_ms < release_limit_ms) .verify else return error.PredecessorPending,
+                .acquire => unreachable,
+            };
+        } else {
+            self.predecessor.* = self.candidate;
+            self.round = .acquire;
+        }
+    }
+
+    pub fn releaseWait(self: *Reclaim) ?u32 {
+        if (self.round != .verify) return null;
+        const delay = std.math.clamp(self.waited_ms, first_release_check_ms, release_limit_ms - self.waited_ms);
+        self.waited_ms += delay;
+        return delay;
+    }
+};
+
+const first_release_check_ms = 4;
+const release_limit_ms = 1024;
 
 const reclaim_lock_wait_s = 10;
 
@@ -288,4 +346,26 @@ test "L1 L10 lane lock names differ between lane 0 and lane 1" {
     try lockName(&first.writer, "rui_test", 0);
     try lockName(&second.writer, "rui_test", 1);
     try std.testing.expect(!std.mem.eql(u8, first.written(), second.written()));
+}
+
+test "reclaim remembers the possible lock owner across a lost GET_LOCK reply" {
+    var predecessor: u64 = 1;
+    var request: Reclaim = .{ .database = "db", .store_id = undefined, .lane = 1, .epoch = 4, .predecessor = &predecessor, .candidate = 2 };
+    try request.inspectHolder(null);
+    try std.testing.expectEqual(2, predecessor);
+    request.round = .inspect;
+    request.candidate = 3;
+    try std.testing.expectError(error.StoreLocked, request.inspectHolder(1));
+    try request.inspectHolder(2);
+    try request.inspectHolder(2);
+    try std.testing.expect(request.round == .verify);
+    try std.testing.expectError(error.StoreLocked, request.inspectHolder(4));
+    for ([_]u32{ 4, 4, 8, 16, 32, 64, 128, 256, 512 }) |delay| {
+        try request.inspectHolder(2);
+        try std.testing.expectEqual(delay, request.releaseWait());
+    }
+    try std.testing.expectError(error.PredecessorPending, request.inspectHolder(2));
+    try std.testing.expectEqual(2, predecessor);
+    try request.inspectHolder(null);
+    try std.testing.expectEqual(3, predecessor);
 }

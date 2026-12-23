@@ -561,7 +561,7 @@ test "a refused Message leaves the configuration its Session already had" {
     }.run);
 }
 
-test "ADM-31 Message replay damages its Session when stored content disagrees with the accepted input" {
+test "ADM-31 Message replay answers SessionDamaged without fencing when stored content disagrees with the accepted input" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const corruptions = [_]enum { form, private, digest }{ .form, .private, .digest };
@@ -1598,7 +1598,7 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
     }.run);
 }
 
-test "creation receipt rejects mismatched revision identity and malformed tool sets" {
+test "creation receipt answers SessionDamaged without fencing for a mismatched revision identity or malformed tool sets" {
     try store_testing.forEachEngine(struct {
         const Damage = enum { revision_key, configured_missing, loaded_missing, configured_count, loaded_count, duplicate_name, configured_dangling, loaded_dangling, configured_ordinal, loaded_ordinal };
         fn run(case: *store_testing.Case) !void {
@@ -1661,11 +1661,11 @@ test "creation receipt rejects mismatched revision identity and malformed tool s
                     }
                     var failed_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
                     if (as_message) {
-                        try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &failed_receipt, .{}) == .infrastructure_failure);
+                        try std.testing.expect(storage.submitMessageWithModelInto(&message, null, &failed_receipt, .{}) == .session_damaged);
                     } else {
-                        try std.testing.expect((try storage.configureInto(&create, &failed_receipt, .{})) == .infrastructure_failure);
+                        try std.testing.expect((try storage.configureInto(&create, &failed_receipt, .{})) == .session_damaged);
                     }
-                    try std.testing.expect(storage.isFenced());
+                    try std.testing.expect(!storage.isFenced());
                 }
             }
         }

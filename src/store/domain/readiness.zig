@@ -74,7 +74,7 @@ fn readOpen(reader: anytype, visitor: anytype) void {
 }
 
 const action_stops_selected = "selecting.command_key IS NOT NULL AS selected," ++ rules.render(action_domain.directStop("action")) ++ " AS direct";
-const action_stops_joins = "LEFT JOIN command selecting ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
+const action_stops_joins = "LEFT JOIN command selecting @index(command_stop_turn) ON selecting.session_ref=action.session_ref AND selecting.selected_turn_id=operation.turn_id ";
 
 const unstarted_calls = rsql.Read(.{
     .loop_debt = true,
@@ -335,6 +335,7 @@ pub const Ready = struct {
     rebuilds: u64 = 0,
     covered: ?change_ring.Touched = null,
     held: bool = false,
+    dropped: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
 
     const allocator = if (@import("builtin").is_test) std.testing.allocator else std.heap.smp_allocator;
 
@@ -421,6 +422,7 @@ pub const Ready = struct {
         ready.through = null;
         ready.covered = null;
         ready.held = false;
+        if (@import("builtin").is_test) ready.dropped = false;
     }
 
     pub fn entering(ready: *Ready) void {

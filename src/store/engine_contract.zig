@@ -698,7 +698,8 @@ test "MySQL queued Bash plans keep readiness probes separate and seek the latest
     attempts.add(.{ .id = 0, .action_id = seed.actions[0], .parent_operation_id = 1, .session = seed.sessions[0] });
     const stops = try mt.planStatement(&seed.storage, Stops, .{attempts.args().rows}, &buffer);
     errdefer std.debug.print("Bash stop plan:\n{s}", .{stops});
-    try std.testing.expectEqual(2, std.mem.count(u8, stops, "Index lookup on source_stop using command_stop_position (session_ref="));
+    for ([_][]const u8{ "Index range scan on cutoff", "command_stop_turn" }) |probe|
+        try std.testing.expect(std.mem.indexOf(u8, stops, probe) != null);
 }
 
 test "Bash cohort oracle compares ordered pairs with serial admission" {
@@ -2361,10 +2362,10 @@ fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void
         try std.testing.expect(store_core.untouchedForTesting(storage.testingLane()) == null);
     }
     try std.testing.expectEqual(generation + 1, storage.commit_generation.load(.acquire));
-    var out: [1]change_ring.Id = undefined;
     const changes = storage.lockChanges();
     defer storage.unlockChanges();
-    try std.testing.expectEqualStrings(session, &changes.changed(generation, generation + 1, null, null, &out).?[0]);
+    var entries = changes.walk(generation).entries;
+    try std.testing.expectEqualStrings(session, &entries.next().?.session);
 }
 
 fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void {
@@ -3953,9 +3954,9 @@ test "SH-205 plan fits the Store scratch reservation" {
     const Model = @import("domain/model_admission.zig").AdmitModel;
     const Admission = transition.Plan(Model);
     try std.testing.expectEqual(104, @sizeOf(Model.Context));
-    try std.testing.expectEqual(7936, @sizeOf(Admission));
-    try std.testing.expectEqual(10738, Admission.groupBytes(2));
-    try std.testing.expectEqual(85806, Admission.groupBytes(transition.cohort_max));
+    try std.testing.expectEqual(7792, @sizeOf(Admission));
+    try std.testing.expectEqual(10448, Admission.groupBytes(2));
+    try std.testing.expectEqual(83486, Admission.groupBytes(transition.cohort_max));
     try std.testing.expectEqual(6768, @sizeOf(transition.Plan(action_domain.AdmitNextBash)));
     try std.testing.expectEqual(2320, @sizeOf(transition.Plan(TestingCohortDating)));
 }

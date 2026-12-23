@@ -9,6 +9,8 @@ const tool_result = @import("tool_result.zig");
 const action_publication = @import("action_publication.zig");
 const TurnAdmission = @import("execution_turn.zig").Admission;
 
+pub const launchDeferred = server_host.Lifecycle.launchDeferred;
+
 pub const Parts = struct {
     store: *store.Store,
     lifecycle: *server_host.Lifecycle,
@@ -142,7 +144,7 @@ pub fn attachSettled(parts: Parts, token: execution.CustodyToken, labels: Labels
 fn attach(parts: Parts, token: execution.CustodyToken, labels: Labels, admitted: anytype) Admission {
     return attachResult(parts, token, labels, admitted catch |err| {
         parts.custody.releaseUnused(token) catch unreachable;
-        parts.lifecycle.fenceDispatch(labels.admission, err);
+        parts.lifecycle.storeFailure(parts.store, labels.admission, err);
         return .{ .declined = .refused };
     });
 }
@@ -171,13 +173,13 @@ pub const Attempt = struct {
 
     const Stage = enum { admitted, opened, began };
 
-    pub fn wakeDispatch(self: *const Attempt) void {
-        self.parts.lifecycle.wakeDispatch();
+    pub fn retryLaunch(self: *const Attempt, err: anyerror) bool {
+        return self.parts.lifecycle.retryLaunch(err);
     }
 
     pub fn stopped(self: *Attempt) Stop {
         const control = self.parts.store.actionSupersededByStop(self.binding) catch |err| {
-            self.parts.lifecycle.fenceDispatch(self.labels.stop, err);
+            self.parts.lifecycle.storeFailure(self.parts.store, self.labels.stop, err);
             return .fenced;
         };
         return if (control) |value| .{ .stopped = value } else .running;
@@ -189,9 +191,9 @@ pub const Attempt = struct {
 
     pub fn launchDurable(self: *Attempt, comptime start: Start, now: std.Io.Clock.Timestamp, ticket: ?store.Ticket, context: anytype, comptime begin: anytype) Launch {
         const independent_home = self.parts.store.independentHome(&self.binding.session);
-        if (independent_home and !self.parts.store.bindTo(&self.binding.session).available()) return .{ .handoff = error.LaunchDeferred };
         if (independent_home) self.parts.lifecycle.tryLaunch() catch |err| return .{ .handoff = err };
         defer if (independent_home) self.parts.lifecycle.endLaunch();
+        if (independent_home and !self.parts.store.bindTo(&self.binding.session).available()) return .{ .handoff = error.LaunchDeferred };
         self.parts.store.withActionStart(self.binding, ticket, self.admission, start == .channel, .{ .attempt = self, .context = context, .now = now, .held = independent_home }, struct {
             fn handoff(handoff_context: anytype, watch: store.MessageCutoff) !void {
                 const attempt = handoff_context.attempt;
@@ -265,7 +267,7 @@ pub const Held = struct {
 
     pub fn stopped(self: *Held) Stop {
         const control = self.parts.store.actionSupersededByStop(self.binding) catch |err| {
-            self.parts.lifecycle.fenceDispatch(self.labels.stop, err);
+            self.parts.lifecycle.storeFailure(self.parts.store, self.labels.stop, err);
             return .fenced;
         };
         return if (control) |value| .{ .stopped = value } else .running;
@@ -302,10 +304,10 @@ fn deliver(parts: Parts, binding: store.ActionAttemptBinding, custody: ?executio
 }
 
 fn fenceAt(parts: Parts, phase: []const u8, fault: result_fault.Failure) Delivered {
-    const err = switch (fault) {
-        inline else => |value| value,
-    };
-    parts.lifecycle.fenceDispatch(phase, err);
+    switch (fault) {
+        .store => |err| parts.lifecycle.storeFailure(parts.store, phase, err),
+        .source, .capture => |err| parts.lifecycle.fenceDispatch(phase, err),
+    }
     return .fenced;
 }
 

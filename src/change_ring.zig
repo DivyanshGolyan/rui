@@ -323,22 +323,17 @@ pub const Ring = struct {
         return named;
     }
 
-    pub fn changed(self: *const Ring, since: u64, through: u64, workspace: ?u64, after: ?*const Id, out: []Id) ?[]Id {
-        if (self.walk(since) == .forgotten) return null;
+    pub fn copyChanged(self: *const Ring, since: u64, through: u64, workspace: ?u64, out: *[capacity]Id) ?[]Id {
+        var entries = switch (self.walk(since)) {
+            .forgotten => return null,
+            .entries => |entries| entries,
+        };
         var count: usize = 0;
-        for (self.generations[0..self.len], self.sessions[0..self.len], self.workspaces[0..self.len]) |generation, *id, entry_workspace| {
-            if (generation <= since or generation > through) continue;
-            if (workspace) |key| if (entry_workspace != key) continue;
-            if (after) |previous| if (std.mem.order(u8, id, previous) != .gt) continue;
-            if (count == out.len and std.mem.order(u8, id, &out[count - 1]) != .lt) continue;
-            var index: usize = 0;
-            while (index < count and std.mem.order(u8, &out[index], id) == .lt) index += 1;
-            if (index < count and std.mem.eql(u8, &out[index], id)) continue;
-            const kept = @min(count, out.len - 1);
-            var move = kept;
-            while (move > index) : (move -= 1) out[move] = out[move - 1];
-            out[index] = id.*;
-            count = kept + 1;
+        while (entries.next()) |entry| {
+            if (entry.generation > through) continue;
+            if (workspace) |key| if (self.workspaces[entries.index] != key) continue;
+            out[count] = entry.session;
+            count += 1;
         }
         return out[0..count];
     }
@@ -436,38 +431,19 @@ fn recordMessages(ring: *Ring, generation: u64, workspace: u64, ids: []const []c
     ring.record(generation, &touched, null);
 }
 
-test "a ring names each Session changed since a generation once, in ID order" {
+test "a ring copies retained changes within the requested generations and workspace" {
     var ring: Ring = .{};
     recordAll(&ring, 1, 1, &.{"k7m2qx"});
     recordAll(&ring, 2, 2, &.{"a00000"});
     recordAll(&ring, 2, 1, &.{"k7m2qx"});
     recordAll(&ring, 3, 1, &.{"zzzzzz"});
-    var out: [8]Id = undefined;
-    const all = ring.changed(0, 3, null, null, &out).?;
-    try std.testing.expectEqual(@as(usize, 3), all.len);
-    try std.testing.expectEqualStrings("a00000", &all[0]);
-    try std.testing.expectEqualStrings("k7m2qx", &all[1]);
-    try std.testing.expectEqualStrings("zzzzzz", &all[2]);
-    const middle = ring.changed(1, 2, null, null, &out).?;
-    try std.testing.expectEqual(@as(usize, 2), middle.len);
-    try std.testing.expectEqualStrings("a00000", &middle[0]);
-    try std.testing.expectEqual(@as(usize, 0), ring.changed(3, 3, null, null, &out).?.len);
-    const scoped = ring.changed(0, 3, 1, null, &out).?;
-    try std.testing.expectEqual(@as(usize, 2), scoped.len);
-    try std.testing.expectEqualStrings("k7m2qx", &scoped[0]);
-    try std.testing.expectEqualStrings("a00000", &ring.changed(0, 3, 2, null, &out).?[0]);
-    try std.testing.expectEqual(@as(usize, 0), ring.changed(0, 3, 3, null, &out).?.len);
-    var two: [2]Id = undefined;
-    const first = ring.changed(0, 3, null, null, &two).?;
-    try std.testing.expectEqualStrings("k7m2qx", &first[1]);
-    const rest = ring.changed(0, 3, null, &first[1], &two).?;
-    try std.testing.expectEqual(@as(usize, 1), rest.len);
-    try std.testing.expectEqualStrings("zzzzzz", &rest[0]);
-    var late: Ring = .{};
-    recordAll(&late, 1, 1, &.{ "zzzzzz", "yyyyyy", "a00000" });
-    const smallest = late.changed(0, 1, null, null, &two).?;
-    try std.testing.expectEqualStrings("a00000", &smallest[0]);
-    try std.testing.expectEqualStrings("yyyyyy", &smallest[1]);
+    var out: [capacity]Id = undefined;
+    try std.testing.expectEqualSlices(Id, &.{ "zzzzzz".*, "k7m2qx".*, "a00000".*, "k7m2qx".* }, ring.copyChanged(0, 3, null, &out).?);
+    try std.testing.expectEqualSlices(Id, &.{ "k7m2qx".*, "a00000".* }, ring.copyChanged(1, 2, null, &out).?);
+    try std.testing.expectEqualSlices(Id, &.{}, ring.copyChanged(3, 3, null, &out).?);
+    try std.testing.expectEqualSlices(Id, &.{ "zzzzzz".*, "k7m2qx".*, "k7m2qx".* }, ring.copyChanged(0, 3, 1, &out).?);
+    try std.testing.expectEqualSlices(Id, &.{"a00000".*}, ring.copyChanged(0, 3, 2, &out).?);
+    try std.testing.expectEqualSlices(Id, &.{}, ring.copyChanged(0, 3, 3, &out).?);
 }
 
 test "an overwritten change stops the ring covering earlier generations" {
@@ -481,10 +457,10 @@ test "an overwritten change stops the ring covering earlier generations" {
     recordAll(&ring, capacity + 1, 1, &.{"k7m2qx"});
     try std.testing.expect(ring.walk(0) == .forgotten);
     try std.testing.expect(ring.walk(1) != .forgotten);
-    var out: [16]Id = undefined;
-    const named = ring.changed(capacity - 1, capacity + 1, null, null, &out).?;
+    var out: [capacity]Id = undefined;
+    const named = ring.copyChanged(capacity - 1, capacity + 1, null, &out).?;
     try std.testing.expectEqual(@as(usize, 2), named.len);
-    try std.testing.expect(ring.changed(0, capacity + 1, null, null, &out) == null);
+    try std.testing.expect(ring.copyChanged(0, capacity + 1, null, &out) == null);
 }
 
 test "a rolled-back commit touches everything, whatever it touched before" {

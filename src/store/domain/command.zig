@@ -65,8 +65,13 @@ const TurnOutcome = turn_domain.TurnOutcome;
 const failure_report = @import("../../failure_report.zig");
 
 pub fn newestStopCutoff(comptime session: rules.Expr) rules.Expr {
-    return rules.of("(SELECT admission_cutoff FROM command WHERE session_ref={session} ORDER BY admission_cutoff DESC LIMIT 1)", .{ .session = session });
+    return rules.of("(SELECT admission_cutoff FROM command @index(command_stop_exclusion) WHERE session_ref={session} ORDER BY session_ref DESC,admission_cutoff DESC LIMIT 1)", .{ .session = session });
 }
+
+pub fn admissionAfterStop(comptime session: rules.Expr, comptime admission: rules.Expr) rules.Expr {
+    return rules.of("{admission}>coalesce({cutoff},0)", .{ .cutoff = newestStopCutoff(session), .admission = admission });
+}
+
 const newest_stop_cutoff_rendered = rules.render(newestStopCutoff(rules.of("?1", .{})));
 pub const session_stop_cutoff_sql = newest_stop_cutoff_rendered[1 .. newest_stop_cutoff_rendered.len - 1];
 pub fn pendingMessageCountSql(comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
@@ -2251,7 +2256,7 @@ pub const stop_target = rsql.Read(.{
         "(SELECT count(*) FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.unstarted("") ++ ") AS cancellable," ++
         "EXISTS(SELECT 1 FROM action_operation @index(action_operation_open) WHERE resolved_at=0 AND session_ref=?1 AND " ++ action_read.inFlight("") ++ ") AS in_flight," ++
         "session.birth_id," ++ child_domain.Children.countSql("session.session_ref", "session.birth_id") ++ " AS child_count " ++
-        "FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
+        "FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct {
         session: rsql.SessionHead,
@@ -2747,7 +2752,7 @@ const pin_request = rsql.Read(.{
 
 pub fn latestTurnFromSql(comptime session: []const u8) []const u8 {
     return "FROM turn t @index(turn_session_latest) LEFT JOIN model_call o ON o.operation_id=t.operation_id " ++
-        "WHERE t.session_ref=" ++ session ++ " AND @same(o.operation_id,t.operation_id) ORDER BY t.turn_id DESC LIMIT 1";
+        "WHERE t.session_ref=" ++ session ++ " AND @same(o.operation_id,t.operation_id) ORDER BY t.session_ref,t.turn_id DESC LIMIT 1";
 }
 
 pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) []const u8 {
@@ -2759,13 +2764,13 @@ pub fn retryOfferSql(comptime turn: []const u8, comptime operation: []const u8) 
         o ++ "resolution_code=" ++ t ++ "outcome_code OR (" ++ o ++ "resolution_code='context_overflow' AND " ++ t ++ "outcome_code='ResourceExceeded')) " ++
         "AND EXISTS(SELECT 1 FROM session target WHERE target.session_ref=" ++ session ++ " AND target.archive_seq IS NULL AND target.obligation_since IS NULL AND @served(target.provider)) " ++
         "AND EXISTS(SELECT 1 FROM conversation_entry entry @index(conversation_entry_activity_user) WHERE entry.session_ref=" ++ session ++ " AND entry.entry_kind=1) " ++
-        "AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of(session, .{}), rules.of("source_stop.admission_cutoff>=" ++ t ++ "first_admission_id", .{}))) ++
+        "AND " ++ rules.render(admissionAfterStop(rules.of(session, .{}), rules.of(t ++ "first_admission_id", .{}))) ++
         " AND NOT " ++ @import("session_obligation.zig").backgroundSql(session) ++
         " AND NOT EXISTS(SELECT 1 FROM admission retried WHERE retried.retry_turn_id=" ++ t ++ "turn_id) THEN " ++ t ++ "turn_id END";
 }
 
 const retry_target = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
+    .sql = "SELECT " ++ rsql.session_head_columns ++ ",(SELECT " ++ retryOfferSql("t", "o") ++ " " ++ latestTurnFromSql("s.session_ref") ++ ") AS retry_offer FROM session s LEFT JOIN session_state s_state ON s_state.session_ref=s.session_ref WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
     .Row = struct { session: rsql.SessionHead, retry_offer: ?rsql.Positive },
     .cardinality = .optional,
@@ -2802,12 +2807,14 @@ pub fn SaveSessionControl(comptime kind: cli_value.CommandKind) type {
         pub const rounds = transition.rounds(.{ .saved = .{.always}, .facts = .{.branch} });
         pub const round_budget = 2;
         pub const commit: transition.Commit = .transaction;
+        pub fn fromClient(_: *const Self) bool {
+            return true;
+        }
         pub fn owner(t: *const Self) transition.Owner {
             return transition.ownerOf(t.input.command.session.slice());
         }
         pub const begin: ?rounds.At = .saved;
         pub const Input = struct { command: *const Request };
-        pub const damageOwner = owner;
         pub const Result = spec.Reply;
         pub const Ordinary = store_core.Ordinary.none;
         pub const Guards = error{};
@@ -2935,7 +2942,7 @@ const selected_model = rsql.Read(.{
 const target_session = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT " ++ rsql.sessionHeadColumnsOf("session") ++ ",@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state," ++
-        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2)",
+        history_import_domain.importingSql("session.session_ref") ++ " AS importing FROM session LEFT JOIN session_state session_state ON session_state.session_ref=session.session_ref WHERE session.session_ref=?1 AND (?2 IS NULL OR session.birth_id=?2)",
     .Args = struct { session: []const u8, birth: ?u64 = null },
     .Row = struct { session: rsql.SessionHead, served: bool, archive_state: session_archive.State, importing: bool },
     .cardinality = .optional,
@@ -2967,14 +2974,14 @@ const interruption_operation = rsql.Read(.{
 });
 
 pub fn pendingAdmissionAfterStop(comptime session: rules.Expr) rules.Expr {
-    return rules.of("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0) LIMIT 1) IS NOT NULL", .{ .session = session, .cutoff = newestStopCutoff(session) });
+    return rules.of("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref={session} AND turn_id IS NULL AND {after_stop} LIMIT 1) IS NOT NULL", .{ .session = session, .after_stop = admissionAfterStop(session, rules.of("admission_id", .{})) });
 }
 
 test "stop cutoff and pending-after-stop rules render the text the stop statements were built from" {
-    try std.testing.expectEqualStrings("SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1", session_stop_cutoff_sql);
-    try std.testing.expectEqualStrings("(SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1)", comptime rules.render(newestStopCutoff(rules.of("work_session.session_ref", .{}))));
-    try std.testing.expectEqualStrings("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0) LIMIT 1) IS NOT NULL", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
-    try std.testing.expectEqualStrings("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0) LIMIT 1) IS NOT NULL", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
+    try std.testing.expectEqualStrings("SELECT admission_cutoff FROM command @index(command_stop_exclusion) WHERE session_ref=?1 ORDER BY session_ref DESC,admission_cutoff DESC LIMIT 1", session_stop_cutoff_sql);
+    try std.testing.expectEqualStrings("(SELECT admission_cutoff FROM command @index(command_stop_exclusion) WHERE session_ref=work_session.session_ref ORDER BY session_ref DESC,admission_cutoff DESC LIMIT 1)", comptime rules.render(newestStopCutoff(rules.of("work_session.session_ref", .{}))));
+    try std.testing.expectEqualStrings("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command @index(command_stop_exclusion) WHERE session_ref=?1 ORDER BY session_ref DESC,admission_cutoff DESC LIMIT 1),0) LIMIT 1) IS NOT NULL", comptime rules.render(pendingAdmissionAfterStop(rules.of("?1", .{}))));
+    try std.testing.expectEqualStrings("(SELECT admitted_at FROM admission @index(admission_session_order) WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM command @index(command_stop_exclusion) WHERE session_ref=work_session.session_ref ORDER BY session_ref DESC,admission_cutoff DESC LIMIT 1),0) LIMIT 1) IS NOT NULL", comptime rules.render(pendingAdmissionAfterStop(rules.of("work_session.session_ref", .{}))));
 }
 
 const applicable_pending = rsql.Read(.{

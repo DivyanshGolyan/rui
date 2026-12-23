@@ -196,6 +196,10 @@ test "INS-9 public parts list certifies then yields every part" {
                 const absent: Outcome = .{ .refused = error.ContentNotFound };
                 const Read = struct { session: Session, owner: content_value.Owner, outcome: Outcome };
                 const reads = [_]Read{
+                    .{ .session = world.own, .owner = .{ .message = world.received }, .outcome = served },
+                    .{ .session = world.peer, .owner = .{ .message = world.sent }, .outcome = served },
+                    .{ .session = world.own, .owner = .{ .message = world.sent }, .outcome = served },
+                    .{ .session = world.own, .owner = .{ .action = world.action }, .outcome = served },
                     .{ .session = world.peer, .owner = .{ .message = world.received }, .outcome = absent },
                     .{ .session = world.peer, .owner = .{ .action = world.action }, .outcome = absent },
                     .{ .session = world.stranger, .owner = .{ .message = world.received }, .outcome = absent },
@@ -203,10 +207,6 @@ test "INS-9 public parts list certifies then yields every part" {
                     .{ .session = world.stranger, .owner = .{ .action = world.action }, .outcome = absent },
                     .{ .session = world.own, .owner = .{ .message = world.sent + 1000 }, .outcome = absent },
                     .{ .session = world.own, .owner = .{ .action = 0 }, .outcome = absent },
-                    .{ .session = world.own, .owner = .{ .message = world.received }, .outcome = served },
-                    .{ .session = world.peer, .owner = .{ .message = world.sent }, .outcome = served },
-                    .{ .session = world.own, .owner = .{ .message = world.sent }, .outcome = served },
-                    .{ .session = world.own, .owner = .{ .action = world.action }, .outcome = served },
                 };
                 for (reads, 0..) |read, read_index| {
                     expectList(&world.storage, read.session, read.owner, expected, read.outcome) catch |err| {

@@ -691,7 +691,7 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
     }
 
     {
-        const Probe = rule_agreement.RuleProbe("outer_message m", action_domain.sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{})));
+        const Probe = rule_agreement.RuleProbe("outer_message m", @import("../domain/command.zig").admissionAfterStop(rules.of("m.session_ref", .{}), rules.of("m.admission_id", .{})));
         var probe = try Probe.open(database);
         defer probe.close();
         try fixture.clear();
@@ -856,7 +856,7 @@ test "SH-180 the external-decision rule answers every small world as SQLite does
     var world = try ApprovalWorld.open(database);
     defer world.close();
     const rule = comptime action_domain.externalDecisionEligible("a", "t");
-    if (comptime std.mem.count(u8, rules.render(rule), " @index(admission_position)") != 1) @compileError("the external-decision rule should carry its admission_position hint exactly once");
+    if (comptime std.mem.count(u8, rules.render(rule), " @index(admission_activity)") != 2) @compileError("the external-decision rule should seek person and peer messages separately");
     const Probe = rule_agreement.RuleProbe("outer_approval a LEFT JOIN outer_turn t ON 1=1", rule);
     var probe = try Probe.open(database);
     defer probe.close();

@@ -62,7 +62,7 @@ pub const Listen = struct {
         self.* = .{};
     }
 
-    pub fn service(self: *Listen, allocator: std.mem.Allocator, seed: u64, index: usize, server: *mcp_servers.Server, now_ms: u64) bool {
+    pub fn service(self: *Listen, allocator: std.mem.Allocator, seed: u64, index: usize, server: *mcp_servers.Server, now_ms: u64, can_start: bool) bool {
         self.observed_ms = now_ms;
         var asked = false;
         while (self.cell) |cell| {
@@ -75,7 +75,7 @@ pub const Listen = struct {
             self.settleCell(allocator);
         }
         const link = server.link();
-        if (self.cell == null and (link == .http or link == .connected) and self.line.due(now_ms)) {
+        if (can_start and self.cell == null and (link == .http or link == .connected) and self.line.due(now_ms)) {
             const id = self.line.begin(now_ms);
             self.cell = Cell.open(allocator, server, id);
             if (self.cell == null) {

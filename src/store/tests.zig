@@ -190,6 +190,12 @@ pub fn admitRetryForTesting(storage: *Store) !?AttemptAdmission {
     return storage.tryAdmitNextModelRetry(ActiveOperationFilter.empty(), .{}, null);
 }
 
+pub fn addEarlierStops(storage: *Store, session: []const u8, previous: u64, count: u64, cutoff: u64) !void {
+    try store_testing.exec(storage, "INSERT INTO command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,session_ref,admission_cutoff,action_cutoff,stopped_at,parent_caused) " ++
+        "WITH RECURSIVE sequence(value) AS (SELECT 1 UNION ALL SELECT value+1 FROM sequence WHERE value<?1) " ++
+        "SELECT value+1000000,3,?2,zeroblob(32),1,'accepted',0,0,value+1000000,?2,0,?3,1,0 FROM sequence WHERE value>?4", .{ count, session, cutoff, previous });
+}
+
 pub fn completeSessionStop(key: []const u8, session_ref: []const u8) !protocol.SessionStopCommand {
     var command: protocol.SessionStopCommand = .{};
     try command.key.set(key);
@@ -805,6 +811,45 @@ pub fn testingSessionList(storage: *Store, tmp: *std.testing.TmpDir, request: pr
         offset += count;
     }
     return bytes;
+}
+
+pub fn expectActiveWalk(case: *store_testing.Case, storage: *Store, total: usize) !void {
+    const Page = session_list_read_domain.list_page;
+    const Cursor = struct {
+        after: u64 = 0,
+        count: usize = 0,
+
+        pub fn visit(cursor: *@This(), row: *const Page.Row) bool {
+            if (cursor.count == protocol.session_list_page_size) return false;
+            cursor.after = row.created_seq.get();
+            cursor.count += 1;
+            return true;
+        }
+    };
+    const ceiling = try store_testing.queryU64(storage, "SELECT max(created_seq) FROM session", .{});
+    const entry = try store_core.enter(storage.testingLane(), .none);
+    defer entry.release();
+    var access: reads_domain.ReadAccess = .open(&entry);
+    defer access.deinit();
+    var cursor: Cursor = .{};
+    var seen: usize = 0;
+    var counter: store_testing.ReadWork = .{};
+    try counter.begin(case, storage);
+    defer counter.cancel();
+    while (cursor.after < ceiling) {
+        cursor.count = 0;
+        const previous = cursor.after;
+        access.readEach(Page, .{ .after = previous, .ceiling = ceiling, .archive = .active }, protocol.session_list_page_size + 1, &cursor);
+        try access.run();
+        try std.testing.expect(cursor.after > previous);
+        seen += cursor.count;
+    }
+    const cost = try counter.finish();
+    try std.testing.expectEqual(total, seen);
+    const pages = std.math.divCeil(usize, total, protocol.session_list_page_size) catch unreachable;
+    const per_page: u64 = if (case.engine == .mysql) 40 else 512;
+    std.debug.print("active walk {s} {d} pages {d} work {d}\n", .{ @tagName(case.engine), total, pages, cost });
+    try std.testing.expect(cost > 0 and cost <= per_page * pages);
 }
 
 pub const TestingListing = struct {

@@ -44,11 +44,11 @@ test "a fresh Store creates a Session with instructions, an output schema and th
     try std.testing.expectEqual(tool_texts + 2, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
 }
 
-test "deleted rows set aside one Session and leave no failed command receipt" {
+test "a request that finds its Session damaged answers SessionDamaged, saves nothing and leaves other Sessions working" {
     const sql = store_testing.sqlite_only;
-    const Table = enum { session_revision, session_state, tool_set, model_call, turn, admission };
-    for (std.enums.values(Table)) |missing| {
-        errdefer std.debug.print("deleted {t}\n", .{missing});
+    const Kind = enum { stop, pin, retry, archive, configure, saved_key_replay, read, activity_read, history_import, content_read, search_candidate };
+    for (std.enums.values(Kind)) |kind| {
+        errdefer std.debug.print("request {t}\n", .{kind});
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -56,28 +56,58 @@ test "deleted rows set aside one Session and leave no failed command receipt" {
         defer storage.close() catch unreachable;
         const good = try configureTestSession(&storage, "intact");
         const bad = try configureTestSession(&storage, "victim");
-        switch (missing) {
-            inline .model_call, .turn, .admission => |table| {
-                try submitTestMessage(&storage, &tmp, "run", "run", bad.slice(), "run");
-                _ = (try storage.admitNextModelAttempt(.{})).?;
-                try sqlite.setLimit(storage.sqliteDatabase(), c.SQLITE_LIMIT_TRIGGER_DEPTH, 2);
-                try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER disappear AFTER INSERT ON main.command WHEN NEW.command_key='failed' BEGIN DELETE FROM " ++ @tagName(table) ++ " WHERE session_ref=NEW.session_ref; END");
-                try std.testing.expect(storage.stopSession(&.{ .session = bad, .key = try .from("failed") }, .{}) == .session_damaged);
-                try std.testing.expectEqual(1, try sql.queryU64(&storage, "SELECT count(*) FROM " ++ @tagName(table), .{}));
+        var edit: wire_request.ConfigureCommand = .{ .session = bad, .key = try .from("first") };
+        edit.configuration.label.state = .value;
+        try edit.configuration.label.value.set("new");
+        if (kind == .saved_key_replay) try std.testing.expect(try storage.configure(&edit, .{}) == .accepted);
+        if (kind == .search_candidate) {
+            try store_testing.submitTestMessage(&storage, &tmp, "searched", "searched", bad.slice(), "quartz");
+            while (try storage.catchUpCorpus()) {}
+            try sql.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{bad.slice()});
+        }
+        const table = if (kind == .saved_key_replay) "session_revision" else "session_state";
+        try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_state WHERE session_ref=?1 AND ?2<>'session_revision'", .{ bad.slice(), table });
+        try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ "session_revision WHERE session_ref=?1 AND ?2='session_revision'", .{ bad.slice(), table });
+        const commands = try sql.queryU64(&storage, "SELECT count(*) FROM command", .{});
+        switch (kind) {
+            .stop => try std.testing.expect(storage.stopSession(&.{ .session = bad, .key = try .from("failed") }, .{}) == .session_damaged),
+            .pin => try std.testing.expect(storage.pinSession(&.{ .session = bad, .key = try .from("failed"), .pinned = true }, .{}) == .session_damaged),
+            .retry => try std.testing.expect(storage.retrySession(&.{ .session = bad, .key = try .from("failed"), .retry_offer = 1 }, .{}) == .session_damaged),
+            .archive => try std.testing.expect(storage.archiveSession(&.{ .session = bad, .key = try .from("failed") }, .{}) == .session_damaged),
+            .configure, .saved_key_replay => try std.testing.expect(try storage.configure(&edit, .{}) == .session_damaged),
+            .read => try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(bad.slice())),
+            .activity_read => {
+                var page: @import("../../activity_facts.zig").Page = undefined;
+                try std.testing.expectError(error.SessionDamaged, storage.activityPage(&.{ .session = bad, .kinds = .initOne(.turn_ended) }, &page));
             },
-            inline else => |table| {
-                const where = if (table == .tool_set) "tool_set_id=(SELECT tool_set_id FROM session WHERE session_ref=?1)" else "session_ref=?1";
-                try sql.withoutForeignKeys(&storage, "DELETE FROM " ++ @tagName(table) ++ " WHERE " ++ where, .{bad.slice()});
-                var edit: wire_request.ConfigureCommand = .{ .session = bad, .key = try .from("failed") };
-                edit.configuration.label.state = .value;
-                try edit.configuration.label.value.set("new");
-                try std.testing.expect(try storage.configure(&edit, .{}) == .session_damaged);
+            .history_import => try std.testing.expectError(error.SessionDamaged, storage.beginHistoryImport(bad.slice(), .{ .system = "codex", .version = "1", .id = "x" }, 1, .{})),
+            .content_read => try std.testing.expectError(error.SessionDamaged, storage.openSessionContent(storage.bind(), .{ .digest = @splat(0), .length = 1 })),
+            .search_candidate => {
+                const out = try std.testing.allocator.create(@import("../../session_search.zig").Page);
+                defer std.testing.allocator.destroy(out);
+                try storage.searchSessions(&.{ .start = .{ .query = try .from("quartz"), .kinds = .initOne(.user) } }, out);
+                try std.testing.expect(out.status == .ready and out.count == 0);
             },
         }
-        try std.testing.expect(!storage.isFenced() and !try storage.commandExists("failed"));
-        try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(bad.slice()));
+        try std.testing.expect(!storage.isFenced());
+        try std.testing.expectEqual(commands, try sql.queryU64(&storage, "SELECT count(*) FROM command", .{}));
         try std.testing.expect(storage.stopSession(&.{ .session = good, .key = try .from("healthy") }, .{}) == .accepted);
+        var unknown: wire_request.ConfigureCommand = .{};
+        try unknown.session.set("ffffff");
+        try std.testing.expect(storage.stopSession(&.{ .session = unknown.session, .key = try .from("unknown") }, .{}).rejected.code == .unknown_session);
     }
+}
+
+test "a command whose write the database refuses stops the Host" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSession(&storage, "victim");
+    try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER refuse BEFORE INSERT ON main.command BEGIN SELECT RAISE(ABORT,'refused'); END");
+    try std.testing.expect(storage.stopSession(&.{ .session = session, .key = try .from("failed") }, .{}) == .infrastructure_failure);
+    try std.testing.expect(storage.isFenced());
 }
 
 test "a failed revision write rolls back the compaction choice" {
@@ -101,9 +131,7 @@ test "a failed revision write rolls back the compaction choice" {
         try edit.session.set(session.slice());
         edit.configuration.compaction_trigger.state = .value;
         try edit.configuration.compaction_trigger.value.set("244800");
-        try std.testing.expect(try storage.configure(&edit, .{}) == .session_damaged);
-        try std.testing.expect(!storage.isFenced());
-        try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(session.slice()));
+        try std.testing.expect(try storage.configure(&edit, .{}) == .infrastructure_failure);
     }
     {
         var storage: Store = undefined;

@@ -81,6 +81,9 @@ pub const Control = struct {
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .replay = .{.branch} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
+    pub fn fromClient(t: *const Control) bool {
+        return t.input.source == .command;
+    }
     pub fn owner(t: *const Control) transition.Owner {
         return switch (t.input.source) {
             .command => |command| transition.ownerOf(command.session.slice()),

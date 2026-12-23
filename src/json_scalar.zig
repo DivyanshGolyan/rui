@@ -33,7 +33,7 @@ pub fn Int(comptime T: type) type {
     };
 }
 
-fn integral(comptime T: type, token: []const u8) !T {
+pub fn integral(comptime T: type, token: []const u8) !T {
     if (!numberSpelling(token)) return error.InvalidNumber;
     const e = std.mem.indexOfAny(u8, token, "eE") orelse token.len;
     const negative = token[0] == '-';

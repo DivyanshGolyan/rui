@@ -72,16 +72,15 @@ const continues_with_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_with_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
 pub const continues_without_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_without_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
-fn queuedInput(comptime message: []const u8) rules.Expr {
-    return rules.of("{m}.turn_id IS NULL AND NOT {stopped}", .{
-        .m = message,
-        .stopped = action_domain.sessionStopped(rules.of("{m}.session_ref", .{ .m = message }), rules.of("{m}.admission_id<=source_stop.admission_cutoff", .{ .m = message })),
-    });
+fn queuedInputSql(comptime session: []const u8) []const u8 {
+    return "m.turn_id IS NULL AND " ++ rules.render(@import("command.zig").admissionAfterStop(rules.of(session, .{}), rules.of("m.admission_id", .{})));
 }
-pub const queued_input_sql = rules.render(queuedInput("m"));
+
+pub const queue_boundary = "WITH boundary AS (SELECT coalesce((" ++ @import("command.zig").session_stop_cutoff_sql ++ "),0) AS stopped) ";
+pub const queued_input_sql = "m.turn_id IS NULL AND m.admission_id>(SELECT stopped FROM boundary)";
 
 pub fn firstQueuedAfterSql(comptime session: []const u8, comptime after: []const u8) []const u8 {
-    return "(SELECT min(n.admission_id) FROM admission n WHERE n.session_ref=" ++ session ++ " AND n.admission_id>" ++ after ++ " AND " ++ rules.render(queuedInput("n")) ++ ")";
+    return "(SELECT min(n.admission_id) FROM admission n @index(admission_session_order) WHERE n.session_ref=" ++ session ++ " AND n.turn_id IS NULL AND n.admission_id>" ++ after ++ ")";
 }
 const continues_flag_sql = "(SELECT continues_state.turn_continues FROM session_state continues_state WHERE continues_state.session_ref=active.session_ref)";
 const continues_sql = continues_flag_sql ++ "=1";
@@ -94,7 +93,7 @@ const open_turn_takes_input_sql =
     " AND " ++ takes_later_input_sql ++ " AND " ++ continues_with_input_sql ++
     ")";
 const runnable_eligibility_sql =
-    queued_input_sql ++ " AND (NOT EXISTS(" ++
+    "(NOT EXISTS(" ++
     " SELECT 1 FROM turn active WHERE active.session_ref=m.session_ref AND active.outcome_at=0" ++
     ") OR " ++ open_turn_takes_input_sql ++ ")";
 const Selection = struct {
@@ -118,8 +117,9 @@ fn admitsSql(comptime session_ref: []const u8, comptime provider: []const u8) []
 }
 
 fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []const u8) []const u8 {
-    const index = if (scope.len == 0) " @index(admission_pending)" else "";
-    return " FROM admission m" ++ index ++ " WHERE " ++ scope ++
+    const index = if (scope.len == 0) " @index(admission_pending)" else " @index(admission_session_order)";
+    const queued = queuedInputSql(if (scope.len == 0) "m.session_ref" else "?1");
+    return " FROM admission m" ++ index ++ " WHERE " ++ scope ++ queued ++ " AND " ++
         admitsSql("m.session_ref", "(SELECT provider FROM session WHERE session_ref=m.session_ref)") ++ " AND " ++ eligibility ++
         " ORDER BY m.admission_id LIMIT 1";
 }
@@ -127,16 +127,16 @@ fn runnableCandidateSql(comptime eligibility: []const u8, comptime scope: []cons
 fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u8, comptime Args: type) type {
     return rsql.Read(.{
         .loop_debt = true,
-        .sql = "WITH candidate AS (SELECT m.session_ref," ++ batch_end ++ " AS batch_end" ++ runnableCandidateSql(eligibility, scope) ++ ") " ++
+        .sql = "WITH candidate AS (SELECT m.session_ref,m.admission_id AS batch_start," ++ batch_end ++ " AS batch_end" ++ runnableCandidateSql(eligibility, scope) ++ ") " ++
             "SELECT " ++ rsql.session_head_columns ++ ",min(m.admission_id) AS first_admission,max(m.admission_id) AS cutoff," ++
-            firstQueuedAfterSql("chosen.session_ref", "chosen.batch_end") ++ " AS next_admission," ++
+            "(SELECT min(n.admission_id) FROM candidate c CROSS JOIN admission n @index(admission_session_order) ON @range_eq(n.session_ref,c.session_ref) AND n.turn_id IS NULL AND n.admission_id>c.batch_end) AS next_admission," ++
             "count(*) AS selected,max(m.retry_turn_id) IS NOT NULL AS session_retry," ++
             session_facts.waiting_totals_sql ++ "," ++
             "(SELECT active.turn_id FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
             "WHERE active.session_ref=m.session_ref AND active.outcome_at=0 " ++
             "AND " ++ continues_with_input_sql ++ ") AS turn_id " ++
-            "FROM candidate chosen JOIN admission m @index(admission_session_order) " ++
-            "ON m.session_ref=chosen.session_ref AND m.admission_id<=chosen.batch_end " ++ content_domain.Field.join("message", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
+            "FROM candidate chosen CROSS JOIN admission m @index(admission_session_order) " ++
+            "ON @range_eq(m.session_ref,chosen.session_ref) AND m.turn_id IS NULL AND m.admission_id>=chosen.batch_start AND m.admission_id<=chosen.batch_end " ++ content_domain.Field.join("message", "m.content_id") ++ "JOIN session s ON s.session_ref=m.session_ref JOIN session_state s_state ON s_state.session_ref=s.session_ref " ++
             "WHERE " ++ runnable_eligibility_sql ++
             " GROUP BY m.session_ref,chosen.session_ref,chosen.batch_end",
         .Args = Args,
@@ -144,12 +144,11 @@ fn RunnableSelection(comptime eligibility: []const u8, comptime scope: []const u
         .cardinality = .optional,
     });
 }
-const open_turn_eligibility_sql = queued_input_sql ++ " AND " ++ open_turn_takes_input_sql;
 const picked_scope = "m.session_ref=?1 AND ";
 pub const runnable_selection = RunnableSelection(runnable_eligibility_sql, "", struct {});
-pub const open_turn_selection = RunnableSelection(open_turn_eligibility_sql, "", struct {});
+pub const open_turn_selection = RunnableSelection(open_turn_takes_input_sql, "", struct {});
 const runnable_selection_in = RunnableSelection(runnable_eligibility_sql, picked_scope, PickedSession);
-const open_turn_selection_in = RunnableSelection(open_turn_eligibility_sql, picked_scope, PickedSession);
+const open_turn_selection_in = RunnableSelection(open_turn_takes_input_sql, picked_scope, PickedSession);
 pub const runnable_selection_sql = runnable_selection.sql;
 
 pub fn readyMessageSql(comptime session: []const u8) []const u8 {
@@ -157,11 +156,11 @@ pub fn readyMessageSql(comptime session: []const u8) []const u8 {
 }
 
 pub fn openTurnMessageSql(comptime session: []const u8) []const u8 {
-    return oldestInputSql(session, open_turn_eligibility_sql);
+    return oldestInputSql(session, open_turn_takes_input_sql);
 }
 
 fn oldestInputSql(comptime session: []const u8, comptime eligibility: []const u8) []const u8 {
-    return "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=" ++ session ++ " AND NOT " ++
+    return "(SELECT min(m.admission_id)" ++ waitingFromSql(session) ++ " AND NOT " ++
         history_import_domain.importingSql(session) ++ " AND " ++ eligibility ++ ")";
 }
 
@@ -172,8 +171,7 @@ pub fn readyContinuationSql(comptime session: []const u8) []const u8 {
 
 const continuation_ready_sql = "active.outcome_at=0 AND " ++ continues_sql ++
     " AND NOT " ++ session_facts.active_turn_selected_sql ++
-    " AND NOT EXISTS(SELECT 1 FROM admission m " ++
-    "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++ " AND " ++ takes_later_input_sql ++ ")";
+    " AND NOT EXISTS(SELECT 1" ++ waitingFromSql("active.session_ref") ++ " AND " ++ takes_later_input_sql ++ ")";
 
 pub fn retryingSql(comptime session: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM turn active JOIN model_call current ON current.operation_id=active.operation_id " ++
@@ -211,20 +209,6 @@ const tool_continuation_selection_in = rsql.Read(.{
 
 const PickedSession = struct { session: []const u8 };
 
-const state_present = rsql.Read(.{
-    .sql = "SELECT 1 AS present FROM session_state WHERE session_ref=?1",
-    .Args = PickedSession,
-    .Row = struct { present: u64 },
-    .cardinality = .optional,
-});
-
-pub fn stateMissing(reader: anytype, session: *const change_ring.Id) !bool {
-    var found: state_present.Result = null;
-    reader.read(state_present, .{ .session = session }, &found);
-    try reader.run();
-    return found == null;
-}
-
 fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate: connection_pause.Gate, context: *const SelectedRow, found: store_access.Found) error{CorruptStore}!?Selection {
     if (!found.get()) return null;
     const head = heads.committed(&context.head.ref) orelse return error.CorruptStore;
@@ -254,6 +238,10 @@ fn pickedSelection(heads: *const rsql.HeadsRead, kind: ModelAdmissionKind, gate:
 pub const Probe = if (@import("builtin").is_test) struct {
     pub const pressure = pressure_oracle;
     pub const derive = insert_operation;
+    pub const messages = project_messages;
+    pub const skills = project_skills;
+    pub const captures = project_agents_md;
+    pub const instructions = project_instructions;
 
     heads: rsql.HeadsRead = .{},
     decoded: SelectedRow = undefined,
@@ -324,6 +312,7 @@ pub const AttemptAdmission = struct {
     permit: DispatchPermit,
     session: change_ring.Id,
     watch: ?attempt.Watch = null,
+    opened_turn: bool = false,
     request_started: bool = false,
 };
 
@@ -348,7 +337,7 @@ const latest_turn = rsql.Read(.{
 });
 
 const first_runnable = rsql.Read(.{
-    .sql = "SELECT coalesce(min(m.admission_id),0) AS first FROM admission m WHERE m.session_ref=?1 AND " ++ runnable_eligibility_sql,
+    .sql = "SELECT coalesce(min(m.admission_id),0) AS first FROM admission m @index(admission_session_order) WHERE m.session_ref=?1 AND " ++ queuedInputSql("?1") ++ " AND " ++ runnable_eligibility_sql,
     .Args = struct { session: []const u8 },
     .Row = struct { first: u64 },
     .cardinality = .one,
@@ -516,7 +505,7 @@ fn historyBytesSql(comptime session: []const u8, comptime usage_position: []cons
 
 fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: []const u8, comptime batch_first: ?[]const u8, comptime classify: bool) []const u8 {
     const pending_prefix = " AND m.admission_id<=" ++ cutoff;
-    const pending_rule = if (batch_first) |first| queued_input_sql ++ " AND m.admission_id>=" ++ first else runnable_eligibility_sql;
+    const pending_rule = if (batch_first) |first| "m.turn_id IS NULL AND m.admission_id>=" ++ first else queued_input_sql ++ " AND " ++ runnable_eligibility_sql;
     const aggregate = if (classify) "CASE WHEN @count_where(c.form<>0)=0 THEN coalesce(sum(c.byte_length),0) END" else "coalesce(sum(c.byte_length),0)";
     const later = "max(" ++ usage_position ++ "," ++ frontier ++ ")";
     const non_indexed_usage_filter = "i.session_position+0>" ++ usage_position;
@@ -534,9 +523,9 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position>" ++ later ++ ") + " ++
             "(SELECT " ++ aggregate ++ " FROM action_operation a " ++ content_domain.Field.joinStored("c", "a.resolution_content_id") ++
             "WHERE a.session_ref=" ++ session ++ " AND a.background_position IS NULL AND a.acceptance_position>" ++ later ++ "))",
-        "(SELECT " ++ aggregate ++ " FROM admission m " ++ content_domain.Field.joinStored("c", "m.content_id") ++
+        "(SELECT " ++ aggregate ++ " FROM admission m @index(admission_session_order) " ++ content_domain.Field.joinStored("c", "m.content_id") ++
             "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND m.source_kind IS NOT NULL AND " ++ pending_rule ++ ")",
-        "(SELECT coalesce(sum(c.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
+        "(SELECT coalesce(sum(c.byte_length),0) FROM admission m @index(admission_session_order) CROSS JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
             content_domain.Field.joinStored("c", "k.content_id") ++ "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ pending_rule ++ ") + " ++
             agents_md_domain.pendingBytesSql(session),
         "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r " ++ content_domain.Field.joinStored("c", "r.instructions_content_id") ++
@@ -620,9 +609,8 @@ const disagreeing_continuation_in = rsql.Read(.{
     .cardinality = .each,
 });
 
-fn lastOrdinalSql(comptime session: []const u8) []const u8 {
-    return "coalesce((SELECT max(e.entry_ordinal) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),0)";
-}
+const projection_base = "WITH bases AS (SELECT DISTINCT batch.session AS session,batch.turn_id AS turn_id,batch.position_base AS position_base," ++
+    "coalesce((SELECT e.entry_ordinal FROM conversation_entry e WHERE e.session_ref=batch.session ORDER BY e.session_ref DESC,e.entry_ordinal DESC LIMIT 1),0) AS last_ordinal,";
 
 const catalog_provider_sql = "@catalog_provider(s.provider)";
 const catalog_columns_sql = model_facts_domain.coversSql("catalog", catalog_provider_sql) ++ " AS catalog_known," ++
@@ -990,7 +978,11 @@ fn selectedColumnsSql(comptime session: []const u8, comptime waiting: []const u8
         after ++ " AS after_prepared," ++ history_floor_domain.inherited_columns_sql;
 }
 
-const waiting_from_sql = " FROM admission m @index(admission_session_order) WHERE m.session_ref=s_state.session_ref AND m.turn_id IS NULL AND m.admission_id>=s_state.queue_first";
+fn waitingFromSql(comptime session: []const u8) []const u8 {
+    return " FROM session_state q CROSS JOIN admission m @index(admission_session_order) ON @range_eq(m.session_ref,q.session_ref) AND m.turn_id IS NULL AND m.admission_id>=q.queue_first WHERE q.session_ref=" ++ session;
+}
+
+const waiting_from_sql = waitingFromSql("s_state.session_ref");
 const keyed_waiting_sql = "queued.admission_id AS waiting_id," ++
     "CASE WHEN next_input.admission_id IS NULL THEN queued.admission_id ELSE (SELECT max(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_last," ++
     "CASE WHEN queued.admission_id IS NULL THEN 0 WHEN next_input.admission_id IS NULL THEN 1 ELSE (SELECT count(m.admission_id)" ++ waiting_from_sql ++ ") END AS waiting_count," ++
@@ -999,7 +991,7 @@ const keyed_waiting_sql = "queued.admission_id AS waiting_id," ++
 
 const AdmissionRead = rsql.Read(.{
     .loop_debt = true,
-    .sql = "SELECT k.id," ++ selectedColumnsSql("s.session_ref", keyed_waiting_sql, "CASE WHEN k.prepared_cutoff IS NOT NULL THEN " ++ firstQueuedAfterSql("s.session_ref", "k.prepared_cutoff") ++ " END") ++
+    .sql = "SELECT k.id," ++ selectedColumnsSql("s.session_ref", keyed_waiting_sql, "CASE WHEN k.prepared_cutoff IS NOT NULL THEN (SELECT min(m.admission_id)" ++ waiting_from_sql ++ " AND m.admission_id>k.prepared_cutoff) END") ++
         " FROM @rows(?1) k JOIN session s ON s.session_ref=k.session JOIN session_state s_state ON s_state.session_ref=s.session_ref" ++
         " LEFT JOIN admission queued ON queued.session_ref=s.session_ref AND queued.admission_id=(SELECT m.admission_id" ++ waiting_from_sql ++ " ORDER BY m.admission_id LIMIT 1)" ++
         " LEFT JOIN admission next_input ON next_input.session_ref=s.session_ref AND next_input.admission_id=(SELECT m.admission_id" ++ waiting_from_sql ++ " AND m.admission_id>queued.admission_id AND k.continuation=0 ORDER BY m.admission_id LIMIT 1)" ++ factsJoinsSql("s.session_ref"),
@@ -1008,8 +1000,8 @@ const AdmissionRead = rsql.Read(.{
     .cardinality = .each,
 });
 
-const report_batch = "WITH batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM admission m @index(admission_session_order) " ++
-    "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>coalesce(" ++ rules.render(@import("command.zig").newestStopCutoff(rules.of("?1", .{}))) ++ ",0) ORDER BY m.admission_id LIMIT 1) ";
+const report_batch = queue_boundary ++ ", batch AS (SELECT " ++ batch_end ++ " AS cutoff FROM admission m @index(admission_session_order) " ++
+    "WHERE m.session_ref=?1 AND " ++ queued_input_sql ++ " ORDER BY m.admission_id LIMIT 1) ";
 const report_cutoff = "(SELECT cutoff FROM batch)";
 
 const context_bytes = rsql.Read(.{
@@ -1030,7 +1022,7 @@ pub const context_compound_bytes_sql = context_compound_bytes.sql;
 
 const pressure_pending_bound = rsql.Read(.{
     .loop_debt = true,
-    .sql = report_batch ++ "SELECT coalesce(max(m.admission_id),0) AS cutoff FROM admission m @index(admission_session_order) WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id<=" ++ report_cutoff,
+    .sql = report_batch ++ "SELECT coalesce(max(m.admission_id),0) AS cutoff FROM admission m @index(admission_session_order) WHERE m.session_ref=?1 AND " ++ queued_input_sql ++ " AND m.admission_id<=" ++ report_cutoff,
     .Args = struct { session: []const u8 },
     .Row = struct { cutoff: u64 },
     .cardinality = .one,
@@ -1060,7 +1052,7 @@ const pressure_pending = rsql.Read(.{
     .loop_debt = true,
     .sql = "SELECT m.admission_id AS position," ++ content_domain.Field.columns("c", "m.content_id") ++ ",(" ++ runnable_eligibility_sql ++ ") AS eligible " ++
         "FROM admission m @index(admission_session_order) " ++ content_domain.Field.join("c", "m.content_id") ++
-        "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>?2 AND m.admission_id<=?3 AND m.source_kind IS NOT NULL ORDER BY m.admission_id LIMIT 16",
+        "WHERE m.session_ref=?1 AND m.turn_id IS NULL AND m.admission_id>max(?2,coalesce((" ++ @import("command.zig").session_stop_cutoff_sql ++ "),0)) AND m.admission_id<=?3 AND m.source_kind IS NOT NULL ORDER BY m.admission_id LIMIT 16",
     .Args = struct { session: []const u8, after: u64, cutoff: u64 },
     .Row = PressurePart,
     .cardinality = .{ .at_most = 16 },
@@ -1563,23 +1555,22 @@ const continue_turn = rsql.Write(.{
 
 pub const bind_admissions = rsql.Write(.{
     .loop_debt = true,
-    .sql = "UPDATE admission @index(admission_session_order) SET turn_id=batch.turn_id FROM @rows(?1) batch WHERE admission.session_ref=batch.session AND admission_id<=batch.cutoff AND " ++ rules.render(queuedInput("admission")),
-    .Args = rsql.RowList(struct { turn_id: u64, session: change_ring.Id, cutoff: u64 }),
+    .sql = "UPDATE admission @index(admission_session_order) SET turn_id=batch.turn_id FROM @rows(?1) batch WHERE @range_eq(admission.session_ref,batch.session) AND admission.turn_id IS NULL AND admission_id>=batch.first_admission AND admission_id<=batch.cutoff",
+    .Args = rsql.RowList(struct { turn_id: u64, session: change_ring.Id, first_admission: u64, cutoff: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
 });
 
 const entry_columns = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind," ++
     "source_revision,source_operation_id,content_id,recorded_at) ";
 
-fn selectedBefore(comptime ahead: []const u8) rules.Expr {
-    return rules.of("prior.session_ref={ahead}.session_ref AND prior.turn_id=batch.turn_id AND prior.admission_id>=batch.first_admission AND prior.admission_id<{ahead}.admission_id", .{ .ahead = ahead });
-}
-
 const project_messages = rsql.Write(.{
     .loop_debt = true,
-    .sql = entry_columns ++ "SELECT batch.session," ++ lastOrdinalSql("m.session_ref") ++ "+1+" ++ prior_entries_sql ++ "," ++
-        "batch.position_base+" ++ prior_entries_sql ++ ",1,m.turn_id,m.admission_id,m.source_kind,NULL,NULL,m.content_id,@now " ++
-        "FROM @rows(?1) batch JOIN admission m ON m.session_ref=batch.session AND m.turn_id=batch.turn_id AND m.admission_id>=batch.first_admission AND m.source_kind IS NOT NULL",
+    .sql = entry_columns ++ projection_base ++ "batch.first_admission AS first_admission FROM @rows(?1) batch)," ++
+        "numbered AS (SELECT b.session AS session,b.turn_id,b.position_base,b.last_ordinal,m.admission_id,m.source_kind,m.content_id," ++
+        "coalesce(sum(1+(SELECT @count_where(k.session_ref=m.session_ref) FROM context_capture k WHERE k.admission_id=m.admission_id)) " ++
+        "OVER (PARTITION BY b.session ORDER BY m.admission_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS prior_entries " ++
+        "FROM bases b CROSS JOIN admission m ON m.session_ref=b.session AND m.turn_id=b.turn_id AND m.admission_id>=b.first_admission AND m.source_kind IS NOT NULL) " ++
+        "SELECT n.session,n.last_ordinal+1+n.prior_entries,n.position_base+n.prior_entries,1,n.turn_id,n.admission_id,n.source_kind,NULL,NULL,n.content_id,@now FROM numbered n",
     .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position_base: u64, first_admission: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
@@ -1588,31 +1579,33 @@ test "SQL for a single admission binds the same Session and position as the set"
     const turn = comptime rsql.sqliteOne(insert_turn).?;
     try std.testing.expect(std.mem.indexOf(u8, turn, "VALUES( ?1,?2,?3,?4,?5,NULL,NULL") != null);
     const messages = comptime rsql.sqliteOne(project_messages).?;
-    try std.testing.expect(std.mem.indexOf(u8, messages, "SELECT ?1,") != null);
-    try std.testing.expect(std.mem.indexOf(u8, messages, "?3+CASE WHEN m.admission_id=?4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, messages, "FROM admission m WHERE m.session_ref=?1 AND m.turn_id=?2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, messages, "FROM (SELECT CAST(?1 AS TEXT) AS session,?2 AS turn_id,?3 AS position_base,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, project_messages.sql, "CAST(json_extract(value,'$[0]') AS TEXT) AS session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, messages, "?4 AS first_admission) batch") != null);
     try std.testing.expect(comptime rsql.sqliteOne(project_skills) == null);
 }
 
-const prior_entries_sql = "CASE WHEN m.admission_id=batch.first_admission THEN 0 ELSE (SELECT count(*)+coalesce(sum((SELECT count(*) FROM context_capture k WHERE k.admission_id=prior.admission_id AND k.session_ref=prior.session_ref)),0) FROM admission prior WHERE " ++ rules.render(selectedBefore("m")) ++ " AND prior.source_kind IS NOT NULL) END";
-
+/// MySQL: with stale statistics, reading k.content_id here scans all captures per owner.
+/// The admission index covers the primary key used to fetch each matching body.
 const project_skills = rsql.Write(.{
     .loop_debt = true,
     .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_skill_admission_id,source_skill_position,content_id,recorded_at) " ++
-        "SELECT batch.session,owner.entry_ordinal+k.position,owner.session_position+k.position,4,batch.turn_id,k.admission_id,k.position,k.content_id,@now " ++
-        "FROM @rows(?1) batch JOIN admission m ON m.session_ref=batch.session JOIN conversation_entry owner ON owner.session_ref=m.session_ref AND owner.source_admission_id=m.admission_id JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
+        "SELECT batch.session,owner.entry_ordinal+k.position,owner.session_position+k.position,4,batch.turn_id,k.admission_id,k.position,(SELECT body.content_id FROM context_capture body WHERE body.session_ref=k.session_ref AND body.sequence=k.sequence),@now " ++
+        "FROM @rows(?1) batch CROSS JOIN admission m ON m.session_ref=batch.session CROSS JOIN conversation_entry owner ON owner.session_ref=m.session_ref AND owner.source_admission_id=m.admission_id CROSS JOIN context_capture k ON k.admission_id=m.admission_id AND coalesce(k.session_ref=m.session_ref,0) " ++
         "WHERE m.turn_id=batch.turn_id AND m.admission_id>=batch.first_admission ORDER BY m.admission_id,k.position",
     .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, first_admission: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
 
-const project_agents_md = agents_md_domain.project(lastOrdinalSql("batch.session"));
+const project_agents_md = agents_md_domain.project(projection_base);
 
 const project_instructions = rsql.Write(.{
     .loop_debt = true,
-    .sql = entry_columns ++ "SELECT batch.session," ++ lastOrdinalSql("batch.session") ++ "+row_number() OVER (PARTITION BY batch.session ORDER BY r.revision)," ++
-        "batch.position_base+row_number() OVER (PARTITION BY batch.session ORDER BY r.revision)-1,2,batch.turn_id,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
-        "FROM @rows(?1) batch JOIN session_revision r ON " ++ session_facts.pendingInstructionsSql("batch.session", "batch.revision") ++ " ORDER BY r.revision",
+    .sql = entry_columns ++ projection_base ++ "batch.revision AS revision," ++
+        "coalesce((SELECT e.source_revision FROM conversation_entry e WHERE e.session_ref=batch.session ORDER BY e.session_ref DESC,e.source_revision DESC LIMIT 1),1) AS applied FROM @rows(?1) batch) " ++
+        "SELECT b.session,b.last_ordinal+row_number() OVER (PARTITION BY b.session ORDER BY r.revision)," ++
+        "b.position_base+row_number() OVER (PARTITION BY b.session ORDER BY r.revision)-1,2,b.turn_id,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
+        "FROM bases b CROSS JOIN session_revision r ON " ++ session_facts.instructionsAfterSql("b.session", "b.applied") ++ " AND r.revision<=b.revision ORDER BY r.revision",
     .Args = rsql.RowList(struct { session: change_ring.Id, turn_id: u64, position_base: u64, revision: u64 }),
     .expect = .{ .counted = .{ .otherwise = error.InstructionSelectionFailed } },
 });
@@ -1694,26 +1687,26 @@ const insert_known_operation = rsql.Write(.{
 });
 
 pub const imported_opening = rsql.Read(.{
-    .sql = "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
+    .sql = queue_boundary ++ "SELECT " ++ rsql.session_head_columns ++ ",s.revision,s.model," ++
         "(SELECT r.codec FROM session_revision r WHERE r.session_ref=s.session_ref AND r.revision=s.revision) AS codec,s.compaction_trigger,s.output_reservation," ++
         compaction_writer.hostCompactsSql("s.session_ref", "s.revision") ++ " AS host_compacts," ++
         "(SELECT count(*) FROM session_revision r WHERE " ++ session_facts.pendingInstructionsSql("s.session_ref", "s.revision") ++ ") AS instructions," ++
         agents_md_domain.pendingCountSql("s.session_ref") ++ " AS agents_md," ++
-        "(SELECT min(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
-        "(SELECT max(m.admission_id) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
-        "(SELECT count(*) FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
+        "(SELECT min(m.admission_id) FROM admission m @index(admission_session_order) WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS first_queued," ++
+        "(SELECT max(m.admission_id) FROM admission m @index(admission_session_order) WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS last_queued," ++
+        "(SELECT count(*) FROM admission m @index(admission_session_order) WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS queued," ++
         "(SELECT max(m.admission_id) FROM admission m @index(admission_session_id) WHERE m.session_ref=s.session_ref) AS last_admission," ++
-        "(SELECT count(*) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
-        "(SELECT coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) FROM admission m " ++ content_domain.Field.join("message", "m.content_id") ++
+        "(SELECT count(*) FROM admission m @index(admission_session_order) CROSS JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skills," ++
+        "(SELECT coalesce(sum(CASE WHEN m.source_kind IS NOT NULL THEN message.byte_length END),0) FROM admission m @index(admission_session_order) " ++ content_domain.Field.join("message", "m.content_id") ++
         "WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS message_bytes," ++
-        "(SELECT count(*) FROM admission m " ++ content_domain.Field.join("message", "m.content_id") ++
+        "(SELECT count(*) FROM admission m @index(admission_session_order) " ++ content_domain.Field.join("message", "m.content_id") ++
         "WHERE m.session_ref=s.session_ref AND m.source_kind IS NOT NULL AND message.form<>0 AND " ++ queued_input_sql ++ ") AS message_parts," ++
-        "(SELECT coalesce(sum(skill.byte_length),0) FROM admission m JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
+        "(SELECT coalesce(sum(skill.byte_length),0) FROM admission m @index(admission_session_order) CROSS JOIN context_capture k ON k.admission_id=m.admission_id AND k.session_ref=m.session_ref " ++
         content_domain.Field.join("skill", "k.content_id") ++ "WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") AS skill_bytes," ++
         session_facts.instructionsBytesSql(session_facts.unappliedInstructionsSql("s.session_ref")) ++ " AS instructions_bytes," ++
         agents_md_domain.pendingBytesSql("s.session_ref") ++ " AS agents_md_bytes," ++
         "active.turn_id AS open_turn,active.first_admission_id AS open_first,active.input_cutoff AS open_cutoff," ++
-        "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
+        "coalesce((SELECT CASE WHEN EXISTS(SELECT 1 FROM admission m @index(admission_session_order) WHERE m.session_ref=s.session_ref AND " ++ queued_input_sql ++ ") " ++
         "THEN (CASE WHEN " ++ continues_with_input_sql ++ " THEN 1 ELSE 0 END) " ++
         "WHEN " ++ continues_sql ++ " THEN 1 ELSE 0 END " ++
         "FROM model_call current WHERE current.operation_id=active.operation_id AND current.session_ref=active.session_ref),0) AS open_continues," ++
@@ -1984,7 +1977,7 @@ fn queueOpen(r: *OpeningWrites, opening: *const Opening, positions: *store_acces
         positions.added(.{ .entry = .{ .bytes = opening.pending.agents_md_bytes } });
     }
     if (opening.bound != 0) {
-        r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .cutoff = opening.cutoff }, opening.bound);
+        r.writeCount(bind_admissions, .{ .turn_id = turn_id, .session = session, .first_admission = opening.first_admission, .cutoff = opening.cutoff }, opening.bound);
         positions.event(.{ .inputs_taken = .{ .through = opening.cutoff, .next = opening.next, .skills = opening.skills, .weight = opening.weight } });
     }
     if (opening.bound != 0 and opening.project) {
@@ -2076,7 +2069,7 @@ fn SurveyRead(comptime sql: []const u8) type {
 }
 
 const message_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(runnable_eligibility_sql, ""));
-const open_turn_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(open_turn_eligibility_sql, ""));
+const open_turn_key = SurveyRead("SELECT m.session_ref AS session" ++ runnableCandidateSql(open_turn_takes_input_sql, ""));
 pub const continuation_key = SurveyRead("SELECT active.session_ref AS session" ++ continuation_candidates);
 
 const WholeCheck = struct {
@@ -2191,12 +2184,14 @@ pub const AdmitModel = struct {
             };
         }
 
-        pub fn gather(store: *Store, inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
+        pub fn gather(lane: *store_core.Lane, inputs: []const Input, answers: []const Group.Answer, selected: transition.Selection, batch: *Admissions, stale: *Stale) !usize {
             var failure: ?@FieldType(@FieldType(Group.Answer, "verdict"), "failed") = null;
             for (selected.slice()) |i| switch (answers[i].verdict) {
                 .committed => |admission| batch.add(admission),
                 .failed => |err| if (store_core.sessionDamaged(store_core.Ordinary.none, err)) {
-                    try store.setAside(inputs[i].session, err, "AdmitModel");
+                    lane.dropDamaged(inputs[i].session, err, "AdmitModel");
+                    stale.damaged[stale.damaged_len] = inputs[i].session;
+                    stale.damaged_len += 1;
                 } else if (failure == null) {
                     failure = err;
                 },
@@ -2422,6 +2417,7 @@ pub const AdmitModel = struct {
         const batch = try OpeningWrites.collect(&values.opening, values.weighed, head, ids.turn_id, ids.operation_id);
         return .{ .rows = batch.rows, .counts = batch.counts, .effect = {}, .result = .{
             .permit = .{ .binding = batch.opened.binding },
+            .opened_turn = ids.turn_id != null,
             .session = values.opening.session.ref,
             .watch = .{ .session = values.opening.session.ref, .cutoff = values.message_cutoff },
         } };
@@ -2543,6 +2539,8 @@ pub const AdmitModel = struct {
         sessions: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
         stopped: std.StaticBitSet(rsql.HeadsRead.capacity) = .empty,
         len: usize = 0,
+        damaged: [rsql.HeadsRead.capacity]change_ring.Id = undefined,
+        damaged_len: usize = 0,
     };
 
     pub fn admit(entry: *const store_core.Entry, inputs: []Input, slot: *AdmissionPreparation, faults: Faults, batch: *Admissions, stale: *Stale) !Pass {
@@ -2555,14 +2553,16 @@ pub const AdmitModel = struct {
             if (options.stop_on_first_deferred and answers[0].verdict == .deferred) {
                 const deferred = slot.deferPick(oldest, &answers[0], entry) catch |err| {
                     if (!store_core.sessionDamaged(store_core.Ordinary.none, err)) return err;
-                    try entry.lane.host.setAside(oldest.session, err, "AdmitModel");
+                    entry.lane.dropDamaged(oldest.session, err, "AdmitModel");
+                    stale.damaged[0] = oldest.session;
+                    stale.damaged_len = 1;
                     slot.deinit();
                     return .{ .done = 0 };
                 };
                 if (deferred) |pass| return pass;
                 continue;
             }
-            return .{ .done = try Input.gather(entry.lane.host, inputs, &answers, selected, batch, stale) };
+            return .{ .done = try Input.gather(entry.lane, inputs, &answers, selected, batch, stale) };
         }
     }
 };
@@ -2918,8 +2918,7 @@ test "a stored context decodes what it encodes and treats no text as no usage an
 }
 
 test "queued-input rules render the text the admission statements were built from" {
-    try std.testing.expectEqualStrings("m.turn_id IS NULL AND NOT (EXISTS(SELECT 1 FROM command source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff))", comptime rules.render(queuedInput("m")));
-    try std.testing.expectEqualStrings("prior.session_ref=m.session_ref AND prior.turn_id=batch.turn_id AND prior.admission_id>=batch.first_admission AND prior.admission_id<m.admission_id", comptime rules.render(selectedBefore("m")));
+    try std.testing.expectEqualStrings("m.turn_id IS NULL AND m.admission_id>coalesce((SELECT admission_cutoff FROM command @index(command_stop_exclusion) WHERE session_ref=?1 ORDER BY session_ref DESC,admission_cutoff DESC LIMIT 1),0)", comptime queuedInputSql("?1"));
 }
 
 test "CompactionRead advance at the bytes stage needs a parts-pressure read while the uncovered bytes are unknown" {

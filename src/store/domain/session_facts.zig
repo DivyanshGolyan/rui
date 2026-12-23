@@ -57,7 +57,11 @@ fn appliedFrontierSql(comptime session: []const u8) []const u8 {
 }
 
 pub fn unappliedInstructionsSql(comptime session: []const u8) []const u8 {
-    return "r.session_ref=" ++ session ++ " AND r.revision>" ++ appliedFrontierSql(session) ++ " AND r.instructions_updated=1";
+    return instructionsAfterSql(session, appliedFrontierSql(session));
+}
+
+pub fn instructionsAfterSql(comptime session: []const u8, comptime frontier: []const u8) []const u8 {
+    return "r.session_ref=" ++ session ++ " AND r.revision>" ++ frontier ++ " AND r.instructions_updated=1";
 }
 
 pub fn pendingInstructionsSql(comptime session: []const u8, comptime revision: []const u8) []const u8 {
