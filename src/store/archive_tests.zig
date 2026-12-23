@@ -1260,7 +1260,9 @@ test "Archived window equals the Archived membership over the archive's edge cas
             try std.testing.expectEqual(protocol.SessionStopCompletion.completed, storage.archiveSession(&private_archive, .{}).accepted.completion);
             var private_page: WindowVisitor = .{};
             try readWindow(&storage, .head, &private_page);
-            for (private_page.rowsSlice()) |row| try std.testing.expect(!std.mem.eql(u8, &row.reference, private.slice()));
+            const private_row = private_page.rowsSlice()[0];
+            try std.testing.expectEqualStrings(private.slice(), &private_row.reference);
+            try std.testing.expect(private_row.first == null);
         }
     }.run);
 }
