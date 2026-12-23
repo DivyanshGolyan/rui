@@ -392,6 +392,10 @@ pub const HistoryStats = enum {
     }
 };
 
+pub fn statisticsSayEmpty(storage: *Store, comptime table: []const u8) !void {
+    if (storage.kind() == .mysql) try mysql_testing.statisticsSayEmpty(storage, table);
+}
+
 pub const WorkBound = struct {
     ceiling: u64,
     allowance: u64,

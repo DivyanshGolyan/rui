@@ -995,6 +995,7 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
                 }
                 var expected = ids;
                 if (count <= limit) std.mem.sort(change_ring.Id, expected[0..count], {}, testingIdLess);
+                try store_testing.statisticsSayEmpty(&storage, "tool_record");
                 var next: ?protocol.ListSessions = .{ .since = since };
                 var seen: usize = 0;
                 var counter: store_testing.ReadWork = .{};

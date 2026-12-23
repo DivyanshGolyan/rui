@@ -355,6 +355,16 @@ fn historyTableList() []const u8 {
     return text;
 }
 
+pub fn statisticsSayEmpty(storage: *Store, comptime table: []const u8) !void {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    try use(storage);
+    var buffer: [256]u8 = undefined;
+    try run(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_table_stats SET n_rows=1,clustered_index_size=1,sum_of_other_index_sizes=0 WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try run(try std.fmt.bufPrint(&buffer, "UPDATE mysql.innodb_index_stats SET stat_value=LEAST(stat_value,1) WHERE database_name='{s}' AND table_name='" ++ table ++ "'", .{database(storage)}));
+    try run("FLUSH TABLE " ++ table);
+}
+
 pub const ActivityTables = struct {
     peer: ?*wire.Connection = null,
 
