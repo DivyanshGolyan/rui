@@ -380,6 +380,21 @@ const ArchivedPage = struct {
         return beyond;
     }
 
+    fn leaveOutDamaged(page: *ArchivedPage, store: *store_core.Store) !void {
+        var kept: usize = 0;
+        for (page.held(), 0..) |*row, index| {
+            const id = row.session_ref.slice()[0..change_ring.id_bytes].*;
+            if (store.isDamaged(id)) continue;
+            _ = report_domain.firstMessage(row) catch |err| {
+                try store.setAside(id, err, list_operation);
+                continue;
+            };
+            if (kept != index) page.rows[kept] = row.*;
+            kept += 1;
+        }
+        page.count = kept;
+    }
+
     fn held(page: *ArchivedPage) []ArchivedWindowRow {
         return page.rows[0..page.count];
     }
@@ -423,6 +438,8 @@ fn readArchivedWindow(a: anytype, window: session_list.ArchivedWindow, generatio
         more_below = std.meta.activeTag(cursor) == .above;
         std.mem.reverse(ArchivedWindowRow, page.held());
     }
+    const edges = page.edges();
+    try page.leaveOutDamaged(a.lane.host);
     try visitor.head();
     for (page.held()) |*row| {
         row.label = saved_label.labelWords(row.label);
@@ -440,8 +457,8 @@ fn readArchivedWindow(a: anytype, window: session_list.ArchivedWindow, generatio
     const since = (change_ring.Token{ .instance = a.lane.host.instance, .generation = generation }).format(&token);
     try visitor.tail(.{ .window = .{
         .since = since,
-        .first = page.edges().first,
-        .last = page.edges().last,
+        .first = edges.first,
+        .last = edges.last,
         .more_above = more_above,
         .more_below = more_below,
     } });
@@ -686,6 +703,9 @@ const Rollup = struct {
 };
 
 const SubtreeFold = struct {
+    store: *const store_core.Store = undefined,
+    damaged: ?change_ring.Id = null,
+    cycle: bool = false,
     decoded: descendant_work.Row = undefined,
     work: WorkRead = undefined,
     roots: []const change_ring.Id = &.{},
@@ -702,7 +722,11 @@ const SubtreeFold = struct {
     }
 
     fn fold(self: *SubtreeFold, row: *const descendant_work.Row) error{ CorruptStore, ActionReadFailed }!void {
+        if (row.cycle) self.cycle = true;
         if (row.origin.slice().len != change_ring.id_bytes or row.session_ref.slice().len != change_ring.id_bytes or row.cycle) return error.CorruptStore;
+        const member = row.session_ref.slice()[0..change_ring.id_bytes].*;
+        if (self.store.isDamaged(member)) return;
+        errdefer self.damaged = member;
         var index: usize = 0;
         while (index < self.roots.len and !std.mem.eql(u8, row.origin.slice(), &self.roots[index])) : (index += 1) {}
         if (index == self.roots.len) return error.CorruptStore;
@@ -767,9 +791,20 @@ const ListRow = struct {
 };
 
 const ListScratch = struct {
+    refs: [session_list.session_list_page_size]change_ring.Id,
     works: [session_list.session_list_page_size]WorkRead,
     shown: [session_list.session_list_page_size]ShownRow,
     rollups: [session_list.session_list_page_size]Rollup,
+
+    fn healthy(list: *ListScratch, store: *const store_core.Store, page: []const change_ring.Id) []const change_ring.Id {
+        var count: usize = 0;
+        for (page) |id| {
+            if (store.isDamaged(id)) continue;
+            list.refs[count] = id;
+            count += 1;
+        }
+        return list.refs[0..count];
+    }
 };
 
 const ListRows = struct {
@@ -787,7 +822,9 @@ const ListRows = struct {
     }
 
     fn take(rows: *ListRows, row: *const ListRow) error{CorruptStore}!void {
-        rows.rows[try rows.slots.slotOf(row.session_ref.slice())] = row.*;
+        const kept = &rows.rows[try rows.slots.slotOf(row.session_ref.slice())];
+        kept.* = row.*;
+        kept.label = saved_label.labelWords(kept.label);
     }
 
     fn finish(rows: *const ListRows) error{CorruptStore}!void {
@@ -795,15 +832,29 @@ const ListRows = struct {
     }
 };
 
-noinline fn readRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, references: []const change_ring.Id, visitor: anytype) !void {
+noinline fn readRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, page: []const change_ring.Id, visitor: anytype) !void {
     const now_ms = try store_core.readUnixMilliseconds(a.lane.host.io);
-    try visitor.head();
-    const list = a.lane.reportScratch(ListScratch);
-    const works = list.works[0..references.len];
     const now = std.math.cast(u64, now_ms) orelse return error.IntegerOutOfRange;
+    const list = a.lane.reportScratch(ListScratch);
+    const references = while (true) {
+        const references = list.healthy(a.lane.host, page);
+        const fault = try loadRows(a, request, scratch, list, references, now) orelse break references;
+        try setAsideDamaged(a, request, scratch, list, references, now, fault);
+    };
+    try visitor.head();
+    try readRowSettings(a, list.shown[0..references.len], scratch.list_rows.rows[0..references.len], list.rollups[0..references.len], now, visitor);
+}
+
+const Fault = struct { cause: anyerror, member: ?change_ring.Id = null };
+
+noinline fn loadRows(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, list: *ListScratch, references: []const change_ring.Id, now: u64) !?Fault {
+    const works = list.works[0..references.len];
     const rollups = list.rollups[0..references.len];
     @memset(rollups, .{});
     const subtree = &scratch.subtree;
+    subtree.store = a.lane.host;
+    subtree.damaged = null;
+    subtree.cycle = false;
     subtree.roots = references;
     subtree.totals = rollups;
     subtree.now_ms = now;
@@ -815,14 +866,46 @@ noinline fn readRows(a: anytype, request: *const session_list.ListSessions, scra
     for (references, works) |*reference, *work| work.* = .{ .session = reference };
     try scratch.work_rows.queue(a, works);
     try scratch.list_rows.queue(a, references);
-    try runList(a);
-    try scratch.work_rows.finish();
-    if (subtree.failure) |err| return err;
-    try scratch.list_rows.finish();
-    const shown = &list.shown;
-    for (references, works, shown[0..references.len]) |*reference, *work, *row| row.* = .{ .reference = reference, .work = work };
-    try readRowSettings(a, shown[0..references.len], scratch.list_rows.rows[0..references.len], rollups, now, visitor);
+    runList(a) catch |err| {
+        if (!store_core.sessionDamaged(error{}, err)) return err;
+        a.failure = null;
+        a.failed_sql = null;
+        return .{ .cause = err };
+    };
+    checkRows(scratch, list, references, now) catch |err| {
+        if (subtree.cycle) return err;
+        return .{ .cause = err, .member = subtree.damaged };
+    };
+    return null;
 }
+
+fn checkRows(scratch: *Scratch, list: *ListScratch, references: []const change_ring.Id, now: u64) !void {
+    try scratch.work_rows.finish();
+    if (scratch.subtree.failure) |err| return err;
+    try scratch.list_rows.finish();
+    const shown = list.shown[0..references.len];
+    for (references, list.works[0..references.len], shown) |*reference, *work, *row| row.* = .{ .reference = reference, .work = work };
+    for (scratch.list_rows.rows[0..references.len], 0..) |*row, index| {
+        var sorted: [tool_name.max_tools][]const u8 = undefined;
+        _ = try rowValues(shown, list.rollups[0..references.len], index, now, row, &sorted);
+    }
+}
+
+noinline fn setAsideDamaged(a: anytype, request: *const session_list.ListSessions, scratch: *Scratch, list: *ListScratch, references: []const change_ring.Id, now: u64, found: Fault) !void {
+    var fault = found;
+    var suspects = references;
+    while (fault.member == null and suspects.len > 1) {
+        const half = suspects[0 .. suspects.len / 2];
+        if (try loadRows(a, request, scratch, list, half, now)) |within| {
+            fault = within;
+            suspects = half;
+        } else suspects = suspects[half.len..];
+    }
+    if (fault.member == null) fault = try loadRows(a, request, scratch, list, suspects, now) orelse return error.CorruptStore;
+    try a.lane.host.setAside(fault.member orelse suspects[0], fault.cause, list_operation);
+}
+
+const list_operation = "readSessionList";
 
 const ShownRow = struct { reference: *const change_ring.Id, work: *const WorkRead };
 
@@ -873,7 +956,6 @@ fn stateChangeAt(facts: ClockFacts, read: *const WorkRead, work: @import("../../
 fn rowValues(rows: []const ShownRow, rollups: []const Rollup, index: usize, now_ms: u64, row: *ListRow, sorted: *[tool_name.max_tools][]const u8) !session_list.Row {
     if (index == rows.len or !std.mem.eql(u8, row.session_ref.slice(), rows[index].reference)) return error.CorruptStore;
     const names = try report_domain.sortedToolNames(if (row.tools) |*tools| tools.slice() else null, sorted);
-    row.label = saved_label.labelWords(row.label);
     const work = try rows[index].work.work(row.created_at.get(), now_ms);
     if ((if (row.first_awaiting_action) |id| id.get() else null) != work.first_action) return error.CorruptStore;
     const permission_mode = try configuration_domain.permissionMode(row.permission_mode);
