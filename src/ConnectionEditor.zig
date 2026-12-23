@@ -161,12 +161,20 @@ fn applyResults(self: *Self, result: @import("connection_check_frame.zig").Resul
     defer scratch.deinit();
     var next = self.form;
     try next.observe(scratch.allocator(), result);
-    const same = next.fallback == self.form.fallback and std.meta.eql(next.dialects, self.form.dialects) and next.rules.len == self.form.rules.len and (next.rules.len == 0 or next.rules.ptr == self.form.rules.ptr);
-    const choosing = self.panel.choosing() and (same or self.panel.selectedIndex() == @backingInt(Field.authentication));
+    const choosing = self.panel.choosing() and self.choiceStands(&next);
     try self.applyForm(next);
     self.drawn_actions = null;
     if (choosing) return;
     self.panel.place(Row.count(&self.form) + self.actionIndex(if (form_core.Check.canFind(&self.form)) .find else .save));
+}
+
+fn choiceStands(self: *const Self, next: *const form_core.State) bool {
+    const at = self.panel.selectedIndex();
+    if (at == @backingInt(Field.authentication)) return true;
+    if (Row.count(next) != Row.count(&self.form)) return false;
+    const row = Row.atIndex(next, at);
+    if (row == .rule and !std.mem.eql(u8, next.rules[row.rule].pattern, self.form.rules[row.rule].pattern)) return false;
+    return Row.selected(next, row) == Row.selected(&self.form, row);
 }
 
 pub fn checked(self: *Self, words: ?[]const u8) void {
@@ -1662,6 +1670,24 @@ test "Connection editor keeps an open picker when a test finishes, except a form
         page.observed(result);
         try std.testing.expectEqual(case[2], page.form.rules.len);
         try std.testing.expectEqual(case[1], page.panel.choosing());
+    }
+}
+
+test "Connection editor closes a rule's format picker only when Find formats changed that rule" {
+    const target = try testTarget();
+    for ([_]connection.Codec{ .@"anthropic-messages/1", .@"open-responses/1" }) |found| {
+        var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
+        var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{.{ .pattern = "group-*", .family = .messages }} } }, &backend);
+        defer drive.deinit();
+        const page = drive.editor;
+        page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
+        try drive.row("Anthropic Messages");
+        try std.testing.expect(page.panel.choosing());
+        _ = page.form.updateCheck(.finding);
+        var result: check_frame.Result = .{ .listing = .available };
+        result.append(.{ .model = try .from("group-a"), .codec = found, .answer = .accepted });
+        page.observed(result);
+        try std.testing.expectEqual(found == .@"anthropic-messages/1", page.panel.choosing());
     }
 }
 
