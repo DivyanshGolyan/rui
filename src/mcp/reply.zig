@@ -61,6 +61,7 @@ pub const CallOutcome = union(enum) {
 
 pub const TaskLost = union(enum) {
     refused: Answer,
+    oversized: Answer,
     rpc_error: RpcError,
     unreadable: struct { status: u16, body: []const u8 },
 };
@@ -420,7 +421,7 @@ fn callAnswer(answer: Answer) CallOutcome {
 
 pub fn readTaskAnswer(answer: Answer, task_id: []const u8) CallOutcome {
     if (accessDenied(answer.status)) return .{ .task_lost = .{ .refused = answer } };
-    std.debug.assert(answer.extent == .complete);
+    if (answer.extent == .cut) return .{ .task_lost = .{ .oversized = answer } };
     const lost: CallOutcome = .{ .task_lost = .{ .unreadable = .{ .status = answer.status, .body = answer.bytes } } };
     if (answer.format == null) return lost;
     var fields: AnswerFields = .{ .bytes = answer.bytes };

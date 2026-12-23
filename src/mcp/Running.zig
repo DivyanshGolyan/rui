@@ -304,7 +304,7 @@ fn interrupted(self: *Running, answer: reply.Answer, cause: Cause) Step {
 
 fn finishReply(self: *Running, answer: reply.Answer, extent: Connection.FrameExtent) Step {
     const ending: result_text.Ending = if (self.task) |task|
-        if (extent == .oversized and !reply.accessDenied(answer.status)) .{ .oversized = answer } else .{ .outcome = reply.readTaskAnswer(answer, task.task_id) }
+        .{ .outcome = reply.readTaskAnswer(answer, task.task_id) }
     else switch (extent) {
         .complete => .{ .outcome = reply.readCallAnswer(answer) },
         .truncated => .{ .truncated = answer },
@@ -793,7 +793,7 @@ test "Running settles an oversized task poll with its prefix and retries one tha
             try std.testing.expect(ended == .timed_out);
             try std.testing.expectEqual(.retry, poll_next.after(.poll, ended, null));
         } else {
-            try std.testing.expect(std.mem.startsWith(u8, ended.oversized.bytes, task));
+            try std.testing.expect(std.mem.startsWith(u8, ended.outcome.task_lost.oversized.bytes, task));
             try std.testing.expectEqual(.settle, poll_next.after(.poll, ended, null));
         }
     }
