@@ -83,7 +83,7 @@ const floor_facts = rsql.Read(.{
         "current.output_reservation,current.context_window," ++ replay_wire.operationBindingSql("r") ++ "," ++ replay_wire.operationBindingAsSql("base_revision", "base") ++ "," ++ compaction_writer.hostWroteSql("base", null) ++ " AS base_host FROM model_call current " ++
         "JOIN session_revision r ON r.session_ref=current.session_ref AND r.revision=current.settings_revision " ++
         "LEFT JOIN model_call base ON base.operation_id=(SELECT selected.operation_id " ++
-        "FROM model_call selected @sqlite_index(model_call_compaction_bases) WHERE selected.session_ref=current.session_ref AND selected.purpose=1 " ++
+        "FROM model_call selected @index(model_call_compaction_bases) WHERE selected.session_ref=current.session_ref AND selected.purpose=1 " ++
         "AND " ++ store_schema.resolutionIs("selected.resolution_code", .compacted) ++ " AND selected.admission_position<current.admission_position " ++
         "ORDER BY selected.admission_position DESC LIMIT 1) " ++
         "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
