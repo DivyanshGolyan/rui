@@ -137,7 +137,25 @@ fn quoteEnd(comptime text: []const u8, comptime open: usize) usize {
     @compileError("schema: unclosed quote in " ++ text);
 }
 
-const mysql_migration_metadata = "UPDATE store SET format=" ++ format_text ++ " WHERE slot=1;\n";
+pub const store_row_format: u32 = blk: {
+    @setEvalBranchQuota(100_000);
+    for (migrations, 0..) |step, index| {
+        if (step.sqlite.len != 0 and std.mem.startsWith(u8, step.sqlite[0], "CREATE TABLE store(")) break :blk migration_baseline + index + 1;
+    }
+    @compileError("no step creates the store row");
+};
+
+const store_row_format_write = "UPDATE store SET format={d} WHERE slot=1";
+const store_meta_format_write = "UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'";
+
+pub fn formatWrite(buffer: []u8, format: u32) ![:0]const u8 {
+    if (format >= store_row_format) return std.fmt.bufPrintSentinel(buffer, store_row_format_write, .{format}, 0);
+    return std.fmt.bufPrintSentinel(buffer, store_meta_format_write, .{format}, 0);
+}
+
+fn mysqlFormatSave(comptime format: u32) []const u8 {
+    return std.fmt.comptimePrint(if (format >= store_row_format) store_row_format_write else store_meta_format_write, .{format}) ++ ";\n";
+}
 
 const MysqlMigrations = struct {
     script: [:0]const u8,
@@ -151,7 +169,7 @@ pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
         const index = from - migration_baseline;
         if (rsql.generatedSchema()) |generated| {
             const starts = generated.mysql_migration_starts;
-            const end = if (index + 1 == starts.len - 1) starts[index + 1] - mysql_migration_metadata.len else starts[index + 1];
+            const end = starts[index + 1] - mysqlFormatSave(from + 1).len;
             const terminated = generated.mysql_migration[starts[index]..end] ++ "\x00";
             break :blk terminated[0 .. terminated.len - 1 :0];
         }
@@ -174,7 +192,7 @@ pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
 
 fn mysqlMigrations() MysqlMigrations {
     return comptime blk: {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(1_000_000);
         if (rsql.generatedSchema()) |generated| break :blk .{
             .script = generated.mysql_migration,
             .starts = generated.mysql_migration_starts,
@@ -183,9 +201,8 @@ fn mysqlMigrations() MysqlMigrations {
         var script: []const u8 = "";
         for (migrations, starts[0..migrations.len]) |step, *start| {
             start.* = script.len;
-            script = script ++ mysqlMigration(step.from);
+            script = script ++ mysqlMigration(step.from) ++ mysqlFormatSave(step.from + 1);
         }
-        if (migrations.len != 0) script = script ++ mysql_migration_metadata;
         starts[migrations.len] = script.len;
         const terminated = script ++ "\x00";
         break :blk .{ .script = terminated[0..script.len :0], .starts = starts };
@@ -213,15 +230,15 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
         var expected: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer expected.deinit();
         inline for (migrations) |step| {
-            if (step.from >= from) for (step.mysql) |statement| {
-                try expected.writer.writeAll(statement);
-                try expected.writer.writeAll(";\n");
-            };
+            if (step.from >= from) {
+                for (step.mysql) |statement| {
+                    try expected.writer.writeAll(statement);
+                    try expected.writer.writeAll(";\n");
+                }
+                var buffer: [128]u8 = undefined;
+                try expected.writer.print("{s};\n", .{try formatWrite(&buffer, step.from + 1)});
+            }
         }
-        if (from < schema_version) try expected.writer.print(
-            "UPDATE store SET format={d} WHERE slot=1;\n",
-            .{schema_version},
-        );
         try std.testing.expectEqualStrings(expected.written(), mysqlMigrationFrom(@intCast(from)).?);
     }
     try std.testing.expectEqualStrings("", mysqlMigrationFrom(schema_version).?);
@@ -374,6 +391,14 @@ pub const objects_quota = rsql.schema.objects_quota;
 pub const hasIndex = rsql.schema.hasIndex;
 pub const partialIndex = rsql.schema.partialIndex;
 pub const columnNullable = rsql.schema.columnNullable;
+
+pub fn sqliteHasIndex(comptime name: []const u8) bool {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        for (indexes) |index| if (std.mem.eql(u8, index.name, name)) return onSqlite(index);
+        return false;
+    }
+}
 
 pub fn mysqlCanForceIndex(comptime name: []const u8) bool {
     comptime {

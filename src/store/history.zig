@@ -168,19 +168,8 @@ fn setSqliteFormat(database: *c.sqlite3, format: u32) !void {
     try sqlite.exec(database, try formatWrite(&buffer, format));
 }
 
-pub const store_row_format: u32 = blk: {
-    @setEvalBranchQuota(100_000);
-    const migrations = @import("migrations.zig");
-    for (migrations.steps, 0..) |step, index| {
-        if (step.sqlite.len != 0 and std.mem.startsWith(u8, step.sqlite[0], "CREATE TABLE store(")) break :blk migrations.baseline + index + 1;
-    }
-    @compileError("no step creates the store row");
-};
-
-pub fn formatWrite(buffer: []u8, format: u32) ![:0]const u8 {
-    if (format >= store_row_format) return std.fmt.bufPrintSentinel(buffer, "UPDATE store SET format={d} WHERE slot=1", .{format}, 0);
-    return std.fmt.bufPrintSentinel(buffer, "UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{format}, 0);
-}
+pub const store_row_format = schema.store_row_format;
+const formatWrite = schema.formatWrite;
 
 fn buildMysql(built: *Built, start: *const Start) !void {
     try mysql_dialect_check.historyFrom(.{ .format = start.format, .seeded = start.baseline_rows }, built.root(), fillMysql);
@@ -501,6 +490,28 @@ test "format 184 resumes index removal after a partial run with generated names"
     try built.exec(comptime schema.mysqlMigration(184));
     try built.upgrade();
     try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+}
+
+test "a MySQL upgrade interrupted during index removal resumes from its saved format" {
+    if (!try mysql_testing.available()) return error.SkipZigTest;
+    const drops_from = 184;
+    const step = schema.migrations[drops_from - schema.migration_baseline];
+    var ran: usize = 0;
+    for (step.mysql[0 .. step.mysql.len / 2]) |statement| ran += statement.len + ";\n".len;
+    for ([_]u32{ schema.migration_baseline, drops_from - 1 }) |from| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var built = try build(std.testing.io, .mysql, &tmp, &.{ .format = from });
+        defer built.deinit();
+        const script = schema.mysqlMigrationFrom(from).?;
+        const drops = std.mem.indexOf(u8, script, comptime schema.mysqlMigration(drops_from)).?;
+        try mysql_dialect_check.historyLoad(script[0 .. drops + ran], false);
+        try std.testing.expectEqual(drops_from, try built.storedFormat());
+        built.format = try built.storedFormat();
+        try built.upgrade();
+        try mysql_dialect_check.historyExpectUpgraded(built.root(), true);
+        try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
+    }
 }
 
 test "a Store built at every format from the baseline to the current one upgrades to a current Store" {
