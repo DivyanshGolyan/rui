@@ -69,6 +69,8 @@ pub const list_failures = .{
     .{ list_rows, error.SessionReadFailed },
     .{ changed_ancestors, error.SessionReadFailed },
     .{ descendant_work, error.SessionReadFailed },
+    .{ archived_newest_page, error.SessionReadFailed },
+    .{ archived_oldest_page, error.SessionReadFailed },
 } ++ report_domain.work_rows_failures;
 
 fn runList(a: anytype) !void {
