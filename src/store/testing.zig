@@ -396,6 +396,10 @@ pub fn statisticsSayEmpty(storage: *Store, comptime table: []const u8) !void {
     if (storage.kind() == .mysql) try mysql_testing.statisticsSayEmpty(storage, table);
 }
 
+pub fn restoreStatistics(storage: *Store, comptime table: []const u8) void {
+    if (storage.kind() == .mysql) mysql_testing.restoreStatistics(storage, table) catch @panic("failed to restore table statistics defaults");
+}
+
 pub const WorkBound = struct {
     ceiling: u64,
     allowance: u64,

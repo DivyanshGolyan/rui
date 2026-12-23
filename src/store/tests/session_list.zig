@@ -981,6 +981,7 @@ test "Session list delta caps seeds and ancestors and restarts in creation order
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
+            defer store_testing.restoreStatistics(&storage, "tool_record");
             const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commitGeneration() };
             const fixed = try configureTestSession(&storage, "delta-fixed");
             var ids: [513]change_ring.Id = undefined;
