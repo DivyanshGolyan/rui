@@ -4777,6 +4777,84 @@ test "store.mysql saved read loans return action pages, proposal bytes and resul
             try std.testing.expectEqualStrings(expected, capture.buffer[0..capture.buffered]);
         } else |err| try std.testing.expectError(err, driveClient(&unit, &read.loan));
     }
+    const original = @import("../protocol.zig").contentDigest("original");
+    inline for (.{
+        "UPDATE content SET form=1 WHERE digest=?1",
+        "UPDATE content SET form=0,byte_length=0,payload='' WHERE digest=?1",
+    }) |damage| {
+        try testing.exec(&storage, damage, .{&original});
+        var used = std.atomic.Value(u64).init(0);
+        var capture: @import("domain/report.zig").SessionReportCapture = .{ .writer = null, .io = std.testing.io, .budget = .{ .used = &used, .limit = 4096 } };
+        defer capture.deinit();
+        var buffer: [3]u8 = undefined;
+        var saved: Saved = .{ .source = .{ .result = "answered" }, .capture = &capture, .buffer = &buffer };
+        var read: store_core.LaneRead = .{ .query = .{ .saved_content = &saved } };
+        try std.testing.expect(try unit.lane.enqueue(&read.loan, session.slice(), .fixture));
+        try std.testing.expectError(error.SessionDamaged, driveClient(&unit, &read.loan));
+        try std.testing.expect(!storage.isFenced());
+    }
+}
+
+test "store.mysql damaged bytes read through an active lane refuse a reply and fence a Host read" {
+    if (store_core.compiled_lanes < 2 or !try available()) return error.SkipZigTest;
+    const content = @import("domain/content.zig");
+    const Client = struct {
+        reader: content.ContentReader = undefined,
+        result: anyerror!usize = undefined,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(client: *@This()) void {
+            var bytes: [64]u8 = undefined;
+            client.result = client.reader.read(0, &bytes);
+            client.done.store(true, .release);
+        }
+    };
+    const Damage = enum { digest, missing };
+    for ([_]content.Consumer{ .reply, .host }) |consumer| for (std.enums.values(Damage)) |damage| {
+        errdefer std.debug.print("{t} {t}\n", .{ consumer, damage });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testing.openMysql(&storage, &tmp, std.testing.io, .{ .lanes = store_core.compiled_lanes });
+        defer storage.close() catch unreachable;
+        const session = try testing.configureTestSessionHomedOn(&storage, 1, store_core.compiled_lanes, "bytes");
+        try testing.submitTestMessage(&storage, &tmp, "plain", "plain", session.slice(), "plain text");
+        try testing.submitTestMessageParts(&storage, &tmp, "parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
+        const position = try testing.queryU64(&storage, "SELECT admission_position FROM admission WHERE command_key=?1", .{"plain"});
+        const owner = try testing.queryU64(&storage, "SELECT admission_id FROM admission WHERE command_key=?1", .{"parts"});
+        const locations = [_]content.ContentLocation{
+            try storage.openActivityContent(&.{ .session = session, .position = position }),
+            try storage.openPublicPart(session.slice(), .{ .message = owner }, 1, 0),
+        };
+        for (locations) |location| switch (damage) {
+            .digest => try testing.exec(&storage, "UPDATE content SET payload=REVERSE(payload) WHERE content_id=?1", .{@as(u64, @intCast(location.content_id))}),
+            .missing => try testing.exec(&storage, "DELETE FROM content WHERE content_id=?1", .{@as(u64, @intCast(location.content_id))}),
+        };
+        var wake = try Wake.init();
+        defer wake.deinit();
+        var unit: LaneUnit = .{ .lane = locations[0].lane };
+        unit.attach(wake.sender());
+        defer detachIndependent(&unit);
+        for (locations) |location| {
+            try std.testing.expect(location.lane == unit.lane);
+            var client: Client = .{};
+            if (consumer == .reply) client.reader.openReply(location, false) else client.reader.open(location);
+            defer client.reader.close();
+            const thread = try std.Thread.spawn(.{}, Client.run, .{&client});
+            defer thread.join();
+            while (!client.done.load(.acquire)) {
+                _ = unit.receive();
+                while (!unit.idle()) if (!unit.advance()) unit.awaitForTesting();
+            }
+            if (consumer == .host) {
+                try std.testing.expect(std.meta.isError(client.result));
+                try std.testing.expect(storage.isFenced());
+                break;
+            }
+            try std.testing.expectError(error.SessionDamaged, client.result);
+            try std.testing.expect(!storage.isFenced());
+        }
+    };
 }
 
 fn publicLoan(unit: *LaneUnit, scope: enum { read, snapshot }, query: @FieldType(store_core.LaneRead, "query")) !void {
