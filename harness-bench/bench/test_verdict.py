@@ -1,6 +1,6 @@
 import unittest
 
-from bench.box import MEMORY_BYTES
+from bench import box
 from bench.ledger import NS
 from bench.report import shown_share
 from bench.verdict import RULES, judge, tool_delays
@@ -34,6 +34,7 @@ def memory(peak=2 ** 30, kills=0, own=2 ** 20):
 
 class JudgeTest(unittest.TestCase):
     def test_each_rule_fails_on_its_own_and_they_are_listed_in_rule_order(self):
+        limit = box.DEFAULT_SIZE.memory_bytes
         good, slow = calls([.1] * 50), calls([1.5] * 50)
         cases = (
             ('all hold', measured(), good, memory(), (), []),
@@ -41,11 +42,11 @@ class JudgeTest(unittest.TestCase):
             ('below 99 percent', measured(calls=98), good, memory(), (), ['throughput']),
             ('at 99 percent', measured(calls=99), good, memory(), (), []),
             ('slow', measured(), slow, memory(), (), ['delay']),
-            ('file cache at the limit without a kill', measured(), good, memory(MEMORY_BYTES + 8192), (), []),
-            ('own memory at the limit', measured(), good, memory(own=MEMORY_BYTES), (), []),
-            ('own memory over the limit', measured(), good, memory(own=MEMORY_BYTES + 1), (), ['memory']),
+            ('file cache at the limit without a kill', measured(), good, memory(limit + 8192), (), []),
+            ('own memory at the limit', measured(), good, memory(own=limit), (), []),
+            ('own memory over the limit', measured(), good, memory(own=limit + 1), (), ['memory']),
             ('oom killed', measured(), good, memory(kills=1), (), ['memory']),
-            ('everything', measured(calls=10), slow, memory(own=MEMORY_BYTES + 1), ('x',), list(RULES)),
+            ('everything', measured(calls=10), slow, memory(own=limit + 1), ('x',), list(RULES)),
         )
         for name, made, rows, held, correct, failed in cases:
             with self.subTest(name):
@@ -61,6 +62,12 @@ class JudgeTest(unittest.TestCase):
                 self.assertEqual((verdict['outcome'], shown_share(calls_made, ideal)), (outcome, shown))
         verdict = judge(measured(calls=2078, ideal_calls=2099), calls([.1] * 50), memory())
         self.assertEqual(verdict['reasons'], ['2078 of 2099 calls, below 99%'])
+
+    def test_own_memory_is_judged_against_the_selected_size(self):
+        for gib, failed in ((8, ['memory']), (10, []), (32, [])):
+            with self.subTest(gib=gib):
+                verdict = judge(measured(), [], memory(own=10 << 30), size=box.Size(gib))
+                self.assertEqual(verdict['failed'], failed)
 
     def test_an_unhealthy_generator_makes_the_level_invalid_unless_memory_was_killed(self):
         late = {'verdict': 'invalid', 'reasons': ['frame_late_p99 late']}

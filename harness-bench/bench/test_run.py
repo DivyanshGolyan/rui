@@ -495,6 +495,23 @@ class LevelsTest(unittest.TestCase):
         self.assertNotIn('cpu_per_call=', second)
         self.assertNotIn('disk_writes=', second)
 
+    def test_score_and_resume_require_the_size_used_by_find(self):
+        (self.root / 'bin/script.json').write_text(json.dumps({'levels': [OK]}))
+        directory = self.root / 'large'
+        find = ['find', '--harness', self.harness, '--box', 'none', '--out', str(directory),
+                '--start', '2', '--max', '2', '--bin-dir', str(self.root / 'bin')]
+        for command in (find, ['score', str(directory)]):
+            with self.subTest(command[0]), contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertEqual(__main__.main([*command, '--memory-gib', '32']), 0)
+                self.assertRegex(said.getvalue(), r'harness=\S+/32GiB')
+                self.assertTrue(all(' size=4vcpu/32GiB ' in line for line in said.getvalue().splitlines()
+                                    if not line.startswith('  ')))
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(__main__.main(command), 2)
+                self.assertIn('server size 4vcpu/8GiB', error.getvalue())
+        self.assertEqual(json.loads((directory / 'score.json').read_text())['size'],
+                         {'vcpus': 4, 'memory_bytes': 32 << 30})
+
     def test_a_result_for_another_server_cannot_be_scored_or_resumed(self):
         directory = self.root / 'runs'
         directory.mkdir()
@@ -512,7 +529,7 @@ class LevelsTest(unittest.TestCase):
         options = dict(bin_dir=self.root / 'bin', say=lambda line: None)
         directory = self.root / 'climb'
         score = report.find(self.harness, 'none', directory, start=2, top=3, **options)
-        self.assertEqual(score['size'], box.SIZE)
+        self.assertEqual(score['size'], box.DEFAULT_SIZE.record)
         self.assertEqual(json.loads((directory / 'score.json').read_text()), score)
         for harness, kind in (('null', 'none'), (self.harness, 'slurm')):
             with self.assertRaisesRegex(run.UsageError, 'holds results'):
@@ -520,7 +537,7 @@ class LevelsTest(unittest.TestCase):
         self.assertEqual([one['seed'] for one in report.results(directory)], ['round-1-find'])
         report.find(self.harness, 'none', directory, start=2, top=3, **options)
         self.assertEqual(len(report.results(directory)), 1)
-        self.assertIn(f'idle size={box.SIZE_LABEL} score=None (seed round-1-a has no finished confirm run)',
+        self.assertIn(f'idle size={box.DEFAULT_SIZE.label} score=None (seed round-1-a has no finished confirm run)',
                       report.summary(directory))
 
     def test_shared_and_per_agent_projects_never_resume_or_score_together(self):
@@ -555,7 +572,7 @@ class LevelsTest(unittest.TestCase):
                     'outcome': outcome, 'passed': passed, 'broke_at': 150 if outcome == 'fail' else None,
                     'broke_rule': 'delay' if outcome == 'fail' else None, 'files_wrong': False, 'files_checked': True,
                     'exited_before_ready': outcome == 'invalid', 'official': False, 'box': {'kind': 'none'},
-                    'size': box.SIZE, 'reasons': [], 'levels': []}
+                    'size': box.DEFAULT_SIZE.record, 'reasons': [], 'levels': []}
 
         def save(out, one):
             out.mkdir(parents=True)
@@ -583,7 +600,7 @@ class LevelsTest(unittest.TestCase):
                 status = __main__.main([*command, '--harness', 'null', '--box', 'none', '--out', str(directory)])
                 self.assertEqual((status, list(outcomes)), (3, []))
                 seed = first if name == 'confirm' else third
-                self.assertIn(f'null size={box.SIZE_LABEL} score=None (seed {seed} has no', said.getvalue())
+                self.assertIn(f'null size={box.DEFAULT_SIZE.label} score=None (seed {seed} has no', said.getvalue())
 
     def test_a_result_of_another_format_is_refused(self):
         for name, result in (('missing', {}), ('saved when a startup failure scored zero', {'format': 1}),

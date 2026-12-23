@@ -24,6 +24,13 @@ def levels(text):
         raise argparse.ArgumentTypeError(f'{text!r} is not a list of agent counts')
 
 
+def server_size(text):
+    gib = int(text)
+    if gib < 1:
+        raise argparse.ArgumentTypeError('memory must be a positive number of GiB')
+    return box.Size(gib)
+
+
 def parser():
     top = argparse.ArgumentParser(prog='python3 -m bench')
     commands = top.add_subparsers(dest='command', required=True)
@@ -47,8 +54,11 @@ def parser():
         command.add_argument('--keep', action='store_true', help='keep state, work and plan')
         for name in TIMES:
             command.add_argument(f"--{name.replace('_', '-')}", type=int, help=argparse.SUPPRESS)
-    commands.add_parser('score', help='print the levels and score under a directory').add_argument(
-        'directory', type=Path)
+    score = commands.add_parser('score', help='print the levels and score under a directory')
+    score.add_argument('directory', type=Path)
+    for command in (one, finding, confirming, every, score):
+        command.add_argument('--memory-gib', type=server_size, dest='size', metavar='N', default=box.DEFAULT_SIZE,
+                             help=f'server memory in GiB (default {box.DEFAULT_SIZE.memory_gib})')
     return top
 
 
@@ -61,17 +71,17 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, stop)
     try:
         if args.command == 'score':
-            print('\n'.join(report.summary(args.directory)))
+            print('\n'.join(report.summary(args.directory, args.size)))
             return 0
         times = {name: getattr(args, name) for name in TIMES if getattr(args, name) is not None}
         options = dict(settings=dict(args.set), state_root=args.state_root, bin_dir=args.bin_dir, keep=args.keep,
-                       timing=times)
+                       timing=times, size=args.size)
         if args.command == 'run':
             name = run.load_manifest(args.harness, options['settings'])['name']
             result = run.run(args.harness, args.levels, args.seed, args.box, args.out,
-                             say=lambda level: print(report.level_line(name, args.seed, level), flush=True),
+                             say=lambda level: print(report.level_line(name, args.seed, level, args.size), flush=True),
                              **options)
-            print(report.run_line(result))
+            print(report.run_line(result, args.size))
             return {'pass': 0, 'fail': 1, 'invalid': 3}[result['outcome']]
         say = lambda line: print(line, flush=True)
         if args.command == 'find':
@@ -83,8 +93,8 @@ def main(argv=None):
         else:
             report.climb_all(args.harness, args.box, args.out, args.start, args.max, say=say, **options)
             seeds = [climb.FIND_SEED, *climb.SEEDS]
-        done = report.results(args.out)
-        print(report.summary(args.out)[-1])
+        done = report.results(args.out, size=args.size)
+        print(report.summary(args.out, args.size)[-1])
         return 0 if all(climb.finished(done, seed) for seed in seeds) else 3
     except (run.UsageError, ValueError) as error:
         print(f'bench: {error}', file=sys.stderr)

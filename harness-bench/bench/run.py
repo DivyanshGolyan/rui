@@ -238,7 +238,8 @@ def kill_leftovers(before):
 
 
 class Run:
-    def __init__(self, box_kind, root, out, header, values, env, say, programs=()):
+    def __init__(self, box_kind, root, out, header, values, env, say, programs=(), size=box.DEFAULT_SIZE):
+        self.size = size
         self.kind, self.root, self.out, self.say = box_kind, root, out, say
         self.programs = programs
         self.header, self.values, self.env = header, values, env
@@ -336,7 +337,8 @@ class Run:
         if self.kind == 'systemd':
             cpus = box.whole_cores(self.allowed, box.siblings_of)
             self.unit = f'harness-bench-{os.getpid()}-{time.monotonic_ns()}.scope'
-        command = box.launch_command(self.kind, [*argv, '--config', str(config)], self.pidfile, cpus, self.unit)
+        command = box.launch_command(self.kind, [*argv, '--config', str(config)], self.pidfile,
+                                     cpus, self.unit, self.size)
         self.adapter = Child('adapter', command, self.events, self.out / 'adapter.log', self.root,
                              self.env, watch_exit=True)
         self.expect('ready', READY_S)
@@ -346,8 +348,8 @@ class Run:
         adapter = int(self.pidfile.read_text())
         if self.kind != 'none':
             leaf = box.cgroup_of(Path(f'/proc/{adapter}/cgroup').read_text())
-            group, self.limits = box.read_limits(leaf)
-            box.check_limits(self.limits)
+            group, self.limits = box.read_limits(leaf, size=self.size)
+            box.check_limits(self.limits, self.size)
             if {os.getpid(), self.loadgen.proc.pid} & set(box.members(group)):
                 raise box.Refused(f'{group} holds the runner or the load generator as well as the adapter')
             self.group = group
@@ -406,7 +408,7 @@ class Run:
     def judged(self, measured, rows, begin, end):
         current = self.current
         memory = self.memory()
-        judgement = verdict.judge(measured, rows, memory)
+        judgement = verdict.judge(measured, rows, memory, size=self.size)
         return {'level': current['level'], 'agents': current['agents'], **judgement, 'memory': memory,
                 **level_rates(measured, begin, end), 'pressure': pressure_of(begin, end),
                 'begin_ns': measured['begin_ns'], 'end_ns': measured['end_ns'], 'health': measured.get('health')}
@@ -608,7 +610,7 @@ def concluded(levels, wrong, planned):
 
 
 def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bin_dir=None, keep=False,
-        timing=None, say=lambda level: None):
+        timing=None, say=lambda level: None, size=box.DEFAULT_SIZE):
     if box_kind not in box.KINDS:
         raise UsageError(f'unknown box {box_kind!r}')
     if box_kind == 'systemd' and os.geteuid() != 0:
@@ -654,7 +656,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
 
     ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     before = own_descendants()
-    session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values))
+    session = Run(box_kind, root, out, header, values, env, say, harness_programs(manifest, values), size)
     drain_fault = None
     try:
         try:
@@ -698,7 +700,7 @@ def run(harness, levels, seed, box_kind, out, settings=None, state_root=None, bi
         'settle_s': header['settle_ns'] / NS, 'window_s': header['window_ns'] / NS,
         'min_calls': header['min_calls'], 'max_window_s': header['max_window_ns'] / NS,
         'process_groups': sample.RULE,
-        'size': box.SIZE,
+        'size': size.record,
         'box': {'kind': box_kind, 'cpus': list(session.limits.cpus) if session.limits else None,
                 'memory_max': session.limits.memory_max if session.limits else None,
                 'swap_max': session.limits.swap_max if session.limits else None,

@@ -10,8 +10,9 @@ That is why the rules, code, settings and raw results are all public, and why ev
 
 ## The server
 
-Every harness gets the same server with 4 vCPUs (two physical cores) and 8 GB of memory, with no swap.
-That gives a harness room to use several processes or threads while keeping the server small.
+Results on a server with 4 vCPUs (two physical cores), 8 GB of memory and no swap decide the main table.
+A separate table shows how every harness, including Rui, does with 32 GB of memory.
+Only the memory limit changes. Both tables use the same rules.
 The operating system enforces both limits.
 
 Everything a harness needs runs within those limits, including its server or library, the small adapter that sends it messages, its database, and the commands its agents run.
@@ -63,7 +64,7 @@ For every harness we publish its score, the first rule it broke, version, settin
 For each agent count we publish the raw records, added delay, CPU time per model call, memory per agent and the following measures of server use.
 
 - Average CPU use out of 4 vCPUs, including the agents' commands.
-- Peak memory used by the harness and adapter out of 8 GB, excluding the agents' commands and the files Linux caches. A page that several processes share is counted once.
+- Peak memory used by the harness and adapter out of the server’s memory limit, excluding the agents' commands and the files Linux caches. A page that several processes share is counted once.
 - Disk writes in bytes per second when the operating system reports them for the harness's cgroup.
 
 Crash and power-loss safety are described from each harness's documentation and marked as not tested.

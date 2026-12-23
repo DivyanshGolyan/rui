@@ -1,6 +1,6 @@
 import collections
 
-from bench.box import MEMORY_BYTES
+from bench import box
 from bench.ledger import NS, distribution
 
 RULES = ('correct', 'throughput', 'delay', 'memory')
@@ -31,7 +31,7 @@ def calls_per_agent(agents, rows, begin_ns, end_ns):
     return {'min': min(counts), 'max': max(counts), **distribution(counts)}
 
 
-def judge(measured, rows, memory, correct=()):
+def judge(measured, rows, memory, correct=(), size=box.DEFAULT_SIZE):
     begin, end = measured['begin_ns'], measured['end_ns']
     delays, overlaps = tool_delays(rows, begin, end)
     delay = distribution(delays) if delays else None
@@ -56,8 +56,8 @@ def judge(measured, rows, memory, correct=()):
             found['delay'] = f"delay p99 {delay['p99']:.2f} s, not below {delay_s:g} s"
         if memory['oom_kills']:
             found['memory'] = f"the kernel killed {memory['oom_kills']} process(es) for memory"
-        elif memory['own_bytes'] > MEMORY_BYTES:
-            found['memory'] = f"the processes' own memory {memory['own_bytes']} bytes is over {MEMORY_BYTES}"
+        elif memory['own_bytes'] > size.memory_bytes:
+            found['memory'] = f"the processes' own memory {memory['own_bytes']} bytes is over {size.memory_bytes}"
         return found
 
     if invalid and memory['oom_kills']:
