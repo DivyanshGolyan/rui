@@ -217,7 +217,7 @@ pub const Relist = struct {
                 }
                 self.servers.entries[index] = server;
                 const generation = self.ask(index);
-                self.rows[index].slot = .{ .asked = generation };
+                self.rows[index].slot.replaceServer(generation);
                 self.publishViewLocked(index);
                 changed = true;
             }

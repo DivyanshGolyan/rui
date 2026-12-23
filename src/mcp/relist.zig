@@ -32,6 +32,10 @@ pub const Slot = struct {
         self.apply(.{ .access = now_ms });
     }
 
+    pub fn replaceServer(self: *Slot, asked: u64) void {
+        self.* = .{ .asked = asked, .refresh_after_ms = self.refresh_after_ms };
+    }
+
     pub fn want(self: *Slot) u64 {
         self.asked += 1;
         return self.asked;
@@ -314,6 +318,27 @@ test "EXR-70 mix and jittered are deterministic and differ across their inputs" 
     try std.testing.expect(mix(9, 2, 3, 40) != mix(9, 2, 3, 41));
     try std.testing.expect(jittered(100_000, 5) <= 110_000);
     try std.testing.expect(jittered(100_000, 5) >= 100_000);
+}
+
+test "MCP list freshness keeps its minute across a replaced server" {
+    const listed: Outcome = .{ .listed = .{ .stale_at_ms = 0 } };
+    var slot: Slot = .{};
+    slot.replaceServer(1);
+    slot.begin(0);
+    slot.end(listed, 0);
+    slot.access(0);
+    try std.testing.expectEqual(0, slot.wakeAt());
+    slot.begin(0);
+    slot.end(listed, 0);
+
+    slot.replaceServer(2);
+    try std.testing.expect(slot.due(10_000));
+    slot.begin(10_000);
+    slot.end(listed, 10_000);
+    slot.access(refresh_floor_ms - 1);
+    try std.testing.expectEqual(null, slot.wakeAt());
+    slot.access(refresh_floor_ms);
+    try std.testing.expectEqual(0, slot.wakeAt());
 }
 
 test "MCP list freshness gates refresh on access without scheduling a wake" {
