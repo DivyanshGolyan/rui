@@ -86,16 +86,19 @@ pub fn probe(allocator: std.mem.Allocator, io: std.Io, served: *const providers.
     for (sample.models[0..sample.count]) |*model| {
         var attempts: Attempts = .{ .policy = served.policy, .find = find and served.policy != null };
         var codec = if (served.policy) |policy| connection.formatFor(policy, model.slice()).dialect else served.formats.only().codec;
+        var first: ?frame.Request = null;
         while (true) {
             const trial: Trial = send(allocator, io, served, ca_file, deadline, cancel, model.slice(), codec) catch |err| switch (err) {
                 error.Cancelled => return error.Cancelled,
                 else => .{ .answer = .no_answer },
             };
+            const request: frame.Request = .{ .model = model.*, .codec = codec, .answer = trial.answer };
+            if (first == null) first = request;
             if (attempts.next(codec, trial)) |other| {
                 codec = other;
                 continue;
             }
-            result.append(.{ .model = model.*, .codec = codec, .answer = trial.answer });
+            result.append(if (trial.answer == .accepted) request else first.?);
             if (trial.next == .stop) return result;
             break;
         }
@@ -539,6 +542,55 @@ test "Draft Test lists models, sends one test request, and reports the provider'
             try encodeRequest(answer.codec, answer.model, &expected.writer);
             try std.testing.expectEqualStrings(expected.written(), request.body.items);
         }
+    }
+}
+
+test "a search that finds no format keeps the answer to the connection's own format" {
+    const Peer = @import("http").testing.Peer;
+    const Fixture = struct {
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            const accepts: *const bool = @ptrCast(@alignCast(peer.options.context.?));
+            const path = stream.path.items;
+            if (std.mem.eql(u8, stream.method.items, "GET")) return peer.respond(stream, 200, "{\"data\":[{\"id\":\"draft-model\"}]}");
+            if (std.mem.eql(u8, path, "/v1/responses")) return peer.respond(stream, 400, "{\"error\":{\"message\":\"own words\",\"type\":\"invalid_request_error\"}}");
+            if (accepts.* and std.mem.eql(u8, path, "/v1/chat/completions")) return peer.respond(stream, 200, "data: {}\n\n");
+            peer.respond(stream, 404, "{}");
+        }
+
+        fn work(served: *const providers.Served, deadline: std.Io.Clock.Timestamp, cancel: *std.atomic.Value(bool), done: *std.atomic.Value(bool)) error{Cancelled}!Result {
+            defer done.store(true, .release);
+            return probe(std.testing.allocator, std.testing.io, served, null, deadline, cancel, true);
+        }
+    };
+    for ([_]bool{ false, true }) |accepts| {
+        const peer = try Peer.start(std.testing.allocator, .{ .on_request = Fixture.respond, .context = @constCast(&accepts) });
+        defer peer.stop();
+        const policy: connection.Connection = .{
+            .name = connection.Name.parse("alpha").?,
+            .label = "Alpha",
+            .base_url = std.mem.cutSuffix(u8, peer.url(), "/responses").?,
+            .credential = .none,
+            .headers = &.{},
+            .refusals = &.{},
+            .formats = &.{.{ .family = .responses, .dialect = .@"open-responses/1", .web_search = false }},
+            .assign = &.{},
+            .models = .{ .list = .openai, .allow = null },
+        };
+        var served: providers.Served = .{ .policy = &policy, .formats = .{}, .credential = .none, .list = .openai };
+        var url: [2048]u8 = undefined;
+        served.formats.put(try connection.resolveEndpoint(&policy, policy.formats[0], &url));
+        const observed = try runPeerCheck(Result, Fixture.work, peer, &served);
+        try std.testing.expectEqual(@as(usize, 1), observed.count);
+        const request = observed.requests[0];
+        if (accepts) {
+            try std.testing.expectEqual(protocol.Codec.@"openai-chat-completions/1", request.codec);
+            try std.testing.expect(request.answer == .accepted);
+            continue;
+        }
+        try std.testing.expectEqual(protocol.Codec.@"open-responses/1", request.codec);
+        try std.testing.expectEqual(@as(u16, 400), request.answer.rejected.status);
+        var line: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
+        try std.testing.expectEqualStrings("invalid_request_error: own words", request.answer.rejected.report.joined(&line));
     }
 }
 

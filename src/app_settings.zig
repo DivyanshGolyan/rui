@@ -808,7 +808,24 @@ pub fn openingFile(self: *const Self) bool {
 }
 
 pub fn editFile(self: *Self) void {
-    self.reloadFile(runEditor(self.connection_editor.?.fileEdit().?.config) catch "Could not open the settings editor.");
+    const config = self.connection_editor.?.fileEdit().?.config;
+    const before = settingsDigest(config);
+    self.fileEdited(before, runEditor(config) catch "Could not open the settings editor.");
+}
+
+fn fileEdited(self: *Self, before: ?u64, notice: ?[]const u8) void {
+    const after = settingsDigest(self.connection_editor.?.fileEdit().?.config);
+    self.reloadFile(notice);
+    if (before == null or before != after) self.askRestart();
+}
+
+fn settingsDigest(config: ConnectionEditor.SettingsFile) ?u64 {
+    const gpa = config.init.gpa;
+    const path = host_settings.savedPath(config.init, gpa, config.store) catch return null;
+    defer gpa.free(path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(config.init.io, path, gpa, .unlimited) catch return null;
+    defer @import("secret_value.zig").wipeAndFree(gpa, bytes, .of(u8), @returnAddress());
+    return std.hash.Wyhash.hash(0, bytes);
 }
 
 fn reloadFile(self: *Self, notice: ?[]const u8) void {
@@ -3171,6 +3188,15 @@ test "a reopened connection shows its file, even when the file returned to the f
     page.backend.?.edit_connections.?.file = form.backend.file;
     page.reloadFile(null);
     try std.testing.expectEqualStrings("Work", page.connection_editor.?.label.text());
+    for ([_]bool{ false, true }) |edited| {
+        page.connection_editor.?.file = .{ .opening = name };
+        const before = settingsDigest(page.connection_editor.?.backend.file.?);
+        const current = (try host_settings.inspectSavedConnections(init, dir, &failure)).slice()[0];
+        if (edited) _ = try host_settings.editSavedConnection(init, dir, name, .{ .edit = .{ .expected = current.revision, .patch = .{ .label = "By hand" } } }, &failure);
+        page.fileEdited(before, null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(edited)), fixture.restarts);
+        try std.testing.expectEqualStrings(if (edited) "By hand" else "Work", page.connection_editor.?.label.text());
+    }
 }
 
 test "a saved connection change restarts the Host so it is usable right away; anything else leaves the Host alone" {

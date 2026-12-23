@@ -360,8 +360,8 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, index: usize) !void {
                 self.file.step(.{ .open = self.form.screen.edit.target.name });
             },
             .copy => {
-                try self.backend.file.?.clipboard.text(ctx, self.command);
-                self.file.step(.{ .show = "Copied" });
+                const copied = if (self.backend.file.?.clipboard.text(ctx, self.command)) |_| true else |_| false;
+                self.file.step(.{ .show = if (copied) "Copied" else "Could not copy. Try again." });
             },
         }
     } else if (index == @backingInt(Field.authentication)) {
@@ -1794,6 +1794,14 @@ test "Settings file validates and saves an unsaved draft before opening the defa
     try std.testing.expectEqualStrings("host.json", std.fs.path.basename(page.file_path));
     _ = try drive.frame(40, 26);
     try std.testing.expect(std.mem.indexOf(u8, page.panel.props.status_spans[0].text, "/\nhost.json\n") != null);
+    var tiny: [8]u8 = undefined;
+    var full: std.Io.Writer = .{ .buffer = &tiny, .vtable = &.{ .drain = std.Io.Writer.failingDrain, .flush = std.Io.Writer.noopFlush } };
+    page.backend.file.?.clipboard = &.{ .out = &full };
+    try drive.row("Copy command");
+    try std.testing.expectEqualStrings("Could not copy. Try again.", page.file.dialog.?);
+    page.backend.file.?.clipboard = &.{};
+    try drive.row("Copy command");
+    try std.testing.expectEqualStrings("Copied", page.file.dialog.?);
     try drive.key(vaxis.Key.escape);
     try std.testing.expect(page.file == .hidden);
     try std.testing.expectEqual(0, fixture.cancelled);
