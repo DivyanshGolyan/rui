@@ -21,7 +21,7 @@ const Self = @This();
 pub const SettingsFile = struct {
     init: std.process.Init,
     store: []const u8,
-    home: []const u8,
+    named: bool,
     clipboard: *const @import("Clipboard.zig"),
 };
 
@@ -161,7 +161,8 @@ fn applyResults(self: *Self, result: @import("connection_check_frame.zig").Resul
     defer scratch.deinit();
     var next = self.form;
     try next.observe(scratch.allocator(), result);
-    const choosing = self.panel.choosing() and self.panel.selectedIndex() == @backingInt(Field.authentication);
+    const same = next.fallback == self.form.fallback and std.meta.eql(next.dialects, self.form.dialects) and next.rules.len == self.form.rules.len and (next.rules.len == 0 or next.rules.ptr == self.form.rules.ptr);
+    const choosing = self.panel.choosing() and (same or self.panel.selectedIndex() == @backingInt(Field.authentication));
     try self.applyForm(next);
     self.drawn_actions = null;
     if (choosing) return;
@@ -601,11 +602,9 @@ fn prepareFile(self: *Self) !void {
     if (self.command.len == 0) {
         const a = self.memory.allocator();
         self.file_path = try host.savedPath(config.init, a, config.store);
-        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const default = try @import("preference_values.zig").defaultStore(config.home, &buffer);
         var command: std.Io.Writer.Allocating = .init(a);
         try command.writer.writeAll("rui host settings --edit");
-        if (!std.mem.eql(u8, config.store, default)) {
+        if (config.named) {
             try command.writer.writeAll(" --store ");
             try writeStore(&command.writer, config.store);
         }
@@ -1646,9 +1645,9 @@ test "Connection editor keeps a refused pattern paste blocked when another rule 
     try std.testing.expectEqual(1, backend.submitted);
 }
 
-test "Connection editor keeps the authentication picker open when a test finishes, and closes the format picker it changed" {
+test "Connection editor keeps an open picker when a test finishes, except a format picker the test changed" {
     const target = try testTarget();
-    for ([_]struct { []const u8, bool }{ .{ "Authentication", true }, .{ "Request format", false } }) |case| {
+    for ([_]struct { []const u8, bool, usize }{ .{ "Authentication", true, 1 }, .{ "Request format", false, 1 }, .{ "Request format", true, 0 } }) |case| {
         var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{} } } };
         var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example") } }, &backend);
         defer drive.deinit();
@@ -1659,11 +1658,10 @@ test "Connection editor keeps the authentication picker open when a test finishe
         try std.testing.expect(page.panel.choosing());
         var result: check_frame.Result = .{ .listing = .available };
         result.append(.{ .model = try .from("a-one"), .codec = .@"open-responses/1", .answer = .accepted });
-        result.append(.{ .model = try .from("b-two"), .codec = .@"anthropic-messages/1", .answer = .accepted });
+        if (case[2] == 1) result.append(.{ .model = try .from("b-two"), .codec = .@"anthropic-messages/1", .answer = .accepted });
         page.observed(result);
-        try std.testing.expectEqual(1, page.form.rules.len);
+        try std.testing.expectEqual(case[2], page.form.rules.len);
         try std.testing.expectEqual(case[1], page.panel.choosing());
-        if (case[1]) try std.testing.expectEqual(@backingInt(Field.authentication), page.panel.selectedIndex());
     }
 }
 
@@ -1752,12 +1750,20 @@ test "Settings file validates and saves an unsaved draft before opening the defa
     const page = drive.editor;
     page.backend.file = .{
         .init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &drive.arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &env, .preopens = .empty },
-        .home = home,
+        .named = false,
         .store = store,
         .clipboard = &.{},
     };
     try drive.row("Edit settings file");
     try std.testing.expectEqualStrings("rui host settings --edit", page.command);
+    page.backend.file.?.named = true;
+    page.command = "";
+    try page.prepareFile();
+    try std.testing.expect(std.mem.startsWith(u8, page.command, "rui host settings --edit --store "));
+    try std.testing.expect(std.mem.indexOf(u8, page.command, "/.local/share/rui/store") != null);
+    page.backend.file.?.named = false;
+    page.command = "";
+    try page.prepareFile();
     try std.testing.expectEqualStrings(store, std.fs.path.dirname(page.file_path).?);
     try std.testing.expectEqualStrings("host.json", std.fs.path.basename(page.file_path));
     _ = try drive.frame(40, 26);
@@ -1868,7 +1874,7 @@ test "Find formats takes focus after the fixed actions without moving any of the
         defer drive.deinit();
         const page = drive.editor;
         page.backend.check = .{ .submit = TestBackend.checkDraft, .cancel = TestBackend.cancelCheck };
-        page.backend.file = .{ .init = undefined, .store = "/tmp/example", .home = "/tmp", .clipboard = &.{} };
+        page.backend.file = .{ .init = undefined, .store = "/tmp/example", .named = false, .clipboard = &.{} };
         try page.loadPatterns(&.{.{ .pattern = "group-*", .family = .messages }});
         var result: check_frame.Result = .{ .listing = .available };
         result.append(.{ .model = try .from("group-x"), .codec = .@"anthropic-messages/1", .answer = .no_answer });

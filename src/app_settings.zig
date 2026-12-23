@@ -3127,7 +3127,7 @@ test "a saved draft whose settings file cannot be reloaded leaves its form, so i
         const form = page.connection_editor.?;
         form.backend.file = .{
             .init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = std.testing.io, .environ_map = &env, .preopens = .empty },
-            .home = dir,
+            .named = true,
             .store = store,
             .clipboard = &.{},
         };
@@ -3165,7 +3165,7 @@ test "a reopened connection shows its file, even when the file returned to the f
     } });
     defer page.closeConnectionEditor();
     const form = page.connection_editor.?;
-    form.backend.file = .{ .init = init, .home = dir, .store = dir, .clipboard = &.{} };
+    form.backend.file = .{ .init = init, .named = true, .store = dir, .clipboard = &.{} };
     try std.testing.expectEqual(null, form.label.set("Draft", 5));
     form.file = .{ .opening = name };
     page.backend.?.edit_connections.?.file = form.backend.file;
