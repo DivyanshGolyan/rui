@@ -2659,7 +2659,7 @@ const due_retries = rsql.Read(.{
     .loop_debt = true,
     .sql = retry_admission_select_text,
     .Args = struct { now_ms: u64, after: u64 },
-    .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, attempt_ordinal: rsql.Positive, retry_due_at_ms: u64, session: rsql.SessionHead },
+    .Row = struct { turn_id: u64, operation_id: rsql.Positive, attempt_ordinal: u64, retry_due_at_ms: u64, session: rsql.SessionHead },
     .cardinality = .each,
 });
 
@@ -2687,7 +2687,7 @@ const RetrySurvey = struct {
     corrupt: bool = false,
 
     pub fn visit(survey: *RetrySurvey, row: *const due_retries.Row) bool {
-        if (retry_policy.isFinal(row.attempt_ordinal.get()) or row.retry_due_at_ms > survey.now_ms) {
+        if (retry_policy.isFinal(row.attempt_ordinal) or row.retry_due_at_ms > survey.now_ms) {
             survey.corrupt = true;
             return false;
         }

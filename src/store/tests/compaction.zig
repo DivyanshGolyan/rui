@@ -1391,7 +1391,7 @@ test "bounded compound admission invalidates revised and stopped work and releas
     }.run);
 }
 
-test "canonical compound pressure fences a missing complete index before a pending image can select compaction" {
+test "canonical compound pressure leaves out a chat missing its complete index before a pending image can select compaction" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]bool{ false, true }) |under_limit| {
@@ -1416,10 +1416,7 @@ test "canonical compound pressure fences a missing complete index before a pendi
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content_part", .{}));
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_call WHERE session_ref=?1", .{session.slice()}));
                 const good = try configureTestSession(&storage, "intact");
-                if (under_limit) {
-                    try std.testing.expectError(error.SessionDamaged, testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
-                } else try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
-                try std.testing.expectError(error.SessionDamaged, storage.inspectSessionForTesting(session.slice()));
+                try std.testing.expect(try storage.admitModelAttempt(.message, .{}) == null);
                 try std.testing.expect((try storage.inspectSessionForTesting(good.slice())).found);
                 try std.testing.expect(!storage.isFenced());
             }
