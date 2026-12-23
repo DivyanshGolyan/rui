@@ -660,10 +660,7 @@ fn replaceConnectionList(gpa: std.mem.Allocator, document: *std.json.Value, list
     if (list) |next| try put(gpa, document, "connections", next) else remove(document, "connections");
 }
 
-const ConnectionDestination = union(enum) { draft, save: []const u8 };
-
-fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settings: *const hs.Settings, intent: ConnectionIntent.Named, destination: ConnectionDestination, failure: *start_report.Failure) !ConnectionPlan {
-    const key_path = if (destination == .save) destination.save else null;
+fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settings: *const hs.Settings, intent: ConnectionIntent.Named, key_path: ?[]const u8, failure: *start_report.Failure) !ConnectionPlan {
     const name = intent.name.slice();
     const prior = lookup(document.*, "connections") orelse std.json.Value{ .array = .init(gpa) };
     const index = connectionIndex(prior.array.items, name);
@@ -740,7 +737,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
         };
         const previous = if (index) |i| &settings.connections.entries[i].value else null;
         if (patch.formats) |formats| {
-            try putRules(gpa, entry, previous, formats, if (change == .standard_openai) .standard_openai else if (destination == .draft) .include_saved else .assigned, failure);
+            try putRules(gpa, entry, previous, formats, change == .standard_openai, failure);
         }
         if (patch.label) |label| try put(gpa, entry, "label", .{ .string = label });
         if (patch.base_url) |url| try put(gpa, entry, "base_url", .{ .string = url });
@@ -756,7 +753,7 @@ fn planNamedConnection(gpa: std.mem.Allocator, document: *std.json.Value, settin
     return .{ .write = .{ .document = document.*, .check = check, .key = key } };
 }
 
-fn putRules(a: std.mem.Allocator, entry: *std.json.Value, prior: ?*const served_connection.Connection, routing: connection_rules.Formats, mode: enum { assigned, include_saved, standard_openai }, failure: *start_report.Failure) !void {
+fn putRules(a: std.mem.Allocator, entry: *std.json.Value, prior: ?*const served_connection.Connection, routing: connection_rules.Formats, web_search: bool, failure: *start_report.Failure) !void {
     const rules = routing.rules;
     var formats: std.json.Array = .init(a);
     var seen: std.EnumSet(served_connection.Family) = .empty;
@@ -768,15 +765,14 @@ fn putRules(a: std.mem.Allocator, entry: *std.json.Value, prior: ?*const served_
         try formats.append(try jsonValue(a, served_connection.Endpoint{
             .family = family,
             .dialect = routing.dialects.get(family),
-            .web_search = if (old) |endpoint| endpoint.web_search else mode == .standard_openai,
+            .web_search = if (old) |endpoint| endpoint.web_search else web_search,
             .path = if (old) |endpoint| endpoint.path else null,
         }, failure));
     }
-    if (mode == .include_saved) {
-        if (prior) |saved_entry| for (saved_entry.formats) |endpoint| {
-            if (!seen.contains(endpoint.family)) try formats.append(try jsonValue(a, endpoint, failure));
-        };
-    }
+    // Chats that already use a format keep needing its endpoint after the rules stop choosing it.
+    if (prior) |saved_entry| for (saved_entry.formats) |endpoint| {
+        if (!seen.contains(endpoint.family)) try formats.append(try jsonValue(a, endpoint, failure));
+    };
     var assignments: std.json.Array = .init(a);
     var i: usize = 0;
     while (i < rules.len) {
@@ -833,7 +829,7 @@ fn prepareNamedCandidate(init: std.process.Init, scratch: std.mem.Allocator, dir
     const current = try saved(init, scratch, dir, settings, failure);
     if (settings.store != .sqlite) return error.UnsupportedHostConfiguration;
     var document: std.json.Value = .{ .object = try current.object.clone(scratch) };
-    const plan = try planNamedConnection(scratch, &document, settings, .{ .name = name, .change = change }, .draft, failure);
+    const plan = try planNamedConnection(scratch, &document, settings, .{ .name = name, .change = change }, null, failure);
     const key = switch (plan) {
         .settled => |settled| switch (settled) {
             .unchanged => "",
@@ -958,7 +954,7 @@ const ConnectionTransaction = struct {
         var next: std.json.Value = .{ .object = try document.object.clone(ctx.gpa) };
         const plan: ConnectionPlan = switch (ctx.intent) {
             .confirm => |check| return ctx.confirm(settings, document, check),
-            .named => |named| try planNamedConnection(ctx.gpa, &next, settings, named, .{ .save = ctx.key_path.slice() }, ctx.failure),
+            .named => |named| try planNamedConnection(ctx.gpa, &next, settings, named, ctx.key_path.slice(), ctx.failure),
             .replace => |value| replace: {
                 const list = if (value) |given| list: {
                     try input(ctx.init, settings, "connections", given, ctx.failure);
@@ -2888,6 +2884,17 @@ test "connection discovery keeps saved endpoints and the successful model list a
         try std.testing.expectEqual(if (case == .unassigned_responses) protocol.Codec.@"openai-responses/3" else protocol.Codec.@"anthropic-messages/1", restored.dialect);
         if (case != .messages_only) {
             try std.testing.expectEqualStrings("/custom", restored.requestPath());
+            const unrelated = [_]FormatRule{.{ .pattern = "chat-*", .family = .chat_completions }};
+            const edited = try editSavedConnection(init, dir, name, .{ .edit = .{
+                .expected = result.committed.expected.entry,
+                .patch = .{ .formats = .{ .fallback = policy.formats[0].family, .dialects = form.dialects, .rules = &unrelated } },
+            } }, &failure);
+            try std.testing.expect(edited == .committed);
+            const after = try readSavedConnectionSettings(init, dir, scratch, &failure);
+            defer after.deinit();
+            const kept = after.connections.entries[0].value.endpointFor(restored.family).?;
+            try std.testing.expectEqual(restored.dialect, kept.dialect);
+            try std.testing.expectEqualStrings("/custom", kept.requestPath());
             continue;
         }
         try std.testing.expectEqual(.openai, policy.models.list);
@@ -4930,7 +4937,7 @@ test "named connection preset plans own their names and preserve a built-in Open
         const plan = try planNamedConnection(a, &document, settings, .{
             .name = served_connection.Name.parse(row.name).?,
             .change = row.change,
-        }, .draft, &failure);
+        }, null, &failure);
         if (row.conflict) {
             try std.testing.expect(plan == .settled and plan.settled == .conflict);
             try std.testing.expectEqualStrings(row.saved, try encoded(a, document));

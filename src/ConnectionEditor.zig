@@ -132,6 +132,9 @@ fn loadPatterns(self: *Self, source: []const Rule) !void {
     for (patterns, rules) |*input, *rule| {
         input.* = .initLocked(try a.alloc(u8, @max(@import("protocol.zig").max_model_bytes + 1, rule.pattern.len)), .pastes_only);
         if (input.set(rule.pattern, rule.pattern.len) != null) return error.InvalidPattern;
+        for (self.patterns) |*previous| {
+            if (previous.text().ptr == rule.pattern.ptr) input.rejected = previous.rejected;
+        }
         rule.pattern = input.text();
     }
     self.pattern_memory.deinit();
@@ -1598,6 +1601,29 @@ test "Connection rule rows validate, scroll and remove through the drawn picker"
     try drive.key(vaxis.Key.enter);
     try std.testing.expectEqual(16, page.form.rules.len);
     try std.testing.expectEqualStrings("group-*", page.form.rules[0].pattern);
+}
+
+test "Connection editor keeps a refused pattern paste blocked when another rule is removed" {
+    const target = try testTarget();
+    var backend: TestBackend = .{ .want = .{ .edit = .{ .expected = target.revision, .patch = .{ .formats = .{ .rules = &.{.{ .pattern = "kept-*x", .family = .messages }} } } } } };
+    var drive = try TestDriver.init(.{ .edit = .{ .target = target, .base_url = try .from("https://gateway.example"), .rules = &.{
+        .{ .pattern = "gone-*", .family = .messages },
+        .{ .pattern = "kept-*", .family = .messages },
+    } } }, &backend);
+    defer drive.deinit();
+    const page = drive.editor;
+    _ = try drive.frame(46, 30);
+    try drive.row("kept-*");
+    try drive.paste(&@as([@import("protocol.zig").max_model_bytes + 2]u8, @splat('a')));
+    try std.testing.expect(page.patterns[1].rejected != null);
+    try page.pickFormat(form_core.first_rule, RequestFormat.labels.len);
+    try std.testing.expectEqual(1, page.form.rules.len);
+    try drive.row("Save changes");
+    try std.testing.expectEqual(0, backend.submitted);
+    try std.testing.expectEqualStrings("Review the refused input.", page.issue.?);
+    try drive.send(.{ .key_press = .{ .codepoint = 'x', .text = "x" } });
+    try drive.row("Save changes");
+    try std.testing.expectEqual(1, backend.submitted);
 }
 
 test "Connection editor keeps a catalog paste on its row when Find formats answers late" {
