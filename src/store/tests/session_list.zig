@@ -2,6 +2,8 @@ const shared_fixtures = @import("../tests.zig");
 const std = @import("std");
 const protocol = @import("../../protocol.zig");
 const change_ring = @import("../../change_ring.zig");
+const protocol_reply = @import("../../protocol_reply.zig");
+const session_list = @import("../../session_list.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const reads_domain = @import("../domain/reads.zig");
@@ -1986,16 +1988,21 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
     }.run);
 }
 
-const damaged_chats = 18;
+const damaged_chats = 28;
 
 const DamagedListing = enum {
     full,
     changed,
-    archived,
+    archived_from_newest,
+    archived_from_oldest,
 
     fn broken(at: usize) bool {
         const width = protocol.session_list_page_size;
         return at == 1 or at == 5 or (at >= width and at < 2 * width);
+    }
+
+    fn archived(listing: DamagedListing) bool {
+        return listing == .archived_from_newest or listing == .archived_from_oldest;
     }
 };
 
@@ -2013,14 +2020,14 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
         id.* = session.slice()[0..change_ring.id_bytes].*;
     }
     if (listing == .changed) std.mem.sort(change_ring.Id, &listed, {}, testingIdLess);
-    if (listing == .archived) std.mem.reverse(change_ring.Id, &listed);
+    if (listing.archived()) std.mem.reverse(change_ring.Id, &listed);
     for (&listed, 0..) |*id, index| if (DamagedListing.broken(index)) {
         var file: [32]u8 = undefined;
         var message: [32]u8 = undefined;
         try submitTestMessage(&storage, &tmp, try std.fmt.bufPrint(&file, "damaged-input-{d}", .{index}), try std.fmt.bufPrint(&message, "damaged-message-{d}", .{index}), id, try std.fmt.bufPrint(&key, "words {d}", .{index}));
-        if (listing != .archived) _ = (try storage.admitModelAttempt(.message, .{})).?;
+        if (!listing.archived()) _ = (try storage.admitModelAttempt(.message, .{})).?;
     };
-    if (listing == .archived) {
+    if (listing.archived()) {
         var index: usize = damaged_chats;
         while (index > 0) {
             index -= 1;
@@ -2030,60 +2037,62 @@ fn expectDamagedPages(case: *store_testing.Case, listing: DamagedListing) !void 
             try std.testing.expect(storage.archiveSession(&command, .{}) == .accepted);
         }
     }
-    for (&listed, 0..) |*id, index| if (DamagedListing.broken(index)) {
-        if (listing == .archived)
-            try store_testing.handDelete(&storage, "UPDATE content SET private=1 WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{id})
+    var healthy: [damaged_chats]change_ring.Id = undefined;
+    var total: usize = 0;
+    for (&listed, 0..) |*id, index| {
+        if (!DamagedListing.broken(index)) {
+            healthy[total] = id.*;
+            total += 1;
+        } else if (listing.archived())
+            try store_testing.handDelete(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM admission WHERE session_ref=?1)", .{id})
         else if (index % 2 == 0)
             try store_testing.handDelete(&storage, "DELETE FROM conversation_entry WHERE session_ref=?1", .{id})
         else
             try store_testing.handDelete(&storage, "DELETE FROM admission WHERE session_ref=?1", .{id});
-    };
+    }
 
     const width = protocol.session_list_page_size;
-    var request: protocol.ListSessions = switch (listing) {
-        .full => .{},
-        .changed => .{ .since = since },
-        .archived => .{ .archive = .archived, .window = .{ .cursor = .head, .rows = width } },
-    };
-    var first: usize = 0;
-    while (first < damaged_chats) : (first += width) {
+    var cursor: protocol_reply.SessionListCursor = .{ .since = if (listing == .changed) since else null };
+    var window: session_list.ArchivedWindow = .{ .cursor = if (listing == .archived_from_oldest) .tail else .head, .rows = width };
+    var shown: usize = 0;
+    var more = true;
+    var page_number: u64 = 0;
+    while (more) : (page_number += 1) {
+        const request: protocol.ListSessions = if (listing.archived())
+            .{ .archive = .archived, .window = window }
+        else
+            .{ .after = cursor.after, .ceiling = cursor.ceiling, .since = cursor.since, .changed = cursor.changed };
         var used = std.atomic.Value(u64).init(0);
         const bytes = try testingSessionList(&storage, &tmp, request, &used, 1);
         defer std.testing.allocator.free(bytes);
-        var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
-        defer parsed.deinit();
-        const rows = parsed.value.object.get("sessions").?.array.items;
-        var shown: usize = 0;
-        const end = @min(first + width, damaged_chats);
-        for (first..end) |index| {
-            if (DamagedListing.broken(index)) continue;
-            try std.testing.expect(shown < rows.len);
-            try std.testing.expectEqualStrings(&listed[index], rows[shown].object.get("reference").?.string);
-            shown += 1;
+        var name: [32]u8 = undefined;
+        const file = try tmp.dir.createFile(std.testing.io, try std.fmt.bufPrint(&name, "reply-{d}", .{page_number}), .{ .read = true });
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, bytes, 0);
+        const count = @min(width, total - shown);
+        const from = if (listing == .archived_from_oldest) total - shown - count else shown;
+        const expected = healthy[from..][0..count];
+        if (listing.archived()) {
+            const page = try protocol_reply.ArchivedWindowPage.read(std.testing.io, file, bytes.len, window);
+            try std.testing.expectEqual(count, page.count);
+            for (expected, page.rows[0..count]) |*id, *row| try std.testing.expectEqualStrings(id, row.reference.slice());
+            more = if (listing == .archived_from_oldest) page.more_above else page.more_below;
+            if (more) window.cursor = if (listing == .archived_from_oldest) .{ .above = page.first.? } else .{ .below = page.last.? };
+        } else {
+            const page = try protocol_reply.SessionListPage.read(std.testing.io, file, bytes.len, null, cursor);
+            try std.testing.expectEqual(@as(protocol.ListDelta, if (listing == .changed) .changed else .full), page.delta);
+            try std.testing.expectEqual(count, page.count);
+            for (expected, page.rows[0..count]) |*id, *row| try std.testing.expectEqualStrings(id, row.reference.slice());
+            more = page.next != null;
+            if (page.next) |next| cursor = next;
         }
-        try std.testing.expectEqual(shown, rows.len);
-        const next = parsed.value.object.get("next").?;
-        const more = end < damaged_chats;
-        switch (listing) {
-            .full => if (more) {
-                request.after = try std.fmt.parseInt(u64, next.object.get("after").?.string, 10);
-                request.ceiling = try std.fmt.parseInt(u64, next.object.get("ceiling").?.string, 10);
-            } else try std.testing.expect(next == .null),
-            .changed => if (more) {
-                request.changed = .{
-                    .through = try std.fmt.parseInt(u64, next.object.get("through").?.string, 10),
-                    .after_reference = next.object.get("after_reference").?.string[0..change_ring.id_bytes].*,
-                };
-            } else try std.testing.expect(next == .null),
-            .archived => {
-                try std.testing.expectEqual(more, next.object.get("more_below").?.bool);
-                if (more) request.window.?.cursor = .{ .below = try std.fmt.parseInt(u64, next.object.get("last").?.string, 10) };
-            },
-        }
+        shown += count;
+        try std.testing.expectEqual(shown < total, more);
     }
+    try std.testing.expectEqual(total, shown);
     for (&listed, 0..) |*id, index| try std.testing.expectEqual(DamagedListing.broken(index), storage.isDamaged(id.*));
     try std.testing.expect(!storage.isFenced());
-    if (listing != .archived) try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-message", &listed[0], "still here");
+    if (!listing.archived()) try submitTestMessage(&storage, &tmp, "healthy-input", "healthy-message", &listed[0], "still here");
 }
 
 test "a session list leaves out chats whose rows are damaged and keeps order and paging, for every kind of page" {
