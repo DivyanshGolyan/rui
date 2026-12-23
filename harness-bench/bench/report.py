@@ -74,10 +74,14 @@ def climb_all(harness, box_kind, directory, start=climb.START, top=climb.MAX, **
     return climbed(harness, box_kind, directory, lambda done: climb.next_run(done, start, top), **options)
 
 
+def shown_share(calls, ideal):
+    return f'{calls * 1000 // ideal / 10:.1f}%'
+
+
 def level_line(harness, seed, level):
     words = [f"{harness} size={box.SIZE_LABEL} seed={seed} level={level['level']} agents={level['agents']} {level['outcome'].upper()}"]
     if level.get('share') is not None:
-        words.append(f"calls={level['share']:.1%} of ideal")
+        words.append(f"calls={shown_share(level['calls'], level['ideal_calls'])} of ideal")
     if delay := level.get('delay_s'):
         words.append('delay_p50/p95/p99=' + '/'.join(f"{delay[q] * 1000:.0f}" for q in ('p50', 'p95', 'p99')) + 'ms')
     if level.get('vcpus_used') is not None:

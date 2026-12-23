@@ -51,7 +51,7 @@ def judge(measured, rows, memory, correct=()):
         if correct:
             found['correct'] = correct[0]
         if share is not None and share < throughput:
-            found['throughput'] = f'calls {share:.2%} of ideal, below {throughput:.0%}'
+            found['throughput'] = f"{measured['calls']} of {ideal:g} calls, below {throughput:.0%}"
         if delay and delay['p99'] >= delay_s:
             found['delay'] = f"delay p99 {delay['p99']:.2f} s, not below {delay_s:g} s"
         if memory['oom_kills']:

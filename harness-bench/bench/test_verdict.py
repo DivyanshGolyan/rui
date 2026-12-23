@@ -2,6 +2,7 @@ import unittest
 
 from bench.box import MEMORY_BYTES
 from bench.ledger import NS
+from bench.report import shown_share
 from bench.verdict import RULES, judge, tool_delays
 
 BEGIN, END = 100, 140
@@ -51,6 +52,15 @@ class JudgeTest(unittest.TestCase):
                 verdict = judge(made, rows, held, correct)
                 self.assertEqual((verdict['outcome'], verdict['failed']), ('fail' if failed else 'pass', failed))
                 self.assertEqual(len(verdict['reasons']), len(failed))
+
+    def test_a_share_just_below_the_rule_never_reads_as_meeting_it(self):
+        for calls_made, ideal, outcome, shown in ((2078, 2099, 'fail', '98.9%'), (99, 100, 'pass', '99.0%'),
+                                                  (2079, 2100, 'pass', '99.0%'), (100, 100, 'pass', '100.0%')):
+            with self.subTest(calls=calls_made, ideal=ideal):
+                verdict = judge(measured(calls=calls_made, ideal_calls=ideal), calls([.1] * 50), memory())
+                self.assertEqual((verdict['outcome'], shown_share(calls_made, ideal)), (outcome, shown))
+        verdict = judge(measured(calls=2078, ideal_calls=2099), calls([.1] * 50), memory())
+        self.assertEqual(verdict['reasons'], ['2078 of 2099 calls, below 99%'])
 
     def test_an_unhealthy_generator_makes_the_level_invalid_unless_memory_was_killed(self):
         late = {'verdict': 'invalid', 'reasons': ['frame_late_p99 late']}
