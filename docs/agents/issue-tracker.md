@@ -1,7 +1,7 @@
 # Issue tracker: GitHub
 
 Issues and specs for this repo live as GitHub issues.
-An issue states the outcome and the test, number or screen that proves it. Leave the method open unless it has been decided. Use the `gh` CLI for all operations; skill publish and fetch steps map to `gh issue create` and `gh issue view`. Claude cloud threads refuse `gh issue` and `gh pr`; use `gh api repos/<owner>/<repo>/issues` and `gh api repos/<owner>/<repo>/issues/42` there.
+An issue states the outcome and the test, number or screen that proves it. Leave the method open unless it has been decided. Use the `gh` CLI for all operations; skill publish and fetch steps map to `gh issue create` and `gh issue view`. Claude cloud threads refuse `gh issue` and `gh pr`; there, create with `gh api -X POST repos/<owner>/<repo>/issues -f title=TITLE -F body=@FILE` and read with `gh api repos/<owner>/<repo>/issues/42`.
 
 ## Pull requests as a triage surface
 
