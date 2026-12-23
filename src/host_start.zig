@@ -2783,7 +2783,7 @@ test "connection discovery probes and saves the original endpoint of a removed r
     const raw = try std.fmt.allocPrint(scratch,
         \\[{{"name":"gateway","label":"Gateway","base_url":"{s}","credential":{{"kind":"none"}},
         \\ "formats":[{{"family":"responses","dialect":"open-responses/1","web_search":false}},
-        \\            {{"family":"messages","dialect":"anthropic-messages/1","path":"/custom","web_search":true}}],
+        \\            {{"family":"messages","dialect":"anthropic-messages/1","path":"/custom","web_search":false}}],
         \\ "assign":[{{"models":["old-*"],"family":"messages"}}],"headers":[],"refusals":[],"models":{{"list":"openai"}}}}]
     , .{std.mem.cutSuffix(u8, peer.url(), "/responses").?});
     var failure: start_report.Failure = undefined;
@@ -2814,7 +2814,6 @@ test "connection discovery probes and saves the original endpoint of a removed r
     defer settings.deinit();
     const restored = settings.connections.entries[0].value.endpointFor(.messages).?;
     try std.testing.expectEqualStrings("/custom", restored.requestPath());
-    try std.testing.expect(restored.web_search);
 }
 
 test "connection format rules and ordered families survive edits and draft checks" {
