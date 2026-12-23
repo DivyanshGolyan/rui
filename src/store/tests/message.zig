@@ -1258,7 +1258,7 @@ test "INS-12 every public reader projects parts with their owner" {
     }.run);
 }
 
-test "background Action publication replay fences on compound content" {
+test "background Action publication replay damages its Session on compound content" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1298,8 +1298,8 @@ test "background Action publication replay fences on compound content" {
             const replay = try storage.publishActionValue(handle, key, payload);
             try std.testing.expect(replay == .accepted and replay.accepted.replayed);
             try store_testing.exec(&storage, "UPDATE action_value SET content_id=?1 WHERE action_id=?2 AND publication_key=?3", .{ content_id, action_id, key });
-            try std.testing.expectError(error.CorruptStore, storage.publishActionValue(handle, key, payload));
-            try std.testing.expect(storage.isFenced());
+            try std.testing.expectError(error.SessionDamaged, storage.publishActionValue(handle, key, payload));
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }

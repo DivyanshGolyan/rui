@@ -384,6 +384,7 @@ test "a Current report's read faults keep the owning error and fence" {
     inline for (.{
         .{ TestingWorkShape.awaiting, null, namedStatementForTesting(report_domain.session_count_failures, null, "SELECT DISTINCT operation.operation_id,"), error.CallReadFailed },
         .{ TestingWorkShape.awaiting, null, namedStatementForTesting(report_domain.session_count_failures, null, "SELECT count(*) AS rejected"), error.CallReadFailed },
+        .{ TestingWorkShape.finished, null, report_domain.first_message.sql, error.StatementFailed },
         .{ TestingWorkShape.awaiting, "session_revision", null, error.StatementFailed },
         .{ TestingWorkShape.idle, "session_revision", null, error.StatementFailed },
     }) |case| {

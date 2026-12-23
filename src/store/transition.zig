@@ -63,8 +63,8 @@ pub fn rounds(comptime spec: anytype) type {
             return switch (at) {
                 inline else => |tag| {
                     const round = @field(spec, @tagName(tag));
-                    if (round.len == 3) if (store_access.failedName(access, round[2])) |name| return name;
-                    return if (round.len >= 2) round[1] else null;
+                    if (round.len == 3) if (store_access.failedName(access, round[2])) |name| return if (name == error.StatementFailed) null else @errorCast(name);
+                    return if (round.len >= 2 and round[1] != error.CorruptStore) round[1] else null;
                 },
             };
         }

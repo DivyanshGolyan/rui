@@ -81,6 +81,11 @@ fn settleAppCalls(storage: *Store, tmp: *std.testing.TmpDir, model: store_core.A
     });
 }
 
+fn damageAppCall(storage: *Store, action: u64) !void {
+    try store_testing.exec(storage, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM action_value WHERE action_id=?1)", .{action});
+    try store_testing.withoutForeignKeys(storage, "DELETE FROM model_output_item WHERE operation_id=(SELECT parent_operation_id FROM action_operation WHERE action_id=?1)", .{action});
+}
+
 fn appCallDue(storage: *Store) !u64 {
     return (try storage.nextAppCallDue()) orelse error.TestUnexpectedResult;
 }
@@ -210,6 +215,10 @@ test "client app loans claim across homes, replay publication and settle only on
         }
 
         fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |damaged| try exchange(case, damaged);
+        }
+
+        fn exchange(case: *store_testing.Case, damaged: bool) !void {
             if (case.rerun or case.engine != .mysql) return;
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -250,6 +259,14 @@ test "client app loans claim across homes, replay publication and settle only on
             }
             try request.submit(.{ .held = &handle });
             try std.testing.expectEqualDeep(call.binding, (try receive(&request, units)).held_call.?.binding);
+            if (damaged) {
+                try damageAppCall(&storage, call.binding.action_id);
+                try request.submit(.{ .publish = .{ .handle = &handle, .key = "value-key", .bytes = "value" } });
+                try std.testing.expectError(error.SessionDamaged, receive(&request, units));
+                try request.submit(.{ .held = &handle });
+                try std.testing.expectError(error.SessionDamaged, receive(&request, units));
+                return std.testing.expect(!storage.isFenced());
+            }
             try request.submit(.{ .settle = .{ .binding = call.binding, .code = .succeeded, .result = .{ .value = .{ .text = "answer" }, .claimant = &handle, .evidence = .{ .primary = .{ .effect = .answered } } }, .faults = .{} } });
             try std.testing.expect((try receive(&request, units)) == .app_settle);
             try request.submit(.{ .held = &handle });
@@ -496,6 +513,32 @@ test "concurrent client imports take separate ids, one per source, and share one
                 };
                 try std.testing.expectEqual(ids[0].?, ids[1].?);
             }
+        }
+    }.run);
+}
+
+test "a damaged app call answers SessionDamaged and leaves other Sessions working" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            if (case.rerun) return;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try openLanes(case, &storage, &tmp, &tool_defs.built_in_tool_set);
+            defer storage.close() catch unreachable;
+            const session = try sessionHomedOn(&storage, 0, "damaged-app", true);
+            try settleAppCalls(&storage, &tmp, try startAppTurn(&storage, &tmp, session));
+            const due = try appCallDue(&storage);
+            const handle = storage.appClaimant(1).handle(1);
+            const served = [_][32]u8{tool_defs.recordDigest(&.{ .name = "ask", .owner = .app, .description = "Ask.", .input_schema = "{\"type\":\"object\"}" })};
+            const call = (try storage.claimAppCall(session.slice(), &served, &handle, due - 1, .{})).?;
+            try std.testing.expect((try storage.publishActionValue(&handle, "value-key", "value")) == .accepted);
+            try damageAppCall(&storage, call.binding.action_id);
+            try std.testing.expectError(error.SessionDamaged, storage.publishActionValue(&handle, "value-key", "value"));
+            try std.testing.expectError(error.SessionDamaged, storage.heldAppCall(&handle));
+            try std.testing.expect(!storage.isFenced());
+            const other = try sessionHomedOn(&storage, 0, "healthy", true);
+            try std.testing.expect(storage.stopSession(&.{ .session = other, .key = try .from("healthy-stop") }, .{}) == .accepted);
         }
     }.run);
 }

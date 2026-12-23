@@ -1313,6 +1313,9 @@ pub fn resolveAttempt(r: anytype, binding: ActionAttemptBinding, session: rsql.S
 
 pub const SettleAttempt = struct {
     pub const client_operation = .app_settle;
+    pub fn fromClient(t: *const SettleAttempt) bool {
+        return t.input.claimant != null;
+    }
     pub const rounds = transition.rounds(.{ .facts = .{.always}, .directories = .{.paged}, .content = .{.branch}, .parts = .{.paged}, .capture = .{.paged} });
     pub const round_budget = 2;
     pub const commit: transition.Commit = .transaction;
@@ -1523,6 +1526,9 @@ const UncertainChoice = struct {
 
 pub const RecoverUncertain = struct {
     pub const client_operation = .app_cutoff;
+    pub fn fromClient(t: *const RecoverUncertain) bool {
+        return t.input.scope == .closed;
+    }
     pub const rounds = transition.rounds(.{ .scan = .{.always}, .facts = .{.always}, .completion = .{.branch} });
     pub const round_budget = 3;
     pub const commit: transition.Commit = .transaction;
